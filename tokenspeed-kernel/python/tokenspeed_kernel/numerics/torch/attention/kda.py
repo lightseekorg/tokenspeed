@@ -166,6 +166,48 @@ def kda_delta_rule(
     return torch.stack(outputs), running
 
 
+def kda_delta_rule_steps(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    decay: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]:
+    """:func:`kda_delta_rule` keeping every step, in the inputs' dtype.
+
+    Per token: ``S = S * decay`` per key channel, the correction ``c = beta *
+    (v - S k)``, ``S = S + c k^T`` and the output ``S q``; the products reduce
+    as elementwise sums. Pass ``q`` normalized and scaled, ``k`` normalized,
+    and ``decay = exp(gate)`` (see :func:`kda_gate`).
+
+    Args:
+        q, k, decay: ``[T, H, K]``.
+        v: ``[T, H, V]``.
+        beta: ``[T, H]`` write strengths (post-sigmoid).
+        state: ``[H, V, K]`` initial state.
+
+    Returns:
+        ``(outputs [T, H, V], states, corrections [T, H, V])``: ``states[t]``
+        is the ``[H, V, K]`` state after token ``t``.
+    """
+    running = state
+    outputs, states, corrections = [], [], []
+    for token in range(q.shape[0]):
+        running = running * decay[token][:, None, :]
+        correction = (v[token] - (running * k[token][:, None, :]).sum(-1)) * beta[
+            token
+        ][:, None]
+        running = running + correction[:, :, None] * k[token][:, None, :]
+        outputs.append((running * q[token][:, None, :]).sum(-1))
+        states.append(running)
+        corrections.append(correction)
+    if not outputs:
+        empty = v.new_empty((0, *v.shape[1:]))
+        return empty, states, empty
+    return torch.stack(outputs), states, torch.stack(corrections)
+
+
 @register_kernel(
     "attention",
     "kda_conv_decode",

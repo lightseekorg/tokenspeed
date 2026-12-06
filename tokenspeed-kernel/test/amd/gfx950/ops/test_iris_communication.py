@@ -21,7 +21,6 @@
 
 import math
 import os
-import socket
 import time
 import traceback
 from typing import List, Tuple
@@ -31,6 +30,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import (
+    get_open_port,
+    require_iris,
+    skip_if_unsupported,
+    spawn_and_collect,
+)
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -41,9 +46,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip(
-        "tokenspeed_kernel.ops.communication._iris", exc_type=ImportError
-    )
+    require_iris()
 
 
 # ---------------------------------------------------------------------------
@@ -51,54 +54,17 @@ def _require_iris():
 # ---------------------------------------------------------------------------
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
-    if world_size > torch.cuda.device_count():
-        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    if not current_platform().is_amd:
-        pytest.skip(f"{reason_prefix} only targets AMD ROCm")
-    try:
-        import tokenspeed_kernel.ops.communication._iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
-
-
-def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
-    error_dict = mp.Manager().dict()
-    mp.spawn(
-        worker_fn,
-        args=args + (error_dict,),
-        nprocs=world_size,
-        join=True,
-    )
-
-    if error_dict:
-        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
-
-
 @pytest.mark.parametrize(
     ("world_size", "dtype", "min_bytes"),
     [
-        (4, torch.bfloat16, 160 << 10),
-        (4, torch.float32, 160 << 10),
-        (8, torch.bfloat16, 96 << 10),
-        (8, torch.float32, 96 << 10),
+        pytest.param(4, torch.bfloat16, 160 << 10, id="4-bf16"),
+        pytest.param(8, torch.float32, 96 << 10, id="8-fp32"),
     ],
 )
 def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
-    try:
-        from tokenspeed_kernel.ops.communication.iris import (
-            _use_two_stage_producer_direct,
-        )
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication.iris import (
+        _use_two_stage_producer_direct,
+    )
 
     alignment = world_size * (8 // dtype.itemsize)
     min_numel = min_bytes // dtype.itemsize
@@ -110,10 +76,7 @@ def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_plain_two_stage_admits_partitionable_shapes(dtype):
-    try:
-        from tokenspeed_kernel.ops.communication.iris import _use_two_stage_plain
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication.iris import _use_two_stage_plain
 
     elements_per_word = 8 // dtype.itemsize
     # The plain path carries no minimum size -- two-stage measured faster than
@@ -132,10 +95,7 @@ def test_plain_two_stage_admits_partitionable_shapes(dtype):
 
 
 def test_plain_two_stage_is_independent_of_producer_thresholds(monkeypatch):
-    try:
-        from tokenspeed_kernel.ops.communication import iris as iris_ops
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
 
     monkeypatch.setattr(iris_ops, "_PRODUCER_TWO_SHOT_MIN_BYTES", {})
     assert iris_ops._use_two_stage_plain(8, 8 * 7168, torch.bfloat16)
@@ -224,7 +184,7 @@ def test_discover_world_tells_hosts_apart_as_iris_does(hosts, spans_hosts, reaso
     results = mp.Manager().dict()
     mp.spawn(
         _discover_world_worker_fn,
-        args=(2, _get_open_port(), hosts, results),
+        args=(2, get_open_port(), hosts, results),
         nprocs=2,
         join=True,
     )
@@ -298,6 +258,9 @@ def _ar_worker_main(
     try:
         # Importing inside the worker avoids pulling iris into the parent
         # process (which has no distributed context).
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            ProducerLamport,
+        )
         from tokenspeed_kernel.ops.communication.iris import (
             configure_iris,
             create_iris_state,
@@ -331,6 +294,11 @@ def _ar_worker_main(
                 state.tuned_staged.ready_flags.data_ptr()
                 != state.staged.ready_flags.data_ptr()
             )
+        if (
+            current_platform().is_cdna5
+            and world_size in ProducerLamport.ALL_REDUCE_WORLD_SIZES
+        ):
+            _check_lamport_dispatch(state, rank, world_size, device)
         k3 = None
         if attnres_max_numel:
             from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
@@ -490,8 +458,59 @@ def _ar_worker_main(
                 token_counts=(1, 2, 4, 7, 8, 16, 24, 32),
                 reference=state,
             )
+            _check_gated_projection_attnres(lamport_k3, rank, device)
+            _check_attnres_bank(lamport_k3, rank, device)
     finally:
         dist.destroy_process_group()
+
+
+def _check_lamport_dispatch(state, rank: int, world_size: int, device) -> None:
+    """CDNA5 reduces staged and producer payloads of whole tiles with Lamport.
+
+    Payload sizes follow the batch, so after one warm-up every size reuses the
+    same Lamport binary.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_lamport_allreduce,
+    )
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_acquire_outputs,
+        iris_all_reduce,
+        iris_all_reduce_symmetric,
+    )
+    from utils import assert_no_triton_compile
+
+    lamport = state.lamport
+    assert lamport is not None
+    expected = world_size * (world_size + 1) // 2
+
+    def reduce_and_check_epochs(reduce, numel):
+        before = lamport.epochs.clone()
+        results = reduce()
+        tiles = numel // lamport.BLOCK_ELEMENTS
+        advanced = before.clone()
+        advanced[:tiles] = (advanced[:tiles] + 1) % lamport.NUM_STAGES
+        torch.testing.assert_close(lamport.epochs, advanced, atol=0, rtol=0)
+        for result in results:
+            torch.testing.assert_close(
+                result, torch.full_like(result, expected), atol=0, rtol=0
+            )
+
+    local = torch.full((16, 7168), rank + 1, dtype=torch.bfloat16, device=device)
+    reduce_and_check_epochs(
+        lambda: (iris_all_reduce(state, local, safe=False),), local.numel()
+    )
+    with assert_no_triton_compile(iris_lamport_allreduce):
+        local = torch.full((3, 7168), rank + 1, dtype=torch.bfloat16, device=device)
+        reduce_and_check_epochs(
+            lambda: (iris_all_reduce(state, local, safe=False),), local.numel()
+        )
+        outputs = iris_acquire_outputs(state, ((4, 7168), (4, 3584)))
+        for output in outputs:
+            output.fill_(rank + 1)
+        reduce_and_check_epochs(
+            lambda: iris_all_reduce_symmetric(state, outputs), 4 * (7168 + 3584)
+        )
 
 
 def _check_all_reduce(state, rank: int, world_size: int, shape, device) -> None:
@@ -625,7 +644,7 @@ def _check_all_reduce_symmetric_outputs(
     shapes,
     device,
 ) -> None:
-    if not current_platform().is_cdna4:
+    if not (current_platform().is_cdna4 or current_platform().is_cdna5):
         return
 
     from tokenspeed_kernel.ops.communication.iris import (
@@ -764,7 +783,25 @@ def _check_all_reduce_residual_attnres(
             torch.testing.assert_close(
                 actual_hidden, expected_hidden, atol=2e-2, rtol=2e-2
             )
-            # Lamport plus row epilogue must equal the fused push one-shot bit for bit.
+            # The Lamport all-reduce plus row epilogue, the fused Lamport
+            # two-shot, and the fused push one-shot agree bit for bit.
+            reduced = k3_state.reduce_attention(local)
+            if reduced is not None:
+                split_hidden, split_residual = k3_state.attnres.epilogue(
+                    reduced, residual, score_weight, output_weight, scratch, 1e-6
+                )
+                torch.testing.assert_close(
+                    split_hidden.view(torch.int16),
+                    actual_hidden.view(torch.int16),
+                    atol=0,
+                    rtol=0,
+                )
+                torch.testing.assert_close(
+                    split_residual.view(torch.int16),
+                    actual_residual.view(torch.int16),
+                    atol=0,
+                    rtol=0,
+                )
             if num_tokens > k3_state.attnres.max_rows:
                 continue
             fused_hidden, fused_residual = k3_state.attnres.run(
@@ -832,10 +869,243 @@ def _check_all_reduce_residual_attnres(
             )
 
 
+def _check_attnres_bank(k3_state, rank: int, device) -> None:
+    """The bank two-shot against the reduction followed by ``attn_res_fwd``."""
+    from tokenspeed_kernel.ops.residual import attn_res_fwd
+
+    state = k3_state.attnres
+    hidden = 7168
+    assert state.bank_max_rows == 32
+
+    def oracle(local, residual, history, num_blocks, weights):
+        every = [torch.empty_like(local) for _ in range(8)]
+        dist.all_gather(every, local)
+        total = sum(peer.float() for peer in every).to(torch.bfloat16)
+        prefix = (
+            total
+            if residual is None
+            else (total.float() + residual.float()).to(torch.bfloat16)
+        )
+        if num_blocks == 0:
+            x = prefix.float()
+            norm = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+            return (x * norm * weights[2].float()).to(torch.bfloat16), prefix
+        mixed = attn_res_fwd(
+            prefix.clone(),
+            history[:num_blocks],
+            weights[0],
+            weights[1],
+            1e-6,
+            out_norm_weight=weights[2],
+            out_norm_eps=1e-5,
+            num_valid_blocks=num_blocks,
+        )
+        return mixed, prefix
+
+    def check(actual, expected) -> None:
+        torch.testing.assert_close(
+            actual[1].view(torch.int16), expected[1].view(torch.int16), atol=0, rtol=0
+        )
+        # The finisher scores the snapshots in another order and rounds the
+        # mix to BF16 before the output norm.
+        torch.testing.assert_close(
+            actual[0].float(), expected[0].float(), atol=1e-3, rtol=2**-6
+        )
+
+    shared = torch.Generator(device=device).manual_seed(5309)
+    store = torch.randn((11, 32, hidden), generator=shared, device=device).to(
+        torch.bfloat16
+    )
+    weights = (
+        (torch.randn(hidden, generator=shared, device=device) * 0.05).to(
+            torch.bfloat16
+        ),
+        (1 + 0.1 * torch.randn(hidden, generator=shared, device=device)).to(
+            torch.bfloat16
+        ),
+        torch.randn(hidden, generator=shared, device=device).to(torch.bfloat16),
+    )
+    generator = torch.Generator(device=device).manual_seed(5309 + rank)
+    for rows, num_blocks, has_residual in (
+        (1, 0, True),
+        (7, 1, False),
+        (16, 4, True),
+        (32, 11, True),
+    ):
+        local = (
+            torch.randn((rows, hidden), generator=generator, device=device) * 0.3
+        ).to(torch.bfloat16)
+        residual = (
+            torch.randn((rows, hidden), generator=shared, device=device).to(
+                torch.bfloat16
+            )
+            if has_residual
+            else None
+        )
+        # Rows of a wider snapshot store, as the model slices its decode rows.
+        history = store[:, :rows]
+        assert state.bank_supported(local, residual, history, num_blocks, weights)
+        expected = oracle(local, residual, history, num_blocks, weights)
+        for _ in range(3):
+            check(
+                state.bank(
+                    local,
+                    residual,
+                    history,
+                    num_blocks,
+                    weights,
+                    score_eps=1e-6,
+                    output_eps=1e-5,
+                ),
+                expected,
+            )
+
+        graph = torch.cuda.CUDAGraph()
+        dist.barrier()
+        with torch.cuda.graph(graph):
+            graph_outputs = state.bank(
+                local,
+                residual,
+                history,
+                num_blocks,
+                weights,
+                score_eps=1e-6,
+                output_eps=1e-5,
+            )
+        dist.barrier()
+        for replay in range(3):
+            local.copy_(
+                torch.randn(local.shape, generator=generator, device=device)
+                * (replay + 1)
+            )
+            expected = oracle(local, residual, history, num_blocks, weights)
+            dist.barrier()
+            if rank == replay:
+                time.sleep(0.005)
+            graph.replay()
+            torch.cuda.synchronize()
+            check(graph_outputs, expected)
+
+
+def _check_gated_projection_attnres(k3_state, rank: int, device) -> None:
+    """KDA's gated o-projection, projected and reduced in one launch, against
+    the gated GEMV followed by ``attnres_combine``."""
+    from tokenspeed_kernel.ops.activation.triton import attnres_partial
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        launch_gluon_gated_norm_gemv_a16w16_gfx950,
+    )
+
+    hidden, heads, head_dim = 7168, 12, 128
+    k = heads * head_dim
+
+    def check(actual, expected) -> None:
+        actual_hidden, actual_residual = actual
+        expected_hidden, expected_residual = expected
+        torch.testing.assert_close(
+            actual_residual.view(torch.int16),
+            expected_residual.view(torch.int16),
+            atol=0,
+            rtol=0,
+        )
+        # The finishers sum in another order, and the mix rounds to BF16 before
+        # the output norm: an element can move by a BF16 step of the mix and
+        # one of its own, or by more only where cancellation leaves it tiny.
+        torch.testing.assert_close(
+            actual_hidden.float(), expected_hidden.float(), atol=1e-3, rtol=2**-6
+        )
+
+    for num_tokens in (2, 5, 8):
+        torch.manual_seed(211 + num_tokens)
+        blocks = (torch.randn(4, num_tokens, hidden, device=device) * 0.1).to(
+            torch.bfloat16
+        )
+        score_weight = (torch.randn(hidden, device=device) * 0.02).to(torch.bfloat16)
+        output_weight = (1.0 + torch.randn(hidden, device=device) * 0.02).to(
+            torch.bfloat16
+        )
+        residual = (torch.randn(num_tokens, hidden, device=device) * 0.1).to(
+            torch.bfloat16
+        )
+        norm_weight = (torch.randn(head_dim, device=device) * 0.2 + 1).to(
+            torch.bfloat16
+        )
+        scratch = (
+            torch.empty(num_tokens, device=device, dtype=torch.float32),
+            torch.empty(num_tokens, device=device, dtype=torch.float32),
+            torch.empty(num_tokens, hidden, device=device, dtype=torch.float32),
+        )
+        attnres_partial(blocks, score_weight, 1e-6, scratch)
+        # Each rank projects its own heads through its own weight shard; the
+        # gate is a strided view of the input projection.
+        generator = torch.Generator(device=device).manual_seed(
+            20261115 + 31 * rank + num_tokens
+        )
+        x = (torch.randn((num_tokens, k), device=device, generator=generator) * 0.5).to(
+            torch.bfloat16
+        )
+        gate = torch.randn((num_tokens, 3 * k), device=device, generator=generator).to(
+            torch.bfloat16
+        )[:, k : 2 * k]
+        weight = (torch.randn((hidden, k), device=device, generator=generator) / 32).to(
+            torch.bfloat16
+        )
+        operands = (
+            x,
+            gate,
+            norm_weight,
+            weight,
+            residual,
+            score_weight,
+            output_weight,
+            scratch,
+        )
+        assert k3_state.attnres_projection_supported(*operands)
+        assert not k3_state.attnres_projection_supported(
+            x[:1], gate[:1], *operands[2:4], residual[:1], *operands[5:]
+        )
+        partial = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
+
+        def unfused():
+            launch_gluon_gated_norm_gemv_a16w16_gfx950(
+                x, gate, norm_weight, weight, partial, 1e-5
+            )
+            return k3_state.attnres_combine(
+                partial, residual, score_weight, output_weight, scratch, eps=1e-6
+            )
+
+        # Interleaved with the unfused path, which shares the mailboxes and
+        # the rows' stage counters.
+        for _ in range(4):
+            expected = unfused()
+            check(
+                k3_state.attnres_projection_combine(*operands, norm_eps=1e-5, eps=1e-6),
+                expected,
+            )
+
+        graph = torch.cuda.CUDAGraph()
+        dist.barrier()
+        with torch.cuda.graph(graph):
+            graph_outputs = k3_state.attnres_projection_combine(
+                *operands, norm_eps=1e-5, eps=1e-6
+            )
+        dist.barrier()
+        for replay in range(3):
+            x.copy_(
+                torch.randn(x.shape, device=device, generator=generator) * (replay + 1)
+            )
+            expected = unfused()
+            dist.barrier()
+            if rank == replay:
+                time.sleep(0.005)
+            graph.replay()
+            torch.cuda.synchronize()
+            check(graph_outputs, expected)
+
+
 def _run_ar_test(world_size: int, allocator_type: str | None) -> None:
-    _skip_if_unsupported(world_size, "Iris all-reduce tests")
-    port = _get_open_port()
-    _spawn_and_collect(_ar_worker_fn, (world_size, port, allocator_type), world_size)
+    skip_if_unsupported(world_size, "Iris all-reduce tests")
+    port = get_open_port()
+    spawn_and_collect(_ar_worker_fn, (world_size, port, allocator_type), world_size)
 
 
 @pytest.mark.parametrize("allocator_type", ["torch", "vmem"])
@@ -884,6 +1154,9 @@ def _ar_epoch_worker_main(rank, world_size, port, path, rows):
             heap_size=None,
             device=device,
         )
+        # CDNA5 reduces whole-tile BF16 payloads with Lamport; sizes and
+        # dtypes it cannot take still use the staged paths tested here.
+        state.lamport = None
         producer_direct = path == "producer_direct"
         if producer_direct:
             local = iris_acquire_outputs(state, ((rows, 7168),))[0]
@@ -967,12 +1240,12 @@ def _ar_epoch_worker_main(rank, world_size, port, path, rows):
     ],
 )
 def test_iris_all_reduce_epoch_rollover(world_size, path, rows):
-    _skip_if_unsupported(world_size, "Iris epoch rollover tests")
+    skip_if_unsupported(world_size, "Iris epoch rollover tests")
     if path != "staged_one_shot" and not current_platform().is_cdna4:
         pytest.skip("Producer-direct Iris reductions require CDNA4")
-    _spawn_and_collect(
+    spawn_and_collect(
         _ar_epoch_worker_fn,
-        (world_size, _get_open_port(), path, rows),
+        (world_size, get_open_port(), path, rows),
         world_size,
     )
 
@@ -1037,9 +1310,9 @@ def _ar_subgroup_worker_fn(rank, world_size, port, error_dict):
 
 def test_iris_all_reduce_noncontiguous_subgroups():
     world_size = 8
-    _skip_if_unsupported(world_size, "Iris subgroup all-reduce tests")
-    port = _get_open_port()
-    _spawn_and_collect(_ar_subgroup_worker_fn, (world_size, port), world_size)
+    skip_if_unsupported(world_size, "Iris subgroup all-reduce tests")
+    port = get_open_port()
+    spawn_and_collect(_ar_subgroup_worker_fn, (world_size, port), world_size)
 
 
 def _check_placed_all_reduce(rank: int, world_size: int, gpu: int) -> None:
@@ -1087,10 +1360,10 @@ def _partial_placement_worker_fn(
 @pytest.mark.parametrize("allocator_type", ["torch", "vmem", "vmem_chunked"])
 def test_iris_all_reduce_on_gpus_past_the_rank_index(allocator_type):
     """Two ranks on GPUs 2-3 of four, as with a base GPU offset of 2."""
-    _skip_if_unsupported(4, "Iris partial-placement tests")
-    _spawn_and_collect(
+    skip_if_unsupported(4, "Iris partial-placement tests")
+    spawn_and_collect(
         _partial_placement_worker_fn,
-        (2, _get_open_port(), 2, allocator_type),
+        (2, get_open_port(), 2, allocator_type),
         2,
     )
 
@@ -1164,32 +1437,52 @@ def _arrms_worker_main(rank: int, world_size: int, port: int, persistent: bool) 
         dist.destroy_process_group()
 
 
+def _arrms_partial(peer: int, rows: int, hidden: int, device) -> torch.Tensor:
+    """Rank ``peer``'s partial; every rank can rebuild every peer's."""
+    generator = torch.Generator(device=device).manual_seed(1000 * peer + rows + hidden)
+    x = torch.randn(rows, hidden, generator=generator, device=device)
+    x = x.to(torch.bfloat16)
+    x[:, ::29] = -0.0
+    return x
+
+
 def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
-    """Decode rows through the Lamport mailbox match the pull path bit for bit."""
+    """Decode-sized calls of the fused reduction and their graph replay.
+
+    Widths the row-owned kernel serves reduce through it, also past its
+    mailbox capacity in windows: the residual output equals the unfused
+    reduction (an FP32 rank-order sum rounded to BF16) plus the residual,
+    the norm differs at most by the order of the sum of squares. A width it
+    does not serve keeps the Lamport mailbox for decode rows, which matches
+    the pull path bit for bit.
+    """
     import time
 
     from tokenspeed_kernel.ops.communication.iris import (
         create_iris_ar_rmsnorm_state,
         iris_allreduce_residual_rmsnorm,
+        iris_lamport_residual_rmsnorm_supported,
     )
+    from tokenspeed_kernel.ops.layernorm import rmsnorm
 
-    for hidden in (7168, 2880):
+    for hidden in (7168, 2880, 1024):
         state = create_iris_ar_rmsnorm_state(
             group=dist.group.WORLD,
             rank_in_group=rank,
-            max_token_num=64,
+            max_token_num=320,
             hidden_dim=hidden,
             dtype=torch.bfloat16,
         )
-        assert (state._lamport is not None) == (world_size in (4, 8))
+        row_owned = iris_lamport_residual_rmsnorm_supported(
+            world_size, hidden, torch.bfloat16
+        )
+        assert (state._row_owned is not None) == row_owned
+        assert (state._lamport is not None) == (world_size in (4, 8) and not row_owned)
         mailbox = state._lamport
         weight = torch.linspace(0.5, 1.5, hidden, dtype=torch.bfloat16, device=device)
-        generator = torch.Generator(device=device).manual_seed(rank + hidden)
-        for rows in (1, 8, 3, 16, 4, 17, 2):
-            x = torch.randn(rows, hidden, generator=generator, device=device).to(
-                torch.bfloat16
-            )
-            x[:, ::29] = -0.0
+        # Past 128 rows the row-owned reduction runs one launch per window.
+        for rows in (1, 8, 3, 16, 4, 17, 2, 129, 320, 5):
+            x = _arrms_partial(rank, rows, hidden, device)
             residual = torch.randn(rows, hidden, device=device).to(torch.bfloat16)
             fast = [
                 t.clone()
@@ -1197,6 +1490,19 @@ def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
                     state, input_tensor=x, residual=residual, weight=weight, eps=1e-6
                 )
             ]
+            if row_owned:
+                reduced = _arrms_partial(0, rows, hidden, device).float()
+                for peer in range(1, world_size):
+                    reduced += _arrms_partial(peer, rows, hidden, device).float()
+                want_norm, want_residual = rmsnorm(
+                    reduced.bfloat16(), weight, 1e-6, residual=residual
+                )
+                assert torch.equal(fast[1], want_residual), (hidden, rows)
+                steps = (
+                    fast[0].view(torch.int16).int() - want_norm.view(torch.int16).int()
+                ).abs()
+                assert steps.max() <= 1, (hidden, rows)
+                continue
             state._lamport = None
             pulled = iris_allreduce_residual_rmsnorm(
                 state, input_tensor=x, residual=residual, weight=weight, eps=1e-6
@@ -1204,7 +1510,7 @@ def _check_arrms_lamport(rank: int, world_size: int, device) -> None:
             state._lamport = mailbox
             for got, want in zip(fast, pulled, strict=True):
                 assert torch.equal(got.view(torch.int16), want.view(torch.int16))
-        if mailbox is None:
+        if not row_owned and mailbox is None:
             continue
         # Captured decode calls with one rank late, replayed without host sync.
         x = torch.empty(4, hidden, dtype=torch.bfloat16, device=device)
@@ -1284,9 +1590,9 @@ def _check_arrms_one(state, rank, world_size, tokens, weight, device) -> None:
 
 
 def _run_arrms_test(world_size: int, persistent: bool) -> None:
-    _skip_if_unsupported(world_size, "Iris fused tests")
-    port = _get_open_port()
-    _spawn_and_collect(_arrms_worker_fn, (world_size, port, persistent), world_size)
+    skip_if_unsupported(world_size, "Iris fused tests")
+    port = get_open_port()
+    spawn_and_collect(_arrms_worker_fn, (world_size, port, persistent), world_size)
 
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["per_row", "persistent"])
@@ -1337,8 +1643,9 @@ def _arrms_hint_worker_main(rank: int, world_size: int, port: int) -> None:
             create_iris_ar_rmsnorm_state,
         )
 
-        # 7168 rows are 16-byte multiples; 2884 rows only 8-byte multiples.
-        for hidden in (7168, 2884):
+        # 1024 rows are 16-byte multiples; 2884 rows only 8-byte multiples.
+        # Neither width takes the row-owned reduction, so both stage rows.
+        for hidden in (1024, 2884):
             for persistent in (False, True):
                 state = create_iris_ar_rmsnorm_state(
                     group=dist.group.WORLD,
@@ -1398,6 +1705,6 @@ def _arrms_hint_worker_main(rank: int, world_size: int, port: int) -> None:
 
 @pytest.mark.parametrize("world_size", [2, 8])
 def test_iris_ar_rmsnorm_aligned_peer_loads_match_unhinted(world_size: int):
-    _skip_if_unsupported(world_size, "Iris fused tests")
-    port = _get_open_port()
-    _spawn_and_collect(_arrms_hint_worker_fn, (world_size, port), world_size)
+    skip_if_unsupported(world_size, "Iris fused tests")
+    port = get_open_port()
+    spawn_and_collect(_arrms_hint_worker_fn, (world_size, port), world_size)

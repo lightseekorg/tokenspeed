@@ -21,8 +21,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
+from tokenspeed_kernel.ops.attention.prologue import packed_mxfp8_row_bytes
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import (
@@ -39,6 +41,8 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 
 @dataclass(kw_only=True)
 class MLAConfig(SoftmaxAttnConfig):
+    is_latent_kv: ClassVar[bool] = True
+
     kv_lora_rank: int
     qk_nope_head_dim: int
     qk_rope_head_dim: int
@@ -91,6 +95,16 @@ class MLAConfig(SoftmaxAttnConfig):
             model_config.hf_config
         )
         spec = cls(**cls._spec_kwargs(server_args, model_config, is_draft))
+        draft_slides = False
+        if draft_block_decode and not spec.is_dsa:
+            from tokenspeed.runtime.models.dflash import get_dflash_window_tokens
+
+            draft_slides = (
+                get_dflash_window_tokens(
+                    model_config.hf_config, model_config.num_attention_layers
+                )
+                is not None
+            )
         return AttnConfig(
             components=(spec,),
             **model_wide_kwargs(
@@ -100,8 +114,23 @@ class MLAConfig(SoftmaxAttnConfig):
                 kv_cache_dtype=resolve_dtype(server_args.kv_cache_dtype),
                 draft_block_decode=draft_block_decode,
                 draft_block_causal=draft_block_causal,
+                # An MTP depth plans the target's own DSA attention and
+                # computes the same query-context shard, sharing the target's
+                # history gather. Plain MLA cannot shard, and __post_init__
+                # refuses it as a target.
+                shards_query_context=spec.is_dsa,
+                # MLA DCP decode reads no sliding window. A block draft whose
+                # every layer slides keeps that window whole on each rank
+                # instead, in a group its recipe leaves unsharded.
+                shards_kv_history=not draft_slides,
             ),
         )
+
+    def cache_row_elements(self, config: AttnConfig) -> int:
+        """Stored latent-row elements, including packed scale bytes and padding."""
+        if config.kv_cache_dtype is torch.uint8 and config.kv_cache_mxfp8:
+            return packed_mxfp8_row_bytes(self.kv_cache_dim)
+        return self.kv_cache_dim
 
     def cache_cell_size(self, config: AttnConfig) -> int:
         if config.kv_cache_quant_method == "per_token_head":
@@ -111,7 +140,7 @@ class MLAConfig(SoftmaxAttnConfig):
                 + 1 * torch._utils._element_size(torch.float32)
             )
         else:
-            cell_size = (
-                self.kv_lora_rank + self.qk_rope_head_dim
-            ) * torch._utils._element_size(config.kv_cache_dtype)
+            cell_size = self.cache_row_elements(config) * torch._utils._element_size(
+                config.kv_cache_dtype
+            )
         return cell_size

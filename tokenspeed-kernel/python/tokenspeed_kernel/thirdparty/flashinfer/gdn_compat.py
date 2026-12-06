@@ -32,19 +32,19 @@ import inspect
 from pathlib import Path
 from typing import Literal
 
-_VERSION = "0.7.2.post1"
+_VERSION = "0.7.6"
 # SHA256 of the official PyPI wheel sources. Update with ABI review and GPU
 # validation; a version string alone does not identify locally patched code.
 _SOURCES = {
     "prefill": {
-        "gdn_prefill": "9a3e122b2dc24c1f834f7d9b7df6e54aa7c23b6bdb1cfdf29987684c7e6ae17d",
-        "api_logging": "8bda6aba04be7eb5891a7fd07c88346d2282ecf2d2bf2f68787033f0e231b884",
-        "gdn_kernels.blackwell.gdn_prefill": "3a3e4158ec04c8fc144998975f72c7a5828c0cffa8c44e911af8e69f44259266",
-        "gdn_kernels.blackwell.gated_delta_net_chunked": "7970d5e755b38acd558d2041f9f1d3764f42976532d7209110bb8984fdb81e28",
+        "gdn_prefill": "6cc45de6c8e645965d183041703991b88fab7f659dda59e49291259b0d7414f9",
+        "api_logging": "2fa173c4c2a7f89132382273bc9183ca886d38ee8a1865cdfb9b857ac7e3d420",
+        "gdn_kernels.blackwell.gdn_prefill": "0068d71f55cc5028f91fe1537e9d7b42143f4ab1cb089ded2d1307ee73438ae6",
+        "gdn_kernels.blackwell.gated_delta_net_chunked": "943312e93d876b952d91454603f12dbf487f1ac715b55e6dcfbca797b3f67629",
         "gdn_kernels.blackwell.gated_delta_net_chunked_sm107": "bb62ffeb6d1f428ee5df03dabc0da609d74d0597e5ed214081b0e015d5955e1e",
     },
     "decode": {
-        "gdn_kernels.gdn_decode_bf16_state_rubin": "e1ae8dec1cb5636b40d3c6bd075f16538a6cff816932a9f2f19c6711a0780b49",
+        "gdn_kernels.gdn_decode_bf16_state_rubin": "4c9a841b1ed82afca447b649f9b3120de57c70ebd50479e54aeb87d56e0b481c",
     },
 }
 

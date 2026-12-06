@@ -9,7 +9,7 @@ doubling, and behaviorally, via
 the round-2 prefix-hit-rate contrast (slab keeps the working set cached;
 the legacy arm's halved pool recycles it before reuse).
 
-Requires the grouped-cache tokenspeed_scheduler extension.
+Requires the grouped-cache tokenspeed_engine.scheduler extension.
 
 Usage:
     cd test/runtime
@@ -37,7 +37,11 @@ from test.runners import get_dtype_str  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=900, suite="runtime-prefix-cache-e2e")
+register_cuda_ci(
+    est_time=900,
+    suite="runtime-prefix-cache-e2e",
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
+)
 
 from tokenspeed.runtime.entrypoints.wire_driver import (  # noqa: E402
     WireDriver,
@@ -246,8 +250,8 @@ class TestSlabCapacityPrefixHits:
 
     def setup_method(self):
         pytest.importorskip(
-            "tokenspeed_scheduler",
-            reason="tokenspeed_scheduler ext is not installed",
+            "tokenspeed_engine.scheduler",
+            reason="tokenspeed_engine.scheduler ext is not installed",
             exc_type=ImportError,
         )
         if os.environ.get("TOKENSPEED_CI_SMALL_KV_SIZE"):

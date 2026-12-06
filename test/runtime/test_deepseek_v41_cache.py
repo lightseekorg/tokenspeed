@@ -20,14 +20,16 @@
 
 import os
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any, Callable, NamedTuple
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -70,6 +72,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41 import (
     DeepseekV41Recipe,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import pack
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import cache_recipe
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -122,6 +125,7 @@ def _config(device):
         kernel_page_size=64,
         context_len=512,
         max_bs=2,
+        max_resident_requests=2,
         pd_disaggregation_enabled=False,
         speculative_num_steps=0,
         speculative_num_draft_tokens=1,
@@ -132,7 +136,8 @@ def _config(device):
 
 
 def _recipe(device):
-    return DeepseekV41Recipe(
+    return cache_recipe(
+        "deepseek_v41",
         server_args=SimpleNamespace(
             kv_offload_config=None,
             pipeline_parallel_size=1,
@@ -180,13 +185,13 @@ def _backend(device, max_bs):
     return _verify_backend(device, max_bs, 1)
 
 
-def _pool(recipe, device):
+def _pool(recipe, device, *, enable_memory_saver=False):
     arena = CacheArena(
         _layout(recipe).bind(16),
         device,
         cache_group_specs=tuple(s for s, _ in recipe.groups()),
         token_capacity=1024,
-        enable_memory_saver=False,
+        enable_memory_saver=enable_memory_saver,
     )
     return DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
 
@@ -197,6 +202,7 @@ def _verify_backend(device, max_bs, verify_width):
     recipe.attn_config = replace(
         recipe.attn_config,
         max_bs=max_bs,
+        max_resident_requests=max_bs,
         speculative_num_draft_tokens=verify_width,
         components=(
             replace(
@@ -238,7 +244,7 @@ def test_rebinding_cache_pool_drops_pool_derived_state():
     assert backend.forward_metadata is None
     assert backend.forward_prefill_metadata is None
     assert backend.forward_decode_metadata is None
-    assert not backend._decode_views_by_bs
+    assert not backend._decode_views_by_shape
     assert backend._decode_buffers is None
     assert backend._max_decode_bs == 0
     assert not backend._swa_plans
@@ -250,6 +256,174 @@ def test_rebinding_cache_pool_drops_pool_derived_state():
     backend.end_indexer_forward()
     backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
     assert backend._decode_buffers is not old_buffers
+
+
+def _refresh_decode(backend, tables, actual, seq_lens):
+    backend.refresh_decode_metadata(
+        2,
+        actual,
+        torch.tensor([0, 1]),
+        torch.tensor(seq_lens),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    return backend.query_metadata(ForwardMode.DECODE)
+
+
+@pytest.mark.parametrize("rope", [False, True])
+def test_decode_swa_written_early_is_the_attention_write(monkeypatch, rope):
+    """write_decode_swa is forward_v41's own decode SWA write, issued earlier.
+
+    The cache bytes and the attention inputs match a plain forward_v41 bit
+    for bit, the write runs once, and forward_v41 skips it after an early one.
+    """
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    cache_bytes = backend.cache_pool.arena.buffer
+    writes = []
+
+    def scatter(values, cache, slots, positions):
+        writes.append((values, slots, positions))
+        live = slots >= 0
+        rows = slots[live].long()
+        # A deterministic stand-in for the quantizing writers.
+        cache[rows // 64, rows % 64, :16] = (
+            values[live, :16].float().mul(7).round().to(torch.int64) % 251
+        ).to(torch.uint8)
+
+    monkeypatch.setattr(
+        dsv41,
+        "cache_scatter",
+        lambda values, cache, slots, fmt: scatter(values, cache, slots, None),
+    )
+    monkeypatch.setattr(
+        dsv41,
+        "swa_rope_scatter",
+        lambda values, positions, rope_table, cache, slots, fmt, out, weight, eps: (
+            scatter(values, cache, slots, positions)
+        ),
+    )
+    attended = []
+
+    def fused_attention(q, cache, *args, out=None):
+        # Read the SWA field the way attention would: after the write.
+        attended.append((cache.clone(), args[0], args[1]))
+        return (q, q) if out is None else out
+
+    def attention(q, cache, *args, lse):
+        attended.append((cache.clone(), args[0], args[1]))
+        return q
+
+    monkeypatch.setattr(dsv41, "selected_attention_fp8", fused_attention)
+    monkeypatch.setattr(dsv41, "selected_attention", attention)
+    meta = _refresh_decode(backend, tables, 2, [9, 70])
+    n = meta.positions.numel()
+    torch.manual_seed(7)
+    q = torch.randn(n, 64, 512).to(torch.bfloat16)
+    swa = torch.randn(n, 512).to(torch.bfloat16)
+    rope_table = torch.zeros(256, 64) if rope else None
+    norm_weight = torch.ones(512, dtype=torch.bfloat16) if rope else None
+
+    def forward(early):
+        cache_bytes.zero_()
+        writes.clear()
+        attended.clear()
+        backend.begin_indexer_forward()
+        if early:
+            backend.write_decode_swa(
+                1,
+                swa,
+                meta.positions,
+                meta.request_indices,
+                ForwardMode.DECODE,
+                swa_rope_cache=rope_table,
+                swa_norm_weight=norm_weight,
+                swa_norm_eps=1e-6,
+            )
+            # Written now, before the attention call.
+            assert len(writes) == 1
+        backend.forward_v41(
+            q,
+            swa,
+            layer_id=1,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=ForwardMode.DECODE,
+            index_q=None,
+            index_weights=None,
+            attn_sink=torch.zeros(64),
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=rope_table,
+            swa_norm_weight=norm_weight,
+            swa_norm_eps=1e-6,
+            # Only the fused path takes the deferred-RoPE SWA rows.
+            fused_decode_groups=8 if rope else None,
+            key_rows=None,
+        )
+        backend.end_indexer_forward()
+        assert len(writes) == 1 and len(attended) == 1
+        assert not backend._prepared_swa_writes
+        return cache_bytes.clone(), list(writes[0]), attended[0]
+
+    plain_bytes, plain_write, plain_attended = forward(False)
+    early_bytes, early_write, early_attended = forward(True)
+    assert plain_bytes.any() and torch.equal(early_bytes, plain_bytes)
+    values, slots, positions = early_write
+    assert values is swa and slots is meta.swa_write_slots
+    assert positions is (meta.positions if rope else None)
+    assert plain_write[0] is swa and plain_write[1] is slots
+    for got, want in zip(early_attended, plain_attended, strict=True):
+        assert torch.equal(got, want)
+
+    common = dict(swa_rope_cache=rope_table, swa_norm_weight=norm_weight)
+    write = (1, swa, meta.positions, meta.request_indices, ForwardMode.DECODE)
+    with pytest.raises(ValueError, match="decode rows only"):
+        backend.write_decode_swa(
+            *write[:4], ForwardMode.EXTEND, **common, swa_norm_eps=1e-6
+        )
+    # Rows outside the refreshed decode window are left to forward_v41.
+    writes.clear()
+    assert not backend.write_decode_swa(
+        1,
+        swa,
+        meta.positions.clone(),
+        meta.request_indices,
+        ForwardMode.DECODE,
+        **common,
+        swa_norm_eps=1e-6,
+    )
+    assert not writes and not backend._prepared_swa_writes
+    assert backend.write_decode_swa(*write, **common, swa_norm_eps=1e-6)
+    with pytest.raises(RuntimeError, match="already wrote"):
+        backend.write_decode_swa(*write, **common, swa_norm_eps=1e-6)
+    # The attention must consume the rows it wrote.
+    with pytest.raises(RuntimeError, match="other SWA rows"):
+        backend.forward_v41(
+            q,
+            swa.clone(),
+            layer_id=1,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=ForwardMode.DECODE,
+            index_q=None,
+            index_weights=None,
+            attn_sink=torch.zeros(64),
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=rope_table,
+            swa_norm_weight=norm_weight,
+            swa_norm_eps=1e-6,
+            fused_decode_groups=8 if rope else None,
+            key_rows=None,
+        )
+    # A refresh drops a write no attention consumed.
+    backend.write_decode_swa(*write, **common, swa_norm_eps=1e-6)
+    assert backend._prepared_swa_writes
+    _refresh_decode(backend, tables, 2, [9, 70])
+    assert not backend._prepared_swa_writes
 
 
 def _tables(device):
@@ -710,7 +884,7 @@ def test_decoder_view_keeps_compute_rows_and_selects_only_valid_logits():
     ) == (view.metadata, view.spans)
 
 
-def _decode_compute(backend, inputs, bs):
+def _decode_compute(backend, inputs, bs, early_swa=False):
     backend.begin_indexer_stage()
     content, scores, q, swa, iq, iw, sink = inputs
     mode = ForwardMode.DECODE
@@ -735,6 +909,20 @@ def _decode_compute(backend, inputs, bs):
             query_q, query_swa = query_q[order], query_swa[order]
             query_iq, query_iw = query_iq[order], query_iw[order]
         source = layer in (2, 20, 24)
+        if early_swa:
+            # As an index-source layer writes its SWA rows inside its fork.
+            # From layer 24 the rows are reordered, not the refreshed window,
+            # so the write declines and forward_v41 writes them.
+            backend.write_decode_swa(
+                layer,
+                query_swa,
+                pos,
+                req,
+                mode,
+                swa_rope_cache=None,
+                swa_norm_weight=None,
+                swa_norm_eps=0.0,
+            )
         outputs.append(
             backend.forward_v41(
                 query_q,
@@ -751,6 +939,7 @@ def _decode_compute(backend, inputs, bs):
                 swa_rope_cache=None,
                 swa_norm_weight=None,
                 swa_norm_eps=0.0,
+                fused_decode_groups=None,
                 key_rows=None,
             )
         )
@@ -981,9 +1170,116 @@ def test_gpu_backend_decode_capture_replay_and_above_ladder(shared_pool, verify_
     torch.cuda.synchronize()
 
 
+def _seed_decode_history(backend, tables):
+    """Write a 12-token prefill history for the decode compute layers."""
+    meta = _extend(backend, tables, [12, 12], [0, 0], [0, 0], _final([12, 12], [0, 0]))
+    history = torch.randn(24, 512, device="cuda", dtype=torch.bfloat16)
+    for layer in (2, 3, 20, 24, 25):
+        dsv41.cache_scatter(
+            history,
+            backend.cache_pool.swa(layer),
+            meta.swa_write_slots,
+            backend.swa_format,
+        )
+    backend.write_global(
+        20,
+        history,
+        history[:, :128],
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        main_rope_cache=None,
+    )
+    pooled, pos, req = backend.compress(
+        2,
+        history.float(),
+        torch.randn(24, 512, device="cuda"),
+        ForwardMode.EXTEND,
+        norm_weight=None,
+        norm_eps=0.0,
+    )
+    backend.write_global(
+        2, pooled, pooled[:, :128], pos, req, ForwardMode.EXTEND, main_rope_cache=None
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gpu_early_swa_write_replays_like_the_attention_write():
+    """A captured decode whose layers write SWA rows before forward_v41
+    (write_decode_swa) replays bit for bit like eager forward_v41 writes."""
+    torch.manual_seed(44)
+    width = 3
+    backend = _verify_backend("cuda", 2, width)
+    backend.cache_pool.arena.buffer.zero_()
+    tables = _tables("cuda")
+    inputs = (
+        torch.randn(2 * width, 512, device="cuda"),
+        torch.randn(2 * width, 512, device="cuda"),
+        torch.randn(2 * width, 2, 512, device="cuda", dtype=torch.bfloat16),
+        torch.randn(2 * width, 512, device="cuda", dtype=torch.bfloat16),
+        torch.randn(2 * width, 2, 128, device="cuda", dtype=torch.bfloat16),
+        torch.rand(2 * width, 2, device="cuda", dtype=torch.bfloat16),
+        torch.zeros(2, device="cuda"),
+    )
+    _seed_decode_history(backend, tables)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            backend.init_forward_metadata_capture_cuda_graph(
+                2,
+                torch.zeros(2, device="cuda", dtype=torch.int64),
+                torch.ones(2, device="cuda", dtype=torch.int32),
+                ForwardMode.DECODE,
+                block_tables=tables,
+                num_tokens=2 * width,
+            )
+            _decode_compute(backend, inputs, 2 * width, early_swa=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = _decode_compute(backend, inputs, 2 * width, early_swa=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    arena = backend.cache_pool.arena.buffer
+    for step, (actual, lengths) in enumerate(((2, [8, 5]), (1, [10]), (2, [11, 6]))):
+        for tensor in inputs[:-1]:
+            tensor.normal_()
+        live_tables = {
+            gid: table.flip(0) if step % 2 else table for gid, table in tables.items()
+        }
+        refresh = dict(
+            forward_mode=ForwardMode.DECODE,
+            block_tables=live_tables,
+            num_extends=0,
+            num_tokens=2 * width,
+        )
+        requests = torch.arange(actual, device="cuda", dtype=torch.int64) + step * 7
+        lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+        before = arena.clone()
+        backend.refresh_decode_metadata(
+            2, actual, requests, lens, for_graph_replay=False, **refresh
+        )
+        expected = [t.clone() for t in _decode_compute(backend, inputs, 2 * width)]
+        expected_cache = arena.clone()
+        arena.copy_(before)
+        backend.refresh_decode_metadata(
+            2, actual, requests, lens, for_graph_replay=True, **refresh
+        )
+        graph.replay()
+        for got, want in zip(output, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        assert torch.equal(arena, expected_cache)
+    torch.cuda.synchronize()
+
+
 @pytest.mark.parametrize("verify_width", [1, 3, 6, 8])
 @pytest.mark.parametrize("overlap_depth", [0, 1])
-def test_packed_config_and_recipe_capacity(verify_width, overlap_depth):
+@pytest.mark.parametrize("batched_indexer", [False, True])
+def test_packed_config_and_recipe_capacity(
+    monkeypatch, verify_width, overlap_depth, batched_indexer
+):
+    monkeypatch.setattr(
+        dsv41, "prefill_indexer_batching_supported", lambda _: batched_indexer
+    )
     recipe = _recipe("cpu")
     hf = recipe.model_config.hf_config
     hf.candidate_topk_blocks, hf.candidate_block_size, hf.index_topk = 2, 8, 4
@@ -1051,11 +1347,13 @@ def test_packed_config_and_recipe_capacity(verify_width, overlap_depth):
         + queries * 512 * 4
         + 2 * queries * 64 * 512 * 2
         + queries * 2 * 512 * 2
-        + (config.context_len + queries + config.max_bs * 128) * 512 * 2
+        # Batched prefill KV workspace: four worst-case ratio-1 requests.
+        + 4 * (config.context_len + 128 + queries) * 512 * 2
         + queries * (512 * 2 + (128 + 512) * 4)
         + queries * 32 * (128 * 2 + 68)
         + queries * 24 * (512 + 128) * 12
-        + 576 * 68
+        # One packed index history per request in a batched prefill call.
+        + (config.max_bs if batched_indexer else 1) * 576 * 68
     )
     with pytest.raises(NotImplementedError, match="target attention"):
         DeepseekV41Config.generate(args, model, True)
@@ -1088,6 +1386,7 @@ def test_workspace_reserves_full_paged_decode_scores(chunk, overlap_depth):
         config,
         context_len=context,
         max_bs=max_bs,
+        max_resident_requests=max_bs,
         speculative_num_draft_tokens=verify_width,
         components=(replace(spec, max_query_tokens=max(chunk, max_bs * verify_width)),),
     )
@@ -1104,7 +1403,9 @@ def test_workspace_reserves_full_paged_decode_scores(chunk, overlap_depth):
 def test_workspace_reserves_windowless_paged_prefill_scores():
     recipe = _recipe("cpu")
     context = 1 << 20
-    config = replace(recipe.attn_config, context_len=context, max_bs=1)
+    config = replace(
+        recipe.attn_config, context_len=context, max_bs=1, max_resident_requests=1
+    )
     spec = config.component(DeepseekV41Config)
 
     def workspace(queries):
@@ -1295,14 +1596,13 @@ def test_recipe_exact_geometry_capacity_and_dispatch():
         <= recipe.cache_budget_bytes
     )
     from tokenspeed.runtime.configs.model_config import AttentionArch
-    from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import _RECIPES
     from tokenspeed.runtime.layers.attention.registry import (
         _create_attn_backend,
         _resolve_attn_side,
         _resolve_cache_family,
     )
 
-    assert _RECIPES["deepseek_v41"] is DeepseekV41Recipe
+    assert isinstance(recipe, DeepseekV41Recipe)
     assert isinstance(
         _create_attn_backend(AttentionArch.MLA, recipe.attn_config),
         DeepseekV41AttentionBackend,
@@ -1377,24 +1677,707 @@ def test_owner_topology_and_reject_invalid_recipes():
 def test_pool_strides_owner_fences_and_no_redundant_fields():
     backend = _backend("cpu", 2)
     pool = backend.cache_pool
-    tracker = Mock()
-    pool.layerwise_load_tracker = tracker
-    for view, shape, stride, owner in (
-        (pool.swa(7), (64, 528), 1_382_400, 7),
-        (pool.global_kv(8), (64, 288), 69_120, 8),
-        (pool.index_k(20), (64, 68), 23_040, 20),
-        (pool.compressor_tail(14), (2, 2, 512), 25_600, 14),
+    waited: list[int] = []
+
+    class _Tracker:
+        """Records the layer index each cache-pool accessor waits on."""
+
+        def wait_for_layer(self, layer_index: int) -> None:
+            waited.append(layer_index)
+
+    pool.layerwise_load_tracker = _Tracker()
+    for get_view, shape, stride, owner in (
+        (lambda: pool.swa(7), (64, 528), 1_382_400, 7),
+        (lambda: pool.global_kv(8), (64, 288), 69_120, 8),
+        (lambda: pool.index_k(20), (64, 68), 23_040, 20),
+        (lambda: pool.compressor_tail(14), (2, 2, 512), 25_600, 14),
     ):
+        view = get_view()
         assert tuple(view.shape[1:]) == shape
         assert view.stride(0) * view.element_size() == stride
         assert (
             view.untyped_storage().data_ptr()
             == pool.arena.buffer.untyped_storage().data_ptr()
         )
-        tracker.wait_for_layer.assert_any_call(owner)
+        assert waited[-1] == owner
+    assert waited == [7, 8, 20, 14]
+    waited.clear()
+    pool.get_key_buffer(3)
+    pool.get_value_buffer(5)
+    pool.get_kv_buffer(9)
+    assert waited == [3, 5, 9]
     with pytest.raises(ValueError, match="not planned"):
         pool.global_kv(24)
     assert pool.history_group_by_layer() == {layer: SWA for layer in range(40)}
+
+    dspark_pool = _pool(_dspark_recipe("cpu"), "cpu")
+    dspark_waited: list[int] = []
+
+    class _DsparkTracker:
+        """Records the layer index each DSpark accessor waits on."""
+
+        def wait_for_layer(self, layer_index: int) -> None:
+            dspark_waited.append(layer_index)
+
+    dspark_pool.layerwise_load_tracker = _DsparkTracker()
+    dspark_pool.dspark_kv(0)
+    dspark_pool.dspark_kv(2)
+    assert dspark_waited == [39, 39]
+
+
+class _UndeclaredV41Pool(DeepseekV41CachePool):
+    """Subclass omitting ``layer_accesses_wait_for_load``."""
+
+
+class _GlobalWriteInnerModel(torch.nn.Module):
+    """Minimal inner model executing a global KV write inside graph capture."""
+
+    def __init__(self, device: str) -> None:
+        super().__init__()
+        self.embed_tokens = torch.nn.Embedding(2, 4, device=device)
+        self.write_step: Callable[[], None] | None = None
+
+    def forward(self, input_ids, positions, ctx, *, input_embeds=None):
+        """Run the configured KV write step and return scaled embeddings."""
+        if input_embeds is None:
+            input_embeds = self.embed_tokens(input_ids)
+        if self.write_step is not None:
+            self.write_step()
+        return input_embeds * 2, None
+
+
+class _PassThroughLogits(torch.nn.Module):
+    """Logits processor returning hidden states unchanged for replay checks."""
+
+    def forward(self, input_ids, hidden, lm_head, metadata, aux):
+        """Return the replayed hidden states unchanged as the logits."""
+        return hidden
+
+
+@dataclass
+class _ReplayModelConfig:
+    """Minimal model config fields read by PrefillGraph.__init__."""
+
+    requires_request_token_history: bool = False
+    is_multimodal_active: bool = False
+
+
+@dataclass
+class _ReplayModelRunner:
+    """Minimal model runner collaborator passed to PrefillGraph.__init__."""
+
+    model: torch.nn.Module
+    model_config: _ReplayModelConfig
+    is_generation: bool = True
+    is_multimodal: bool = False
+
+
+@dataclass
+class _ReplayDeviceExecutor:
+    """Executor collaborator exposing streams and pool to DeviceHandle."""
+
+    device: str
+    device_module: Any
+    default_stream: Any
+    execution_stream: Any
+    token_to_kv_pool: DeepseekV41CachePool
+    draft_token_to_kv_pool: Any
+    _cache_runtime_contract: Any
+    _cache_kvp_rank: int
+    drafter: Any
+
+    def complete_pending_drafting(self) -> None:
+        """No-op settle hook called by DeviceHandle.execute."""
+
+
+class _V41ReplayHarness(NamedTuple):
+    """CUDA backend, executor, handle, context, and PrefillGraph for replay."""
+
+    backend: DeepseekV41AttentionBackend
+    pool: DeepseekV41CachePool
+    executor: Any
+    handle: Any
+    r1_group: int
+    ctx: Any
+    owner: Any
+    inner_model: _GlobalWriteInnerModel
+
+
+class _StagedGlobalPage(NamedTuple):
+    """Staged Host-L2 global page fields and expected hit/tail tensors."""
+
+    raw_global: torch.Tensor
+    raw_index: torch.Tensor
+    new_main: torch.Tensor
+    new_index: torch.Tensor
+    expected_hit_main: torch.Tensor
+    expected_hit_index: torch.Tensor
+    expected_tail_main: torch.Tensor
+    expected_tail_index: torch.Tensor
+
+
+class _ScheduledReplayOps(NamedTuple):
+    """Real scheduler WriteBackOp and LoadBackOp instances for replay tests."""
+
+    write_back: Any
+    warmup_load: Any
+    replay_load: Any
+    src_page: int
+    dst_page: int
+
+
+def _advance_scheduler_plan(ts, scheduler, plan) -> None:
+    """Finish every forward and acknowledge every cache op emitted in plan."""
+    events = ts.ExecutionEvent()
+    count = 0
+    for forward in plan.forward:
+        for req_id in forward.request_ids:
+            ext = ts.ForwardEvent.ExtendResult()
+            ext.request_id = req_id
+            ext.tokens = [9001]
+            events.add_event(ext)
+            fin = ts.ForwardEvent.Finish()
+            fin.request_id = req_id
+            events.add_event(fin)
+            count += 2
+    for op in plan.cache:
+        if isinstance(op, ts.Cache.WriteBackOp):
+            for op_id in op.op_ids:
+                done = ts.Cache.WriteBackDoneEvent()
+                done.op_id = op_id
+                events.add_event(done)
+                count += 1
+        elif isinstance(op, ts.Cache.LoadBackOp):
+            for op_id in op.op_ids:
+                done = ts.Cache.LoadBackDoneEvent()
+                done.op_id = op_id
+                events.add_event(done)
+                count += 1
+    if count:
+        scheduler.advance(events)
+
+
+def _build_v41_scheduler_cache_ops(
+    ts, pool: DeepseekV41CachePool, executor, r1_group: int
+) -> _ScheduledReplayOps:
+    """Emit real scheduler WriteBackOp and LoadBackOp batches for the pool."""
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
+        cache_group_config,
+    )
+
+    arena = pool.arena
+    contract = arena.runtime_contract
+    cfg = ts.SchedulerConfig()
+    cfg.num_device_pages = contract.num_lcm_blocks + 1
+    cfg.num_host_pages = executor.num_host_pages
+    cfg.num_snapshot_pages = 1
+    cfg.disable_l2_cache = False
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.enable_l3_storage = False
+    cfg.max_scheduled_tokens = 2048
+    cfg.max_batch_size = 2
+    cfg.max_resident_requests = 2
+    cfg.prefix_granularity = arena.prefix_granularity
+    cfg.decode_input_tokens = 1
+    cfg.overlap_schedule_depth = 0
+    cfg.role = ts.SchedulerConfig.Role.Fused
+    cfg.disable_prefix_cache = False
+    cfg.cache_groups = [
+        cache_group_config(
+            spec,
+            total_pages=contract.group_page_counts[spec.group_id],
+            cache_blocks_per_lcm_block=contract.virtual_packing[spec.group_id],
+        )
+        for spec in arena.cache_group_specs
+    ]
+    cfg.host_group_packing = list(executor.host_group_packing)
+    scheduler = ts.Scheduler(cfg)
+
+    prefix = list(range(10, 10 + arena.prefix_granularity))
+    req = ts.RequestSpec()
+    req.request_id = "seed"
+    req.tokens = prefix
+    scheduler.submit_requests([req])
+    _advance_scheduler_plan(ts, scheduler, scheduler.next_execution_plan())
+    wb_plan = scheduler.next_execution_plan()
+    write_back = next(
+        op for op in wb_plan.cache if isinstance(op, ts.Cache.WriteBackOp)
+    )
+    _advance_scheduler_plan(ts, scheduler, wb_plan)
+
+    assert scheduler.clear_l1_cache()
+    warm_req = ts.RequestSpec()
+    warm_req.request_id = "warm"
+    warm_req.tokens = prefix + list(range(5000, 5032))
+    scheduler.submit_requests([warm_req])
+    warm_plan = scheduler.next_execution_plan()
+    warmup_load = next(
+        op for op in warm_plan.cache if isinstance(op, ts.Cache.LoadBackOp)
+    )
+    _advance_scheduler_plan(ts, scheduler, warm_plan)
+    _advance_scheduler_plan(ts, scheduler, scheduler.next_execution_plan())
+
+    assert scheduler.clear_l1_cache()
+    replay_req = ts.RequestSpec()
+    replay_req.request_id = "replay"
+    replay_req.tokens = prefix + list(range(6000, 6032))
+    scheduler.submit_requests([replay_req])
+    replay_plan = scheduler.next_execution_plan()
+    replay_load = next(
+        op for op in replay_plan.cache if isinstance(op, ts.Cache.LoadBackOp)
+    )
+
+    src_page, host_page = next(
+        (int(src), int(dst))
+        for gid, src, dst in zip(
+            write_back.group_ids[0],
+            write_back.src_pages[0],
+            write_back.dst_pages[0],
+            strict=True,
+        )
+        if gid == r1_group
+    )
+    dst_page = next(
+        int(dst)
+        for gid, src, dst in zip(
+            replay_load.group_ids[0],
+            replay_load.src_pages[0],
+            replay_load.dst_pages[0],
+            strict=True,
+        )
+        if gid == r1_group and int(src) == host_page
+    )
+    return _ScheduledReplayOps(
+        write_back=write_back,
+        warmup_load=warmup_load,
+        replay_load=replay_load,
+        src_page=src_page,
+        dst_page=dst_page,
+    )
+
+
+def _build_replay_causal_lm(
+    device: str,
+) -> tuple[torch.nn.Module, _GlobalWriteInnerModel]:
+    """Construct a real BaseCausalLM wrapper around _GlobalWriteInnerModel."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    inner = _GlobalWriteInnerModel(device)
+
+    class _ReplayCausalLM(BaseCausalLM):
+        """BaseCausalLM test wrapper binding the local inner model."""
+
+        def resolve_model(self, config, mapping, quant_config, prefix):
+            """Return the global-write inner model under test."""
+            return inner
+
+        def resolve_lm_head(self, config, quant_config, prefix):
+            """Return an identity LM head so outputs stay hidden states."""
+            return torch.nn.Identity()
+
+        def resolve_logits_processor(self, config):
+            """Return the pass-through logits processor for replay checks."""
+            return _PassThroughLogits()
+
+    return _ReplayCausalLM(PretrainedConfig(), Mapping(rank=0, world_size=1)), inner
+
+
+def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarness:
+    """Build CUDA backend, HostCacheExecutor, DeviceHandle, and PrefillGraph."""
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+    from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    backend = _backend("cuda", 2)
+    pool = backend.cache_pool
+    if not declared:
+        pool = _UndeclaredV41Pool(
+            pool.arena,
+            layer_num=pool.layer_num,
+            rank=pool.rank,
+            field_layer_offset=pool.field_layer_range.start,
+        )
+        backend.set_cache_pool(pool)
+        backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
+    executor = HostCacheExecutor(
+        pool,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
+        draft_pool=None,
+        l2_tier=True,
+        host_ratio=1.0,
+        host_size_gb=0,
+        snapshot_pool=RetractionPoolRequest(
+            host_gb=0.0,
+            ratio=0.0,
+            max_retracted_requests=0,
+            tail_lcm_blocks_per_request=0,
+        ),
+        slot_state_exporters=None,
+        io_backend="kernel",
+        attn_tp_rank=0,
+        kvp_rank=0,
+        nprocs_per_node=1,
+        world_cpu_group=None,
+        block_alignment=1,
+    )
+    device_executor = _ReplayDeviceExecutor(
+        device="cuda",
+        device_module=torch.cuda,
+        default_stream=torch.cuda.default_stream(),
+        execution_stream=torch.cuda.Stream(),
+        token_to_kv_pool=pool,
+        draft_token_to_kv_pool=None,
+        _cache_runtime_contract=pool.arena.runtime_contract,
+        _cache_kvp_rank=0,
+        drafter=None,
+    )
+    handle = DeviceHandle(
+        device_executor,
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
+    handle.bind_forward_thread()
+
+    groups = [group.group_id for group in executor.layout.groups]
+    r1_group = groups.index(R1)
+    text_model, inner_model = _build_replay_causal_lm("cuda")
+    config = ModelExecutorConfig(
+        max_req_pool_size=2,
+        output_length=1,
+        enforce_eager=False,
+        acl_graph_memory_policy="discard",
+        enable_dp_local_cuda_graph=False,
+        prefix_granularity=pool.arena.prefix_granularity,
+        max_num_seqs=1,
+        chunked_prefill_size=bucket,
+        vocab_size=2,
+        input_vocab_size=2,
+        context_len=backend.context_len,
+        physical_context_len=backend.context_len,
+        device="cuda",
+        gpu_id=torch.cuda.current_device(),
+        global_rank=0,
+        cudagraph_capture_sizes=[1],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=1,
+        model_is_mrope=False,
+        autotune_cache_key=None,
+        prefill_only=False,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
+        input_logprob_chunk_tokens=bucket,
+        enable_speculative_sampling=False,
+        query_shard_size=1,
+        query_shard_rank=0,
+        enable_memory_saver=False,
+        disable_prefill_graph=False,
+        prefill_graph_max_tokens=bucket,
+        prefill_graph_capture_sizes=[bucket],
+        disable_autotune=True,
+    )
+    input_buffers = InputBuffers(1, bucket, 2, device="cuda")
+    owner = PrefillGraph(
+        _ReplayModelRunner(model=text_model, model_config=_ReplayModelConfig()),
+        backend,
+        pool,
+        input_buffers,
+        config,
+        TorchMemorySaverAdapter.create(enable=False, device="cpu"),
+        num_warmup=1,
+    )
+    ctx = ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=1,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+        input_num_tokens=bucket,
+        forward_mode=ForwardMode.EXTEND,
+    )
+    return _V41ReplayHarness(
+        backend=backend,
+        pool=pool,
+        executor=executor,
+        handle=handle,
+        r1_group=r1_group,
+        ctx=ctx,
+        owner=owner,
+        inner_model=inner_model,
+    )
+
+
+def _stage_host_global_page_and_tail(
+    harness, ts, ops: _ScheduledReplayOps, *, owner_layer: int, hit: int
+):
+    """Warm layer waiters, write source page to L2, and build expected data."""
+    backend = harness.backend
+    pool = harness.pool
+    handle = harness.handle
+
+    # Warm the transfer table and waiter kernels for every layer (both
+    # owner_layer and the whole-load fallback layer_num - 1) before holding
+    # back the load stream below.
+    handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.warmup_load])
+    for layer_id in range(pool.layer_num):
+        pool.layerwise_load_tracker.wait_for_layer(layer_id)
+
+    torch.manual_seed(37)
+    src_slots = torch.arange(
+        ops.src_page * 64, (ops.src_page + 1) * 64, dtype=torch.int32, device="cuda"
+    )
+    raw_global = pool.arena.field(f"layer.{owner_layer}.global_kv")
+    raw_index = pool.arena.field(f"layer.{owner_layer}.index_k")
+
+    new_main = torch.randn(hit, 512, dtype=torch.bfloat16, device="cuda") + 2.0
+    new_index = torch.randn(hit, 128, dtype=torch.bfloat16, device="cuda") - 2.0
+    dsv41.cache_scatter(new_main, raw_global, src_slots[:hit], backend.global_format)
+    dsv41.cache_scatter(new_index, raw_index, src_slots[:hit], backend.index_format)
+    expected_tail_main = dsv41.cache_gather(
+        raw_global, src_slots[:hit], backend.global_format, None
+    )
+    expected_tail_index = dsv41.cache_gather(
+        raw_index, src_slots[:hit], backend.index_format, None
+    )
+
+    host_main_in = torch.randn(64, 512, dtype=torch.bfloat16, device="cuda")
+    host_index_in = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda")
+    dsv41.cache_scatter(host_main_in, raw_global, src_slots, backend.global_format)
+    dsv41.cache_scatter(host_index_in, raw_index, src_slots, backend.index_format)
+    expected_hit_main = dsv41.cache_gather(
+        raw_global, src_slots[:hit], backend.global_format, None
+    )
+    expected_hit_index = dsv41.cache_gather(
+        raw_index, src_slots[:hit], backend.index_format, None
+    )
+    torch.cuda.synchronize()
+
+    handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.write_back])
+    torch.cuda.synchronize()
+    expected_acks = sorted(
+        int(op_id) for op_id in (*ops.warmup_load.op_ids, *ops.write_back.op_ids)
+    )
+    assert sorted(int(ack.op_id) for ack in handle.poll_cache_results()) == (
+        expected_acks
+    )
+    return _StagedGlobalPage(
+        raw_global=raw_global,
+        raw_index=raw_index,
+        new_main=new_main,
+        new_index=new_index,
+        expected_hit_main=expected_hit_main,
+        expected_hit_index=expected_hit_index,
+        expected_tail_main=expected_tail_main,
+        expected_tail_index=expected_tail_index,
+    )
+
+
+def _assert_global_page_contents(
+    backend, staged, *, page: int, hit: int, tail_slots: torch.Tensor
+) -> None:
+    """Assert hit prefix rows and replayed tail rows both survived Host H2D."""
+    hit_slots = torch.arange(
+        page * 64, page * 64 + hit, dtype=torch.int32, device="cuda"
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_global, hit_slots, backend.global_format, None),
+        staged.expected_hit_main,
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_global, tail_slots, backend.global_format, None),
+        staged.expected_tail_main,
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_index, hit_slots, backend.index_format, None),
+        staged.expected_hit_index,
+    )
+    assert torch.equal(
+        dsv41.cache_gather(staged.raw_index, tail_slots, backend.index_format, None),
+        staged.expected_tail_index,
+    )
+
+
+def _assert_replay_wait_scope(
+    harness: _V41ReplayHarness,
+    replay_ids: torch.Tensor,
+    expected_result: torch.Tensor,
+    *,
+    bucket: int,
+    per_layer: bool,
+) -> None:
+    """Distinguish per-layer from whole-load replay waits via stream progress.
+
+    Releases every layer before the last immediately while holding back the
+    unrelated final layer on the load stream. A per-layer wait completes replay
+    before the final layer finishes; a whole-load wait stalls until it does.
+    """
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
+
+    tracker = harness.pool.layerwise_load_tracker
+    load = tracker.begin_load()
+    events = tracker.event_sets[load]
+    events.layer_ready_flags = None
+    events.wait_layer_ready = None
+    events.layer_done_events = [
+        torch.cuda.Event() for _ in range(harness.pool.layer_num)
+    ]
+    load_stream = harness.executor.load_stream
+    replay_stream = torch.cuda.Stream()
+    load_stream.wait_stream(torch.cuda.current_stream())
+    replay_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(load_stream):
+        for layer in range(harness.pool.layer_num):
+            if layer == harness.pool.layer_num - 1:
+                torch.cuda._sleep(400_000_000)
+            events.layer_done_events[layer].record()
+    late_done = events.layer_done_events[-1]
+    tracker.set_consumers(load)
+    replay_done = torch.cuda.Event()
+    with torch.cuda.stream(replay_stream), maybe_inference_mode():
+        result = harness.owner.replay(
+            harness.ctx,
+            replay_ids,
+            buckets=(bucket, None),
+        )
+        replay_done.record(replay_stream)
+    replay_done.synchronize()
+    if per_layer:
+        assert not late_done.query()
+    else:
+        assert late_done.query()
+    torch.cuda.synchronize()
+    assert torch.equal(result, expected_result)
+
+
+@pytest.mark.parametrize(
+    ("tracker_at_capture", "declared"), [(True, True), (False, True), (True, False)]
+)
+def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
+    tracker_at_capture, declared
+):
+    """Replay waits for a delayed Host load before writing a global page.
+
+    A Host tail hit loads the global R1 block into page 2 while a captured
+    prefill segment writes new rows into its upper half via ``write_global``.
+    With the H2D held back on the load stream, the replay must wait before the
+    segment (using a per-layer wait when declared and captured with the
+    tracker, or a whole-load wait otherwise) so the late H2D never overwrites
+    the written rows.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    ts = pytest.importorskip("tokenspeed_engine.scheduler")
+
+    from tokenspeed.runtime.execution.memory_delta import (
+        NULL_MEMORY_DELTA_OBSERVER,
+    )
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
+
+    owner_layer = 20
+    hit, bucket = 32, 32
+    harness = _build_v41_replay_harness(declared=declared, bucket=bucket)
+    backend = harness.backend
+    pool = harness.pool
+    handle = harness.handle
+    owner = harness.owner
+
+    try:
+        ops = _build_v41_scheduler_cache_ops(
+            ts, pool, harness.executor, harness.r1_group
+        )
+        page = ops.dst_page
+        staged = _stage_host_global_page_and_tail(
+            harness, ts, ops, owner_layer=owner_layer, hit=hit
+        )
+        tables = _tables("cuda")
+        tables[R1][0, 0] = page
+        meta = _extend(backend, tables, [hit], [hit], [0], [64])
+        tail_slots = backend.cache_slots(
+            R1, meta.positions, meta.request_indices, ForwardMode.EXTEND
+        )
+
+        def write_step() -> None:
+            if declared:
+                backend.write_global_slots(
+                    owner_layer,
+                    staged.new_main,
+                    staged.new_index,
+                    meta.positions,
+                    tail_slots,
+                    main_rope_cache=None,
+                )
+            else:
+                # Bypass the fence, as an undeclared pool accessor may.
+                dsv41.cache_scatter(
+                    staged.new_main,
+                    staged.raw_global,
+                    tail_slots,
+                    backend.global_format,
+                )
+                dsv41.cache_scatter(
+                    staged.new_index,
+                    staged.raw_index,
+                    tail_slots,
+                    backend.index_format,
+                )
+
+        harness.inner_model.write_step = write_step
+        with patch.object(
+            pool,
+            "layerwise_load_tracker",
+            pool.layerwise_load_tracker if tracker_at_capture else None,
+        ):
+            owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+
+        pool.arena.zero_blocks({R1: np.asarray([page])})
+        with torch.cuda.stream(harness.executor.load_stream):
+            torch.cuda._sleep(200_000_000)
+        handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
+        replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
+        expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
+        with maybe_inference_mode():
+            result = owner.replay(
+                harness.ctx,
+                replay_ids,
+                buckets=(bucket, None),
+            )
+
+        assert not harness.executor.load_stream.query()
+        torch.cuda.synchronize()
+        assert [int(ack.op_id) for ack in handle.poll_cache_results()] == [
+            int(op_id) for op_id in ops.replay_load.op_ids
+        ]
+        assert torch.equal(result, expected_result)
+        _assert_global_page_contents(
+            backend, staged, page=page, hit=hit, tail_slots=tail_slots
+        )
+        _assert_replay_wait_scope(
+            harness,
+            replay_ids,
+            expected_result,
+            bucket=bucket,
+            per_layer=tracker_at_capture and declared,
+        )
+        assert pool.layerwise_load_tracker.consumer_indices
+        handle.execute(ts.ExecutionPlan(), None, cache_ops=[])
+        assert pool.layerwise_load_tracker.consumer_indices == ()
+    finally:
+        owner.release_graphs()
+        handle.shutdown_cache()
 
 
 def test_refresh_pointer_stability_padding_and_mapping():
@@ -1663,6 +2646,7 @@ def test_gpu_quantized_joint_attention_and_reindex_reuse():
         swa_rope_cache=None,
         swa_norm_weight=None,
         swa_norm_eps=0.0,
+        fused_decode_groups=None,
         key_rows=None,
     )
     record = backend.sparse_topk.prefill
@@ -1726,6 +2710,166 @@ def test_gpu_quantized_joint_attention_and_reindex_reuse():
         for_graph_replay=False,
     )
     assert backend.sparse_topk.prefill is None and backend.sparse_topk.decode is None
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_batched_prefill_attention_matches_per_request_batches(monkeypatch):
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    backend = _backend("cuda", 2)
+    tables = _tables("cuda")
+    meta = _extend(backend, tables, [17, 3], [0, 0], [0, 0], _final([17, 3], [0, 0]))
+    torch.manual_seed(13)
+    n = meta.positions.numel()
+    for owner in (2, 20):
+        main = torch.randn(n, 512, device="cuda", dtype=torch.bfloat16)
+        backend.write_global(
+            owner,
+            main,
+            torch.randn(n, 128, device="cuda", dtype=torch.bfloat16),
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            main_rope_cache=None,
+        )
+    iq = torch.randn(n, 2, 128, device="cuda", dtype=torch.bfloat16)
+    iw = torch.rand(n, 2, device="cuda", dtype=torch.bfloat16)
+    sink = torch.tensor([0.3, -0.7], device="cuda", dtype=torch.float32)
+    # Layer 21 reads a reordered row subset of layer 20's selection.
+    pick = torch.tensor([18, 16, 4], device="cuda")
+    layers = ((0, None), (20, None), (21, pick))
+    q = {
+        i: torch.randn(n, 2, 512, device="cuda", dtype=torch.bfloat16)
+        for i, _ in layers
+    }
+    swa = {
+        i: torch.randn(n, 512, device="cuda", dtype=torch.bfloat16) for i, _ in layers
+    }
+    calls = []
+    real = dsv41.selected_attention
+
+    def counting(*args, **kwargs):
+        calls.append(args[0].shape[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dsv41, "selected_attention", counting)
+
+    def run(rows_budget):
+        backend._prefill_kv_rows = rows_budget
+        backend._prefill_layouts.clear()
+        calls.clear()
+        outs = []
+        for layer, rows in layers:
+            rows = slice(None) if rows is None else rows
+            outs.append(
+                backend.forward_v41(
+                    q[layer][rows],
+                    swa[layer][rows],
+                    layer_id=layer,
+                    positions=meta.positions[rows],
+                    request_indices=meta.request_indices[rows],
+                    forward_mode=ForwardMode.EXTEND,
+                    index_q=iq if layer == 20 else None,
+                    index_weights=iw if layer == 20 else None,
+                    attn_sink=sink,
+                    softmax_scale=512**-0.5,
+                    index_process_group=None,
+                    swa_rope_cache=None,
+                    swa_norm_weight=None,
+                    swa_norm_eps=0.0,
+                    fused_decode_groups=None,
+                    key_rows=None,
+                )
+            )
+        return outs, list(calls)
+
+    # Layer 0 (SWA only) needs 17 + 3 rows. Layer 20: request 0 needs 17
+    # history + 17 SWA rows, request 1 needs 3 + 3. Layer 21's subset holds
+    # request 1 (row 18: 2 history + 2 SWA) then request 0 (rows 16 and 4:
+    # 17 history + 15 old + 2 step SWA). 34 rows split layers 20 and 21 per
+    # request; 40 rows run every layer as one batch.
+    separate, separate_calls = run(34)
+    together, together_calls = run(40)
+    assert separate_calls == [20, 17, 3, 1, 2]
+    assert together_calls == [20, 20, 3]
+    for got, want in zip(together, separate, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_batched_prefill_reuses_owner_history_until_global_write():
+    backend = _backend("cuda", 2)
+    tables = _tables("cuda")
+    meta = _extend(backend, tables, [17, 3], [0, 0], [0, 0], _final([17, 3], [0, 0]))
+    torch.manual_seed(17)
+    n = meta.positions.numel()
+
+    def write(seed):
+        torch.manual_seed(seed)
+        main = torch.randn(n, 512, device="cuda", dtype=torch.bfloat16)
+        backend.write_global(
+            20,
+            main,
+            torch.randn(n, 128, device="cuda", dtype=torch.bfloat16),
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            main_rope_cache=None,
+        )
+
+    iq = torch.randn(n, 2, 128, device="cuda", dtype=torch.bfloat16)
+    iw = torch.rand(n, 2, device="cuda", dtype=torch.bfloat16)
+    sink = torch.tensor([0.3, -0.7], device="cuda", dtype=torch.float32)
+    q = {
+        i: torch.randn(n, 2, 512, device="cuda", dtype=torch.bfloat16) for i in (20, 21)
+    }
+    swa = {
+        i: torch.randn(n, 512, device="cuda", dtype=torch.bfloat16) for i in (20, 21)
+    }
+
+    def run(layer):
+        return backend.forward_v41(
+            q[layer],
+            swa[layer],
+            layer_id=layer,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=ForwardMode.EXTEND,
+            index_q=iq if layer == 20 else None,
+            index_weights=iw if layer == 20 else None,
+            attn_sink=sink,
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=None,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            fused_decode_groups=None,
+            key_rows=None,
+        )
+
+    write(1)
+    run(20)
+    reused = run(21)
+    # Layer 21 reads layer 20's history from the workspace, not the cache:
+    # clobbering the cache behind the backend's back leaves it unchanged,
+    # while a forced gather sees the clobbered rows.
+    saved = backend.cache_pool.global_kv(20).clone()
+    backend.cache_pool.global_kv(20).zero_()
+    torch.testing.assert_close(run(21), reused, rtol=0, atol=0)
+    backend._prefill_kv_batch = None
+    assert not torch.equal(run(21), reused)
+    backend.cache_pool.global_kv(20).copy_(saved)
+    backend._prefill_kv_batch = None
+    torch.testing.assert_close(run(21), reused, rtol=0, atol=0)
+    # A global write makes the held history stale: the next layer gathers
+    # the new rows, matching a forced gather.
+    write(2)
+    rewritten = run(21)
+    backend._prefill_kv_batch = None
+    torch.testing.assert_close(run(21), rewritten, rtol=0, atol=0)
+    assert not torch.equal(rewritten, reused)
     torch.cuda.synchronize()
 
 
@@ -1839,6 +2983,7 @@ def test_gpu_ratio2_prefill_to_decode_including_empty_compressor_step():
             swa_rope_cache=None,
             swa_norm_weight=None,
             swa_norm_eps=0.0,
+            fused_decode_groups=None,
             key_rows=None,
         )
 
@@ -1874,6 +3019,7 @@ def test_deferred_swa_norm_without_rope_cache_is_refused():
             swa_rope_cache=None,
             swa_norm_weight=torch.ones(512, dtype=torch.bfloat16),
             swa_norm_eps=1e-6,
+            fused_decode_groups=None,
             key_rows=None,
         )
 
@@ -1902,6 +3048,7 @@ def test_gpu_swa_prefill_cross_chunk_matches_full_and_null_is_untouched():
         swa_rope_cache=None,
         swa_norm_weight=None,
         swa_norm_eps=0.0,
+        fused_decode_groups=None,
         key_rows=None,
     )
     backend.cache_pool.arena.buffer.zero_()
@@ -1926,6 +3073,7 @@ def test_gpu_swa_prefill_cross_chunk_matches_full_and_null_is_untouched():
                 swa_rope_cache=None,
                 swa_norm_weight=None,
                 swa_norm_eps=0.0,
+                fused_decode_groups=None,
                 key_rows=None,
             )
         )
@@ -1935,43 +3083,56 @@ def test_gpu_swa_prefill_cross_chunk_matches_full_and_null_is_untouched():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_gpu_mixed_swa_matches_separate_extend_and_decode():
-    """A mixed batch attends and writes exactly as its extend and decode
-    halves run as separate forwards."""
-    backend = _backend("cuda", 2)
-    backend.init_cuda_graph_state(2, max_tokens_per_req=1, overlap_schedule_depth=1)
-    tables = _tables("cuda")
+@pytest.mark.parametrize("canonical", [False, True])
+def test_gpu_mixed_swa_matches_separate_extend_and_decode(canonical):
+    _check_mixed_swa_matches_separate(
+        _backend("cuda", 2), _tables("cuda"), layer=0, rope=None, canonical=canonical
+    )
+
+
+def _check_mixed_swa_matches_separate(backend, tables, *, layer, rope, canonical):
+    """Compare mixed attention and cache writes with separate extend and decode."""
+    heads = backend.spec.num_attention_heads
     torch.manual_seed(9)
-    sink = torch.zeros(2, device="cuda", dtype=torch.float32)
+    sink = torch.zeros(heads, device="cuda", dtype=torch.float32)
 
     def attend(q, swa, meta, mode):
         return backend.forward_v41(
             q,
             swa,
-            layer_id=0,
-            positions=meta.positions,
-            request_indices=meta.request_indices,
+            layer_id=layer,
+            positions=(
+                meta.positions.clone()
+                if mode.is_mixed() and not canonical
+                else meta.positions
+            ),
+            request_indices=(
+                meta.request_indices.clone()
+                if mode.is_mixed() and not canonical
+                else meta.request_indices
+            ),
             forward_mode=mode,
             index_q=None,
             index_weights=None,
             attn_sink=sink,
             softmax_scale=512**-0.5,
             index_process_group=None,
-            swa_rope_cache=None,
+            swa_rope_cache=rope,
             swa_norm_weight=None,
             swa_norm_eps=0.0,
+            fused_decode_groups=heads // 8 if rope is not None else None,
             key_rows=None,
         )
 
     # Request 0 has two prompt rows cached; request 1 a 129-row history.
     meta = _extend(backend, tables, [2, 129], [0, 0], [0, 0], [5, 200])
     attend(
-        torch.randn(131, 2, 512, device="cuda", dtype=torch.bfloat16),
+        torch.randn(131, heads, 512, device="cuda", dtype=torch.bfloat16),
         torch.randn(131, 512, device="cuda", dtype=torch.bfloat16),
         meta,
         ForwardMode.EXTEND,
     )
-    q = torch.randn(4, 2, 512, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(4, heads, 512, device="cuda", dtype=torch.bfloat16)
     swa = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
     before = backend.cache_pool.arena.buffer.clone()
     backend.init_forward_metadata(
@@ -2008,7 +3169,18 @@ def test_gpu_mixed_swa_matches_separate_extend_and_decode():
     decode = attend(
         q[3:], swa[3:], backend.query_metadata(ForwardMode.DECODE), ForwardMode.DECODE
     )
-    torch.testing.assert_close(mixed, torch.cat((extend, decode)), rtol=0, atol=0)
+    if rope is not None:
+        torch.testing.assert_close(
+            mixed[0].view(torch.uint8),
+            torch.cat((extend[0].view(torch.uint8), decode[0].view(torch.uint8))),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            mixed[1], torch.cat((extend[1], decode[1])), rtol=0, atol=0
+        )
+    else:
+        torch.testing.assert_close(mixed, torch.cat((extend, decode)), rtol=0, atol=0)
     torch.testing.assert_close(
         backend.cache_pool.arena.buffer, mixed_cache, rtol=0, atol=0
     )
@@ -2043,6 +3215,7 @@ def test_gpu_replayed_rows_attend_from_the_window_start_only():
             swa_rope_cache=None,
             swa_norm_weight=None,
             swa_norm_eps=0.0,
+            fused_decode_groups=None,
             key_rows=None,
         )
 
@@ -2169,6 +3342,7 @@ def test_native_decode_receives_compact_window_and_real_lengths(monkeypatch, pos
         swa_rope_cache=None,
         swa_norm_weight=None,
         swa_norm_eps=0.0,
+        fused_decode_groups=None,
         key_rows=None,
     )
     slots, lengths = captured[0][2:4]
@@ -2776,6 +3950,146 @@ def test_prefill_selection_skips_only_redundant_work(length):
     assert slots is record.physical_slots and lengths is record.lengths
 
 
+def test_canonical_prefill_batches_full_requests_into_one_index_topk(monkeypatch):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    backend = _backend("cpu", 4)
+    meta = _extend(backend, _tables("cpu"), [8, 8], [16, 16], [0, 0], [24, 24])
+    q = torch.zeros(16, 2, 128, dtype=torch.bfloat16)
+    weights = torch.ones(16, 2, dtype=torch.bfloat16)
+
+    def scored(
+        q,
+        weights,
+        cache,
+        table,
+        visible,
+        candidates,
+        topk,
+        candidate_topk,
+        block_size,
+        query_chunk,
+        score_chunk,
+        group,
+        out,
+        solution,
+        index_metadata,
+    ):
+        for ids, counts, stride in ((out[0], out[1], 1), (out[2], out[3], 8)):
+            values = torch.arange(ids.shape[1]).expand_as(ids)
+            ids.copy_(values.masked_fill(values * stride >= visible[:, None], -1))
+            counts.copy_((ids >= 0).sum(dim=1))
+        return out
+
+    with patch.object(dsv41, "index_topk", side_effect=scored) as topk:
+        backend.select_global(
+            2,
+            q,
+            weights,
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            None,
+            query_shard=None,
+        )
+    assert topk.call_count == 1
+    args, kwargs = topk.call_args
+    assert args[0].shape[0] == 16
+    query_chunk = kwargs.get("query_chunk_size", args[9] if len(args) > 9 else None)
+    assert query_chunk == 16
+
+
+def test_one_request_full_window_splits_when_logits_exceed_budget(monkeypatch):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    backend = _backend("cpu", 1)
+    # 12000 rows over ~1M history columns is ~24GB of BF16 logits.
+    span = V41PrefillSpan(0, 0, 2_000_000, 12_000, 0)
+    limit = dsv41.index_logit_rows(backend._index_columns(span, 2))
+    windows = backend._merge_index_windows([(0, 12_000, span)], ratio=2, reindex=False)
+    assert [w[1] - w[0] for w in windows] == [limit, limit, 12_000 - 2 * limit]
+    assert [w[0] for w in windows] == [0, limit, 2 * limit]
+    assert all(w[2] == ((span, w[1] - w[0]),) for w in windows)
+
+
+def test_split_index_windows_uses_page_table_columns(monkeypatch):
+    backend = _backend("cpu", 1)
+    # 1,000 history rows score against a 1,024-column page table: 300 rows
+    # fit this budget, while the unrounded history would admit 307.
+    monkeypatch.setattr(dsv41_metadata, "INDEX_LOGIT_BYTES", 300 * 1024 * 2)
+    span = V41PrefillSpan(0, 0, 0, 1000, 0)
+    empty = V41PrefillSpan(1, 1000, 0, 0, 0)
+    windows = [(0, 1000, span), (1000, 1000, empty), (1000, 1003, None)]
+    assert backend._split_index_windows(windows, 1) == [
+        (0, 300, span),
+        (300, 600, span),
+        (600, 900, span),
+        (900, 1000, span),
+        (1000, 1000, empty),
+        (1000, 1003, None),
+    ]
+
+
+def _index_scratch_recipe(**changes):
+    recipe = _recipe("cpu")
+    spec = recipe.attn_config.component(DeepseekV41Config)
+    recipe.attn_config = replace(
+        recipe.attn_config, components=(replace(spec, **changes),)
+    )
+    return recipe
+
+
+def test_index_scratch_charges_only_the_scorers_a_role_runs(monkeypatch):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    # 65,536 prefill rows over 512 columns: dense BF16 logits outgrow the
+    # portable TopK scratch, and only a role that prefills charges them with
+    # one packed history per request.
+    recipe = _index_scratch_recipe(max_query_tokens=65536)
+    workspace = {}
+    for role in ("null", "prefill", "decode"):
+        recipe.server_args.disaggregation_mode = role
+        workspace[role] = recipe.workspace_bytes()
+    dense = 65536 * 512 * 2
+    portable = 256 * 24 * (512 + 64) * 12
+    packed_histories = 2 * 512 * 68
+    assert workspace["prefill"] == workspace["null"]
+    assert workspace["null"] - workspace["decode"] == (
+        dense - portable + packed_histories
+    )
+
+
+def test_cdna4_index_scratch_reserves_one_tiled_logits_tile(monkeypatch):
+    # CDNA4 Gluon scores 65,536 prefill rows over 512 columns in FP32 tiles of
+    # TOKENSPEED_PREFILL_INDEX_LOGITS_MB, with 8-row block maxima beside them.
+    recipe = _index_scratch_recipe(max_query_tokens=65536)
+    recipe.server_args.disaggregation_mode = "prefill"
+
+    def workspace(budget_mb):
+        monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", budget_mb << 20)
+        return recipe.workspace_bytes()
+
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
+    monkeypatch.setattr(dsv41, "tiled_index_logits_supported", lambda _: True)
+    # A 64-MiB tile already outgrows every other scorer's scratch here; the
+    # whole 128-MiB call fits the larger budget.
+    assert workspace(128) - workspace(64) == (64 << 20) * 9 // 8
+    assert workspace(1024) == workspace(128)
+    # Other platforms never run the tiled scorer and reserve nothing for it.
+    monkeypatch.setattr(dsv41, "tiled_index_logits_supported", lambda _: False)
+    assert workspace(128) == workspace(64)
+
+
+def test_index_scratch_charges_candidate_scoring_only_with_reindex_layers():
+    # 2**20 candidate blocks make candidate-only scoring outgrow the portable
+    # scratch; a model whose index sources are its KV owners has no Reindex.
+    reindex = _index_scratch_recipe(candidate_topk=1 << 20)
+    owners = reindex.attn_config.component(DeepseekV41Config).kv_owners
+    no_reindex = _index_scratch_recipe(candidate_topk=1 << 20, index_sources=owners)
+    sparse = 514 * (1 << 20) * (8 * 2 + 2 * 4)
+    portable = 256 * 24 * (512 + 64) * 12
+    assert reindex.workspace_bytes() - no_reindex.workspace_bytes() == (
+        sparse - portable
+    )
+
+
 def test_free_query_window_does_not_inherit_canonical_prefill_length():
     backend = _backend("cpu", 2)
     tables = _tables("cpu")
@@ -2818,8 +4132,8 @@ def test_one_index_graph_crosses_coverage_limits_with_padding(
     if current_platform().is_blackwell:
         from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm
 
-        sparse_scores = Mock(wraps=deep_gemm._sparse_candidate_scores)
-        monkeypatch.setattr(deep_gemm, "_sparse_candidate_scores", sparse_scores)
+        sparse_scores = Mock(wraps=deep_gemm._sparse_candidate_logits)
+        monkeypatch.setattr(deep_gemm, "_sparse_candidate_logits", sparse_scores)
     cache = backend.cache_pool.index_k(20)
     logical = torch.arange(256, device="cuda")
     slots = tables[R1][0, logical // 64].long() * 64 + logical % 64
@@ -2915,6 +4229,33 @@ def test_one_index_graph_crosses_coverage_limits_with_padding(
         assert sparse_scores.call_count > 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_index_query_preparation_follows_layer_and_scorer():
+    from tokenspeed_kernel.selection import kernel_override
+
+    if (
+        not dsv41.prefill_indexer_batching_supported(68)
+        or current_platform().arch_version.minor > 3
+    ):
+        pytest.skip("requires the native Blackwell indexer")
+    backend = _backend("cuda", 1)
+    q = torch.ones((1, 32, 128), dtype=torch.bfloat16, device="cuda")
+    weights = torch.ones_like(q[..., 0])
+    query = dsv41.IndexQueryInput(
+        q, torch.ones(1, dtype=torch.int64, device="cuda"), _global_rope_table(), 0.25
+    )
+    for layer, dtype in ((20, torch.float32), (24, torch.bfloat16)):
+        packed, scaled = backend.prepare_index_query(layer, query, weights)
+        assert isinstance(packed, dsv41.PreparedIndexQuery)
+        torch.testing.assert_close(scaled, (weights * query.weight_scale).to(dtype))
+    expected = dsv41.index_query_rope_weights(
+        q.clone(), weights, query.positions, query.cos_sin_cache, query.weight_scale
+    )
+    with kernel_override("attention", "dsv41_index_topk", "triton"):
+        actual = backend.prepare_index_query(24, query, weights)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or not current_platform().is_blackwell
@@ -2974,6 +4315,174 @@ def test_reordered_decode_index_topk_across_kv_split():
         assert backend.sparse_topk.decode.logical_rows.tolist() == expected
 
 
+def test_decode_index_call_resolves_its_slots():
+    """Each decode source's one index_topk call also resolves its rows'
+    physical slots, which select_global returns instead of running
+    global_read_slots; they equal global_read_slots of the selected rows."""
+    backend = _backend("cpu", 2)
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.tensor([0, 1]),
+        torch.tensor([300, 77]),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=_tables("cpu"),
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    meta = backend.query_metadata(ForwardMode.DECODE)
+    q = torch.zeros(2, 2, 128, dtype=torch.bfloat16)
+    weights = torch.ones(2, 2, dtype=torch.bfloat16)
+
+    def scored(*args, **kwargs):
+        visible, out = args[4], args[12]
+        # Rows spaced 70 apart, back from the newest, span several pages. The
+        # first future row tests the slots' causality bound.
+        for ids, counts, stride in ((out[0], out[1], 70), (out[2], out[3], 3)):
+            values = (visible[:, None] - 1) // (8 if stride == 3 else 1)
+            values = values - torch.arange(ids.shape[1]) * stride
+            ids.copy_(values.masked_fill(values < 0, -1))
+            counts.copy_((ids >= 0).sum(dim=1))
+        out[0][:, -1] = visible
+        request = kwargs.get("slots")
+        if request is not None:
+            # The index_topk contract: global_slots of the selected rows.
+            request.out.copy_(
+                dsv41.global_slots(
+                    out[0],
+                    request.positions,
+                    request.requests,
+                    request.table,
+                    request.ratio,
+                    request.pages,
+                )
+            )
+        return out
+
+    layers = (2, 3, 20, 24, 25)
+    results = []
+    with patch.object(dsv41, "index_topk", side_effect=scored) as topk:
+        for layer in layers:
+            source = layer in (2, 20, 24)
+            slots, lengths = backend.select_global(
+                layer,
+                q if source else None,
+                weights if source else None,
+                meta.positions,
+                meta.request_indices,
+                ForwardMode.DECODE,
+                None,
+                query_shard=None,
+            )
+            record = backend.sparse_topk.decode
+            results.append((slots, lengths, record.logical_rows, record.owner))
+    calls = topk.call_args_list
+    assert len(calls) == 3
+    # Sources return the slots their index call wrote; Reuse layers share them.
+    for (slots, _, _, _), call in zip((results[0], results[2], results[3]), calls):
+        assert slots is call.kwargs["slots"].out
+    assert results[1][0] is results[0][0] and results[4][0] is results[3][0]
+    for slots, _, rows, owner in results:
+        expected = backend.global_read_slots(
+            owner, rows, meta.positions, meta.request_indices, ForwardMode.DECODE
+        )
+        torch.testing.assert_close(slots, expected, rtol=0, atol=0)
+    slots, _, rows, _ = results[0]
+    resolved = slots >= 0
+    assert resolved[:, :-1].equal(rows[:, :-1] >= 0) and resolved.sum() > 2
+    assert not resolved[:, -1].any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_decode_graph_slots_match_global_read_slots():
+    """A captured decode graph, whose index calls resolve their slots, replays
+    the slots, rows, lengths and candidates of an eager selection that
+    resolves slots with global_read_slots after selecting.
+
+    Blackwell runs the native fused kernel (32 index heads); other GPUs keep
+    their selection and resolve the requested slots after it.
+    """
+    verify_width = 3
+    backend = _verify_backend("cuda", 2, verify_width)
+    packing = {
+        group.group_id: group.cache_blocks_per_lcm_block
+        for group in backend.cache_pool.arena.plan.groups
+    }
+    tables = _tables_with_packing("cuda", packing)
+    backend.cache_pool.arena.buffer.zero_()
+    torch.manual_seed(1110)
+    for owner, group in ((2, R2), (8, R2), (20, R1)):
+        logical = torch.arange(tables[group].shape[1] * 64, device="cuda")
+        for request in range(2):
+            slots = tables[group][request, logical // 64].long() * 64 + logical % 64
+            dsv41.cache_scatter(
+                torch.randn(logical.numel(), 128, device="cuda", dtype=torch.bfloat16),
+                backend.cache_pool.index_k(owner),
+                slots,
+                backend.index_format,
+            )
+    heads = 32 if current_platform().is_blackwell else 2
+    q = torch.randn(2 * verify_width, heads, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(2 * verify_width, heads, device="cuda", dtype=torch.bfloat16)
+    requests = torch.arange(2, device="cuda")
+    seq_lens = torch.zeros(2, dtype=torch.int32, device="cuda")
+
+    def refresh(lengths, use_graph):
+        seq_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
+        backend.refresh_decode_metadata(
+            2,
+            sum(length > 0 for length in lengths),
+            requests,
+            seq_lens,
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+            for_graph_replay=use_graph,
+        )
+
+    def run():
+        backend.begin_indexer_stage()
+        meta = backend.query_metadata(ForwardMode.DECODE)
+        outputs = []
+        for layer in (2, 3, 8, 20, 24, 28):
+            source = layer != 3
+            outputs.extend(
+                backend.select_global(
+                    layer,
+                    q if source else None,
+                    weights if source else None,
+                    meta.positions,
+                    meta.request_indices,
+                    ForwardMode.DECODE,
+                    None,
+                    query_shard=None,
+                )
+            )
+        record = backend.sparse_topk.decode
+        candidates = record.candidates
+        return outputs + [record.logical_rows, candidates.block_ids, candidates.lengths]
+
+    refresh([300, 120], True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run()
+    torch.cuda.current_stream().wait_stream(stream)
+    for lengths in ([300, 120], [1, 65], [509, 0], [129, 257]):
+        refresh(lengths, True)
+        graph.replay()
+        fused = [tensor.clone() for tensor in captured]
+        refresh(lengths, False)
+        # Without a slot request the backend selects first and resolves the
+        # rows with global_read_slots, the path the request replaces.
+        with patch.object(dsv41, "SelectionSlots", return_value=None):
+            unfused = run()
+        for got, want in zip(fused, unfused, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
 def test_index_geometry_reuse_and_forward_lifetime():
     backend = _backend("cpu", 2)
     tables = _tables("cpu")
@@ -3018,6 +4527,165 @@ def test_index_geometry_reuse_and_forward_lifetime():
         refreshed = prepare(positions, requests, R2, 2)
         assert refreshed is not previous
         torch.testing.assert_close(refreshed.lengths, previous.lengths - 16)
+
+
+def _score_own_history(
+    q,
+    weights,
+    cache,
+    table,
+    visible,
+    candidates,
+    topk,
+    candidate_topk,
+    block_size,
+    query_chunk,
+    score_chunk,
+    group,
+    out,
+    solution,
+    index_metadata,
+):
+    """index_topk stand-in: as in dense scoring, a row reads only [0, visible)
+    of its own table row and scores it against its own query."""
+    columns = torch.arange(table.shape[1] * 64)
+    slots = table.long().repeat_interleave(64, dim=1) * 64 + columns % 64
+    scores = torch.sin(slots * 0.7 + q.float().sum(dim=(1, 2))[:, None])
+    scores = scores.masked_fill((columns >= visible[:, None]) | (slots < 0), -torch.inf)
+    for ids, counts, k, width in (
+        (out[0], out[1], topk, 1),
+        (out[2], out[3], candidate_topk, 8),
+    ):
+        best = scores.view(len(scores), -1, width).amax(dim=2).topk(k, dim=1)
+        picked = best.indices.masked_fill(best.values == -torch.inf, 1 << 30)
+        picked = picked.sort(dim=1).values
+        ids.copy_(picked.masked_fill(picked == 1 << 30, -1))
+        counts.copy_((ids >= 0).sum(dim=1))
+    return out
+
+
+def test_early_decode_index_geometry_is_what_the_layers_build(monkeypatch):
+    """The decode prebuilds build the selection
+    geometry the index sources would build inside select_global, and prepare
+    index_topk with exactly the inputs those layers then score: selections
+    match bit for bit, and no layer builds a selection table itself."""
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    seen, prepared = [], []
+
+    def scored(*args, slots=None):
+        q, _, cache, table, visible, candidates, topk = args[:7]
+        seen.append((cache, table, visible, candidates, args[7], args[9], args[14]))
+        if candidates is None:
+            out = _score_own_history(*args)
+        else:
+            # Reindex: the first rows of each query's visible candidate blocks.
+            out = args[12]
+            rows = candidates.clamp_min(0).long()[:, :, None] * 8 + torch.arange(8)
+            rows = rows.flatten(1)
+            hidden = (candidates < 0).repeat_interleave(8, dim=1)
+            rows = rows.masked_fill(hidden | (rows >= visible[:, None]), 1 << 30)
+            picked = rows.sort(dim=1).values[:, :topk]
+            out[0].copy_(picked.masked_fill(picked == 1 << 30, -1))
+            out[1].copy_((out[0] >= 0).sum(dim=1))
+        if slots is not None:
+            # Decode asks for the index_topk contract's slots: global_slots of
+            # the selected rows.
+            slots.out.copy_(
+                dsv41.global_slots(
+                    out[0],
+                    slots.positions,
+                    slots.requests,
+                    slots.table,
+                    slots.ratio,
+                    slots.pages,
+                )
+            )
+        return out
+
+    def prepare(*args):
+        prepared.append(args)
+        return True
+
+    monkeypatch.setattr(dsv41, "index_topk", scored)
+    monkeypatch.setattr(dsv41, "prepare_index_topk", prepare)
+    selection_table = Mock(wraps=dsv41.selection_table)
+    monkeypatch.setattr(dsv41, "selection_table", selection_table)
+    torch.manual_seed(12)
+    q = torch.randn(2, 32, 128, dtype=torch.bfloat16)
+    weights = torch.rand(2, 32, dtype=torch.bfloat16)
+    sources = (2, 8, 14, 20, 24, 28, 32, 36)
+
+    def forward(early):
+        meta = _refresh_decode(backend, tables, 2, [300, 140])
+        backend.begin_indexer_forward()
+        seen.clear()
+        prepared.clear()
+        selection_table.reset_mock()
+        if early:
+            backend.prepare_decode_index_geometry(ForwardMode.DECODE, index_heads=32)
+            # One table per owner group (ratio 2 and ratio 1), before any layer.
+            assert selection_table.call_count == 2
+            selection_table.reset_mock()
+        outputs = []
+        for layer in sources:
+            if early and layer == 24:
+                backend.prepare_reindex_index_geometry(
+                    ForwardMode.DECODE, index_heads=32
+                )
+            outputs.extend(
+                backend.select_global(
+                    layer,
+                    q,
+                    weights,
+                    meta.positions,
+                    meta.request_indices,
+                    ForwardMode.DECODE,
+                    None,
+                    query_shard=None,
+                )
+            )
+            if layer == 20:
+                candidates = backend.sparse_topk.decode.candidates
+                outputs.extend((candidates.block_ids, candidates.lengths))
+        built_in_layers = selection_table.call_count
+        backend.end_indexer_forward()
+        return [t.clone() for t in outputs], built_in_layers, list(seen), list(prepared)
+
+    expected, plain_tables, _, plain_prepared = forward(False)
+    actual, early_tables, layers, early_prepared = forward(True)
+    assert plain_tables == 2 and early_tables == 0 and not plain_prepared
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+    # Every source's index_topk call finds the geometry prepared for it.
+    assert len(early_prepared) == len(layers) == len(sources)
+    for args, (cache, table, visible, candidates, wanted, chunk, metadata) in zip(
+        early_prepared, layers, strict=True
+    ):
+        assert args[1] is table and args[2] is visible and args[9] is metadata
+        assert (args[4], args[5], args[6], args[7], args[8]) == (
+            backend.spec.index_topk,
+            wanted,
+            32,
+            torch.bfloat16,
+            chunk,
+        )
+        for got, want in ((args[0], cache), (args[3], candidates)):
+            assert (got is None) == (want is None)
+            if got is not None:
+                assert (got.data_ptr(), got.shape, got.stride()) == (
+                    want.data_ptr(),
+                    want.shape,
+                    want.stride(),
+                )
+    assert [args[3] is None for args in early_prepared] == [True] * 4 + [False] * 4
+    # Outside replicated-cache decode the prebuilds do nothing.
+    prepared.clear()
+    selection_table.reset_mock()
+    backend.begin_indexer_forward()
+    backend.prepare_decode_index_geometry(ForwardMode.EXTEND, index_heads=32)
+    backend.end_indexer_forward()
+    assert not prepared and not selection_table.called
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -3099,6 +4767,125 @@ def test_index_geometry_scope_preserves_all_indexer_selections_in_graph(monkeypa
         graph.replay()
         for got, want in zip(captured, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gpu_early_index_geometry_replays_like_in_layer_builds(monkeypatch):
+    """Index geometry prebuilt on the index stream at forward start and after
+    the candidate source replays, captured,
+    bit for bit like eager layers building their own; no layer builds any."""
+    backend = _backend("cuda", 2)
+    backend.spec = replace(backend.spec, index_topk=64, candidate_topk=16)
+    backend.cache_pool.arena.buffer.zero_()
+    tables = _tables("cuda")
+    torch.manual_seed(305)
+    for owner, group in ((2, R2), (8, R2), (14, R2), (20, R1)):
+        rows = tables[group].shape[1] * 64
+        logical = torch.arange(rows, device="cuda")
+        for request in range(2):
+            slots = tables[group][request, logical // 64].long() * 64 + logical % 64
+            dsv41.cache_scatter(
+                torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16),
+                backend.cache_pool.index_k(owner),
+                slots,
+                backend.index_format,
+            )
+    requests = torch.tensor([0, 1], device="cuda")
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        requests,
+        torch.tensor([300, 140], device="cuda", dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        for_graph_replay=False,
+    )
+    meta = backend.query_metadata(ForwardMode.DECODE)
+    heads = 32 if current_platform().is_blackwell else 2
+    index_q = torch.randn(2, heads, 128, device="cuda", dtype=torch.bfloat16)
+    index_weights = torch.rand(2, heads, device="cuda", dtype=torch.bfloat16)
+    selection_table = Mock(wraps=dsv41.selection_table)
+    monkeypatch.setattr(dsv41, "selection_table", selection_table)
+    aux = torch.cuda.Stream()
+
+    def on_aux(work):
+        main = torch.cuda.current_stream()
+        fork = torch.cuda.Event()
+        fork.record(main)
+        with torch.cuda.stream(aux):
+            aux.wait_event(fork)
+            result = work()
+            done = torch.cuda.Event()
+            done.record(aux)
+        main.wait_event(done)
+        return result
+
+    def forward(early):
+        backend.begin_indexer_forward()
+        if early:
+            on_aux(
+                lambda: backend.prepare_decode_index_geometry(
+                    ForwardMode.DECODE, index_heads=heads
+                )
+            )
+        selection_table.reset_mock()
+        outputs = []
+        for layer in (2, 8, 14, 20, 24, 28, 32, 36):
+            if early and layer == 24:
+                on_aux(
+                    lambda: backend.prepare_reindex_index_geometry(
+                        ForwardMode.DECODE, index_heads=heads
+                    )
+                )
+            outputs.extend(
+                on_aux(
+                    lambda layer=layer: backend.select_global(
+                        layer,
+                        index_q,
+                        index_weights,
+                        meta.positions,
+                        meta.request_indices,
+                        ForwardMode.DECODE,
+                        None,
+                        query_shard=None,
+                    )
+                )
+            )
+        candidates = backend.sparse_topk.decode.candidates
+        outputs.extend((candidates.block_ids, candidates.lengths))
+        backend.end_indexer_forward()
+        return outputs, selection_table.call_count
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward(True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured, built_in_layers = forward(True)
+        assert built_in_layers == 0
+    torch.cuda.current_stream().wait_stream(stream)
+    for live, seq_lens in ((2, [301, 142]), (1, [320]), (2, [64, 512])):
+        index_q.normal_()
+        index_weights.uniform_()
+        for group in (R2, R1):
+            tables[group].copy_(tables[group].roll(1, dims=1))
+        backend.refresh_decode_metadata(
+            2,
+            live,
+            requests[:live],
+            torch.tensor(seq_lens, device="cuda", dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables={group: table.flip(0) for group, table in tables.items()},
+            for_graph_replay=True,
+        )
+        expected, built_in_layers = forward(False)
+        assert built_in_layers == 2
+        expected = [t.clone() for t in expected]
+        graph.replay()
+        for got, want in zip(captured, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize(
@@ -3227,7 +5014,11 @@ def test_prefill_query_shards_preserve_ced_rows(
     counts = None
     for rank in range(size):
         plan = QueryShardPlan.from_forward(
-            total_tokens=total, input_lengths=lengths, size=size, rank=rank
+            total_tokens=total,
+            input_lengths=lengths,
+            size=size,
+            rank=rank,
+            device="cpu",
         )
         meta = _extend(
             backend,
@@ -3243,23 +5034,22 @@ def test_prefill_query_shards_preserve_ced_rows(
             torch.arange(total) if view.keep_rows is None else view.keep_rows
         )
         local = backend.prefill_query_shard()
-        rows = local.keep_rows + plan.local_start
-        assert ((rows >= plan.local_start) & (rows < plan.local_end)).all()
+        rows = plan.local_row_ids[local.keep_rows]
         actual_rows.append(rows)
-        positions = meta.positions[plan.local_slice][local.keep_rows]
-        requests = meta.request_indices[plan.local_slice][local.keep_rows]
+        positions = meta.positions[plan.local_row_ids][local.keep_rows]
+        requests = meta.request_indices[plan.local_row_ids][local.keep_rows]
         torch.testing.assert_close(
-            positions, view.metadata.positions[local.decoder_plan.local_slice]
+            positions, view.metadata.positions[local.decoder_plan.local_row_ids]
         )
         torch.testing.assert_close(
-            requests, view.metadata.request_indices[local.decoder_plan.local_slice]
+            requests, view.metadata.request_indices[local.decoder_plan.local_row_ids]
         )
         actual_positions.append(positions)
         actual_requests.append(requests)
         # Sampled rows are the view's logits rows, in the view's layout.
         sample_indices = torch.searchsorted(expected_rows, samples)
         torch.testing.assert_close(local.sampled_rows, sample_indices)
-        local_sample_ids = local.decoder_plan.local_sampled_ids(local.sampled_rows)
+        local_sample_ids = local.decoder_plan.local_sampled_index
         actual_samples.append(rows[local_sample_ids])
         assert local.decoder_plan.rows_for_collective(None) == (
             local.decoder_plan.row_counts
@@ -3267,12 +5057,20 @@ def test_prefill_query_shards_preserve_ced_rows(
         if counts is not None:
             assert local.decoder_plan.row_counts == counts
         counts = local.decoder_plan.row_counts
-    torch.testing.assert_close(torch.cat(actual_rows), expected_rows)
-    torch.testing.assert_close(torch.cat(actual_positions), view.metadata.positions)
     torch.testing.assert_close(
-        torch.cat(actual_requests), view.metadata.request_indices
+        local.decoder_plan.to_span_order(torch.cat(actual_rows)), expected_rows
     )
-    torch.testing.assert_close(torch.cat(actual_samples), samples)
+    torch.testing.assert_close(
+        local.decoder_plan.to_span_order(torch.cat(actual_positions)),
+        view.metadata.positions,
+    )
+    torch.testing.assert_close(
+        local.decoder_plan.to_span_order(torch.cat(actual_requests)),
+        view.metadata.request_indices,
+    )
+    torch.testing.assert_close(
+        torch.cat(actual_samples)[local.decoder_plan.sampled_to_request], samples
+    )
 
 
 def test_prefill_query_shard_is_planned_per_forward():
@@ -3280,13 +5078,13 @@ def test_prefill_query_shard_is_planned_per_forward():
 
     backend = _backend("cpu", 2)
     plan = QueryShardPlan.from_forward(
-        total_tokens=257, input_lengths=[257], size=4, rank=3
+        total_tokens=257, input_lengths=[257], size=4, rank=3, device="cpu"
     )
     _extend(backend, _tables("cpu"), [257], [0], [0], [257], query_shard=plan)
     local = backend.prefill_query_shard()
-    # The last rank owns the request's tail window and its sampled row.
-    assert local.decoder_plan.row_counts == (0, 0, 64, 64)
-    assert local.decoder_plan.sampled_rows_per_rank == (0, 0, 0, 1)
+    # Each rank retains its late segment; rank 0 owns the sampled row.
+    assert local.decoder_plan.row_counts == (32, 32, 32, 32)
+    assert local.decoder_plan.sampled_rows_per_rank == (1, 0, 0, 0)
     assert local.sampled_rows.tolist() == [127]
     _extend(backend, _tables("cpu"), [257], [0], [0], [257])
     with pytest.raises(RuntimeError, match="not prepared with a query shard"):
@@ -3308,7 +5106,7 @@ def test_prefill_query_shard_planning_does_not_sync_the_host():
     pool_indices = torch.arange(2, device="cuda")
     tables_cpu = {gid: table.cpu() for gid, table in tables.items()}
     plan = QueryShardPlan.from_forward(
-        total_tokens=260, input_lengths=[257, 3], size=4, rank=3
+        total_tokens=260, input_lengths=[257, 3], size=4, rank=3, device="cuda"
     )
     torch.cuda.synchronize()
     previous = torch.cuda.get_sync_debug_mode()
@@ -3334,11 +5132,11 @@ def test_prefill_query_shard_planning_does_not_sync_the_host():
         local = backend.prefill_query_shard()
     finally:
         torch.cuda.set_sync_debug_mode(previous)
-    # Rank 3 owns rows [195, 260): the first request's last 62 window rows
-    # (its sampled row is the window's last) and the open request's one row.
-    assert local.decoder_plan.row_counts == (0, 1, 65, 63)
-    assert local.decoder_plan.sampled_rows_per_rank == (0, 0, 0, 1)
-    assert local.keep_rows.tolist() == list(range(62)) + [64]
+    # Every rank retains 32 rows of the completed request's tail window.
+    # Rank 2 also keeps the open request's final row; rank 0 samples.
+    assert local.decoder_plan.row_counts == (32, 32, 33, 32)
+    assert local.decoder_plan.sampled_rows_per_rank == (1, 0, 0, 0)
+    assert local.keep_rows.tolist() == list(range(32, 64))
     assert local.sampled_rows.tolist() == [127]
 
 
@@ -3378,6 +5176,7 @@ def test_gpu_sharded_swa_preserves_output_and_cache(monkeypatch, case, fused_rop
             swa_rope_cache=rope,
             swa_norm_weight=norm,
             swa_norm_eps=1e-6 if fused_rope else 0.0,
+            fused_decode_groups=None,
             key_rows=key_rows,
         )
 
@@ -3414,24 +5213,28 @@ def test_gpu_sharded_swa_preserves_output_and_cache(monkeypatch, case, fused_rop
         backend.cache_pool.arena.buffer.copy_(before)
         local_meta = prepare(backend)
         plan = QueryShardPlan.from_forward(
-            total_tokens=total, input_lengths=query_lengths, size=4, rank=rank
+            total_tokens=total,
+            input_lengths=query_lengths,
+            size=4,
+            rank=rank,
+            device="cuda",
         )
         calls = []
 
         def gather(value, group, counts):
             assert group == (0, 1, 2, 3)
             assert counts == list(plan.row_counts)
-            torch.testing.assert_close(value, swa[plan.local_slice], rtol=0, atol=0)
+            torch.testing.assert_close(value, swa[plan.local_row_ids], rtol=0, atol=0)
             calls.append(value.shape[0])
-            return swa.clone()
+            return plan.to_gather_order(swa)
 
         monkeypatch.setattr(impl, "token_all_gather", gather)
         pieces.append(
             attend(
                 backend,
                 local_meta,
-                q[plan.local_slice],
-                swa[plan.local_slice],
+                q[plan.local_row_ids],
+                swa[plan.local_row_ids],
                 QueryShardGather(plan, (0, 1, 2, 3)),
             )
         )
@@ -3443,7 +5246,9 @@ def test_gpu_sharded_swa_preserves_output_and_cache(monkeypatch, case, fused_rop
             atol=0,
         )
         assert not bool(backend.cache_pool.swa(0)[0].any())
-    torch.testing.assert_close(torch.cat(pieces), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        plan.to_span_order(torch.cat(pieces)), expected, rtol=0, atol=0
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -3512,7 +5317,7 @@ def test_gpu_model_qcp_preserves_global_selections(
         return metadata, ids, plan
 
     def attend(backend, metadata, layer, ids, plan=None):
-        rows = ids if plan is None else ids[plan.local_slice]
+        rows = ids if plan is None else ids[plan.local_row_ids]
         source = backend.spec.index_sources[layer] == layer
         if plan is not None:
 
@@ -3520,7 +5325,7 @@ def test_gpu_model_qcp_preserves_global_selections(
                 assert group == (0, 1, 2, 3)
                 assert counts == list(plan.row_counts)
                 torch.testing.assert_close(value, swa[rows], rtol=0, atol=0)
-                return swa[ids].clone()
+                return plan.to_gather_order(swa[ids])
 
             monkeypatch.setattr(impl, "token_all_gather", gather)
         return backend.forward_v41(
@@ -3538,6 +5343,7 @@ def test_gpu_model_qcp_preserves_global_selections(
             swa_rope_cache=None,
             swa_norm_weight=None,
             swa_norm_eps=0.0,
+            fused_decode_groups=None,
             key_rows=None if plan is None else QueryShardGather(plan, (0, 1, 2, 3)),
         )
 
@@ -3574,7 +5380,7 @@ def test_gpu_model_qcp_preserves_global_selections(
         backend = _backend("cuda", 2)
         backend.cache_pool.arena.buffer.copy_(before)
         plan = QueryShardPlan.from_forward(
-            total_tokens=total, input_lengths=lengths, size=4, rank=rank
+            total_tokens=total, input_lengths=lengths, size=4, rank=rank, device="cuda"
         )
         local_meta = _extend(
             backend, tables, lengths, prefixes, [0, 0], prompts, query_shard=plan
@@ -3582,7 +5388,7 @@ def test_gpu_model_qcp_preserves_global_selections(
         for layer in layers:
             source = backend.spec.index_sources[layer] == layer
             metadata, ids, stage_plan = stage(backend, local_meta, layer, plan)
-            local_rows = ids[stage_plan.local_slice]
+            local_rows = ids[stage_plan.local_row_ids]
             result = backend.select_global(
                 layer,
                 q[local_rows] if source else None,
@@ -3596,28 +5402,31 @@ def test_gpu_model_qcp_preserves_global_selections(
             want, logical, candidates = expected[layer]
             for got, full in zip(result, want, strict=True):
                 torch.testing.assert_close(
-                    got, full[stage_plan.local_slice], rtol=0, atol=0
+                    got, full[stage_plan.local_row_ids], rtol=0, atol=0
                 )
             record = backend.sparse_topk.prefill
             torch.testing.assert_close(
-                record.logical_rows, logical[stage_plan.local_slice], rtol=0, atol=0
+                record.logical_rows, logical[stage_plan.local_row_ids], rtol=0, atol=0
             )
             if candidates is not None:
                 torch.testing.assert_close(
                     record.candidates.block_ids,
-                    candidates[0][stage_plan.local_slice],
+                    candidates[0][stage_plan.local_row_ids],
                     rtol=0,
                     atol=0,
                 )
                 torch.testing.assert_close(
                     record.candidates.lengths,
-                    candidates[1][stage_plan.local_slice],
+                    candidates[1][stage_plan.local_row_ids],
                     rtol=0,
                     atol=0,
                 )
             actual = attend(backend, metadata, layer, ids, stage_plan)
             torch.testing.assert_close(
-                actual, attention_outputs[layer][stage_plan.local_slice], rtol=0, atol=0
+                actual,
+                attention_outputs[layer][stage_plan.local_row_ids],
+                rtol=0,
+                atol=0,
             )
         torch.testing.assert_close(
             backend.cache_pool.arena.buffer,
@@ -3634,7 +5443,11 @@ def test_model_qcp_metadata_keeps_full_cache_coordinates(rank):
     backend = _backend("cpu", 2)
     lengths = [257, 3]
     plan = QueryShardPlan.from_forward(
-        total_tokens=sum(lengths), input_lengths=lengths, size=4, rank=rank
+        total_tokens=sum(lengths),
+        input_lengths=lengths,
+        size=4,
+        rank=rank,
+        device="cpu",
     )
     meta = _extend(
         backend,
@@ -3767,8 +5580,9 @@ def test_pd_prefill_to_sharded_decode_contract(dspark, prefill_kvp):
         kvp_rank=0,
         kvp_group=(0, 1, 2, 3),
     )
-    source_pool, destination_pool = _pool(source_recipe, "cpu"), _pool(
-        destination_recipe, "cpu"
+    source_pool, destination_pool = (
+        _pool(source_recipe, "cpu"),
+        _pool(destination_recipe, "cpu"),
     )
     source, _ = build_arena_cache_transfer_contract(source_pool.arena)
     destination, _ = build_arena_cache_transfer_contract(destination_pool.arena)
@@ -3838,3 +5652,124 @@ def test_pd_kvp_decode_config(size):
     args.speculative_algorithm = "EAGLE"
     with pytest.raises(ValueError, match="DSpark speculation only"):
         DeepseekV41Config.generate(args, model, False)
+
+
+@pytest.mark.parametrize("reindex", [False, True])
+def test_unbatched_indexer_preserves_request_windows(monkeypatch, reindex):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
+    backend = _backend("cpu", 1)
+    first = V41PrefillSpan(0, 0, 200_000, 8_000, 0)
+    second = V41PrefillSpan(1, 8_000, 200_000, 8_000, 0)
+    windows = [(0, 8_000, first), (8_000, 16_000, second)]
+    assert backend._merge_index_windows(windows, 1, reindex) == windows
+
+
+def test_unbatched_indexer_reserves_one_history(monkeypatch):
+    recipe = _index_scratch_recipe(max_query_tokens=256)
+    recipe.attn_config = replace(
+        recipe.attn_config,
+        max_bs=256,
+        max_resident_requests=256,
+        context_len=1 << 20,
+    )
+    recipe.server_args.disaggregation_mode = "prefill"
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
+    single = recipe.workspace_bytes()
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    batched = recipe.workspace_bytes()
+    # Paged logits dominate for this shape; only the history packing changes.
+    assert batched - single == 255 * (1 << 20) * 68
+
+
+def test_prefill_indexer_batching_without_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert not dsv41.prefill_indexer_batching_supported(68)
+    assert _index_scratch_recipe().workspace_bytes() > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA platform required")
+@pytest.mark.parametrize(
+    "major,minor,expected",
+    [(9, 0, False), (10, 0, True), (10, 3, True), (10, 7, True), (12, 0, False)],
+)
+def test_prefill_indexer_native_architecture(monkeypatch, major, minor, expected):
+    from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm
+    from tokenspeed_kernel.platform import ArchVersion
+    from tokenspeed_kernel.thirdparty import deep_select
+
+    platform = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(major, minor)
+    )
+    monkeypatch.setattr(deep_gemm, "platform", platform)
+    monkeypatch.setattr(deep_gemm, "has_optional_package", lambda _: True)
+    monkeypatch.setattr(deep_select, "is_deep_select_available", lambda: True)
+    deep_gemm.is_native_indexer_available.cache_clear()
+    try:
+        assert deep_gemm.is_native_indexer_available() is expected
+        assert dsv41.prefill_indexer_batching_supported(68) is expected
+        assert not dsv41.prefill_indexer_batching_supported(132)
+    finally:
+        deep_gemm.is_native_indexer_available.cache_clear()
+
+
+def _meta_read_capacity_pool(recipe, parents, *, packing_overrides=None):
+    declarations = recipe.groups()
+    packing = {group.group_id: 1 for group, _ in declarations}
+    packing.update(packing_overrides or {})
+    layout = pack(
+        declarations,
+        prefix_granularity=recipe.prefix_granularity,
+        cache_blocks_per_lcm_block=packing,
+        alignment=recipe.alignment,
+        max_padding_fraction=float("inf"),
+    )
+    arena = CacheArena(
+        layout.bind(parents),
+        "meta",
+        cache_group_specs=tuple(group for group, _ in declarations),
+    )
+    return DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
+
+
+@pytest.mark.parametrize("degree", [1, 4])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_v41_read_range_checks_raw_stored_rows(degree, overflow):
+    recipe = _recipe("cpu")
+    recipe.attn_config = replace(
+        recipe.attn_config, kvp_size=degree, kvp_group=tuple(range(degree))
+    )
+    parents = ((1 << 31) // 64 - 1) // degree + int(overflow)
+    pool = _meta_read_capacity_pool(recipe, parents)
+    config = recipe.attn_config
+    backend = DeepseekV41AttentionBackend(config, config.component(DeepseekV41Config))
+    if overflow:
+        with pytest.raises(
+            ValueError, match="V4.1 .* attention read slot .* exceeds int32"
+        ):
+            backend.validate_cache_pool(pool)
+    else:
+        # R2 spans 128 logical tokens per page, but the reader addresses 64 rows.
+        backend.validate_cache_pool(pool)
+
+
+def test_v41_read_range_leaves_wide_compressor_tail_writes_available():
+    recipe = _recipe("cpu")
+    pool = _meta_read_capacity_pool(recipe, 2, packing_overrides={TAIL: 1 << 29})
+    config = recipe.attn_config
+    backend = DeepseekV41AttentionBackend(config, config.component(DeepseekV41Config))
+    assert (
+        pool.arena.cache_group_page_counts[TAIL] * V41_GROUP_GEOMETRY[TAIL][0] > 1 << 31
+    )
+    backend.validate_cache_pool(pool)
+
+
+def test_v41_read_range_ignores_global_groups_outside_the_layer_view():
+    recipe = _recipe("cpu")
+    pool = _meta_read_capacity_pool(recipe, 2, packing_overrides={R2: 1 << 24})
+    # The first two layers use only SWA; their view owns no compressed KV.
+    view = DeepseekV41CachePool(pool.arena, layer_num=2, rank=0, field_layer_offset=0)
+    config = recipe.attn_config
+    backend = DeepseekV41AttentionBackend(config, config.component(DeepseekV41Config))
+    backend.validate_cache_pool(view)
+    with pytest.raises(ValueError, match="V4.1 v41.global_r2 attention read slot"):
+        backend.validate_cache_pool(pool)

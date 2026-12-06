@@ -68,10 +68,36 @@ def _assert_bf16_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual.double(), expected, atol=_ATOL, rtol=2**-8)
 
 
+# Every tile choice, with ragged and whole last row tiles: 16-, 32-, 64- and
+# 128-row dense tiles over 16 or 32 columns (split K by 5 from 33 rows),
+# 128 x 64 tiles split by 2 or not, and the large-M kernel. 128 and 384
+# columns pick the same tiles.
 @pytest.mark.parametrize(
-    "m", [1, 5, 6, 16, 17, 24, 33, 64, 65, 96, 128, 200, 2048, 2049, 8192]
+    "m,n",
+    [
+        pytest.param(m, n, id=f"{n}-{m}")
+        for n, m in (
+            (128, 1),
+            (128, 16),
+            (128, 24),
+            (128, 33),
+            (128, 64),
+            (128, 65),
+            (128, 128),
+            (128, 200),
+            (128, 2048),
+            (384, 6),
+            (384, 8192),
+            (1024, 17),
+            (1024, 33),
+            (1024, 64),
+            (1024, 96),
+            (1024, 128),
+            (1024, 2048),
+            (1024, 2049),
+        )
+    ],
 )
-@pytest.mark.parametrize("n", [128, 384, 1024])
 def test_mm_a16w16_fp32_matches_reference(m: int, n: int) -> None:
     a, b = _operands(m, n, 5120, seed=m * 7 + n)
     actual = _mm_fp32(a, b)
@@ -215,14 +241,63 @@ def test_grouped_bf16_projection_two_groups_match_reference(tokens: int) -> None
         _assert_bf16_close(actual[:, group], _reference(x[:, group], weight[group]))
 
 
-@pytest.mark.parametrize("groups", [1, 2])
-@pytest.mark.parametrize("tokens", [1, 5, 40, 80, 300, 2048])
+def _split_bf16_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Return the BF16 grouped projection summed in the K split the quantizing
+    reduction uses, or the unquantized projection when it does not split."""
+    m, g, k = x.shape
+    n = weight.shape[1]
+    tiles = mm_mod._mm_a16w16_fp8_tiles(m, g * n, k)
+    unfused = grouped_bf16_projection(x, weight, None, None)
+    if tiles is None:
+        return unfused
+    block_m, block_n, block_k, num_buffers, warp_bases, split_k = tiles
+    projected = torch.empty((m, g, n), device=x.device, dtype=torch.bfloat16)
+    mm_mod._launch_wmma_tdm_dense_tiles(
+        x,
+        weight,
+        projected,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        num_buffers=num_buffers,
+        warp_bases=warp_bases,
+        split_k=split_k,
+    )
+    # Up to 32 rows the quantizing tiles split K where the unquantized ones
+    # do not. The FP32 sums then differ only in order, so each rounds to the
+    # same or an adjacent BF16 value (one ulp is at most 2**-7 relative).
+    torch.testing.assert_close(
+        projected.float(), unfused.float(), atol=_ATOL, rtol=2**-7
+    )
+    return projected
+
+
+# Every row tile of the quantizing reduction with one or two groups, and the
+# rows past those tiles.
+@pytest.mark.parametrize(
+    "tokens,groups",
+    [
+        pytest.param(tokens, groups, id=f"{tokens}-{groups}")
+        for tokens, groups in (
+            (1, 1),
+            (5, 2),
+            (40, 1),
+            (40, 2),
+            (80, 2),
+            (300, 1),
+            (2048, 1),
+            (2048, 2),
+        )
+    ],
+)
 def test_grouped_bf16_projection_fp8_matches_unfused(groups: int, tokens: int) -> None:
     x, weight = _two_group_operands(tokens, seed=tokens + 7)
     x, weight = x[:, :groups], weight[:groups]
     codes, scales = grouped_bf16_projection_quantize_fp8(x, weight)
+    # A different K split can move a BF16 sum by one ulp, which can cross an
+    # E4M3 rounding boundary, so compare against the same split's BF16 sum.
     expected_codes, expected_scales = quantize_fp8(
-        grouped_bf16_projection(x, weight, None, None).flatten(1),
+        _split_bf16_projection(x, weight).flatten(1),
         granularity="token_group",
         group_size=32,
         scale_encoding="ue8m0",

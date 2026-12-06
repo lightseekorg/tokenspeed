@@ -43,7 +43,10 @@ from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
     BatchTokenIDOutSlim,
     FlushCacheReqOutput,
+    GetAdmissionReqOutput,
     GetInternalStateReqOutput,
+    GetSharedPrefixPublicationReqInput,
+    GetSharedPrefixPublicationReqOutput,
     MsgpackEncoder,
     PauseSchedulerReqInput,
     ProfileReq,
@@ -52,6 +55,12 @@ from tokenspeed.runtime.engine.io_struct import (
     TokenizedGenerateReqInput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromMooncakeReqInput,
+)
+from tokenspeed.runtime.engine.request_timing import (
+    RequestClock,
+    RequestTimestamp,
+    RequestTiming,
+    RequestTimingEvents,
 )
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest
 from tokenspeed.runtime.multimodal.inputs import (
@@ -105,7 +114,12 @@ def _generate_minimal() -> list[bytes]:
     # Unnormalized defaults: the decoder must not invent normalized values.
     return _add(
         TokenizedGenerateReqInput(
-            rid="r-min", input_ids=[1, 2, 3], sampling_params=SamplingParams()
+            cache_group_id=None,
+            shared_prefix_tokens=[],
+            return_full_vocab_topk=False,
+            rid="r-min",
+            input_ids=[1, 2, 3],
+            sampling_params=SamplingParams(),
         )
     )
 
@@ -146,6 +160,7 @@ def _generate_text() -> list[bytes]:
     sampling_params.normalize(tokenizer=None)
     return _add(
         TokenizedGenerateReqInput(
+            return_full_vocab_topk=False,
             rid="r-text",
             http_worker_ipc="ipc:///tmp/worker",
             input_text="héllo wörld",
@@ -170,6 +185,10 @@ def _generate_text() -> list[bytes]:
             validation_error="rejected",
             data_parallel_rank=1,
             cache_session_id="cache-session",
+            cache_group_id="cache-group",
+            shared_prefix_tokens=[1, 3],
+            peer_holder="10.0.0.2:7100",
+            peer_expected_tokens=128,
         )
     )
 
@@ -223,6 +242,9 @@ def _generate_multimodal() -> list[bytes]:
     sampling_params.normalize(tokenizer=None)
     return _add(
         TokenizedGenerateReqInput(
+            cache_group_id=None,
+            shared_prefix_tokens=[],
+            return_full_vocab_topk=False,
             rid="r-mm",
             input_ids=list(range(60)),
             sampling_params=sampling_params,
@@ -316,6 +338,57 @@ def _control_update_mooncake() -> list[bytes]:
     )
 
 
+def _control_output_admission() -> list[bytes]:
+    return [
+        zmq_wire.encode_control(
+            GetAdmissionReqOutput(
+                success=True,
+                dp_rank=2,
+                contract_version=1,
+                free_slots=7,
+                total_slots=8,
+                available_blocks=29,
+                total_blocks=32,
+                host_free_blocks=40,
+                host_total_blocks=64,
+                retracted=3,
+                waiting=4,
+                max_tokens=8192,
+                capacity_token_step=1024,
+                capacity_blocks=[1, 2, 3, 4],
+                cache_group_contract=1,
+                shared_prefix_publication_contract=1,
+                shared_prefix_storage_enabled=True,
+            )
+        )
+    ]
+
+
+def _control_shared_prefix_publication() -> list[bytes]:
+    return _control(
+        GetSharedPrefixPublicationReqInput(
+            query_id="nonce-7", input_ids=[1, 2, 3], max_prefix_tokens=2
+        )
+    )
+
+
+def _control_output_shared_prefix_publication() -> list[bytes]:
+    return [
+        zmq_wire.encode_control(
+            GetSharedPrefixPublicationReqOutput(
+                success=True,
+                message="",
+                query_id="nonce-7",
+                dp_rank=2,
+                status="published",
+                confirmed_prefix_tokens=2,
+                storage_namespace="deployment-v1",
+                cache_epoch=7,
+            )
+        )
+    ]
+
+
 def _control_output_internal_state() -> list[bytes]:
     return [
         zmq_wire.encode_control(
@@ -328,6 +401,7 @@ def _control_output_internal_state() -> list[bytes]:
 
 def _output_slim() -> list[bytes]:
     batch = BatchTokenIDOutSlim(
+        output_full_vocab_topk=[],
         rids=["a", "b", "c"],
         output_ids=[[1, 2], [], [300000]],
         finished_reasons=["", "stop", "abort"],
@@ -342,6 +416,8 @@ def _output_slim() -> list[bytes]:
         kv_active_pages=1000,
         kv_total_pages=4096,
         kv_used_pages=1500,
+        num_resident_tokens=5_000_000_000,
+        num_waiting_uncached_tokens=3_000_000_000,
     )
     return [bytes(f) for f in _ENCODER.encode(batch)]
 
@@ -350,6 +426,7 @@ def _output_slim_tail() -> list[bytes]:
     # The columns a frontend renders beyond the tokens: finish details,
     # speculation, prompt logprobs and top-k alternatives.
     batch = BatchTokenIDOutSlim(
+        output_full_vocab_topk=[],
         rids=["a", "b"],
         output_ids=[[7], [8]],
         finished_reasons=["stop", "abort"],
@@ -376,7 +453,40 @@ def _output_slim_tail() -> list[bytes]:
         output_top_logprobs_val=[[[-0.25, -3.0]], []],
         output_top_logprobs_idx=[[[7, 1]], []],
         output_token_cumulative_probs_val=[[0.75], []],
+        reasoning_tokens=[1, 0],
     )
+    return [bytes(f) for f in _ENCODER.encode(batch)]
+
+
+def _output_slim_timing() -> list[bytes]:
+    batch = msgspec.msgpack.decode(_output_slim_tail()[0], type=BatchTokenIDOutSlim)
+    batch.request_timing = [
+        RequestTiming(
+            role="decode",
+            dp_rank=2,
+            tp_rank=3,
+            clock=RequestClock(
+                host_id="worker-a",
+                process_instance_id="process-a",
+                clock_sync="unknown",
+                clock_uncertainty_ns="17",
+            ),
+            events=RequestTimingEvents(
+                accepted=RequestTimestamp(
+                    ts_unix_ns="1700000000000000001", ts_mono_ns="9007199254740993"
+                ),
+                kv_ready=RequestTimestamp(
+                    ts_unix_ns="1700000000200000002", ts_mono_ns="9007199454740994"
+                ),
+                finished=RequestTimestamp(
+                    ts_unix_ns="1700000000500000003", ts_mono_ns="9007199754740995"
+                ),
+            ),
+            kv_output_tokens=1,
+            e2e_latency_s=0.75,
+        ),
+        None,
+    ]
     return [bytes(f) for f in _ENCODER.encode(batch)]
 
 
@@ -465,6 +575,7 @@ def _handshake_ready_response() -> list[bytes]:
                 spatial_merge_size=2,
                 image_token_id=248056,
                 video_token_id=248057,
+                output_vocab_size=248000,
             )
         )
     ]
@@ -481,9 +592,13 @@ FIXTURES = {
     "control_update_distributed": _control_update_distributed,
     "control_update_mooncake": _control_update_mooncake,
     "control_output_flush": _control_output_flush,
+    "control_output_admission": _control_output_admission,
+    "control_shared_prefix_publication": _control_shared_prefix_publication,
+    "control_output_shared_prefix_publication": _control_output_shared_prefix_publication,
     "control_output_internal_state": _control_output_internal_state,
     "output_slim": _output_slim,
     "output_slim_tail": _output_slim_tail,
+    "output_slim_timing": _output_slim_timing,
     "output_slim_prefix9": _output_slim_prefix9,
     "handshake_hello": _handshake_hello,
     "handshake_init": _handshake_init,

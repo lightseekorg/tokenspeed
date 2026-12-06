@@ -22,12 +22,14 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <unordered_set>
 #include <utility>
 
 #include <spdlog/spdlog.h>
 
+#include "core/profile_span.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -43,13 +45,10 @@ TierTransferManager::TierTransferManager(CacheCoordinator& coordinator) : coordi
 
 std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreSourceGuard guard,
                                                                           HostStoreCause cause) {
+    ProfileSpan profile_span{"TierTransferManager::StartPendingStores"};
     _assert(cause == HostStoreCause::kPublication || cause == HostStoreCause::kFinish,
             "only publication and finish drain the pending-store queue");
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(cause)];
-    std::vector<CacheKey> keys;
-    std::vector<CacheBlockRef> device_block_refs;
-    std::vector<std::uint32_t> group_ids;
-    std::vector<std::int32_t> buckets;
     // Keys already travelling: every ticket of every in-flight write-back
     // whose ACK publishes it -- an eviction write-back's key may never be
     // published (its segment can be cancelled), so it is stored again.
@@ -65,35 +64,13 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             storing_keys.insert(ticket.key);
         }
     }
-    for (auto& candidate : coordinator_.TakePendingStores()) {
-        if (coordinator_.ContainsHostCachedBlock(candidate.key)) {
-            ++stats.host_cached;
-            continue;
-        }
-        if (!storing_keys.insert(candidate.key).second) {
-            ++stats.in_flight;
-            continue;
-        }
-
-        CacheBlockRef device_block_ref = coordinator_.AcquireDeviceCachedBlock(candidate.key);
-        if (!device_block_ref) {
-            ++stats.evicted_before_drain;
-            continue;
-        }
-
-        group_ids.push_back(candidate.key.group_id);
-        // The Host copy lives in its Device source's bucket (same owner).
-        buckets.push_back(coordinator_.Allocator(static_cast<std::int32_t>(candidate.key.group_id))
-                              .BucketOf(device_block_ref->Location()));
-        keys.push_back(std::move(candidate.key));
-        device_block_refs.push_back(std::move(device_block_ref));
-    }
-
+    auto [keys, device_block_refs, group_ids, buckets] =
+        acquireStoreSources(stats, storing_keys, std::numeric_limits<std::size_t>::max());
     if (keys.empty()) {
         return std::nullopt;
     }
 
-    CacheCoordinator::HostAllocationBatch host_allocation = coordinator_.AcquireHostBlocks(group_ids, buckets);
+    HostCache::HostAllocationBatch host_allocation = coordinator_.Host().AcquireHostCopies(group_ids, buckets);
     _assert(host_allocation.blocks.size() == keys.size(), "Host allocation result must stay aligned");
     stats.no_placement += host_allocation.stats.unallocated;
 
@@ -114,7 +91,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             .group_id = group_ids[i],
             .source_page = manager.ResolveCacheBlockId(*device_block_refs[i]),
             .destination_page = manager.ResolveCacheBlockId(*host_block_ref),
-            .content_hash = keys[i].content_hash,
+            .content_hash = keys[i].content_hash.ToString(),
             .page_offset = keys[i].page_offset,
         });
         // A stream-ordered store resolves the source page id and lets the
@@ -145,15 +122,99 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     };
 }
 
+TierTransferManager::StoreSources TierTransferManager::acquireStoreSources(
+    WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys, std::size_t max_sources) {
+    StoreSources sources;
+    while (sources.keys.size() < max_sources && coordinator_.Host().HasPendingStores()) {
+        for (auto& candidate : coordinator_.Host().TakePendingStores(max_sources - sources.keys.size())) {
+            if (coordinator_.Host().ContainsHostCachedBlock(candidate.key)) {
+                ++stats.host_cached;
+                continue;
+            }
+            if (!storing_keys.insert(candidate.key).second) {
+                ++stats.in_flight;
+                continue;
+            }
+
+            CacheBlockRef device_block_ref = coordinator_.AcquireDeviceCachedBlock(candidate.key);
+            if (!device_block_ref) {
+                ++stats.evicted_before_drain;
+                continue;
+            }
+
+            sources.group_ids.push_back(candidate.key.group_id);
+            // The Host copy lives in its Device source's bucket (same owner).
+            sources.buckets.push_back(coordinator_.Allocator(static_cast<std::int32_t>(candidate.key.group_id))
+                                          .BucketOf(device_block_ref->Location()));
+            sources.keys.push_back(std::move(candidate.key));
+            sources.device_block_refs.push_back(std::move(device_block_ref));
+        }
+    }
+    return sources;
+}
+
+std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(const SharedL2Config& limits) {
+    ProfileSpan profile_span{"TierTransferManager::StartSharedL2Writes"};
+    WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
+    std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
+    for (const auto& [op_id, write] : shared_l2_writes_) {
+        storing_keys.insert(write.keys.begin(), write.keys.end());
+    }
+    std::vector<SharedL2WriteOperation> writes;
+    while (shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight)) {
+        StoreSources sources =
+            acquireStoreSources(stats, storing_keys, static_cast<std::size_t>(limits.max_keys_per_write));
+        if (sources.keys.empty()) {
+            break;
+        }
+        SharedL2WriteOperation write{.op_id = nextOpId(), .keys = sources.keys, .buckets = std::move(sources.buckets)};
+        write.device_blocks.reserve(sources.keys.size());
+        const auto write_carries_checkpoint = [&write](const ContentHash& hash) {
+            return std::ranges::any_of(write.checkpoints, [&](const CheckpointTree::Checkpoint& checkpoint) {
+                return (checkpoint.tail ? checkpoint.tail->hash : ContentHash{checkpoint.prefix_hashes.back()}) == hash;
+            });
+        };
+        for (std::size_t i = 0; i < sources.keys.size(); ++i) {
+            const CacheKey& key = sources.keys[i];
+            write.device_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(key.group_id))
+                                              .ResolveCacheBlockId(*sources.device_block_refs[i]));
+            ++stats.blocks[key.group_id];
+            // A checkpoint rides with its State block, once per
+            // write: the owner records it when the block is registered.
+            if (!coordinator_.GroupIsState(key.group_id) || write_carries_checkpoint(key.content_hash)) {
+                continue;
+            }
+            if (std::optional<CheckpointTree::Checkpoint> checkpoint =
+                    coordinator_.Checkpoints().CheckpointOf(key.content_hash)) {
+                write.checkpoints.push_back(std::move(*checkpoint));
+            }
+        }
+        shared_l2_writes_.emplace(write.op_id,
+                                  InFlightSharedL2Write{.keys = std::move(sources.keys),
+                                                        .device_block_refs = std::move(sources.device_block_refs)});
+        ++stats.ops;
+        writes.push_back(std::move(write));
+    }
+    return writes;
+}
+
+void TierTransferManager::CompleteSharedL2Write(const cache::SharedL2WriteDone& event) {
+    // The record goes with its pins: the sources are evictable again.
+    if (shared_l2_writes_.erase(event.op_id) != 1) {
+        throw std::invalid_argument("completion of an unknown shared L2 write");
+    }
+}
+
 bool TierTransferManager::HasPinnedStoresInFlight() const {
-    return std::ranges::any_of(
-        write_backs_, [](const auto& entry) { return entry.second.guard == StoreSourceGuard::kPinnedUntilAck; });
+    return !shared_l2_writes_.empty() || std::ranges::any_of(write_backs_, [](const auto& entry) {
+        return entry.second.guard == StoreSourceGuard::kPinnedUntilAck;
+    });
 }
 
 LoadBackOperation TierTransferManager::StartPrefixLoad(std::vector<BlockTransfer> block_transfers) {
     _assert(!block_transfers.empty(), "prefix load requires at least one block transfer");
     for (const BlockTransfer& pair : block_transfers) {
-        _assert(coordinator_.IsHostCachedBlock(pair.source->Location()),
+        _assert(coordinator_.Host().IsHostCachedBlock(pair.source->Location()),
                 "pinned Host block lost its cache entry before load emission");
     }
     LoadBackOperation op = startLoadBack(std::move(block_transfers));
@@ -169,7 +230,11 @@ LoadBackOperation TierTransferManager::startLoadBack(std::vector<BlockTransfer> 
     const std::uint32_t op_id = nextOpId();
     const bool inserted = load_backs_.emplace(op_id, std::move(block_transfers)).second;
     _assert(inserted, "duplicate loadback op id");
-    return LoadBackOperation{op_id, std::move(transfers)};
+    return LoadBackOperation{
+        .op_id = op_id,
+        .transfers = std::move(transfers),
+        .telemetry = PrefixLoadTelemetry{.op_generation = (next_op_id_ - 1) >> 32},
+    };
 }
 
 std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_t op_id) {
@@ -194,7 +259,7 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     std::vector<HostPublication> published;
     published.reserve(stores.size());
     for (StoreTicket& ticket : stores) {
-        coordinator_.CacheHostBlock(ticket.host_block_ref, ticket.key, /*inherited_metadata=*/std::nullopt);
+        coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key, /*inherited_metadata=*/std::nullopt);
         published.push_back(HostPublication{.key = ticket.key, .block = ticket.host_block_ref});
     }
     // A segment publishes at the last ACK it waits for, in drain order,
@@ -207,7 +272,7 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         }
         const std::size_t num_members = segment->segment.members.size();
         std::vector<HostPublication> settled =
-            coordinator_.SettleEvictedSegment(std::move(segment->segment), /*placed_on_host=*/true);
+            coordinator_.Host().SettleEvictedSegment(std::move(segment->segment), /*placed_on_host=*/true);
         eviction_stats.cancelled += num_members - settled.size();
         published.insert(published.end(), std::make_move_iterator(settled.begin()),
                          std::make_move_iterator(settled.end()));
@@ -217,14 +282,15 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
 }
 
 std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
-    std::vector<CacheCoordinator::EvictedSegment> segments = coordinator_.TakeEvictedSegments();
+    std::vector<CacheEvictor::EvictedSegment> segments = coordinator_.TakeEvictedSegments();
     if (segments.empty()) {
         return std::nullopt;
     }
+    ProfileSpan profile_span{"TierTransferManager::StartEvictionStores"};
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kEviction)];
     // The newest Device access first, recording order among equals: the
     // placement drops whole segments from the back, the oldest first.
-    std::ranges::stable_sort(segments, std::ranges::greater{}, &CacheCoordinator::EvictedSegment::newest_access_epoch);
+    std::ranges::stable_sort(segments, std::ranges::greater{}, &CacheEvictor::EvictedSegment::newest_access_epoch);
     const InFlightHostBlocks in_flight_blocks = inFlightHostBlocks();
     std::vector<std::vector<StoreWait>> stores(segments.size());
     // Per row to place, its member's index in its segment, with the group and
@@ -232,7 +298,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
     std::vector<std::size_t> member_of_row;
     std::vector<std::uint32_t> group_ids;
     std::vector<std::int32_t> buckets;
-    std::vector<CacheCoordinator::HostSegmentRows> segment_rows;
+    std::vector<HostCache::HostSegmentRows> segment_rows;
     // The row copying each key. A key recorded twice is copied once: the
     // segments recording it were merged (TakeEvictedSegments), and its later
     // members share that row's block.
@@ -240,7 +306,8 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
     for (std::size_t s = 0; s < segments.size(); ++s) {
         const std::size_t first_row = member_of_row.size();
         for (std::size_t m = 0; m < segments[s].members.size(); ++m) {
-            CacheCoordinator::EvictedBlock& member = segments[s].members[m];
+            CacheEvictor::EvictedBlock& member = segments[s].members[m];
+            if (member.copy_required) continue;  // destination already reserved by the joint plan
             if (member.host_block) {
                 ++stats.host_cached;  // held since the eviction
                 continue;
@@ -262,10 +329,10 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
                                   .BucketOf(member.device_location));
         }
         segment_rows.push_back(
-            CacheCoordinator::HostSegmentRows{.first_row = first_row, .past_end_row = member_of_row.size()});
+            HostCache::HostSegmentRows{.first_row = first_row, .past_end_row = member_of_row.size()});
     }
-    CacheCoordinator::HostAllocationBatch host_allocation =
-        coordinator_.AcquireHostSegments(group_ids, buckets, segment_rows);
+    HostCache::HostAllocationBatch host_allocation;
+    if (!group_ids.empty()) host_allocation = coordinator_.Host().AcquireHostSegments(group_ids, buckets, segment_rows);
     _assert(host_allocation.blocks.size() == member_of_row.size(), "Host allocation result must stay aligned");
 
     // A stream-ordered store: the Device sources left the index at the
@@ -277,43 +344,49 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
     std::shared_ptr<const StoreInFlight> in_flight;
     std::vector<CacheTransfer> transfers;
     std::vector<StoreTicket> tickets;
+    const auto copy = [&](CacheEvictor::EvictedBlock& member, CacheBlockRef destination) {
+        const auto& allocator = coordinator_.Allocator(static_cast<std::int32_t>(member.key.group_id));
+        FatalCheck(allocator.BucketOf(member.device_location) == allocator.BucketOf(destination->Location()),
+                   "reserved Host destination has the source owner");
+        if (!op_id) {
+            op_id = nextOpId();
+            in_flight = std::make_shared<StoreInFlight>();
+        }
+        transfers.push_back(CacheTransfer{.group_id = member.key.group_id,
+                                          .source_page = allocator.ResolveDeviceCacheBlockId(member.device_location),
+                                          .destination_page = allocator.ResolveCacheBlockId(*destination),
+                                          .content_hash = member.key.content_hash.ToString(),
+                                          .page_offset = member.key.page_offset});
+        tickets.push_back(StoreTicket{member.key, CacheBlockRef{}, destination});
+        member.host_block = std::move(destination);
+        member.copy_required = false;
+        ++stats.blocks[member.key.group_id];
+        if (member.written_back_before) ++stats.recopied;
+    };
     for (std::size_t s = 0; s < segments.size(); ++s) {
-        const CacheCoordinator::HostSegmentRows& row_range = segment_rows[s];
+        const HostCache::HostSegmentRows& row_range = segment_rows[s];
         // A segment is placed whole or not at all.
         if (row_range.first_row < row_range.past_end_row && !host_allocation.blocks[row_range.first_row]) {
             // Its rows and the later members that would have shared them.
             stats.no_placement += static_cast<std::uint64_t>(std::ranges::count_if(
-                segments[s].members, [](const CacheCoordinator::EvictedBlock& member) { return !member.host_block; }));
-            coordinator_.SettleEvictedSegment(std::move(segments[s]), /*placed_on_host=*/false);
+                segments[s].members, [](const CacheEvictor::EvictedBlock& member) { return !member.host_block; }));
+            coordinator_.Host().SettleEvictedSegment(std::move(segments[s]), /*placed_on_host=*/false);
             continue;
         }
+        bool emitted = false;
+        for (auto& member : segments[s].members) {
+            if (!member.copy_required) continue;
+            copy(member, std::move(member.host_block));
+            emitted = true;
+        }
         for (std::size_t row = row_range.first_row; row < row_range.past_end_row; ++row) {
-            CacheCoordinator::EvictedBlock& member = segments[s].members[member_of_row[row]];
-            CacheBlockRef& host_block = host_allocation.blocks[row];
-            _assert(static_cast<bool>(host_block), "a segment is placed whole or not at all");
-            const GroupAllocator& allocator = coordinator_.Allocator(static_cast<std::int32_t>(member.key.group_id));
-            _assert(allocator.BucketOf(member.device_location) == allocator.BucketOf(host_block->Location()),
-                    "Host store pairs blocks of different owners");
-            if (!op_id) {
-                op_id = nextOpId();
-                in_flight = std::make_shared<StoreInFlight>();
-            }
-            transfers.push_back(CacheTransfer{
-                .group_id = member.key.group_id,
-                .source_page = allocator.ResolveDeviceCacheBlockId(member.device_location),
-                .destination_page = allocator.ResolveCacheBlockId(*host_block),
-                .content_hash = member.key.content_hash,
-                .page_offset = member.key.page_offset,
-            });
-            tickets.push_back(StoreTicket{member.key, CacheBlockRef{}, host_block});
-            member.host_block = std::move(host_block);
-            ++stats.blocks[member.key.group_id];
-            if (member.written_back_before) {
-                ++stats.recopied;
-            }
+            CacheEvictor::EvictedBlock& member = segments[s].members[member_of_row[row]];
+            FatalCheck(bool(host_allocation.blocks[row]), "a Host segment is placed whole");
+            copy(member, std::move(host_allocation.blocks[row]));
+            emitted = true;
         }
         // A key's later members share the block its row was placed in.
-        for (CacheCoordinator::EvictedBlock& member : segments[s].members) {
+        for (CacheEvictor::EvictedBlock& member : segments[s].members) {
             if (!member.host_block) {
                 const std::size_t row = row_of_key.at(member.key);
                 _assert(row >= row_range.first_row && row < row_range.past_end_row,
@@ -322,14 +395,15 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
                 ++stats.in_flight;  // queued twice in this drain
             }
         }
-        if (row_range.first_row < row_range.past_end_row) {
+        if (emitted) {
             stores[s].push_back(StoreWait{.op_id = *op_id, .in_flight = in_flight});
         }
         if (stores[s].empty()) {
             // Every member is on the Host already: nothing to wait for.
             const std::size_t num_members = segments[s].members.size();
             stats.cancelled +=
-                num_members - coordinator_.SettleEvictedSegment(std::move(segments[s]), /*placed_on_host=*/true).size();
+                num_members -
+                coordinator_.Host().SettleEvictedSegment(std::move(segments[s]), /*placed_on_host=*/true).size();
             continue;
         }
         in_flight_segments_.push_back(
@@ -353,10 +427,58 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
     };
 }
 
+std::int32_t TierTransferManager::DemoteInFlightEvictions(std::span<const CacheKey> keys) {
+    if (in_flight_segments_.empty() || keys.empty()) {
+        return 0;
+    }
+    const std::unordered_set<CacheKey, CacheKeyHash> demoted_keys(keys.begin(), keys.end());
+    std::int32_t demoted = 0;
+    // Per key, the members holding its Host entry to publish into: the Host
+    // held it when the Device entry was evicted, or an earlier store
+    // published it since.
+    std::unordered_map<CacheKey, std::uint32_t, CacheKeyHash> host_entry_holds;
+    for (InFlightSegment& in_flight : in_flight_segments_) {
+        for (CacheEvictor::EvictedBlock& member : in_flight.segment.members) {
+            if (!demoted_keys.contains(member.key)) {
+                continue;
+            }
+            const bool holds_host_entry =
+                member.host_block && member.host_block == coordinator_.Store().AcquireHostCachedBlock(member.key);
+            if (holds_host_entry) {
+                ++host_entry_holds[member.key];
+            }
+            if (!member.metadata.demoted) {
+                member.metadata.eviction.last_access_epoch = CacheStore::kDemotedAccessEpoch;
+                member.metadata.eviction.was_acquired = false;
+                member.metadata.demoted = true;
+                // One publishing into a Host entry counts with that entry.
+                demoted += holds_host_entry ? 0 : 1;
+            }
+        }
+    }
+    // The settlement keeps the newer of a member's date and its Host entry's,
+    // so the Host entry is dated back here.
+    for (const auto& [key, holds] : host_entry_holds) {
+        demoted += coordinator_.Host().DemoteHostEntryHeldByWriteBack(key, holds) ? 1 : 0;
+    }
+    return demoted;
+}
+
 void TierTransferManager::CompleteLoadBack(std::uint32_t op_id) {
     // Both ends were pinned for the copy; the destinations were published
     // when the admission claimed the Host hit, so the ACK only lets go.
     load_backs_.erase(op_id);
+}
+
+std::vector<std::unordered_set<std::int32_t>> TierTransferManager::LoadBackDestinations() const {
+    std::vector<std::unordered_set<std::int32_t>> destinations(static_cast<std::size_t>(coordinator_.NumGroups()));
+    for (const auto& [op_id, transfers] : load_backs_) {
+        for (const BlockTransfer& transfer : transfers) {
+            const GroupAllocator& allocator = coordinator_.Allocator(static_cast<std::int32_t>(transfer.group_id));
+            destinations[transfer.group_id].insert(allocator.ResolveCacheBlockId(*transfer.destination));
+        }
+    }
+    return destinations;
 }
 
 TierTransferManager::InFlightHostBlocks TierTransferManager::inFlightHostBlocks() const {
@@ -388,7 +510,7 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
     // an earlier store carries it (the image then waits for that store too),
     // else a Host block acquired in the Device block's bucket and copied by
     // the retraction's own write-back -- one row to place.
-    if (coordinator_.HasHostPool()) {
+    if (coordinator_.Host().HasPool()) {
         const InFlightHostBlocks in_flight = inFlightHostBlocks();
         // The rows to place by boundary, each content hash numbered in the
         // order the image's slots first name it, the prefix-closed groups'
@@ -414,7 +536,7 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
                 if (numbered) {
                     rows_by_boundary.emplace_back();
                 }
-                if (CacheBlockRef cached = coordinator_.FindHostCachedBlock(slot.key)) {
+                if (CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(slot.key)) {
                     slot.block = std::move(cached);
                     split.host_slots[static_cast<std::size_t>(g)].push_back(std::move(slot));
                     continue;
@@ -440,8 +562,8 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
             if (rows.empty()) {
                 continue;  // the Host serves every slot at this hash already
             }
-            split.boundaries.push_back(CacheCoordinator::HostSegmentRows{
-                .first_row = split.slots.size(), .past_end_row = split.slots.size() + rows.size()});
+            split.boundaries.push_back(HostCache::HostSegmentRows{.first_row = split.slots.size(),
+                                                                  .past_end_row = split.slots.size() + rows.size()});
             for (Row& row : rows) {
                 split.group_ids.push_back(row.group_id);
                 split.buckets.push_back(row.bucket);
@@ -462,7 +584,7 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
     };
     if (!split.boundaries.empty()) {
         split.num_host_boundaries =
-            coordinator_.NumHostBoundariesThatFit(split.group_ids, split.buckets, split.boundaries);
+            coordinator_.Host().NumHostBoundariesThatFit(split.group_ids, split.buckets, split.boundaries);
     }
     if (!coordinator_.SnapshotPoolHolds(tables, num_tokens, host_served(split.boundaries.size()))) {
         split.shortfall = ImageShortfall::kSnapshotPool;
@@ -481,7 +603,7 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
     // The split's Host slots: Host entries, or the blocks of stores in flight.
     for (const std::vector<ImageSlot>& slots : split.host_slots) {
         for (const ImageSlot& slot : slots) {
-            if (coordinator_.ContainsHostCachedBlock(slot.key)) {
+            if (coordinator_.Host().ContainsHostCachedBlock(slot.key)) {
                 ++stats.host_cached;
             } else {
                 ++stats.in_flight;
@@ -496,8 +618,8 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
     std::vector<StoreTicket> tickets;
     std::vector<BlockTransfer> host_store_pairs;
     if (!split.slots.empty()) {
-        CacheCoordinator::HostAllocationBatch host_blocks =
-            coordinator_.AcquireHostBoundaries(split.group_ids, split.buckets, split.boundaries);
+        HostCache::HostAllocationBatch host_blocks =
+            coordinator_.Host().AcquireHostBoundaries(split.group_ids, split.buckets, split.boundaries);
         const std::size_t num_host_rows =
             split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
         _assert(host_blocks.stats.allocated == num_host_rows,
@@ -538,7 +660,7 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
         const std::uint32_t op_id = nextOpId();
         std::vector<CacheTransfer> transfers = resolveTransfers(host_store_pairs);
         for (std::size_t i = 0; i < transfers.size(); ++i) {
-            transfers[i].content_hash = host_store_pairs[i].key.content_hash;
+            transfers[i].content_hash = host_store_pairs[i].key.content_hash.ToString();
             transfers[i].page_offset = host_store_pairs[i].key.page_offset;
             ++stats.blocks[transfers[i].group_id];
         }
@@ -579,12 +701,13 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
 }
 
 SnapshotRestoreOperation TierTransferManager::StartSnapshotRestore(
-    const std::string& request_id, ReqPoolIndex request_pool_index, std::shared_ptr<SnapshotSlotIndex> blob_slot,
-    std::vector<BlockTransfer> load_pairs, std::vector<BlockTransfer> snapshot_pairs, std::uint64_t access_epoch) {
+    const std::string& request_id, ReqPoolIndex request_pool_index, DecodeSlotIndex decode_slot,
+    std::shared_ptr<SnapshotSlotIndex> blob_slot, std::vector<BlockTransfer> load_pairs,
+    std::vector<BlockTransfer> snapshot_pairs, std::uint64_t access_epoch) {
     _assert(request_pool_index.valid(), "a restore imports the slot-state blob into a request-pool row");
     _assert(blob_slot != nullptr && blob_slot->valid(), "a restore imports from the image's blob slot");
     for (const BlockTransfer& pair : load_pairs) {
-        _assert(coordinator_.IsHostCachedBlock(pair.source->Location()),
+        _assert(coordinator_.Host().IsHostCachedBlock(pair.source->Location()),
                 "a restore's Host L2 row must come from a published Host entry");
     }
     SnapshotRestoreOperation op{
@@ -594,6 +717,12 @@ SnapshotRestoreOperation TierTransferManager::StartSnapshotRestore(
         .snapshot_slot = blob_slot->slot_,
         .transfers = resolveTransfers(load_pairs),
         .source_tier = std::vector<HostTier>(load_pairs.size(), HostTier::kL2),
+        .telemetry =
+            RestoreTelemetry{
+                .op_generation = (next_op_id_ - 1) >> 32,
+                .slot_generation = request_pool_index.generation(),
+                .slot_previous_admission_id = request_pool_index.previous_admission_id(),
+            },
     };
     // Only the L2 rows are Host L2 traffic; the snapshot-pool rows follow.
     if (!op.transfers.empty()) {
@@ -615,6 +744,7 @@ SnapshotRestoreOperation TierTransferManager::StartSnapshotRestore(
                                                        .transfers = std::move(transfers),
                                                        .blob_slot = std::move(blob_slot),
                                                        .request_pool_index = std::move(request_pool_index),
+                                                       .decode_slot = std::move(decode_slot),
                                                        .access_epoch = access_epoch})
             .second;
     _assert(inserted, "duplicate snapshot restore op id");
@@ -630,10 +760,10 @@ std::optional<std::string> TierTransferManager::SnapshotRestoreRequest(std::uint
     return it == snapshot_restores_.end() ? std::nullopt : std::optional<std::string>{it->second.request_id};
 }
 
-ReqPoolIndex TierTransferManager::CompleteSnapshotRestore(std::uint32_t op_id, bool publish) {
+TierTransferManager::RestoredSlots TierTransferManager::CompleteSnapshotRestore(std::uint32_t op_id, bool publish) {
     auto it = snapshot_restores_.find(op_id);
     if (it == snapshot_restores_.end()) {
-        return ReqPoolIndex{};
+        return RestoredSlots{};
     }
     // The L2-tier rows are the request's own prefix pages, copied back whole:
     // publish them as they were published before the retraction.
@@ -648,9 +778,10 @@ ReqPoolIndex TierTransferManager::CompleteSnapshotRestore(std::uint32_t op_id, b
     // The row the blob was imported into goes back to the request (or, for a
     // request that is gone, to the allocator); the blob slot's last owner
     // may be this ticket.
-    ReqPoolIndex request_pool_index = std::move(it->second.request_pool_index);
+    RestoredSlots slots{.request_pool_index = std::move(it->second.request_pool_index),
+                        .decode_slot = std::move(it->second.decode_slot)};
     snapshot_restores_.erase(it);
-    return request_pool_index;
+    return slots;
 }
 
 std::vector<CacheTransfer> TierTransferManager::resolveTransfers(std::span<const BlockTransfer> block_transfers) const {
@@ -669,7 +800,7 @@ std::vector<CacheTransfer> TierTransferManager::resolveTransfers(std::span<const
             .group_id = block_transfer.group_id,
             .source_page = manager.ResolveCacheBlockId(*block_transfer.source),
             .destination_page = manager.ResolveCacheBlockId(*block_transfer.destination),
-            .content_hash = block_transfer.key.content_hash,
+            .content_hash = block_transfer.key.content_hash.ToString(),
             .page_offset = block_transfer.key.page_offset,
         });
     }

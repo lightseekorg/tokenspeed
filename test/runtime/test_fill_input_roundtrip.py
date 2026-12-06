@@ -31,7 +31,7 @@ import sys
 
 import pytest
 import torch
-from tokenspeed_scheduler import (
+from tokenspeed_engine.scheduler import (
     AttnKind,
     CacheGroupConfig,
     RequestSpec,
@@ -112,6 +112,7 @@ def buffers(request, monkeypatch):
 def _scheduler(*, token_budget: int, mixed: bool) -> Scheduler:
     config = SchedulerConfig()
     config.max_batch_size = PAD_POOL - 1
+    config.max_resident_requests = PAD_POOL - 1
     config.max_scheduled_tokens = token_budget
     config.prefix_granularity = 4
     config.num_device_pages = 128
@@ -172,6 +173,8 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert len(op.request_ids) == 2
     _fill(ib, runtime, op)
     assert ib.all_extends_mid_chunk is False
+    assert list(op.execution_slot_fresh) == [True, False]
+    assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
 def test_tokens_and_extend_facts_land_intact(buffers):
@@ -221,3 +224,38 @@ def test_shorter_chunk_clears_previous_token_tail(buffers):
     assert ib.extend_prefix_lens_cpu[0].item() == 8
     assert ib.extend_prompt_lens_cpu[0].item() == len(tokens)
     assert ib.input_ids_buf[total:].tolist() == [1] * (ib.max_num_tokens - total)
+
+
+def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
+    """A graph replays padded rows too; their state writes land on the sink
+    row, whatever a previous, larger batch left in the buffer."""
+    ib, runtime = buffers
+    pad = ib.execution_slot_padding
+    assert pad == MAX_BS + 1
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0
+
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    for rid in ("a", "b"):
+        _submit(scheduler, rid, [300, 301, 302, 303])
+    _fill(ib, runtime, scheduler.next_execution_plan().forward[0])
+    op = scheduler.next_execution_plan().forward[0]
+    assert op.num_extends() == 0 and len(op.request_ids) == 2
+    ib.state_write_req_pool_indices_buf.fill_(-1)
+    _fill(ib, runtime, op)
+
+    rows = ib.state_write_req_pool_indices_buf.tolist()
+    assert rows[:2] == list(op.request_pool_indices)
+    assert rows[2:] == [PAD_POOL] * (MAX_BS - 2)
+    assert ib.execution_slots_buf.tolist() == list(op.execution_slots) + [pad] * (
+        MAX_BS - 2
+    )
+    assert ib.req_pool_indices_buf.tolist() == list(op.request_pool_indices) + [0] * (
+        MAX_BS - 2
+    )
+    assert ib.fresh_execution_slots().numel() == 0
+
+    ib.fill_dummy_decode_buffers(batch_size=1, total_tokens=1)
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0

@@ -25,7 +25,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Iterable
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import nn
@@ -44,6 +44,9 @@ from tokenspeed.runtime.model_loader.weight_utils import (
 )
 from tokenspeed.runtime.models.base.transformer_model import BaseTransformerModel
 from tokenspeed.runtime.utils import add_prefix
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.moe import MoECheckpointLoader
 
 
 def _record_loaded_names(load_weights: Callable) -> Callable:
@@ -112,6 +115,44 @@ def _derive_once(post_load_weights: Callable) -> Callable:
     return wrapper
 
 
+def tied_lm_head_logits_processor(
+    processor_cls: type[LogitsProcessor],
+    config: PretrainedConfig,
+    mapping: Mapping,
+    *,
+    do_argmax: bool,
+) -> LogitsProcessor:
+    """The logits processor of an LM head tied to the vocab-parallel embedding.
+
+    The head is the embedding, vocab-sharded over attention TP, and the ranks
+    of that group hold the same rows with or without attention DP, so the
+    vocabulary is gathered over it as without DP. ``mapping.lm_head``
+    (replicated under attention DP by default) does not describe this head.
+
+    Raises:
+        ValueError: ``mapping.lm_head`` is vocab-sharded over a group other
+            than attention TP (``--lm-head-tp-size``), which cannot reshard
+            the embedding.
+    """
+    attn, lm_head = mapping.attn, mapping.lm_head
+    if lm_head.has_tp and lm_head.tp_group != attn.tp_group:
+        raise ValueError(
+            "a tied LM head is the embedding, sharded over the attention TP "
+            f"group; --lm-head-tp-size {lm_head.tp_size} cannot reshard it "
+            f"(attention TP {attn.tp_size})"
+        )
+    return processor_cls(
+        config,
+        skip_all_gather=False,
+        do_argmax=do_argmax,
+        tp_rank=attn.tp_rank,
+        tp_size=attn.tp_size,
+        tp_group=attn.tp_group,
+        attn_tp_size=attn.tp_size,
+        dp_lm_head_tp=False,
+    )
+
+
 class BaseCausalLM(nn.Module):
     """Model + lm_head + logits_processor, plus the live weight-update session.
 
@@ -148,7 +189,9 @@ class BaseCausalLM(nn.Module):
     required source must arrive exactly once; the session validates all
     models before any post-load derivation. The model declares discard
     support separately and lists its non-checkpoint preserved tensors in
-    ``weight_discard_preserved_tensors``.
+    ``weight_discard_preserved_tensors``. A quantized model additionally needs
+    its resolved ``QuantizationConfig`` to opt in to discard: every complete
+    update must regenerate encoded weights and scales in their original storage.
 
     The session fields are class-level defaults so a subclass that builds
     itself without ``BaseCausalLM.__init__`` (the speculative drafts) still
@@ -156,12 +199,17 @@ class BaseCausalLM(nn.Module):
     """
 
     model_cls: type[BaseTransformerModel]
+    logits_processor_cls: ClassVar[type[LogitsProcessor]] = LogitsProcessor
     # Whether the model's MoE layers route through the process-global expert
     # placement (redundant replicas, load counters; ``moe/expert_location.py``)
     # and its loader fills every placed slot. ``build_expert_placement``
     # refuses the placement flags for a model that does not, so a placement
     # is never installed only to be ignored.
     supports_expert_placement: ClassVar[bool] = False
+    # Whether the placed layers route rank-local rows through their own EP transport.
+    expert_placement_local_rows: ClassVar[bool] = False
+    # A heterogeneous draft that handles placement, load counters and weight moves.
+    supports_draft_eplb: ClassVar[bool] = False
     # Opt in only when complete checkpoint loading and non-parameter state
     # restoration are both defined for this model.
     supports_weight_discard: ClassVar[bool] = False
@@ -203,6 +251,7 @@ class BaseCausalLM(nn.Module):
     # above. Complete sessions require each source exactly once.
     _weight_update_required_names: set[str] | None = None
     _weight_update_source_names: set[str] | None = None
+    _weight_update_redundant_names: frozenset[str] = frozenset()
     _weight_update_load_failed: bool = False
     _weight_update_load_depth: int = 0
 
@@ -235,6 +284,7 @@ class BaseCausalLM(nn.Module):
         self._weight_update_non_unit_kv_scales = None
         self._weight_update_required_names = None
         self._weight_update_source_names = None
+        self._weight_update_redundant_names = frozenset()
         self._weight_update_load_failed = False
         self._weight_update_load_depth = 0
 
@@ -306,12 +356,17 @@ class BaseCausalLM(nn.Module):
 
     def resolve_logits_processor(self, config: PretrainedConfig) -> LogitsProcessor:
 
-        return LogitsProcessor(
+        if getattr(config, "tie_word_embeddings", False):
+            return tied_lm_head_logits_processor(
+                self.logits_processor_cls, config, self.mapping, do_argmax=False
+            )
+        return self.logits_processor_cls(
             config,
             skip_all_gather=self.mapping.attn.has_dp,
             tp_rank=self.mapping.lm_head.tp_rank,
             tp_size=self.mapping.lm_head.tp_size,
             tp_group=self.mapping.lm_head.tp_group,
+            attn_tp_size=self.mapping.attn.tp_size,
             dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
         )
 
@@ -325,6 +380,12 @@ class BaseCausalLM(nn.Module):
                 f"{type(self).__name__} does not return aux hidden states, so "
                 "EAGLE3 and DFLASH drafts cannot attach to it"
             )
+
+    def stores_capture_taps(self, ctx: ForwardContext) -> bool:
+        """Whether this forward stores the draft's taps itself (for example in
+        its decode monokernels), so that a draft's capture sink must not read
+        them as the forward produces them."""
+        return False
 
     def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
 
@@ -432,13 +493,18 @@ class BaseCausalLM(nn.Module):
 
     # Weight loading.
 
-    def get_stacked_params_mapping(self) -> list[tuple[str, str, str]]:
+    def get_stacked_params_mapping(self) -> list[tuple[str, str, int | str]]:
 
         return []
 
     def get_skip_weight_names(self) -> list[str]:
 
         return ["rotary_emb.inv_freq"]
+
+    def get_expert_checkpoint_loader(self) -> MoECheckpointLoader | None:
+        """The loader for this rank's routed experts, or None without experts."""
+
+        return None
 
     @_record_loaded_names
     def load_weights(
@@ -453,11 +519,20 @@ class BaseCausalLM(nn.Module):
         stacked_params_mapping = self.get_stacked_params_mapping()
         skip_patterns = self.get_skip_weight_names()
         params_dict: dict[str, nn.Parameter] = dict(self.named_parameters())
+        expert_loader = self.get_expert_checkpoint_loader()
         loaded: set[str] = set()
 
         for name, loaded_weight in weights:
 
             if any(pattern in name for pattern in skip_patterns):
+                continue
+
+            if expert_loader is not None and expert_loader.is_expert_checkpoint_weight(
+                name
+            ):
+                # Experts this rank does not match belong to another EP rank.
+                if expert_loader.matches(name):
+                    loaded.add(expert_loader.load(name, loaded_weight))
                 continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
@@ -519,6 +594,27 @@ class BaseCausalLM(nn.Module):
             f"{type(self).__name__} does not support weight discard"
         )
 
+    def weight_discard_redundant_checkpoint_names(self) -> frozenset[str]:
+        """Optional checkpoint aliases that do not own independent storage."""
+        return frozenset()
+
+    def weight_discard_ignored_disk_checkpoint_names(self) -> frozenset[str]:
+        """Names a full disk checkpoint may carry without a local writer."""
+        return frozenset()
+
+    def reloadable_post_load_hooks(self) -> frozenset[Any]:
+        """Return startup hooks and MoE preprocessors safe to refresh in place during disk weight updates."""
+        return frozenset()
+
+    def allow_redundant_checkpoint_names(self, names: frozenset[str]) -> None:
+        """Allow extra source names to occur once without writing a parameter."""
+        required = self._weight_update_required_names
+        if required is None:
+            raise RuntimeError("Checkpoint aliases require a complete weight update")
+        if required & names:
+            raise ValueError("Required checkpoint sources cannot also be aliases")
+        self._weight_update_redundant_names |= names
+
     def _record_weight_update_sources(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
@@ -526,7 +622,7 @@ class BaseCausalLM(nn.Module):
         received = self._weight_update_source_names
         assert required is not None and received is not None
         for name, tensor in weights:
-            if name not in required:
+            if name not in required and name not in self._weight_update_redundant_names:
                 raise ValueError(
                     f"{type(self).__name__}: unexpected checkpoint weight {name!r}"
                 )
@@ -535,6 +631,8 @@ class BaseCausalLM(nn.Module):
                     f"{type(self).__name__}: duplicate checkpoint weight {name!r}"
                 )
             received.add(name)
+            if name in self._weight_update_redundant_names:
+                continue
             yield name, tensor
 
     def _validate_weight_update_complete(self) -> None:
@@ -568,6 +666,7 @@ class BaseCausalLM(nn.Module):
         self._weight_update_non_unit_kv_scales = []
         self._weight_update_required_names = None
         self._weight_update_source_names = None
+        self._weight_update_redundant_names = frozenset()
         self._weight_update_load_failed = False
         self._weight_update_load_depth = 0
 
@@ -620,6 +719,7 @@ class BaseCausalLM(nn.Module):
         self._weight_update_non_unit_kv_scales = None
         self._weight_update_required_names = None
         self._weight_update_source_names = None
+        self._weight_update_redundant_names = frozenset()
         self._weight_update_load_failed = False
         self._weight_update_load_depth = 0
 
@@ -663,11 +763,13 @@ class BaseCausalLM(nn.Module):
                 f"{type(self).__name__} shares the target embedding and cannot "
                 "keep its own; it is not a pipeline-capable draft."
             )
-        del self.model.embed_tokens.weight
         del self.lm_head.weight
-
-        self.model.embed_tokens.weight = embed
+        self.model.embed_tokens.alias_weight(embed)
         self.lm_head.weight = head
 
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        if embed.device.type == "npu":
+            torch.npu.empty_cache()
+            torch.npu.synchronize()
+        else:
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()

@@ -20,10 +20,17 @@
 
 """What building one engine rank needs before its data plane exists: the
 model config, the process groups, the request length limits and the C++
-scheduler's config. ``rust_host.bootstrap`` runs them in this order."""
+scheduler's config. The native host runs these steps during rank startup."""
+
+from collections.abc import Callable
 
 import torch
-from tokenspeed_scheduler import StorageConfig
+from tokenspeed_engine.scheduler import (
+    DiskConfig,
+    PeerConfig,
+    SharedL2Config,
+    StorageConfig,
+)
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.engine.scheduler_utils import make_config
@@ -31,9 +38,14 @@ from tokenspeed.runtime.execution.distributed_initializer import (
     DistributedConfig,
     DistributedInitializer,
 )
+from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
-from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+from tokenspeed.runtime.utils.server_args import (
+    PortArgs,
+    ServerArgs,
+    draft_takes_decode_monokernel,
+)
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
@@ -103,23 +115,63 @@ def load_model_config(
     """
     quantization = server_args.quantization
     dtype = server_args.dtype
+    revision = server_args.revision
+    context_length = server_args.max_model_len
+    dflash = draft_of is not None and server_args.speculative_algorithm == "DFLASH"
+    if dflash:
+        # Target sets the context; draft capacity is checked against it below.
+        context_length = None
     if draft_of is not None:
         quantization = server_args.speculative_draft_model_quantization
+        # A revision is a branch, tag, or commit of one repository, so only a
+        # draft inside the target checkpoint can use the target's.
+        if not server_args.draft_model_path_use_base:
+            revision = server_args.speculative_draft_model_revision
         if dtype == "auto":
             # A draft is fed the target's hidden states and borrows its
             # embedding and LM head, so the two dtypes have to agree.
             dtype = draft_of.dtype
-    return ModelConfig(
+    config = ModelConfig(
         model_path,
         trust_remote_code=server_args.trust_remote_code,
-        revision=server_args.revision,
-        context_length=server_args.max_model_len,
+        revision=revision,
+        context_length=context_length,
         model_override_args=server_args.hf_overrides,
         dtype=dtype,
         quantization=quantization,
         server_args=server_args,
         is_draft_worker=draft_of is not None,
     )
+    if dflash:
+        # A DeepSeek YaRN draft covers its native table, whatever it declares.
+        hf_config = config.hf_config
+        rope_scaling = getattr(hf_config, "rope_parameters", None)
+        if rope_scaling is None:
+            rope_scaling = getattr(hf_config, "rope_scaling", None)
+        capacity = deepseek_yarn_native_positions(rope_scaling) or config.context_len
+        if capacity < draft_of.context_len:
+            raise ValueError(
+                f"DFlash draft covers {capacity} positions, but the target "
+                f"context is {draft_of.context_len} tokens."
+            )
+        config.context_len = draft_of.context_len
+        hf_config.dflash_target_context_len = draft_of.context_len
+    if draft_of is not None:
+        # Declared on every draft's config (a draft has no config class that
+        # declares it). Only a draft with decode monokernels of a target they
+        # serve takes them (DRAFT_MONOKERNEL_TARGETS), and packs every piece
+        # or startup fails.
+        config.hf_text_config.decode_monokernel = draft_takes_decode_monokernel(
+            bool(server_args.decode_monokernel),
+            list(getattr(draft_of.hf_config, "architectures", None) or []),
+            list(getattr(config.hf_config, "architectures", None) or []),
+        )
+        # Declared on every draft's config as well; only a draft that
+        # ServerArgs admits for it (DRAFT_QUANTIZATION_ARCHITECTURES) reads it.
+        config.hf_text_config.draft_moe_quantization = (
+            server_args.speculative_draft_moe_quantization
+        )
+    return config
 
 
 @startup_phase("distributed.init")
@@ -130,6 +182,7 @@ def init_distributed(
     gpu_id: int,
     global_rank: int,
     hidden_size: int,
+    before_memory_profile: Callable[[], None] | None = None,
 ) -> float:
     """Initialize this rank's process groups; return the free-memory floor
     the KV budget is sized against."""
@@ -151,7 +204,9 @@ def init_distributed(
         hidden_size=hidden_size,
         max_num_tokens=max_num_input_tokens,
     )
-    return DistributedInitializer.initialize(distributed_config)
+    return DistributedInitializer.initialize(
+        distributed_config, before_memory_profile=before_memory_profile
+    )
 
 
 def request_length_limits(
@@ -215,12 +270,17 @@ def scheduler_config_from_args(
     specs,
     *,
     storage_config: StorageConfig | None,
+    num_disk_pages: int,
+    disk_config: DiskConfig | None,
     max_scheduled_tokens: int,
     max_batch_size: int,
+    max_resident_requests: int,
     decode_input_tokens: int,
     overlap_schedule_depth: int,
     enable_kv_cache_events: bool,
     prefix_replay_tokens: int,
+    peer_config: PeerConfig | None,
+    shared_l2_config: SharedL2Config | None,
 ):
     """Build scheduler config from Device facts and separate Host-storage limits.
 
@@ -230,36 +290,60 @@ def scheduler_config_from_args(
             geometry, the cache groups and the Host tiers' page counts.
         storage_config: Shared storage scheduling limits, or None
             when no storage backend is configured.
+        num_disk_pages: The Disk tier's LCM blocks including the null page,
+            0 without the tier.
+        disk_config: The Disk tier's limits (``cache/disk.py``), or None
+            without the tier.
         max_scheduled_tokens: Per-step prefill token budget.
         max_batch_size: Rank-local batch slots.
+        max_resident_requests: Rank-local resident request slots.
         decode_input_tokens: Verify width per decode step.
         overlap_schedule_depth: Dispatched-but-uncommitted plans allowed.
         enable_kv_cache_events: Whether KV cache events are published.
         prefix_replay_tokens: DSpark prefix replay tokens, 0 without.
+        peer_config: Peer prefix sharing's limits (``cache/peer.py``), or
+            None without peer sharing.
+        shared_l2_config: With a shared L2 pool as the Host tier, the
+            scheduler's ``SharedL2Config``; None without a pool.
     """
+    # Both explicit batching policy and allocated device workspace constrain the
+    # same summed-page budget. Decode capacity remains the cache arena's limit.
+    prefill_limits = [
+        limit
+        for limit in (
+            server_args.chunk_prefill_kv_size,
+            specs.cache_storage.get("prefill_kv_capacity", 0),
+        )
+        if limit
+    ]
+    prefill_kv_rows = min(prefill_limits) if prefill_limits else 0
     geometry = specs.cache_geometry
     has_l3 = server_args.kvstore_storage_backend is not None
-    return make_config(
+    config = make_config(
         num_device_pages=geometry.num_device_pages,
         max_scheduled_tokens=max_scheduled_tokens,
         max_kv_page_num=(
-            0
-            if server_args.chunk_prefill_kv_size is None
-            else (server_args.chunk_prefill_kv_size + geometry.prefix_granularity - 1)
+            (prefill_kv_rows + geometry.prefix_granularity - 1)
             // geometry.prefix_granularity
         ),
         max_batch_size=max_batch_size,
+        max_resident_requests=max_resident_requests,
         prefix_granularity=geometry.prefix_granularity,
         num_host_pages=specs.num_host_pages,
-        disable_l2_cache=not server_args.enable_kvstore,
+        # A shared L2 pool is the Host L2: the scheduler keeps its proxy tier.
+        disable_l2_cache=not server_args.has_host_tier,
         enable_l3_storage=has_l3,
         role=server_args.disaggregation_mode,
         num_snapshot_pages=specs.num_snapshot_pages,
         host_group_packing=specs.host_group_packing,
         max_retracted_requests=specs.max_retracted_requests,
         storage_config=storage_config,
+        num_disk_pages=num_disk_pages,
+        disk_config=disk_config,
         host_write_policy=server_args.kvstore_write_policy,
+        decode_allocation_policy=server_args.disaggregation_decode_allocation_policy,
         debug_force_retraction_interval=server_args.debug_force_retraction_interval,
+        debug_force_retraction_max_per_request=server_args.debug_force_retraction_max_per_request,
         enable_kv_cache_events=enable_kv_cache_events,
         decode_input_tokens=decode_input_tokens,
         overlap_schedule_depth=overlap_schedule_depth,
@@ -267,7 +351,30 @@ def scheduler_config_from_args(
         prefix_replay_tokens=prefix_replay_tokens,
         cache_groups=specs.cache_groups,
         enable_mixed_prefill_decode=server_args.enable_mixed_batch,
+        prefill_decode_interval=server_args.prefill_decode_interval,
+        prefill_decode_min_interval=server_args.prefill_decode_min_interval,
+        max_consecutive_prefill_rounds=server_args.max_consecutive_prefill_rounds,
+        prefill_interval_min_decoding=server_args.prefill_interval_min_decoding,
+        enable_short_prefill_first=server_args.enable_short_prefill_first,
+        prefill_scheduling_policy=server_args.prefill_scheduling_policy,
         state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
+        demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
+        drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
+        prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+        prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
+        prefix_cache_gds_disk_block_costs=(
+            [
+                server_args.prefix_cache_gds_disk_read_cost[0]
+                + server_args.prefix_cache_gds_disk_read_cost[1] * size
+                for size in specs.host_cache_block_bytes
+            ]
+            if server_args.prefix_cache_gds_disk_read_cost is not None
+            else ()
+        ),
         checkpoint_retention_requests=server_args.checkpoint_retention_requests,
         checkpoint_retention_leaf_distance=server_args.checkpoint_retention_leaf_distance,
+        prefill_chunk_yield_tokens=server_args.scheduler_prefill_chunk_yield_tokens,
+        shared_l2_config=shared_l2_config,
     )
+    config.peer_config = peer_config
+    return config

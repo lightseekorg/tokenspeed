@@ -24,6 +24,11 @@ import math
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_blocks,
+    dequantize_fp8_groups,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     ScaleFormat,
@@ -57,6 +62,14 @@ _MXFP8_UE8M0_1X32_SCALE = ScaleFormat(
 _MXFP8_FORMAT_SIGNATURES = format_signatures(
     ("a", "b"), "mxfp8", {fp8_dtype}, scale=_FP8_BLOCK_SCALE
 ) | format_signatures(("a", "b"), "mxfp8", {fp8_dtype}, scale=_MXFP8_UE8M0_1X32_SCALE)
+_MXFP8_PACKED_UE8M0_FORMAT_SIGNATURES = format_signatures(
+    ("a", "b"),
+    "mxfp8",
+    {fp8_dtype},
+    scale=ScaleFormat(
+        storage_dtype=torch.int32, granularity="block", block_shape=(128, 128)
+    ),
+)
 _FP8_TENSOR_FORMAT_SIGNATURES = format_signatures(
     ("a", "b"), "scaled-fp8", {fp8_dtype}, scale=_FP8_TENSOR_SCALE
 )
@@ -66,13 +79,6 @@ _FP8_SCALED_BMM_FORMAT_SIGNATURES = _FP8_TENSOR_FORMAT_SIGNATURES | format_signa
 _DENSE_GEMM_FORMAT_SIGNATURES = format_signatures(
     ("a", "b"), "dense", {torch.bfloat16, torch.float16, torch.float32}
 )
-
-
-def _dequant_scales(scales: torch.Tensor) -> torch.Tensor:
-    if scales.dtype == torch.uint8:
-        # ue8m0: biased power-of-two exponent bytes.
-        return torch.exp2(scales.float() - 127.0)
-    return scales.float()
 
 
 def _as_baddbmm_alpha(alpha: torch.Tensor | float | int | None) -> float | int:
@@ -116,7 +122,7 @@ def _reference_mxfp8_quantize(
     "mm",
     name="torch_mm_fp8_blockscale",
     solution="torch",
-    signatures=_MXFP8_FORMAT_SIGNATURES,
+    signatures=_MXFP8_FORMAT_SIGNATURES | _MXFP8_PACKED_UE8M0_FORMAT_SIGNATURES,
     traits={},
     priority=Priority.PORTABLE + 2,
 )
@@ -143,6 +149,11 @@ def torch_mm_fp8_blockscale(
 
     block_n, block_k = block_size
     k_tiles = math.ceil(K / block_k)
+    if A_scales.dtype == torch.int32:
+        A_scales = unpack_ue8m0_words(A_scales, k_tiles)
+    if B_scales.dtype == torch.int32:
+        B_scales = unpack_ue8m0_words(B_scales, k_tiles)
+        block_n = 1
     n_tiles = math.ceil(N / block_n)
     assert A_scales.shape == (M, k_tiles), (
         f"A_scales shape mismatch: expected {(M, k_tiles)}, "
@@ -153,13 +164,10 @@ def torch_mm_fp8_blockscale(
         f"got {tuple(B_scales.shape)}"
     )
 
-    A_scaled = _dequant_scales(A_scales).repeat_interleave(block_k, dim=1)[:, :K]
-    B_scaled = (
-        _dequant_scales(B_scales)
-        .repeat_interleave(block_n, dim=0)
-        .repeat_interleave(block_k, dim=1)[:N, :K]
+    output = (
+        dequantize_fp8_groups(A, A_scales, block_k)
+        @ dequantize_fp8_blocks(B, B_scales, block_n, block_k).T
     )
-    output = (A.float() * A_scaled) @ (B.float() * B_scaled).T
 
     if alpha is not None:
         output = output * alpha.float()
@@ -287,6 +295,18 @@ def torch_mm(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if out_dtype == torch.float32 and A.dtype in (torch.bfloat16, torch.float16):
+        # Widen the accumulator, not a rounded result; CPU mm lacks out_dtype.
+        if A.is_cuda:
+            output = torch.mm(A, B.T, out_dtype=out_dtype, out=out)
+        else:
+            output = torch.mm(A.float(), B.T.float(), out=out)
+        if alpha is not None:
+            output.mul_(alpha.float())
+        if bias is not None:
+            output.add_(bias.float())
+        return output
+
     if out is not None:
         if out_dtype != A.dtype:
             raise ValueError(

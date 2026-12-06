@@ -48,6 +48,8 @@ sums the FP32 partials in split order and runs the epilogue.
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
+from tokenspeed_kernel_amd._scratch import stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.gemm.splitk import check_splitk_counters
@@ -56,8 +58,6 @@ cdna4 = gl.amd.cdna4
 
 MXFP4_GROUP = 32
 GROUP = gl.constexpr(MXFP4_GROUP)
-
-_partial_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
 def _launch_metadata(grid, kernel, args):
@@ -394,14 +394,7 @@ def _mxfp4_linear_body(
         # and invalidate cost more than this GEMM: ".wt" writes through, every
         # wave waits for its stores (vmcnt), and the barrier orders all waves'
         # stores before the counter bump.
-        gl.inline_asm_elementwise(
-            asm="s_waitcnt vmcnt(0)",
-            constraints="=v,0",
-            args=[offs_cm],
-            dtype=gl.int32,
-            is_pure=False,
-            pack=1,
-        )
+        wait_vmem()
         gl.barrier()
         old = gl.atomic_add(counter_ptr + tile, 1, sem="relaxed", scope="gpu")
         is_last = old == SPLIT_K - 1
@@ -574,21 +567,12 @@ def preshuffle_mxfp4_weight(weight: torch.Tensor) -> torch.Tensor:
 
 
 def _get_partial_scratch(device: torch.device, numel: int) -> torch.Tensor:
-    """Return stream-local FP32 split-K partials.
-
-    Same-stream launches are ordered and can share scratch. During HIP graph
-    capture, allocate from the graph-aware allocator instead of caching.
-    """
-    if torch.cuda.is_current_stream_capturing():
-        return torch.empty((numel,), device=device, dtype=torch.float32)
-    device_index = torch.cuda.current_device() if device.index is None else device.index
-    stream_id = torch.cuda.current_stream(device_index).cuda_stream
-    key = (device_index, stream_id, numel)
-    cached = _partial_cache.get(key)
-    if cached is None:
-        cached = torch.empty((numel,), device=device, dtype=torch.float32)
-        _partial_cache[key] = cached
-    return cached
+    """Return stream-local FP32 split-K partials (``_scratch.stream_scratch``)."""
+    return stream_scratch(
+        ("fp32_partials", numel),
+        device,
+        lambda: torch.empty((numel,), device=device, dtype=torch.float32),
+    )
 
 
 # Tile configuration: (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, SPLIT_K).
@@ -756,6 +740,7 @@ def _launch(
         SPLIT_K=split_k,
         NUM_XCDS=_NUM_XCDS,
         num_warps=warps_m * warps_n,
+        **extern_compile_options(),
     )
     return out
 

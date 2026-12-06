@@ -115,7 +115,57 @@ class TestFilterSafetensorsFilesByWeightNames:
 
 
 class TestLoaderSkipsFilteredShards:
-    def test_get_all_weights_reads_only_draft_shards(self):
+    @pytest.mark.parametrize("load_format", ["auto", "safetensors"])
+    def test_exact_files_preserve_selection_outside_target_index(
+        self, tmp_path, load_format
+    ):
+        from safetensors.torch import save_file
+
+        save_file({"draft.weight": torch.arange(4)}, tmp_path / "draft.safetensors")
+        (tmp_path / "model.safetensors").write_bytes(b"not the selected checkpoint")
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"target.weight": "model.safetensors"}})
+        )
+        loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+        _, files, safe = loader._prepare_weights(
+            str(tmp_path), None, False, ("draft.safetensors",)
+        )
+        assert safe and files == [str(tmp_path / "draft.safetensors")]
+
+    @pytest.mark.parametrize("load_format", ["pt", "npcache", "mistral"])
+    def test_exact_files_reject_incompatible_formats(self, tmp_path, load_format):
+        loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+        with pytest.raises(ValueError, match="require safetensors loading"):
+            loader._prepare_weights(str(tmp_path), None, False, ("draft.safetensors",))
+
+    def test_all_exact_files_are_required(self, tmp_path):
+        (tmp_path / "first.safetensors").touch()
+        loader = DefaultModelLoader(LoadConfig())
+        with pytest.raises(FileNotFoundError, match="second.safetensors"):
+            loader._prepare_weights(
+                str(tmp_path), None, True, ("first.safetensors", "second.safetensors")
+            )
+
+    def test_default_index_discovery_still_excludes_unindexed_draft(self, tmp_path):
+        from safetensors.torch import save_file
+
+        save_file({"target.weight": torch.arange(4)}, tmp_path / "model.safetensors")
+        (tmp_path / "draft.safetensors").write_bytes(b"not the selected checkpoint")
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"target.weight": "model.safetensors"}})
+        )
+        loader = DefaultModelLoader(
+            LoadConfig(weight_loader_prefetch_checkpoints=False)
+        )
+        weights = dict(
+            loader.get_checkpoint_weights(
+                str(tmp_path), None, torch.nn.Linear(2, 2), Mapping(rank=0)
+            )
+        )
+        assert set(weights) == {"target.weight"}
+        assert torch.equal(weights["target.weight"], torch.arange(4))
+
+    def test_checkpoint_weights_read_only_draft_shards(self):
         from safetensors.torch import save_file
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -144,11 +194,15 @@ class TestLoaderSkipsFilteredShards:
                 fall_back_to_pt_during_load=False,
                 secondary_weights=(),
             )
-            model_config = SimpleNamespace(
-                model_path=tmpdir, revision=None, mapping=Mapping(rank=0)
-            )
-
-            names = [name for name, _ in loader._get_all_weights(model_config, model)]
+            names = [
+                name
+                for name, _ in loader.get_checkpoint_weights(
+                    tmpdir,
+                    None,
+                    model,
+                    Mapping(rank=0),
+                )
+            ]
             assert (names) == (["model.mtp.fc.weight"])
 
     def test_target_model_without_filter_reads_everything(self):
@@ -164,40 +218,50 @@ class TestLoaderSkipsFilteredShards:
                 fall_back_to_pt_during_load=False,
                 secondary_weights=(),
             )
-            model_config = SimpleNamespace(
-                model_path=tmpdir, revision=None, mapping=Mapping(rank=0)
-            )
-
-            names = [name for name, _ in loader._get_all_weights(model_config, model)]
+            names = [
+                name
+                for name, _ in loader.get_checkpoint_weights(
+                    tmpdir,
+                    None,
+                    model,
+                    Mapping(rank=0),
+                )
+            ]
             assert (names) == (["model.layers.0.w"])
 
-    def test_checkpoint_load_group_falls_back_to_the_load_config(self):
-        # A model reading a stage-specific checkpoint subset names its own
-        # group; otherwise the ranks the caller says load this model (a
-        # pipeline stage's draft) bound the distributed loader's collectives.
-        groups = []
+    def test_checkpoint_load_group_falls_back_to_the_load_config(self, tmp_path):
+        from safetensors.torch import save_file
 
-        def capture(source, weight_name_filter, checkpoint_load_group, mapping):
-            groups.append(checkpoint_load_group)
-            return iter(())
+        class StageWeights(torch.nn.Linear):
+            checkpoint_load_group = (4, 5)
 
+        expected = torch.arange(4)
+        save_file({"weight": expected}, tmp_path / "model.safetensors")
         loader = DefaultModelLoader(LoadConfig(checkpoint_load_group=(4, 5, 6, 7)))
-        loader._get_weights_iterator = capture
-        model_config = SimpleNamespace(
-            model_path="unused", revision=None, mapping=Mapping(rank=4, world_size=8)
-        )
-        declaring = SimpleNamespace(
-            checkpoint_load_group=(4, 5),
-            fall_back_to_pt_during_load=False,
-            secondary_weights=(),
-        )
-        silent = SimpleNamespace(
-            fall_back_to_pt_during_load=False, secondary_weights=()
-        )
-
-        list(loader._get_all_weights(model_config, declaring))
-        list(loader._get_all_weights(model_config, silent))
-        assert (groups) == ([(4, 5), (4, 5, 6, 7)])
+        # The model's group takes precedence; ranks outside it cannot load it.
+        with pytest.raises(ValueError):
+            list(
+                loader.get_checkpoint_weights(
+                    str(tmp_path),
+                    None,
+                    StageWeights(1, 1),
+                    Mapping(rank=6, world_size=8, nprocs_per_node=8),
+                )
+            )
+        # Without a model-specific group, the load config admits rank 6, not 0.
+        model = torch.nn.Linear(1, 1)
+        for rank in (6, 0):
+            weights = loader.get_checkpoint_weights(
+                str(tmp_path),
+                None,
+                model,
+                Mapping(rank=rank, world_size=8, nprocs_per_node=8),
+            )
+            if rank == 0:
+                with pytest.raises(ValueError):
+                    list(weights)
+            else:
+                assert torch.equal(dict(weights)["weight"], expected)
 
 
 class TestNextNModelFilters:

@@ -89,6 +89,7 @@ def _graph(buckets, *, sizes, query, command, dp_size=1, narrowing=False):
         return command(bucket, bs)
 
     graph.attn_backend = SimpleNamespace(
+        prefill_graph_allows_empty_slots=False,
         admits_prefill_graph=lambda bucket, bs, mode: (
             mode.is_extend() and query(bucket, bs)
         ),
@@ -97,8 +98,7 @@ def _graph(buckets, *, sizes, query, command, dp_size=1, narrowing=False):
     graph.input_buffers = SimpleNamespace(
         input_ids_buf=torch.zeros(max(buckets), dtype=torch.int32)
     )
-    graph._embed_tokens = lambda ids: ids
-    graph._land_input_embeds = lambda _embeds, _bucket: None
+    graph._input_embeds_buf = torch.empty(max(buckets), 1)
     graph.make_dummy_batch = lambda _bucket, _bs: SimpleNamespace(
         capture_hidden_mode=None, forward_mode=ForwardMode.EXTEND
     )

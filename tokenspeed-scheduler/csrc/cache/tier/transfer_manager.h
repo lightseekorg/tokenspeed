@@ -23,11 +23,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,6 +58,8 @@ enum class ImageShortfall : std::uint8_t { kNoPool, kBlobSlot, kSnapshotPool, kH
 // Host cache tiers. Scheduling policy and request state transitions stay in
 // Scheduler.
 class TierTransferManager {
+    friend struct TierTransferManagerTestAccess;
+
 public:
     explicit TierTransferManager(CacheCoordinator& coordinator);
 
@@ -66,6 +71,21 @@ public:
     // queue -- StartRetractionStores builds it from the victim's tables.
     // `cause` (kPublication or kFinish) only picks the counters.
     std::optional<WriteBackOperation> StartPendingStores(StoreSourceGuard guard, HostStoreCause cause);
+    // The same drain on a rank whose Host tier is the proxy of a shared L2
+    // pool: the candidates go to the pool instead. At most limits.max_writes_in_flight
+    // writes are in flight, each of up to limits.max_keys_per_write blocks, and
+    // only those pin their Device sources, until CompleteSharedL2Write; the other
+    // candidates stay queued, holding nothing (one evicted meanwhile counts as
+    // evicted_before_drain). The candidate checks are StartPendingStores': a
+    // key the proxy holds was loaded from the pool and is not written back,
+    // nor is one a write in flight carries. Each write names its blocks'
+    // buckets and carries the State checkpoints among them
+    // (CheckpointTree::CheckpointOf); the owner chooses the pool pages. Counted
+    // as publication stores.
+    std::vector<SharedL2WriteOperation> StartSharedL2Writes(const SharedL2Config& limits);
+    // The runtime committed the write: its Device sources are let go. Throws
+    // std::invalid_argument for a write that is not in flight.
+    void CompleteSharedL2Write(const cache::SharedL2WriteDone& event);
     // Drains the segments this plan's admissions and restores recorded under
     // the write-back policy (CacheCoordinator::TakeEvictedSegments) into one
     // stream-ordered write-back op: their Device pages may be granted away
@@ -80,6 +100,15 @@ public:
     // became dead meanwhile; one that waits for none settles here. nullopt
     // when nothing is copied.
     std::optional<WriteBackOperation> StartEvictionStores();
+    // A checkpoint demotion (CacheCoordinator::DemoteEntries) while an
+    // eviction write-back still carries some of `keys` to the Host: each such
+    // member's segment publishes it demoted, dated at the demoted epoch
+    // instead of its Device entry's. A Host entry the Host held already, which
+    // the segment holds to publish into and whose newer date its settlement
+    // would keep, is demoted now, unless something else holds it too. Returns
+    // the entries it demoted: the members that publish a new Host entry, and
+    // the Host entries.
+    std::int32_t DemoteInFlightEvictions(std::span<const CacheKey> keys);
     LoadBackOperation StartPrefixLoad(std::vector<BlockTransfer> block_transfers);
 
     // A retraction image and the two store ops that fill it. The L2 leg is a
@@ -112,9 +141,9 @@ public:
         std::vector<ImageSlot> slots;
         // The rows by boundary, one per content hash with every group's rows
         // at it, the shallowest first.
-        std::vector<CacheCoordinator::HostSegmentRows> boundaries;
+        std::vector<HostCache::HostSegmentRows> boundaries;
         // The Host takes the rows of the first num_host_boundaries
-        // (CacheCoordinator::NumHostBoundariesThatFit), the snapshot pool every
+        // (HostCache::NumHostBoundariesThatFit), the snapshot pool every
         // later one.
         std::size_t num_host_boundaries{0};
         // kSnapshotPool when the pool cannot hold the image even with every
@@ -149,9 +178,11 @@ public:
     // slot (shared) and the request-pool row the blob is imported into
     // (owned here until the ACK, then handed back by CompleteSnapshotRestore)
     // stay pinned until the ACK, so an abort while Restoring cannot re-grant a
-    // page, slot or row the copy is still writing. access_epoch is the
+    // page, slot or row the copy is still writing. A resumed decode's execution
+    // permit is also held here, even if the request is cancelled. access_epoch is the
     // request's, which the ACK's republication dates the L2 rows with.
     SnapshotRestoreOperation StartSnapshotRestore(const std::string& request_id, ReqPoolIndex request_pool_index,
+                                                  DecodeSlotIndex decode_slot,
                                                   std::shared_ptr<SnapshotSlotIndex> blob_slot,
                                                   std::vector<BlockTransfer> load_pairs,
                                                   std::vector<BlockTransfer> snapshot_pairs,
@@ -176,23 +207,30 @@ public:
     // scheduler can register the KV-event descriptors the republication
     // mutates and decide whether the request is still there to resume.
     std::optional<std::string> SnapshotRestoreRequest(std::uint32_t op_id) const;
-    // Drops the restore's pins and returns the request-pool row the op
-    // imported into (invalid for an unknown or duplicate op id): the caller
+    struct RestoredSlots {
+        ReqPoolIndex request_pool_index;
+        DecodeSlotIndex decode_slot;
+    };
+    // Drops the restore's pins and returns its row and any decode permit
+    // (invalid for an unknown or duplicate op id): the caller
     // installs it in the resumed state, or lets it drop when the request was
     // finished or aborted while restoring. With publish, the L2-tier
     // destinations are republished into the Device prefix index first; the
     // caller passes false for a dead request (its token descriptors are gone
     // with it, and the pages return to the pool with the pins).
-    ReqPoolIndex CompleteSnapshotRestore(std::uint32_t op_id, bool publish);
+    RestoredSlots CompleteSnapshotRestore(std::uint32_t op_id, bool publish);
 
     bool HasLoadBacksInFlight() const { return !load_backs_.empty(); }
+    // Device block ids still being filled by prefix loads, by cache group.
+    // Derived from the owning transfers; an all-rank ACK removes their rows.
+    std::vector<std::unordered_set<std::int32_t>> LoadBackDestinations() const;
     // Pinned stores hold Device capacity that returns by itself at the ACK;
     // the scheduler defers retraction while any is in flight rather than
     // sacrificing a request for capacity that is about to free.
     bool HasPinnedStoresInFlight() const;
     bool HasAnyInFlight() const {
         return !write_backs_.empty() || !load_backs_.empty() || !snapshot_stores_.empty() ||
-               !snapshot_restores_.empty();
+               !snapshot_restores_.empty() || !shared_l2_writes_.empty();
     }
 
     // Cumulative Host L2 counters, never reset. Accounting only: no
@@ -265,7 +303,7 @@ private:
     // the ops carrying its members (its own drain's, and earlier ones it
     // borrowed a member from).
     struct InFlightSegment {
-        CacheCoordinator::EvictedSegment segment;
+        CacheEvictor::EvictedSegment segment;
         std::vector<StoreWait> stores;
     };
 
@@ -284,9 +322,36 @@ private:
         std::vector<BlockTransfer> transfers;
         std::shared_ptr<SnapshotSlotIndex> blob_slot;
         ReqPoolIndex request_pool_index;
+        DecodeSlotIndex decode_slot;
         std::uint64_t access_epoch{0};
     };
-    std::uint32_t nextOpId() { return next_op_id_++; }
+    // A pool write pins its Device sources until the runtime completes it;
+    // its keys keep a later drain from writing them again meanwhile.
+    struct InFlightSharedL2Write {
+        std::vector<CacheKey> keys;
+        std::vector<CacheBlockRef> device_block_refs;
+    };
+    // The Device sources of the oldest pending store candidates, up to
+    // max_sources of them, each with its bucket; the rest stay queued. A
+    // candidate the Host tier holds, one storing_keys names (which every
+    // source taken joins) or one that left the Device index is counted in
+    // `stats` and dropped.
+    struct StoreSources {
+        std::vector<CacheKey> keys;
+        std::vector<CacheBlockRef> device_block_refs;
+        std::vector<std::uint32_t> group_ids;
+        std::vector<std::int32_t> buckets;
+    };
+    StoreSources acquireStoreSources(WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
+                                     std::size_t max_sources);
+    // Wraps by design: an id only tells in-flight ops apart, and none stays in
+    // flight across 2^32 later ops. The width is the wire format's.
+    std::uint32_t nextOpId() {
+        if (next_op_id_ == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("cache operation generation exhausted");
+        }
+        return static_cast<std::uint32_t>(next_op_id_++);
+    }
     LoadBackOperation startLoadBack(std::vector<BlockTransfer> block_transfers);
     std::vector<CacheTransfer> resolveTransfers(std::span<const BlockTransfer> block_transfers) const;
     // The Host block an unacknowledged store already carries for each key, with
@@ -311,7 +376,8 @@ private:
     std::unordered_map<std::uint32_t, std::vector<BlockTransfer>> load_backs_;
     std::unordered_map<std::uint32_t, InFlightSnapshotStore> snapshot_stores_;
     std::unordered_map<std::uint32_t, InFlightSnapshotRestore> snapshot_restores_;
-    std::uint32_t next_op_id_{0};
+    std::unordered_map<std::uint32_t, InFlightSharedL2Write> shared_l2_writes_;
+    std::uint64_t next_op_id_{0};
     // Indexed by HostStoreCause; every per-group vector is sized at construction.
     std::array<WriteBackStats, 4> write_back_stats_;
     LoadBackStats prefix_load_stats_;

@@ -24,6 +24,14 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
+    gated_residual_prefill_packed_rows,
+    try_gated_residual_prefill,
+)
+from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
+)
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -35,7 +43,8 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 # The Blackwell launcher instantiates aligned hidden sizes in [4096, 8192].
 # Its block-residual source stride is passed to CUDA as a signed 32-bit int.
-# AMD Gluon currently specializes Kimi K3's H=7168 fused-output-norm path.
+# AMD Gluon currently specializes Kimi K3's H=7168; the gfx1250 kernel also
+# requires the fused output norm, which its traits declare.
 _MAX_BLACKWELL_TOKENS = ((1 << 31) - 1) // 7168
 _MAX_AMD_GLUON_TOKENS = 65536
 _MAX_N = 12
@@ -104,11 +113,7 @@ def select_attn_res_fwd_kernel(
     )
     platform = Platform.get()
     if platform.is_cdna4 or platform.is_cdna5:
-        eligible = (
-            hidden_size == 7168
-            and out_norm_weight is not None
-            and 1 <= tokens <= _MAX_AMD_GLUON_TOKENS
-        )
+        eligible = hidden_size == 7168 and 1 <= tokens <= _MAX_AMD_GLUON_TOKENS
     else:
         eligible = (
             4096 <= hidden_size <= 8192
@@ -386,9 +391,14 @@ def select_gated_residual_mix_kernel(
     Returns:
         The selected kernel and the selection traits.
     """
-    from tokenspeed_kernel.ops.residual.cute_fused import supports_fused_hc
+    from tokenspeed_kernel.ops.residual.cute_fused import (
+        prefers_fused_hc,
+        supports_fused_hc,
+        supports_fused_hc_shape,
+    )
 
     rows = int(flat.shape[0])
+    grid_supported = supports_fused_hc(flat.device)
 
     traits = {
         "prefill_up_mix": (
@@ -397,7 +407,12 @@ def select_gated_residual_mix_kernel(
             and packed_up_weight.data_ptr() % 16 == 0
         ),
         "weights_independent": weights_independent,
-        "fused_grid_supported": supports_fused_hc(flat.device),
+        "fused_grid_supported": grid_supported,
+        "fused_shape_supported": supports_fused_hc_shape(
+            hc_count, hidden_size, lowrank
+        ),
+        "fused_workload_supported": grid_supported
+        and prefers_fused_hc(rows, hc_count, hidden_size, lowrank),
         "fused_tma_aligned": all(
             tensor.data_ptr() % 16 == 0
             for tensor in (flat, projection_weight, up_weight)
@@ -804,8 +819,8 @@ def try_mhc_shifted_post_pre_norm(
         The input uses ``pre``, not the newly generated pre-mix. All tensors
         must be contiguous and colocated on an SM100-family GPU, with H a
         positive multiple of 1024 and 0<T<=2**20. Inputs are never mutated.
-        Not safe under CUDA graph replay: split barriers can read the previous
-        replay's partials.
+        Before CUDA graph capture, warm up on the capture stream to initialize
+        MegaMHC's split barriers.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
 
@@ -817,6 +832,75 @@ def try_mhc_shifted_post_pre_norm(
         kernel = select_kernel(
             "residual",
             "mhc_shifted_post_pre_norm",
+            format_signature(residual=dense_tensor_format(residual.dtype)),
+            traits=None,
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    return kernel(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        weight,
+        scale,
+        base,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_weight,
+        norm_eps,
+    )
+
+
+def try_mhc_shifted_post_pre_norm_quantize_fp8(
+    x: _torch.Tensor,
+    residual: _torch.Tensor,
+    pre: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    weight: _torch.Tensor,
+    scale: _torch.Tensor,
+    base: _torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+) -> (
+    tuple[
+        _torch.Tensor,
+        _torch.Tensor,
+        _torch.Tensor,
+        _torch.Tensor,
+        _torch.Tensor,
+        _torch.Tensor,
+        _torch.Tensor,
+    ]
+    | None
+):
+    """``try_mhc_shifted_post_pre_norm`` that also quantizes the normalized input.
+
+    Takes the same arguments and has the same contract. Returns the five
+    outputs of ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3
+    codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
+    strided ``(1, T padded to 4)`` as ``fp8_projection`` reads them; or None
+    for unsupported inputs. H must also be a multiple of 128 (always true
+    given the multiple of 1024).
+    """
+    from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
+
+    if not mega_mhc_eligible(
+        x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
+    ):
+        return None
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
             traits=None,
             override=None,
@@ -1141,15 +1225,20 @@ def mhc_fused_hc(
 import tokenspeed_kernel.ops.residual.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
+from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
+    set_gated_residual_workspace_region,
+)
 from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     boundary_gathers_mailbox,
     post_norm_residual_pre_norm,
     post_norm_residual_pre_norm_bf16,
+    post_norm_residual_pre_norm_bf16_fp8,
     residual_gate_coefficients,
 )
 
@@ -1162,6 +1251,7 @@ __all__ = [
     "boundary_gathers_mailbox",
     "gated_residual_combine",
     "gated_residual_mix",
+    "gated_residual_prefill_packed_rows",
     "mhc_apply_pre",
     "mhc_apply_pre_quantize_fp8",
     "mhc_fused_hc",
@@ -1172,8 +1262,14 @@ __all__ = [
     "pad_gated_residual_projection_weight",
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
+    "post_norm_residual_pre_norm_bf16_fp8",
+    "prepare_mhc_decode_weight",
     "residual_gate_coefficients",
+    "set_gated_residual_workspace_region",
+    "try_gated_residual_prefill",
+    "try_mhc_decode_boundary",
     "try_mhc_shifted_post_pre_norm",
+    "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]
 
 

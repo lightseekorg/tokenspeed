@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_step,
     gdn_tree_verify_needs_node_states,
 )
+from tokenspeed_kernel.ops.attention.gdn.triton import set_total_chunks_hint
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -342,6 +343,95 @@ def test_gdn_chunk_prefill_triton_matches_torch_reference_varlen(device: str, re
     )
 
 
+# 17-32 token batches make chunk_fwd_o plan 32-token chunks; the rest use 16/64.
+@pytest.mark.parametrize("seq_lens", [[11], [19], [27], [5, 14], [40], [63, 67]])
+def test_gdn_chunk_prefill_with_length_hint_never_syncs(
+    device: str, require, seq_lens: list[int]
+):
+    # With the host length hint bound to cu_seqlens, planning every chunk size
+    # the scan uses must stay on the host: a device read of the chunk count is
+    # a stream sync that a sync-checked serving forward rejects.
+    require("attention", "gdn_chunk_prefill", "triton", torch.bfloat16, "q")
+
+    torch.manual_seed(2468)
+    total_tokens = sum(seq_lens)
+    num_q_heads = 4
+    num_v_heads = 8
+    head_dim = 128
+    dtype = torch.bfloat16
+    q = torch.randn(1, total_tokens, num_q_heads, head_dim, device=device, dtype=dtype)
+    k = torch.randn(1, total_tokens, num_q_heads, head_dim, device=device, dtype=dtype)
+    v = (
+        torch.randn(1, total_tokens, num_v_heads, head_dim, device=device, dtype=dtype)
+        * 0.5
+    )
+    g = F.logsigmoid(
+        torch.randn(1, total_tokens, num_v_heads, device=device, dtype=torch.float32)
+    )
+    beta = torch.rand(
+        1, total_tokens, num_v_heads, device=device, dtype=dtype
+    ).sigmoid()
+    initial_state = (
+        torch.randn(
+            len(seq_lens), num_v_heads, head_dim, head_dim, device=device, dtype=dtype
+        )
+        * 0.01
+    )
+    host_cu_seqlens = [0, *torch.tensor(seq_lens).cumsum(0).tolist()]
+    scale = head_dim**-0.5
+
+    def run(cu_seqlens: torch.Tensor) -> GdnChunkPrefillResult:
+        set_total_chunks_hint(seq_lens, cu_seqlens)
+        return gdn_chunk_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state.clone(),
+            cu_seqlens=cu_seqlens,
+            qk_l2norm=True,
+            output_final_state=True,
+            solution="triton",
+        )
+
+    def boundaries() -> torch.Tensor:
+        return torch.tensor(host_cu_seqlens, device=device, dtype=torch.int32)
+
+    run(boundaries())  # Compile and autotune outside the checked region.
+    # A fresh boundary tensor misses the chunk-index caches, as every
+    # forward's metadata does.
+    cu_seqlens = boundaries()
+    torch.cuda.synchronize()
+    previous_debug_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        result = run(cu_seqlens)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_debug_mode)
+
+    ref_out, ref_state = _torch_gdn_chunk_prefill_reference(
+        _torch_l2norm(q),
+        _torch_l2norm(k),
+        v,
+        g,
+        beta,
+        scale=scale,
+        initial_state=initial_state.clone(),
+        cu_seqlens=cu_seqlens,
+    )
+    torch.testing.assert_close(
+        result.out.float(), ref_out.float(), rtol=2e-2, atol=2e-2
+    )
+    torch.testing.assert_close(
+        result.final_state.float(),
+        ref_state.float(),
+        rtol=2e-2,
+        atol=3e-2,
+    )
+
+
 def test_flashinfer_prefill_supported_shapes(device: str, require):
     require("attention", "gdn_chunk_prefill", "flashinfer", torch.bfloat16, "q")
     from tokenspeed_kernel.ops.attention.gdn.flashinfer import is_supported
@@ -477,15 +567,23 @@ def test_gdn_chunk_prefill_output_h_contract(device: str, solution: str, require
     assert result.final_state.shape == initial_state.shape
 
 
+@pytest.mark.parametrize(
+    ("solution", "lengths", "interval"),
+    [
+        ("flashinfer", (300, 520), 128),
+        ("triton", (300, 520), 128),
+        # Chunk-sized interval, a sequence shorter than it, and one ending on
+        # a checkpoint (its last checkpoint is its final state).
+        ("triton", (64, 40, 192), 64),
+    ],
+)
 def test_gdn_chunk_prefill_state_checkpoints_are_the_truncated_final_states(
-    device: str, require
+    device: str, require, solution, lengths, interval
 ):
-    # A caller-owned checkpoint buffer at a 128-token interval: sequence i's
-    # j-th state is the final state of the same scan cut after (j + 1) * 128
-    # of its tokens, bit for bit.
-    require("attention", "gdn_chunk_prefill", "flashinfer", torch.bfloat16, "q")
-    lengths = (300, 520)
-    interval = 128
+    # A caller-owned checkpoint buffer at an interval of whole chunks:
+    # sequence i's j-th state is the final state of the same scan cut after
+    # (j + 1) * interval of its tokens, bit for bit.
+    require("attention", "gdn_chunk_prefill", solution, torch.bfloat16, "q")
     q, k, v, g, beta, initial_state, _ = _make_inputs(
         device=device,
         dtype=torch.bfloat16,
@@ -497,10 +595,13 @@ def test_gdn_chunk_prefill_state_checkpoints_are_the_truncated_final_states(
     )
     initial_state = initial_state.repeat(len(lengths), 1, 1, 1)
     initial_state[1] *= -1
-    starts = (0, lengths[0])
-    cu_seqlens = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()])
+    bounds = [0, *torch.tensor(lengths).cumsum(0).tolist()]
+    starts = bounds[:-1]
+    cu_seqlens = torch.tensor(bounds)
     counts = [length // interval for length in lengths]
-    cu_starts = torch.tensor([0, counts[0], counts[0] + counts[1]], dtype=torch.int32)
+    cu_starts = torch.tensor(
+        [0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32
+    )
     states = torch.full(
         (sum(counts), *initial_state.shape[1:]), float("nan"), device=device
     )
@@ -519,6 +620,7 @@ def test_gdn_chunk_prefill_state_checkpoints_are_the_truncated_final_states(
         state_checkpoints=GdnStateCheckpoints(
             every_n_tokens=interval, states=states, cu_starts=cu_starts.to(device)
         ),
+        solution=solution,
     )
     for i, (start, count) in enumerate(zip(starts, counts)):
         for j in range(count):
@@ -536,6 +638,7 @@ def test_gdn_chunk_prefill_state_checkpoints_are_the_truncated_final_states(
                 ),
                 qk_l2norm=True,
                 output_final_state=True,
+                solution=solution,
             )
             assert torch.equal(
                 states[int(cu_starts[i]) + j], truncated.final_state[0]
@@ -889,6 +992,7 @@ def test_gdn_decode_mtp_intermediate_states_buffer_matches_reference(
         intermediate_states_buffer=scratch,
         solution=solution,
         tree_ancestors=None,
+        pending_replay=None,
     )
 
     # disable_state_update=True: the read rows must never be mutated.
@@ -952,6 +1056,7 @@ def test_gdn_decode_mtp_output_state_indices_scatter_matches_reference(
         use_qk_l2norm=True,
         solution=solution,
         tree_ancestors=None,
+        pending_replay=None,
     )
 
     ref_out, ref_states = _torch_gdn_decode_reference(
@@ -1008,6 +1113,7 @@ def test_gdn_decode_mtp_tree_parents_match_per_path_reference(
         scale=scale,
         disable_state_update=False,
         use_qk_l2norm=True,
+        pending_replay=None,
     )
 
     for bi, par in enumerate(parents):
@@ -1060,6 +1166,7 @@ def test_gdn_decode_mtp_tree_parents_match_per_path_reference(
         use_qk_l2norm=True,
         solution="triton",
         tree_ancestors=None,
+        pending_replay=None,
     )
     torch.testing.assert_close(out[2], chain_out[2])
     rows = output_idx[2].long()
@@ -1108,11 +1215,24 @@ def test_gdn_decode_mtp_output_state_matches_in_place(
         solution=solution,
     )
     in_place = pool.clone()
-    expected = gdn_decode_mtp(q, k, v, initial_state=in_place, **common)
+    expected = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        initial_state=in_place,
+        **common,
+        pending_replay=None,
+    )
     read_pool = pool.clone()
     scratch = torch.zeros_like(pool)
     actual = gdn_decode_mtp(
-        q, k, v, initial_state=read_pool, output_state=scratch, **common
+        q,
+        k,
+        v,
+        initial_state=read_pool,
+        output_state=scratch,
+        **common,
+        pending_replay=None,
     )
 
     live = read_idx >= 0
@@ -1170,6 +1290,7 @@ def test_gdn_decode_mtp_padding_indices_skip_state_writes(
         use_qk_l2norm=True,
         solution=solution,
         tree_ancestors=None,
+        pending_replay=None,
     )
 
     valid_batch = torch.tensor([0, 2, 3], device=device)
@@ -1238,6 +1359,7 @@ def test_gdn_decode_mtp_disable_state_update_false_writes_back(
         use_qk_l2norm=True,
         solution=solution,
         tree_ancestors=None,
+        pending_replay=None,
     )
 
     _, ref_states = _torch_gdn_decode_reference(
@@ -1259,9 +1381,8 @@ def test_gdn_decode_mtp_disable_state_update_false_writes_back(
         ("readonly", True),
         ("writeback", False),
         ("writeback", True),
-        # Upstream scatter indexes a flat 3D pool, as used by verify scratch;
-        # its native 4D strided-pool path supports the other state modes.
         ("scatter", False),
+        ("scatter", True),
         ("cache", False),
         ("cache", True),
     ],
@@ -1408,6 +1529,7 @@ def test_flashinfer_mtp_preserves_fp16_output_dtype(device: str, require) -> Non
         tree_ancestors=None,
         override=None,
         solution="flashinfer",
+        pending_replay=None,
     )
     expected, _ = reference_mtp(
         **kwargs,
@@ -1418,6 +1540,76 @@ def test_flashinfer_mtp_preserves_fp16_output_dtype(device: str, require) -> Non
     )
     assert actual.dtype == torch.float16
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(("num_v_heads", "batch"), [(8, 1), (8, 3), (32, 8)])
+@pytest.mark.parametrize("scatter", [False, True])
+def test_flashinfer_mtp_reads_conv_rows_and_projection_gates(
+    device: str, num_v_heads: int, batch: int, scatter: bool, require
+) -> None:
+    """FlashInfer's FP32 verify reads q/k/v as sections of dense conv-output rows
+    and a/b as views into the projection row (16-byte aligned at 8 value heads)
+    exactly as contiguous copies. B * HV reaches its inline and warp kernels."""
+    require("attention", "gdn_decode_mtp", "flashinfer", torch.bfloat16, "q")
+    steps, dim = 4, 128
+    num_q_heads = num_v_heads // 2
+    key_width, value_width = num_q_heads * dim, num_v_heads * dim
+    rows = batch * steps
+    torch.manual_seed(5)
+    conv_rows = torch.randn(
+        rows, 2 * key_width + value_width, device=device, dtype=torch.bfloat16
+    )
+    # The input projection row: q | k | v | z | b | a.
+    projection = torch.randn(
+        rows,
+        2 * key_width + 2 * value_width + 2 * num_v_heads,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    b, a = projection[:, 2 * key_width + 2 * value_width :].split(num_v_heads, -1)
+    q, k, v = conv_rows.split([key_width, key_width, value_width], dim=-1)
+    views = (
+        q.view(batch, steps, num_q_heads, dim),
+        k.view(batch, steps, num_q_heads, dim),
+        v.view(batch, steps, num_v_heads, dim),
+        a.view(batch, steps, num_v_heads),
+        b.view(batch, steps, num_v_heads),
+    )
+    assert not any(t.is_contiguous() for t in views)
+    A_log = torch.randn(num_v_heads, device=device)
+    dt_bias = torch.randn(num_v_heads, device=device)
+    pool = torch.randn(batch * (steps + 1), num_v_heads, dim, dim, device=device) * 0.02
+    read_rows = torch.arange(batch, dtype=torch.int32, device=device) * (steps + 1)
+    write_rows = (
+        read_rows[:, None] + 1 + torch.arange(steps, dtype=torch.int32, device=device)
+    ).contiguous()
+
+    def verify(q, k, v, a, b):
+        state = pool.clone()
+        out = gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=state,
+            initial_state_indices=read_rows,
+            scale=None,
+            disable_state_update=not scatter,
+            use_qk_l2norm=True,
+            output_state_indices=write_rows if scatter else None,
+            tree_ancestors=None,
+            solution="flashinfer",
+            pending_replay=None,
+        )
+        return out, state
+
+    out, state = verify(*views)
+    dense_out, dense_state = verify(*(t.contiguous() for t in views))
+    assert torch.equal(out, dense_out)
+    assert torch.equal(state, dense_state)
 
 
 @pytest.mark.parametrize("solution", ["triton", "gluon"])
@@ -1489,6 +1681,7 @@ def test_gdn_packed_decode_inputs(
             disable_state_update=False,
             intermediate_states_buffer=None,
             tree_ancestors=None,
+            pending_replay=None,
         )
     torch.testing.assert_close(
         actual.float(), expected.to(actual.dtype).float(), rtol=2e-2, atol=2e-2
@@ -1529,6 +1722,7 @@ def test_gdn_decode_mtp_rejects_strided_tree_ancestors(device: str, require):
             scale=q.shape[-1] ** -0.5,
             disable_state_update=False,
             use_qk_l2norm=True,
+            pending_replay=None,
         )
 
 
@@ -1594,6 +1788,7 @@ def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
         output_state_indices=output_idx,
         disable_state_update=False,
         **common,
+        pending_replay=None,
     )
     replay_pool = pool.clone()
     states = torch.full(
@@ -1607,6 +1802,7 @@ def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
         intermediate_states_buffer=states,
         disable_state_update=True,
         **common,
+        pending_replay=None,
     )
 
     assert torch.equal(replay_pool, pool)
@@ -1660,6 +1856,7 @@ def test_gdn_decode_mtp_replay_tree_node_states_beyond_int32_offsets(
             intermediate_states_buffer=states,
             use_qk_l2norm=True,
             disable_state_update=True,
+            pending_replay=None,
         )
         return out, states
 
@@ -1712,6 +1909,7 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
                 output_state_indices=out_idx,
                 disable_state_update=False,
                 **common,
+                pending_replay=None,
             ),
             out_idx,
         )
@@ -1727,6 +1925,7 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
             intermediate_states_buffer=buffer,
             disable_state_update=True,
             **common,
+            pending_replay=None,
         ),
         None,
     )
@@ -1846,7 +2045,15 @@ def test_gdn_decode_mtp_chunked_tree_fills_the_replay_payload(
         disable_state_update=True,
         tree_ancestors=_tree_ancestors(parents, device),
     )
-    want = gdn_decode_mtp(q, k, v, a=a, b=b, **common)
+    want = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        a=a,
+        b=b,
+        **common,
+        pending_replay=None,
+    )
 
     mixed = torch.cat([t.reshape(rows, -1) for t in (q, k, v)], dim=1)
     q_view, k_view, v_view = (
@@ -1859,7 +2066,14 @@ def test_gdn_decode_mtp_chunked_tree_fills_the_replay_payload(
         (rows, H * K + HV * V + 2 * HV), float("nan"), device=device, dtype=q.dtype
     )
     got = gdn_decode_mtp(
-        q_view, k_view, v_view, a=a_view, b=b_view, replay_payload=payload, **common
+        q_view,
+        k_view,
+        v_view,
+        a=a_view,
+        b=b_view,
+        replay_payload=payload,
+        **common,
+        pending_replay=None,
     )
 
     assert torch.equal(got, want)
@@ -2211,8 +2425,10 @@ def test_gdn_chain_verify_keeps_extreme_gates_finite(
 
 
 @pytest.mark.parametrize("T", [3, 13])
-def test_gdn_chain_verify_reads_strided_rows_and_gates(device: str, T: int, require):
-    """Strided q/k/v rows and unaligned gate views give bitwise the dense inputs' outputs."""
+def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
+    device: str, T: int, require
+):
+    """Strided projections and state pages preserve dense outputs and state storage."""
     require("attention", "gdn_chain_verify", "triton", torch.bfloat16, "q")
     batch, num_v_heads = 5, 12
     q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
@@ -2252,8 +2468,21 @@ def test_gdn_chain_verify_reads_strided_rows_and_gates(device: str, T: int, requ
         view = projection[:, offset : offset + num_v_heads]
         view.copy_(tensor.reshape(rows, num_v_heads))
         gates.append(view.view(batch, T, num_v_heads))
-    strided = gdn_chain_verify(*views, a=gates[0], b=gates[1], **common)
+    state_elements = pool[0].numel()
+    state_backing = torch.full(
+        (pool.shape[0], state_elements + 128),
+        123.0,
+        device=device,
+        dtype=pool.dtype,
+    )
+    state = state_backing[:, :state_elements].view_as(pool)
+    state.copy_(pool)
+    strided = gdn_chain_verify(
+        *views, a=gates[0], b=gates[1], **{**common, "initial_state": state}
+    )
     assert torch.equal(strided, dense)
+    assert torch.equal(state, pool)
+    assert torch.all(state_backing[:, state_elements:] == 123.0)
 
 
 def test_gdn_chain_verify_without_qk_l2norm(device: str, require):
@@ -2337,3 +2566,387 @@ def test_gdn_chain_verify_compiles_once_per_launch_tier(device: str, require):
         for T in (3, 4, 5, 8, 13, 16):
             for batch in (1, 5, 9, 20, 32, 40, 65, 90, 128):
                 run(batch, T)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "mode", ["step", "writeback", "scatter", "tree", "readonly_tree"]
+)
+def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
+    """Shared-plane state pages use their input/output strides and preserve gaps."""
+    from tokenspeed_kernel.ops.attention.gdn.triton import (
+        _fused_gdn_decode_update_kernel,
+        _gdn_tree_verify_chunked_kernel,
+    )
+
+    op = "gdn_decode_step" if mode == "step" else "gdn_decode_mtp"
+    require("attention", op, "triton", torch.bfloat16, "q")
+    steps = 1 if mode == "step" else (8 if mode == "readonly_tree" else 4)
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device=device,
+        dtype=torch.bfloat16,
+        T=steps,
+        batch=2,
+        num_q_heads=1,
+        num_v_heads=2,
+        head_dim=32,
+        pool_size=16,
+        state_dtype=state_dtype,
+    )
+    read_rows = torch.tensor([1, 3], device=device, dtype=torch.int32)
+    output_rows = torch.arange(5, 5 + 2 * steps, device=device, dtype=torch.int32)
+    ancestors = (
+        _tree_ancestors(
+            [[-1, 0, 0, 2] + [2] * (steps - 4), [-1, -1, 1, 1] + [1] * (steps - 4)],
+            device,
+        )
+        if mode in ("tree", "readonly_tree")
+        else None
+    )
+    common = dict(
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state_indices=read_rows,
+        solution="triton",
+    )
+
+    def run(source, destination):
+        if mode == "step":
+            return gdn_decode_step(
+                q,
+                k,
+                v,
+                initial_state=source,
+                output_state_indices=output_rows,
+                **common,
+            )
+        return gdn_decode_mtp(
+            q,
+            k,
+            v,
+            initial_state=source,
+            output_state=destination if mode in ("scatter", "tree") else None,
+            output_state_indices=(
+                output_rows.view(2, steps) if mode in ("scatter", "tree") else None
+            ),
+            disable_state_update=mode == "readonly_tree",
+            tree_ancestors=ancestors,
+            pending_replay=None,
+            **common,
+        )
+
+    expected_pool = pool.clone()
+    expected_destination = pool.clone()
+    expected = run(expected_pool, expected_destination)
+
+    def check(extra):
+        row_elements = pool[0].numel()
+        backing = torch.full(
+            (len(pool), row_elements + extra), 123.0, device=device, dtype=state_dtype
+        )
+        source = backing[:, :row_elements].view(pool.shape)
+        source.copy_(pool)
+        destination_backing = torch.full(
+            (len(pool), row_elements + 2 * extra),
+            124.0,
+            device=device,
+            dtype=state_dtype,
+        )
+        destination = destination_backing[:, :row_elements].view(pool.shape)
+        destination.copy_(pool)
+        actual = run(source, destination)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(source, expected_pool, atol=0, rtol=0)
+        torch.testing.assert_close(destination, expected_destination, atol=0, rtol=0)
+        assert torch.all(backing[:, row_elements:] == 123.0)
+        assert torch.all(destination_backing[:, row_elements:] == 124.0)
+
+    check(16)
+    with assert_no_triton_compile(
+        _fused_gdn_decode_update_kernel, _gdn_tree_verify_chunked_kernel
+    ):
+        check(65)
+
+
+def test_gdn_decode_state_offsets_beyond_int32(device: str, require):
+    """Only touch the last page, whose element offset exceeds signed int32."""
+    require("attention", "gdn_decode_step", "triton", torch.bfloat16, "q")
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device=device,
+        dtype=torch.bfloat16,
+        T=1,
+        batch=1,
+        num_q_heads=1,
+        num_v_heads=1,
+        head_dim=32,
+        pool_size=1,
+        state_dtype=torch.float32,
+    )
+    common = dict(A_log=A_log, a=a, dt_bias=dt_bias, b=b, solution="triton")
+    expected_state = pool.clone()
+    expected = gdn_decode_step(
+        q,
+        k,
+        v,
+        initial_state=expected_state,
+        initial_state_indices=torch.tensor([0], device=device, dtype=torch.int32),
+        **common,
+    )
+    far_stride = (1 << 30) + 1024
+    state = torch.empty_strided(
+        (3, 1, 32, 32),
+        (far_stride, 1024, 32, 1),
+        device=device,
+        dtype=torch.float32,
+    )
+    state[2].copy_(pool[0])
+    actual = gdn_decode_step(
+        q,
+        k,
+        v,
+        initial_state=state,
+        initial_state_indices=torch.tensor([2], device=device, dtype=torch.int32),
+        **common,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(state[2], expected_state[0], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("solution", "mode", "state_dtype"),
+    [
+        (solution, mode, state_dtype)
+        for solution, mode in (
+            ("triton", "readonly"),
+            ("triton", "writeback"),
+            ("triton", "scatter"),
+            ("triton", "tree"),
+            ("triton", "readonly_tree"),
+            ("flashinfer", "readonly"),
+            ("flashinfer", "writeback"),
+            ("flashinfer", "scatter"),
+        )
+        for state_dtype in (torch.bfloat16, torch.float32)
+    ]
+    + [("triton", "chain", torch.bfloat16)],
+)
+def test_gdn_mtp_state_offsets_beyond_int32(
+    device, solution, mode, state_dtype, require
+):
+    """Read/write far pages without touching the guards around any state row."""
+    op = "gdn_chain_verify" if mode == "chain" else "gdn_decode_mtp"
+    require("attention", op, solution, torch.bfloat16, "q")
+    steps = 8 if mode == "readonly_tree" else (4 if mode == "tree" else 3)
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device=device,
+        dtype=torch.bfloat16,
+        T=steps,
+        batch=1,
+        num_q_heads=1,
+        num_v_heads=1,
+        head_dim=128,
+        pool_size=7,
+        state_dtype=state_dtype,
+    )
+    elements = pool[0].numel()
+    guards = []
+
+    def strided_state(stride):
+        guard = 32
+        backing = torch.empty(
+            (pool.shape[0] - 1) * stride + elements + 2 * guard,
+            dtype=pool.dtype,
+            device=device,
+        )
+        state = backing.as_strided(
+            pool.shape, (stride, elements, 128, 1), storage_offset=guard
+        )
+        state.copy_(pool)
+        for row in range(pool.shape[0]):
+            start = guard + row * stride
+            for offset in (start - guard, start + elements):
+                probe = backing[offset : offset + guard]
+                probe.fill_(123.0)
+                guards.append(probe)
+        return state
+
+    # Page 2 already lies beyond 2^31 elements. Only live rows and their
+    # guards are initialized; the multi-GiB gaps are never traversed.
+    source = strided_state((1 << 30) + elements)
+    separate_output = solution == "triton" and mode in ("scatter", "tree")
+    destination = strided_state((1 << 30) + 2 * elements) if separate_output else source
+    output_rows = (
+        torch.arange(3, 3 + steps, dtype=torch.int32, device=device).view(1, steps)
+        if mode in ("scatter", "tree")
+        else None
+    )
+    common = dict(
+        A_log=A_log,
+        a=a.bfloat16(),
+        dt_bias=dt_bias,
+        b=b.bfloat16(),
+        initial_state_indices=torch.tensor([2], device=device, dtype=torch.int32),
+        solution=solution,
+    )
+
+    def run(initial, output):
+        if mode == "chain":
+            return gdn_chain_verify(
+                q,
+                k,
+                v,
+                initial_state=initial,
+                scale=None,
+                use_qk_l2norm=True,
+                **common,
+            )
+        return gdn_decode_mtp(
+            q,
+            k,
+            v,
+            initial_state=initial,
+            output_state=output if separate_output else None,
+            output_state_indices=output_rows,
+            disable_state_update=mode in ("readonly", "readonly_tree"),
+            tree_ancestors=(
+                _tree_ancestors([[-1, 0, 0, 2] + [2] * (steps - 4)], device)
+                if mode in ("tree", "readonly_tree")
+                else None
+            ),
+            pending_replay=None,
+            **common,
+        )
+
+    expected_source = pool.clone()
+    expected_destination = pool.clone() if separate_output else expected_source
+    expected = run(expected_source, expected_destination).clone()
+    actual = run(source, destination)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(source, expected_source, atol=0, rtol=0)
+    if separate_output:
+        torch.testing.assert_close(destination, expected_destination, atol=0, rtol=0)
+    assert torch.all(torch.cat(guards) == 123.0)
+
+
+@pytest.mark.parametrize("steps", [1, 3])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_default_selection_updates_page_strided_state(
+    device, steps, state_dtype, require
+):
+    op = "gdn_decode_step" if steps == 1 else "gdn_decode_mtp"
+    require("attention", op, "triton", torch.bfloat16, "q")
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device=device,
+        dtype=torch.bfloat16,
+        T=steps,
+        batch=2,
+        num_q_heads=1,
+        num_v_heads=2,
+        head_dim=128,
+        pool_size=4,
+        state_dtype=state_dtype,
+    )
+    backing = torch.full((8, 2, 128, 128), 123.0, device=device, dtype=state_dtype)
+    state = backing[::2]
+    state.copy_(pool)
+    common = dict(
+        A_log=A_log,
+        a=a.bfloat16(),
+        dt_bias=dt_bias,
+        b=b.bfloat16(),
+        initial_state_indices=torch.tensor([1, 3], device=device, dtype=torch.int32),
+    )
+    function = gdn_decode_step if steps == 1 else gdn_decode_mtp
+    kwargs = (
+        {}
+        if steps == 1
+        else dict(disable_state_update=False, tree_ancestors=None, pending_replay=None)
+    )
+    expected_state = pool.clone()
+    expected = function(
+        q, k, v, initial_state=expected_state, solution="triton", **common, **kwargs
+    )
+    actual = function(q, k, v, initial_state=state, **common, **kwargs)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(state, expected_state, atol=2e-3, rtol=2e-3)
+    assert torch.all(backing[1::2] == 123.0)
+
+
+@pytest.mark.parametrize(
+    ("solution", "mode"),
+    [
+        (solution, mode)
+        for solution in (None, "triton", "flashinfer", "gluon")
+        for mode in ("step", "readonly", "writeback", "scatter")
+    ]
+    + [("cute_dsl", "readonly")],
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("cuda_graph", [False, True])
+def test_gdn_registered_kernels_preserve_page_strided_state(
+    device, solution, mode, state_dtype, cuda_graph, require
+):
+    """Normal selection and explicit solutions preserve state rows and page gaps."""
+    op = "gdn_decode_step" if mode == "step" else "gdn_decode_mtp"
+    require("attention", op, solution or "triton", torch.bfloat16, "q")
+    steps = 1 if mode == "step" else 3
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device=device,
+        dtype=torch.bfloat16,
+        T=steps,
+        batch=2,
+        num_q_heads=1,
+        num_v_heads=2,
+        head_dim=128,
+        pool_size=16,
+        state_dtype=state_dtype,
+    )
+    row_elements = pool[0].numel()
+    # A parent can contain other fields: its stride need not be a multiple of
+    # this layer's state size, while the K-last rows themselves remain dense.
+    backing = torch.full(
+        (pool.shape[0], row_elements + 128),
+        123.0,
+        device=device,
+        dtype=state_dtype,
+    )
+    state = backing[:, :row_elements].view_as(pool)
+    state.copy_(pool)
+    common = dict(
+        A_log=A_log,
+        a=a.bfloat16(),
+        dt_bias=dt_bias,
+        b=b.bfloat16(),
+        initial_state_indices=torch.tensor([1, 3], device=device, dtype=torch.int32),
+        solution=solution,
+    )
+    kwargs = {}
+    if mode != "step":
+        kwargs = dict(
+            disable_state_update=mode == "readonly",
+            tree_ancestors=None,
+            pending_replay=None,
+        )
+        if mode == "scatter":
+            kwargs["output_state_indices"] = torch.arange(
+                5, 5 + 2 * steps, device=device, dtype=torch.int32
+            ).view(2, steps)
+    function = gdn_decode_step if mode == "step" else gdn_decode_mtp
+
+    def run(source):
+        return function(q, k, v, initial_state=source, **common, **kwargs)
+
+    expected_state = pool.clone()
+    expected = run(expected_state).clone()
+    actual = run(state)
+    if cuda_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = run(state)
+        state.copy_(pool)
+        graph.replay()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
+    assert torch.all(backing[:, row_elements:] == 123.0)

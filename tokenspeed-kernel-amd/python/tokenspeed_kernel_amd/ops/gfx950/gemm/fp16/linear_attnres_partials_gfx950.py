@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import gemv
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
@@ -40,7 +41,9 @@ _LANES = gl.constexpr(64)
 _PARTIAL_BLOCK = gl.constexpr(8192)
 # Tokens the GEMV-projection launch takes: the decode GEMV's MFMA tile.
 _GEMV_TOKENS = range(5, gemv.MAX_M + 1)
-_GEMV_OUTPUT_SIZES = frozenset({6288})
+# The K3 MLA q_a/kv_a/gate projection, K3.1's DSA decode projection (the MLA
+# one with the indexer's key and head-weight rows) and the KDA qkvfab projection.
+_GEMV_OUTPUT_SIZES = frozenset({3648, 3808, 6288})
 # Half the hidden size, padded to a power of two: 8 waves x 64 lanes x 8 elements.
 _HALF = gl.constexpr(4096)
 _HALF_WAVES = gl.constexpr(8)
@@ -148,7 +151,7 @@ def _dual_partial_triton_order(
     gl.store(sum_b_ptr + token, s_b)
 
 
-@gluon.jit(do_not_specialize=("num_tokens",))
+@gluon.jit(do_not_specialize=("num_blocks", "num_tokens"))
 def gluon_linear_attnres_partials_gemv_gfx950(
     hidden_ptr,
     weight_ptr,
@@ -200,20 +203,22 @@ def gluon_linear_attnres_partials_gemv_gfx950(
             pid - num_tokens,
             hidden_ptr,
             weight_ptr,
-            output_ptr,
-            num_tokens,
-            output_size,
-            rows,
-            _INPUT_SIZE,
-            output_size,
+            s_ptr=weight_ptr,
+            y_ptr=output_ptr,
+            M=num_tokens,
+            N=output_size,
+            rows=rows,
+            stride_xm=_INPUT_SIZE,
+            stride_ym=output_size,
             K=_INPUT_SIZE,
             BLOCK_M=16,
             BLOCK_N=BLOCK_N,
             BLOCK_K=BLOCK_K,
+            W_FP8=False,
         )
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=("num_blocks",))
 def gluon_linear_attnres_partials_gfx950(
     hidden_ptr,
     weight_ptr,
@@ -384,7 +389,7 @@ def gluon_linear_attnres_partials_gfx950(
     gl.store(sum_b_ptr + token, sum_b)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=("num_blocks",))
 def gluon_linear_attnres_partials_m4_gfx950(
     hidden_ptr,
     weight_ptr,
@@ -590,6 +595,7 @@ def launch_gluon_linear_attnres_partials_gfx950(
             num_stages=1,
             waves_per_eu=1,
             llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
+            **extern_compile_options(),
         )
         return out
 

@@ -32,8 +32,6 @@ import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
     _direct_mxfp4_k_loop,
-    _direct_mxfp4_load_tile,
-    _direct_mxfp4_mfma,
     _direct_mxfp4_mfma_layouts,
     _group_routes,
     _route_groups_from_ids,
@@ -119,6 +117,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
     SWIGLU_ALPHA: gl.constexpr,
     SWIGLU_LIMIT: gl.constexpr,
     SWIGLU_BETA: gl.constexpr,
+    PREFETCH_TILES: gl.constexpr,
 ):
     BLOCK_K_PACKED: gl.constexpr = BLOCK_K // 2
     BLOCK_K_SCALE: gl.constexpr = BLOCK_K // 32
@@ -167,45 +166,44 @@ def _stage1_mxfp4_direct_mfma_gluon(
     x_row_off = token.to(gl.int64) * stride_xm
     w_expert_off = expert.to(gl.int64) * stride_we
     s_expert_off = expert.to(gl.int64) * stride_se
-    # Keep the trip count compile-time.  With runtime ``D`` Gluon emitted one
-    # load/wait/MFMA group per K tile; the constexpr bound lets the backend
-    # overlap adjacent groups and cuts the 56-tile Kimi stage1 wait chain.
-    TOTAL_KT: gl.constexpr = gl.cdiv(K_PACKED, BLOCK_K_PACKED)
+    # The K loop's trip count is compile-time (K_PACKED). With runtime ``D``
+    # Gluon emitted one load/wait/MFMA group per K tile; the constexpr bound
+    # lets the backend overlap adjacent groups.
     acc = gl.zeros((M_DUP, BLOCK_N), dtype=gl.float32, layout=mfma_layout)
 
     if token < M and owned:
-        for kt in range(0, TOTAL_KT):
-            a, b, a_scale, b_scale = _direct_mxfp4_load_tile(
-                kt,
-                ak,
-                bk,
-                ask,
-                bsk,
-                am,
-                asm,
-                hidden_ptr,
-                hidden_scale_ptr,
-                w1_ptr,
-                w1s_ptr,
-                x_row_off,
-                w_expert_off,
-                s_expert_off,
-                n_cols,
-                n_cols_s,
-                token,
-                stride_xk,
-                stride_xslin,
-                stride_xsnb,
-                stride_slin,
-                stride_snb,
-                N_PHYS,
-                D,
-                TWO_I,
-                K_PACKED,
-                BLOCK_K_PACKED,
-                BLOCK_K_SCALE,
-            )
-            acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
+        acc = _direct_mxfp4_k_loop(
+            acc,
+            ak,
+            bk,
+            ask,
+            bsk,
+            am,
+            asm,
+            hidden_ptr,
+            hidden_scale_ptr,
+            w1_ptr,
+            w1s_ptr,
+            x_row_off,
+            w_expert_off,
+            s_expert_off,
+            n_cols,
+            n_cols_s,
+            token,
+            stride_xk,
+            stride_xslin,
+            stride_xsnb,
+            stride_slin,
+            stride_snb,
+            N_PHYS,
+            D,
+            TWO_I,
+            K_PACKED,
+            BLOCK_K_PACKED,
+            BLOCK_K_SCALE,
+            PREFETCH_TILES,
+            False,
+        )
 
         out_tile = _direct_swiglu_reduce(
             acc,
@@ -293,6 +291,8 @@ def invoke_stage1_mxfp4_mfma_decode_gluon(
     topk: int,
     expert_start: int,
     out_scale: torch.Tensor | None,
+    *,
+    prefetch_tiles: int,
     BLOCK_N: int = 32,
     BLOCK_K: int = 128,
     M_DUP: int = 4,
@@ -366,6 +366,7 @@ def invoke_stage1_mxfp4_mfma_decode_gluon(
         SWIGLU_ALPHA=float(swiglu_alpha),
         SWIGLU_LIMIT=float(swiglu_limit),
         SWIGLU_BETA=float(swiglu_beta),
+        PREFETCH_TILES=prefetch_tiles,
         num_warps=4 if BLOCK_N == 64 else 1,
     )
     return out
@@ -374,6 +375,28 @@ def invoke_stage1_mxfp4_mfma_decode_gluon(
 __all__ = [
     "invoke_stage1_mxfp4_mfma_decode_gluon",
 ]
+
+
+@gluon.jit
+def _store_route_map(route_map, group_count, route_expert, groups, rows, TOPK):
+    """Write each local route's index (-1 for another rank's) and the group count."""
+    route = gl.arange(0, route_expert.shape[0], layout=route_expert.type.layout)
+    gl.store(
+        route_map + route,
+        gl.where(route_expert >= 0, route, -1),
+        mask=route < rows * TOPK,
+    )
+    gl.store(group_count, groups)
+
+
+@gluon.jit
+def _store_group(plan_routes, plan_descriptors, group, expert, count, members, BLOCK_M):
+    """Write one group's routes and its (start, count, expert) descriptor."""
+    member = gl.arange(0, BLOCK_M, layout=members.type.layout)
+    gl.store(plan_routes + group * BLOCK_M + member, members)
+    gl.store(plan_descriptors + group * 3, group * BLOCK_M)
+    gl.store(plan_descriptors + group * 3 + 1, count)
+    gl.store(plan_descriptors + group * 3 + 2, expert)
 
 
 def _route_tile_launch_metadata(grid, kernel, args):
@@ -386,9 +409,11 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     xscale,
     w,
     wscale,
-    sorted_routes,
-    descriptors,
+    topk_ids,
+    route_map,
     group_count,
+    plan_routes,
+    plan_descriptors,
     out,
     out_scale,
     rows,
@@ -408,18 +433,22 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     BLOCK_K: gl.constexpr,
     BLOCK_M: gl.constexpr,
     PREFETCH_TILES: gl.constexpr,
-    ROUTES_FROM_IDS: gl.constexpr,
     EXPERT_START: gl.constexpr,
     NUM_EXPERTS: gl.constexpr,
+    MAX_ROWS: gl.constexpr,
+    PREGROUPED: gl.constexpr,
 ):
     """Batch one expert's route tile and store intermediates in token/slot order.
 
-    With ``ROUTES_FROM_IDS`` the program groups the routes of at most
-    ``BLOCK_M`` tokens by expert itself: ``sorted_routes`` is the top-k IDs
-    ``[rows, TOPK]``, program 0 writes the route map (each route, or -1 for
-    another rank's) to ``descriptors`` and ``group_count`` is unused.
-    Otherwise ``sorted_routes``, ``descriptors`` and ``group_count`` are the
-    route-descriptor kernels' outputs.
+    Each program groups the routes of at most ``MAX_ROWS`` tokens by expert
+    itself from the top-k IDs ``topk_ids`` ``[rows, TOPK]``, ``BLOCK_M``
+    routes a group. Program 0 writes ``route_map`` (each route, or -1 for
+    another rank's) and the group count to ``group_count``; the first job of
+    each group writes the grouping for stage 2: ``plan_routes`` (``BLOCK_M``
+    routes per group) and ``plan_descriptors`` (start, count, expert per
+    group). With ``PREGROUPED``, ``gluon_mxfp4_moe_route_groups_gfx950``
+    already wrote that grouping, route map and group count, and every program
+    reads its jobs' groups as stage 2 does.
     """
     gl.static_assert(HIDDEN % BLOCK_K == 0, "route tiles require complete K tiles")
     gl.static_assert(
@@ -448,37 +477,42 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     ask = gl.arange(0, KS, layout=gl.SliceLayout(0, lsa))[None, :]
     bsn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, lsb))[:, None]
     bsk = gl.arange(0, KS, layout=gl.SliceLayout(0, lsb))[None, :]
-    if ROUTES_FROM_IDS:
-        route_expert, counts, group_index, groups = _route_groups_from_ids(
-            sorted_routes, rows, EXPERT_START, NUM_EXPERTS, TOPK, BLOCK_M
+    if PREGROUPED:
+        groups = gl.load(group_count)
+    else:
+        route_expert, counts, first_group, groups = _route_groups_from_ids(
+            topk_ids, rows, EXPERT_START, NUM_EXPERTS, TOPK, MAX_ROWS, BLOCK_M
         )
         if gl.program_id(0) == 0:
-            route = gl.arange(0, route_expert.shape[0], layout=route_expert.type.layout)
-            gl.store(
-                descriptors + route,
-                gl.where(route_expert >= 0, route, -1),
-                mask=route < rows * TOPK,
-            )
-    else:
-        groups = gl.load(group_count)
+            _store_route_map(route_map, group_count, route_expert, groups, rows, TOPK)
     for job in range(gl.program_id(0), groups * (TWO_I // BLOCK_N), gl.num_programs(0)):
         group = job // (TWO_I // BLOCK_N)
         n = job % (TWO_I // BLOCK_N)
-        if ROUTES_FROM_IDS:
-            expert, count, members = _group_routes(
-                route_expert, counts, group_index, group, BLOCK_M
+        if PREGROUPED:
+            count = gl.load(plan_descriptors + group * 3 + 1)
+            expert = gl.load(plan_descriptors + group * 3 + 2)
+            # Padding rows repeat the group's last route.
+            member = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, la))
+            members = gl.load(
+                plan_routes + group * BLOCK_M + gl.minimum(member, count - 1)
             )
-            routes = gl.convert_layout(members, gl.SliceLayout(1, la))[:, None]
-            scale_routes = gl.convert_layout(members, gl.SliceLayout(1, lsa))[:, None]
         else:
-            start = gl.load(descriptors + group * 3)
-            count = gl.load(descriptors + group * 3 + 1)
-            expert = gl.load(descriptors + group * 3 + 2)
-            first = gl.load(sorted_routes + start)
-            routes = gl.load(sorted_routes + start + am, am < count, other=first)
-            scale_routes = gl.load(
-                sorted_routes + start + asm, asm < count, other=first
+            expert, count, members = _group_routes(
+                route_expert, counts, first_group, group, BLOCK_M
             )
+            if n == 0:
+                # Stage 2 reads this grouping instead of rebuilding it.
+                _store_group(
+                    plan_routes,
+                    plan_descriptors,
+                    group,
+                    expert,
+                    count,
+                    members,
+                    BLOCK_M,
+                )
+        routes = gl.convert_layout(members, gl.SliceLayout(1, la))[:, None]
+        scale_routes = gl.convert_layout(members, gl.SliceLayout(1, lsa))[:, None]
         xoff = (routes // TOPK).to(gl.int64) * X_ROW
         soff = scale_routes // TOPK
         woff = expert.to(gl.int64) * WE
@@ -516,17 +550,13 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             KP,
             KS,
             PREFETCH_TILES,
+            True,
         )
         tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
         packed, scale = _mxfp4_quantize_tile(tile)
         pr = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, packed.type.layout))
         pc = gl.arange(0, BLOCK_N // 4, layout=gl.SliceLayout(0, packed.type.layout))
-        if ROUTES_FROM_IDS:
-            destination = gl.convert_layout(
-                members, gl.SliceLayout(1, packed.type.layout)
-            )
-        else:
-            destination = gl.load(sorted_routes + start + pr, pr < count, other=first)
+        destination = gl.convert_layout(members, gl.SliceLayout(1, packed.type.layout))
         gl.store(
             out
             + destination[:, None].to(gl.int64) * INTER_PACKED
@@ -537,14 +567,9 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         )
         sr = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, scale.type.layout))
         sc = gl.arange(0, BLOCK_N // 64, layout=gl.SliceLayout(0, scale.type.layout))
-        if ROUTES_FROM_IDS:
-            scale_destination = gl.convert_layout(
-                members, gl.SliceLayout(1, scale.type.layout)
-            )
-        else:
-            scale_destination = gl.load(
-                sorted_routes + start + sr, sr < count, other=first
-            )
+        scale_destination = gl.convert_layout(
+            members, gl.SliceLayout(1, scale.type.layout)
+        )
         _mxfp4_store_cdna4_scale(
             out_scale,
             scale,
@@ -555,4 +580,44 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             sr[:, None] < count,
             M_SWIZZLE=32,
             K_SWIZZLE=8,
+        )
+
+
+def _route_groups_launch_metadata(grid, kernel, args):
+    return {"name": f"{kernel.name} (M={args['rows']})"}
+
+
+@gluon.jit(launch_metadata=_route_groups_launch_metadata, do_not_specialize=["rows"])
+def gluon_mxfp4_moe_route_groups_gfx950(
+    topk_ids,
+    route_map,
+    group_count,
+    plan_routes,
+    plan_descriptors,
+    rows,
+    EXPERT_START: gl.constexpr,
+    NUM_EXPERTS: gl.constexpr,
+    TOPK: gl.constexpr,
+    MAX_ROWS: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+):
+    """Group the routes of at most ``MAX_ROWS`` tokens by local expert, once.
+
+    Writes what stage 1 (``gluon_mxfp4_moe_stage1_route_tiles_gfx950`` with
+    ``PREGROUPED``) and stage 2 read: ``route_map`` (each route, or -1 for
+    another rank's), ``group_count``, ``plan_routes`` (``BLOCK_M`` routes a
+    group) and ``plan_descriptors`` (start, count, expert a group). Each
+    program writes the groups ``program_id + k * num_programs``.
+    """
+    route_expert, counts, first_group, groups = _route_groups_from_ids(
+        topk_ids, rows, EXPERT_START, NUM_EXPERTS, TOPK, MAX_ROWS, BLOCK_M
+    )
+    if gl.program_id(0) == 0:
+        _store_route_map(route_map, group_count, route_expert, groups, rows, TOPK)
+    for group in range(gl.program_id(0), groups, gl.num_programs(0)):
+        expert, count, members = _group_routes(
+            route_expert, counts, first_group, group, BLOCK_M
+        )
+        _store_group(
+            plan_routes, plan_descriptors, group, expert, count, members, BLOCK_M
         )

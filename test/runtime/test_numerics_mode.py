@@ -34,6 +34,33 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 class TestNumericsMode:
+    @pytest.mark.parametrize(
+        "numerics,backend", [("rl-bitwise", "ascend_full"), ("auto", "ascend_full")]
+    )
+    def test_ascend_default_sampling_backend(self, monkeypatch, numerics, backend):
+        from dataclasses import replace
+
+        from tokenspeed_kernel.platform import current_platform
+
+        from tokenspeed.runtime.utils import server_args
+
+        args = ServerArgs(model="x")
+        platform = replace(current_platform(), vendor="ascend")
+        monkeypatch.setattr(server_args, "current_platform", lambda: platform)
+        args.sampling_backend = None
+        args.numerics = numerics
+        args.resolve_kernel_backends()
+        assert args.sampling_backend == backend
+        if numerics == "rl-bitwise":
+            args.device = "npu"
+            stream = args.sampling_stream
+            args._resolve_rl_bitwise()
+            assert (args.sampling_backend, args.sampling_stream) == (backend, stream)
+            args.sampling_backend = "greedy"
+            args.resolve_kernel_backends()
+            args._resolve_rl_bitwise()
+            assert args.sampling_backend == "greedy"
+
     def test_moe_cutlass_fused_finalize_defaults_on(self):
         from tokenspeed.runtime.utils.server_args import prepare_server_args
 
@@ -151,6 +178,46 @@ class TestNumericsMode:
         )
         assert not (args.enable_allreduce_fusion)
         assert (args.comm_fusion_max_num_tokens) == (-1)
+
+    def test_dense_fp8_small_m_is_refused_under_a_bitwise_envelope(self):
+        assert ServerArgs(model="x").dense_fp8_small_m == "none"
+        assert ServerArgs(model="x", dense_fp8_small_m="qkv").dense_fp8_small_m == (
+            "qkv"
+        )
+        with pytest.raises(ValueError, match="--dense-fp8-small-m qkv.*rl-bitwise"):
+            ServerArgs(model="x", numerics="rl-bitwise", dense_fp8_small_m="qkv")
+        with pytest.raises(ValueError, match="--dense-fp8-small-m"):
+            ServerArgs(model="x", dense_fp8_small_m="all")
+        with pytest.raises(ValueError, match="batch-invariant-collectives"):
+            ServerArgs(
+                model="x",
+                batch_invariant_collectives=True,
+                dense_fp8_small_m="qkv",
+            )
+        # Run-to-run determinism alone keeps the flag.
+        assert (
+            ServerArgs(
+                model="x", force_deterministic_rsag=True, dense_fp8_small_m="qkv"
+            ).dense_fp8_small_m
+            == "qkv"
+        )
+
+    def test_dense_fp8_small_m_refuses_a_checkpoint_without_fp8_projections(
+        self, tmp_path
+    ):
+        import json
+
+        (tmp_path / "config.json").write_text(
+            json.dumps({"architectures": ["Qwen3ForCausalLM"]})
+        )
+        with pytest.raises(
+            ValueError, match="no FP8 projections for .*Qwen3ForCausalLM"
+        ):
+            ServerArgs(model=str(tmp_path), dense_fp8_small_m="qkv")
+        (tmp_path / "config.json").write_text(
+            json.dumps({"architectures": ["MuseSparkForConditionalGeneration"]})
+        )
+        ServerArgs(model=str(tmp_path), dense_fp8_small_m="qkv")
 
     def test_unknown_mode_is_rejected(self):
         with pytest.raises((ValueError), match=("rl-bitwise")):
@@ -726,15 +793,370 @@ def test_failed_policy_registration_restores_imported_views():
 
 
 @pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
-@pytest.mark.parametrize("order", ["blockwise", "blockwise-direct"])
-def test_explicit_blockwise_order_is_preserved(numerics, order):
+@pytest.mark.parametrize(
+    "order",
+    ["blockwise", "blockwise-direct", "blockwise-16384", "blockwise-direct-16384"],
+)
+@pytest.mark.parametrize("entrypoint", ["constructor", "cli"])
+def test_explicit_blockwise_order_is_preserved(numerics, order, entrypoint):
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
-    args = prepare_server_args(
-        ["--model", "x", "--numerics", numerics, "--logprob-order", order]
-    )
+    if entrypoint == "cli":
+        args = prepare_server_args(
+            ["--model", "x", "--numerics", numerics, "--logprob-order", order]
+        )
+    else:
+        args = ServerArgs(model="x", numerics=numerics, logprob_order=order)
     assert args.logprob_order == order
 
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
+
+
+@pytest.fixture
+def model_numerics_policy(tmp_path):
+    """Register a quantization-aware model; yield its path, config, and profile.
+
+    Remove both model and policy registrations after each consuming test.
+    """
+    from torch import nn
+    from transformers import LlamaConfig
+
+    from tokenspeed.runtime.configs.model_config import configure_mla_attention
+    from tokenspeed.runtime.configs.model_profile import ModelProfile
+    from tokenspeed.runtime.configs.numerics import RLNumericsPolicy
+    from tokenspeed.runtime.plugins import registry
+
+    class PolicyModel(nn.Module):
+        @classmethod
+        def model_profile(cls, hf_config):
+            return ModelProfile(
+                configure_attention=configure_mla_attention,
+                create_attention_config=None,
+                cache_family="ordinary",
+                linear_attention=None,
+                default_attention_backend=None,
+                request_token_history=False,
+                is_multimodal=False,
+                tokenizer_kwargs={},
+                attention_instances_per_layer=1,
+                numerics_envelopes=frozenset({"auto", "rl-bitwise"}),
+            )
+
+    def resolve(args):
+        if args.kv_cache_dtype != "bfloat16":
+            raise ValueError("The model's verified policy requires BF16 KV")
+        args.logprob_order = "blockwise-direct"
+        args._resolve_rl_bitwise()
+
+    def validate(*, quantization, vocab_size, architecture):
+        if quantization not in (None, "fp8") or vocab_size != 65536:
+            raise ValueError(f"Unsupported checkpoint for {architecture}")
+
+    def factory(config):
+        if config.hidden_size != 128:
+            raise ValueError("Unsupported model geometry")
+        return RLNumericsPolicy(resolve=resolve, validate=validate)
+
+    config = LlamaConfig(
+        architectures=["PolicyModel"],
+        hidden_size=128,
+        num_attention_heads=4,
+        num_hidden_layers=2,
+        vocab_size=65536,
+    )
+    config.save_pretrained(tmp_path)
+    with registry.recording() as record:
+        registry.register_model(PolicyModel)
+        registry.register_model_rl_numerics("PolicyModel", factory)
+    try:
+        yield tmp_path, config, PolicyModel.model_profile(config)
+    finally:
+        for undo in reversed(record.undo):
+            undo()
+
+
+class TestModelNumericsPolicy:
+    def test_launch_uses_model_policy_before_common_validation(
+        self, model_numerics_policy
+    ):
+        path, _, _ = model_numerics_policy
+        args = ServerArgs(
+            model=str(path),
+            numerics="rl-bitwise",
+            quantization="fp8",
+            kv_cache_dtype="bfloat16",
+            sampling_backend="greedy",
+        )
+        assert args.logprob_order == "blockwise-direct"
+        assert args.disable_tf32 and args.disable_autotune
+        assert args.batch_invariant_collectives
+        assert args.sampling_stream == "per-request"
+
+    def test_model_policy_rejects_unsupported_launch(self, model_numerics_policy):
+        path, _, _ = model_numerics_policy
+        with pytest.raises(ValueError, match="requires BF16 KV"):
+            ServerArgs(
+                model=str(path),
+                numerics="rl-bitwise",
+                kv_cache_dtype="fp8_e4m3",
+                sampling_backend="greedy",
+            )
+
+    def test_auto_keeps_its_execution_choices(self, model_numerics_policy):
+        path, _, _ = model_numerics_policy
+        args = ServerArgs(model=str(path), numerics="auto", sampling_backend="greedy")
+        assert args.logprob_order == "torch"
+        assert not args.disable_autotune
+
+    def test_checkpoint_overrides_reach_policy_selection(self, model_numerics_policy):
+        path, _, _ = model_numerics_policy
+        with pytest.raises(ValueError, match="Unsupported model geometry"):
+            ServerArgs(
+                model=str(path),
+                numerics="rl-bitwise",
+                sampling_backend="greedy",
+                kv_cache_dtype="bfloat16",
+                hf_overrides='{"hidden_size":256}',
+            )
+
+    @pytest.mark.parametrize("quantization", [None, "fp8"])
+    def test_verified_model_can_validate_its_quantization(
+        self, model_numerics_policy, quantization
+    ):
+        from tokenspeed.runtime.configs.numerics import require_verified_numerics
+
+        _, config, profile = model_numerics_policy
+        require_verified_numerics(
+            "rl-bitwise",
+            model_profile=profile,
+            architecture="PolicyModel",
+            quantization=quantization,
+            vocab_size=config.vocab_size,
+            hf_config=config,
+        )
+
+    def test_model_policy_does_not_bypass_profile_admission(
+        self, model_numerics_policy
+    ):
+        from dataclasses import replace
+
+        from tokenspeed.runtime.configs.numerics import require_verified_numerics
+
+        _, config, profile = model_numerics_policy
+        with pytest.raises(ValueError, match="has not been verified"):
+            require_verified_numerics(
+                "rl-bitwise",
+                model_profile=replace(profile, numerics_envelopes=frozenset({"auto"})),
+                architecture="PolicyModel",
+                quantization="fp8",
+                vocab_size=65536,
+                hf_config=config,
+            )
+
+    @pytest.mark.parametrize(
+        "quantization,vocab_size", [("int8", 65536), ("fp8", 32768)]
+    )
+    def test_target_and_draft_check_actual_checkpoint(
+        self, model_numerics_policy, quantization, vocab_size
+    ):
+        from tokenspeed.runtime.configs.numerics import require_verified_numerics
+
+        _, config, profile = model_numerics_policy
+        with pytest.raises(ValueError, match="Unsupported checkpoint"):
+            require_verified_numerics(
+                "rl-bitwise",
+                model_profile=profile,
+                architecture="PolicyModel",
+                quantization=quantization,
+                vocab_size=vocab_size,
+                hf_config=config,
+            )
+
+    def test_registered_policy_requires_checkpoint_context(self, model_numerics_policy):
+        from tokenspeed.runtime.configs.numerics import require_verified_numerics
+
+        _, _, profile = model_numerics_policy
+        with pytest.raises(ValueError, match="needs its checkpoint config"):
+            require_verified_numerics(
+                "rl-bitwise",
+                model_profile=profile,
+                architecture="PolicyModel",
+                quantization="fp8",
+                vocab_size=65536,
+            )
+
+    def test_policy_follows_the_first_registered_model(self, model_numerics_policy):
+        from torch import nn
+
+        from tokenspeed.runtime.plugins import registry
+
+        path, config, profile = model_numerics_policy
+
+        class FirstModel(nn.Module):
+            @classmethod
+            def model_profile(cls, hf_config):
+                return profile
+
+        with registry.recording() as record:
+            registry.register_model(FirstModel)
+        try:
+            config.architectures = ["FirstModel", "PolicyModel"]
+            config.save_pretrained(path)
+            args = ServerArgs(
+                model=str(path),
+                numerics="rl-bitwise",
+                kv_cache_dtype="bfloat16",
+                sampling_backend="greedy",
+            )
+            assert args.logprob_order == "blockwise"
+        finally:
+            for undo in reversed(record.undo):
+                undo()
+
+    def test_unregistered_checkpoint_uses_standard_policy(self, model_numerics_policy):
+        path, config, _ = model_numerics_policy
+        config.architectures = ["LlamaForCausalLM"]
+        config.save_pretrained(path)
+        args = ServerArgs(
+            model=str(path),
+            numerics="rl-bitwise",
+            kv_cache_dtype="bfloat16",
+            sampling_backend="greedy",
+        )
+        assert args.logprob_order == "blockwise"
+        assert args.batch_invariant_collectives
+
+    @pytest.mark.parametrize(
+        "architecture,error",
+        [
+            (None, TypeError),
+            (42, TypeError),
+            ("", ValueError),
+            (" ", ValueError),
+            (" PolicyModel ", ValueError),
+        ],
+    )
+    def test_registration_errors_describe_invalid_architecture(
+        self, architecture, error
+    ):
+        from tokenspeed.runtime.configs.numerics import STANDARD_RL_NUMERICS
+        from tokenspeed.runtime.plugins import registry
+
+        with pytest.raises(error, match="architecture"):
+            registry.register_model_rl_numerics(
+                architecture, lambda config: STANDARD_RL_NUMERICS
+            )
+
+    def test_registration_requires_a_callable_factory(self):
+        from tokenspeed.runtime.plugins import registry
+
+        with pytest.raises(TypeError, match="factory must be callable"):
+            registry.register_model_rl_numerics("NonCallablePolicyModel", None)
+
+    def test_policy_registration_rolls_back_with_failed_plugin(
+        self, model_numerics_policy
+    ):
+        from tokenspeed.runtime.configs.numerics import (
+            STANDARD_RL_NUMERICS,
+            RLNumericsPolicy,
+            require_verified_numerics,
+        )
+        from tokenspeed.runtime.plugins import registry
+
+        _, config, profile = model_numerics_policy
+
+        def allow_checkpoint(*, quantization, vocab_size, architecture):
+            if quantization != "fp8":
+                raise ValueError("This fixture validates FP8")
+
+        def policy(config):
+            return RLNumericsPolicy(
+                resolve=STANDARD_RL_NUMERICS.resolve, validate=allow_checkpoint
+            )
+
+        with pytest.raises(RuntimeError, match="plugin failed"):
+            with registry.recording():
+                registry.register_model_rl_numerics("FailedPolicyModel", policy)
+                raise RuntimeError("plugin failed")
+        with pytest.raises(ValueError, match="fp8-quantized"):
+            require_verified_numerics(
+                "rl-bitwise",
+                model_profile=profile,
+                architecture="FailedPolicyModel",
+                quantization="fp8",
+                vocab_size=65536,
+                hf_config=config,
+            )
+
+
+class TestDraftForwardBatchInvariantFlag:
+    """``--enable-draft-forward-batch-invariant`` is an opt-in for DFLASH."""
+
+    @staticmethod
+    def dflash(**overrides):
+        """DFLASH drafting with the rejection sampling the flag is for."""
+        options = dict(
+            model="x",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            sampling_backend="flashinfer",
+            enable_speculative_sampling=True,
+        )
+        options.update(overrides)
+        return ServerArgs(**options)
+
+    def test_off_by_default_also_under_the_bitwise_envelope(self):
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        off = parser.parse_args(["--model", "x"])
+        on = parser.parse_args(
+            ["--model", "x", "--enable-draft-forward-batch-invariant"]
+        )
+        assert not off.enable_draft_forward_batch_invariant
+        assert on.enable_draft_forward_batch_invariant
+        # The envelope does not turn it on: the flag is the opt-in.
+        envelope = ServerArgs(model="x", numerics="rl-bitwise")
+        assert not envelope.enable_draft_forward_batch_invariant
+
+    def test_a_speculative_algorithm_other_than_dflash_is_refused(self):
+        with pytest.raises(
+            ValueError, match="applies to --speculative-algorithm DFLASH"
+        ):
+            ServerArgs(model="x", enable_draft_forward_batch_invariant=True)
+
+    def test_without_a_bitwise_envelope_it_is_refused(self):
+        """The flag replaces two operators only. The draft's other GEMMs plan
+        batch-invariantly under a bitwise envelope alone, so ``auto`` would
+        start and still draft tokens that follow the co-batch."""
+        with pytest.raises(ValueError, match="needs a bitwise numerics envelope"):
+            self.dflash(enable_draft_forward_batch_invariant=True, numerics="auto")
+
+    def test_under_the_bitwise_envelope_it_is_accepted(self):
+        args = self.dflash(
+            enable_draft_forward_batch_invariant=True, numerics="rl-bitwise"
+        )
+        assert args.enable_draft_forward_batch_invariant
+
+    def test_the_flag_reaches_the_runtime_dict(self):
+        from tokenspeed.runtime.utils.env import (
+            global_server_args_dict,
+            global_server_args_dict_update,
+        )
+
+        key = "enable_draft_forward_batch_invariant"
+        previous = global_server_args_dict[key]
+        try:
+            global_server_args_dict_update(ServerArgs(model="x"))
+            assert global_server_args_dict[key] is False
+            global_server_args_dict_update(
+                self.dflash(
+                    enable_draft_forward_batch_invariant=True, numerics="rl-bitwise"
+                )
+            )
+            assert global_server_args_dict[key] is True
+        finally:
+            global_server_args_dict[key] = previous

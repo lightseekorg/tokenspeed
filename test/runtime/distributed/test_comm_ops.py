@@ -33,13 +33,15 @@ class TestAutoBackendTopology:
             "mapping",
             SimpleNamespace(nprocs_per_node=4),
         )
-        backend = AutoBackend.__new__(AutoBackend)
+        backend = AutoBackend()
         backend._nccl = Mock()
         backend._rsag = Mock()
         backend._iris = Mock()
         backend._trtllm_ar = Mock()
         backend._trtllm_ar.has_trtllm_ar.return_value = False
         backend._trtllm_ar.lamport_all_gather.return_value = None
+        # No group prepared a one-hop exchange.
+        backend._small_exchanges = {}
         # A host-spread group's rsag routing keys on the fabric probe, so pin
         # both the probe and the local device count the tests assume.
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
@@ -297,21 +299,10 @@ class TestAutoBackendTopology:
         backend._iris.all_reduce.return_value = "iris"
         backend._nccl.all_reduce.return_value = "nccl"
 
-        backend._iris.can_acquire_outputs.return_value = True
-        backend._iris.acquire_all_reduce_outputs.return_value = "iris"
-
         assert backend.can_prepare_all_reduce_buffers(group, torch.bfloat16) is (
             expected == "iris"
         )
         assert backend.all_reduce(torch.empty(1), group) == expected
-        # Producer-direct outputs create the heap on first use, and stay
-        # node-local even where Iris reduces across nodes.
-        acquires = expected == "iris" and group == (0, 1, 2, 3)
-        like = torch.empty(1)
-        assert backend.can_acquire_all_reduce_outputs(((1,),), like, group) is acquires
-        assert (
-            backend.acquire_all_reduce_outputs(((1,),), like, group) == "iris"
-        ) is acquires
 
     def test_routing_off_amd_leaves_the_iris_module_unloaded(
         self, backend, monkeypatch
@@ -693,6 +684,13 @@ def _test_all_gather(rank, world_size, device, group, ref_group):
         result = all_gather(inp, group, dim=-1)
         torch.testing.assert_close(result, expected)
 
+    # middle dim
+    inp = torch.randint(1, 16, (2, 3, 8), dtype=torch.bfloat16, device=device)
+    output_list = [torch.empty_like(inp) for _ in range(world_size)]
+    dist.all_gather(output_list, inp, group=ref_group)
+    result = all_gather(inp, group, dim=1)
+    torch.testing.assert_close(result, torch.cat(output_list, dim=1))
+
 
 def _test_all_gather_single(rank, world_size, device, group, ref_group):
     from tokenspeed.runtime.distributed.comm_ops import all_gather_single
@@ -749,7 +747,7 @@ def _check_lamport_all_to_all(rank, world_size, device, ref_group):
         cuda_lamport_a2a,
     )
 
-    assert world_size == 4
+    assert world_size in (2, 4, 8)
     torch.manual_seed(1103 + rank)
     blocks = min(128, torch.cuda.get_device_properties(device).multi_processor_count)
 
@@ -778,10 +776,11 @@ def _check_lamport_all_to_all(rank, world_size, device, ref_group):
     # Zero threshold disables chunk exchange. Reuse one state while crossing
     # packet/paired-packet/chunk boundaries, including exactly 4 and 8 MiB.
     cases = [
-        (channels, [1, 3, 32, 64, 128], 0) for channels in (8, 40, 12288, 16384)
+        (channels, [1, 3, 32, 64, 128], 0)
+        for channels in (2 * world_size, 10 * world_size, 12288, 16384)
     ] + [
         (2048, [1, 1023, 1024, 2048, 2049, 1], 0),
-        (32, [1, 3, 128, 512, 1, 512, 3], 4096),
+        (8 * world_size, [1, 3, 128, 512, 1, 512, 3], 4096),
         (12288, [1, 3, 128, 512, 1, 512, 3], 8 * 2**20),
         (2048, [1, 1023, 1024, 2048, 2049, 2048, 1], 8 * 2**20 + 1),
     ]
@@ -832,20 +831,78 @@ def _check_lamport_all_to_all(rank, world_size, device, ref_group):
                     check_bits(snapshot, expected)
                 del graph, snapshots, sources, references
 
-        # Exercise unsigned generation IDs across the signed-int32 boundary.
-        torch.cuda.synchronize(device)
-        dist.barrier(group=ref_group)
-        state.control[0] = 2**31 - 2
-        if state.chunk_control is not None:
-            state.chunk_control[0] = 2**31 - 2
-        for rows in (row_counts[0], max(row_counts)):
-            x = torch.randn((rows, channels), dtype=torch.bfloat16, device=device)
-            expected = reference(x, False)
-            for _ in range(5):
-                check_bits(cuda_lamport_a2a(state, x, False), expected)
         torch.cuda.synchronize(device)
         dist.barrier(group=ref_group)
         del call, state
+
+    # The first three large calls populate each ring, including the tails
+    # that a single-row exchange never touches. Reuse the state for two resets.
+    for grid in (1, torch.cuda.get_device_properties(device).multi_processor_count):
+        state = CudaLamportA2AState(ref_group, 32, 128, device, grid)
+        x = torch.empty((32, 128), dtype=torch.bfloat16, device=device)
+        for generation in (1, 2):
+            for _ in range(3):
+                x.view(torch.int16).random_(-32768, 32768)
+                x.view(torch.int16)[:, :2] = torch.tensor(
+                    [-32768, 32705], device=device
+                )
+                check_bits(cuda_lamport_a2a(state, x, False), reference(x, False))
+            state.control[0] = -2
+            for _ in range(2):
+                check_bits(
+                    cuda_lamport_a2a(state, x[:1], False), reference(x[:1], False)
+                )
+            assert state.control.tolist() == [1, 0, 0, generation]
+            assert state.scratch[: 3 * state.words].count_nonzero().item() == 0
+            x.view(torch.int16).random_(-32768, 32768)
+            expected = reference(x, False)
+            if rank == 1:
+                torch.cuda._sleep(50000)
+            check_bits(cuda_lamport_a2a(state, x, False), expected)
+        torch.cuda.synchronize()
+        dist.barrier(group=ref_group)
+        del state
+
+    # Capture a single call so each replay checks one side of the boundary.
+    for rows, chunk in ((1, False), (1024, False), (1024, True)):
+        state = CudaLamportA2AState(ref_group, rows, 2048, device, blocks)
+        if chunk:
+            state.prepare_chunk_exchange(1)
+        x = torch.zeros(rows, 2048, dtype=torch.bfloat16, device=device)
+        cuda_lamport_a2a(state, x, False)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = cuda_lamport_a2a(state, x, False)
+        state.control[0] = -2
+        if chunk:
+            state.chunk_control[0] = 2**32 - 2
+        for _ in range(5):
+            x.view(torch.int16).random_(-32768, 32768)
+            expected = reference(x, False)
+            graph.replay()
+            check_bits(actual, expected)
+        if chunk:
+            assert state.chunk_control.tolist() == [2**32 + 3, 0]
+            flags = state.chunk_flags.view(3, world_size, blocks)
+            assert (flags[(2**32 + 2) % 3] == 2**32 + 2).all().item()
+        else:
+            assert state.control.tolist() == [4, 0, 0, 1]
+        bits = 64 if chunk else 32
+        control = state.chunk_control if chunk else state.control
+        sign_bit = 1 << (bits - 1)
+        control[0] = sign_bit - 2
+        for _ in range(4):
+            x.view(torch.int16).random_(-32768, 32768)
+            expected = reference(x, False)
+            graph.replay()
+            check_bits(actual, expected)
+        assert control[0].item() & ((1 << bits) - 1) == sign_bit + 2
+        if chunk:
+            assert (flags[(sign_bit + 1) % 3] == 1 - sign_bit).all().item()
+        graph.reset()
+        torch.cuda.synchronize()
+        dist.barrier(group=ref_group)
+        del state
 
 
 def _test_reduce_scatter(rank, world_size, device, group, ref_group):
@@ -1112,13 +1169,15 @@ class TestCommOps:
         [
             pytest.param(2, "runtime", id="ws2-runtime"),
             pytest.param(4, "runtime", id="ws4-runtime"),
+            pytest.param(2, "cuda_lamport", id="ws2-cuda-lamport"),
+            pytest.param(8, "cuda_lamport", id="ws8-cuda-lamport"),
             pytest.param(4, "cuda_lamport", id="ws4-cuda-lamport"),
         ],
     )
     def test_all_to_all_single(self, world_size, backend):
         if backend == "cuda_lamport":
             if torch.version.hip is not None or torch.cuda.device_count() < world_size:
-                pytest.skip("Custom A2A requires four NVIDIA GPUs")
+                pytest.skip("Custom A2A requires enough NVIDIA GPUs")
             if importlib.util.find_spec("flashinfer") is None:
                 pytest.skip(
                     "Custom A2A requires the optional FlashInfer JIT dependency"

@@ -36,6 +36,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime import plugins
@@ -44,6 +45,7 @@ from tokenspeed.runtime.configs.model_config import (
     configure_mla_attention,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.execution import drafter
 from tokenspeed.runtime.layers.attention import registry as attention_registry
 from tokenspeed.runtime.layers.attention.kv_cache import factory as pool_factory
 from tokenspeed.runtime.layers.attention.kv_cache.recipes import setup as recipe_setup
@@ -145,20 +147,22 @@ def isolated(monkeypatch):
         dict(hf_transformers_utils._CONFIG_REGISTRY),
     )
     monkeypatch.setattr(hf_transformers_utils, "_ARCHITECTURE_CONFIG_REGISTRY", {})
-    monkeypatch.setattr(
-        attention_registry,
-        "_BACKEND_REGISTRY",
-        dict(attention_registry._BACKEND_REGISTRY),
+    from tokenspeed.runtime.layers.attention import (
+        registration as attention_registration,
     )
-    monkeypatch.setattr(
-        attention_registry,
-        "_LINEAR_ATTN_BACKENDS",
-        dict(attention_registry._LINEAR_ATTN_BACKENDS),
+    from tokenspeed.runtime.layers.attention.kv_cache import (
+        registration as cache_registration,
     )
-    monkeypatch.setattr(recipe_setup, "_RECIPES", dict(recipe_setup._RECIPES))
-    monkeypatch.setattr(
-        pool_factory, "_POOL_FACTORIES", dict(pool_factory._POOL_FACTORIES)
-    )
+
+    for owner, consumer, name in (
+        (attention_registration, attention_registry, "_BACKEND_REGISTRY"),
+        (attention_registration, attention_registry, "_LINEAR_ATTN_BACKENDS"),
+        (cache_registration, recipe_setup, "_RECIPES"),
+        (cache_registration, pool_factory, "_POOL_FACTORIES"),
+    ):
+        table = dict(vars(owner)[name])
+        monkeypatch.setattr(owner, name, table)
+        monkeypatch.setattr(consumer, name, table)
     kernel_discovery = []
     import tokenspeed_kernel.plugins as kernel_plugins
 
@@ -184,6 +188,59 @@ def _register_fixture() -> None:
         architectures=("FixtureForCausalLM",),
     )
     registry.register_model(FixtureForCausalLM)
+
+
+@pytest.mark.parametrize("lazy_model", [False, True])
+def test_model_numerics_use_the_registered_profile(
+    monkeypatch, tmp_path, isolated, lazy_model
+):
+    from tokenspeed.runtime.configs import numerics
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    monkeypatch.setattr(numerics, "_MODEL_RL_POLICIES", {})
+
+    def resolve(args):
+        args.logprob_order = "blockwise-direct"
+        numerics.STANDARD_RL_NUMERICS.resolve(args)
+
+    def policy(config):
+        if not isinstance(config, FixtureConfig):
+            raise TypeError("The policy requires its registered checkpoint config")
+        return numerics.RLNumericsPolicy(
+            resolve=resolve, validate=numerics.STANDARD_RL_NUMERICS.validate
+        )
+
+    def register():
+        registry.register_config(
+            FixtureConfig, model_type="fixture", architectures=("FixtureForCausalLM",)
+        )
+        if lazy_model:
+            registry.register_model(
+                ImportRef(
+                    "missing_model_execution_dependency_for_test", "FixtureForCausalLM"
+                ),
+                architectures=("FixtureForCausalLM",),
+                profile_factory=FixtureForCausalLM.model_profile,
+            )
+        else:
+            registry.register_model(FixtureForCausalLM)
+        registry.register_model_rl_numerics("FixtureForCausalLM", policy)
+
+    _install(monkeypatch, _EntryPoint("model_policy", register))
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["FixtureForCausalLM"], "vocab_size": 65536})
+    )
+    args = ServerArgs(
+        model=str(tmp_path), numerics="rl-bitwise", sampling_backend="greedy"
+    )
+    assert args.logprob_order == "blockwise-direct"
+    assert args.disable_tf32 and args.batch_invariant_collectives
+    assert len(plugins.ensure_loaded()) == 1
+    if lazy_model:
+        with pytest.raises(
+            ModuleNotFoundError, match="missing_model_execution_dependency_for_test"
+        ):
+            registry.registered_model("FixtureForCausalLM").cls
 
 
 def test_loader_registers_once_and_reports(monkeypatch, isolated) -> None:
@@ -411,8 +468,6 @@ class _FixtureNextN(torch.nn.Module):
 
 
 def test_register_drafter_adds_an_algorithm() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     registry.register_drafter("FIXTURE_SPEC", _FixtureDrafter)
     try:
         assert "FIXTURE_SPEC" in drafter.registered_drafter_algorithms()
@@ -426,7 +481,6 @@ def test_register_drafter_adds_an_algorithm() -> None:
 
 
 def test_register_drafter_scopes_an_in_tree_algorithm_by_model_class() -> None:
-    from tokenspeed.runtime.execution import drafter
     from tokenspeed.runtime.execution.drafter.eagle import Eagle
 
     registry.register_drafter("MTP", _FixtureDrafter, model_cls=_FixtureNextN)
@@ -438,17 +492,77 @@ def test_register_drafter_scopes_an_in_tree_algorithm_by_model_class() -> None:
         drafter._PLUGIN_DRAFTERS.pop("MTP", None)
 
 
-def test_register_drafter_default_collides_with_in_tree() -> None:
-    from tokenspeed.runtime.execution import drafter
+def test_lazy_drafter_scope_matches_subclasses_without_importing_other_models(
+    monkeypatch,
+):
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
 
+    class DerivedNextN(_FixtureNextN):
+        pass
+
+    monkeypatch.setattr(drafter, "_PLUGIN_DRAFTERS", {})
+    registry.register_drafter(
+        "MTP",
+        ImportRef(__name__, "_FixtureDrafter"),
+        model_cls=ImportRef(__name__, "_FixtureNextN"),
+    )
+    missing = ImportRef("unrelated_optional_vision_model", "VisionNextN")
+    registry.register_drafter("MTP", missing, model_cls=missing)
+    assert drafter.get_drafter_impl("MTP", DerivedNextN()) is _FixtureDrafter
+    assert drafter.get_drafter_impl("MTP", torch.nn.Module()) is Eagle
+
+
+def test_drafter_matches_loaded_public_alias_without_loading_other_exports(monkeypatch):
+    class Public:
+        NextN = _FixtureNextN
+
+    exports = ModuleType("drafter_test_public_exports")
+    exports.Public = Public
+
+    def load_optional(name):
+        raise AssertionError(f"dispatch loaded unrelated export {name}")
+
+    exports.__getattr__ = load_optional
+    monkeypatch.setitem(sys.modules, exports.__name__, exports)
+    monkeypatch.setattr(drafter, "_PLUGIN_DRAFTERS", {})
+    registry.register_drafter("PUBLIC_SCOPE_TEST", torch.nn.Identity)
+    registry.register_drafter(
+        "PUBLIC_SCOPE_TEST",
+        _FixtureDrafter,
+        model_cls=ImportRef(exports.__name__, "Public.NextN"),
+    )
+    registry.register_drafter(
+        "PUBLIC_SCOPE_TEST",
+        _FixtureDrafter,
+        model_cls=ImportRef(exports.__name__, "Optional"),
+    )
+    assert (
+        drafter.get_drafter_impl("PUBLIC_SCOPE_TEST", _FixtureNextN())
+        is _FixtureDrafter
+    )
+    assert (
+        drafter.get_drafter_impl("PUBLIC_SCOPE_TEST", torch.nn.Module())
+        is torch.nn.Identity
+    )
+
+
+def test_drafter_refuses_stale_model_class_identity(monkeypatch):
+    model = _FixtureNextN()
+    scope = ImportRef(__name__, "_FixtureNextN")
+    monkeypatch.setattr(sys.modules[__name__], "_FixtureNextN", torch.nn.Identity)
+    monkeypatch.setattr(drafter, "_PLUGIN_DRAFTERS", {})
+    registry.register_drafter("MTP", _FixtureDrafter, model_cls=scope)
+    with pytest.raises(ValueError, match="different class"):
+        drafter.get_drafter_impl("MTP", model)
+
+
+def test_register_drafter_default_collides_with_in_tree() -> None:
     with pytest.raises(ValueError, match="already registered"):
         registry.register_drafter("MTP", _FixtureDrafter)
     assert "MTP" not in drafter._PLUGIN_DRAFTERS
 
 
 def test_drafter_registration_unwinds_with_the_recording() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     with pytest.raises(RuntimeError, match="boom"):
         with registry.recording():
             registry.register_drafter("FIXTURE_SPEC", _FixtureDrafter)
@@ -469,8 +583,6 @@ def test_profile_declares_attention_instances_per_layer() -> None:
 
 
 def test_drafter_override_rollback_restores_the_prior_entry() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     class _SecondDrafter(_FixtureDrafter):
         pass
 
@@ -707,8 +819,6 @@ def test_superseded_draft_profile_default_is_reported(caplog, monkeypatch) -> No
 
 
 def test_plugin_algorithm_without_a_draft_checkpoint_is_refused() -> None:
-    from tokenspeed.runtime.execution import drafter
-
     registry.register_drafter(
         "FIXTURE_SPEC", _FixtureDrafter, defaults_to_base_checkpoint=True
     )
@@ -745,17 +855,20 @@ def test_hybrid_kvp_accepts_builtin_groups_and_requires_history() -> None:
         ),
     )
     groups = tuple(group for group, _ in recipe.groups())
-    attention_registry._validate_hybrid_kvp_cache(
-        SimpleNamespace(cache_group_specs=groups),
-        kvp_size=8,
-    )
-    with pytest.raises(ValueError, match="full-history cache group"):
+
+    def validate(cache_groups):
         attention_registry._validate_hybrid_kvp_cache(
             SimpleNamespace(
-                cache_group_specs=tuple(g for g in groups if g.attn_kind == "state")
+                cache_group_specs=cache_groups,
+                memory_plan=SimpleNamespace(fields=()),
             ),
             kvp_size=8,
+            num_target_layers=0,
         )
+
+    validate(groups)
+    with pytest.raises(ValueError, match="full-history cache group"):
+        validate(tuple(g for g in groups if g.attn_kind == "state"))
 
     window_only = tuple(
         (
@@ -766,10 +879,7 @@ def test_hybrid_kvp_accepts_builtin_groups_and_requires_history() -> None:
         for g in groups
     )
     with pytest.raises(ValueError, match="full-history cache group"):
-        attention_registry._validate_hybrid_kvp_cache(
-            SimpleNamespace(cache_group_specs=window_only),
-            kvp_size=8,
-        )
+        validate(window_only)
 
     history = next(g for g in groups if g.attn_kind != "state")
     for shard_count in (1, 8):
@@ -781,10 +891,7 @@ def test_hybrid_kvp_accepts_builtin_groups_and_requires_history() -> None:
             shard_count=shard_count,
         )
         with pytest.raises(ValueError, match="must be a full-history group"):
-            attention_registry._validate_hybrid_kvp_cache(
-                SimpleNamespace(cache_group_specs=(*groups, window)),
-                kvp_size=8,
-            )
+            validate((*groups, window))
 
 
 def test_mla_dcp_checks_backend_capability(monkeypatch) -> None:
@@ -801,6 +908,7 @@ def test_mla_dcp_checks_backend_capability(monkeypatch) -> None:
         },
         "tokenspeed_kernel.ops.attention.mla.cuda": {
             "flash_mla_with_kvcache": kernel,
+            "flash_mla_sparse_fwd": kernel,
             "get_mla_metadata": kernel,
         },
     }
@@ -815,7 +923,6 @@ def test_mla_dcp_checks_backend_capability(monkeypatch) -> None:
             vendor.__dict__.update(exports)
             isolated.setitem(sys.modules, name, vendor)
         isolated.setitem(sys.modules, spec.name, module)
-        isolated.setattr(attention_registry, "register_backend", Mock())
         spec.loader.exec_module(module)
 
     monkeypatch.setitem(
@@ -866,3 +973,96 @@ def test_trace_context_provider_rejects_async_and_generators():
             registry.register_trace_provider("test-async-trace", provider)
     with pytest.raises(ValueError, match="Unknown trace provider"):
         registry.get_trace_provider("test-async-trace")
+
+
+def test_post_model_init_hook_snapshot_order_and_rollback():
+    calls = []
+    before = registry.get_post_model_init_hooks()
+
+    with pytest.raises(RuntimeError, match="undo hooks"):
+        with registry.recording() as record:
+            registry.register_post_model_init_hook(
+                "test.z", lambda context: calls.append("z")
+            )
+            registry.register_post_model_init_hook(
+                "test.a", lambda context: calls.append("a")
+            )
+            snapshot = registry.get_post_model_init_hooks()
+            registry.register_post_model_init_hook(
+                "test.m", lambda context: calls.append("m")
+            )
+            for hook in snapshot:
+                if hook not in before:
+                    hook(None)
+            assert calls == ["a", "z"]
+            calls.clear()
+            for hook in registry.get_post_model_init_hooks():
+                if hook not in before:
+                    hook(None)
+            assert calls == ["a", "m", "z"]
+            assert record.names["post_model_init"] == ["test.z", "test.a", "test.m"]
+            with pytest.raises(ValueError, match="already registered"):
+                registry.register_post_model_init_hook("test.a", lambda context: None)
+            raise RuntimeError("undo hooks")
+    assert registry.get_post_model_init_hooks() == before
+
+
+def test_post_model_init_hook_rejects_async_and_generators():
+    async def async_hook(context):
+        pass
+
+    def generator_hook(context):
+        yield
+
+    class AsyncHook:
+        async def __call__(self, context):
+            pass
+
+    for hook in (async_hook, generator_hook, AsyncHook()):
+        with pytest.raises(TypeError, match="synchronous"):
+            registry.register_post_model_init_hook("test.invalid", hook)
+
+
+def test_non_ascend_backend_resolution_without_ascend_helpers():
+    import subprocess
+    import sys
+
+    from tokenspeed_kernel.platform import current_platform
+
+    if current_platform().is_npu:
+        pytest.skip("This check covers non-Ascend backend resolution")
+    program = """
+import importlib.abc
+import sys
+
+class MissingAscendHelpers(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in (
+            "tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa",
+            "tokenspeed.runtime.layers.attention.backends.paged.ascend_mla",
+            "tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace",
+        ):
+            raise ModuleNotFoundError("Ascend helpers are unavailable", name=fullname)
+
+sys.meta_path.insert(0, MissingAscendHelpers())
+from tokenspeed.runtime.configs.attention import AttentionArch
+from tokenspeed.runtime.layers.attention.registry import _get_backend_cls
+
+for arch in (AttentionArch.MHA, AttentionArch.MLA, AttentionArch.DSA):
+    _get_backend_cls(None, arch)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_lazy_cache_recipe_still_validates_its_family(isolated):
+    registry.register_cache_recipe(
+        "other_family", ImportRef(__name__, "_FixtureRecipe")
+    )
+    with pytest.raises(ValueError, match="declares family 'fixture_family'"):
+        recipe_setup.cache_recipe("other_family")

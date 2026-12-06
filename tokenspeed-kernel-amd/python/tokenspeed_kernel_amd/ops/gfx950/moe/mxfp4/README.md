@@ -25,21 +25,34 @@ CDNA4 scales into route order instead of quantizing the BF16 input again.
 Route-tiled GEMMs group each expert's routes into small tiles and preserve
 token/slot order for intermediates and outputs, so each expert's weights are
 read once however many tokens route to it. Matrix dimensions, top-k and expert
-counts are explicit kernel parameters. Up to 16 rows each GEMM program groups
-the routes itself from the top-k IDs (an expert then has at most 16 routes, one
-tile) and stage 1 writes the route map, so no separate launch builds
-descriptors. Above that each expert packs its routes into a fixed-length list
-whose length is a power-of-two capacity no smaller than the row count (a
-token's top-k expert IDs are distinct, so an expert gets at most one route per
-row), and a second kernel splits the lists into `(start, count, expert)`
-descriptors; all row counts sharing a capacity reuse one compilation. The GEMMs
-run a fixed persistent grid over the device-side group count and have no
-row-dependent compile-time parameters.
+counts are explicit kernel parameters. Up to a route capacity of 128 rows,
+each stage 1 program groups the routes itself from the top-k IDs, splitting
+each expert's routes in route order into tiles of at most `block_m` routes,
+so no separate launch builds them; above that, one grouping launch
+(`gluon_mxfp4_moe_route_groups_gfx950`) builds the groups and stage 1 reads
+them (`PREGROUPED`). `block_m` is 16, except on EP4 from 96 rows, where it is
+32 because popular experts outgrow one 16-route tile. Stage 1 writes the route map and the grouping as
+`(start, count, expert)` descriptors, which stage 2 reads. The grouping is sized by a power-of-two route capacity no
+smaller than the row count (a token's top-k expert IDs are distinct, so an
+expert gets at most one route per row); all row counts sharing a capacity reuse
+one compilation. The GEMMs run a fixed persistent grid over the device-side
+group count and have no row-dependent compile-time parameters.
 `fused/tuning.py:_ROUTE_TILE_CONFIGS` sets which shapes and rows take this path
 and each GEMM's tile widths, waves, and how many K tiles' loads it keeps in
-flight ahead of the MFMA (`PREFETCH_TILES`). Neither changes the K
-accumulation order, so every schedule, and the direct decode and staged
+flight ahead of the MFMA (`PREFETCH_TILES`); the direct decode stage 1 takes
+its depth per shape from `_DIRECT_STAGE1_PREFETCH_TILES`. Neither changes the
+K accumulation order, so every schedule, and the direct decode and staged
 package paths that serve the other rows, produce bitwise-identical results.
+
+The package prefill also runs as two calls split at the intermediate:
+`gluon_mxfp4_sorted_gate_up_gfx950` writes sorted E2M1 rows into a caller
+buffer and returns the sorted-route metadata, and
+`gluon_mxfp4_sorted_down_gfx950` projects sorted rows through any down weight
+laid out by `preprocess_sorted_down_weight`. The split sort is
+deterministic (each expert's routes in top-k order), so expert TP ranks holding
+different intermediate slices produce row-aligned outputs whose bytes and scale
+panels concatenate along K into the full intermediate; a down weight split by
+output columns then yields complete route values without a cross-rank sum.
 
 For the staged package's second GEMM, TP uses direct BF16 atomic accumulation
 through 2048 tokens with E2M1 activations (64 with E4M3), and scratch-plus-FP32
@@ -59,11 +72,11 @@ owns only a sparse subset of the routed experts.
 | `decode_stage1.py` / `decode_stage2.py` | A4W4 direct and route-tiled MFMA GEMMs. Stage 1 fuses SwiGLU and optional quantization; deferred execution preserves individual stage-2 route outputs. |
 | `decode_common.py` | Direct CDNA4 MFMA primitives shared by both decode stages: tile addressing, MXFP4 operand loads, `mfma_scaled`, the K loop (optionally pipelined), and the compact scaled-upcast scale tile `situ_decode.py` reuses. |
 | `routing.py` | Fused dense top-k route kernels (softmax, sigmoid-bias, and a prefill variant); output is top-k only, **not** ragged metadata (contrast `fused/routing.py`). |
-| `moe_sorting.py` | Block-aligned expert sort for grouped GEMMs and route descriptors for route-tiled GEMMs above 16 rows. |
+| `moe_sorting.py` | Block-aligned expert sort for grouped GEMMs. |
 | `situ_decode.py` / `situ_grouped.py` | A16W4 in-situ expert-parallel paths: route-direct warp decode reads linear or gdot128 weights, while the contiguous-EP grouped GEMM reads linear weights. |
 | `latent_shared_decode.py` | Latent shared-expert decode entry. |
 | `n16_weights.py` | N16 expert bank shared by the N16 pipelines (`mxfp4_gemm.py`, `prefill_mxfp8.py` / `mxfp8_gemm.py`, N16 `situ_decode.py`): lane-ordered 1 KiB blocks of 64-byte K chunks per 16-row group, word-packed scales, checkpoint-update loaders. |
-| `mxfp4_gemm.py` | Dynamic-MXFP4-activation (A4W4) SiLU experts on N16 weights, the E2M1 counterpart of `mxfp8_gemm.py`: quantization with a fused decode route sort, gate/up GEMM with fused SiLU-and-mul and MXFP4 requantization, down GEMM, slot-order combine (all batch sizes). |
+| `mxfp4_gemm.py` | Dynamic-MXFP4-activation (A4W4) SiLU experts on N16 weights, the E2M1 counterpart of `mxfp8_gemm.py`: quantization with a fused route grouping, gate/up GEMM with fused SiLU-and-mul and MXFP4 requantization, down GEMM, slot-order combine or deferred per-route outputs; decode stages read each expert's weights once into registers, block stages serve prefill (all batch sizes); optionally runs the layer's shared expert as one more expert, read in place from the dense MXFP4 weights. |
 | `quantize_gluon.py` | Leaf Gluon helpers for MXFP4/MXFP8 tile quantization and CDNA4 scale stores shared by staged and fused kernels. |
 | `scale_layout.py` | Single source of truth for the CDNA4 MXFP4 scale swizzle (constants, swizzle/predicate/allocator helpers). Leaf module: torch only. |
 | `scale.py` | Activation-scale gather into sorted-route order for the package stages. |

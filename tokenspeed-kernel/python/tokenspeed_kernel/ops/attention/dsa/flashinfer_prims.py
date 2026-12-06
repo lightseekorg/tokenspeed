@@ -31,19 +31,6 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
-sparse_attention = None
-if current_platform().is_nvidia:
-    try:
-        from tokenspeed_kernel.thirdparty.flashinfer.dsa_prims import sparse_attention
-    except ImportError:
-        # FlashInfer releases without PR #7984 lack the sparse MLA wrapper.
-        pass
-
-
-def has_prims_sparse_mla() -> bool:
-    """Whether the installed FlashInfer provides Prims-TS sparse MLA."""
-    return sparse_attention is not None
-
 
 def _attention(
     *,
@@ -67,17 +54,16 @@ def _attention(
     out: torch.Tensor | None,
     enable_pdl: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    from tokenspeed_kernel.thirdparty.flashinfer.dsa_prims import sparse_attention
+
     if kv_cache is None or sparse_kv_cache is not None:
         raise ValueError(
             "Prims-TS DSA requires a native KV cache without a packed cache"
         )
     if logit_cap != 0.0:
         raise ValueError("Prims-TS DSA does not support logit_cap")
-    if not enable_pdl:
-        # Upstream owns PDL with no off switch; reject rather than ignore the request.
-        raise ValueError(
-            "Prims-TS DSA requires PDL enabled; upstream owns its scheduling"
-        )
+    # FlashInfer controls its internal PDL schedule.
+    del enable_pdl
     if (kv_lora_rank, qk_rope_head_dim) != (512, 64):
         raise ValueError("Prims-TS DSA requires D576 (latent 512, QK-only tail 64)")
     if qk_nope_head_dim not in (128, 192) or page_size != 64:
@@ -152,7 +138,7 @@ def flashinfer_prims_dsa_prefill(**kwargs):
     return _attention(mode="prefill", **kwargs)
 
 
-if has_prims_sparse_mla():
+if current_platform().is_nvidia:
     for _mode, _function in (
         ("dsa_decode", flashinfer_prims_dsa_decode),
         ("dsa_prefill", flashinfer_prims_dsa_prefill),
@@ -168,8 +154,7 @@ if has_prims_sparse_mla():
                 vendors=frozenset({"nvidia"}),
             ),
             signatures=format_signatures("q", "dense", {torch.float8_e4m3fn}),
-            # Keep TRTLLM's established default until end-to-end validation.
-            priority=Priority.PERFORMANT,
+            priority=Priority.SPECIALIZED + 1,
             traits={
                 "q_len": (
                     frozenset(range(1, 9)) if _mode == "dsa_decode" else frozenset({1})

@@ -66,6 +66,7 @@ def backend_pair(request):
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
+            enable_packed_verify=False,
         )
         return cls(config), cls(replace(config, enable_output_cumulative_probs=True))
 
@@ -79,9 +80,7 @@ def _prepare(backend):
         SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, seed=seed)
         for seed in (73, 74)
     ]
-    backend.prepare_step(
-        ["cumulative-a", "cumulative-b"], [3, 1], params, num_tokens_per_req=1
-    )
+    backend.prepare_step([24, 25], [3, 1], params, num_tokens_per_req=1)
 
 
 def _draw(backend, logits, info, *, decode):

@@ -22,30 +22,44 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
+    MXFP4_INDEX_QUERY_FORMAT,
     dsa_decode,
+    dsa_decode_dcp_records,
+    dsa_decode_dcp_records_supported,
+    dsa_decode_dcp_records_workspace_bytes,
+    dsa_decode_projected_value,
+    dsa_decode_projected_value_supported,
     dsa_plan,
     dsa_prefill,
     dsa_prefill_dcp_records,
     dsa_prefill_dcp_records_supported,
+    dsa_select_owned_candidates_supported,
     select_dsa_prefill_topk_for_rows,
 )
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     reserve_flashinfer_trtllm_dsa_buffers,
     trtllm_sparse_mla_query_heads,
 )
+from tokenspeed_kernel.ops.attention.mla import mla_project_value
+from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_exchange_input,
+    all_gather_single,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan, scatter_count
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
 )
@@ -58,26 +72,35 @@ from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_history_gather_workspace_rows,
+    dsa_kv_cache_row_elements,
+    dsa_kvp_history_prefill,
     index_k_row_bytes,
 )
 from tokenspeed.runtime.layers.attention.dcp.cache import (
     HistoryGatherPlan,
     HistoryGatherWorkspace,
+    all_gather_history_rows,
     gather_history_rows,
     plan_history_gather,
 )
 from tokenspeed.runtime.layers.attention.dcp.comm import (
+    ValueProjection,
     combine_attention_partials,
     combine_attention_records,
+    combine_project_attention_partials,
+    combine_project_attention_records,
     gather_query_heads,
     gather_query_heads_padded,
     gather_query_heads_rank_major,
+    token_major_query_heads,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
     compact_owned_cache_slots,
+    cyclic_slot_owner,
     max_owned_index_pages,
     owned_history_rows,
+    resolve_cache_slots,
 )
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     DSA_SPARSE_PAGE_SIZE,
@@ -87,7 +110,11 @@ from tokenspeed.runtime.layers.attention.kv_cache.dsa import split_index_k_rows
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
-from tokenspeed.runtime.layers.attention.registry import register_backend
+from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
+    connect_row_exchange,
+    exchange_query_rows_padded,
+    return_head_rows,
+)
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
@@ -100,6 +127,37 @@ _LOGGED_SPARSE_LEAVES: set[tuple] = set()
 
 # Owned-width KVP index tiles span whole groups of this many pages, so tile widths take few values.
 _OWNED_INDEX_COLUMN_ALIGN = 16
+
+# Sparse prefills of at least this many rows attend every head on a row shard;
+# on GB300 at TP8 the exchanges cost less than the core saves above ~3k rows.
+_ROW_SHARD_MIN_ROWS = 4096
+
+
+def _projected(
+    latent: torch.Tensor, heads: int, projection: ValueProjection | None
+) -> torch.Tensor:
+    """``latent`` rows, or their projection through ``projection`` when given."""
+    if projection is None:
+        return latent
+    out = mla_project_value(
+        latent.view(latent.shape[0], heads, -1),
+        projection.weight,
+        gate=projection.gate,
+        out=projection.out,
+    )
+    _quantize_projected_groups(projection)
+    return out
+
+
+def _quantize_projected_groups(projection: ValueProjection) -> None:
+    """Fill ``projection``'s FP8 group outputs, when it carries them, from its
+    projected ``out``: the routes that project without the projected decode
+    (whose launch emits them) run the standalone reciprocal token-group
+    quantizer it matches bit for bit."""
+    if projection.fp8_out is not None or projection.fp8_scales_out is not None:
+        fp8_group_quantize_into(
+            projection.out, projection.fp8_out, projection.fp8_scales_out
+        )
 
 
 def _priority_band(name: str) -> str:
@@ -124,6 +182,50 @@ def _k_row_context_lengths(seq_lens: torch.Tensor, k: int) -> torch.Tensor:
     return seq_lens.unsqueeze(1).expand(-1, k).reshape(-1, 1)
 
 
+def balanced_group_rows(lengths: list[int], cap: int) -> int:
+    """Minimize the largest contiguous group without increasing group count.
+
+    ``lengths`` are nonnegative request history row counts, each at most the
+    nonnegative workspace ``cap``. Requests stay whole and in input order.
+    Return the smallest row bound preserving greedy packing's group count
+    at ``cap``; return ``cap`` for an empty input.
+    """
+    if cap < 0:
+        raise ValueError(f"history workspace capacity must be nonnegative, got {cap}")
+    for length in lengths:
+        if length < 0:
+            raise ValueError(
+                f"request history length must be nonnegative, got {length}"
+            )
+        if length > cap:
+            raise RuntimeError(
+                f"request history of {length} rows exceeds the "
+                f"{cap}-row query-context-parallel gather workspace"
+            )
+    if not lengths:
+        return cap
+
+    def count(bound: int) -> int:
+        groups, rows = 1, 0
+        for length in lengths:
+            if rows + length > bound:
+                groups, rows = groups + 1, 0
+            rows += length
+        return groups
+
+    # For nonnegative lengths, greedy packing uses the fewest contiguous
+    # groups at a given bound. That count cannot rise as the bound grows.
+    target = count(cap)
+    lo, hi = max(lengths), cap
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if count(mid) <= target:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
 def _k_row_causal_lengths(seq_lens: torch.Tensor, k: int) -> torch.Tensor:
     """``[bs]`` request lengths as the sparse decode core's per-token KV
     lengths (``[bs * k]`` int32): verify row ``t`` of a request sees
@@ -144,7 +246,8 @@ class QueryShardHistoryGroup:
             returns rows in that numbering.
         rows: History rows of the group.
         local_query: This rank's query rows that belong to the group, as a
-            slice of the rank's shard rows.
+            slice of the rank's shard rows (a rank's rows are in request
+            order, so a request range is one run of them).
         gather: How the group's rows split over the page owners.
     """
 
@@ -170,6 +273,52 @@ class DSAQueryShardMetadata:
     groups: tuple[QueryShardHistoryGroup, ...]
 
 
+@dataclasses.dataclass(frozen=True)
+class HistoryPrefillGroup:
+    """One request group of a KVP prefill over gathered histories.
+
+    Every rank sends ``send_pages`` kernel pages of a cache plane -- the
+    group's history pages it owns, in history order, then padding pages no
+    row maps to -- and one all-gather lands them rank-major: rank ``k``'s
+    pages from gathered page ``k * send_pages``.
+
+    Attributes:
+        requests: The extend requests in the group (a contiguous range).
+        query: The group's extend rows of the forward.
+        fetch_pages: ``[send_pages]`` int64 local kernel pages this rank sends.
+    """
+
+    requests: slice
+    query: slice
+    fetch_pages: torch.Tensor
+
+    @property
+    def send_pages(self) -> int:
+        return self.fetch_pages.numel()
+
+
+@dataclasses.dataclass(frozen=True)
+class HistoryPrefillPlan:
+    """A pure KVP extend's prefill over gathered histories
+    (``dsa_kvp_history_prefill``).
+
+    Attributes:
+        groups: Request groups in request order. Every rank gathers every
+            group, one group's pages at a time.
+        slots: ``[rows]`` int64 gathered slot of every history row, the rows
+            numbered request-major over every extend request's prefix and
+            chunk (``dsa_prefill_topk``'s workspace rows); a group's rows
+            map into its own gathered pages.
+        page_table: ``[requests, pages]`` int32 gathered page of every
+            history page, which ``slots`` expands at ``page_size``.
+    """
+
+    groups: tuple[HistoryPrefillGroup, ...]
+    slots: torch.Tensor
+    page_table: torch.Tensor
+    page_size: int
+
+
 def _make_dense_leaf(
     config: AttnConfig, spec: DSAConfig, platform, kernel_page_size: int
 ) -> PagedAttentionBackend:
@@ -192,6 +341,9 @@ class DSABackend(PagedAttentionBackend):
     slots through the same page table.
     """
 
+    # Subclasses owning both numerical forwards reuse metadata, not these plans.
+    _uses_builtin_attention = True
+
     default_kernel_page_size = DSA_SPARSE_PAGE_SIZE
     _make_dense_leaf = staticmethod(_make_dense_leaf)
 
@@ -199,6 +351,10 @@ class DSABackend(PagedAttentionBackend):
     cuda_graph_support = CudaGraphSupport(prefill_graph=False)
     # Owner-masked writes and KVP-merged cores (dcp/) let hybrid DSA layers shard KV.
     supports_mla_dcp = True
+    # Off until __init__ reads dsa_kvp_history_prefill; the plan is made per
+    # pure extend.
+    _history_prefill: bool = False
+    history_prefill: HistoryPrefillPlan | None = None
 
     def __init__(self, config: AttnConfig, spec: DSAConfig, *, kernel_page_size: int):
         if len(config.kvp_group) > 1 and (
@@ -222,14 +378,19 @@ class DSABackend(PagedAttentionBackend):
         # rank alone) and lands in a workspace sized for one whole history.
         self.qcp_group = tuple(config.qcp_group)
         self.qcp_rank = config.qcp_rank
+        self.attn_tp_group = tuple(config.attn_tp_group)
+        self.attn_tp_rank = config.attn_tp_rank
         if len(self.qcp_group) > 1 and spec.index_kpool is not None:
             raise ValueError("DSA query context parallelism does not support KPool")
         self.index_head_dim = spec.index_head_dim
         self.index_n_heads = spec.index_n_heads
+        self.indexer_logits_dtype = spec.indexer_logits_dtype
         # The index-K plane's format (configs/dsa.py INDEX_K_FORMATS): the
         # history gather packs rows in it and hands the indexer that form.
         self.index_k_format = spec.index_k_format
         self.query_shard_metadata: DSAQueryShardMetadata | None = None
+        # The current pure KVP extend's prefill over gathered histories, or None.
+        self.history_prefill: HistoryPrefillPlan | None = None
         # Allocated by the target leaf (preallocate_history_gather_workspace),
         # shared with the draft leaf (adopt_history_gather_workspace).
         self._history_workspace: HistoryGatherWorkspace | None = None
@@ -238,7 +399,7 @@ class DSABackend(PagedAttentionBackend):
         self.qk_nope_head_dim = spec.qk_nope_head_dim
         self.qk_rope_head_dim = spec.qk_rope_head_dim
         self.v_head_dim = spec.v_head_dim
-        self.kv_cache_dim = spec.kv_cache_dim
+        self.kv_row_elements = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
         self.q_data_type = config.dtype
@@ -248,13 +409,49 @@ class DSABackend(PagedAttentionBackend):
         self.batch_invariant: bool = (
             global_server_args_dict["numerics"] in BITWISE_ENVELOPES
         )
+        # Development switch: plan the decode core without the batch_invariant
+        # feature. No batch-invariant dsa_decode leaf covers a width-8 verify
+        # (aok stops at q_len 4), so a DFlash block_size 8 deployment under a
+        # bitwise envelope cannot otherwise start. Such a run does NOT meet the
+        # envelope: never record a baseline from it.
+        #
+        # Deliberately an environment variable, not a server_args flag: a CLI
+        # parameter would make this a supported feature, and it is a temporary
+        # bypass. Remove it once a batch-invariant dsa_decode leaf covers a
+        # width-8 verify.
+        self._non_bitwise_decode_escape: bool = (
+            self.batch_invariant
+            and os.environ.get("TS_DSA_ALLOW_NON_BITWISE_DECODE") == "1"
+        )
+        # With replicated KV a long sparse prefill hands each attention-TP rank
+        # a row shard with every head, so the trtllm-gen core reads each
+        # selected KV row once for all heads instead of once per rank.
+        self._row_shard_prefill: bool = (
+            platform.is_nvidia
+            and not self.batch_invariant
+            and spec.attn_tp_size > 1
+            and len(self.attn_tp_group) == spec.attn_tp_size
+            and len(self.kvp_group) == 1
+            and len(self.qcp_group) == 1
+            and self.num_attention_heads <= 128
+        )
+        if self._row_shard_prefill:
+            # NCCL connects the exchange's peers on its first all-to-all.
+            connect_row_exchange(self.attn_tp_group, self.device)
+        if self._non_bitwise_decode_escape:
+            logger.warning(
+                "TS_DSA_ALLOW_NON_BITWISE_DECODE=1: DSA decode planned without "
+                "batch invariance under --numerics %s; this run does not meet "
+                "the envelope.",
+                global_server_args_dict["numerics"],
+            )
         # --dsa-slot-order: how the cores reduce the selected slots
         # (docs/design/numerics.md, invariance.batch).
         self.slot_order: str = global_server_args_dict["dsa_slot_order"]
         self.kernel_solution: str | None = None
         self.prefill_kernel_plan = None
         self.decode_kernel_plan = None
-        if self.batch_invariant:
+        if self.batch_invariant and self._uses_builtin_attention:
             signature = format_signature(q=dense_tensor_format(self.q_data_type))
             traits = {
                 "qk_nope_head_dim": self.qk_nope_head_dim,
@@ -284,16 +481,36 @@ class DSABackend(PagedAttentionBackend):
                 ),
                 ignore_layout=False,
             )
+            decode_traits = {
+                **traits,
+                "q_len": frozenset(range(1, self.spec_num_tokens + 1)),
+            }
+            decode_variable = variable
+            if self._non_bitwise_decode_escape:
+                # Only aok declares slot_order, and it stops at width 4; a leaf
+                # that does not declare it serves "selection" implicitly, so
+                # "sorted" would still be refused.
+                if self.slot_order != "selection":
+                    raise ValueError(
+                        "TS_DSA_ALLOW_NON_BITWISE_DECODE needs "
+                        f"--dsa-slot-order selection; got {self.slot_order!r}"
+                    )
+                decode_traits.pop("slot_order", None)
+                # aok declares no `topk`, so the plan leaves it unrestricted,
+                # which the portable leaves' finite sets cannot match: pin it.
+                decode_variable = decode_variable - {"topk"}
+                decode_traits["topk"] = self.index_topk
             self.decode_kernel_plan = KernelPlan.select(
                 "attention",
                 "dsa_decode",
                 signature,
-                features=frozenset({"batch_invariant"}),
-                static_traits={
-                    **traits,
-                    "q_len": frozenset(range(1, self.spec_num_tokens + 1)),
-                },
-                variable_traits=variable,
+                features=(
+                    frozenset()
+                    if self._non_bitwise_decode_escape
+                    else frozenset({"batch_invariant"})
+                ),
+                static_traits=decode_traits,
+                variable_traits=decode_variable,
                 solution=None,
                 declared_traits=(
                     frozenset({"slot_order"})
@@ -302,12 +519,29 @@ class DSABackend(PagedAttentionBackend):
                 ),
                 ignore_layout=False,
             )
+            # Which leaf serves a verify width is otherwise only derivable by
+            # replaying the registry's trait matching by hand.
+            logger.info(
+                "DSA kernel plan: prefill=%s decode=%s (q_len<=%d, topk=%d, "
+                "batch_invariant=%s)",
+                self.prefill_kernel_plan.spec.name,
+                self.decode_kernel_plan.spec.name,
+                self.spec_num_tokens,
+                self.index_topk,
+                self.batch_invariant and not self._non_bitwise_decode_escape,
+            )
         # Rank-major query gather with partials in the exchange layout; a pinned prefill plan keeps its own core.
         self.kvp_prefill_query_layout: bool = self.prefill_kernel_plan is None
         # KVP prefill's Triton FP8 core, probed once a router's solution pin has landed.
         self._dcp_records_core: bool = False
         # Whether that selection runs the trtllm-gen core, which takes a padded query.
         self._dcp_padded_query: bool = False
+        # Whether every KVP decode selection runs gfx950's dense core on an
+        # FP8 cache, whose DCP records form the head-sharded decode runs.
+        self._dcp_decode_records_core: bool = False
+        # Whether a KVP decode selects each rank's top-k share from gathered
+        # scores (dsa_select_owned_candidates) instead of merging them.
+        self._owned_decode_topk: bool = False
         self._prefill_page_table: torch.Tensor | None = None
         # Owned KVP index-tile width in kernel pages; None means the page table's width.
         self._prefill_index_columns: int | None = None
@@ -322,8 +556,8 @@ class DSABackend(PagedAttentionBackend):
             # replay explicitly in its model code, so the class-level DSA
             # restriction does not apply to it.
             self.cuda_graph_support = CudaGraphSupport(prefill_graph=True)
-        elif spec.padded_prefill_replay and platform.is_nvidia:
-            # K3.1 narrows padded replays to live rows; validated on NVIDIA only.
+        elif spec.padded_prefill_replay:
+            # K3.1 narrows padded replays to live rows.
             self.cuda_graph_support = CudaGraphSupport(prefill_graph=True)
             padded_replay_opt_in = True
         if len(self.qcp_group) > 1:
@@ -331,7 +565,16 @@ class DSABackend(PagedAttentionBackend):
             # eager attention break; a captured prefill would replay the
             # dummy's gather. Overrides the KPool consumer's declaration too.
             self.cuda_graph_support = CudaGraphSupport(prefill_graph=False)
-            self._probe_history_gather_topk_leaf(spec)
+            if self._uses_builtin_attention:
+                self._probe_history_gather_topk_leaf(spec)
+        # A pure KVP extend over gathered histories attends each request
+        # group's history in the eager attention break, as the sharded extend
+        # arm does, so prefill capture is off here too -- except under K3.1's
+        # padded replay on CDNA4, whose model code keeps the history gather
+        # inside the break and narrows the captured segments to live rows.
+        self._history_prefill: bool = dsa_kvp_history_prefill(config)
+        if self._history_prefill and not (padded_replay_opt_in and platform.is_cdna4):
+            self.cuda_graph_support = CudaGraphSupport(prefill_graph=False)
         # Planned sparse cores are captured only if they declare cuda_graph.
         self.cuda_graph_support = self.cuda_graph_support & CudaGraphSupport.from_plans(
             prefill=self.prefill_kernel_plan, decode=self.decode_kernel_plan
@@ -367,6 +610,7 @@ class DSABackend(PagedAttentionBackend):
                 page_size=self.kernel_page_size,
                 batch_invariant=self.batch_invariant,
                 solution=self.kernel_solution,
+                logits_dtype=self.indexer_logits_dtype,
             )
         except NoKernelFoundError as e:
             raise NoKernelFoundError(
@@ -392,9 +636,20 @@ class DSABackend(PagedAttentionBackend):
             raise ValueError("DSA cache geometry does not match KVP topology")
         self.kvp_block_granularity = block_granularity
         self.kvp_virtual_block_count = virtual_block_count
+        if not self._uses_builtin_attention:
+            return
         # Probed here: a router's solution pin lands after construction.
         self._dcp_records_core = self._probe_dcp_records_core()
         self._dcp_padded_query = self._probe_dcp_padded_query()
+        self._dcp_decode_records_core = self._probe_dcp_decode_records_core()
+        self._owned_decode_topk = len(
+            self.kvp_group
+        ) > 1 and dsa_select_owned_candidates_supported(
+            ranks=len(self.kvp_group),
+            rows=1,
+            topk=self.index_topk,
+            rank_stride=self.index_topk,
+        )
         self._log_sparse_leaves()
         self._reserve_trtllm_sparse_buffers()
 
@@ -441,8 +696,9 @@ class DSABackend(PagedAttentionBackend):
         it stands in only where the forward's own ``dsa_prefill`` selection
         (the selection inputs ``_sparse_leaf_probes`` mirrors, solution pin
         and kernel override included) picks ``triton_dsa_prefill`` without a
-        plan, and where the records op selects for the same inputs. Boot
-        configuration only, so every rank of the group agrees.
+        plan. Boot configuration only, so every rank of the group agrees; the
+        records op selects per prefill size
+        (``dsa_prefill_dcp_records_supported``).
 
         Only an FP8 cache's query qualifies: its bytes take the NCCL
         inner-dimension gather (``gather_query_heads``), whose relayout copy
@@ -466,13 +722,6 @@ class DSABackend(PagedAttentionBackend):
             try:
                 core = select_kernel(
                     "attention", mode, signature, traits=traits, solution=solution
-                )
-                select_kernel(
-                    "attention",
-                    "dsa_prefill_dcp_records",
-                    signature,
-                    traits=traits,
-                    solution=solution,
                 )
             except NoKernelFoundError:
                 return False
@@ -511,6 +760,39 @@ class DSABackend(PagedAttentionBackend):
             return core.name == "flashinfer_trtllm_dsa_prefill"
         return False
 
+    def _probe_dcp_decode_records_core(self) -> bool:
+        """Whether the head-sharded KVP decode may run the DCP records core.
+
+        ``dsa_decode_dcp_records`` is gfx950's dense ``dsa_decode`` core
+        reading the rank-major gather, its split reduction writing the
+        partials exchange's records, so it stands in only where every decode
+        selection the forward makes (``_sparse_leaf_probes``: one row per
+        request and the verify rows) picks ``gluon_dsa_decode_gfx950``
+        without a plan. An FP8 cache only, as :meth:`_probe_dcp_records_core`.
+        Boot configuration only, so every rank of the group agrees; the
+        records op selects per decode size (``dsa_decode_dcp_records_supported``).
+        """
+        if (
+            len(self.kvp_group) <= 1
+            or self.decode_kernel_plan is not None
+            or self.data_type != torch.float8_e4m3fn
+            or current_platform().is_npu
+        ):
+            return False
+        decodes = [
+            probe for probe in self._sparse_leaf_probes() if probe[1] == "dsa_decode"
+        ]
+        for _, mode, signature, traits, solution, _ in decodes:
+            try:
+                core = select_kernel(
+                    "attention", mode, signature, traits=traits, solution=solution
+                )
+            except NoKernelFoundError:
+                return False
+            if core.name != "gluon_dsa_decode_gfx950":
+                return False
+        return bool(decodes)
+
     def _sparse_leaf_probes(self) -> list[tuple]:
         """The sparse selections this leaf's forward makes, as ``(label, mode,
         signature, traits, solution, plan)``.
@@ -523,7 +805,8 @@ class DSABackend(PagedAttentionBackend):
         plus a KPool's ``pool_size - 1`` tail slots (GLM-5.3-Flash's 2051).
         Under DCP the indexer scores the model-dtype index query and head
         weights against packed index-K pages of this leaf's page size,
-        without a solution pin (``select_dsa_topk``).
+        without a solution pin (``select_dsa_topk``); an mxfp4 plane's
+        scorers take mxfp4 queries only.
         """
         use_dcp = len(self.kvp_group) > 1
         q_dtype = (
@@ -575,13 +858,19 @@ class DSABackend(PagedAttentionBackend):
                     "dsa_index_candidates",
                     "dsa_index_candidates",
                     format_signature(
-                        q=dense_tensor_format(self.q_data_type),
+                        q=(
+                            MXFP4_INDEX_QUERY_FORMAT
+                            if self.index_k_format == "mxfp4"
+                            else dense_tensor_format(self.q_data_type)
+                        ),
                         weights=dense_tensor_format(self.q_data_type),
                     ),
                     {
+                        "logits_dtype": self.indexer_logits_dtype,
                         "index_heads": self.index_n_heads,
                         "head_dim": self.index_head_dim,
                         "page_size": self.kernel_page_size,
+                        "index_k_format": self.index_k_format,
                         "index_k_layout": "packed",
                     },
                     None,
@@ -605,14 +894,21 @@ class DSABackend(PagedAttentionBackend):
         if plan is not None:
             plan.validate("attention", mode, signature, traits, None, solution, None)
             return plan.kernel.name, True
-        if mode == "dsa_index_candidates" and self.index_k_format != "fp8_scaled":
+        if mode == "dsa_index_candidates" and self.index_k_format not in (
+            "fp8_scaled",
+            "mxfp4",
+        ):
             # The facade refuses any other plane before it selects.
             raise TypeError(
-                "DSA index candidates require packed FP8 Index-K storage, "
-                f"index_k_format is {self.index_k_format!r}"
+                "DSA index candidates require fp8_scaled or mxfp4 Index-K "
+                f"storage, index_k_format is {self.index_k_format!r}"
             )
         kernel = select_kernel(
-            "attention", mode, signature, traits=traits, solution=solution
+            "attention",
+            mode,
+            signature,
+            traits=traits,
+            solution=solution,
         )
         return kernel.name, False
 
@@ -687,19 +983,27 @@ class DSABackend(PagedAttentionBackend):
         rows = dsa_history_gather_workspace_rows(
             max_model_len, page_size=self.kernel_page_size
         )
+        # Index-K rows packed in the plane's format (FP8 bytes then fp32
+        # scales, or bf16 keys), one gather per group.
+        row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
+        if self._history_prefill:
+            # A layer's top-k consumes its gathered index-K rows before the
+            # layer gathers its latent rows, on the same stream.
+            kv_bytes = rows * self.kv_row_elements * self.data_type.itemsize
+            buffer = torch.empty(
+                max(kv_bytes, rows * row_bytes), dtype=torch.uint8, device=self.device
+            )
+            kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_row_elements)
+            index_k = buffer[: rows * row_bytes].view(rows, row_bytes)
+        else:
+            kv = torch.empty(
+                (rows, self.kv_row_elements), dtype=self.data_type, device=self.device
+            )
+            index_k = torch.empty(
+                (rows, row_bytes), dtype=torch.uint8, device=self.device
+            )
         self._history_workspace = HistoryGatherWorkspace(
-            rows=rows,
-            kv=torch.empty(
-                (rows, self.kv_cache_dim), dtype=self.data_type, device=self.device
-            ),
-            # Index-K rows packed in the plane's format (FP8 bytes then fp32
-            # scales, or bf16 keys), one gather per group.
-            index_k=torch.empty(
-                (rows, index_k_row_bytes(self.index_head_dim, self.index_k_format)),
-                dtype=torch.uint8,
-                device=self.device,
-            ),
-            index_k_format=self.index_k_format,
+            rows=rows, kv=kv, index_k=index_k, index_k_format=self.index_k_format
         )
         return self._history_workspace.nbytes
 
@@ -715,7 +1019,7 @@ class DSABackend(PagedAttentionBackend):
         """
         row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
         if (
-            workspace.kv.shape[1] != self.kv_cache_dim
+            workspace.kv.shape[1] != self.kv_row_elements
             or workspace.kv.dtype != self.data_type
             or workspace.index_k_format != self.index_k_format
             or workspace.index_k.shape[1] != row_bytes
@@ -725,7 +1029,7 @@ class DSABackend(PagedAttentionBackend):
                 "history gather workspace geometry mismatch: "
                 f"kv {tuple(workspace.kv.shape)} {workspace.kv.dtype}, index_k "
                 f"{tuple(workspace.index_k.shape)} {workspace.index_k_format}, "
-                f"rows {workspace.rows}; this leaf gathers [{self.kv_cache_dim}] "
+                f"rows {workspace.rows}; this leaf gathers [{self.kv_row_elements}] "
                 f"{self.data_type} latent, {row_bytes}-byte {self.index_k_format} "
                 f"index-K rows in pages of {self.kernel_page_size}"
             )
@@ -741,6 +1045,117 @@ class DSABackend(PagedAttentionBackend):
             self.kvp_virtual_block_count,
             self.kvp_group,
             self.kvp_rank,
+        )
+
+    def takes_owned_decode_topk(self, layer) -> bool:
+        return self._owned_decode_topk
+
+    def projects_decode_values(
+        self,
+        layer,
+        *,
+        tokens: int,
+        topk: int,
+        q_len_per_req: int,
+        value_head_dim: int,
+        gated: bool,
+    ) -> bool:
+        """Whether ``layer``'s sparse decode of ``tokens`` rows over the whole
+        ``topk`` selection merges its key splits straight into a
+        ``value_projection`` it is given (``dsa_decode_projected_value``),
+        rounding as a projection of its latent output would. Host sizes
+        only."""
+        return (
+            len(self.kvp_group) == 1
+            and self.decode_kernel_plan is None
+            and self.kernel_page_size == DSA_SPARSE_PAGE_SIZE
+            and dsa_decode_projected_value_supported(
+                tokens=tokens,
+                heads=self.num_local_heads,
+                topk=topk,
+                q_dtype=(
+                    torch.float8_e4m3fn
+                    if self.data_type == torch.float8_e4m3fn
+                    else self.q_data_type
+                ),
+                kv_dtype=self.data_type,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                value_head_dim=value_head_dim,
+                q_len_per_req=q_len_per_req,
+                gated=gated,
+                solution=self.kernel_solution,
+            )
+        )
+
+    def dcp_decode_query_rider(self, layer, q: torch.Tensor) -> torch.Tensor | None:
+        """This rank's decode query heads as the bytes an owned top-k's
+        score gather can carry (``select_owned_dsa_topk``), when the sparse
+        decode of ``q`` over that top-k gathers the group's heads:
+        ``forward_sparse_decode`` then reads every rank's heads where that
+        gather lands them (``gathered_query``) instead of gathering them
+        itself. None otherwise. Decided from host sizes and boot
+        configuration, the same on every rank."""
+        if not self.takes_owned_decode_topk(layer):
+            return None
+        heads = self._query_heads(q, layer)
+        if self._query_holds_every_head(heads):
+            return None
+        q_view = self._decode_query_view(q, layer, heads)
+        return q_view.reshape(q.shape[0], -1).contiguous().view(torch.uint8)
+
+    def _rank_major_query(
+        self, gathered_query: torch.Tensor, q_view: torch.Tensor
+    ) -> torch.Tensor:
+        """Every rank's ``q_view`` heads, from the owned top-k's gather.
+
+        ``gathered_query`` holds every rank's :meth:`dcp_decode_query_rider`
+        rows, uint8 ``[ranks, tokens, bytes]``; the result is ``[ranks,
+        tokens, heads, dim]``.
+        """
+        tokens, heads, dim = q_view.shape
+        row_bytes = heads * dim * q_view.element_size()
+        if gathered_query.shape != (len(self.kvp_group), tokens, row_bytes):
+            raise ValueError(
+                f"gathered query {tuple(gathered_query.shape)} does not "
+                f"hold {len(self.kvp_group)} ranks' {tuple(q_view.shape)} heads"
+            )
+        return gathered_query.view(q_view.dtype).view(-1, tokens, heads, dim)
+
+    def _decode_query_view(self, q: torch.Tensor, layer, heads: int) -> torch.Tensor:
+        """``q`` as the sparse decode cores read it: ``[rows, heads,
+        head_dim]``, FP8 over an FP8 cache."""
+        q_view = q.view(q.shape[0], heads, layer.head_dim)
+        if self.data_type == torch.float8_e4m3fn:
+            q_view = q_view.to(self.data_type)
+        return q_view
+
+    def _takes_dcp_records_decode(
+        self,
+        *,
+        tokens: int,
+        heads: int,
+        topk: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+    ) -> bool:
+        """Whether a head-sharded decode of ``tokens`` rows of ``heads``
+        query heads over ``topk`` compacted slots takes the records core
+        (``_forward_dcp_records_decode``)."""
+        return (
+            len(self.kvp_group) > 1
+            and not self._query_holds_every_head(heads)
+            and self._dcp_decode_records_core
+            and dsa_decode_dcp_records_supported(
+                tokens=tokens,
+                heads=heads * len(self.kvp_group),
+                topk=topk,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                solution=self.kernel_solution,
+            )
         )
 
     def set_request_slots(self, req_pool_indices: torch.Tensor) -> None:
@@ -835,6 +1250,17 @@ class DSABackend(PagedAttentionBackend):
             raise RuntimeError("DSA KPool slot state needs a bound cache pool")
         return self.cache_pool.kpool_tail_slot_rows(slot)
 
+    def validate_cache_group_read_range(
+        self, cache_pool: CachePool, group_id: str
+    ) -> None:
+        # Sparse selection stores virtual slots in int32 before KVP ownership
+        # compaction; the separate index-K projection writes remain int64.
+        cache_pool.validate_int32_read_slots(
+            group_id,
+            self.kernel_page_size,
+            consumer="DSA selected",
+        )
+
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
         self._prefill_page_table = None
@@ -889,19 +1315,31 @@ class DSABackend(PagedAttentionBackend):
                 seq_lens[:bs], self.spec_num_tokens
             ).contiguous()
             metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=metadata._dsa_seq_lens_2d,
+                seq_lens_2d=metadata._dsa_seq_lens_2d.view(bs, self.spec_num_tokens),
                 page_size=self.kernel_page_size,
             )
+            self._publish_kv_seq_lens(metadata, bs)
+        elif metadata._dsa_kv_seq_lens is None:
+            self._publish_k_row_indexer_rows(metadata, seq_lens, bs, None)
+            self._publish_kv_seq_lens(metadata, bs)
         else:
-            self._publish_k_row_indexer_rows(metadata, seq_lens, bs)
-        self._publish_kv_seq_lens(metadata, bs)
+            # A target verify's allocated causal KV rows ride the same launch.
+            self._publish_k_row_indexer_rows(
+                metadata, seq_lens, bs, metadata._dsa_kv_seq_lens
+            )
 
     def _publish_k_row_indexer_rows(
-        self, metadata, seq_lens: torch.Tensor, bs: int
+        self,
+        metadata,
+        seq_lens: torch.Tensor,
+        bs: int,
+        causal_kv_seq_lens: torch.Tensor | None,
     ) -> None:
         """Rewrite the per-token indexer rows to ``seq_lens[:bs]`` (``k`` rows
         per request) and refresh their plan, both in place: fixed shapes and
-        storage, so a captured graph replays the edit."""
+        storage, so a captured graph replays the edit. ``causal_kv_seq_lens``,
+        a target verify's rows from :meth:`_publish_kv_seq_lens`, is rewritten
+        in the same launch; None leaves them alone."""
         k = self.spec_num_tokens
         rows = metadata._dsa_seq_lens_2d
         if rows.shape[0] != bs * k:
@@ -909,9 +1347,15 @@ class DSABackend(PagedAttentionBackend):
                 "DSA draft per-token rows do not match the decode batch: "
                 f"rows={rows.shape[0]}, requests={bs}, width={k}"
             )
-        rows.copy_(_k_row_context_lengths(seq_lens[:bs], k))
+        expand_k_row_lengths(
+            seq_lens[:bs],
+            None if causal_kv_seq_lens is None else metadata.seq_lens_k[:bs],
+            k=k,
+            context_out=rows.view(-1),
+            causal_out=causal_kv_seq_lens,
+        )
         dsa_plan(
-            seq_lens_2d=rows,
+            seq_lens_2d=rows.view(bs, k),
             page_size=self.kernel_page_size,
             out=metadata._dsa_plan,
         )
@@ -963,7 +1407,7 @@ class DSABackend(PagedAttentionBackend):
             )
         bs = metadata.seq_lens_k.numel()
         metadata.seq_lens_k.copy_(frontier[:bs])
-        self._publish_k_row_indexer_rows(metadata, frontier, bs)
+        self._publish_k_row_indexer_rows(metadata, frontier, bs, None)
 
     def init_forward_metadata(
         self,
@@ -1026,14 +1470,26 @@ class DSABackend(PagedAttentionBackend):
                 extend_seq_lens_cpu=extend_seq_lens_cpu,
                 extend_prefix_lens_cpu=extend_prefix_lens_cpu,
             )
+        # Decided from host values every rank of the KVP group shares, so
+        # the ranks run the same gathers.
+        self.history_prefill = None
+        if (
+            self._history_prefill
+            and forward_mode.is_extend_or_mixed()
+            and num_extends > 0
+            and page_table_cpu is not None
+        ):
+            self.history_prefill = self._plan_history_prefill(
+                num_extends=num_extends,
+                page_table_cpu=page_table_cpu,
+                extend_seq_lens_cpu=extend_seq_lens_cpu,
+                extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            )
         # Target mixed batches carry decode rows needing the per-token plan.
         # A draft's plan is rebuilt by the wrapper's refresh_decode_metadata
         # after this init (the unified draft contract).
         if forward_mode.is_mixed() and not self.is_draft:
             metadata = self.forward_decode_metadata
-            # Per-token context lengths: the paged-MQA-logits kernel only supports
-            # next_n == 1, so each verify token is its own row (bs * spec_num_tokens
-            # rows).
             metadata._dsa_seq_lens_2d = _k_row_context_lengths(
                 seq_lens, self.spec_num_tokens
             ).contiguous()
@@ -1048,7 +1504,8 @@ class DSABackend(PagedAttentionBackend):
                 # generate dsa_plan as a placeholder
                 seq_lens_2d = metadata._dsa_seq_lens_2d
             metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=seq_lens_2d, page_size=self.kernel_page_size
+                seq_lens_2d=seq_lens_2d.view(-1, self.spec_num_tokens),
+                page_size=self.kernel_page_size,
             )
 
         self._prefill_page_table = None
@@ -1063,9 +1520,10 @@ class DSABackend(PagedAttentionBackend):
         self._prefill_index_columns = None
         if (
             len(self.kvp_group) > 1
-            and forward_mode.is_extend()
+            and forward_mode.is_extend_or_mixed()
             and num_extends > 0
             and self.query_shard_metadata is None
+            and self.history_prefill is None
             and page_table_cpu is not None
         ):
             self._prefill_index_columns = self._plan_prefill_index_columns(
@@ -1079,7 +1537,7 @@ class DSABackend(PagedAttentionBackend):
     def _plan_prefill_index_columns(
         self, page_table_cpu: torch.Tensor, seq_lens_cpu: torch.Tensor
     ) -> int:
-        """The owned width of a pure extend's KVP index tiles, in kernel pages.
+        """The owned width of the extend rows' KVP index tiles, in kernel pages.
 
         Host arithmetic over the host page table and lengths, identical on
         every rank, so every rank tiles and exchanges the same rows: the most
@@ -1102,13 +1560,191 @@ class DSABackend(PagedAttentionBackend):
     def prefill_index_columns(self) -> int | None:
         """The owned width, in kernel pages, of this forward's KVP index tiles.
 
-        Set by :meth:`init_forward_metadata` for a pure extend over KVP pages
-        (and not query-sharded): the
+        Set by :meth:`init_forward_metadata` for the extend rows of an extend
+        or mixed round over KVP pages (and not query-sharded): the
         model's KVP top-k plans each query row's owned index pages that wide
         instead of the page table's width, so a logits budget fits more rows
         per tile. ``None`` keeps the page table's width.
         """
         return self._prefill_index_columns
+
+    # ------------------------------------------------------------------
+    # KVP prefill over gathered histories (dsa_kvp_history_prefill)
+    # ------------------------------------------------------------------
+
+    def history_prefill_plan(self) -> HistoryPrefillPlan | None:
+        """This forward's prefill over gathered histories, whose indexer
+        selects over gathered history pages with the plan's slot map; None
+        when the forward is not one."""
+        return self.history_prefill
+
+    def _plan_history_prefill(
+        self,
+        *,
+        num_extends: int,
+        page_table_cpu: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+    ) -> HistoryPrefillPlan:
+        """Group the extend requests and plan each group's page gather.
+
+        Host arithmetic over the host page table and lengths, identical on
+        every rank; the device work is the plan's copies and one slot build.
+        Greedy grouping by gathered pages against the history workspace, a
+        request never splits; a request whose pages alone exceed it gathers
+        into a transient buffer (:meth:`_gather_history_pages`).
+        """
+        if self._history_workspace is None:
+            raise RuntimeError(
+                "the DSA history gather needs its workspace; "
+                "preallocate_history_gather_workspace did not run"
+            )
+        page = self.kernel_page_size
+        placement = self.cache_placement(None)
+        degree = 1 if placement is None else len(placement.group)
+        rank = 0 if placement is None else placement.rank
+        extend_lens = [int(x) for x in extend_seq_lens_cpu[:num_extends].tolist()]
+        history_lens = [
+            int(p) + e
+            for p, e in zip(extend_prefix_lens_cpu[:num_extends].tolist(), extend_lens)
+        ]
+        pages = [
+            page_table_cpu[r, : -(-rows // page)].to(torch.int64)
+            for r, rows in enumerate(history_lens)
+        ]
+        owners = [cyclic_slot_owner(p * page, placement) for p in pages]
+        if any(bool((owner < 0).any()) for owner in owners):
+            raise RuntimeError("a history page of the KVP extend has no owner")
+        counts = [torch.bincount(owner, minlength=degree) for owner in owners]
+        capacity = self._history_workspace.rows // page
+        table = torch.zeros((num_extends, max(map(len, pages))), dtype=torch.int32)
+        groups: list[HistoryPrefillGroup] = []
+        first = query_start = 0
+        while first < num_extends:
+            last, owned = first, counts[first].clone()
+            while (
+                last + 1 < num_extends
+                and degree * int((owned + counts[last + 1]).max()) <= capacity
+            ):
+                last += 1
+                owned += counts[last]
+            send = int(owned.max())
+            requests = slice(first, last + 1)
+            owner = torch.cat(owners[requests])
+            # Rank k's pages in history order: the stable sort's run of k.
+            order = torch.argsort(owner, stable=True)
+            starts = torch.cumsum(owned, 0) - owned
+            ordinal = torch.empty_like(order)
+            ordinal[order] = torch.arange(order.numel())
+            gathered = owner * send + ordinal - starts[owner]
+            at = 0
+            for r in range(first, last + 1):
+                table[r, : len(pages[r])] = gathered[at : at + len(pages[r])]
+                at += len(pages[r])
+            lo = int(starts[rank])
+            mine = torch.cat(pages[requests])[order[lo : lo + int(owned[rank])]]
+            local, _ = resolve_cache_slots(mine * page, placement)
+            fetch = torch.zeros(send, dtype=torch.int64)
+            fetch[: mine.numel()] = local // page
+            query_rows = sum(extend_lens[requests])
+            groups.append(
+                HistoryPrefillGroup(
+                    requests=requests,
+                    query=slice(query_start, query_start + query_rows),
+                    fetch_pages=self._upload_history_plan(fetch),
+                )
+            )
+            query_start += query_rows
+            first = last + 1
+        page_table = self._upload_history_plan(table)
+        slots = build_prefill_kv_workspace_slots(
+            page_table=page_table,
+            seq_lens=self._upload_history_plan(
+                torch.tensor(history_lens, dtype=torch.int64)
+            ),
+            max_seq_len=max(history_lens),
+            page_size=page,
+            device=torch.device(self.device),
+            num_tokens=sum(history_lens),
+        )
+        return HistoryPrefillPlan(
+            groups=tuple(groups), slots=slots, page_table=page_table, page_size=page
+        )
+
+    def _upload_history_plan(self, host: torch.Tensor) -> torch.Tensor:
+        """A pageable upload blocks the host until the stream drains the
+        previous forward; pinned staging keeps it stream-ordered and
+        asynchronous. CPU backends (tests) take the plain path."""
+        if torch.device(self.device).type != "cuda":
+            return host.to(self.device)
+        return host.pin_memory().to(self.device, non_blocking=True)
+
+    def _gather_history_pages(
+        self,
+        cache: torch.Tensor,
+        row_bytes: int,
+        group: HistoryPrefillGroup,
+        workspace: torch.Tensor,
+    ) -> torch.Tensor:
+        """All-gather ``group``'s pages of one cache plane into the leading
+        bytes of ``workspace`` (a transient buffer when they exceed it).
+
+        ``cache`` is the plane as the pool holds it, whole kernel pages of
+        ``row_bytes``-byte slots in slot order; the result has its dtype and
+        trailing shape, its slots being the gathered slots the plan's
+        ``slots`` name. A collective over the page owners: every rank calls
+        it for every group.
+        """
+        if not cache.is_contiguous():
+            raise RuntimeError("the history gather reads a contiguous cache plane")
+        page_bytes = self.kernel_page_size * row_bytes
+        raw = cache.reshape(-1).view(torch.uint8)
+        pages = raw[: raw.numel() // page_bytes * page_bytes].view(-1, page_bytes)
+        send = pages.index_select(0, group.fetch_pages)
+        size = len(self.kvp_group) * send.numel()
+        landing = workspace.reshape(-1).view(torch.uint8)
+        out = (
+            landing[:size]
+            if size <= landing.numel()
+            else torch.empty(size, dtype=torch.uint8, device=send.device)
+        )
+        all_gather_single(out, send.reshape(-1), self.kvp_group)
+        return out.view(cache.dtype).view(-1, *cache.shape[1:])
+
+    def gather_history_index_k_pages(
+        self, layer_id: int, token_to_kv_pool, group: HistoryPrefillGroup
+    ) -> torch.Tensor:
+        """One group's history pages of the layer's index-K plane, in the
+        pool's own page layout and shape, so the prefill top-k scores them
+        through the plan's slot map as it scores the pool."""
+        if self._history_workspace is None:
+            raise RuntimeError("DSA history gather workspace is not allocated")
+        if int(token_to_kv_pool.index_k_page_size) != self.kernel_page_size:
+            raise RuntimeError(
+                f"the history gather moves {self.kernel_page_size}-row kernel "
+                f"pages; the index-K plane pages {token_to_kv_pool.index_k_page_size}"
+            )
+        return self._gather_history_pages(
+            token_to_kv_pool.get_index_k_buffer(layer_id),
+            index_k_row_bytes(self.index_head_dim, self.index_k_format),
+            group,
+            self._history_workspace.index_k,
+        )
+
+    def gather_history_kv_pages(
+        self, layer, token_to_kv_pool, group: HistoryPrefillGroup
+    ) -> torch.Tensor:
+        """One group's history pages of the layer's latent cache, in the
+        cache's own shape: the slots the plan's slot map names."""
+        if self._history_workspace is None:
+            raise RuntimeError("DSA history gather workspace is not allocated")
+        kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
+        return self._gather_history_pages(
+            kv_cache,
+            kv_cache[0].numel() * kv_cache.element_size(),
+            group,
+            self._history_workspace.kv,
+        )
 
     # ------------------------------------------------------------------
     # Query context parallelism: the gathered-history extend arm
@@ -1129,8 +1765,9 @@ class DSABackend(PagedAttentionBackend):
 
         Host arithmetic over the pinned length mirrors and the host page table
         (owned-row counts per rank); the device work is one slot build per
-        group. Greedy grouping by summed history length against the gather
-        workspace, a request never splits.
+        group. Keep the minimum number of contiguous groups that fit the gather
+        workspace, then minimize their largest summed history length. A
+        request never splits.
         """
         if self._history_workspace is None:
             raise RuntimeError(
@@ -1146,6 +1783,7 @@ class DSABackend(PagedAttentionBackend):
                 f"carry {sum(extend_lens)}"
             )
         history_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+        bound = balanced_group_rows(history_lens, self._history_workspace.rows)
         placement = self.cache_placement(None)
         owned = owned_history_rows(
             page_table_cpu[:num_extends],
@@ -1153,28 +1791,18 @@ class DSABackend(PagedAttentionBackend):
             page_size=self.kernel_page_size,
             placement=placement,
         )
-        cap = self._history_workspace.rows
         groups: list[QueryShardHistoryGroup] = []
-        query_start = 0
+        local_start = 0
         row_base = 0
         first = 0
         while first < num_extends:
-            if history_lens[first] > cap:
-                raise RuntimeError(
-                    f"request history of {history_lens[first]} rows exceeds the "
-                    f"{cap}-row query-context-parallel gather workspace"
-                )
             last = first
             rows = history_lens[first]
-            while last + 1 < num_extends and rows + history_lens[last + 1] <= cap:
+            while last + 1 < num_extends and rows + history_lens[last + 1] <= bound:
                 last += 1
                 rows += history_lens[last]
             requests = slice(first, last + 1)
-            query_rows = sum(extend_lens[requests])
-            local_lo = min(max(query_start, plan.local_start), plan.local_end)
-            local_hi = min(
-                max(query_start + query_rows, plan.local_start), plan.local_end
-            )
+            local_rows = sum(plan.local_rows_per_request[requests])
             virtual_slots = build_prefill_kv_workspace_slots(
                 page_table=page_table[requests],
                 seq_lens=seq_lens[requests],
@@ -1193,13 +1821,11 @@ class DSABackend(PagedAttentionBackend):
                     requests=requests,
                     row_base=row_base,
                     rows=rows,
-                    local_query=slice(
-                        local_lo - plan.local_start, local_hi - plan.local_start
-                    ),
+                    local_query=slice(local_start, local_start + local_rows),
                     gather=gather,
                 )
             )
-            query_start += query_rows
+            local_start += local_rows
             row_base += rows
             first = last + 1
         return DSAQueryShardMetadata(plan=plan, groups=tuple(groups))
@@ -1212,24 +1838,37 @@ class DSABackend(PagedAttentionBackend):
 
     def gather_history_kv(
         self, layer, token_to_kv_pool, group: QueryShardHistoryGroup
-    ) -> torch.Tensor:
-        """Assemble one group's latent rows in position order.
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather one group's latent rows, rank-major, without reordering.
 
-        Returns a ``[pages * kernel_page_size, kv_cache_dim]`` view of the
-        gather workspace (valid until the next group's gather) whose leading
-        ``group.rows`` rows are the history: a whole number of kernel pages, so
-        every ``dsa_prefill`` solution's view of a flat ``[slots, dim]`` cache
-        holds, paged or not; the padding rows are never selected. A collective
-        over the page owners: every rank calls it for every group.
+        The sparse core reads rows by index, so the rows stay where the
+        all-gather put them and the caller maps the selected positions
+        instead, avoiding a full history copy. The tradeoff is mapping
+        ``[local_query_rows, topk]`` indices for the selected rows.
+
+        Returns ``(kv, rows)``: a ``[pages * kernel_page_size, kv_row_elements]``
+        view of the gather workspace (valid until the next gather into it) --
+        a whole number of kernel pages, so every ``dsa_prefill`` solution's
+        view of a flat ``[slots, dim]`` cache holds, paged or not; the padding
+        rows are never selected -- and the ``[group.rows]`` int32 row of
+        ``kv`` holding each history position. A collective over the page
+        owners: every rank calls it for every group.
         """
         if self._history_workspace is None:
             raise RuntimeError("DSA history gather workspace is not allocated")
         kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
         kv_flat = kv_cache.reshape(-1, kv_cache.shape[-1])
-        local = kv_flat.index_select(0, group.gather.local_fetch_slots)
-        gather_history_rows(group.gather, local, out=self._history_workspace.kv)
+        local = kv_flat.index_select(0, group.gather.send_slots)
         page = self.kernel_page_size
-        return self._history_workspace.kv[: -(-group.rows // page) * page]
+        rows = len(group.gather.group) * group.gather.send_rows
+        paged_rows = -(-rows // page) * page
+        out = self._history_workspace.kv
+        if paged_rows > out.shape[0]:
+            # The owners' send padding pushed a full workspace's group past
+            # its capacity.
+            out = out.new_empty((paged_rows, out.shape[1]))
+        all_gather_history_rows(group.gather, local, out=out)
+        return out[:paged_rows], group.gather.gathered_index
 
     def gather_history_index_k(
         self, layer_id: int, token_to_kv_pool, group: QueryShardHistoryGroup
@@ -1241,13 +1880,13 @@ class DSABackend(PagedAttentionBackend):
         FP8 bytes and ``[rows, groups]`` fp32 scales (``index_k_fp8`` /
         ``index_k_scale``); ``bf16`` gives ``[rows, index_head_dim]`` bf16 keys
         and ``None`` (``index_k_bf16``). Views of the gather workspace, valid
-        until the next group's gather. One collective over the page owners
+        until the next gather into it. One collective over the page owners
         moves the rows packed as bytes."""
         if self._history_workspace is None:
             raise RuntimeError("DSA history gather workspace is not allocated")
         packed = token_to_kv_pool.gather_index_k_rows(
             layer_id,
-            group.gather.local_fetch_slots,
+            group.gather.send_slots,
             index_k_format=self.index_k_format,
         )
         gathered = gather_history_rows(
@@ -1397,6 +2036,9 @@ class DSABackend(PagedAttentionBackend):
         bs: int,
         topk_indices: torch.Tensor | None = None,
         topk_lens: torch.Tensor | None = None,
+        topk_owned: bool = False,
+        gathered_query: torch.Tensor | None = None,
+        value_projection: ValueProjection | None = None,
         **kwargs,
     ) -> torch.Tensor:
         self._validate_logit_cap(layer.logit_cap)
@@ -1408,6 +2050,14 @@ class DSABackend(PagedAttentionBackend):
                 bs=bs,
                 topk_indices=topk_indices,
                 topk_lens=topk_lens,
+                topk_owned=topk_owned,
+                gathered_query=gathered_query,
+                value_projection=value_projection,
+            )
+        if topk_owned or gathered_query is not None or value_projection is not None:
+            raise ValueError(
+                "topk_owned, gathered_query, and value_projection need the "
+                "sparse decode's top-k slots"
             )
         if len(self.kvp_group) > 1:
             raise ValueError("Sharded DSA decode requires global top-k selection")
@@ -1480,6 +2130,28 @@ class DSABackend(PagedAttentionBackend):
                 "DSA sparse prefill physical length mismatch: "
                 f"lens={tuple(kv_seq_lens.shape)}, q_tokens={q.shape[0]}"
             )
+        if (
+            self._row_shard_prefill
+            and heads == self.num_local_heads
+            and q.shape[0] >= _ROW_SHARD_MIN_ROWS
+        ):
+            if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
+                raise RuntimeError(
+                    "DSA sparse prefill top-k shape mismatch: "
+                    f"indices={tuple(topk_slots.shape)}"
+                )
+            out = self._forward_row_shard_sparse_prefill(
+                q_view=q.view(q.shape[0], heads, layer.head_dim),
+                layer=layer,
+                token_to_kv_pool=token_to_kv_pool,
+                kv_seq_lens=kv_seq_lens,
+                topk_slots=topk_slots,
+                topk_lens=topk_lens,
+                max_seq_len=max_seq_len,
+            )
+            if self.step_counter is not None:
+                self.step_counter.record_cache()
+            return out.reshape(-1, heads * layer.v_head_dim)
         if self.query_shard_metadata is not None:
             # A rank without rows still joins every group's gather, so the
             # sharded arm runs before the empty-query return.
@@ -1527,6 +2199,23 @@ class DSABackend(PagedAttentionBackend):
         use_dcp = len(self.kvp_group) > 1
         keep_all_heads = use_dcp and self._query_holds_every_head(heads)
         topk_lens = topk_lens.to(device=q.device, dtype=torch.int32).contiguous()
+        if self.history_prefill is not None:
+            # Over gathered histories: topk_slots are gathered slots
+            # (the plan's slot map), attended against each group's gathered
+            # pages with the query's heads; nothing to merge.
+            out = self._attend_history_pages(
+                self.history_prefill.groups,
+                q_view=q_view,
+                layer=layer,
+                token_to_kv_pool=token_to_kv_pool,
+                kv_seq_lens=kv_seq_lens,
+                topk_slots=topk_slots,
+                topk_lens=topk_lens,
+                max_seq_len=max_seq_len,
+            )
+            if self.step_counter is not None:
+                self.step_counter.record_cache()
+            return out.reshape(-1, heads * layer.v_head_dim)
         # Gathered heads of a padded query; its partials end with the padding heads'.
         live_heads = None
         if use_dcp:
@@ -1543,6 +2232,8 @@ class DSABackend(PagedAttentionBackend):
                     tokens=q_view.shape[0],
                     heads=heads * len(self.kvp_group),
                     topk=topk_slots.shape[1],
+                    q_dtype=q_view.dtype,
+                    solution=self.kernel_solution,
                 )
             ):
                 out = self._forward_dcp_records_prefill(
@@ -1613,6 +2304,167 @@ class DSABackend(PagedAttentionBackend):
             self.step_counter.record_cache()
         return out.reshape(-1, heads * layer.v_head_dim)
 
+    def _attend_history_pages(
+        self,
+        groups: tuple[HistoryPrefillGroup, ...],
+        *,
+        q_view: torch.Tensor,
+        layer,
+        token_to_kv_pool,
+        kv_seq_lens: torch.Tensor | None,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor,
+        max_seq_len: int,
+    ) -> torch.Tensor:
+        """Per request group, gather the latent history pages and attend the
+        group's rows against them with the query's heads."""
+        kv_seq_lens = self._int32_lens(kv_seq_lens, q_view.device)
+        if len(groups) == 1 and groups[0].query == slice(0, q_view.shape[0]):
+            kv = self.gather_history_kv_pages(layer, token_to_kv_pool, groups[0])
+            return self._prefill_rows(
+                layer, q_view, kv, topk_slots, topk_lens, kv_seq_lens, max_seq_len
+            )
+        out = self._prefill_output(q_view, layer)
+        for group in groups:
+            rows = group.query
+            kv = self.gather_history_kv_pages(layer, token_to_kv_pool, group)
+            out[rows] = self._prefill_rows(
+                layer,
+                q_view[rows],
+                kv,
+                topk_slots[rows],
+                topk_lens[rows],
+                None if kv_seq_lens is None else kv_seq_lens[rows],
+                max_seq_len,
+            )
+        return out
+
+    @staticmethod
+    def _int32_lens(
+        lens: torch.Tensor | None, device: torch.device
+    ) -> torch.Tensor | None:
+        if lens is None:
+            return None
+        return lens.to(device=device, dtype=torch.int32).contiguous()
+
+    @staticmethod
+    def _prefill_output(q_view: torch.Tensor, layer) -> torch.Tensor:
+        return q_view.new_empty(
+            (q_view.shape[0], q_view.shape[1], layer.v_head_dim),
+            dtype=(
+                torch.bfloat16 if q_view.dtype == torch.float8_e4m3fn else q_view.dtype
+            ),
+        )
+
+    def _prefill_rows(
+        self,
+        layer,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor,
+        kv_seq_lens: torch.Tensor | None,
+        max_seq_len: int,
+    ) -> torch.Tensor:
+        """``dsa_prefill`` of rows against a gathered buffer ``kv``."""
+        # This call mirrors the unsharded arm's: every kernel facade option
+        # the unsharded call passes (the slot-order selection included) must
+        # be passed here too.
+        return dsa_prefill(
+            q=q,
+            kv_cache=kv,
+            sparse_kv_cache=None,
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
+            kv_seq_lens=kv_seq_lens,
+            max_seqlen_k=max_seq_len,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            softmax_scale=layer.scaling,
+            page_size=self.kernel_page_size,
+            logit_cap=layer.logit_cap,
+            k_scale=1.0,
+            return_lse=False,
+            solution=self.kernel_solution,
+            kernel_plan=self.prefill_kernel_plan,
+            slot_order=self.slot_order,
+        )
+
+    def _forward_row_shard_sparse_prefill(
+        self,
+        *,
+        q_view: torch.Tensor,
+        layer,
+        token_to_kv_pool,
+        kv_seq_lens: torch.Tensor | None,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor,
+        max_seq_len: int,
+    ) -> torch.Tensor:
+        """Attend this rank's row shard with every head, return its heads of every row.
+
+        The query exchange hands each attention-TP rank its rows with every
+        rank's heads, padded to the core's head count; the inverse exchange
+        hands each rank its heads of every row back. Pure data movement around
+        the same per-head attention over the same selected slots.
+
+        Args:
+            q_view: ``[rows, local heads, head_dim]`` query of every row.
+            layer: The attention layer.
+            token_to_kv_pool: The KV pool holding the latent rows.
+            kv_seq_lens: Optional per-row physical KV lengths.
+            topk_slots: ``[rows, topk]`` selected global slots of every row.
+            topk_lens: ``[rows]`` valid selected slots per row.
+            max_seq_len: Longest visible context of the batch.
+
+        Returns:
+            ``[rows, local heads, kv_lora_rank]`` attention output.
+        """
+        if self.data_type == torch.float8_e4m3fn and q_view.dtype != self.data_type:
+            q_view = q_view.to(self.data_type)
+        group = self.attn_tp_group
+        counts = scatter_count(q_view.shape[0], len(group))
+        start = sum(counts[: self.attn_tp_rank])
+        rows = slice(start, start + counts[self.attn_tp_rank])
+        core_heads = trtllm_sparse_mla_query_heads(self.num_attention_heads)
+        out = dsa_prefill(
+            q=exchange_query_rows_padded(
+                q_view, group, self.attn_tp_rank, counts, core_heads
+            ),
+            kv_cache=token_to_kv_pool.get_key_buffer(layer.layer_id),
+            sparse_kv_cache=None,
+            topk_slots=topk_slots[rows],
+            topk_lens=topk_lens[rows]
+            .to(device=q_view.device, dtype=torch.int32)
+            .contiguous(),
+            kv_seq_lens=(
+                None
+                if kv_seq_lens is None
+                else kv_seq_lens[rows]
+                .to(device=q_view.device, dtype=torch.int32)
+                .contiguous()
+            ),
+            max_seqlen_k=max_seq_len,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            softmax_scale=layer.scaling,
+            page_size=self.kernel_page_size,
+            logit_cap=layer.logit_cap,
+            k_scale=1.0,
+            return_lse=False,
+            solution=self.kernel_solution,
+            kernel_plan=self.prefill_kernel_plan,
+            slot_order=self.slot_order,
+        )
+        return return_head_rows(
+            out.view(-1, core_heads, self.kv_lora_rank),
+            self.num_local_heads,
+            group,
+            counts,
+        )
+
     def _forward_dcp_records_prefill(
         self,
         *,
@@ -1672,48 +2524,33 @@ class DSABackend(PagedAttentionBackend):
                 f"query shard rank {meta.plan.rank} attends {meta.plan.local_rows} "
                 f"rows, got {q_view.shape[0]}"
             )
-        out = q_view.new_empty(
-            (q_view.shape[0], q_view.shape[1], layer.v_head_dim),
-            dtype=(
-                torch.bfloat16 if q_view.dtype == torch.float8_e4m3fn else q_view.dtype
-            ),
-        )
-        topk_lens = topk_lens.to(device=q_view.device, dtype=torch.int32).contiguous()
-        if kv_seq_lens is not None:
-            kv_seq_lens = kv_seq_lens.to(
-                device=q_view.device, dtype=torch.int32
-            ).contiguous()
+        out = self._prefill_output(q_view, layer)
+        topk_lens = self._int32_lens(topk_lens, q_view.device)
+        kv_seq_lens = self._int32_lens(kv_seq_lens, q_view.device)
         for group in meta.groups:
             # Every rank joins every group's gather; the collective does not
             # know which ranks have query rows in the group.
-            kv_group = self.gather_history_kv(layer, token_to_kv_pool, group)
+            kv_group, kv_rows = self.gather_history_kv(layer, token_to_kv_pool, group)
             rows = group.local_query
             if rows.stop <= rows.start:
                 continue
             slots = topk_slots[rows]
-            slots = torch.where(slots >= 0, slots - group.row_base, -1)
-            # This call mirrors the unsharded arm's: every kernel facade
-            # option the unsharded call passes (the slot-order selection
-            # included) must be passed here too.
-            out[rows] = dsa_prefill(
-                q=q_view[rows],
-                kv_cache=kv_group,
-                sparse_kv_cache=None,
-                topk_slots=slots,
-                topk_lens=topk_lens[rows],
-                kv_seq_lens=None if kv_seq_lens is None else kv_seq_lens[rows],
-                max_seqlen_k=max_seq_len,
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                kv_lora_rank=self.kv_lora_rank,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-                softmax_scale=layer.scaling,
-                page_size=self.kernel_page_size,
-                logit_cap=layer.logit_cap,
-                k_scale=1.0,
-                return_lse=False,
-                solution=self.kernel_solution,
-                kernel_plan=self.prefill_kernel_plan,
-                slot_order=self.slot_order,
+            # The selected positions, mapped to the rows of the rank-major
+            # gather; the order (the reduction order) is unchanged.
+            # Workspace tails can contain stale slots outside this history.
+            # Mask them before indexing, not only inside the attention kernel.
+            columns = torch.arange(slots.shape[1], device=slots.device)
+            valid = (slots >= 0) & (columns < topk_lens[rows, None])
+            positions = torch.where(valid, slots - group.row_base, 0).to(torch.int64)
+            slots = torch.where(valid, kv_rows[positions], -1)
+            out[rows] = self._prefill_rows(
+                layer,
+                q_view[rows],
+                kv_group,
+                slots,
+                topk_lens[rows],
+                None if kv_seq_lens is None else kv_seq_lens[rows],
+                max_seq_len,
             )
         return out
 
@@ -1745,7 +2582,33 @@ class DSABackend(PagedAttentionBackend):
         bs: int,
         topk_indices: torch.Tensor,
         topk_lens: torch.Tensor | None,
+        topk_owned: bool = False,
+        gathered_query: torch.Tensor | None = None,
+        value_projection: ValueProjection | None = None,
     ) -> torch.Tensor:
+        """Sparse decode over ``topk_indices``: the whole selection as
+        scheduler slots, or with ``topk_owned`` (a sharded cache only) this
+        rank's share of it as local cache slots, ``topk_lens`` counting them.
+
+        With ``value_projection`` the decode returns ``value_projection.out``,
+        the latent projected through it; a head-sharded KVP combine applies it
+        as it merges (``combine_project_attention_partials``), and the key
+        split reduction does where ``projects_decode_values`` admits the
+        decode. Its FP8 group outputs, when set, are filled on every route:
+        the projected decode's launch emits them, the other routes quantize
+        the projected rows after.
+
+        ``gathered_query`` is every rank's ``q`` as the owned top-k's score
+        gather landed it, uint8 ``[ranks, rows, bytes]``: the rider
+        :meth:`dcp_decode_query_rider` gave for ``q``.
+        """
+        if topk_owned and (len(self.kvp_group) == 1 or topk_lens is None):
+            raise ValueError(
+                "an owned decode top-k is one rank's share of a sharded "
+                "cache's selection, with its counts"
+            )
+        if gathered_query is not None and not topk_owned:
+            raise ValueError("a gathered query rides an owned top-k's gather")
         if self.kernel_page_size != DSA_SPARSE_PAGE_SIZE:
             raise RuntimeError(
                 f"DSA sparse decode requires kernel_page_size="
@@ -1833,9 +2696,7 @@ class DSABackend(PagedAttentionBackend):
                 kv_seq_lens = _k_row_causal_lengths(seq_lens, q_len_per_req)
 
         heads = self._query_heads(q, layer)
-        q_view = q.view(num_tokens, heads, layer.head_dim)
-        if self.data_type == torch.float8_e4m3fn:
-            q_view = q_view.to(self.data_type)
+        q_view = self._decode_query_view(q, layer, heads)
         kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
 
         max_seqlen_k = int(
@@ -1851,12 +2712,83 @@ class DSABackend(PagedAttentionBackend):
         # gathers heads in and reduce-scatters them back.
         keep_all_heads = use_dcp and self._query_holds_every_head(heads)
         topk_slots = topk_indices.view(num_tokens, -1)
+        if (
+            value_projection is not None
+            and not use_dcp
+            and self.projects_decode_values(
+                layer,
+                tokens=num_tokens,
+                topk=topk_slots.shape[1],
+                q_len_per_req=q_len_per_req,
+                value_head_dim=value_projection.weight.shape[2],
+                gated=value_projection.gate is not None,
+            )
+        ):
+            return dsa_decode_projected_value(
+                q_view,
+                kv_cache,
+                topk_slots,
+                topk_lens,
+                max_seqlen_k,
+                self.qk_nope_head_dim,
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+                layer.scaling,
+                self.kernel_page_size,
+                value_projection.weight,
+                gate=value_projection.gate,
+                out=value_projection.out,
+                fp8_out=value_projection.fp8_out,
+                fp8_scales_out=value_projection.fp8_scales_out,
+                q_len_per_req=q_len_per_req,
+                solution=self.kernel_solution,
+                slot_order=self.slot_order,
+            )
         if use_dcp:
             # Owned slots first, counted as length (full width without topk_lens).
-            topk_slots, topk_lens = compact_owned_cache_slots(
-                topk_slots, topk_lens, self.cache_placement(layer)
+            # An owned top-k already is.
+            if not topk_owned:
+                topk_slots, topk_lens = compact_owned_cache_slots(
+                    topk_slots, topk_lens, self.cache_placement(layer)
+                )
+            # Decided before the query gather, from boot configuration and
+            # host sizes every rank of the group shares.
+            records = self._takes_dcp_records_decode(
+                tokens=num_tokens,
+                heads=heads,
+                topk=topk_slots.shape[1],
+                q_dtype=q_view.dtype,
+                kv_dtype=kv_cache.dtype,
             )
-            if not keep_all_heads:
+            if gathered_query is not None and keep_all_heads:
+                raise ValueError(
+                    "a gathered query carries the group's heads; this decode "
+                    "keeps its own"
+                )
+            if records:
+                out = self._forward_dcp_records_decode(
+                    q_view=q_view,
+                    layer=layer,
+                    kv_cache=kv_cache,
+                    topk_slots=topk_slots,
+                    topk_lens=topk_lens,
+                    q_len_per_req=q_len_per_req,
+                    gathered_query=gathered_query,
+                    value_projection=value_projection,
+                )
+                if value_projection is not None:
+                    _quantize_projected_groups(value_projection)
+                    return out
+                return _projected(
+                    out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+                )
+            if gathered_query is not None:
+                # Every rank's heads, from the owned top-k's score gather.
+                q_view = token_major_query_heads(
+                    self._rank_major_query(gathered_query, q_view),
+                    heads * len(self.kvp_group),
+                )
+            elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
         out = dsa_decode(
             q=q_view,
@@ -1881,6 +2813,16 @@ class DSABackend(PagedAttentionBackend):
         )
         if use_dcp:
             local_output, local_lse = out
+            if value_projection is not None and not keep_all_heads:
+                out = combine_project_attention_partials(
+                    local_output,
+                    local_lse,
+                    group=self.kvp_group,
+                    rank=self.kvp_rank,
+                    projection=value_projection,
+                )
+                _quantize_projected_groups(value_projection)
+                return out
             out = combine_attention_partials(
                 local_output,
                 local_lse,
@@ -1891,8 +2833,76 @@ class DSABackend(PagedAttentionBackend):
             ).to(
                 torch.bfloat16 if q_view.dtype == torch.float8_e4m3fn else q_view.dtype
             )
-        return out.reshape(-1, heads * layer.v_head_dim)
+        return _projected(
+            out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+        )
 
-
-if not current_platform().is_npu:
-    register_backend("dsa", {AttentionArch.DSA}, DSABackend)
+    def _forward_dcp_records_decode(
+        self,
+        *,
+        q_view: torch.Tensor,
+        layer,
+        kv_cache: torch.Tensor,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor,
+        q_len_per_req: int,
+        gathered_query: torch.Tensor | None,
+        value_projection: ValueProjection | None,
+    ) -> torch.Tensor:
+        """The head-sharded KVP decode as :meth:`_forward_dcp_records_prefill`
+        runs the prefill, bit for bit as ``dsa_decode`` plus
+        ``combine_attention_partials``. A ``gathered_query`` stands in for
+        the query gather. With ``value_projection`` it returns
+        ``value_projection.out``, the combine projected through it
+        (``combine_project_attention_records``)."""
+        if gathered_query is None:
+            q = gather_query_heads_rank_major(q_view, self.kvp_group)
+        else:
+            q = self._rank_major_query(gathered_query, q_view)
+        # The records lead the workspace, where an exchange that pulls in
+        # place reads them.
+        workspace_bytes = dsa_decode_dcp_records_workspace_bytes(
+            tokens=q.shape[1],
+            heads=q.shape[0] * q.shape[2],
+            topk=topk_slots.shape[1],
+            q_dtype=q.dtype,
+            kv_dtype=kv_cache.dtype,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+        )
+        records = dsa_decode_dcp_records(
+            q=q,
+            kv_cache=kv_cache,
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            softmax_scale=layer.scaling,
+            page_size=self.kernel_page_size,
+            q_len_per_req=q_len_per_req,
+            logit_cap=layer.logit_cap,
+            k_scale=1.0,
+            solution=self.kernel_solution,
+            slot_order=self.slot_order,
+            workspace=acquire_exchange_input(workspace_bytes, q, self.kvp_group).view(
+                torch.int32
+            ),
+        )
+        # The core writes BF16 partials for its FP8 query, and the combine
+        # keeps their dtype: the BF16 output the other arm casts to.
+        if value_projection is not None:
+            return combine_project_attention_records(
+                records,
+                group=self.kvp_group,
+                head_dim=self.kv_lora_rank,
+                projection=value_projection,
+            )
+        return combine_attention_records(
+            records,
+            group=self.kvp_group,
+            head_dim=self.kv_lora_rank,
+            partial_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            sink=None,
+        )

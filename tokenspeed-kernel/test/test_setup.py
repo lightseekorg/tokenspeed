@@ -4,13 +4,16 @@ import runpy
 import shutil
 import subprocess
 import tarfile
+import zipfile
 from collections import Counter
 from pathlib import Path
 
 import pytest
 import setuptools
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 from setuptools import build_meta
 
 SETUP_PY = Path(__file__).parents[1] / "python" / "setup.py"
@@ -75,6 +78,72 @@ def test_nightly_version_uses_post_date(monkeypatch) -> None:
         _capture_setup_kwargs(monkeypatch, "cuda")
 
 
+def _release_version(monkeypatch) -> str:
+    monkeypatch.setenv("TOKENSPEED_KERNEL_NIGHTLY", "false")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_GIT_BRANCH", "release/test")
+    return _capture_setup_kwargs(monkeypatch, "cuda")["version"]
+
+
+@pytest.mark.parametrize(
+    "candidate,expected",
+    [("1", "rc1"), ("rc2", "rc2"), ("RC3", "rc3"), (" 04 ", "rc4")],
+)
+def test_nightly_release_candidate_sorts_below_every_nightly(
+    monkeypatch, candidate, expected
+) -> None:
+    base_version = _release_version(monkeypatch)
+    monkeypatch.setenv("TOKENSPEED_KERNEL_NIGHTLY", "true")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_VERSION_DATE", "20261108")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_GIT_BRANCH", "main")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_RELEASE_CANDIDATE", candidate)
+    version = _capture_setup_kwargs(monkeypatch, "cuda")["version"]
+    assert version == f"{base_version}{expected}.post20261108"
+    assert str(Version(version)) == version
+    # Below the previous day's nightly of this release too, so it shadows none
+    # of them, and the scheduled nightly's == pin does not match it.
+    assert Version(version) < Version(f"{base_version}.post20261107")
+    assert not SpecifierSet(f"=={base_version}.post20261108").contains(
+        version, prereleases=True
+    )
+
+
+def test_scheduled_nightly_with_an_empty_release_candidate(monkeypatch) -> None:
+    base_version = _release_version(monkeypatch)
+    monkeypatch.setenv("TOKENSPEED_KERNEL_NIGHTLY", "true")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_VERSION_DATE", "20261108")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_GIT_BRANCH", "main")
+    # Scheduled runs pass the empty release_candidate input through.
+    monkeypatch.setenv("TOKENSPEED_KERNEL_RELEASE_CANDIDATE", "")
+    version = _capture_setup_kwargs(monkeypatch, "cuda")["version"]
+    assert version == f"{base_version}.post20261108"
+
+
+@pytest.mark.parametrize(
+    "candidate", [" ", "rc", "dev1", "fa4-fix", "rc1+fa4", "1.5", "-1", "a1"]
+)
+def test_nightly_release_candidate_must_be_a_number(monkeypatch, candidate) -> None:
+    monkeypatch.setenv("TOKENSPEED_KERNEL_NIGHTLY", "true")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_VERSION_DATE", "20261108")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_GIT_BRANCH", "main")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_RELEASE_CANDIDATE", candidate)
+    with pytest.raises(ValueError):
+        _capture_setup_kwargs(monkeypatch, "cuda")
+
+
+@pytest.mark.parametrize("branch", ["main", "release/test"])
+def test_release_candidate_is_refused_outside_nightly_builds(
+    monkeypatch, branch
+) -> None:
+    monkeypatch.setenv("TOKENSPEED_KERNEL_NIGHTLY", "false")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_GIT_BRANCH", branch)
+    # The release workflow passes the (empty) release candidate to every build.
+    monkeypatch.setenv("TOKENSPEED_KERNEL_RELEASE_CANDIDATE", "")
+    _capture_setup_kwargs(monkeypatch, "cuda")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_RELEASE_CANDIDATE", "1")
+    with pytest.raises(ValueError):
+        _capture_setup_kwargs(monkeypatch, "cuda")
+
+
 def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None:
     install_requires = _capture_install_requires(monkeypatch, "cuda")
 
@@ -89,11 +158,18 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
         "nvtx",
         "torch",
         "tokenspeed-deepgemm",
+        "tokenspeed-mooncake",
     } <= requirements.keys()
-    assert {"tokenspeed-kernel-amd", "tokenspeed-iris"}.isdisjoint(requirements)
+    # The ROCm Mooncake build installs the same mooncake package.
+    assert {
+        "tokenspeed-kernel-amd",
+        "tokenspeed-iris",
+        "tokenspeed-mooncake-rocm",
+    }.isdisjoint(requirements)
+    assert "torch-npu-memory-saver" not in requirements
     assert "tokenspeed-triton-kernels" not in requirements
     assert requirements["nvidia-cutlass-dsl"].extras == {"cu13"}
-    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.32.0"
+    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.33.0"
 
 
 def test_cuda_thirdparty_requirements_are_exactly_pinned() -> None:
@@ -121,6 +197,7 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "tokenspeed-triton",
         "tokenspeed-kernel-amd",
         "tokenspeed-iris",
+        "tokenspeed-mooncake-rocm",
         "torch",
     } <= requirements.keys()
     assert {
@@ -129,6 +206,9 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
     } == {">="}
     assert {
         "flashinfer-python",
+        # Mooncake's CUDA build, which would overwrite the ROCm build's files.
+        "tokenspeed-mooncake",
+        "torch-npu-memory-saver",
         "nvidia-cutlass-dsl",
         "nvidia-cutlass-dsl-libs-cu13",
         "nvidia-ml-py",
@@ -140,7 +220,6 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "tokenspeed-fast-hadamard-transform",
         "tokenspeed-flashmla",
         "tokenspeed-mla",
-        "tokenspeed-trtllm-kernel",
         "tokenspeed-triton-kernels",
     }.isdisjoint(requirements)
 
@@ -151,6 +230,9 @@ def test_npu_install_requires_use_ascend_provider(monkeypatch) -> None:
     requirements = _requirements_by_name(install_requires)
     assert {"torch", "triton-ascend", "apache-tvm-ffi"} <= requirements.keys()
     assert str(requirements["triton-ascend"].specifier) == "==3.2.1"
+    assert str(requirements["torch-npu-memory-saver"].specifier) == "==0.1.7"
+    # Ascend PD needs an Ascend build of Mooncake; neither GPU build loads there.
+    assert {"tokenspeed-mooncake", "tokenspeed-mooncake-rocm"}.isdisjoint(requirements)
     assert not any(
         name.startswith("nvidia-")
         or name
@@ -250,6 +332,37 @@ def test_sdist_includes_requirements_and_python_sources(
             "tokenspeed_kernel/thirdparty/gluon_petit/petit_kernel/__init__.py",
         }
     )
+    assert expected_files <= archived_files
+
+
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
+def test_wheel_includes_python_sources(tmp_path, monkeypatch, backend) -> None:
+    source = tmp_path / "python"
+    shutil.copytree(
+        SETUP_PY.parent,
+        source,
+        ignore=shutil.ignore_patterns(
+            "build", "dist", "*.egg-info", "__pycache__", "objs"
+        ),
+    )
+    monkeypatch.chdir(source)
+    kwargs = _capture_setup_kwargs(monkeypatch, backend)
+    # Exercise wheel assembly without compiling GPU binaries or installing deps.
+    monkeypatch.setattr(kwargs["cmdclass"]["build_native"], "run", lambda self: None)
+    distribution = setuptools.Distribution(kwargs)
+    distribution.script_name = str(source / "setup.py")
+    command = distribution.get_command_obj("bdist_wheel")
+    command.dist_dir = str(tmp_path / "dist")
+    command.ensure_finalized()
+    command.run()
+
+    [wheel] = (tmp_path / "dist").glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        archived_files = set(archive.namelist())
+    expected_files = {
+        path.relative_to(source).as_posix()
+        for path in (source / "tokenspeed_kernel").rglob("*.py")
+    }
     assert expected_files <= archived_files
 
 

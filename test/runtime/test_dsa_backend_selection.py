@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -37,7 +37,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=1, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.model_config import AttentionArch  # noqa: E402
-from tokenspeed.runtime.layers.attention import backends  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged import dsa  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs import base as configs  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig  # noqa: E402
 from tokenspeed.runtime.layers.attention.registry import (  # noqa: E402
@@ -61,6 +61,7 @@ def _config(monkeypatch, device, backend_name, **overrides):
     packed_width = overrides.pop("packed_width", 576)
     spec = DSAConfig(
         backend_name=backend_name,
+        paged_backend_cls=overrides.pop("paged_backend_cls", None),
         num_attention_heads=64,
         num_kv_heads=1,
         attn_tp_size=8,
@@ -75,6 +76,7 @@ def _config(monkeypatch, device, backend_name, **overrides):
         index_head_dim=128,
         index_n_heads=16,
         index_k_format="bf16",
+        indexer_logits_dtype=torch.float32,
     )
     fields = dict(
         device=device,
@@ -83,6 +85,7 @@ def _config(monkeypatch, device, backend_name, **overrides):
         kv_cache_quant_method="none",
         context_len=4096,
         max_bs=4,
+        max_resident_requests=4,
         kvp_size=8,
         kvp_rank=0,
         kvp_group=tuple(range(8)),
@@ -94,13 +97,33 @@ def _config(monkeypatch, device, backend_name, **overrides):
 
 @pytest.mark.parametrize("name", [None, "dsa"])
 def test_dsa_name_resolves_to_the_device_implementation(name):
-    expected = (
-        backends.ascend_dsa.AscendDSABackend
-        if current_platform().is_npu
-        else backends.dsa.DSABackend
-    )
+    if current_platform().is_npu:
+        from tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa import (
+            AscendDSABackend,
+        )
+
+        expected = AscendDSABackend
+    else:
+        expected = dsa.DSABackend
     validate_attention_backend_name(name, flag="--attention-backend")
     assert _get_backend_cls(name, AttentionArch.DSA) is expected
+
+
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("name", [None, "dsa"])
+def test_dsa_storage_accepts_a_selected_numerical_backend(monkeypatch, device, name):
+    class ModelDSABackend(dsa.DSABackend):
+        pass
+
+    config, _ = _config(monkeypatch, device, name, paged_backend_cls=ModelDSABackend)
+    assert config.kvp_size == 8
+    assert _get_backend_cls(name, AttentionArch.DSA, config) is ModelDSABackend
+
+
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+def test_dsa_storage_rejects_unregistered_backend_names(monkeypatch, device):
+    with pytest.raises(ValueError, match="kv-parallel-size"):
+        _config(monkeypatch, device, "plugin_dsa_numerics")
 
 
 @pytest.mark.parametrize("name", [None, "dsa"])
@@ -126,11 +149,15 @@ def test_ascend_draft_constraint_is_owned_by_the_backend(monkeypatch):
     def initialize_base(self, config, spec, *, kernel_page_size):
         self.is_draft = config.is_draft
 
-    monkeypatch.setattr(backends.dsa.DSABackend, "__init__", initialize_base)
+    monkeypatch.setattr(dsa.DSABackend, "__init__", initialize_base)
     backend = _get_backend_cls("dsa", AttentionArch.DSA)
     # CUDA CI verifies the NPU guard directly, before native ops initialize.
     if not current_platform().is_npu:
-        backend = backends.ascend_dsa.AscendDSABackend
+        from tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa import (
+            AscendDSABackend,
+        )
+
+        backend = AscendDSABackend
     with pytest.raises(ValueError, match="draft attention is disabled"):
         backend(config, spec, kernel_page_size=128)
 
@@ -189,6 +216,7 @@ _K31_SPARSE_LEAF = dict(
     index_n_heads=32,
     index_head_dim=128,
     index_k_format="fp8_scaled",
+    indexer_logits_dtype=torch.float32,
     slot_order="selection",
     spec_num_tokens=8,
     kernel_solution=None,
@@ -198,6 +226,8 @@ _K31_SPARSE_LEAF = dict(
     kvp_prefill_query_layout=False,
     _dcp_records_core=False,
     _dcp_padded_query=False,
+    _dcp_decode_records_core=False,
+    _row_shard_prefill=False,
 )
 
 
@@ -205,7 +235,6 @@ def _sparse_leaf_backend(monkeypatch, **fields):
     """A DSA leaf holding only what the sparse-leaf log reads (K3.1 geometry),
     with fake selection and registry and a fresh log-once set. Selection
     finds no verify-width decode core."""
-    dsa = backends.dsa
     backend = object.__new__(dsa.DSABackend)
     values = dict(_K31_SPARSE_LEAF)
     values.update(fields)
@@ -213,7 +242,7 @@ def _sparse_leaf_backend(monkeypatch, **fields):
         setattr(backend, name, value)
     calls = []
 
-    def select(family, mode, signature, *, traits, solution):
+    def select(family, mode, signature, *, traits, solution, features=None):
         assert family == "attention"
         calls.append((mode, signature, traits, solution))
         if mode == "dsa_decode" and traits["q_len"] > 1:
@@ -243,13 +272,13 @@ def _sparse_leaf_records(caplog, level):
     return [
         record.getMessage()
         for record in caplog.records
-        if record.name == backends.dsa.__name__ and record.levelno == level
+        if record.name == dsa.__name__ and record.levelno == level
     ]
 
 
 def test_dsa_logs_sparse_leaves_once(monkeypatch, caplog):
     backend, calls = _sparse_leaf_backend(monkeypatch)
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         # The router's post-bind hook probes once the leaf is final.
         backend.configure_runtime(
             block_granularity=128, virtual_block_count=1, shard_count=1
@@ -279,7 +308,7 @@ def test_dsa_logs_sparse_leaves_once(monkeypatch, caplog):
 
     # A rebind reconfigures the leaf; its configuration is logged already.
     caplog.clear()
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend.configure_runtime(
             block_granularity=128, virtual_block_count=1, shard_count=1
         )
@@ -299,7 +328,7 @@ def test_dsa_sparse_leaf_log_follows_fp8_kv_and_dcp(
         spec_num_tokens=1,
         index_k_format=index_k_format,
     )
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     (line,) = _sparse_leaf_records(caplog, logging.INFO)
     assert "kvp=4" in line
@@ -321,9 +350,11 @@ def test_dsa_sparse_leaf_log_follows_fp8_kv_and_dcp(
             weights=dense_tensor_format(torch.bfloat16),
         )
         assert traits == {
+            "logits_dtype": torch.float32,
             "index_heads": 32,
             "head_dim": 128,
             "page_size": 64,
+            "index_k_format": "fp8_scaled",
             "index_k_layout": "packed",
         }
         assert solution is None
@@ -355,7 +386,7 @@ def test_dsa_sparse_leaf_log_names_planned_kernels(monkeypatch, caplog):
         prefill_kernel_plan=_plan("planned_prefill", validations),
         decode_kernel_plan=_plan("planned_decode", validations),
     )
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     (line,) = _sparse_leaf_records(caplog, logging.INFO)
     assert (
@@ -390,7 +421,7 @@ def test_dsa_sparse_leaf_log_reports_plans_the_forward_rejects(monkeypatch, capl
         prefill_kernel_plan=_plan("planned_prefill", [], rejected),
         decode_kernel_plan=_plan("planned_decode", []),
     )
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     (line,) = _sparse_leaf_records(caplog, logging.INFO)
     assert "dsa_prefill(q_len=1, return_lse=False)=unresolved" in line
@@ -412,7 +443,7 @@ def test_dsa_sparse_leaf_probes_widen_for_a_kpool_tail(monkeypatch, caplog):
         qk_nope_head_dim=256,
         qk_rope_head_dim=0,
     )
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     assert [(mode, traits["topk"]) for mode, _, traits, _ in calls] == [
         ("dsa_prefill", 2051),
@@ -425,14 +456,14 @@ def test_dsa_sparse_leaf_log_prints_once_per_kvp_group(monkeypatch, caplog):
     backend, calls = _sparse_leaf_backend(
         monkeypatch, kvp_group=(0, 1, 2, 3), kvp_rank=2
     )
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     # The group's other ranks hold the same configuration; only rank 0 logs.
     assert not _sparse_leaf_records(caplog, logging.INFO)
     assert not _sparse_leaf_records(caplog, logging.WARNING)
     assert not calls
     backend.kvp_rank = 0
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     (line,) = _sparse_leaf_records(caplog, logging.INFO)
     assert "kvp=4" in line
@@ -441,7 +472,7 @@ def test_dsa_sparse_leaf_log_prints_once_per_kvp_group(monkeypatch, caplog):
 def test_dsa_sparse_leaf_log_never_fails_startup(monkeypatch, caplog):
     backend, calls = _sparse_leaf_backend(monkeypatch)
     del backend.slot_order
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     assert not _sparse_leaf_records(caplog, logging.INFO)
     (warning,) = _sparse_leaf_records(caplog, logging.WARNING)
@@ -450,11 +481,9 @@ def test_dsa_sparse_leaf_log_never_fails_startup(monkeypatch, caplog):
 
     # The Ascend leaf launches its own operators, so NPU probes nothing.
     backend.slot_order = "selection"
-    monkeypatch.setattr(
-        backends.dsa, "current_platform", lambda: SimpleNamespace(is_npu=True)
-    )
+    monkeypatch.setattr(dsa, "current_platform", lambda: SimpleNamespace(is_npu=True))
     caplog.clear()
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         backend._log_sparse_leaves()
     assert not _sparse_leaf_records(caplog, logging.INFO)
     assert not _sparse_leaf_records(caplog, logging.WARNING)
@@ -473,7 +502,6 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
 
     from tokenspeed.runtime.layers.attention.dcp.indexer import select_dsa_topk
 
-    dsa = backends.dsa
     backend, _ = _sparse_leaf_backend(
         monkeypatch, data_type=kv_dtype, kvp_group=tuple(range(kvp))
     )
@@ -564,6 +592,7 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
                 initial_tokens=0,
                 local_tokens=0,
                 max_logits_bytes=None,
+                logits_dtype=torch.float32,
             )
     probes = [
         (mode, signature, traits, solution)
@@ -574,9 +603,12 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
 
 def test_dsa_sparse_leaf_log_sees_a_router_factory_solution_pin(monkeypatch, caplog):
     # A leaf factory's solution pin precedes configure_runtime, so the probes honor it.
+    from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+
     from tokenspeed.runtime.layers.attention.backends.paged.router import (
         CacheGroupRouter,
     )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
     built = []
 
@@ -587,23 +619,14 @@ def test_dsa_sparse_leaf_log_sees_a_router_factory_solution_pin(monkeypatch, cap
         built.append(calls)
         return leaf
 
-    spec = SimpleNamespace(
+    spec = CacheGroupSpec(
         group_id="dsa",
         attn_kind="full_history",
-        block_granularity=64,
         rows_per_page=64,
         entry_stride_tokens=1,
-        sliding_window_tokens=None,
-        shard_count=1,
+        replayable=False,
     )
-    pool = SimpleNamespace(
-        paged_group_ids=("dsa",),
-        arena=SimpleNamespace(
-            offload=None,
-            cache_group_specs=(spec,),
-            runtime_contract=SimpleNamespace(virtual_block_counts={"dsa": 1}),
-        ),
-    )
+    pool = make_mha_pool_for_groups((spec,), device="cpu")
     router = CacheGroupRouter(
         leaf_factory,
         is_draft=False,
@@ -614,7 +637,7 @@ def test_dsa_sparse_leaf_log_sees_a_router_factory_solution_pin(monkeypatch, cap
     router.set_cache_pool(pool)
     (calls,) = built
     assert not calls
-    with caplog.at_level(logging.INFO, logger=backends.dsa.__name__):
+    with caplog.at_level(logging.INFO, logger=dsa.__name__):
         router.configure_runtime()
     assert [(mode, solution) for mode, _, _, solution in calls] == [
         ("dsa_prefill", "triton"),
@@ -636,7 +659,6 @@ def test_dsa_sparse_leaf_log_names_the_real_selection(monkeypatch, caplog, kv_dt
     # K3.1 at KVP 8 on the real registry: each probe resolves to select_kernel's pick.
     from tokenspeed_kernel.selection import select_kernel
 
-    dsa = backends.dsa
     backend = object.__new__(dsa.DSABackend)
     values = dict(_K31_SPARSE_LEAF, data_type=kv_dtype, kvp_group=tuple(range(8)))
     for name, value in values.items():
@@ -667,7 +689,6 @@ def test_dsa_sparse_leaf_log_names_the_real_selection(monkeypatch, caplog, kv_dt
         "triton",
         "trtllm_core",
         "other_core",
-        "no_records_leaf",
         "planned",
         "no_kvp",
         "bf16_cache",
@@ -678,13 +699,13 @@ def test_dcp_records_core_follows_the_ordinary_prefill_selection(monkeypatch, ca
     its padded query for the trtllm-gen one only.
 
     configure_runtime, once the solution pin has landed, asks the forward's
-    own LSE prefill selection (an FP8 query on the FP8 cache) and the records
-    op for the same inputs. A planned leaf keeps its core and a leaf without
-    KVP runs no head-sharded prefill, so neither asks. Nor does a BF16 cache,
-    although its selection here is the Triton core: its query keeps the
-    ordinary gather, which takes the multicast kernels where they reach.
+    own LSE prefill selection (an FP8 query on the FP8 cache); the records op
+    selects per prefill size instead. A planned leaf keeps its core and a
+    leaf without KVP runs no head-sharded prefill, so neither asks. Nor does a
+    BF16 cache, although its selection here is the Triton core: its query
+    keeps the ordinary gather, which takes the multicast kernels where they
+    reach.
     """
-    dsa = backends.dsa
     backend, _ = _sparse_leaf_backend(
         monkeypatch,
         data_type=torch.bfloat16 if case == "bf16_cache" else torch.float8_e4m3fn,
@@ -703,8 +724,6 @@ def test_dcp_records_core_follows_the_ordinary_prefill_selection(monkeypatch, ca
                 "trtllm_core": "flashinfer_trtllm_dsa_prefill",
             }.get(case, "triton_dsa_prefill")
             return SimpleNamespace(name=core)
-        if mode == "dsa_prefill_dcp_records" and case == "no_records_leaf":
-            raise NoKernelFoundError("no records leaf")
         return SimpleNamespace(name=f"fake_{mode}")
 
     monkeypatch.setattr(dsa, "select_kernel", select)
@@ -715,18 +734,56 @@ def test_dcp_records_core_follows_the_ordinary_prefill_selection(monkeypatch, ca
     )
     assert backend._dcp_records_core is (case == "triton")
     assert backend._dcp_padded_query is (case == "trtllm_core")
-    records = [call for call in calls if call[0] == "dsa_prefill_dcp_records"]
+    assert not [call for call in calls if call[0] == "dsa_prefill_dcp_records"]
     if case in ("planned", "no_kvp", "bf16_cache"):
-        assert not records
         return
-    # The probe precedes the startup log and asks the records op what it asked prefill.
-    prefill, records_call = calls[:2]
-    assert records == [records_call]
-    assert prefill[0] == "dsa_prefill" and prefill[1:] == records_call[1:]
+    # The probe precedes the startup log.
+    prefill = calls[0]
+    assert prefill[0] == "dsa_prefill"
     _, signature, traits, solution = prefill
     assert signature == format_signature(q=dense_tensor_format(torch.float8_e4m3fn))
     assert traits["return_lse"] is True and traits["topk"] == 2048
     assert solution == "triton"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "gfx950",
+        "verify_other_core",
+        "planned",
+        "bf16_cache",
+    ],
+)
+def test_dcp_decode_records_core_follows_every_decode_selection(monkeypatch, case):
+    """The decode records core stands in for gfx950's dense decode core only,
+    and only where both decode selections pick it: one row per request and
+    the verify rows. A planned decode keeps its core and a BF16 cache's query
+    keeps the ordinary gather.
+    """
+    backend, _ = _sparse_leaf_backend(
+        monkeypatch,
+        data_type=torch.bfloat16 if case == "bf16_cache" else torch.float8_e4m3fn,
+        kvp_group=(0, 1, 2, 3),
+        decode_kernel_plan=_plan("planned_decode", []) if case == "planned" else None,
+    )
+
+    def select(family, mode, signature, *, traits, solution):
+        assert family == "attention"
+        if mode == "dsa_decode":
+            other = case == "verify_other_core" and traits["q_len"] > 1
+            return SimpleNamespace(
+                name="triton_dsa_decode" if other else "gluon_dsa_decode_gfx950"
+            )
+        return SimpleNamespace(name=f"fake_{mode}")
+
+    monkeypatch.setattr(dsa, "select_kernel", select)
+    backend.configure_runtime(
+        block_granularity=128,
+        virtual_block_count=17,
+        shard_count=len(backend.kvp_group),
+    )
+    assert backend._dcp_decode_records_core is (case == "gfx950")
 
 
 @pytest.mark.parametrize("kvp", [1, 8])
@@ -736,7 +793,6 @@ def test_trtllm_sparse_buffers_are_reserved_before_any_forward(monkeypatch, kvp)
     KVP group's 96 gathered heads, as every head, or one rank's 12) and with
     its LSE; the call that selects another core, and a CPU leaf, reserve
     nothing."""
-    dsa = backends.dsa
     backend, _ = _sparse_leaf_backend(
         monkeypatch,
         device="cuda",
@@ -782,15 +838,59 @@ def test_trtllm_sparse_buffers_are_reserved_before_any_forward(monkeypatch, kvp)
     reason="the K3.1 DSA leaves register on NVIDIA Hopper+ GPUs",
 )
 @pytest.mark.parametrize("solution", [None, "triton", "flashmla"])
-def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution):
-    # On Blackwell trtllm-gen outranks the Triton core; FlashMLA (BF16 only) gets none.
-    dsa = backends.dsa
+@pytest.mark.parametrize("kvp", [1, 8])
+def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution, kvp):
+    # Blackwell prefers Prims-TS; explicit solution pins keep their own core.
+    backend = object.__new__(dsa.DSABackend)
+    values = dict(
+        _K31_SPARSE_LEAF,
+        data_type=torch.float8_e4m3fn,
+        kvp_group=tuple(range(kvp)),
+        kernel_solution=solution,
+    )
+    for name, value in values.items():
+        setattr(backend, name, value)
+    monkeypatch.setattr(dsa, "_LOGGED_SPARSE_LEAVES", set())
+    backend.configure_runtime(
+        block_granularity=128, virtual_block_count=17, shard_count=kvp
+    )
+    trtllm_outranks = current_platform().is_blackwell
+    assert backend._dcp_records_core is (
+        kvp > 1 and (solution == "triton" or (solution is None and not trtllm_outranks))
+    )
+    prims = current_platform().is_nvidia and (10, 0) <= tuple(
+        torch.cuda.get_device_capability()
+    ) <= (10, 3)
+    assert backend._dcp_padded_query is (
+        kvp > 1 and solution is None and trtllm_outranks and not prims
+    )
+    if solution is None and prims:
+        for _, mode, signature, traits, pin, _ in backend._sparse_leaf_probes():
+            if mode in ("dsa_prefill", "dsa_decode"):
+                core = dsa.select_kernel(
+                    "attention", mode, signature, traits=traits, solution=pin
+                )
+                assert core.name == f"flashinfer_prims_{mode}"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not current_platform().is_amd
+    or current_platform().arch_version != ArchVersion(9, 5),
+    reason="the gfx950 DSA decode core registers on AMD gfx950 GPUs",
+)
+@pytest.mark.parametrize("solution", [None, "triton"])
+def test_dcp_decode_records_core_on_the_real_k31_selection(monkeypatch, solution):
+    # K3.1's FP8 cache at KVP8 with its 4 verify rows (the 3.1 drafter's three
+    # tokens) against the real registry: gfx950's dense core decodes both
+    # widths, so the records core stands in unless another solution is pinned.
     backend = object.__new__(dsa.DSABackend)
     values = dict(
         _K31_SPARSE_LEAF,
         data_type=torch.float8_e4m3fn,
         kvp_group=tuple(range(8)),
         kernel_solution=solution,
+        spec_num_tokens=4,
     )
     for name, value in values.items():
         setattr(backend, name, value)
@@ -798,9 +898,4 @@ def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution):
     backend.configure_runtime(
         block_granularity=128, virtual_block_count=17, shard_count=8
     )
-    trtllm_outranks = current_platform().is_blackwell
-    assert backend._dcp_records_core is (
-        solution == "triton" or (solution is None and not trtllm_outranks)
-    )
-    # Where trtllm-gen runs the 96 gathered heads, as 128, qlayout pads them.
-    assert backend._dcp_padded_query is (solution is None and trtllm_outranks)
+    assert backend._dcp_decode_records_core is (solution != "triton")

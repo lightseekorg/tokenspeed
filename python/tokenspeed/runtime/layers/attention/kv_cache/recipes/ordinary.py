@@ -41,6 +41,7 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_history_gather_workspace_bytes,
+    dsa_kvp_history_prefill,
 )
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import MSA_PAGE_SIZE
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import (
@@ -159,14 +160,26 @@ class OrdinaryRecipe(CacheRecipe):
         one whole history of latent rows plus index-K rows packed in the
         plane's format, reserved before the arena is sized
         (``AttnConfig.__post_init__`` has already pinned the family to GPU DSA
-        for ``qcp_size > 1``). One workspace serves the target and the draft
-        (the draft gathers into the target's buffers), so the two must pack
-        index-K rows in the same format; a draft naming another is refused
-        here, where both configs are visible."""
+        for ``qcp_size > 1``). One workspace serves the target and a draft that
+        gathers into the target's buffers, so those two must pack index-K rows
+        in the same format; a draft naming another is refused here, where both
+        configs are visible. A draft that takes no query-context shard
+        (``qcp_size == 1``: its own ordinary attention, as under DFlash) runs
+        no gather and shares no workspace, so its format is not constrained.
+        A KVP prefill over gathered histories (``dsa_kvp_history_prefill``)
+        reserves the same workspace for the target alone."""
+        if dsa_kvp_history_prefill(self.attn_config):
+            return dsa_history_gather_workspace_bytes(
+                self.attn_config, max_model_len=self.attn_config.context_len
+            )
         if self.attn_config.qcp_size == 1:
             return 0
         target = self.attn_config.component(DSAConfig)
-        if self.draft_attn_config is not None and target is not None:
+        if (
+            self.draft_attn_config is not None
+            and self.draft_attn_config.qcp_size > 1
+            and target is not None
+        ):
             draft = self.draft_attn_config.component(DSAConfig)
             draft_format = None if draft is None else draft.index_k_format
             if draft_format != target.index_k_format:
@@ -199,7 +212,7 @@ class OrdinaryRecipe(CacheRecipe):
         """The block span, so it holds whole pages of every kernel reading it.
 
         That is the lcm of a fixed-page leaf's page (the registry pins it on
-        the side's config), the MSA sparse page, and the MXFP8 scale tile,
+        the side's config), the MSA sparse page, and the MHA MXFP8 scale tile,
         never below ``_MIN_PREFIX_GRANULARITY``.
         """
         configs = [self.attn_config]
@@ -209,7 +222,11 @@ class OrdinaryRecipe(CacheRecipe):
         pages += [c.kernel_page_size for c in configs if c.kernel_page_size is not None]
         if self.family == "msa":
             pages.append(MSA_PAGE_SIZE)
-        if any(c.kv_cache_mxfp8 for c in configs):
+        # Packed latent rows carry their scales inline, without a page-scale tile.
+        if any(
+            c.kv_cache_mxfp8 and not c.component(SoftmaxAttnConfig).is_latent_kv
+            for c in configs
+        ):
             pages.append(MXFP8_KV_SCALE_TILE_TOKENS)
         return math.lcm(*pages)
 
@@ -316,18 +333,18 @@ def _config_layer_fields(
             index_k_field(config, rows, layer_id),
         )
     if isinstance(spec, MSAConfig):
-        fields = _mha_layer_fields(config, rows, layer_id, occurrence)
+        fields = mha_layer_fields(config, rows, layer_id, occurrence)
         if local_layer_id in spec.sparse_layer_ids:
             fields += (index_k_field(config, rows, layer_id),)
         return fields
     if isinstance(spec, MLAConfig):
         return _mla_layer_fields(config, rows, layer_id, occurrence)
     if isinstance(spec, MHAConfig):
-        return _mha_layer_fields(config, rows, layer_id, occurrence)
+        return mha_layer_fields(config, rows, layer_id, occurrence)
     raise TypeError(f"no ordinary cache recipe for {type(spec).__name__}")
 
 
-def _mha_layer_fields(config, rows: int, layer_id: int, occurrence: int):
+def mha_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     """One MHA layer's K/V pages, with mxfp8 scale planes when enabled."""
     spec = config.component(SoftmaxAttnConfig)
     mxfp8 = bool(config.kv_cache_mxfp8)
@@ -370,12 +387,12 @@ def _mla_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     if rows <= 0:
         raise ValueError("MLA full-attention geometry must be positive")
     if config.kv_cache_quant_method != "per_token_head":
-        latent_width = spec.kv_lora_rank + spec.qk_rope_head_dim
+        row_elements = spec.cache_row_elements(config)
         return (
             CacheFieldSpec(
                 f"layer.{layer_id}.latent_kv",
                 f"slot.{occurrence}",
-                (rows, 1, latent_width),
+                (rows, 1, row_elements),
                 scatter_stored_dtype_name(config.kv_cache_dtype),
             ),
         )
@@ -416,19 +433,19 @@ def index_k_field(config, rows: int, layer_id: int) -> CacheFieldSpec:
     """
     from tokenspeed.runtime.layers.attention.configs.dsa import (
         DSAConfig,
-        dsa_index_k_row_bytes,
         index_k_plane_dtype,
+        index_k_row_bytes,
     )
 
     spec = config.component(SoftmaxAttnConfig)
     if isinstance(spec, DSAConfig):
-        # One plane layout per index_k_format: FP8 keys plus scales as uint8
-        # bytes, or the bf16 keys unquantized (configs/dsa.py).
-        if spec.index_k_format == "fp8_scaled":
+        # One plane layout per index_k_format: FP8 or MXFP4 keys plus scales
+        # as uint8 bytes, or the bf16 keys unquantized (configs/dsa.py).
+        if spec.index_k_format in ("fp8_scaled", "mxfp4"):
             return CacheFieldSpec(
                 f"layer.{layer_id}.index_k",
                 f"layer.{layer_id}.index_k",
-                (rows, dsa_index_k_row_bytes(spec.index_head_dim)),
+                (rows, index_k_row_bytes(spec.index_head_dim, spec.index_k_format)),
                 "uint8",
             )
         return CacheFieldSpec(

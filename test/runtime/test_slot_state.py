@@ -20,7 +20,7 @@
 
 """The slot-state image: every per-slot owner exports what it must, exactly.
 
-CPU-only. Two guards per owner (``RuntimeStates``, the drafters with
+The tests use CPU tensors. Two guards per owner (``RuntimeStates``, the drafters with
 cross-round state, the Inkling ring, the DSA KPool tail, the executor's
 aggregate):
 
@@ -33,6 +33,9 @@ aggregate):
   per-slot buffer added to a constructed owner without an exporter fails
   here instead of silently breaking a restored request; an owner class this
   file does not construct is not guarded.
+
+KDA folds its request workspace into the dense checkpoint before retraction.
+``test_retraction_image_executor.py`` restores that checkpoint after slot reuse.
 """
 
 from __future__ import annotations
@@ -54,6 +57,7 @@ register_cuda_ci(est_time=20, suite="runtime-1gpu")
 from tokenspeed.runtime.execution.drafter.eagle import Eagle  # noqa: E402
 from tokenspeed.runtime.execution.drafter.mtp import Mtp  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
+from tokenspeed.runtime.execution.request_slots import RequestSlotLayout  # noqa: E402
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.execution.slot_state import (  # noqa: E402
     PREPARED_MARKER_BYTES,
@@ -92,6 +96,9 @@ from tokenspeed.runtime.sampling.backends.flashinfer_full import (  # noqa: E402
 from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
     GreedySamplingBackend,
 )
+from tokenspeed.runtime.sampling.backends.sonic import (  # noqa: E402
+    SonicSamplingBackend,
+)
 from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     TritonSamplingBackend,
 )
@@ -107,13 +114,18 @@ SAMPLING_BACKENDS = (
     FlashInferFullSamplingBackend,
     TritonSamplingBackend,
     TritonFullSamplingBackend,
+    SonicSamplingBackend,
 )
 
-# One request-pool geometry for every owner: max_bs decode rows, one sink row
-# (max_req_pool_size = max_bs + 1) and the graph-padding row past it.
-MAX_BS = 9
-MAX_REQ_POOL_SIZE = MAX_BS + 1
-POOL_ROWS = MAX_REQ_POOL_SIZE + 1  # 11: RuntimeStates, drafters, Inkling (max_bs + 2)
+# The per-slot buffers each sampling backend's rid-flip reset must write.
+SCATTERED_SLOT_STATE = {SonicSamplingBackend: ("state.temperature", "state.seeds")}
+
+# Forward buffers are smaller than the resident slot domain. Round trips below
+# restore slots above MAX_BS, as a decode server with extra receive slots does.
+MAX_BS = 4
+MAX_RESIDENT_REQUESTS = 9
+MAX_REQ_POOL_SIZE = MAX_RESIDENT_REQUESTS + 1
+POOL_ROWS = MAX_REQ_POOL_SIZE + 1
 SPEC_TOKENS = 4
 VOCAB = 32
 HIDDEN = 8
@@ -201,7 +213,7 @@ class _Leaf(AttentionBackend):
 def _inkling() -> InklingAttnBackend:
     conv_pool = InklingConvStatePool(
         num_layers=2,
-        num_slots=MAX_BS + 2,
+        num_slots=POOL_ROWS,
         conv_dim=HIDDEN,
         ring_size=5,
         dtype=torch.bfloat16,
@@ -214,7 +226,7 @@ def _kpool_pool() -> HybridGlm53FlashTokenToKVPool:
     pool = HybridGlm53FlashTokenToKVPool.__new__(HybridGlm53FlashTokenToKVPool)
     pool._kpool_tail_workspace = _KPoolTailWorkspace(
         options=None,
-        storage=torch.zeros((2, 2, MAX_BS + 2, 3, HIDDEN), dtype=torch.bfloat16),
+        storage=torch.zeros((2, 2, POOL_ROWS, 3, HIDDEN), dtype=torch.bfloat16),
         row_by_layer={0: 0, 1: 1},
     )
     return pool
@@ -232,16 +244,20 @@ def _dsa(pool, *, is_draft: bool) -> DSABackend:
 
 def _sampling_backend(cls) -> SamplingBackend:
     """A sampling backend over the test pool geometry, on the CPU."""
+    sonic = cls is SonicSamplingBackend
+    draft_probs = cls is not GreedySamplingBackend
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=cls is not GreedySamplingBackend,
+        enable_speculative_sampling=draft_probs,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=SPEC_TOKENS,
         max_req_pool_size=MAX_REQ_POOL_SIZE,
-        vocab_size=VOCAB,
+        # sonic's top-k reduction needs at least 512 columns.
+        vocab_size=512 if sonic else VOCAB,
         device="cpu",
+        enable_packed_verify=False,
     )
     # The Triton backends size a scratch buffer by the SM count.
     with patch.object(
@@ -279,7 +295,7 @@ def _randomize(rows: list[torch.Tensor]) -> None:
             row.copy_(torch.randint(1, 100, row.shape).to(row.dtype))
 
 
-RESTORED = "req-restored"
+RESTORED = 1
 
 
 def _round_trip(
@@ -299,10 +315,10 @@ def _round_trip(
     assert exporter.slot_state_bytes() % SLOT_STATE_ALIGNMENT == 0
     image = torch.full((exporter.slot_state_bytes(),), 0xEE, dtype=torch.uint8)
 
-    exporter.export_slot_state(src_slot, image, None, request_id=RESTORED)
+    exporter.export_slot_state(src_slot, image, None, admission_id=RESTORED)
     for row in source_rows:
         row.zero_()
-    exporter.import_slot_state(dst_slot, image, None, request_id=RESTORED)
+    exporter.import_slot_state(dst_slot, image, None, admission_id=RESTORED)
 
     for index, (restored, original) in enumerate(
         zip(exporter.slot_state_rows(dst_slot), expected)
@@ -383,8 +399,8 @@ def test_runtime_states_image_whether_the_candidates_are_real(candidates_real):
     assert bool(states.spec_candidates_ready[3]) is candidates_real
     states.spec_candidates_ready[7] = not candidates_real  # the new slot's past
     image = torch.empty((states.slot_state_bytes(),), dtype=torch.uint8)
-    states.export_slot_state(3, image, None, request_id="restored")
-    states.import_slot_state(7, image, None, request_id="restored")
+    states.export_slot_state(3, image, None, admission_id=1)
+    states.import_slot_state(7, image, None, admission_id=1)
     assert bool(states.spec_candidates_ready[7]) is candidates_real
     assert torch.equal(states.future_input_map[7], states.future_input_map[3])
 
@@ -417,14 +433,15 @@ def test_dsa_kpool_tail_round_trip_once_per_arena():
 
 
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS, ids=lambda cls: cls.__name__)
-def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls):
+@pytest.mark.parametrize("dst_slot", [4, 8])
+def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls, dst_slot):
     """A restored request samples as the unretracted run would: its scalars,
     penalty history, bias and coin generator land in the new slot, and the
-    next prepare_step sees no rid flip there -- so nothing is re-initialised."""
+    next prepare_step sees the same admission -- so nothing is re-initialised."""
     backend = _sampling_backend(cls)
-    victim, params = "req-victim", _sampling_params("req-victim")
+    victim, params = 1, _sampling_params("req-victim")
     params.logit_bias = {"3": 2.0, "7": -1.5}
-    src_slot, dst_slot = 4, 8
+    src_slot = 4
     # The victim's steps so far: scattered scalars (and a generator) on its
     # first step, then some accumulated history.
     backend.prepare_step([victim], [src_slot], [params], num_tokens_per_req=2)
@@ -443,10 +460,10 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls):
 
     assert backend.slot_state_bytes() % SLOT_STATE_ALIGNMENT == 0
     image = torch.full((backend.slot_state_bytes(),), 0xEE, dtype=torch.uint8)
-    backend.export_slot_state(src_slot, image, None, request_id=victim)
+    backend.export_slot_state(src_slot, image, None, admission_id=victim)
     for row in rows:
         row.zero_()
-    backend.import_slot_state(dst_slot, image, None, request_id=victim)
+    backend.import_slot_state(dst_slot, image, None, admission_id=victim)
     assert all(
         torch.equal(a, b) for a, b in zip(backend.slot_state_rows(dst_slot), expected)
     )
@@ -459,7 +476,7 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls):
     if cls is GreedySamplingBackend:
         assert backend.slot_state_bytes() == 0
         return
-    assert backend._last_rid_per_slot[dst_slot] == victim
+    assert backend._last_admission_per_slot[dst_slot] == victim
     assert all(
         torch.equal(a, b) for a, b in zip(backend.slot_state_rows(dst_slot), expected)
     )
@@ -479,7 +496,7 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls):
 
 
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS[1:], ids=lambda cls: cls.__name__)
-@pytest.mark.parametrize("previous_occupant", [None, "req-previous"])
+@pytest.mark.parametrize("previous_occupant", [None, 2])
 def test_sampling_backend_images_an_unprepared_slot_as_nobodys(cls, previous_occupant):
     """A PD decode role's request retracted between its landing and its first
     decode never went through prepare_step: the slot is either untouched or
@@ -488,28 +505,34 @@ def test_sampling_backend_images_an_unprepared_slot_as_nobodys(cls, previous_occ
     the request's first prepare_step resets it from its own SamplingParams,
     exactly as the unretracted first decode would have."""
     backend = _sampling_backend(cls)
-    victim, params = "req-victim", _sampling_params("req-victim", temperature=0.3)
+    victim, params = 1, _sampling_params("req-victim", temperature=0.3)
     src_slot, dst_slot = 4, 8
     if previous_occupant is not None:
         backend.prepare_step(
-            [previous_occupant], [src_slot], [_sampling_params(previous_occupant)]
+            [previous_occupant], [src_slot], [_sampling_params(str(previous_occupant))]
         )
     image = torch.full((backend.slot_state_bytes(),), 0xEE, dtype=torch.uint8)
-    backend.export_slot_state(src_slot, image, None, request_id=victim)
+    backend.export_slot_state(src_slot, image, None, admission_id=victim)
     assert not read_prepared_marker(image)
     assert torch.all(image[PREPARED_MARKER_BYTES:] == 0xEE), "no payload imaged"
 
     # The new slot held someone else; the restore makes it nobody's.
-    backend.prepare_step(["req-stale"], [dst_slot], [_sampling_params("req-stale")])
-    backend.import_slot_state(dst_slot, image, None, request_id=victim)
-    assert backend._last_rid_per_slot[dst_slot] is None
+    backend.prepare_step([3], [dst_slot], [_sampling_params("req-stale")])
+    backend.import_slot_state(dst_slot, image, None, admission_id=victim)
+    assert backend._last_admission_per_slot[dst_slot] is None
     with patch.object(type(backend), "_reset_slot", wraps=backend._reset_slot) as reset:
         backend.prepare_step([victim], [dst_slot], [params], num_tokens_per_req=2)
     reset.assert_called_once()
     assert reset.call_args.args[:2] == (dst_slot, params)
-    assert backend._last_rid_per_slot[dst_slot] == victim
-    assert float(backend._temperature_pool[dst_slot]) == pytest.approx(0.3)
-    assert int(backend._seed_pool[dst_slot]) == int(params.seed)
+    assert backend._last_admission_per_slot[dst_slot] == victim
+    per_slot = _per_slot_tensors(backend, {POOL_ROWS})
+    temperature, seed = (
+        per_slot[name]
+        for name in SCATTERED_SLOT_STATE.get(cls, ("_temperature_pool", "_seed_pool"))
+    )
+    # sonic keeps its temperature in bf16.
+    assert float(temperature[dst_slot]) == pytest.approx(0.3, abs=2**-8)
+    assert int(seed[dst_slot]) == int(params.seed)
     if isinstance(backend, FlashInferSamplingBackend):
         # The coin stream starts from the request's own seed: the step above
         # drew its coins from a generator seeded by the reset.
@@ -524,8 +547,8 @@ def test_sampling_backend_images_an_unprepared_slot_as_nobodys(cls, previous_occ
 def test_a_leaf_without_slot_state_images_nothing():
     leaf = _Leaf()
     assert leaf.slot_state_bytes() == 0
-    leaf.export_slot_state(0, torch.zeros(0, dtype=torch.uint8), None, request_id="r")
-    leaf.import_slot_state(0, torch.zeros(0, dtype=torch.uint8), None, request_id="r")
+    leaf.export_slot_state(0, torch.zeros(0, dtype=torch.uint8), None, admission_id=1)
+    leaf.import_slot_state(0, torch.zeros(0, dtype=torch.uint8), None, admission_id=1)
 
 
 def test_model_executor_lists_every_owner_once_and_the_layout_is_fixed():
@@ -559,7 +582,7 @@ def test_model_executor_lists_every_owner_once_and_the_layout_is_fixed():
         executor.sampling_backend,
     )
     # Slot 2 of the sampling backend must have been prepared to be imaged.
-    executor.sampling_backend.prepare_step(["r2"], [2], [_sampling_params("r2")])
+    executor.sampling_backend.prepare_step([2], [2], [_sampling_params("r2")])
 
     # The layout measures every owner once at construction and only slices
     # afterwards: no owner is asked its size again on export or import.
@@ -577,13 +600,13 @@ def test_model_executor_lists_every_owner_once_and_the_layout_is_fixed():
     with patch.object(
         RuntimeStates, "slot_state_bytes", side_effect=AssertionError("re-measured")
     ):
-        layout.export(2, image, None, request_id="r2")
+        layout.export(2, image, None, admission_id=2)
         for row in rows(2):
             row.zero_()
-        layout.import_(6, image, None, request_id="r6")
+        layout.import_(6, image, None, admission_id=2)
     assert all(torch.equal(a, b) for a, b in zip(rows(6), expected))
     with pytest.raises(ValueError, match="need"):
-        layout.export(2, image[:-SLOT_STATE_ALIGNMENT], None, request_id="r2")
+        layout.export(2, image[:-SLOT_STATE_ALIGNMENT], None, admission_id=2)
 
     class _Unpadded:
         def slot_state_bytes(self):
@@ -605,7 +628,7 @@ def _is_runtime_component(value) -> bool:
     return (
         not isinstance(value, (torch.Tensor, torch.nn.Module, SlotStateExporter))
         and hasattr(value, "__dict__")
-        and type(value).__module__.startswith("tokenspeed.")
+        and type(value).__module__.startswith(("tokenspeed.", "tokenspeed_kernel."))
     )
 
 
@@ -635,17 +658,28 @@ def _storage_ids(rows) -> set[int]:
     return {row.untyped_storage().data_ptr() for row in rows}
 
 
-def _assert_slot_state_complete(owner, *, exporter, slot_domains: set[int]) -> None:
-    """Every slot-sized tensor of ``owner`` (and its components) is exported by
-    ``exporter`` or declared by the exporter's class; the declarations are
-    required attributes, empty or not."""
+def _assert_slot_state_complete(
+    owner,
+    *,
+    exporter,
+    slot_domains: set[int],
+    workspace_slot_state: tuple[str, ...] = (),
+) -> None:
+    """Account for each slot-sized tensor on the owner and its components.
+
+    Workspace fields hold updates that have been folded into checkpoint pages
+    before a snapshot. Each such field must be allocated with a slot dimension.
+    """
     exported = _storage_ids(exporter.slot_state_rows(0))
     declared = set(type(exporter).token_derived_slot_state) | set(
         type(exporter).constant_slot_state
     )
+    per_slot = _per_slot_tensors(owner, slot_domains)
+    assert set(workspace_slot_state) <= per_slot.keys()
+    declared.update(workspace_slot_state)
     uncovered = sorted(
         name
-        for name, tensor in _per_slot_tensors(owner, slot_domains).items()
+        for name, tensor in per_slot.items()
         if tensor.untyped_storage().data_ptr() not in exported and name not in declared
     )
     assert not uncovered, (
@@ -690,6 +724,14 @@ def test_drafter_slot_state_is_complete():
     _assert_slot_state_complete(eagle, exporter=eagle, slot_domains={POOL_ROWS})
 
 
+def test_native_block_drafter_slot_state_is_complete(tmp_path):
+    from test.runtime.test_inkling2_drafter import build_native_drafter
+
+    drafter, _, _, _, _ = build_native_drafter(tmp_path, MAX_BS, "cpu", {}, 40)
+    _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
+    assert drafter.slot_state_bytes() == 0
+
+
 def test_backend_slot_state_is_complete():
     inkling = _inkling()
     _assert_slot_state_complete(inkling, exporter=inkling, slot_domains={POOL_ROWS})
@@ -698,13 +740,87 @@ def test_backend_slot_state_is_complete():
     _assert_slot_state_complete(pool, exporter=target, slot_domains={POOL_ROWS})
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs KDA GPU registration")
+def test_kda_backend_slot_state_is_complete():
+    from dataclasses import replace
+    from test.runtime.conftest import make_kimi_pool
+    from test.runtime.test_kimi_k3_kda import _backend_config
+
+    from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
+
+    config, spec = _backend_config("cpu")
+    config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
+    backend = KdaAttnBackend(
+        config, spec, enable_prefill_graph=False, kda_backend="auto"
+    )
+    backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
+    backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
+    assert backend.slot_state_rows(MAX_RESIDENT_REQUESTS) == []
+    assert backend.slot_state_bytes() == 0
+    # The retained records and their accepted counts are execution-slot
+    # workspace, folded before a retraction releases the slot: declared as
+    # such, never imaged, and one row per execution slot, not per request row.
+    retained = ("_retained_records", "_replay_length")
+    assert set(retained) <= set(backend.workspace_slot_state)
+    execution_rows = RequestSlotLayout(MAX_BS).capacity
+    assert execution_rows != POOL_ROWS
+    for name in retained:
+        assert getattr(backend, name).shape[0] == execution_rows
+    # Scan both slot domains, so a retained tensor that loses its workspace
+    # declaration is reported as unexported per-slot state.
+    _assert_slot_state_complete(
+        backend,
+        exporter=backend,
+        slot_domains={POOL_ROWS, execution_rows},
+        workspace_slot_state=backend.workspace_slot_state,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs KDA GPU registration")
+def test_kda_recycled_and_restored_slots_start_without_accepted_records():
+    """A slot that starts a new owner never replays a previous owner's records.
+
+    Records are keyed by execution slot: request-row events leave them alone,
+    and a request's first forward on an execution slot clears its count.
+    """
+    from dataclasses import replace
+    from test.runtime.conftest import make_kimi_pool
+    from test.runtime.test_kimi_k3_kda import _backend_config
+
+    from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
+
+    config, spec = _backend_config("cpu")
+    config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
+    backend = KdaAttnBackend(
+        config, spec, enable_prefill_graph=False, kda_backend="auto"
+    )
+    backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
+    backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
+    # One accepted count per execution slot, which every KDA layer shares.
+    counts = backend._replay_length
+    assert counts.shape == (RequestSlotLayout(MAX_BS).capacity, 1)
+    counts.fill_(5)
+    # Request rows 2 and 4 start serving new admissions
+    # (RuntimeStates.bind_stop_criteria), and a restore imports no KDA rows.
+    backend.reset_request_workspace(torch.tensor([2, 4]), stream=None)
+    backend.import_slot_state(
+        3, torch.empty(0, dtype=torch.uint8), None, admission_id=9
+    )
+    assert counts.flatten().tolist() == [5] * counts.shape[0]
+    # Their first forwards run on fresh execution slots 1 and 3.
+    backend.reset_execution_workspace(torch.tensor([1, 3]), stream=None)
+    for slot in range(counts.shape[0]):
+        expected = 0 if slot in (1, 3) else 5
+        assert counts[slot].item() == expected, slot
+
+
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS, ids=lambda cls: cls.__name__)
 def test_sampling_backend_slot_state_is_complete(cls):
     backend = _sampling_backend(cls)
     _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
     # The declared constant pools exist, are per-slot, and really are constant.
     per_slot = _per_slot_tensors(backend, {POOL_ROWS})
-    for name in SamplingBackend.constant_slot_state:
+    for name in cls.constant_slot_state:
         assert name in per_slot
         assert per_slot[name].abs().sum() == 0
     # Every per-slot thing the rid-flip reset writes is in the image.
@@ -712,9 +828,9 @@ def test_sampling_backend_slot_state_is_complete(cls):
         exported = _storage_ids(backend.slot_state_rows(0))
         written = []
         for name, tensor in per_slot.items():
-            if name in SamplingBackend.constant_slot_state:
+            if name in cls.constant_slot_state:
                 continue
-            if name in SamplingBackend.token_derived_slot_state:
+            if name in cls.token_derived_slot_state:
                 # Derived scratch is neither restored nor changed by admission.
                 tensor[2].fill_(197)
                 before = tensor.clone()
@@ -726,7 +842,8 @@ def test_sampling_backend_slot_state_is_complete(cls):
             if tensor[2].abs().sum() != 0:
                 written.append(name)
             assert tensor.untyped_storage().data_ptr() in exported, name
-        assert "_temperature_pool" in written and "_seed_pool" in written
+        expected = SCATTERED_SLOT_STATE.get(cls, ("_temperature_pool", "_seed_pool"))
+        assert set(expected) <= set(written), written
 
 
 def test_completeness_check_catches_an_unexported_buffer():
@@ -746,7 +863,7 @@ def test_sampling_offsets_recompute_after_restore_to_another_slot(cls):
 
     backend = _sampling_backend(cls)
     rid = "offset-restore"
-    backend.prepare_step([rid], [4], [_sampling_params(rid)], num_tokens_per_req=2)
+    backend.prepare_step([1], [4], [_sampling_params(rid)], num_tokens_per_req=2)
     frontier = torch.zeros(POOL_ROWS, dtype=torch.int32)
     frontier[4] = 130
     info = SamplingBatchInfo(
@@ -756,9 +873,9 @@ def test_sampling_offsets_recompute_after_restore_to_another_slot(cls):
     )
     assert backend._prepare_sampling_offsets(info)[4].item() == 1025
     image = torch.empty(backend.slot_state_bytes(), dtype=torch.uint8)
-    backend.export_slot_state(4, image, None, request_id=rid)
+    backend.export_slot_state(4, image, None, admission_id=1)
     backend._sampling_offsets_pool[8] = -99
-    backend.import_slot_state(8, image, None, request_id=rid)
+    backend.import_slot_state(8, image, None, admission_id=1)
     # RuntimeStates restores the accepted frontier separately. A destination's
     # stale scratch must not affect the position regenerated for the next draw.
     frontier[8] = frontier[4]
@@ -772,3 +889,165 @@ def test_sampling_offsets_recompute_after_restore_to_another_slot(cls):
     frontier[8] = 1025
     restored.extend_lengths = None
     assert backend._prepare_sampling_offsets(restored)[8].item() == 1026
+
+
+@pytest.mark.parametrize("cls", SAMPLING_BACKENDS[1:], ids=lambda cls: cls.__name__)
+def test_new_admission_replaces_sampling_parameters_and_history(cls):
+    backend = _sampling_backend(cls)
+    old = _sampling_params("reused", seed=17, logit_bias={"3": 4.0})
+    backend.prepare_step([41], [4], [old], num_tokens_per_req=2)
+    for row in backend.slot_state_rows(4):
+        if row.ndim == 1 and row.dtype == torch.int32:
+            row.fill_(7)
+    current = _sampling_params(
+        "reused",
+        seed=123,
+        temperature=0.0,
+        min_p=0.0,
+        frequency_penalty=0.0,
+        presence_penalty=0.0,
+        repetition_penalty=1.0,
+    )
+    backend.prepare_step([42], [4], [current], num_tokens_per_req=2)
+    fresh = _sampling_backend(cls)
+    fresh.prepare_step([42], [4], [current], num_tokens_per_req=2)
+    for actual, expected in zip(
+        backend.slot_state_rows(4), fresh.slot_state_rows(4), strict=True
+    ):
+        assert torch.equal(actual, expected)
+    if isinstance(backend, FlashInferSamplingBackend):
+        assert torch.equal(
+            backend._cpu_generator_per_slot[4].get_state(),
+            fresh._cpu_generator_per_slot[4].get_state(),
+        )
+
+
+@pytest.mark.parametrize("cls", SAMPLING_BACKENDS[1:], ids=lambda cls: cls.__name__)
+@pytest.mark.parametrize("destination", [4, 8])
+def test_snapshot_before_new_admissions_first_prepare_omits_previous_payload(
+    cls, destination
+):
+    backend = _sampling_backend(cls)
+    backend.prepare_step([41], [4], [_sampling_params("reused", seed=17)])
+    image = torch.full((backend.slot_state_bytes(),), 0xEE, dtype=torch.uint8)
+    backend.export_slot_state(4, image, None, admission_id=42)
+    assert not read_prepared_marker(image)
+    assert torch.all(image[PREPARED_MARKER_BYTES:] == 0xEE)
+    backend.import_slot_state(destination, image, None, admission_id=42)
+    current = _sampling_params("reused", seed=123, temperature=0.3)
+    backend.prepare_step([42], [destination], [current])
+    fresh = _sampling_backend(cls)
+    fresh.prepare_step([42], [destination], [current])
+    for actual, expected in zip(
+        backend.slot_state_rows(destination),
+        fresh.slot_state_rows(destination),
+        strict=True,
+    ):
+        assert torch.equal(actual, expected)
+    if isinstance(backend, FlashInferSamplingBackend):
+        assert torch.equal(
+            backend._cpu_generator_per_slot[destination].get_state(),
+            fresh._cpu_generator_per_slot[destination].get_state(),
+        )
+
+
+def _v41_confidence_drafter(monkeypatch):
+    from test.runtime.test_deepseek_v41_dspark import _draft_config
+    from test.runtime.test_deepseek_v41_model import _loader_model, _mapping, _quant
+
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+    from tokenspeed.runtime.models.deepseek_v41_dspark import (
+        DeepseekV41ForCausalLMDSpark,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    config = _draft_config()
+    _loader_model(monkeypatch, config, 0, "cpu")
+    mapping = _mapping(0, 4, 4)
+    model = DeepseekV41ForCausalLMDSpark(
+        SimpleNamespace(text_config=config), mapping, _quant()
+    )
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    states = RuntimeStates(
+        MAX_REQ_POOL_SIZE, config.vocab_size, config.vocab_size, 6, device="cpu"
+    )
+    return DeepseekV41DSpark(
+        spec_num_tokens=6,
+        spec_num_steps=5,
+        draft_model_runner=SimpleNamespace(model=model, mapping=mapping, device="cpu"),
+        attn_backend=None,
+        token_to_kv_pool=None,
+        runtime_states=states,
+        input_buffers=_input_buffers(),
+        vocab_size=config.vocab_size,
+    )
+
+
+def test_v41_confidence_slot_state_is_complete(monkeypatch):
+    drafter = _v41_confidence_drafter(monkeypatch)
+    _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
+
+
+def _dflash2_domino_drafter(monkeypatch):
+    """A Domino drafter built by its own constructor over a stand-in for the
+    DFlash base it extends."""
+    from test.runtime.test_dflash2_domino import _build_draft, _v2_config
+
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+
+    draft = _build_draft(_v2_config())
+    draft.mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=1))
+    draft.set_block_size = lambda block_size: None
+
+    def base_init(self, *, spec_num_tokens, runtime_states, input_buffers, **_):
+        self.spec_num_tokens = self.verify_width = spec_num_tokens
+        self.draft_query_width = spec_num_tokens
+        self.model, self.device = draft, torch.device("cpu")
+        self.runtime_states, self.input_buffers = runtime_states, input_buffers
+
+    monkeypatch.setattr(DFlash, "__init__", base_init)
+    return DFlash2Domino(
+        spec_num_tokens=SPEC_TOKENS,
+        spec_num_steps=SPEC_TOKENS - 1,
+        runtime_states=_runtime_states(draft_probs=False, trees=False, history=False),
+        input_buffers=_input_buffers(),
+    )
+
+
+def test_dflash2_domino_slot_state_is_complete(monkeypatch):
+    drafter = _dflash2_domino_drafter(monkeypatch)
+    _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
+
+
+def _gdn_pending():
+    from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
+        GdnPendingState,
+    )
+
+    return GdnPendingState(
+        torch.empty(2, MAX_BS * 4, 128 + 2 * 128 + 4, dtype=torch.bfloat16),
+        torch.zeros(2, 2, 2),
+        slot_count=POOL_ROWS,
+        geometry=(1, 2, 128, 128),
+        state_addresses=torch.zeros(2, dtype=torch.uint64),
+        state_row_strides=torch.full((2,), 2 * 128 * 128, dtype=torch.int64),
+        rows_aligned=True,
+        group_indices=torch.zeros(2, dtype=torch.int64),
+    )
+
+
+def test_gdn_pending_metadata_is_complete_and_snapshots_require_materialization():
+    owner = _gdn_pending()
+    _assert_slot_state_complete(owner, exporter=owner, slot_domains={POOL_ROWS})
+    owner.records[3] = torch.tensor([7, -1, 100, -1])
+    layout = SlotStateLayout([owner])
+    image = torch.empty(layout.nbytes, dtype=torch.uint8)
+    layout.export(3, image, None, admission_id=1)
+    layout.import_(6, image, None, admission_id=1)
+    assert torch.equal(owner.records[3], owner.records[6])
+    owner.records[3, 1] = 0
+    with pytest.raises(RuntimeError, match="must be materialized"):
+        layout.export(3, image, None, admission_id=1)

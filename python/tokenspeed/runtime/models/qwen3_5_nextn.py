@@ -41,9 +41,13 @@ from tokenspeed.runtime.layers.moe import (
     build_moe_checkpoint_loader,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
-from tokenspeed.runtime.layers.quantization.utils import should_exclude_quant_module
+from tokenspeed.runtime.layers.quantization.utils import (
+    should_exclude_quant_module,
+    should_ignore_quant_layer,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.models.base.causal_lm import tied_lm_head_logits_processor
 from tokenspeed.runtime.models.qwen3_5 import (
     Qwen3_5AttentionDecoderLayer,
     Qwen3_5ForCausalLM,
@@ -60,6 +64,17 @@ def _resolve_mtp_quant_config(
     # target model is NVFP4. Honor that checkpoint contract during construction.
     if quant_config is not None and should_exclude_quant_module(
         "mtp.layers.0", quant_config.exclude_modules
+    ):
+        return None
+    # AMD Quark lists the MTP layer's excluded linears in ignored_layers.
+    if quant_config is not None and all(
+        should_ignore_quant_layer(f"mtp.layers.0.{module}", quant_config.ignored_layers)
+        for module in (
+            "self_attn.qkv_proj",
+            "self_attn.o_proj",
+            "mlp.gate_up_proj",
+            "mlp.down_proj",
+        )
     ):
         return None
     return quant_config
@@ -102,6 +117,20 @@ class Qwen3_5DraftAttentionDecoderLayer(Qwen3_5AttentionDecoderLayer):
             return residual
         return residual.index_select(0, ctx.gather_ids)
 
+    def write_kv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        slots: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> None:
+        """The layer up to its attention prologue: write each row's K/V to ``slots``."""
+        # The layer's input norm as forward_layer opens it without a residual.
+        hidden_states, _ = self.comm_manager.input_reduce_norm(hidden_states, None)
+        hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
+        q, k, v, _ = self._project_qkv(hidden_states)
+        self.attn.write_kv_at(q, k, v, positions, slots, ctx)
+
 
 class Qwen3_5DraftForCausalLM(Qwen3_5ForCausalLM):
     """Causal LM with the draft-variant attention layer injected.
@@ -126,7 +155,13 @@ class Qwen3_5DraftForCausalLM(Qwen3_5ForCausalLM):
                 f"(got {config.num_hidden_layers}); the draft row narrowing "
                 "happens once, at the single layer's attention."
             )
-        super().__init__(config, mapping, quant_config=quant_config, prefix=prefix)
+        super().__init__(
+            config,
+            mapping,
+            quant_config=quant_config,
+            prefix=prefix,
+            enable_fp8_attn_proj=False,
+        )
 
 
 class Qwen3_5ForConditionalGenerationNextN(nn.Module):
@@ -185,17 +220,23 @@ class Qwen3_5ForConditionalGenerationNextN(nn.Module):
                     prefix=add_prefix("lm_head", prefix),
                 )
 
-        # The shared target head follows mapping.lm_head. Under attention DP
-        # its replicated vocabulary can differ from the attention TP layout.
-        self.logits_processor = LogitsProcessor(
-            config,
-            skip_all_gather=self.mapping.attn.has_dp,
-            tp_rank=self.mapping.lm_head.tp_rank,
-            tp_size=self.mapping.lm_head.tp_size,
-            tp_group=self.mapping.lm_head.tp_group,
-            do_argmax=True,
-            dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
-        )
+        if config.tie_word_embeddings:
+            self.logits_processor = tied_lm_head_logits_processor(
+                LogitsProcessor, config, self.mapping, do_argmax=True
+            )
+        else:
+            # The shared target head follows mapping.lm_head. Under attention DP
+            # its replicated vocabulary can differ from the attention TP layout.
+            self.logits_processor = LogitsProcessor(
+                config,
+                skip_all_gather=self.mapping.attn.has_dp,
+                tp_rank=self.mapping.lm_head.tp_rank,
+                tp_size=self.mapping.lm_head.tp_size,
+                tp_group=self.mapping.lm_head.tp_group,
+                do_argmax=True,
+                attn_tp_size=self.mapping.attn.tp_size,
+                dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
+            )
 
     def get_hot_token_id(self):
         return None
@@ -263,10 +304,34 @@ class Qwen3_5ForConditionalGenerationNextN(nn.Module):
                 input_embeds=hidden_states,
             )
 
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, logits_metadata
-        )
+            # Keep the narrowed draft row counts active through the head exchange.
+            logits_metadata = LogitsMetadata.from_forward_context(ctx)
+            return self.logits_processor(
+                input_ids, hidden_states, self.lm_head, logits_metadata
+            )
+
+    def begin_split_round(
+        self, ctx: ForwardContext, rows: int
+    ) -> tuple[torch.Tensor, ...]:
+        """Start a split round: each of ``rows`` rows' draft K/V slot."""
+        attn = self.model.layers[0].attn
+        return (ctx.attn_backend.padded_write_locations(attn, ctx.forward_mode, rows),)
+
+    @torch.no_grad()
+    def write_draft_kv(
+        self,
+        ctx: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        captured_hidden_states: torch.Tensor,
+        locations: tuple[torch.Tensor, ...],
+    ) -> None:
+        """Step 0 over every row up to its prologue: write each row's draft K/V."""
+        (slots,) = locations
+        input_embeds = self.pre_fc_norm_embedding(self.model.embed_tokens(input_ids))
+        hidden_states = self.pre_fc_norm_hidden(captured_hidden_states)
+        hidden_states = self.fc(torch.cat([input_embeds, hidden_states], dim=-1))
+        self.model.layers[0].write_kv(positions, hidden_states, slots, ctx)
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         """Shard preselection for ``load_weights`` (see DefaultModelLoader).

@@ -30,9 +30,9 @@ from tokenspeed_kernel.ops.communication import (
 )
 from tokenspeed_kernel.ops.communication import (
     allreduce_sandwich_rmsnorm,
-)
-from tokenspeed_kernel.ops.communication.trtllm import (
-    allgather_dual_rmsnorm,
+    moe_combine_allreduce_residual_rmsnorm,
+    quantized_allreduce_residual_rmsnorm,
+    quantized_moe_combine_allreduce_residual_rmsnorm,
 )
 from tokenspeed_kernel.ops.communication.trtllm import (
     allreduce_residual_rmsnorm as trtllm_allreduce_residual_rmsnorm,
@@ -49,7 +49,11 @@ from tokenspeed_kernel.ops.layernorm import (
 from tokenspeed_kernel.ops.layernorm.triton import rmsnorm as triton_rmsnorm
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.distributed.comm_ops import all_reduce
+from tokenspeed.runtime.distributed.comm_ops import (
+    QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+    all_reduce,
+    quantized_allreduce_selected,
+)
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
@@ -101,6 +105,18 @@ logger = get_colorful_logger(__name__)
 
 def _get_process_group(group: tuple[int, ...]):
     return pg_manager.get_device_process_group(group)
+
+
+def _group_fp8_buffers(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """E4M3 codes and FP32 per-128-column scales for ``rows [T, H]``."""
+    return (
+        torch.empty(rows.shape, dtype=torch.float8_e4m3fn, device=rows.device),
+        torch.empty(
+            (rows.shape[0], rows.shape[1] // 128),
+            dtype=torch.float32,
+            device=rows.device,
+        ),
+    )
 
 
 class LayerNorm(nn.Module):
@@ -181,6 +197,20 @@ class RMSNorm(torch.nn.Module):
 
         if residual is not None:
 
+            if len(group) > 1 and quantized_allreduce_selected(x.shape[0]):
+                if (
+                    fuse_block_quant_fp8
+                    or residual_reduce_scattered
+                    or max_sm_to_use is not None
+                    or trigger_completion_at_end
+                    or has_partial_norm_out
+                ):
+                    raise ValueError(
+                        "the quantized fused all-reduce has no block-FP8 output, "
+                        "scattered residual, SM limit, completion trigger or "
+                        "partial norm output"
+                    )
+                return (*self._quantized_allreduce_fusion(group, x, residual), None)
             if len(group) > 1:
                 fused_result = _allreduce_residual_rmsnorm(
                     input_tensor=x,
@@ -203,6 +233,189 @@ class RMSNorm(torch.nn.Module):
         if isinstance(result, tuple):
             return result[0], result[1], None
         return result, None, None
+
+    def forward_with_allreduce_fusion_group_fp8(
+        self,
+        rank: int,
+        group: tuple[int, ...],
+        x: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """``forward_with_allreduce_fusion`` whose fused kernel also writes the
+        normalized rows quantized per 128 columns for a block-FP8 projection:
+        E4M3 codes and FP32 scales, the token-group quantizer's reciprocal
+        form (``GroupFp8Rows``). AMD only.
+
+        Returns ``(normed, residual_out, (codes, scales))``, or
+        ``(normed, residual_out, None)`` where no fused kernel serves the
+        call; the projection then quantizes the BF16 rows itself.
+        """
+        if self.kernel is not rmsnorm:
+            raise ValueError("A selected RMSNorm kernel cannot use all-reduce fusion")
+        if not _is_amd:
+            raise ValueError("fused group-FP8 norm outputs are implemented on AMD")
+        if len(group) > 1 and quantized_allreduce_selected(x.shape[0]):
+            codes, scales = _group_fp8_buffers(x)
+            normed, residual_out = self._quantized_allreduce_fusion(
+                group, x, residual, codes, scales
+            )
+            return normed, residual_out, (codes, scales)
+        if len(group) > 1:
+            codes, scales = _group_fp8_buffers(x)
+            fused_result = _allreduce_residual_rmsnorm(
+                input_tensor=x,
+                residual=residual,
+                weight=self.weight,
+                rank=rank,
+                group=_get_process_group(group),
+                eps=self.variance_epsilon,
+                max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
+                fp8_out=codes,
+                fp8_scales_out=scales,
+            )
+            if fused_result[0] is not None:
+                return fused_result[0], fused_result[1], (codes, scales)
+        normed, residual_out = self.forward(x, residual)
+        return normed, residual_out, None
+
+    def _quantized_allreduce_fusion(
+        self,
+        group: tuple[int, ...],
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused all-reduce + residual + RMSNorm of rows that
+        ``quantized_allreduce_selected`` gives to the quantized payloads,
+        with the optional per-128-column FP8 norm output."""
+        return quantized_allreduce_residual_rmsnorm(
+            x,
+            residual,
+            self.weight,
+            _get_process_group(group),
+            self.variance_epsilon,
+            quantization=global_server_args_dict["allreduce_quantization"],
+            group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+            fp8_out=fp8_out,
+            fp8_scales_out=fp8_scales_out,
+        )
+
+    def _quantized_moe_combine_allreduce_fusion(
+        self,
+        group: tuple[int, ...],
+        route_outputs: torch.Tensor,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        residual: torch.Tensor,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_quantized_allreduce_fusion`` on the finalize of a MoE layer's
+        deferred routes, which the quantized kernel computes as it reads the
+        partial (bitwise the separate finalize, one launch less)."""
+        return quantized_moe_combine_allreduce_residual_rmsnorm(
+            route_outputs,
+            route_weights,
+            shared_outputs,
+            residual,
+            self.weight,
+            _get_process_group(group),
+            self.variance_epsilon,
+            quantization=global_server_args_dict["allreduce_quantization"],
+            group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+            fp8_out=fp8_out,
+            fp8_scales_out=fp8_scales_out,
+        )
+
+    def forward_with_moe_combine_allreduce_fusion_group_fp8(
+        self,
+        rank: int,
+        group: tuple[int, ...],
+        route_outputs: torch.Tensor,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None:
+        """``forward_with_moe_combine_allreduce_fusion`` that also returns the
+        normalized rows quantized per 128 columns, as
+        ``forward_with_allreduce_fusion_group_fp8`` does. Returns None when no
+        such kernel serves the group. AMD only."""
+        if self.kernel is not rmsnorm:
+            raise ValueError("A selected RMSNorm kernel cannot use all-reduce fusion")
+        if not _is_amd:
+            raise ValueError("fused group-FP8 norm outputs are implemented on AMD")
+        if len(group) <= 1:
+            return None
+        codes, scales = _group_fp8_buffers(residual)
+        if quantized_allreduce_selected(residual.shape[0]):
+            normed, residual_out = self._quantized_moe_combine_allreduce_fusion(
+                group,
+                route_outputs,
+                route_weights,
+                shared_outputs,
+                residual,
+                codes,
+                scales,
+            )
+            return normed, residual_out, (codes, scales)
+        fused = moe_combine_allreduce_residual_rmsnorm(
+            route_outputs,
+            route_weights,
+            shared_outputs,
+            residual,
+            self.weight,
+            rank,
+            _get_process_group(group),
+            self.variance_epsilon,
+            global_server_args_dict["comm_fusion_max_num_tokens"],
+            fp8_out=codes,
+            fp8_scales_out=scales,
+        )
+        if fused is None:
+            return None
+        return fused[0], fused[1], (codes, scales)
+
+    def forward_with_moe_combine_allreduce_fusion(
+        self,
+        rank: int,
+        group: tuple[int, ...],
+        route_outputs: torch.Tensor,
+        route_weights: torch.Tensor,
+        shared_outputs: torch.Tensor | None,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``forward_with_allreduce_fusion`` on the finalize of a MoE layer's
+        deferred routes (``MoELayer`` token-order routes whose finalize is the
+        slot-order sum, and the optional shared-expert rows of the routed
+        launch; see ``DeferredMoECombine``).
+
+        One kernel finalizes this rank's routes, all-reduces them and adds
+        the residual before the norm; rows that ``quantized_allreduce_selected``
+        gives to the quantized payloads take the quantized kernel's MoE
+        combine. Returns ``(normed, residual_out)``, or None when no such
+        kernel serves the group: the caller then finalizes and calls
+        ``forward_with_allreduce_fusion``.
+        """
+        if self.kernel is not rmsnorm:
+            raise ValueError("A selected RMSNorm kernel cannot use all-reduce fusion")
+        if len(group) <= 1:
+            return None
+        if quantized_allreduce_selected(residual.shape[0]):
+            return self._quantized_moe_combine_allreduce_fusion(
+                group, route_outputs, route_weights, shared_outputs, residual
+            )
+        return moe_combine_allreduce_residual_rmsnorm(
+            route_outputs,
+            route_weights,
+            shared_outputs,
+            residual,
+            self.weight,
+            rank,
+            _get_process_group(group),
+            self.variance_epsilon,
+            global_server_args_dict["comm_fusion_max_num_tokens"],
+        )
 
     def forward_with_reducescatter_fusion(
         self,
@@ -486,6 +699,7 @@ class FusedRMSNorm(nn.Module):
         input_kv_a: torch.Tensor,
         output_q_a: torch.Tensor | None = None,
         output_kv_a: torch.Tensor | None = None,
+        group_fp8_out_q_a: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Normalize two tensors in parallel using fused computation.
@@ -493,10 +707,15 @@ class FusedRMSNorm(nn.Module):
         Args:
             input_q_a: Q tensor to normalize
             input_kv_a: KV tensor to normalize
+            group_fp8_out_q_a: Optional E4M3 codes and FP32 scales the
+                normalized Q rows are also written to, quantized per 128
+                columns (``GroupFp8Rows``); AMD only.
 
         Returns:
             Tuple of (normalized_q_a, normalized_kv_a)
         """
+        if group_fp8_out_q_a is not None and not _is_amd:
+            raise ValueError("group_fp8_out_q_a is implemented on AMD only")
         if _platform.is_npu:
             # Ascend uses the registered RMSNorm leaves. Preserve the dual
             # norm contract: omitted outputs overwrite their input buffers.
@@ -515,6 +734,7 @@ class FusedRMSNorm(nn.Module):
                 weight2=self.weight_kv_a,
                 output2=output_kv_a if output_kv_a is not None else input_kv_a,
                 eps=self.q_a_norm.variance_epsilon,
+                group_fp8_out1=group_fp8_out_q_a,
             )
         else:
             rmsnorm_fused_parallel(
@@ -527,67 +747,6 @@ class FusedRMSNorm(nn.Module):
                 eps=self.q_a_norm.variance_epsilon,
             )
         return input_q_a, input_kv_a
-
-    def forward_with_allgather_fusion(
-        self,
-        rank: int,
-        group: tuple[int, ...],
-        qkv: torch.Tensor,
-        total_num_tokens: int,
-        fuse_block_quant_fp8: bool = False,
-        trigger_completion_at_end: bool = False,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ]:
-        """
-        Forward method with allgather fusion, performing allgather + dual RMSNorm + optional FP8 block quantization.
-
-        This method fuses allgather communication with dual RMSNorm computation
-        and optional FP8 block-wise quantization in a single kernel launch.
-
-        Args:
-            qkv: Input tensor to allgather, shape [num_token_current_rank, q_lora_rank + kv_lora_rank + qk_rope_head_dim]
-            fuse_block_quant_fp8: Whether to perform FP8 block-wise quantization on the first norm output
-            trigger_completion_at_end: Whether to trigger completion event at the end of kernel
-
-        Returns:
-            Tuple of (allgather_out, quant_out, k_nope, block_scale):
-                - allgather_out: Gathered tensor, shape [num_token_all_group, hidden_dim]
-                - quant_out: FP8 quantized first norm output (q_contiguous), None if fuse_block_quant_fp8=False
-                - k_nope: Second norm output
-                - block_scale: Quantization scales, None if fuse_block_quant_fp8=False
-        """
-
-        if len(group) > 1:
-            fused_result = allgather_dual_rmsnorm(
-                qkv=qkv,
-                total_num_tokens=total_num_tokens,
-                rank=rank,
-                group=_get_process_group(group),
-                weight_q_a=self.weight_q_a,
-                weight_kv_a=self.weight_kv_a,
-                eps_q=self.q_a_norm.variance_epsilon,
-                eps_kv=self.kv_a_norm.variance_epsilon,
-                max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
-                block_quant_fp8=fuse_block_quant_fp8,
-                trigger_completion_at_end=trigger_completion_at_end,
-                fp32_acc=False,
-            )
-            if fused_result[0] is not None:
-                return fused_result
-
-        q_lora_rank = self.weight_q_a.shape[0]
-        kv_lora_rank = self.weight_kv_a.shape[0]
-        q = qkv[..., :q_lora_rank]
-        k_nope = qkv[..., q_lora_rank : q_lora_rank + kv_lora_rank]
-        q_contiguous = torch.empty_like(q)
-        if q.shape[0] > 0:
-            self.forward(input_q_a=q, input_kv_a=k_nope, output_q_a=q_contiguous)
-
-        return qkv, q_contiguous, k_nope, None
 
 
 def _check_plain_gamma(*norms: RMSNorm) -> None:
@@ -664,14 +823,13 @@ def _sandwich_fusion_applies(
     group: tuple[int, ...],
 ) -> bool:
     """Whether to try the fused launch: ``--enable-allreduce-fusion``, a
-    group of two or more ranks, ``1 <= T <= --comm-fusion-max-num-tokens``,
-    BF16 tensors and weights and one epsilon for both norms (the fused
-    kernel's contract)."""
+    group of two or more ranks, at least one token, BF16 tensors and weights
+    and one epsilon for both norms (the fused kernel's contract)."""
     return (
         global_server_args_dict.get("enable_allreduce_fusion", False)
         and len(group) > 1
         and post_norm.variance_epsilon == norm.variance_epsilon
-        and 1 <= x.shape[0] <= global_server_args_dict["comm_fusion_max_num_tokens"]
+        and x.shape[0] >= 1
         and all(
             t.dtype == torch.bfloat16
             for t in (x, residual, post_norm.weight, norm.weight)
@@ -695,9 +853,9 @@ def sandwich_rmsnorm_with_allreduce(
 
     The helper a model calls where a tensor-parallel sublayer output meets
     its own output norm, the residual add and the next pre-norm. Under
-    ``--enable-allreduce-fusion`` a call of at most
-    ``--comm-fusion-max-num-tokens`` rows runs as one MNNVL launch when the
-    group's workspace serves it (``allreduce_sandwich_rmsnorm``); every other
+    ``--enable-allreduce-fusion`` a call runs as one MNNVL launch per slice of
+    rows the group's workspace holds when that workspace serves it
+    (``allreduce_sandwich_rmsnorm``); every other
     call all-reduces ``x`` through the runtime backend and runs
     :func:`sandwich_rmsnorm`. The two paths perform the same operations with
     the same BF16 rounding points. The fused launch sums the partials as the

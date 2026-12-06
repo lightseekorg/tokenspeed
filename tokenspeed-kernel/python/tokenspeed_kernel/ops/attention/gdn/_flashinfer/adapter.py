@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 
 import torch
 from flashinfer.gdn_decode import (
@@ -33,6 +34,13 @@ from flashinfer.gdn_kernels.gdn_decode_mtp import (
     get_vec_size_mtp,
 )
 from flashinfer.gdn_prefill import chunk_gated_delta_rule as _original_prefill
+
+
+def prefill_supports_state_pages() -> bool:
+    """Whether the native prefill API accepts separate read and write indices."""
+    return {"state_indices", "output_state", "output_state_indices"} <= set(
+        inspect.signature(_original_prefill).parameters
+    )
 
 
 def is_rubin_prefill_available() -> bool:
@@ -83,7 +91,7 @@ def gated_delta_rule_mtp(
             cache, ``[>=B, >=T, HV, V, K]``. Every live step is overwritten.
         ssm_state_indices: Optional int32 ``[B, T]`` per-token pool write rows;
             mutually exclusive with the intermediate cache and requires
-            state updates, T >= 2 and a contiguous pool (verify scratch).
+            state updates and T >= 2. The pool may have padded page strides.
         disable_state_update: Suppress pool writes. Otherwise the final state
             overwrites the read row unless per-token destinations are supplied.
         use_qk_l2norm: Normalize q/k inside the kernel.

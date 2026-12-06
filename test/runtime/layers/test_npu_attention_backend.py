@@ -80,7 +80,6 @@ def test_npu_reuses_standard_mha_backend():
 
 
 def test_npu_allreduce_rmsnorm_uses_device_process_group(monkeypatch):
-    norm = RMSNorm(4)
     x = torch.ones(1, 4)
     residual = torch.zeros_like(x)
     process_group = object()
@@ -108,6 +107,8 @@ def test_npu_allreduce_rmsnorm_uses_device_process_group(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     monkeypatch.setattr(layernorm_module, "rmsnorm", reference_rmsnorm)
+    # RMSNorm binds its kernel when it is constructed.
+    norm = RMSNorm(4)
 
     output, output_residual, aux = norm.forward_with_allreduce_fusion(
         rank=0,
@@ -159,7 +160,9 @@ def test_cache_batch_metadata_accepts_npu_tables():
         group_packing={"full_attention": 1},
     )
     forward_op = SimpleNamespace(
-        block_tables_arrays=lambda: {"full_attention": np.array([[1]], dtype=np.int32)},
+        block_table_windows=lambda: {
+            "full_attention": (np.array([[1]], dtype=np.int32), 1)
+        },
         block_table_spans=lambda: {
             "full_attention": np.array([[0, 1]], dtype=np.int32)
         },

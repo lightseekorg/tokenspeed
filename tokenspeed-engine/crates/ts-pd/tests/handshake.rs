@@ -22,9 +22,10 @@
 //! through the bootstrap server, and the KV crosses over RDMA.
 //!
 //! Needs an RDMA device and `TS_MOONCAKE_LIBRARY` naming
-//! `libtokenspeed_transfer_engine.so`; without the variable the tests return
-//! at once. Each side's arena is one 4 KiB buffer holding a one-group cache
-//! of two fields in two planes; the tests stand in for the forward thread,
+//! `libtokenspeed_transfer_engine.so`; without the variable most tests return
+//! at once. The basic landing case also runs with the CPU transfer fixture.
+//! Each side's arena is one 4 KiB buffer holding a one-group cache of two
+//! fields in two planes; the tests stand in for the forward thread,
 //! staging the plans' remote streams and handing them over.
 
 use bytes::Bytes;
@@ -35,6 +36,8 @@ use std::{
 };
 use ts_pd::{BootstrapInfo, PdEvent, RemotePrefill, StatusMessage, TransferPeer, TransferPoll};
 
+#[path = "../src/tests_support.rs"]
+mod native;
 mod support;
 use support::*;
 
@@ -44,10 +47,9 @@ fn library() -> Option<PathBuf> {
 
 #[test]
 fn a_request_bootstraps_transfers_and_lands() {
-    let Some(library) = library() else {
-        eprintln!("TS_MOONCAKE_LIBRARY is not set; skipping");
-        return;
-    };
+    let library = library();
+    let fixture = library.is_none().then(native::NativeLibrary::new);
+    let library = library.unwrap_or_else(|| fixture.as_ref().unwrap().path().to_owned());
     let source = pattern();
     let destination = vec![0u8; BYTES];
     let mut pair = pair(library, &source, &destination, Duration::from_secs(60));
@@ -69,21 +71,44 @@ fn a_request_bootstraps_transfers_and_lands() {
         PdEvent::Bootstrapped(rid.to_owned())
     );
     // The prompt's last chunk commits, then its remote decode runs.
-    pair.prefill.record_usage(rid, 128, Some(-0.5));
+    let mut topk_row: Vec<u8> = [
+        777,
+        (-1.0_f32).to_bits() as i32,
+        777,
+        (-0.5_f32).to_bits() as i32,
+    ]
+    .into_iter()
+    .flat_map(i32::to_le_bytes)
+    .collect();
+    let expected_topk_row = topk_row.clone();
+    pair.prefill
+        .record_usage(rid, 128, Some(-0.5), Some(&topk_row));
+    // Prefill owns the bootstrap row after the caller reuses its output buffer.
+    topk_row.fill(0);
     pair.send(rid, 777, vec![1, 2, 3]).unwrap();
     assert_eq!(
         next_event(&mut pair.prefill, &mut mesh, &group),
         PdEvent::Succeeded(rid.to_owned())
     );
+    let before = (std::time::SystemTime::now(), Instant::now());
+    let event = next_event(&mut pair.decode, &mut mesh, &group);
+    let PdEvent::RemotePrefillDone(done) = &event else {
+        panic!("expected landed KV")
+    };
+    let kv_ready_at = done.kv_ready_at;
+    assert!(kv_ready_at.0 >= before.0 && kv_ready_at.0 <= std::time::SystemTime::now());
+    assert!(kv_ready_at.1 >= before.1 && kv_ready_at.1 <= Instant::now());
     assert_eq!(
-        next_event(&mut pair.decode, &mut mesh, &group),
+        event,
         PdEvent::RemotePrefillDone(RemotePrefill {
             rid: rid.to_owned(),
             bootstrap_token: 777,
             cached_tokens: 128,
             bootstrap_logprob: Some(-0.5),
+            bootstrap_topk_row: Some(expected_topk_row),
             spec_candidate_ids: Some(vec![1, 2, 3]),
             request_pool_index: 3,
+            kv_ready_at,
         })
     );
     assert!(landed(&destination, &source));
@@ -174,7 +199,7 @@ fn layerwise_chunks_follow_the_producer_steps() {
     // The room reports done only once its remote decode brings the payload.
     thread::sleep(Duration::from_millis(50));
     assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
-    pair.prefill.record_usage(rid, 0, None);
+    pair.prefill.record_usage(rid, 0, None, None);
     pair.send(rid, 99, Vec::new()).unwrap();
     assert_eq!(
         next_event(&mut pair.prefill, &mut mesh, &group),
@@ -216,18 +241,59 @@ fn a_refused_preallocation_fails_both_sides() {
             Bytes::from_static(manifest),
         ],
     );
-    assert_eq!(
-        next_event(&mut pair.prefill, &mut mesh, &group),
-        PdEvent::Failed(rid.to_owned())
-    );
-    assert_eq!(
-        next_event(&mut pair.decode, &mut mesh, &group),
-        PdEvent::Failed(rid.to_owned())
-    );
+    expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
+    expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
     // A late remote decode of the failed room sends nothing.
     pair.send(rid, 5, Vec::new()).unwrap();
     thread::sleep(Duration::from_millis(50));
     assert!(destination.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn failure_retires_queued_layerwise_reads_before_releasing_the_room() {
+    let Some(library) = library() else {
+        eprintln!("TS_MOONCAKE_LIBRARY is not set; skipping");
+        return;
+    };
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let steps = Box::new(std::sync::atomic::AtomicI64::new(0));
+    let mut pair = pair_with(
+        library,
+        &source,
+        &destination,
+        Duration::from_secs(60),
+        Some(steps.as_ptr() as usize),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "cancel-queued";
+    pair.prefill.register(rid, &pair.bootstrap).unwrap();
+    pair.decode.register(rid, &pair.bootstrap).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.to_owned())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.to_owned())
+    );
+    for _ in 0..64 {
+        pair.prefill_outbox
+            .arm_layerwise(&prompt_forward(rid))
+            .unwrap();
+    }
+    // The first job waits for its producer; the rest are still queued.
+    pair.prefill.abort_room(rid, pair.bootstrap.room);
+    expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
+    assert!(!pair.prefill.has_in_flight());
+    steps.store(1000, std::sync::atomic::Ordering::Release);
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        destination.iter().all(|&byte| byte == 0),
+        "retired work must never resume reads after the producer advances"
+    );
+    assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
 }
 
 #[test]
@@ -242,10 +308,7 @@ fn a_room_no_decode_rank_reaches_times_out() {
     let (mut mesh, group) = single_rank();
 
     pair.prefill.register("lonely", &pair.bootstrap).unwrap();
-    assert_eq!(
-        next_event(&mut pair.prefill, &mut mesh, &group),
-        PdEvent::Failed("lonely".to_owned())
-    );
+    expect_cancelled(&mut pair.prefill, "lonely", &mut mesh, &group);
     // A room still bootstrapping has no destinations to send to: a remote
     // decode of it breaks an invariant.
     pair.prefill
@@ -292,10 +355,7 @@ fn rooms_no_request_claimed_neither_hold_a_sleep_nor_linger() {
     pair.prefill_outbox.restore_registration().unwrap();
     // Unclaimed past the bootstrap timeout, the pre-allocated room is
     // dropped and its Decode rank told.
-    assert_eq!(
-        next_event(&mut pair.decode, &mut mesh, &group),
-        PdEvent::Failed(rid.to_owned())
-    );
+    expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
 }
 
 #[test]
@@ -320,10 +380,7 @@ fn an_admission_after_its_request_ended_is_not_sent() {
         ..pair.bootstrap.clone()
     };
     pair.decode.register("lost", &lost).unwrap();
-    assert_eq!(
-        next_event(&mut pair.decode, &mut mesh, &group),
-        PdEvent::Failed("lost".to_owned())
-    );
+    expect_cancelled(&mut pair.decode, "lost", &mut mesh, &group);
     // The admission the loop planned before the failure reaches the outbox
     // only after it: the room stays forgotten, and a sleep proceeds.
     pair.admit("lost");
@@ -361,10 +418,7 @@ fn a_landing_without_its_first_token_fails_the_request() {
         pair.decode.port(),
         StatusMessage::bare(4242, TransferPoll::Success, 0).to_frames(),
     );
-    assert_eq!(
-        next_event(&mut pair.decode, &mut mesh, &group),
-        PdEvent::Failed(rid.to_owned())
-    );
+    expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
 }
 
 #[test]
@@ -406,12 +460,6 @@ fn a_conflicting_registration_rejects_its_session() {
             Bytes::from(pair.decode.cache_id()),
         ],
     );
-    assert_eq!(
-        next_event(&mut pair.prefill, &mut mesh, &group),
-        PdEvent::Failed(rid.to_owned())
-    );
-    assert_eq!(
-        next_event(&mut pair.decode, &mut mesh, &group),
-        PdEvent::Failed(rid.to_owned())
-    );
+    expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
+    expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
 }

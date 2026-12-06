@@ -1,5 +1,26 @@
 # GDN kernels
 
+## Indexed prefill state
+
+`gdn_chunk_prefill` accepts `GdnPrefillStatePages` when the selected scan
+supports separate read and write indices. It reads the K-last state pool and
+writes final states back through those indices. A read index of `-1` starts
+from zero and a write index of `-1` skips the store. Several sequences can
+read the same prefix page. Each working page that is written belongs to one
+sequence in the scan. CUDA Graph replay refreshes the indices at fixed
+addresses. An unused request slot repeats the preceding token offset and
+sets both indices to `-1`. The scan skips the slot, so a full token bucket
+can be replayed with fewer active requests. The indexed checkpoint scratch
+uses the pool dtype.
+
+## Triton prefill KKT
+
+Accumulate `K @ K.T` before applying the row-wise beta scaling. This avoids
+the Hopper WGMMA shared-buffer lifetime bug triggered when a loaded K tile
+also feeds a separate register-side beta multiplication. Applying beta after
+the FP32 accumulation also avoids rounding beta-scaled K back to its storage
+dtype before the dot product.
+
 ## CuTe DSL WY verification
 
 `gdn_decode_mtp` selects the output-only TF32 MMA kernel for ReplaySSM through
@@ -20,10 +41,29 @@ the Triton chunked-chain candidate described below.
 Automatic BF16 state-writing verify and ordinary decode require the
 `padding_safe` trait, so the selected kernel preserves the reserved null page.
 The operator owns this policy; runtime code supplies no solution choice.
-Explicit solutions retain their documented padding contract. Read-only verify
+Explicit solutions retain their documented padding contract. Page-strided input
+or output pools require the `strided_state` trait. The portable recurrence
+uses separate runtime strides for its source and destination pools, including
+tree-parent reloads and per-token scatter. Rows themselves remain dense in
+K-last order; the row index is widened before multiplying by the stride. Read-only verify
 uses normal selection, including fallback kernels for
 unsupported WY geometry. It may read the reserved null page for padding, but
 never writes it; padded outputs are ignored.
+
+Decode and verify registrations for Triton, CuTe DSL, Gluon and FlashInfer
+accept `strided_state=True` within their existing execution contracts. The
+operator derives this trait from both state pools, and runtime capability
+queries include the bound input pool's layout. Decode benchmark generators
+allocate contiguous state rows and select with `strided_state=False`, matching
+the operator's dispatch for those inputs. FlashInfer uses native
+4D pool indexing for padded FP32 state, including final-state writeback and
+per-token scatter; its BF16 MTP path also preserves padded pool strides.
+The CuTe DSL WY leaf remains output-only, and FlashInfer MTP still writes
+within its input pool rather than accepting a separate output pool.
+Far-page GPU tests cover BF16/FP32 MTP reads, writeback, per-token scatter,
+tree verification and direct chain verification beyond 2^31 elements. They
+compare outputs and live states with dense pools and preserve guard regions
+around every state row without traversing the large gaps.
 
 The leaf reads the committed state once per value tile, forms the small WY
 output transform and computes every token's output without writing the state
@@ -67,11 +107,38 @@ Normalization and raw payload stores reuse the loaded values. Four-token
 
 Checkpoint tiles retain their source dtype and padded K-last shared layout.
 Aligned pools with a 16-byte-aligned physical row stride use TMA. The transfer
-box includes the row padding beyond K=128, which TMA zero-fills without
-reading past a global row. Odd pool strides and unaligned bases retain the
+box includes row padding. Intermediate chunks can reread keys within the row,
+and TMA zero-fills beyond K=128. Odd pool strides and unaligned bases retain the
 per-row 16-byte asynchronous or scalar copies. Negative indices zero-fill
 the tile in either transport. Checkpoint completion is independent of Q/K/V
 completion, so coefficient preparation overlaps the state transfer.
+
+Eight-token buckets with V128 and FP32 state use two transfer buffers when
+both Q/K/V and the checkpoint support TMA and there are more than two
+request/head pairs per SM. The smaller shared-memory footprint allows more
+wide FP32 CTAs to reside on an SM. Q/K/V transfers split the token bucket in
+half, and checkpoint transfers split K=128 into four K32 chunks. The first
+two chunks are prefetched before normalization. After every state product,
+all warps finish reading the current buffer before TMA refills that buffer two
+chunks ahead. The next state product and the value product overlap these
+transfers. Each buffer has an independent completion barrier whose phase
+changes on reuse. Output fragments
+stay in registers across the four chunks, so no checkpoint chunk is reread
+for a second value fragment. Q/K/V storage stays the same size, while the
+checkpoint buffers together hold roughly half the original full-K tile.
+Stage count and K chunk size are bounded compilation choices, warmed for every
+transport. Request lengths, offsets and tensor strides remain runtime values.
+
+In sixteen-token buckets TMA copies each Q/K/V tile in one transfer. The
+output MMA reads the padded V tile directly from shared memory in its input
+dtype, eliminating the separate FP32 copy. With aligned state and projection
+tiles, V128 handles an entire value head per CTA once the batch has at least one
+request/head pair per SM. A wide FP32 tile reads all 128 keys at up to two
+pairs per SM. Beyond that threshold it streams two K64 chunks through one
+buffer to improve SM residency. After the first state product, the value
+product overlaps the second state load. The CTA synchronizes before the
+buffer is reused, and each reader waits on the TMA completion barrier.
+Launches with less shared memory use V64 for FP32 state.
 
 BF16 four-token windows with 256–1024 request/head pairs stream the checkpoint
 through one shared buffer in two 64-key stages. This reduces shared-memory
@@ -134,10 +201,9 @@ for decode, MTP, BF16 state, and prefill.
 
 ## Rubin FlashInfer
 
-The audited FlashInfer Python/cubin release for these adapters is `0.7.2.post1`.
-The current `0.7.3` dependency pin uses the portable fallback until its sources
-are audited. Registrations live in `flashinfer.py`; the explicit
-`flashinfer_rubin` decode solution requires the audited release.
+The audited FlashInfer Python/cubin release for these adapters is `0.7.6`.
+Registrations live in `flashinfer.py`; the explicit `flashinfer_rubin` decode
+solution requires the audited release.
 
 The Rubin adapters check the release version, API parameters, and SHA256 of
 the upstream sources before registration. Source checks cover the decode CTA
@@ -271,3 +337,58 @@ masked during loading. Aligned state accesses are vectorized, with fallbacks
 for unaligned rows and arbitrary row strides. Batch size, window length, and
 payload layer stride remain runtime scalars, so serving shape changes reuse
 the compiled kernel.
+
+On NVIDIA, a pipelined variant takes over for BF16 payloads and states with
+K = 128, V divisible by 64, and at most 8 tokens per window, when the caller
+reports 16-byte aligned pool rows (`rows_aligned`, known from its host-side
+pool tables) and the payload is 16-byte aligned too. One CTA per layer,
+request, and key head streams its value heads' state tiles through a
+two-stage cp.async shared-memory ring, loading the next tile while the
+current one replays. It keeps the per-tile arithmetic, so results match the
+per-tile kernel bitwise.
+
+## Deferred accepted-prefix replay
+
+On supported NVIDIA BF16 K128/V128 four-token chains, the next verify
+can replay the previous accepted prefix while it reads the recurrent
+state. The kernel writes the accepted state as BF16 and uses its FP32
+value for the current outputs. This can differ from rounding the state
+before a separate WY call.
+
+Pass `pending_replay` explicitly to `gdn_decode_mtp`. The descriptor
+references two batch payload banks, their accepted counts and page
+indices, and the previous row for each live request. Pass `None` to
+read committed state. The selected kernel must support the descriptor.
+For rows that leave the batch, pass the device request mask to
+`gdn_replay_commit`. Masked replay compacts selected rows before
+reading their state.
+
+A scheduler-requested exit looks up the requested slot records directly.
+It verifies ownership before selecting the bank rows to write back or
+invalidating replay for a discarded request. The replay kernels use the
+selected row counts on device, so an empty selection does no State I/O.
+
+The banked WY kernel uses V32 tiles and two state stages. It splits the
+value tiles across CTAs for small batches and streams the tiles within
+a CTA for larger batches. Both variants warm at startup. Batch sizes,
+page strides, accepted lengths and bank indices are runtime values. State
+rows are dense K-last and 16-byte aligned, with room for padding between rows.
+The launcher also accepts strided Q/K/V inputs through a variant with
+scalar input loads and the same replay-before-verify contract.
+
+The WY warp loads each K16 coefficient fragment once for both V16 subtiles.
+Query and retained key coefficients start in different shared-memory bank
+groups so they can be loaded together. Each replay warp packs its high and
+residual deltas into its own V16 rows and synchronizes within that warp.
+The TMA producer waits for all consumer warps before writing the state tile.
+
+`benchmarks/nvidia/bench_gdn_deferred.py` measures a continuous sequence
+at the layer count and dimensions read from a checkpoint config. It
+includes pending metadata and conv commit. The serving benchmark
+`benchmarks/nvidia/bench_gdn_deferred_serving.py` measures native
+streaming requests after running requests, queued requests and active
+KV pages from warmup drain. Pass the engine's metrics endpoint through
+`--metrics-url` and use identical prefill capture settings for both runs.
+
+See the [runtime contract](../../../../../../docs/design/unified_path.md#deferred-gdn-accepted-state)
+for state ownership and the boundaries that require materialization.

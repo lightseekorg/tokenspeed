@@ -1,20 +1,8 @@
 name: Build and Release tokenspeed-kernel
 
 on:
-  schedule:
-    - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
-      nightly:
-        description: "Build CUDA 13 wheels with a .postYYYYMMDD version; enable publish_github on main to publish."
-        required: false
-        default: false
-        type: boolean
-      replace_nightly:
-        description: "Replace existing nightly assets and refresh their pip index hashes (main only)."
-        required: false
-        default: false
-        type: boolean
       tag_name:
         description: "Git tag prefix to create or update. Defaults to tokenspeed-kernel-v<version>; non-release refs include the date and source SHA."
         required: false
@@ -55,12 +43,51 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs:
+      nightly:
+        type: boolean
+        required: true
+      replace_nightly:
+        type: boolean
+        required: true
+      publish_github:
+        type: boolean
+        required: true
+      version_date:
+        type: string
+        required: true
+      release_candidate:
+        type: string
+        required: false
+      tag_name:
+        type: string
+        required: false
+      cuda_variant:
+        type: string
+        required: false
+        default: all
+      pypi_cuda_variant:
+        type: string
+        required: false
+        default: cu130
+      prerelease:
+        type: boolean
+        required: false
+        default: false
+      publish_pypi:
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      LIGHTSEEK_BOT_TOKEN:
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release-tokenspeed-kernel-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -70,6 +97,7 @@ jobs:
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       version_date: ${{ steps.metadata.outputs.version_date }}
+      release_candidate: ${{ steps.metadata.outputs.release_candidate }}
       tag_name: ${{ steps.metadata.outputs.tag_name }}
       cuda_matrix: ${{ steps.metadata.outputs.cuda_matrix }}
       cuda_variant: ${{ steps.metadata.outputs.cuda_variant }}
@@ -96,12 +124,13 @@ jobs:
         id: metadata
         env:
           CUDA_VARIANT: ${{ inputs.cuda_variant }}
-          NIGHTLY: ${{ github.event_name == 'schedule' || inputs.nightly }}
+          NIGHTLY: ${{ inputs.nightly }}
           VERSION_DATE: ${{ inputs.version_date }}
+          RELEASE_CANDIDATE: ${{ inputs.release_candidate }}
           REQUESTED_TAG: ${{ inputs.tag_name }}
           REPLACE_NIGHTLY: ${{ inputs.replace_nightly }}
           PUBLISH_PYPI: ${{ inputs.publish_pypi }}
-          PUBLISH_GITHUB: ${{ github.event_name == 'schedule' || inputs.publish_github }}
+          PUBLISH_GITHUB: ${{ inputs.publish_github }}
         run: |
           if [ "$REPLACE_NIGHTLY" = "true" ] && { [ "$NIGHTLY" != "true" ] || [ "$PUBLISH_GITHUB" != "true" ] || [ "$GITHUB_REF" != "refs/heads/main" ]; }; then
             echo "Replacing nightly assets requires nightly publication from main." >&2
@@ -117,6 +146,9 @@ jobs:
               exit 1
             fi
             CUDA_VARIANT=cu130
+          elif [ -n "$RELEASE_CANDIDATE" ]; then
+            echo "release_candidate applies to nightly builds only." >&2
+            exit 1
           fi
           version_date="$VERSION_DATE"
           if [ -z "$version_date" ]; then
@@ -127,6 +159,7 @@ jobs:
             cd tokenspeed-kernel/python
             TOKENSPEED_KERNEL_BACKEND=cuda \
             TOKENSPEED_KERNEL_VERSION_DATE="$version_date" \
+            TOKENSPEED_KERNEL_RELEASE_CANDIDATE="$RELEASE_CANDIDATE" \
             TOKENSPEED_KERNEL_NIGHTLY="$NIGHTLY" \
             TOKENSPEED_KERNEL_GIT_SHA="$GITHUB_SHA" \
             TOKENSPEED_KERNEL_GIT_BRANCH="$GITHUB_REF_NAME" \
@@ -169,6 +202,13 @@ jobs:
           echo "cuda_variant=${CUDA_VARIANT}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "version_date=${version_date}" >> "$GITHUB_OUTPUT"
+          # setup.py normalized the release candidate to "" or "rcN", the part
+          # between the release number and .post<date>.
+          release_candidate=""
+          if [ "$NIGHTLY" = "true" ]; then
+            release_candidate=$(printf '%s' "${version%%.post${version_date}*}" | sed -E 's/^[0-9]+(\.[0-9]+)*//')
+          fi
+          echo "release_candidate=${release_candidate}" >> "$GITHUB_OUTPUT"
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
           echo "cuda_matrix=${cuda_matrix}" >> "$GITHUB_OUTPUT"
           echo "Release version: ${version}"
@@ -270,6 +310,7 @@ jobs:
             -e FLASHINFER_CUDA_ARCH_LIST="9.0a 10.0a 10.3a" \
             -e TOKENSPEED_KERNEL_NIGHTLY=${{ needs.metadata.outputs.nightly }} \
             -e TOKENSPEED_KERNEL_VERSION_DATE=${{ needs.metadata.outputs.version_date }} \
+            -e TOKENSPEED_KERNEL_RELEASE_CANDIDATE=${{ needs.metadata.outputs.release_candidate }} \
             -e TOKENSPEED_KERNEL_GIT_SHA=$GITHUB_SHA \
             -e TOKENSPEED_KERNEL_GIT_BRANCH=$GITHUB_REF_NAME \
             -e MAX_JOBS=8 \
@@ -336,6 +377,7 @@ jobs:
           TOKENSPEED_KERNEL_BACKEND=cuda \
           TOKENSPEED_KERNEL_NIGHTLY=${{ needs.metadata.outputs.nightly }} \
           TOKENSPEED_KERNEL_VERSION_DATE=${{ needs.metadata.outputs.version_date }} \
+          TOKENSPEED_KERNEL_RELEASE_CANDIDATE=${{ needs.metadata.outputs.release_candidate }} \
           TOKENSPEED_KERNEL_GIT_SHA=$GITHUB_SHA \
           TOKENSPEED_KERNEL_GIT_BRANCH=$GITHUB_REF_NAME \
             python -m build --sdist --no-isolation --outdir ../../dist
@@ -349,7 +391,7 @@ jobs:
 
   release:
     name: Create wheelhouse release
-    if: github.event_name == 'schedule' || inputs.publish_github
+    if: inputs.publish_github && github.repository == 'lightseekorg/tokenspeed' && (!inputs.nightly || github.ref == 'refs/heads/main')
     concurrency:
       group: wheelhouse-publication
       cancel-in-progress: false
@@ -405,6 +447,13 @@ jobs:
             fi
 
             if gh release view "$release_tag" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
+              if [ "$NIGHTLY" = true ]; then
+                replace_args=()
+                if [ "$REPLACE_NIGHTLY" = true ]; then
+                  replace_args+=(--replace)
+                fi
+                python .github/scripts/nightly-release.py --source-sha "$SOURCE_SHA" "${replace_args[@]}" check "$release_tag"
+              fi
               if [ "${#prerelease_args[@]}" -gt 0 ]; then
                 gh release edit "$release_tag" \
                   --repo "$RELEASE_REPOSITORY" \
@@ -414,17 +463,12 @@ jobs:
                 gh release upload "$release_tag" "${assets[@]}" \
                   --repo "$RELEASE_REPOSITORY" --clobber
                 gh release edit "$release_tag" --repo "$RELEASE_REPOSITORY" \
-                  --notes "$release_title replacement assets built from lightseekorg/tokenspeed@$SOURCE_SHA"
+                  --notes "$release_title built from lightseekorg/tokenspeed@$SOURCE_SHA"
               elif [ "$NIGHTLY" = "true" ]; then
                 # Same-day reruns preserve existing assets, including their hashes.
                 existing_assets=$(gh release view "$release_tag" --repo "$RELEASE_REPOSITORY" --json assets --jq '.assets[].name')
                 for asset in "${assets[@]}"; do
                   if ! grep -Fxq "$(basename "$asset")" <<< "$existing_assets"; then
-                    release_notes=$(gh release view "$release_tag" --repo "$RELEASE_REPOSITORY" --json body --jq .body)
-                    if [ "$release_notes" != "$release_title built from lightseekorg/tokenspeed@$SOURCE_SHA" ]; then
-                      echo "Cannot complete a nightly release from a different source commit." >&2
-                      exit 1
-                    fi
                     gh release upload "$release_tag" "$asset" --repo "$RELEASE_REPOSITORY"
                   fi
                 done

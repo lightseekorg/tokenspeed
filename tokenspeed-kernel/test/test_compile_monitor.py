@@ -312,6 +312,25 @@ def test_launch_options_distinguish_triton_specializations(device, installed, ca
     assert "(num_warps: 4 -> 8)" in message
 
 
+def test_backend_launch_options_distinguish_triton_specializations(
+    device, installed, caplog
+):
+    if torch.version.hip is None:
+        pytest.skip("waves_per_eu is a HIP launch option")
+    x = torch.empty(64, device=device)
+    scale = float(torch.randint(1, 1 << 20, ()).item())
+    _fill_kernel[(1,)](x, 64, 33, scale, 64, waves_per_eu=0)
+    compile_monitor.mark_serving()
+    with caplog.at_level(logging.INFO, logger=compile_monitor.__name__):
+        # Alternating between two values compiles the second once and reports
+        # no recompiled specialization.
+        for _ in range(6):
+            _fill_kernel[(1,)](x, 64, 33, scale, 64, waves_per_eu=2)
+            _fill_kernel[(1,)](x, 64, 33, scale, 64, waves_per_eu=0)
+    (message,) = [r.message for r in caplog.records]
+    assert "(waves_per_eu: 0 -> 2)" in message
+
+
 def test_error_mode_raises_from_the_launch(device):
     compile_monitor.install_compile_monitor("error")
     try:
@@ -387,3 +406,24 @@ def test_launch_options_are_plain_values():
                     and kw.value.id in constexprs
                 ]
     assert not offenders, offenders
+
+
+def test_forgetting_a_reloaded_kernel_resets_its_repeat_count(caplog):
+    kept, forgotten = CompileMonitor("warn", 1), CompileMonitor("warn", 1)
+    for monitor in (kept, forgotten):
+        _record(monitor, 64)
+        monitor.serving = True
+    forgotten.forget(["ops.example"])
+    with caplog.at_level(logging.WARNING, logger=compile_monitor.__name__):
+        for _ in range(2):
+            _record(forgotten, 64)
+        assert not _warnings(caplog)
+        for _ in range(2):
+            _record(kept, 64)
+    assert any("already had" in warning for warning in _warnings(caplog))
+
+
+def test_reopening_startup_reopens_the_compile_switch():
+    compile_monitor.mark_serving()
+    compile_monitor.reopen_startup([])
+    assert not compile_monitor.is_serving()

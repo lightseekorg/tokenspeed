@@ -69,6 +69,7 @@ from tokenspeed.runtime.utils.env import (
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.spec_block_geometry import count_dspark_stages
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def _fake_pool(*group_specs, **arena_attrs) -> SimpleNamespace:
@@ -311,6 +312,8 @@ class TestDeepseekV4Config:
 
         moe = SimpleNamespace(
             use_mega_moe=False,
+            eplb_routing=None,
+            static_dispatch=None,
             n_shared_experts=1,
             shared_experts=shared_experts,
             stream_fork=stream_fork,
@@ -655,6 +658,8 @@ class TestDeepseekV4Config:
 
         moe = SimpleNamespace(
             use_mega_moe=True,
+            eplb_routing=None,
+            static_dispatch=None,
             config=SimpleNamespace(num_experts_per_tok=2, norm_topk_prob=True),
             n_shared_experts=1,
             shared_experts=shared_experts,
@@ -789,6 +794,8 @@ class TestDeepseekV4Config:
 
         class FakeBackend:
             draft_block_decode = False
+            # The runner asks a draft side whether it takes a query shard.
+            query_sharded = False
             cache_consumer_attn_kinds = frozenset({"full_history", "sliding_window"})
 
             def refresh_decode_metadata(self, *args, **kwargs):
@@ -796,6 +803,10 @@ class TestDeepseekV4Config:
                 captured["kwargs"] = kwargs
 
         wrapper = object.__new__(ForwardStepRunner)
+        wrapper.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
+        wrapper.dp_local_graph = False
         wrapper.attn_backend = FakeBackend()
         wrapper.draft_attn_backend = None
         wrapper.max_tokens_per_req = 1
@@ -824,6 +835,8 @@ class TestDeepseekV4Config:
 
         class FakeBackend:
             draft_block_decode = False
+            # The runner asks a draft side whether it takes a query shard.
+            query_sharded = False
 
             def __init__(self, key):
                 self.key = key
@@ -833,6 +846,10 @@ class TestDeepseekV4Config:
                 captured[self.key]["kwargs"] = kwargs
 
         wrapper = object.__new__(ForwardStepRunner)
+        wrapper.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
+        wrapper.dp_local_graph = False
         wrapper.attn_backend = FakeBackend("target")
         wrapper.draft_attn_backend = FakeBackend("draft")
         wrapper.drafter = SimpleNamespace(
@@ -870,6 +887,8 @@ class TestDeepseekV4Config:
 
         class FakeBackend:
             draft_block_decode = False
+            # The runner asks a draft side whether it takes a query shard.
+            query_sharded = False
             cache_consumer_attn_kinds = frozenset({"full_history", "sliding_window"})
 
             def __init__(self, key):
@@ -882,9 +901,16 @@ class TestDeepseekV4Config:
                 captured[self.key].append(("refresh", args, kwargs))
 
         wrapper = object.__new__(ForwardStepRunner)
+        wrapper.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
+        wrapper.dp_local_graph = False
         wrapper.attn_backend = FakeBackend("target")
         wrapper.draft_attn_backend = FakeBackend("draft")
         wrapper.max_tokens_per_req = 4
+        wrapper.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
         wrapper.drafter = SimpleNamespace(
             draft_seq_lens_buf=torch.tensor([0, 0], dtype=torch.int32),
         )
@@ -923,6 +949,8 @@ class TestDeepseekV4Config:
 
         class FakeBackend:
             draft_block_decode = False
+            # The runner asks a draft side whether it takes a query shard.
+            query_sharded = False
             cache_consumer_attn_kinds = frozenset({"full_history", "sliding_window"})
 
             def __init__(self, key):
@@ -938,9 +966,16 @@ class TestDeepseekV4Config:
         state_table = torch.full((1, 1), 2, dtype=torch.int32)
 
         wrapper = object.__new__(ForwardStepRunner)
+        wrapper.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
+        wrapper.dp_local_graph = False
         wrapper.attn_backend = FakeBackend("target")
         wrapper.draft_attn_backend = FakeBackend("draft")
         wrapper.max_tokens_per_req = 4
+        wrapper.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
         wrapper.drafter = SimpleNamespace(
             draft_seq_lens_buf=torch.zeros(1, dtype=torch.int32),
         )
@@ -975,6 +1010,8 @@ class TestDeepseekV4Config:
 
         class FakeBackend:
             draft_block_decode = False
+            # The runner asks a draft side whether it takes a query shard.
+            query_sharded = False
             cache_consumer_attn_kinds = frozenset({"full_history", "sliding_window"})
 
             def __init__(self, key):
@@ -984,6 +1021,10 @@ class TestDeepseekV4Config:
                 captured[self.key].append((args, kwargs))
 
         wrapper = object.__new__(ForwardStepRunner)
+        wrapper.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
+        wrapper.dp_local_graph = False
         wrapper.attn_backend = FakeBackend("target")
         wrapper.draft_attn_backend = FakeBackend("draft")
         wrapper.max_tokens_per_req = 4

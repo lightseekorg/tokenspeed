@@ -378,11 +378,13 @@ pub fn output_batch(
     let n = outputs.len();
     let mut batch = BatchTokenIDOutSlim {
         rids: Some(Vec::with_capacity(n)),
+        request_timing: Vec::with_capacity(n),
         output_ids: Vec::with_capacity(n),
         finished_reasons: Vec::with_capacity(n),
         prompt_tokens: Vec::with_capacity(n),
         completion_tokens: Vec::with_capacity(n),
         cached_tokens: Vec::with_capacity(n),
+        reasoning_tokens: Vec::with_capacity(n),
         output_token_logprobs_val: Vec::with_capacity(n),
         output_token_logprobs_idx: Vec::with_capacity(n),
         output_token_cumulative_probs_val: Vec::with_capacity(n),
@@ -392,6 +394,8 @@ pub fn output_batch(
         kv_active_pages: load.kv_active_pages,
         kv_total_pages: load.kv_total_pages,
         kv_used_pages: load.kv_used_pages,
+        num_resident_tokens: Some(load.num_resident_tokens),
+        num_waiting_uncached_tokens: Some(load.num_waiting_uncached_tokens),
         finish_reason_details: Vec::with_capacity(n),
         spec_verify_ct: Vec::new(),
         accept_draft_tokens: Vec::new(),
@@ -401,8 +405,10 @@ pub fn output_batch(
         input_top_logprobs_idx: Vec::with_capacity(n),
         output_top_logprobs_val: Vec::with_capacity(n),
         output_top_logprobs_idx: Vec::with_capacity(n),
+        output_full_vocab_topk: Vec::new(),
     };
     for output in outputs {
+        batch.request_timing.push(output.request_timing);
         batch.rids.as_mut().expect("set above").push(output.rid);
         // The logprob ids are the tokens the logprobs belong to.
         let logprob_ids = if output.output_logprobs.is_empty() {
@@ -417,6 +423,7 @@ pub fn output_batch(
         batch.prompt_tokens.push(output.prompt_tokens);
         batch.completion_tokens.push(output.completion_tokens);
         batch.cached_tokens.push(output.cached_tokens);
+        batch.reasoning_tokens.push(output.reasoning_tokens);
         batch.output_token_logprobs_val.push(output.output_logprobs);
         batch.output_token_logprobs_idx.push(logprob_ids);
         batch
@@ -439,6 +446,20 @@ pub fn output_batch(
         let (top_values, top_ids) = output.output_top_logprobs.unwrap_or_default();
         batch.output_top_logprobs_val.push(top_values);
         batch.output_top_logprobs_idx.push(top_ids);
+        if !output.output_full_vocab_topk.is_empty() {
+            if batch.output_full_vocab_topk.is_empty() {
+                // Ordinary-only frames keep this column entirely unallocated.
+                batch.output_full_vocab_topk.reserve(n);
+                batch
+                    .output_full_vocab_topk
+                    .resize_with(batch.output_ids.len() - 1, Bytes::new);
+            }
+            batch
+                .output_full_vocab_topk
+                .push(output.output_full_vocab_topk.into());
+        } else if !batch.output_full_vocab_topk.is_empty() {
+            batch.output_full_vocab_topk.push(Bytes::new());
+        }
     }
     // Each optional column is per request only in a frame where some
     // request has an entry.
@@ -446,6 +467,9 @@ pub fn output_batch(
         if column.iter().all(Vec::is_empty) {
             column.clear();
         }
+    }
+    if batch.request_timing.iter().all(Option::is_none) {
+        batch.request_timing.clear();
     }
     frame_column(&mut batch.input_token_logprobs_val);
     frame_column(&mut batch.input_token_logprobs_idx);
@@ -500,6 +524,9 @@ impl Frontend for EngineTransport {
     fn reply(&mut self, mut output: ControlOutput) {
         if let ControlOutput::GetAdmission(snapshot) = &mut output {
             snapshot.dp_rank = i64::from(self.engine_index);
+        }
+        if let ControlOutput::GetSharedPrefixPublication(publication) = &mut output {
+            publication.dp_rank = i64::from(self.engine_index);
         }
         let asker = self
             .askers
@@ -799,12 +826,15 @@ mod tests {
     fn a_round_s_outputs_go_out_with_the_engine_index_and_load() {
         let (mut transport, _requests, mut outputs) = transport(2);
         let output = StreamedOutput {
+            output_full_vocab_topk: Vec::new(),
             rid: "r0".to_owned(),
+            request_timing: None,
             output_ids: vec![7, 8],
             finish_reason: None,
             prompt_tokens: 4,
             completion_tokens: 2,
             cached_tokens: 0,
+            reasoning_tokens: 1,
             output_logprobs: Vec::new(),
             output_token_cumulative_probs: Vec::new(),
             finish_details: None,
@@ -818,12 +848,25 @@ mod tests {
             kv_active_pages: 5,
             kv_total_pages: 64,
             kv_used_pages: 9,
+            num_resident_tokens: 5_000_000_000,
+            num_waiting_uncached_tokens: 3_000_000_000,
         };
         transport.send(vec![output.clone()], load);
         let [EngineOutput::Batch(batch)] = <[_; 1]>::try_from(sent(&mut outputs)).unwrap() else {
             panic!("one output batch");
         };
-        assert_eq!(*batch, output_batch(vec![output], 2, load));
+        assert_eq!(*batch, output_batch(vec![output.clone()], 2, load));
+        assert_eq!(batch.output_full_vocab_topk.capacity(), 0);
+        let mut scored = output.clone();
+        scored.output_full_vocab_topk = vec![1, 2, 3];
+        let mixed = output_batch(vec![output.clone(), scored, output], 2, load);
+        assert_eq!(mixed.output_full_vocab_topk.len(), 3);
+        assert!(mixed.output_full_vocab_topk[0].is_empty());
+        assert_eq!(mixed.output_full_vocab_topk[1].as_ref(), &[1, 2, 3]);
+        assert!(mixed.output_full_vocab_topk[2].is_empty());
+        assert_eq!(batch.reasoning_tokens, [1]);
+        assert_eq!(batch.num_resident_tokens, Some(5_000_000_000));
+        assert_eq!(batch.num_waiting_uncached_tokens, Some(3_000_000_000));
         assert_eq!(
             (batch.engine_index, batch.num_waiting, batch.kv_used_pages),
             (2, 3, 9)

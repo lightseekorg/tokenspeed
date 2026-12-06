@@ -31,6 +31,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
     cache_field_plane,
+    is_flat_kv_plane,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -209,6 +210,23 @@ class CachePool(ABC):
     # pools do not alias state, so reused pages need no sanitization.
     requires_page_zeroing: bool = False
 
+    # Whether every access a prefill graph replay makes to this view's layer
+    # fields, in a captured segment or an eager break, goes through an
+    # accessor that waits for the layer's Host load (``wait_for_layer`` on
+    # ``layerwise_load_tracker``). Only then may a replay wait before each
+    # captured segment for the layers its capture noted; otherwise it waits
+    # for the whole Host load before its first segment. Set it only on a pool
+    # whose accessors, and the code reaching them in a replay, were audited.
+    # A subclass does not inherit it (see __init_subclass__).
+    layer_accesses_wait_for_load: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # The audit behind layer_accesses_wait_for_load covers one class: a
+        # subclass adds or overrides accessors, so it declares it itself.
+        if "layer_accesses_wait_for_load" not in cls.__dict__:
+            cls.layer_accesses_wait_for_load = False
+
     def __init__(
         self,
         arena: CacheArena,
@@ -245,6 +263,81 @@ class CachePool(ABC):
             first_layer=self._field_layer_offset,
             num_layers=self.layer_num,
         )
+
+    def atom_pages_per_block(
+        self, group_id: str, kernel_page_size: int, *, write_slot_dtype: torch.dtype
+    ) -> int:
+        """Return atom pages per scheduler block for a kernel page table.
+
+        Full-history fields on the shared plane fold their physical stride
+        into atom IDs. State and sliding-window groups retain scheduler IDs.
+        The plan checks flattened rows against ``write_slot_dtype``. The
+        router stores int64 slots; a narrow reader can use the same geometry
+        to validate its own address limit.
+        """
+        specs = {spec.group_id: spec for spec in self.arena.cache_group_specs}
+        spec = specs[group_id]
+        granularity = spec.block_granularity
+        if kernel_page_size <= 0 or granularity % kernel_page_size:
+            raise ValueError(
+                f"cache group {group_id!r}: block_granularity {granularity} "
+                f"is not divisible by kernel page size {kernel_page_size}"
+            )
+        ratio = granularity // kernel_page_size
+        multipliers = set()
+        fields = self.arena.plan.fields if spec.attn_kind == "full_history" else ()
+        for field in fields:
+            if (
+                field.group_id != group_id
+                or _layer_plane(
+                    field.field_id, self._field_layer_offset, self.layer_num
+                )
+                is None
+            ):
+                continue
+            if not is_flat_kv_plane(field.plane_id):
+                multipliers.add(ratio)
+                continue
+            if field.shape[0] != spec.rows_per_page or field.shape[0] % ratio:
+                raise ValueError(
+                    f"cache field {field.field_id!r} has incompatible atom rows"
+                )
+            atom_bytes = field.payload_bytes // ratio
+            if field.page_stride_bytes % atom_bytes:
+                raise ValueError(
+                    f"cache field {field.field_id!r}: page stride "
+                    f"{field.page_stride_bytes} is not divisible by atom-page "
+                    f"payload {atom_bytes}"
+                )
+            multipliers.add(field.page_stride_bytes // atom_bytes)
+        if not multipliers:
+            multipliers.add(ratio)
+        if len(multipliers) != 1:
+            raise ValueError(
+                f"cache group {group_id!r} needs one atom-page multiplier for "
+                f"every layer sharing its page table, got {sorted(multipliers)}"
+            )
+        multiplier = multipliers.pop()
+        self.arena.plan.validate_kernel_page_range(
+            group_id,
+            atom_pages_per_block=multiplier,
+            kernel_subpages=ratio,
+            kernel_page_size=kernel_page_size,
+            max_write_slot=torch.iinfo(write_slot_dtype).max,
+            shard_count=spec.shard_count,
+        )
+        return multiplier
+
+    def validate_int32_read_slots(
+        self, group_id: str, kernel_page_size: int, *, consumer: str
+    ) -> None:
+        """Check the flattened rows of a reader that consumes the group's virtual table."""
+        try:
+            self.atom_pages_per_block(
+                group_id, kernel_page_size, write_slot_dtype=torch.int32
+            )
+        except ValueError as exc:
+            raise ValueError(f"{consumer} read slots must fit int32: {exc}") from exc
 
     def history_group_by_layer(self) -> dict[int, str]:
         """View-local layer id -> the history group its KV planes

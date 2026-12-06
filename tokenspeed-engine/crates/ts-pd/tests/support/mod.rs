@@ -184,7 +184,7 @@ pub(crate) struct Pair {
     pub(crate) decode: DecodePeer,
     pub(crate) decode_outbox: ts_pd::DecodeOutbox,
     pub(crate) bootstrap: BootstrapInfo,
-    _server: BootstrapServer,
+    pub(crate) _server: BootstrapServer,
 }
 
 pub(crate) fn pair(
@@ -203,12 +203,108 @@ pub(crate) fn pair_with(
     bootstrap_timeout: Duration,
     step_address: Option<usize>,
 ) -> Pair {
-    let server = BootstrapServer::start(0, Registry::CacheLayouts).unwrap();
+    pair_on_port(
+        library,
+        source,
+        destination,
+        bootstrap_timeout,
+        step_address,
+        0,
+        "early",
+    )
+}
+
+pub(crate) fn pair_on_port(
+    library: PathBuf,
+    source: &[u8],
+    destination: &[u8],
+    bootstrap_timeout: Duration,
+    step_address: Option<usize>,
+    port: u16,
+    decode_allocation_policy: &str,
+) -> Pair {
+    pair_on_port_with_metrics(
+        library,
+        source,
+        destination,
+        bootstrap_timeout,
+        step_address,
+        port,
+        decode_allocation_policy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pair_on_port_with_metrics(
+    library: PathBuf,
+    source: &[u8],
+    destination: &[u8],
+    bootstrap_timeout: Duration,
+    step_address: Option<usize>,
+    port: u16,
+    decode_allocation_policy: &str,
+    metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
+) -> Pair {
+    pair_configured(
+        library,
+        source,
+        destination,
+        bootstrap_timeout,
+        step_address,
+        port,
+        decode_allocation_policy,
+        metrics,
+        Duration::from_secs(60),
+        false,
+    )
+}
+
+/// A pair whose Decode rank gives each receive phase `waiting_timeout`.
+#[allow(dead_code)] // Used by the cancellation tests only.
+pub(crate) fn pair_with_waiting_timeout(
+    library: PathBuf,
+    source: &[u8],
+    destination: &[u8],
+    bootstrap_timeout: Duration,
+    waiting_timeout: Duration,
+) -> Pair {
+    pair_configured(
+        library,
+        source,
+        destination,
+        bootstrap_timeout,
+        None,
+        0,
+        "early",
+        None,
+        waiting_timeout,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pair_configured(
+    library: PathBuf,
+    source: &[u8],
+    destination: &[u8],
+    bootstrap_timeout: Duration,
+    step_address: Option<usize>,
+    port: u16,
+    decode_allocation_policy: &str,
+    metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
+    waiting_timeout: Duration,
+    epd_admission: bool,
+) -> Pair {
+    let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
     let source_base = source.as_ptr() as u64;
     let parse = |wire: String| Contract::from_wire(wire.as_bytes()).unwrap();
     let (prefill, prefill_outbox) = PrefillPeer::start(PrefillConfig {
-        peer: peer_config(library.clone(), source),
+        peer: PeerConfig {
+            metrics: metrics.clone(),
+            ..peer_config(library.clone(), source)
+        },
         layout: PrefillLayout {
             local: parse(layout(Some(source_base))),
             wire: parse(layout(None)),
@@ -229,6 +325,8 @@ pub(crate) fn pair_with(
             "engine_rank": 0,
             "cache_layout": layout(None),
             "cache_fields_by_stage": [FIELDS],
+            "decode_allocation_policy": decode_allocation_policy,
+            "epd_admission": epd_admission,
         }),
         bootstrap_timeout,
         failed_session_ttl: Duration::from_secs(30),
@@ -242,12 +340,16 @@ pub(crate) fn pair_with(
     .unwrap();
     let destination_base = destination.as_ptr() as u64;
     let (decode, decode_outbox) = DecodePeer::start(DecodeConfig {
-        peer: peer_config(library, destination),
+        peer: PeerConfig {
+            metrics,
+            ..peer_config(library, destination)
+        },
         arena_base: destination_base,
         layout: layout(Some(destination_base)).into_bytes(),
         tp_size: 1,
         tp_rank: 0,
-        waiting_timeout: Duration::from_secs(60),
+        waiting_timeout,
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,
     })
@@ -307,6 +409,38 @@ pub(crate) fn next_event(peer: &mut dyn TransferPeer, mesh: &mut Mesh, group: &G
         assert!(Instant::now() < deadline, "no transfer event");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Wait for failure and retirement, whether they arrive in one poll or separately.
+pub(crate) fn expect_cancelled(
+    peer: &mut dyn TransferPeer,
+    rid: &str,
+    mesh: &mut Mesh,
+    group: &Group,
+) {
+    let expected = [
+        PdEvent::Failed(rid.to_owned()),
+        PdEvent::Stopped(rid.to_owned()),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    while seen.len() < expected.len() {
+        seen.extend(peer.poll(mesh, group).unwrap());
+        assert!(
+            expected.starts_with(&seen),
+            "unexpected cancellation events: {seen:?}"
+        );
+        if seen == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancellation did not retire: {seen:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(seen, expected);
+    assert!(!peer.has_in_flight());
 }
 
 /// An arena's bytes: a pattern, page by page.

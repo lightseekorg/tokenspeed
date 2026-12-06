@@ -50,19 +50,26 @@ from tokenspeed_kernel.ops.attention.prologue.checks import (
     check_mla_request,
 )
 from tokenspeed_kernel.ops.attention.prologue.types import (
+    ConvBatch,
+    ConvStream,
+    FP4BlockScales,
     FP8TensorScales,
     GQAPrologueOutput,
     HeadKVCache,
     HeadNorm,
     KVCacheFormat,
+    KVShortConv,
     LatentKVCache,
     MLAExpandedKV,
     MLAPrologueOutput,
     MRope,
     MXFP8Scales,
+    PackedMXFP8Rows,
     PerTokenHeadPlanes,
+    RelativeHeadNorm,
     RopeStyle,
     Rotary,
+    packed_mxfp8_row_bytes,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -81,6 +88,7 @@ def _select(
     mode: str,
     dtype: torch.dtype,
     traits: tuple[tuple[str, object], ...],
+    features: frozenset[str],
     solution: str | None,
     override: str | None,
 ) -> SelectedKernel:
@@ -92,6 +100,7 @@ def _select(
         "attention",
         mode,
         format_signature(**{role: dense_tensor_format(dtype)}),
+        features=features,
         traits=dict(traits),
         solution=solution,
         override=override,
@@ -109,12 +118,20 @@ def _select(
     return kernel
 
 
+def _kv_conv_trait(norm: HeadNorm | RelativeHeadNorm | None) -> str:
+    """Whether the K/V rows take a short convolution, over decode or extend
+    batches (whose pre-chunk taps read the ring or the checkpoint)."""
+    if not isinstance(norm, RelativeHeadNorm) or norm.kv_conv is None:
+        return "none"
+    return "extend" if norm.kv_conv.batch.num_extends else "decode"
+
+
 def gqa_prologue(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    norm: HeadNorm | None,
+    norm: HeadNorm | RelativeHeadNorm | None,
     rotary: Rotary | None,
     cache: HeadKVCache,
     query_dtype: torch.dtype,
@@ -132,7 +149,9 @@ def gqa_prologue(
             the packed QKV projection) but each head is contiguous.
         k: Key ``[num_tokens, num_kv_heads * head_dim]``.
         v: Value ``[num_tokens, num_kv_heads * head_dim]``.
-        norm: Per-head RMSNorm, or ``None``.
+        norm: Per-head RMSNorm, relative attention's head steps (which also
+            return the relative logits, and with a K/V convolution take its
+            inputs as ``k`` and ``v``), or ``None``.
         rotary: Rotary embedding, or ``None`` for NoPE.
         cache: KV cache destination.
         query_dtype: Dtype of the returned query: ``q``'s dtype, or an FP8
@@ -155,13 +174,16 @@ def gqa_prologue(
             f"not {query_dtype}"
         )
     num_tokens = q.shape[0]
-    num_kv_heads, head_dim = cache.k_cache.shape[1:]
+    num_kv_heads = cache.k_cache.shape[-2]
+    head_dim = cache.head_dim
     num_q_heads = q.shape[1:].numel() // head_dim
 
     traits = {
         "head_dim": head_dim,
         "token_heads": num_tokens * num_q_heads,
-        "has_norm": norm is not None,
+        "has_norm": isinstance(norm, HeadNorm),
+        "relative_norm": isinstance(norm, RelativeHeadNorm),
+        "kv_conv": _kv_conv_trait(norm),
         "kv_format": cache.format.value,
         "kv_convert": cache.format is KVCacheFormat.NATIVE
         and cache.k_cache.dtype is not q.dtype,
@@ -170,7 +192,14 @@ def gqa_prologue(
         "return_kv": return_kv,
         "rope_style": "none" if rotary is None else rotary.style.value,
     }
-    kernel = _select("gqa_prologue", q.dtype, tuple(traits.items()), solution, override)
+    features = (
+        frozenset({"materialized_qk_norm"})
+        if isinstance(norm, HeadNorm) and norm.round_before_rope
+        else frozenset()
+    )
+    kernel = _select(
+        "gqa_prologue", q.dtype, tuple(traits.items()), features, solution, override
+    )
     shape_params = {
         "num_tokens": num_tokens,
         "num_q_heads": num_q_heads,
@@ -240,6 +269,79 @@ def qk_norm_rope(
     return out.q, out.k
 
 
+def _select_mla(
+    query_dtype: torch.dtype,
+    num_tokens: int,
+    num_heads: int,
+    *,
+    expanded: MLAExpandedKV | None,
+    rotary: Rotary | None,
+    cache: LatentKVCache | None,
+    solution: str | None,
+    override: str | None,
+) -> SelectedKernel:
+    if cache is None:
+        # No destination: the cache-derived traits take the native full-write
+        # values and ``store`` selects the solutions that return the latent.
+        traits = {
+            "token_heads": num_tokens * num_heads,
+            "expanded": False,
+            "full_write": True,
+            "kv_format": KVCacheFormat.NATIVE.value,
+            "kv_convert": False,
+            "rope_style": "none" if rotary is None else rotary.style.value,
+            "sanitize": False,
+            "store": False,
+        }
+    else:
+        traits = {
+            "token_heads": num_tokens * num_heads,
+            "expanded": expanded is not None,
+            "full_write": cache.slots.numel() == num_tokens,
+            "kv_format": cache.format.value,
+            "kv_convert": cache.format is KVCacheFormat.NATIVE
+            and cache.kv_cache.dtype is not query_dtype,
+            "rope_style": "none" if rotary is None else rotary.style.value,
+            "sanitize": cache.sanitize,
+            "store": True,
+        }
+    return _select(
+        "mla_prologue",
+        query_dtype,
+        tuple(traits.items()),
+        frozenset(),
+        solution,
+        override,
+    )
+
+
+def mla_prologue_kernel(
+    query_dtype: torch.dtype,
+    num_tokens: int,
+    num_heads: int,
+    *,
+    expanded: MLAExpandedKV | None,
+    rotary: Rotary | None,
+    cache: LatentKVCache | None,
+    solution: str | None,
+    override: str | None,
+) -> str:
+    """Name of the kernel :func:`mla_prologue` selects for ``num_tokens`` rows
+    of ``num_heads`` query heads in ``query_dtype`` and the other arguments as
+    :func:`mla_prologue` takes them, for a caller that fuses its work into
+    another launch only where one solution would run."""
+    return _select_mla(
+        query_dtype,
+        num_tokens,
+        num_heads,
+        expanded=expanded,
+        rotary=rotary,
+        cache=cache,
+        solution=solution,
+        override=override,
+    ).name
+
+
 def mla_prologue(
     query: torch.Tensor,
     q_pe: torch.Tensor,
@@ -257,7 +359,10 @@ def mla_prologue(
         query: ``[num_tokens, num_heads, q_nope_dim + rope_dim]`` buffer whose
             leading channels already hold the query's non-RoPE part: the
             absorbed latent query (``q_nope_dim == kv_lora_rank``) or a
-            per-head query that attends expanded keys. For absorbed attention
+            per-head query that attends expanded keys. An FP8 query holds a
+            prepared absorbed NoPE prefix; its tail is filled in place from
+            activation-dtype ``q_pe`` while writing the FP8 latent cache.
+            For absorbed attention
             with a non-FP8 cache (not planes) its RoPE channels receive the
             rotated ``q_pe``; otherwise the returned query is a fresh tensor.
         q_pe: Unrotated query RoPE part ``[num_tokens, num_heads, rope_dim]``;
@@ -288,34 +393,15 @@ def mla_prologue(
     num_tokens, num_heads, width = query.shape
     rope_dim = q_pe.shape[-1]
     kv_lora_rank = latent_cache.shape[-1] - rope_dim
-
-    if cache is None:
-        # No destination: the cache-derived traits take the native full-write
-        # values and ``store`` selects the solutions that return the latent.
-        traits = {
-            "token_heads": num_tokens * num_heads,
-            "expanded": False,
-            "full_write": True,
-            "kv_format": KVCacheFormat.NATIVE.value,
-            "kv_convert": False,
-            "rope_style": "none" if rotary is None else rotary.style.value,
-            "sanitize": False,
-            "store": False,
-        }
-    else:
-        traits = {
-            "token_heads": num_tokens * num_heads,
-            "expanded": expanded is not None,
-            "full_write": cache.slots.numel() == num_tokens,
-            "kv_format": cache.format.value,
-            "kv_convert": cache.format is KVCacheFormat.NATIVE
-            and cache.kv_cache.dtype is not query.dtype,
-            "rope_style": "none" if rotary is None else rotary.style.value,
-            "sanitize": cache.sanitize,
-            "store": True,
-        }
-    kernel = _select(
-        "mla_prologue", query.dtype, tuple(traits.items()), solution, override
+    kernel = _select_mla(
+        query.dtype,
+        num_tokens,
+        num_heads,
+        expanded=expanded,
+        rotary=rotary,
+        cache=cache,
+        solution=solution,
+        override=override,
     )
     shape_params = {
         "num_tokens": num_tokens,
@@ -351,7 +437,7 @@ def latent_store(
     kv_lora_rank: int,
     cache: LatentKVCache,
 ) -> None:
-    """Store rotated latent rows into a native latent cache.
+    """Store rotated latent rows into a native or packed MXFP8 latent cache.
 
     The store step of :func:`mla_prologue` on its own, for rows the prologue
     rotated without a cache (``cache=None``): the leading
@@ -365,7 +451,7 @@ def latent_store(
             in the activation dtype (``MLAPrologueOutput.latent``, possibly
             gathered across ranks since).
         kv_lora_rank: Width of the latent part; the rest of a row is RoPE.
-        cache: Native latent cache destination with its slots and write mask.
+        cache: Native or packed MXFP8 destination with its slots and write mask.
     """
     from tokenspeed_kernel.ops.attention.prologue.composite import (
         composite_latent_store,
@@ -382,22 +468,30 @@ def latent_store(
 
 
 __all__ = [
+    "ConvBatch",
+    "ConvStream",
+    "FP4BlockScales",
     "FP8TensorScales",
     "GQAPrologueOutput",
     "HeadKVCache",
     "HeadNorm",
     "KVCacheFormat",
+    "KVShortConv",
     "LatentKVCache",
     "MLAExpandedKV",
     "MLAPrologueOutput",
     "MRope",
     "MXFP8Scales",
+    "PackedMXFP8Rows",
+    "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
+    "RelativeHeadNorm",
     "RopeStyle",
     "Rotary",
     "gqa_prologue",
     "latent_store",
     "mla_prologue",
+    "mla_prologue_kernel",
     "qk_norm_rope",
 ]
 

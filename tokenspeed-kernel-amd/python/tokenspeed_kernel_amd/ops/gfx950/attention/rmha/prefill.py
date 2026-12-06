@@ -53,7 +53,6 @@ class AttentionConfig:
     BLOCK_M: gl.constexpr
     BLOCK_N: gl.constexpr
     NUM_WARPS: gl.constexpr
-    BATCH_SIZE: gl.constexpr
     HAS_LSE: gl.constexpr
     WINDOW_LEFT: gl.constexpr
     REL_EXTENT: gl.constexpr
@@ -86,7 +85,6 @@ class AttentionConfig:
         BLOCK_M,
         BLOCK_N,
         NUM_WARPS,
-        BATCH_SIZE,
         HAS_LSE,
         WINDOW_LEFT,
         REL_EXTENT,
@@ -145,7 +143,6 @@ class AttentionConfig:
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_N = gl.constexpr(BLOCK_N)
         self.NUM_WARPS = gl.constexpr(NUM_WARPS)
-        self.BATCH_SIZE = gl.constexpr(BATCH_SIZE)
         self.HAS_LSE = gl.constexpr(HAS_LSE)
         self.WINDOW_LEFT = gl.constexpr(WINDOW_LEFT)
         self.REL_EXTENT = gl.constexpr(REL_EXTENT)
@@ -473,8 +470,9 @@ class ProgramScheduler:
     q_head: gl.tensor
     q_slot: gl.tensor
     q_cycles_per_batch_group: gl.tensor
-    batch_slots: gl.constexpr
-    q_slots: gl.constexpr
+    batch_size: gl.tensor
+    batch_slots: gl.tensor
+    q_slots: gl.tensor
 
     @gluon.constexpr_function
     def __init__(
@@ -489,6 +487,7 @@ class ProgramScheduler:
         q_head,
         q_slot,
         q_cycles_per_batch_group,
+        batch_size,
         batch_slots,
         q_slots,
     ):
@@ -502,11 +501,19 @@ class ProgramScheduler:
         self.q_head = q_head
         self.q_slot = q_slot
         self.q_cycles_per_batch_group = q_cycles_per_batch_group
-        self.batch_slots = gl.constexpr(batch_slots)
-        self.q_slots = gl.constexpr(q_slots)
+        self.batch_size = batch_size
+        self.batch_slots = batch_slots
+        self.q_slots = q_slots
 
     @gluon.jit
-    def create(cfg, batch_size, max_seqlen_q, swizzled_order: gl.constexpr):
+    def create(
+        cfg,
+        batch_size,
+        batch_slots,
+        q_slots,
+        max_seqlen_q,
+        swizzled_order: gl.constexpr,
+    ):
         num_q_blocks = (max_seqlen_q + cfg.BLOCK_M - 1) // cfg.BLOCK_M
 
         start_pid = gl.program_id(axis=0)
@@ -516,20 +523,13 @@ class ProgramScheduler:
         logical_pid = xcd * pids_per_xcd + local_pid
 
         if swizzled_order:
-            max_batch_slots: gl.constexpr = cfg.NUM_BLOCKS // cfg.N_HEADS
-            if cfg.BATCH_SIZE < max_batch_slots:
-                batch_slots: gl.constexpr = cfg.BATCH_SIZE
-            else:
-                batch_slots: gl.constexpr = max_batch_slots
-            q_slots: gl.constexpr = cfg.NUM_BLOCKS // (batch_slots * cfg.N_HEADS)
-
+            # batch_slots requests run side by side, each split over q_slots
+            # workgroups per head (see _get_slot_split).
             q_cycles_per_batch_group = (num_q_blocks + q_slots - 1) // q_slots
-            num_batch_groups: gl.constexpr = (
-                cfg.BATCH_SIZE + batch_slots - 1
-            ) // batch_slots
+            num_batch_groups = (batch_size + batch_slots - 1) // batch_slots
             total_work = num_batch_groups * q_cycles_per_batch_group
 
-            active_slots: gl.constexpr = batch_slots * cfg.N_HEADS * q_slots
+            active_slots = batch_slots * cfg.N_HEADS * q_slots
             slot_valid = logical_pid < active_slots
             safe_pid = gl.where(slot_valid, logical_pid, 0)
             q_slot = safe_pid % q_slots
@@ -539,10 +539,10 @@ class ProgramScheduler:
             zero = logical_pid - logical_pid
             work = zero
         else:
+            # Flat order: workgroups stride over (request, head, query block)
+            # items, and the slot split is unused.
             total_work = batch_size * cfg.N_HEADS * num_q_blocks
             zero = logical_pid - logical_pid
-            batch_slots: gl.constexpr = 1
-            q_slots: gl.constexpr = 1
             slot_valid = logical_pid >= 0
             batch_slot = zero
             q_head = zero
@@ -561,6 +561,7 @@ class ProgramScheduler:
             q_head,
             q_slot,
             q_cycles_per_batch_group,
+            batch_size,
             batch_slots,
             q_slots,
         )
@@ -587,6 +588,7 @@ class ProgramScheduler:
             self.q_head,
             self.q_slot,
             self.q_cycles_per_batch_group,
+            self.batch_size,
             self.batch_slots,
             self.q_slots,
         )
@@ -620,12 +622,23 @@ class ProgramScheduler:
             query_block_dec = q_cycle * self.q_slots + (self.q_slots - 1 - self.q_slot)
             query_block = gl.where(q_cycle % 2 == 0, query_block_inc, query_block_dec)
             batch = batch_group * self.batch_slots + self.batch_slot
-            valid = self.slot_valid & (query_block < self.num_q_blocks)
+            # The last batch group can be partly filled; its spare batch slots
+            # must not read past the end of cu_seqlens.
+            valid = (
+                self.slot_valid
+                & (batch < self.batch_size)
+                & (query_block < self.num_q_blocks)
+            )
 
             safe_batch = gl.where(valid, batch, 0)
             seq_base = gl.load(cu_seqlens_ptr + safe_batch)
             seq_end = gl.load(cu_seqlens_ptr + safe_batch + 1)
             seq_len = seq_end - seq_base
+            # Masked as in the mha kernel. With the slot split a runtime value,
+            # an unmasked query_block lets LLVM rewrite the KV loop's trip count
+            # in terms of the outer work counter; the extra live values change
+            # register allocation, and the rel-bias loads end up scheduled late
+            # in the KV loop (3-5% slower for 32 bf16 heads and few requests).
             program = AttentionProgram.initialize_from_state(
                 cfg,
                 q_ptr,
@@ -636,7 +649,7 @@ class ProgramScheduler:
                 lse_ptr,
                 seq_base,
                 seq_len,
-                query_block,
+                gl.where(valid, query_block, 0),
                 self.q_head,
             )
             return program, valid & (program.q_start < program.seq_len)
@@ -663,58 +676,6 @@ class ProgramScheduler:
                 q_head,
             )
             return program, program.q_start < program.seq_len
-
-
-@gluon.jit
-def process_single_attention_tile(program: AttentionProgram):
-    cfg = program.cfg
-    q = program.load_q(other=0.0)
-
-    k_offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(1, cfg.k_layout))
-    k_offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.k_layout))
-    k_offsets = cfg.k_strides.offsets(
-        program.seq_base + k_offs_n[None, :], program.kv_head, k_offs_d[:, None]
-    )
-    k_mask = k_offs_n[None, :] < program.seq_len
-    k = cdna4.buffer_load(program.k_ptr, k_offsets, mask=k_mask, other=0.0)
-
-    v_offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.v_layout))
-    v_offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.v_layout))
-    v_offsets = cfg.v_strides.offsets(
-        program.seq_base + v_offs_n[:, None], program.kv_head, v_offs_d[None, :]
-    )
-    v_mask = v_offs_n[:, None] < program.seq_len
-    v = cdna4.buffer_load(program.v_ptr, v_offsets, mask=v_mask, other=0.0)
-
-    qk = program.compute_qk(q, k)
-    qk = program.apply_rel_bias(qk, 0)
-
-    mask_offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout))
-    mask_offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout))
-    valid = mask_offs_m[:, None] < program.seq_len
-    valid &= mask_offs_n[None, :] < program.seq_len
-    valid &= mask_offs_n[None, :] <= mask_offs_m[:, None]
-    if cfg.WINDOW_LEFT >= 0:
-        valid &= mask_offs_m[:, None] <= mask_offs_n[None, :] + cfg.WINDOW_LEFT
-
-    qk = gl.where(valid, qk, -1.0e20)
-    row_has_valid = gl.any(valid, axis=1)
-    row_max = max(qk, 1)
-    m_i = gl.where(row_has_valid, row_max, 0.0)
-    m_i_scaled = m_i * cfg.SM_SCALE
-    p = gl.where(valid, gl.exp2(qk * cfg.SM_SCALE - m_i_scaled[:, None]), 0.0)
-    l_i = gl.sum(p, axis=1)
-    acc = gl.zeros([cfg.BLOCK_M, cfg.HEAD_DIM], dtype=gl.float32, layout=cfg.pv_layout)
-    p = p.to(program.q_ptr.dtype.element_ty)
-    p = gl.convert_layout(p, cfg.p_layout)
-    acc = program.compute_pv(p, v, acc)
-
-    program.store_lse(l_i, m_i)
-    denom = gl.where(l_i > 0.0, l_i, 1.0)
-    recip_denom = 1.0 / denom
-    output = acc * recip_denom[:, None]
-    output = gl.convert_layout(output, cfg.store_layout)
-    program.store_output(output)
 
 
 @gluon.jit
@@ -803,20 +764,56 @@ def process_attention_tile(
 
 
 @gluon.jit
-def process_sliding_attention_tile(
+def process_sliding_kv_tile(
     program: AttentionProgram,
     k_smem: gl.shared_memory_descriptor,
     v_smem: gl.shared_memory_descriptor,
+    q,
+    kv_start,
+    mask_n,
+    mask_diff,
+    m_i,
+    l_i,
+    acc,
 ):
+    cfg = program.cfg
+    k_offsets, offs_n = program.make_k_offsets(kv_start)
+    v_offsets = program.make_v_offsets(kv_start)
+    mask = offs_n[:, None] < program.seq_len
+    program.issue_load_k(k_offsets, k_smem, mask=mask)
+    program.issue_load_v(v_offsets, v_smem, mask=mask, other=0.0)
+
+    valid = mask_diff.to(gl.uint32) <= cfg.WINDOW_LEFT
+    if kv_start + cfg.BLOCK_N > program.seq_len:
+        valid &= mask_n[None, :] < program.seq_len
+
+    async_copy.wait_group(1)
+    k = program.shared_load_k(k_smem)
+    qk = program.compute_qk(q, k)
+    qk = program.apply_rel_bias(qk, kv_start)
+    qk = gl.where(valid, qk, -float("inf"))
+    p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
+
+    async_copy.wait_group(0)
+    v = program.shared_load_v(v_smem)
+    acc = program.compute_pv(p, v, acc)
+    return m_i, l_i, acc
+
+
+@gluon.jit
+def process_short_window_attention_tile(
+    program: AttentionProgram,
+    k_smem: gl.shared_memory_descriptor,
+    v_smem: gl.shared_memory_descriptor,
+    MAX_KV_TILES: gl.constexpr,
+):
+    # A short window is unrolled, so the compiler can overlap its tiles.
     cfg = program.cfg
     q = program.load_q()
     m_i, l_i, acc = program.init_attention_state()
 
     kv_start = program.q_start - cfg.WINDOW_LEFT
     kv_start = gl.where(kv_start > 0, (kv_start // cfg.BLOCK_N) * cfg.BLOCK_N, 0)
-    num_kv_tiles: gl.constexpr = (
-        cfg.BLOCK_M + cfg.WINDOW_LEFT + cfg.BLOCK_N - 1
-    ) // cfg.BLOCK_N
     offs_m = program.q_start + gl.arange(
         0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout)
     )
@@ -825,29 +822,53 @@ def process_sliding_attention_tile(
     )
     mask_diff = offs_m[:, None] - mask_n[None, :]
 
-    for _ in gl.static_range(num_kv_tiles):
-        k_offsets, offs_n = program.make_k_offsets(kv_start)
-        v_offsets = program.make_v_offsets(kv_start)
-        mask = offs_n[:, None] < program.seq_len
-        program.issue_load_k(k_offsets, k_smem, mask=mask)
-        program.issue_load_v(v_offsets, v_smem, mask=mask, other=0.0)
-
-        valid = mask_diff.to(gl.uint32) <= cfg.WINDOW_LEFT
-        if kv_start + cfg.BLOCK_N > program.seq_len:
-            valid &= mask_n[None, :] < program.seq_len
-
-        async_copy.wait_group(1)
-        k = program.shared_load_k(k_smem)
-        qk = program.compute_qk(q, k)
-        qk = program.apply_rel_bias(qk, kv_start)
-        qk = gl.where(valid, qk, -float("inf"))
-        p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
-
-        async_copy.wait_group(0)
-        v = program.shared_load_v(v_smem)
-        acc = program.compute_pv(p, v, acc)
+    for _ in gl.static_range(MAX_KV_TILES):
+        m_i, l_i, acc = process_sliding_kv_tile(
+            program, k_smem, v_smem, q, kv_start, mask_n, mask_diff, m_i, l_i, acc
+        )
         kv_start = kv_start + cfg.BLOCK_N
+        mask_n = mask_n + cfg.BLOCK_N
+        mask_diff = mask_diff - cfg.BLOCK_N
 
+    program.store_lse(l_i, m_i)
+    denom = gl.where(l_i > 0.0, l_i, 1.0)
+    recip_denom = 1.0 / denom
+    output = acc * recip_denom[:, None]
+    output = gl.convert_layout(output, cfg.store_layout)
+    program.store_output(output)
+
+
+@gluon.jit
+def process_long_window_attention_tile(
+    program: AttentionProgram,
+    k_smem: gl.shared_memory_descriptor,
+    v_smem: gl.shared_memory_descriptor,
+):
+    # A long window (such as 4096) loops over only the tiles that both the
+    # window and the request reach: unrolling it compiles slowly and makes
+    # a short request pay for the whole window.
+    cfg = program.cfg
+    q = program.load_q()
+    m_i, l_i, acc = program.init_attention_state()
+
+    kv_start = program.q_start - cfg.WINDOW_LEFT
+    kv_start = gl.where(kv_start > 0, (kv_start // cfg.BLOCK_N) * cfg.BLOCK_N, 0)
+    offs_m = program.q_start + gl.arange(
+        0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout)
+    )
+    mask_n = kv_start + gl.arange(
+        0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout)
+    )
+    mask_diff = offs_m[:, None] - mask_n[None, :]
+
+    kv_end = program.q_start + cfg.BLOCK_M
+    kv_end = gl.where(kv_end < program.seq_len, kv_end, program.seq_len)
+    num_kv_tiles = (kv_end - kv_start + cfg.BLOCK_N - 1) // cfg.BLOCK_N
+    for _ in range(0, num_kv_tiles):
+        m_i, l_i, acc = process_sliding_kv_tile(
+            program, k_smem, v_smem, q, kv_start, mask_n, mask_diff, m_i, l_i, acc
+        )
+        kv_start = kv_start + cfg.BLOCK_N
         mask_n = mask_n + cfg.BLOCK_N
         mask_diff = mask_diff - cfg.BLOCK_N
 
@@ -864,7 +885,14 @@ def process_sliding_attention_tile(
 # ===-----------------------------------------------------------------------===#
 
 
-@gluon.jit
+# The batch size, its slot split, and the longest query length change with
+# every prefill batch. They are runtime arguments, and Triton's value
+# specialization (equal to 1, divisible by 16) is turned off for them, so each
+# model config compiles once.
+_PER_CALL_ARGS = ["batch_size", "batch_slots", "q_slots", "max_seqlen_q"]
+
+
+@gluon.jit(do_not_specialize=_PER_CALL_ARGS)
 def gluon_rel_mha_prefill_gfx950(
     q_ptr,
     k_ptr,
@@ -889,7 +917,9 @@ def gluon_rel_mha_prefill_gfx950(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    BATCH_SIZE: gl.constexpr,
+    batch_size,
+    batch_slots,
+    q_slots,
     max_seqlen_q,
     HAS_LSE: gl.constexpr,
     WINDOW_LEFT: gl.constexpr,
@@ -908,7 +938,6 @@ def gluon_rel_mha_prefill_gfx950(
         BLOCK_M,
         BLOCK_N,
         NUM_WARPS,
-        BATCH_SIZE,
         HAS_LSE,
         -1,
         REL_EXTENT,
@@ -930,7 +959,9 @@ def gluon_rel_mha_prefill_gfx950(
         cfg.v_smem_layout,
     )
 
-    scheduler = ProgramScheduler.create(cfg, BATCH_SIZE, max_seqlen_q, True)
+    scheduler = ProgramScheduler.create(
+        cfg, batch_size, batch_slots, q_slots, max_seqlen_q, True
+    )
     mask_offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout))
     mask_offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout))
     boundary_mask0 = mask_offs_n[None, :] <= mask_offs_m[:, None]
@@ -946,18 +977,18 @@ def gluon_rel_mha_prefill_gfx950(
             lse_ptr,
             cu_seqlens_ptr,
         )
+        # Requests shorter than BLOCK_N take the same path as longer ones. A
+        # separate register-only path for them let the gfx950 compiler reuse
+        # the spill slot of a loop-invariant buffer descriptor, so the next
+        # tile on the same workgroup read K from the wrong tensor.
         if active:
-            if program.seq_len < cfg.BLOCK_N:
-                if program.q_start == 0:
-                    process_single_attention_tile(program)
-            else:
-                process_attention_tile(
-                    program, k_smem, v_smem, boundary_mask0, boundary_mask1
-                )
+            process_attention_tile(
+                program, k_smem, v_smem, boundary_mask0, boundary_mask1
+            )
         scheduler = scheduler.advance()
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=_PER_CALL_ARGS)
 def gluon_rel_mha_prefill_sliding_gfx950(
     q_ptr,
     k_ptr,
@@ -982,7 +1013,9 @@ def gluon_rel_mha_prefill_sliding_gfx950(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    BATCH_SIZE: gl.constexpr,
+    batch_size,
+    batch_slots,
+    q_slots,
     max_seqlen_q,
     HAS_LSE: gl.constexpr,
     WINDOW_LEFT: gl.constexpr,
@@ -1001,7 +1034,6 @@ def gluon_rel_mha_prefill_sliding_gfx950(
         BLOCK_M,
         BLOCK_N,
         NUM_WARPS,
-        BATCH_SIZE,
         HAS_LSE,
         WINDOW_LEFT,
         REL_EXTENT,
@@ -1023,7 +1055,13 @@ def gluon_rel_mha_prefill_sliding_gfx950(
         cfg.v_smem_layout,
     )
 
-    scheduler = ProgramScheduler.create(cfg, BATCH_SIZE, max_seqlen_q, False)
+    # Number of KV tiles a BLOCK_M query tile can see through the window.
+    MAX_KV_TILES: gl.constexpr = (
+        cfg.BLOCK_M + cfg.WINDOW_LEFT + cfg.BLOCK_N - 1
+    ) // cfg.BLOCK_N
+    scheduler = ProgramScheduler.create(
+        cfg, batch_size, batch_slots, q_slots, max_seqlen_q, False
+    )
     while scheduler.has_work():
         program, active = scheduler.get_program(
             q_ptr,
@@ -1034,13 +1072,36 @@ def gluon_rel_mha_prefill_sliding_gfx950(
             lse_ptr,
             cu_seqlens_ptr,
         )
+        # Requests shorter than BLOCK_N take the same path as longer ones. A
+        # separate register-only path for them let the gfx950 compiler reuse
+        # the spill slot of a loop-invariant buffer descriptor, so the next
+        # tile on the same workgroup read K from the wrong tensor.
         if active:
-            if program.seq_len < cfg.BLOCK_N:
-                if program.q_start == 0:
-                    process_single_attention_tile(program)
+            if MAX_KV_TILES <= 8:
+                process_short_window_attention_tile(
+                    program, k_smem, v_smem, MAX_KV_TILES
+                )
             else:
-                process_sliding_attention_tile(program, k_smem, v_smem)
+                process_long_window_attention_tile(program, k_smem, v_smem)
         scheduler = scheduler.advance()
+
+
+# Persistent grid size; AttentionConfig.NUM_BLOCKS mirrors it in the kernels.
+_NUM_BLOCKS = 512
+
+
+def _get_slot_split(batch_size: int, n_heads: int) -> tuple[int, int]:
+    """Static persistent schedule: how many requests run side by side
+    (batch slots) and how many workgroups split each request's query blocks
+    per head (q slots), so that batch_slots * n_heads * q_slots fits the grid.
+
+    It follows the batch size, so the kernels take it as runtime arguments:
+    compile-time ones would recompile them for every new batch size while
+    serving. Computing it once per launch here keeps the integer divisions
+    out of every workgroup.
+    """
+    batch_slots = min(batch_size, _NUM_BLOCKS // n_heads)
+    return batch_slots, _NUM_BLOCKS // (batch_slots * n_heads)
 
 
 class LaunchConfig(NamedTuple):
@@ -1052,6 +1113,8 @@ class LaunchConfig(NamedTuple):
     block_n: int
     num_warps: int
     batch_size: int
+    batch_slots: int
+    q_slots: int
     max_seqlen: int
     window_left: int
     rel_extent: int
@@ -1075,6 +1138,7 @@ def get_config(
     block_n = 64
     num_warps = 4
     batch_size = cu_seqlens_q.numel() - 1
+    batch_slots, q_slots = _get_slot_split(batch_size, n_heads)
     window_left = window_left if window_left >= 0 else -1
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
@@ -1088,11 +1152,13 @@ def get_config(
         block_n=block_n,
         num_warps=num_warps,
         batch_size=batch_size,
+        batch_slots=batch_slots,
+        q_slots=q_slots,
         max_seqlen=max_seqlen,
         window_left=window_left,
         rel_extent=0,
         rel_bias_qk_scale=1.0 / softmax_scale,
-        grid=(512,),
+        grid=(_NUM_BLOCKS,),
     )
 
 
@@ -1158,6 +1224,8 @@ def launch_gluon_rel_mha_prefill_gfx950(
         config.block_n,
         config.num_warps,
         config.batch_size,
+        config.batch_slots,
+        config.q_slots,
         config.max_seqlen,
         has_lse,
         config.window_left,

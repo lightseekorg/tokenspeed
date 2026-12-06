@@ -24,19 +24,27 @@ from typing import ClassVar
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import (
+    FP4BlockScales,
     HeadKVCache,
     MXFP8Scales,
 )
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.kvcache.triton import (
+    dequant_gather_kv_mxfp8,
+    quantize_store_kv_fp4,
     quantize_store_kv_mxfp8,
     store_kv_cache,
 )
+from typing_extensions import override
 
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    FP4_KV_SCALE_BLOCK_SIZE,
+    FP4_VALUE_SCALE_PLANE,
     MXFP8_KV_SCALE_TILE_TOKENS,
     MXFP8_SCALE_BLOCK_SIZE,
+    is_flat_kv_plane,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -105,14 +113,43 @@ class MHATokenToKVPool(CachePool):
         "v": "v_buffer",
     }
 
+    @override
+    def atom_pages_per_block(
+        self, group_id: str, kernel_page_size: int, *, write_slot_dtype: torch.dtype
+    ) -> int:
+        for (_, plane), field_id in self.layer_fields.items():
+            if plane not in ("k", "v"):
+                continue
+            field = self.arena.plan.field(field_id)
+            if field.group_id != group_id:
+                continue
+            if not is_flat_kv_plane(field.plane_id):
+                continue
+            if self._layer_kv_head_counts is not None:
+                raise NotImplementedError(
+                    "FlatKV atom pages currently require uniform K/V head geometry"
+                )
+        return super().atom_pages_per_block(
+            group_id, kernel_page_size, write_slot_dtype=write_slot_dtype
+        )
+
     def get_kv_size_bytes(self):
-        # Different layer views may share an address through the memory plan.
-        # Count each physical region once, independent of Python identity.
-        k_caches = {t.data_ptr(): t for t in self.k_buffer if t is not None}
-        v_caches = {t.data_ptr(): t for t in self.v_buffer if t is not None}
-        k_size_bytes = sum(t.nbytes for t in k_caches.values())
-        v_size_bytes = sum(t.nbytes for t in v_caches.values())
-        return k_size_bytes, v_size_bytes
+        # Count planned payload, not the atom view's span across neighboring
+        # fields. Aliased layer views still count once by their base address.
+        def planned_size(buffers, plane):
+            sizes = {}
+            for layer, buf in enumerate(buffers):
+                if buf is None:
+                    continue
+                field = self.arena.plan.field(self.layer_fields[(layer, plane)])
+                group = self.arena.plan.group(field.group_id)
+                sizes[buf.data_ptr()] = group.page_count * field.payload_bytes
+            return sum(sizes.values())
+
+        return (
+            planned_size(self.k_buffer, "k"),
+            planned_size(self.v_buffer, "v"),
+        )
 
     def _layer_row_view(self, buf: torch.Tensor, layer_id: int) -> torch.Tensor:
         """Per-layer token-row view over one byte-uniform cache field.
@@ -127,7 +164,11 @@ class MHATokenToKVPool(CachePool):
         heads_l = self._layer_heads_per_rank(layer_id)
         if heads_l == self.head_num:
             return buf
-        return buf.reshape(-1, heads_l, self.head_dim)
+        return (
+            buf.view(buf.shape[0], -1, heads_l, self.head_dim)
+            if buf.ndim == 4
+            else buf.view(-1, heads_l, self.head_dim)
+        )
 
     def _layer_heads_per_rank(self, layer_id: int) -> int:
         counts = self._layer_kv_head_counts
@@ -197,6 +238,10 @@ class MHATokenToKVPool(CachePool):
         cache_v: torch.Tensor,
     ):
         layer_id = layer.layer_id
+        # Wait for the layer's Host load: a tail hit loads the page these
+        # rows land in whole.
+        if self.layerwise_load_tracker is not None:
+            self.layerwise_load_tracker.wait_for_layer(layer_id)
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
             cache_v = cache_v.to(self.dtype)
@@ -295,6 +340,66 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
             self._layer_scale_view(v_sf, layer_id),
         )
 
+    def dequant_kv_view(
+        self,
+        layer_id: int,
+        page_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        query_lens: torch.Tensor | int,
+        window_left: int,
+        kernel_page_size: int,
+        *,
+        scratch: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """BF16 paged view of the pages one attention call reads.
+
+        Dequantizes the pages a BF16 kernel would read for each request --
+        all of them, or for a sliding window those holding the last
+        ``query_lens + window_left`` keys plus a spare page -- into
+        ``scratch`` (contiguous BF16 key and value buffers), and returns
+        ``(k_cache, v_cache, page_table)`` in the ``[pages, kernel_page_size,
+        heads, head_dim]`` shape the backends pass to their kernels. The values equal the cache's dequantized values
+        bit for bit, so the kernel's result is that of the MXFP8 cache.
+        The caller sizes ``scratch`` for the call's pages: pages past its end
+        are not gathered.
+        """
+        heads = self._layer_heads_per_rank(layer_id)
+        k_rows = self.get_key_buffer(layer_id).view(-1, heads, self.head_dim)
+        v_rows = self.get_value_buffer(layer_id).view(-1, heads, self.head_dim)
+        kp = kernel_page_size
+        last = torch.div(seq_lens + kp - 1, kp, rounding_mode="floor")
+        if window_left >= 0:
+            start = seq_lens - query_lens - window_left - 1
+            first = torch.div(start, kp, rounding_mode="floor") - 1
+            first = torch.minimum(torch.clamp(first, min=0), last)
+        else:
+            first = torch.zeros_like(last)
+        rows = scratch[0].numel() // (heads * self.head_dim) // kp * kp
+        elements = rows * heads * self.head_dim
+        k_out = scratch[0].view(-1)[:elements].view(rows, heads, -1)
+        v_out = scratch[1].view(-1)[:elements].view(rows, heads, -1)
+        out_page_table = torch.empty_like(page_table)
+        dequant_gather_kv_mxfp8(
+            k_rows,
+            v_rows,
+            self.k_scale_buffer[layer_id],
+            self.v_scale_buffer[layer_id],
+            page_table,
+            seq_lens,
+            first.to(torch.int32),
+            (last - first).to(torch.int32),
+            k_out,
+            v_out,
+            out_page_table,
+            kernel_page_size=kp,
+            page_tokens=self._layer_page_tokens(layer_id),
+        )
+        return (
+            k_out.view(-1, kp, heads, self.head_dim),
+            v_out.view(-1, kp, heads, self.head_dim),
+            out_page_table,
+        )
+
     def kv_write_target(
         self, layer_id: int, slots: torch.Tensor, write_mask: torch.Tensor | None
     ) -> HeadKVCache:
@@ -321,6 +426,10 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
     ):
         """Quantize K/V rows to MXFP8 and scatter them with their block scales."""
         layer_id = layer.layer_id
+        # Wait for the layer's Host load: a tail hit loads the page these
+        # rows land in whole.
+        if self.layerwise_load_tracker is not None:
+            self.layerwise_load_tracker.wait_for_layer(layer_id)
         # Locs are per-layer view rows: target the served view
         k_rows = self._layer_row_view(self.k_buffer[layer_id], layer_id)
         v_rows = self._layer_row_view(self.v_buffer[layer_id], layer_id)
@@ -343,6 +452,151 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
             k_size += sf.numel() * sf.element_size()
         for sf in {
             buffer.data_ptr(): buffer for buffer in self.v_scale_buffer
+        }.values():
+            v_size += sf.numel() * sf.element_size()
+        return k_size, v_size
+
+
+class MHATokenToKVPoolFP4(MHATokenToKVPool):
+    """MHA KV pool storing packed E2M1 payloads with per-16 E4M3 scales.
+
+    Data buffers hold uint8 payloads of ``head_dim // 2`` bytes per head row
+    (two E2M1 channels per byte, even channel in the low nibble). FlatKV
+    stores each head's E4M3 scales immediately after its payload. Plane-based
+    caches store separate K scales in token-major order and separate V scales
+    interleaved over four consecutive tokens per head.
+    """
+
+    layer_plane_bindings: ClassVar[dict[str, str]] = {
+        **MHATokenToKVPool.layer_plane_bindings,
+        "k_scale": "k_scale_buffer",
+        FP4_VALUE_SCALE_PLANE: "v_scale_buffer",
+    }
+
+    def _bind_layer_planes(self) -> None:
+        if self.head_dim % FP4_KV_SCALE_BLOCK_SIZE:
+            raise ValueError(
+                f"FP4 head_dim must be divisible by {FP4_KV_SCALE_BLOCK_SIZE}"
+            )
+        # The kernels read and write uint8 payload bytes; keep that view.
+        self.store_dtype = torch.uint8
+        super()._bind_layer_planes()
+        for layer_id, (k, v, ks, vs) in enumerate(
+            zip(self.k_buffer, self.v_buffer, self.k_scale_buffer, self.v_scale_buffer)
+        ):
+            if k is None and v is None and ks is None and vs is None:
+                continue
+            if (
+                k is None
+                or v is None
+                or not valid_fp4_kv_layout(k, v, ks, vs, head_dim=self.head_dim)
+                or k.shape[1] != self.head_num
+                or any(
+                    plane is not None and not plane.is_contiguous()
+                    for plane in (ks, vs)
+                )
+            ):
+                raise ValueError(
+                    f"layer {layer_id} FP4 KV requires matching payload rows and "
+                    "inline or dense separate scale planes"
+                )
+
+    def _layer_row_view(self, buf: torch.Tensor, layer_id: int) -> torch.Tensor:
+        """Per-layer token rows of a packed payload or scale field.
+
+        Like the base reinterpretation for fewer-head layers, at the field's
+        own byte width, including any inline scales.
+        """
+        if self._layer_kv_head_counts is None:
+            return buf
+        heads_l = self._layer_heads_per_rank(layer_id)
+        if heads_l == self.head_num:
+            return buf
+        width = buf.shape[-1]
+        return (
+            buf.view(buf.shape[0], -1, heads_l, width)
+            if buf.ndim == 4
+            else buf.view(-1, heads_l, width)
+        )
+
+    def _get_key_buffer(self, layer_id: int):
+        buf = self.k_buffer[layer_id]
+        if buf is None:
+            raise ValueError(f"layer {layer_id} is a state layer; it has no KV buffer")
+        return self._layer_row_view(buf, layer_id)
+
+    def _get_value_buffer(self, layer_id: int):
+        buf = self.v_buffer[layer_id]
+        if buf is None:
+            raise ValueError(f"layer {layer_id} is a state layer; it has no KV buffer")
+        return self._layer_row_view(buf, layer_id)
+
+    def get_kv_scale_buffer(
+        self, layer_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
+        """Return separate K and V scales, or two None values for inline scales."""
+        if self.layerwise_load_tracker is not None:
+            self.layerwise_load_tracker.wait_for_layer(layer_id)
+        k_sf = self.k_scale_buffer[layer_id]
+        v_sf = self.v_scale_buffer[layer_id]
+        if self.k_buffer[layer_id] is None:
+            raise ValueError(f"layer {layer_id} is a state layer; it has no KV scales")
+        if k_sf is None:
+            return None, None
+        assert v_sf is not None
+        return (
+            self._layer_row_view(k_sf, layer_id),
+            self._layer_row_view(v_sf, layer_id),
+        )
+
+    def kv_write_target(
+        self, layer_id: int, slots: torch.Tensor, write_mask: torch.Tensor | None
+    ) -> HeadKVCache:
+        """Where the attention prologue writes this layer's K/V rows and scales."""
+        _head_rows_are_never_masked(write_mask)
+        k_cache, v_cache = self.get_kv_buffer(layer_id)
+        k_scale, v_scale = self.get_kv_scale_buffer(layer_id)
+        return HeadKVCache(
+            k_cache=k_cache,
+            v_cache=v_cache,
+            scales=None if k_scale is None else FP4BlockScales(k=k_scale, v=v_scale),
+            slots=slots,
+        )
+
+    def set_kv_buffer(
+        self,
+        layer: PagedAttention,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+    ):
+        """Quantize K/V rows to block-16 E2M1 and scatter them with their scales."""
+        layer_id = layer.layer_id
+        k_scale, v_scale = self.get_kv_scale_buffer(layer_id)
+        # Locs are per-layer view rows: target the served view.
+        quantize_store_kv_fp4(
+            cache_k,
+            cache_v,
+            self._get_key_buffer(layer_id),
+            self._get_value_buffer(layer_id),
+            k_scale,
+            v_scale,
+            loc,
+        )
+
+    def get_kv_size_bytes(self):
+        k_size, v_size = super().get_kv_size_bytes()
+        # Recurrent layers leave the hybrid pool's KV scale entries empty.
+        for sf in {
+            buffer.data_ptr(): buffer
+            for buffer in self.k_scale_buffer
+            if buffer is not None
+        }.values():
+            k_size += sf.numel() * sf.element_size()
+        for sf in {
+            buffer.data_ptr(): buffer
+            for buffer in self.v_scale_buffer
+            if buffer is not None
         }.values():
             v_size += sf.numel() * sf.element_size()
         return k_size, v_size

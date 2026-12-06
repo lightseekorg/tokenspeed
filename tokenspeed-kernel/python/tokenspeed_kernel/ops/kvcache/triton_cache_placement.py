@@ -53,6 +53,7 @@ def _translate_virtual_slots(
     VIRTUAL_COUNT: tl.constexpr,
     DEGREE: tl.constexpr,
     RANK: tl.constexpr,
+    INVALID: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -61,9 +62,10 @@ def _translate_virtual_slots(
     safe = tl.maximum(raw, 0)
     local, owner = virtual_block_to_local(safe // ROWS, DEGREE, RANK)
     owner = owner & (raw >= ROWS) & (raw < VIRTUAL_COUNT * ROWS)
-    slot = tl.where(owner, local * ROWS + safe % ROWS, 0)
+    slot = tl.where(owner, local * ROWS + safe % ROWS, INVALID)
     tl.store(destination + offsets, slot, mask=active)
-    tl.store(owner_mask + offsets, owner, mask=active)
+    if owner_mask is not None:
+        tl.store(owner_mask + offsets, owner, mask=active)
 
 
 def virtual_slots_to_local(
@@ -127,6 +129,7 @@ def virtual_slots_to_local(
             VIRTUAL_COUNT=virtual_block_count,
             DEGREE=degree,
             RANK=rank,
+            INVALID=0,
             BLOCK=256,
         )
     else:
@@ -142,6 +145,94 @@ def virtual_slots_to_local(
         out.copy_(torch.where(owned, local, 0))
         owner_mask.copy_(owned)
     return out, owner_mask
+
+
+def virtual_pages_to_local_table(
+    pages: torch.Tensor,
+    *,
+    pages_per_block: int,
+    virtual_block_count: int,
+    degree: int,
+    rank: int,
+) -> torch.Tensor:
+    """Translate a virtual page table to ``rank``'s local pages in one launch.
+
+    Page ``p`` lies in virtual block ``p // pages_per_block``, which
+    :func:`virtual_slots_to_local`'s rule places on one rank at the same
+    offset: translating pages with ``rows_per_page=pages_per_block`` is
+    translating their first token slots and dividing by the page size. Pages
+    ``rank`` does not hold (page 0's block, blocks past the capacity,
+    negative entries and other ranks' blocks) become -1 rather than a safe 0,
+    so the table carries its own ownership.
+
+    Args:
+        pages: Int32 or int64 virtual page ids of any shape.
+        pages_per_block: Pages per virtual block.
+        virtual_block_count: Scheduler capacity including null block 0.
+        degree: Number of owners (the KVP group width).
+        rank: Owner index in [0, degree).
+
+    Returns:
+        A contiguous int32 tensor of ``pages``' shape: local pages, or -1.
+    """
+    if pages_per_block <= 0 or virtual_block_count <= 1 or degree <= 0:
+        raise ValueError(
+            "virtual page geometry must be positive and include usable pages"
+        )
+    if not 0 <= rank < degree:
+        raise ValueError("virtual page owner rank is out of range")
+    if pages.dtype not in (torch.int32, torch.int64):
+        raise TypeError("virtual pages must be int32 or int64")
+    out = torch.empty(pages.shape, dtype=torch.int32, device=pages.device)
+    if pages.numel() == 0:
+        return out
+    if pages.is_cuda or pages.device.type == "npu":
+        _translate_virtual_slots[(triton.cdiv(pages.numel(), 256),)](
+            pages.contiguous(),
+            out,
+            None,
+            pages.numel(),
+            ROWS=pages_per_block,
+            VIRTUAL_COUNT=virtual_block_count,
+            DEGREE=degree,
+            RANK=rank,
+            INVALID=-1,
+            BLOCK=256,
+        )
+        return out
+    local, owned = virtual_slots_to_local(
+        pages,
+        rows_per_page=pages_per_block,
+        virtual_block_count=virtual_block_count,
+        degree=degree,
+        rank=rank,
+    )
+    return out.copy_(torch.where(owned, local, -1))
+
+
+@triton.jit(do_not_specialize=["COUNT"])
+def _count_slots_by_owner(
+    Slots,
+    Counts,
+    # The row count follows the forward's history; runtime so every history
+    # shares one binary.
+    COUNT,
+    ROWS: tl.constexpr,
+    DEGREE: tl.constexpr,
+    OWNERS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Counts[b, o]: rows of block b that owner o holds.
+    block = tl.program_id(0)
+    offsets = block.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    active = offsets < COUNT
+    slot = tl.load(Slots + offsets, mask=active, other=ROWS).to(tl.int64)
+    owner = ((slot // ROWS - 1) % DEGREE).to(tl.int32)
+    owners = tl.arange(0, OWNERS)
+    hit = (owner[:, None] == owners[None, :]) & active[:, None]
+    tl.store(
+        Counts + block.to(tl.int64) * OWNERS + owners, tl.sum(hit.to(tl.int32), axis=0)
+    )
 
 
 @triton.jit(do_not_specialize=["SSTRIDE", "OSTRIDE", "WIDTH"])
@@ -285,6 +376,7 @@ def compact_owned_slots(
 @triton.jit(do_not_specialize=["COUNT", "SEND_ROWS"])
 def _split_slots_by_owner(
     Slots,
+    Carry,
     GatheredIndex,
     Fetch,
     # The row count follows the forward's history and the send width its
@@ -297,28 +389,33 @@ def _split_slots_by_owner(
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    # One program walks the rows in order, carrying each owner's running row
-    # count across blocks.
+    # Each program places one block of rows; Carry[b, o] is owner o's row
+    # count in the blocks before b.
+    block = tl.program_id(0)
     owners = tl.arange(0, OWNERS)
-    carry = tl.zeros((OWNERS,), dtype=tl.int32)
-    for start in range(0, COUNT, BLOCK):
-        offsets = start + tl.arange(0, BLOCK)
-        active = offsets < COUNT
-        slot = tl.load(Slots + offsets, mask=active, other=ROWS).to(tl.int64)
-        previous = slot // ROWS - 1
-        owner = (previous % DEGREE).to(tl.int32)
-        hit = (owner[:, None] == owners[None, :]) & active[:, None]
-        hits = hit.to(tl.int32)
-        running = tl.cumsum(hits, axis=0) + carry[None, :]
-        within = tl.sum(tl.where(hit, running, 0), axis=1) - 1
-        tl.store(GatheredIndex + offsets, owner * SEND_ROWS + within, mask=active)
-        local = (previous // DEGREE + 1) * ROWS + slot % ROWS
-        tl.store(
-            Fetch + within,
-            local.to(Fetch.dtype.element_ty),
-            mask=active & (owner == RANK),
-        )
-        carry += tl.sum(hits, axis=0)
+    # A single tile has no preceding rows. Keep the grid check at runtime
+    # so crossing the one-tile boundary does not compile a new binary.
+    if tl.num_programs(0) == 1:
+        carry = tl.zeros((OWNERS,), dtype=tl.int32)
+    else:
+        carry = tl.load(Carry + block.to(tl.int64) * OWNERS + owners)
+    offsets = block.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    active = offsets < COUNT
+    slot = tl.load(Slots + offsets, mask=active, other=ROWS).to(tl.int64)
+    previous = slot // ROWS - 1
+    owner = (previous % DEGREE).to(tl.int32)
+    hit = (owner[:, None] == owners[None, :]) & active[:, None]
+    running = tl.cumsum(hit.to(tl.int32), axis=0) + carry[None, :]
+    within = tl.sum(tl.where(hit, running, 0), axis=1) - 1
+    tl.store(
+        GatheredIndex + offsets, owner.to(tl.int64) * SEND_ROWS + within, mask=active
+    )
+    local = (previous // DEGREE + 1) * ROWS + slot % ROWS
+    tl.store(
+        Fetch + within,
+        local.to(Fetch.dtype.element_ty),
+        mask=active & (owner == RANK),
+    )
 
 
 def split_slots_by_owner(
@@ -346,6 +443,7 @@ def split_slots_by_owner(
         degree: Number of owners.
         rank: The owner whose rows ``fetch`` receives.
         send_rows: Rows every owner contributes; at least any owner's count.
+            The gathered span, ``degree * send_rows``, must fit int32 indexing.
         gathered_index: Int32 output [rows]: each row's all-gather output row.
         fetch: Output [>= rank's row count] in the slots' dtype: the physical
             slots of ``rank``'s rows, in order. Entries past that count keep
@@ -356,6 +454,9 @@ def split_slots_by_owner(
     """
     if block_granularity <= 0 or degree <= 0 or not 0 <= rank < degree:
         raise ValueError("invalid owner split geometry")
+    # GatheredIndex and the per-owner prefix counts use signed int32.
+    if send_rows < 0 or degree * send_rows > 2**31:
+        raise ValueError("owner split gather rows must fit int32 indices")
     if (
         slots.dim() != 1
         or not slots.is_contiguous()
@@ -368,15 +469,37 @@ def split_slots_by_owner(
     if slots.numel() == 0:
         return
     if slots.is_cuda:
-        _split_slots_by_owner[(1,)](
+        # Count each block's rows per owner, scan the counts across blocks,
+        # then place every block in parallel from its owners' carried counts.
+        owners = triton.next_power_of_2(degree)
+        blocks = triton.cdiv(slots.numel(), 1024)
+        # The one-tile kernel does not read Carry; reuse an int32 output
+        # pointer to keep the same signature without allocating scratch.
+        carry = gathered_index
+        if blocks > 1:
+            counts = torch.empty(
+                (blocks, owners), dtype=torch.int32, device=slots.device
+            )
+            _count_slots_by_owner[(blocks,)](
+                slots,
+                counts,
+                slots.numel(),
+                ROWS=block_granularity,
+                DEGREE=degree,
+                OWNERS=owners,
+                BLOCK=1024,
+            )
+            carry = torch.cumsum(counts, dim=0, dtype=torch.int32).sub_(counts)
+        _split_slots_by_owner[(blocks,)](
             slots,
+            carry,
             gathered_index,
             fetch,
             slots.numel(),
             send_rows,
             ROWS=block_granularity,
             DEGREE=degree,
-            OWNERS=triton.next_power_of_2(degree),
+            OWNERS=owners,
             RANK=rank,
             BLOCK=1024,
         )
@@ -661,3 +784,113 @@ def kvp_local_visible_lengths(
         out.copy_(before * page_size + (after > before) * (visible_lengths % page_size))
         if local_lengths is not None:
             local_lengths.copy_(out[:, -1])
+
+
+# A mixed round's decode rows start past its extends: inputs at any alignment.
+@triton.jit(
+    do_not_specialize=["PSTRIDE", "COLS", "OFFSET"],
+    do_not_specialize_on_alignment=["Prefix", "SeqLens"],
+)
+def _decode_visible_lengths(
+    Prefix,
+    SeqLens,
+    LocalOut,
+    CacheOut,
+    PSTRIDE,
+    COLS,
+    OFFSET,
+    QUERIES: tl.constexpr,
+    GROUPS: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    q = tl.arange(0, BLOCK)
+    live = q < QUERIES
+    length = tl.maximum(tl.load(SeqLens + row).to(tl.int32) + OFFSET + q, 0)
+    page = length // PAGE
+    before = tl.load(Prefix + row * PSTRIDE + page, live, 0)
+    after = tl.load(Prefix + row * PSTRIDE + page + 1, live & (page < COLS), 0)
+    local = before * PAGE + tl.where(after > before, length % PAGE, 0)
+    tl.store(LocalOut + row * QUERIES + q, local, live)
+    cache = tl.maximum(local, 1)
+    for group in tl.static_range(GROUPS):
+        tl.store(CacheOut + (row * QUERIES + q) * GROUPS + group, cache, live)
+
+
+def kvp_decode_visible_lengths(
+    page_prefix: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    offset: int,
+    queries: int,
+    groups: int,
+    page_size: int,
+    local_lengths: torch.Tensor,
+    cache_lengths: torch.Tensor,
+) -> None:
+    """:func:`kvp_local_visible_lengths` of a decode's query endpoints, and
+    the kernel cache lengths derived from them, in one launch.
+
+    Query ``q < queries`` of request ``r`` ends at ``max(seq_lens[r] + offset
+    + q, 0)``; its local token count goes to ``local_lengths[r * queries + q]``
+    and, at least one, to ``cache_lengths`` at ``(r * queries + q) * groups +
+    g`` for every ``g < groups``: the endpoints, translation, clamp and
+    repeat a decode over ``groups`` folded head groups would run as separate
+    launches, value for value.
+
+    Args:
+        page_prefix: Exclusive owned-page counts [batch, max_pages + 1] from
+            compact_kvp_pages, rows contiguous.
+        seq_lens: Global sequence lengths [batch], contiguous.
+        offset: First query's endpoint relative to ``seq_lens``.
+        queries: Query rows per request.
+        groups: Copies of each cache length.
+        page_size: Tokens per kernel page.
+        local_lengths: Contiguous int32 [batch * queries] output.
+        cache_lengths: Contiguous int32 [batch * queries * groups] output.
+    """
+    batch = seq_lens.shape[0]
+    if (
+        seq_lens.dim() != 1
+        or not seq_lens.is_contiguous()
+        or page_prefix.dim() != 2
+        or page_prefix.shape[0] != batch
+        or page_prefix.stride(1) != 1
+        or queries < 1
+        or groups < 1
+    ):
+        raise ValueError("decode visible lengths need [batch] lengths and prefix rows")
+    if (
+        local_lengths.shape != (batch * queries,)
+        or cache_lengths.shape != (batch * queries * groups,)
+        or local_lengths.dtype != torch.int32
+        or cache_lengths.dtype != torch.int32
+        or not local_lengths.is_contiguous()
+        or not cache_lengths.is_contiguous()
+    ):
+        raise ValueError("decode visible lengths need contiguous int32 outputs")
+    if seq_lens.is_cuda:
+        if batch:
+            _decode_visible_lengths[(batch,)](
+                page_prefix,
+                seq_lens,
+                local_lengths,
+                cache_lengths,
+                page_prefix.stride(0),
+                page_prefix.shape[1] - 1,
+                offset,
+                queries,
+                groups,
+                page_size,
+                triton.next_power_of_2(queries),
+            )
+        return
+    endpoints = (
+        seq_lens.to(torch.int32)[:, None]
+        + torch.arange(offset, offset + queries, dtype=torch.int32)
+    ).clamp_min(0)
+    local = torch.empty_like(endpoints)
+    kvp_local_visible_lengths(page_prefix, endpoints, page_size=page_size, out=local)
+    local_lengths.copy_(local.reshape(-1))
+    cache_lengths.copy_(local.reshape(-1).clamp_min(1).repeat_interleave(groups))

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend.base import CommBackend, Group
@@ -34,11 +35,24 @@ from tokenspeed.runtime.distributed.process_group_manager import (
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.all_gather import IrisAllGather
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerAllReduce,
+    )
     from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.topk_merge import (
+        IrisTopkGatherMerge,
+    )
+    from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+        IrisPullExchange,
+    )
+    from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
 
 _DEFAULT_PRODUCER_DIRECT_MAX_BYTES = 1024 * 1024
 _DEFAULT_ALL_REDUCE_MAX_BYTES = 512 * 1024
+# Fewer decode rows keep the gathered owned top-k: the gather-merge's
+# whole-row round, which skewed rows take, costs more than it saves there.
+_TOPK_MERGE_MIN_ROWS = 48
 
 
 class IrisBackend(CommBackend):
@@ -53,6 +67,10 @@ class IrisBackend(CommBackend):
         self._instances: dict[tuple[Group, torch.dtype], IrisAllReduce] = {}
         self._gathers: dict[tuple[Group, torch.dtype], IrisAllGather] = {}
         self._broadcasts: dict[Group, IrisBroadcast] = {}
+        self._ordinary_all_reduces: dict[Group, ProducerAllReduce] = {}
+        self._pull_exchanges: dict[Group, IrisPullExchange] = {}
+        self._word_maxes: dict[Group, LamportWordMax] = {}
+        self._topk_merges: dict[Group, IrisTopkGatherMerge] = {}
         self._producer_direct_max_bytes = producer_direct_max_bytes
         self._max_numel = (
             min(producer_direct_max_bytes, _DEFAULT_ALL_REDUCE_MAX_BYTES)
@@ -89,6 +107,113 @@ class IrisBackend(CommBackend):
             raise RuntimeError("cannot replace a prepared Iris broadcast")
         self._broadcasts[group] = state
 
+    def install_ordinary_all_reduce(
+        self, group: Group, reduction: "ProducerAllReduce"
+    ) -> None:
+        """Serve the group's ordinary BF16 all-reduces with a model's reduction.
+
+        The reduction then reduces every caller-owned tensor it admits, before
+        the generic staged path, sharing its mailboxes and producer buffer
+        with the model's own uses in stream order.
+        """
+        previous = self._ordinary_all_reduces.get(group)
+        if previous is not None and previous is not reduction:
+            raise RuntimeError("cannot replace a prepared Iris reduction")
+        self._ordinary_all_reduces[group] = reduction
+
+    def _prepared_reduction(
+        self, tensor: torch.Tensor, group: Group, op
+    ) -> "ProducerAllReduce | None":
+        reduction = self._ordinary_all_reduces.get(group)
+        if (
+            reduction is None
+            or op not in (None, torch.distributed.ReduceOp.SUM)
+            or not reduction.can_reduce_ordinary(tensor, rccl_fallback=True)
+        ):
+            return None
+        return reduction
+
+    def install_topk_merge(self, group: Group, state: "IrisTopkGatherMerge") -> None:
+        """Bind a prepared top-k gather-merge without replacing captured
+        mailboxes."""
+        previous = self._topk_merges.get(group)
+        if previous is not None and previous is not state:
+            raise RuntimeError("cannot replace a prepared Iris top-k gather-merge")
+        self._topk_merges[group] = state
+
+    def supports_gather_owned_topk(
+        self, rows: int, topk: int, group: Group, rider_bytes: int
+    ) -> bool:
+        state = self._topk_merges.get(group)
+        return (
+            state is not None
+            and rows >= _TOPK_MERGE_MIN_ROWS
+            and state.serves(rows, topk, rider_bytes)
+        )
+
+    def gather_owned_topk(
+        self,
+        scores: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        group: Group,
+        *,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+        rider: torch.Tensor | None = None,
+        gathered_rider: torch.Tensor | None = None,
+    ) -> None:
+        self._topk_merges[group].select(
+            scores,
+            positions,
+            local_page_table,
+            query_requests,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+            rider=rider,
+            gathered_rider=gathered_rider,
+        )
+
+    def install_pull_exchange(self, group: Group, state: "IrisPullExchange") -> None:
+        """Bind a prepared pull exchange without replacing captured storage."""
+        previous = self._pull_exchanges.get(group)
+        if previous is not None and previous is not state:
+            raise RuntimeError("cannot replace a prepared Iris pull exchange")
+        self._pull_exchanges[group] = state
+
+    def acquire_exchange_input(
+        self, nbytes: int, like: torch.Tensor, group: Group
+    ) -> torch.Tensor:
+        """Borrow the group's pull exchange input when it holds ``nbytes``."""
+        state = self._pull_exchanges.get(group)
+        borrowed = None if state is None else state.input(nbytes)
+        if borrowed is None:
+            return super().acquire_exchange_input(nbytes, like, group)
+        return borrowed
+
+    def try_combine_records(
+        self,
+        records: torch.Tensor,
+        group: Group,
+        *,
+        head_dim: int,
+        partial_dtype: torch.dtype,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        """Pull and combine records borrowed from the group's pull exchange."""
+        state = self._pull_exchanges.get(group)
+        if state is None or not state.can_combine_records(
+            records,
+            head_dim=head_dim,
+            partial_dtype=partial_dtype,
+            output_dtype=output_dtype,
+        ):
+            return None
+        return state.combine_records(records, head_dim=head_dim)
+
     def get_prepared_all_gather(
         self, group: Group, dtype: torch.dtype
     ) -> "IrisAllGather | None":
@@ -99,6 +224,53 @@ class IrisBackend(CommBackend):
         if state is None or not state.can_run(tensor):
             return False
         state.run(tensor)
+        return True
+
+    def install_word_max(self, group: Group, state: "LamportWordMax") -> None:
+        """Bind a prepared word MAX without replacing captured mailboxes."""
+        previous = self._word_maxes.get(group)
+        if previous is not None and previous is not state:
+            raise RuntimeError("cannot replace a prepared Iris word max")
+        self._word_maxes[group] = state
+
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_lamport_word_max_supported,
+            prepare_iris_lamport_word_max,
+        )
+
+        if not iris_lamport_word_max_supported(len(group)):
+            return False
+        from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
+
+        state = self._word_maxes.get(group)
+        if state is None:
+            # The mailboxes come from the group's shared heap, through its
+            # ordinary all-reduce state; calls past the kernel's row limit
+            # keep the all-reduce MAX.
+            state = prepare_iris_lamport_word_max(
+                self._get_or_create(group, torch.bfloat16),
+                min(max_rows, LamportWordMax.MAX_ROWS),
+            )
+            self.install_word_max(group, state)
+        return state.max_rows >= max_rows
+
+    def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
+        state = self._word_maxes.get(group)
+        if (
+            state is None
+            or words.dtype != torch.int64
+            or words.dim() != 1
+            or not 0 < words.numel() <= state.max_rows
+        ):
+            return False
+        from tokenspeed_kernel.ops.communication.iris import iris_lamport_word_max
+
+        # Layout is fixed up locally; every rank still runs the same launch.
+        if words.is_contiguous():
+            iris_lamport_word_max(state, words, out=words)
+        else:
+            words.copy_(iris_lamport_word_max(state, words.contiguous()))
         return True
 
     def _create(
@@ -133,6 +305,13 @@ class IrisBackend(CommBackend):
             )
         return state
 
+    def prepare_all_reduce_runtime(self, group: Group, dtype: torch.dtype) -> bool:
+        """Create the ordinary state without replacing model-prepared capacities."""
+        if len(group) <= 1 or not current_platform().is_amd or dtype != torch.bfloat16:
+            return False
+        self._get_or_create(group, dtype)
+        return True
+
     def prepare_all_reduce_buffers(
         self,
         group: Group,
@@ -163,9 +342,11 @@ class IrisBackend(CommBackend):
         return True
 
     def can_run(self, tensor: torch.Tensor, group: Group, op=None) -> bool:
-        """Check ordinary staged eligibility without allocating collective state."""
+        """Check ordinary eligibility without allocating collective state."""
         if len(group) <= 1 or not current_platform().is_amd:
             return False
+        if self._prepared_reduction(tensor, group, op) is not None:
+            return True
         state = self.state(group, tensor.dtype)
         max_numel = self._max_numel
         if state is not None:
@@ -194,6 +375,9 @@ class IrisBackend(CommBackend):
                     self.state(group, tensor[0].dtype), tensor
                 )
             return super().all_reduce(tensor, group, op=op)
+        reduction = self._prepared_reduction(tensor, group, op)
+        if reduction is not None:
+            return reduction.reduce_ordinary(tensor)
         if self.can_run(tensor, group, op=op):
             from tokenspeed_kernel.ops.communication.iris import iris_all_reduce
 
@@ -209,12 +393,8 @@ class IrisBackend(CommBackend):
         group: Group,
         op=None,
     ) -> tuple[torch.Tensor, ...]:
-        """Borrow consecutive symmetric views for a producer and its reduction."""
-        if not self.can_acquire_outputs(shapes, like, group, op=op):
-            return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
-        from tokenspeed_kernel.ops.communication.iris import iris_acquire_outputs
-
-        return iris_acquire_outputs(self._get_or_create(group, like.dtype), shapes)
+        """Acquire outputs for a caller using Iris directly on a local group."""
+        return self.acquire_outputs(shapes, like, group, spans_nodes=False, op=op)
 
     def can_acquire_all_reduce_outputs(
         self,
@@ -223,17 +403,59 @@ class IrisBackend(CommBackend):
         group: Group,
         op=None,
     ) -> bool:
-        return self.can_acquire_outputs(shapes, like, group, op=op)
+        return self.can_acquire_outputs(shapes, like, group, spans_nodes=False, op=op)
+
+    def acquire_outputs(
+        self,
+        shapes: tuple[tuple[int, ...], ...],
+        like: torch.Tensor,
+        group: Group,
+        *,
+        spans_nodes: bool,
+        op=None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Acquire producer-direct or ordinary outputs for the supplied topology.
+
+        Args:
+            shapes: Shapes of the producer's outputs.
+            like: Tensor providing device and dtype.
+            group: Global ranks participating in the reduction.
+            spans_nodes: Whether the group spans multiple nodes.
+            op: Reduction operation.
+
+        Returns:
+            Writable symmetric views for eligible producers or ordinary tensors.
+        """
+        if not self.can_acquire_outputs(
+            shapes, like, group, spans_nodes=spans_nodes, op=op
+        ):
+            return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
+        from tokenspeed_kernel.ops.communication.iris import iris_acquire_outputs
+
+        return iris_acquire_outputs(self._get_or_create(group, like.dtype), shapes)
 
     def can_acquire_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],
         like: torch.Tensor,
         group: Group,
+        *,
+        spans_nodes: bool,
         op=None,
     ) -> bool:
-        """Check producer eligibility without initializing Iris or its heap."""
-        if not current_platform().is_cdna4 or not like.is_cuda:
+        """Check producer eligibility without initializing Iris or its heap.
+
+        Args:
+            shapes: Shapes of the producer's outputs.
+            like: Tensor providing device and dtype.
+            group: Global ranks participating in the reduction.
+            spans_nodes: Whether the group spans multiple nodes.
+            op: Reduction operation.
+
+        Returns:
+            Whether Iris can provide writable symmetric views for these outputs.
+        """
+        if not iris_kernels_supported(current_platform()) or not like.is_cuda:
             return False
         numels = tuple(math.prod(shape) for shape in shapes)
         if (
@@ -248,7 +470,15 @@ class IrisBackend(CommBackend):
             if state is not None
             else self._producer_direct_max_bytes
         )
-        if sum(numels) * like.dtype.itemsize > max_bytes:
+        total_numel = sum(numels)
+        if total_numel * like.dtype.itemsize > max_bytes:
+            return False
+        # Across trays the prepared Lamport mailbox avoids the slower peer pull.
+        if spans_nodes and (
+            state is None
+            or state.lamport is None
+            or not state.lamport.can_run(total_numel)
+        ):
             return False
         from tokenspeed_kernel.ops.communication.iris import (
             producer_direct_all_reduce_can_run,
@@ -256,7 +486,7 @@ class IrisBackend(CommBackend):
 
         return producer_direct_all_reduce_can_run(
             world_size=len(group),
-            total_numel=sum(numels),
+            total_numel=total_numel,
             dtype=like.dtype,
             max_bytes=max_bytes,
         )
@@ -288,7 +518,7 @@ class IrisBackend(CommBackend):
     ) -> bool:
         """Recognize producer views by ownership, without searching states."""
         if (
-            not current_platform().is_cdna4
+            not iris_kernels_supported(current_platform())
             or op not in (None, torch.distributed.ReduceOp.SUM)
             or not tensors
         ):
@@ -300,7 +530,7 @@ class IrisBackend(CommBackend):
         self, tensor: torch.Tensor, group: Group, dim: int = 0
     ) -> torch.Tensor:
         if (
-            current_platform().is_cdna4
+            iris_kernels_supported(current_platform())
             and len(group) in (4, 8)
             and tensor.ndim == 2
             and dim in (-1, tensor.ndim - 1)
@@ -332,9 +562,29 @@ class IrisBackend(CommBackend):
                 return gather.run(tensor)
         return self._fallback.all_gather(tensor, group, dim)
 
+    def gathers_in_one_launch(self, tensor: torch.Tensor, group: Group) -> bool:
+        """Whether the column all-gather of ``tensor`` fits the group's
+        symmetric buffer: larger ones run a launch, each with its own peer
+        handshake, a chunk of the buffer's rows."""
+        gather = self.get_prepared_all_gather(group, tensor.dtype)
+        if gather is not None:
+            capacity = gather.producer.data.numel()
+        else:
+            state = self.state(group, tensor.dtype)
+            capacity = (
+                state.producer_direct_max_numel
+                if state is not None
+                else self._producer_direct_max_bytes // tensor.element_size()
+            )
+        return tensor.numel() * len(group) <= capacity
+
     def all_gather_single(
         self, output: torch.Tensor, input: torch.Tensor, group: Group
     ) -> None:
+        # An input borrowed from the group's pull exchange is pulled in place.
+        state = self._pull_exchanges.get(group)
+        if state is not None and state.can_all_gather(output, input):
+            return state.all_gather(output, input)
         return self._fallback.all_gather_single(output, input, group)
 
     def reduce_scatter(self, tensor: torch.Tensor, group: Group) -> torch.Tensor:
@@ -348,6 +598,14 @@ class IrisBackend(CommBackend):
         output_split_sizes: list[int] | None = None,
         input_split_sizes: list[int] | None = None,
     ) -> None:
+        state = self._pull_exchanges.get(group)
+        if (
+            output_split_sizes is None
+            and input_split_sizes is None
+            and state is not None
+            and state.can_all_to_all(output, input)
+        ):
+            return state.all_to_all(output, input)
         return self._fallback.all_to_all_single(
             output,
             input,

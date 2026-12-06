@@ -92,7 +92,15 @@ def _published_worker(rank: int, port: int) -> None:
         assert result is not None
         return result[0].clone(), result[1].clone()
 
-    for m, k in ((4096, 1536), (6144, 1536), (8192, 1536), (8192, 768)):
+    # 4608 and 6136 rows leave each owner a partial last row tile.
+    for m, k in (
+        (4096, 1536),
+        (4608, 1536),
+        (6136, 768),
+        (6144, 1536),
+        (8192, 1536),
+        (8192, 768),
+    ):
         local = m // 8
         partial = state.acquire_outputs(((m, 7168),))[0]
         gen.manual_seed(500 + rank + m + k)
@@ -186,7 +194,7 @@ def _published_worker(rank: int, port: int) -> None:
     counters = sharded.published_counters.clone()
     for rows, out in (
         (2048, state.acquire_outputs(((2048, 7168),))[0]),
-        (4096 + 2048 - 8, state.acquire_outputs(((6136, 7168),))[0]),
+        (4096 + 2048 - 4, state.acquire_outputs(((6140, 7168),))[0]),
         (8192, torch.empty((8192, 7168), device=device, dtype=torch.bfloat16)),
         (8192, partial[:, :7168].float()),
     ):
@@ -261,7 +269,7 @@ def _moe_shared_worker(rank: int, port: int) -> None:
     out_weight = bf16((7168,)) + 1
     down = bf16((7168, 768), 1 / 28)
     o_weight = bf16((7168, 1536), 1 / 40)
-    for rows in (4096, 8192, 6144):
+    for rows in (4096, 8192, 6144, 4608, 6136):
         local = rows // 8
         gen.manual_seed(900 + rank + rows)
         shared_input, routed_source = bf16((rows, 768)), bf16((rows, 3584), 1 / 8)
@@ -340,7 +348,7 @@ def _moe_shared_worker(rank: int, port: int) -> None:
         torch.cuda.synchronize()
         dist.barrier()
 
-    # Only the producers' own (routed, shared) pair at whole 256-row owner tiles.
+    # Only the producers' own (routed, shared) pair, from 4096 rows.
     outputs = state.acquire_outputs(((2048, 3584), (2048, 7168)))
     assert k3_state.project_moe_shared(shared_input[:2048], down, outputs) is None
     outputs = state.acquire_outputs(((rows, 3584), (rows, 7168)))

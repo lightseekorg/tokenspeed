@@ -11,6 +11,7 @@ there recompiles the kernel once per distinct width.
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import os
 import sys
@@ -31,6 +32,9 @@ from test.runtime.conftest import requires_cuda
 from tokenspeed.runtime.execution.cache_loc_kernel import (
     compute_out_cache_loc_kernel,
     compute_out_cache_loc_uniform,
+    dflash_prepare_decode,
+    fused_decode_input_prep,
+    fused_decode_input_prep_kernel,
 )
 
 _P = 16  # kernel page size for the tests
@@ -109,10 +113,50 @@ def test_capture_replay_address_stability() -> None:
             page_table=table,
             page_size=_P,
         )
-    table[0, 0] = 77  # in-place update, same address
+    page = (1 << 31) // _P + 1
+    table[0, 0] = page  # in-place update, same address
     graph.replay()
     torch.cuda.synchronize()
-    assert int(out[0]) == 77 * _P
+    assert int(out[0]) == page * _P
+
+
+@requires_cuda
+def test_dflash_prepare_writes_the_block_end_lengths() -> None:
+    """The block end is the clamped prefix plus the query width.
+
+    It is written beside the prefix, the anchor token, and the positions."""
+    width, verify = 4, 3
+    output_tokens = torch.arange(12, dtype=torch.int32, device="cuda").view(4, 3) + 100
+    accept_lengths = torch.tensor([1, 3, 0, 2], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([2, 0, 1, 3], dtype=torch.int64, device="cuda")
+    valid = torch.tensor([10, 20, 30, 95], dtype=torch.int32, device="cuda")
+    prefix = torch.empty(4, dtype=torch.int32, device="cuda")
+    block_end = torch.empty(4, dtype=torch.int32, device="cuda")
+    block_ids = torch.zeros(4, width, dtype=torch.int32, device="cuda")
+    positions = torch.empty(4, width, dtype=torch.int64, device="cuda")
+    dflash_prepare_decode(
+        output_tokens.view(-1),
+        accept_lengths,
+        slots,
+        valid,
+        prefix,
+        block_end,
+        block_ids,
+        positions,
+        verify_width=verify,
+        draft_query_width=width,
+        max_draft_prefix=96,
+    )
+    expected = torch.minimum(valid[slots] + accept_lengths, torch.tensor(96).cuda())
+    assert torch.equal(prefix, expected.int())
+    assert torch.equal(block_end, expected.int() + width)
+    anchor = accept_lengths.clamp(1, verify).long() - 1
+    assert torch.equal(
+        block_ids[:, 0], output_tokens[torch.arange(4, device="cuda"), anchor]
+    )
+    assert torch.equal(
+        positions, expected.long()[:, None] + torch.arange(width, device="cuda")
+    )
 
 
 # --------------------------------------------------------------------------
@@ -133,6 +177,46 @@ def test_max_pages_is_not_constexpr(kernel) -> None:
     (the router owns all slot math)."""
     parameter = inspect.signature(kernel.fn).parameters["max_pages"]
     assert parameter.annotation is inspect.Parameter.empty
+
+
+@requires_cuda
+def test_fused_decode_input_prep_reuses_compilation_across_step_widths() -> None:
+    """Varying uniform_input_length across step widths must not recompile."""
+    kernel_test_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "..",
+        "tokenspeed-kernel",
+        "test",
+    )
+    helper_spec = importlib.util.spec_from_file_location(
+        "cache_loc_kernel_test_utils", os.path.join(kernel_test_dir, "utils.py")
+    )
+    helper = importlib.util.module_from_spec(helper_spec)
+    helper_spec.loader.exec_module(helper)
+
+    req_pool = torch.tensor([3, 1, 5, 2], dtype=torch.int64, device="cuda")
+    valid_cache = torch.tensor(
+        [0, 10, 25, 40, 55, 70], dtype=torch.int32, device="cuda"
+    )
+    positions = torch.empty(4 * 8, dtype=torch.int64, device="cuda")
+    seq_lens = torch.empty(4, dtype=torch.int32, device="cuda")
+
+    fused_decode_input_prep(positions[:4], seq_lens, req_pool, valid_cache, 1)
+    with helper.assert_no_triton_compile(fused_decode_input_prep_kernel):
+        for bs in (2, 4):
+            for width in (1, 2, 4, 8):
+                pool_slice = req_pool[:bs]
+                pos_slice = positions[: bs * width]
+                seq_slice = seq_lens[:bs]
+                fused_decode_input_prep(
+                    pos_slice, seq_slice, pool_slice, valid_cache, width
+                )
+                expected_start = valid_cache[pool_slice].long()
+                expected_pos = expected_start[:, None] + torch.arange(
+                    width, dtype=torch.int64, device="cuda"
+                )
+                assert torch.equal(pos_slice.view(bs, width), expected_pos)
+                assert torch.equal(seq_slice, expected_start.int() + width)
 
 
 if __name__ == "__main__":

@@ -20,11 +20,19 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from tokenspeed_kernel.ops.sampling import blockwise_logprobs
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-from tokenspeed.runtime.configs.numerics import BLOCKWISE_VOCAB_BLOCK
+from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
+from tokenspeed.runtime.sampling.tree_verify import packed_accepted_path_rows
 from tokenspeed.runtime.utils import crash_on_warnings, get_colorful_logger
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabScores
 
 logger = get_colorful_logger(__name__)
 
@@ -84,6 +92,8 @@ def gather_token_logprobs(
     tokens: torch.Tensor,
     *,
     logprob_order: str,
+    scores: FullVocabScores | None = None,
+    prediction_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return each row's log probability of ``tokens`` in the launch's order.
 
@@ -93,6 +103,10 @@ def gather_token_logprobs(
         logprob_order: "torch" uses torch.log_softmax; "blockwise" uses
             fixed 32768-wide blocks and negative cross-entropy;
             "blockwise-direct" uses the same blocks and direct subtraction.
+            Suffix either with "-16384" to select 16384-wide blocks.
+        scores: Original-logit normalizer, reused only for the same reduction
+            provider and order. Omit when a grammar mask changed the logits.
+        prediction_rows: Prediction-row mapping for tree/packed verification.
 
     Returns:
         ``[rows]`` fp32 log probabilities.
@@ -100,20 +114,55 @@ def gather_token_logprobs(
     Raises:
         ValueError: If ``logprob_order`` is unknown.
     """
-    if logprob_order in ("blockwise", "blockwise-direct"):
+    if scores is not None and BLOCKWISE_LOGPROB_ORDERS.get(logprob_order) == (
+        scores.vocab_block,
+        scores.form,
+    ):
+        # A pinned export provider must not change ordinary co-batched scores.
+        kernel = select_kernel(
+            "sampling",
+            "block_sumexp",
+            format_signature(shifted=dense_tensor_format(torch.float32)),
+            features=frozenset({"batch_invariant"}),
+        )
+        if kernel.name == scores.kernel_name:
+            return scores.sampled_logprobs(tokens, prediction_rows=prediction_rows)
+    if prediction_rows is not None:
+        logits = logits.index_select(0, prediction_rows)
+    if logprob_order in BLOCKWISE_LOGPROB_ORDERS:
+        vocab_block, form = BLOCKWISE_LOGPROB_ORDERS[logprob_order]
         return blockwise_logprobs(
             logits,
             tokens.to(torch.int64),
-            vocab_block=BLOCKWISE_VOCAB_BLOCK,
-            form=(
-                "direct"
-                if logprob_order == "blockwise-direct"
-                else "negative-cross-entropy"
-            ),
+            vocab_block=vocab_block,
+            form=form,
         )
     if logprob_order != "torch":
         raise ValueError(f"Unknown logprob order: {logprob_order!r}")
     return gather_token_logprobs_torch(logits, tokens)
+
+
+def gather_packed_token_logprobs(
+    logits: torch.Tensor,
+    tokens: torch.Tensor,
+    accept_index: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    *,
+    logprob_order: str,
+    scores: FullVocabScores | None = None,
+) -> torch.Tensor:
+    """Score emitted IDs on their packed target rows, retaining fixed output shape."""
+    if logits.shape[0] == 0:
+        return logits.new_zeros(tokens.shape, dtype=torch.float32)
+    rows = packed_accepted_path_rows(accept_index, query_start_loc)
+    # A trailing inactive request's anchor is the exclusive end of the logits.
+    return gather_token_logprobs(
+        logits,
+        tokens,
+        logprob_order=logprob_order,
+        scores=scores,
+        prediction_rows=rows.clamp_max(logits.shape[0] - 1),
+    )
 
 
 def top_token_logprobs(

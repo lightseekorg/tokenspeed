@@ -23,7 +23,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -34,6 +34,33 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
     require_positive_int,
 )
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+
+def build_managed_cache_metadata(
+    forward_op: Any,
+    *,
+    memory_saver_adapter: TorchMemorySaverAdapter,
+    device: torch.device | str,
+    contract: CacheRuntimeContract,
+    num_requests: int,
+    validate_page_ids: bool,
+    host_tables: bool,
+) -> CacheBatchMetadata:
+    """Build forward tables in the pool that preserves them across weights sleep."""
+    with memory_saver_adapter.named_region("attention_state"):
+        return CacheBatchMetadata.from_forward_op(
+            forward_op,
+            device=device,
+            contract=contract,
+            num_requests=num_requests,
+            validate_page_ids=validate_page_ids,
+            host_tables=host_tables,
+        )
 
 
 @dataclass(frozen=True, init=False)
@@ -104,14 +131,24 @@ class CacheBatchMetadata:
             device,
             host_tables=host_tables,
             num_reqs=num_requests,
-            expected_group_ids=group_ids,
+            # State groups pack last and end to end, so their rows pad in one launch.
+            expected_group_ids=tuple(
+                spec.group_id
+                for spec in sorted(
+                    contract.group_specs, key=lambda spec: spec.attn_kind == "state"
+                )
+            ),
             # The packer scans every page ID against bounds it is given.
             max_page_ids=max_page_ids if validate_page_ids else None,
         )
         return cls._from_validated_tables(
             group_ids=group_ids,
-            group_tables=tables.tables,
-            group_tables_cpu=tables.tables_cpu if host_tables else None,
+            group_tables={group_id: tables.tables[group_id] for group_id in group_ids},
+            group_tables_cpu=(
+                {group_id: tables.tables_cpu[group_id] for group_id in group_ids}
+                if host_tables
+                else None
+            ),
             num_requests=num_requests,
             forward_op=forward_op,
         )
@@ -189,8 +226,9 @@ class CacheBatchMetadata:
 
     def tables(self, *, active_forward_op: Any) -> Mapping[str, torch.Tensor]:
         """Return every group's table view, in a read-only mapping, after
-        freshness validation. The views are this step's own upload: the
-        executor pads stopped requests' state rows in them in place."""
+        freshness validation. The views are this step's own upload, with the
+        state groups' tables end to end at its tail: the executor pads
+        stopped requests' state rows in them in place."""
         self._validate_active_forward_op(active_forward_op)
         return self._group_tables
 

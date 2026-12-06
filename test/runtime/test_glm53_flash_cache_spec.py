@@ -48,6 +48,7 @@ def _recipe(
     pd_disaggregation_enabled: bool = False,
     index_k_format: str = "fp8_scaled",
     mamba_ssm_dtype: str = "float32",
+    kda_history_capacity: int | None = None,
 ) -> Glm53FlashRecipe:
     linear_tp_size = linear_tp_size or tp_size
     dsa = DSAConfig(
@@ -68,6 +69,7 @@ def _recipe(
         index_n_heads=32,
         index_k_format=index_k_format,
         index_kpool=4,
+        indexer_logits_dtype=torch.float32,
     )
     linear = LinearAttnConfig(
         num_k_heads=64,
@@ -77,6 +79,7 @@ def _recipe(
         conv_kernel_size=4,
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
+        kda_history_capacity=kda_history_capacity,
     )
     attn_config = AttnConfig(
         device="cpu",
@@ -85,6 +88,7 @@ def _recipe(
         kv_cache_quant_method="none",
         context_len=4096,
         max_bs=16,
+        max_resident_requests=16,
         pd_disaggregation_enabled=pd_disaggregation_enabled,
         speculative_num_steps=2 if draft_layers else 0,
         speculative_num_draft_tokens=3 if draft_layers else 1,
@@ -345,13 +349,17 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
             ),
         )
     )
-    # Dense MLA history plus one unaligned tail page per live request; each
-    # linear-attention state group holds its fixed per-request working set.
-    assert pages[FULL_ATTENTION] == 131_072 // 64 + 16
+    # Full history reserves an unaligned tail, prefix handover, and prompt-end
+    # copy-in page per resident request. State keeps its live page.
+    resident_requests = recipe.scheduler_limits.max_resident_requests
+    assert (
+        pages[FULL_ATTENTION]
+        == token_capacity // layout.prefix_granularity + 3 * resident_requests
+    )
     state_ids = [
         spec.group_id for spec in recipe._group_specs if spec.attn_kind == "state"
     ]
-    assert state_ids and all(pages[gid] == 16 * 4 for gid in state_ids)
+    assert state_ids and all(pages[gid] == resident_requests for gid in state_ids)
     expected = sum(-(-pages[gid] // packing[gid]) for gid in pages)
     assert expected == recipe.parents_needed(layout, token_capacity)
     assert expected != sum(pages.values()) // max(packing.values())
@@ -377,3 +385,59 @@ def test_lcm_parent_budget_preserves_heterogeneous_group_demand(
     recipe = _recipe(tp_size=4, mla_cache_dtype=torch.bfloat16, draft_layers=1)
     recipe.token_limit = token_limit
     assert recipe.select_num_lcm_blocks(layout, max_lcm_blocks=budgeted) == expected
+
+
+@pytest.mark.parametrize(
+    ("width", "history_capacity", "capacity"),
+    [(1, None, 16), (4, None, 16), (20, 20, 20)],
+)
+def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
+    width: int, history_capacity: int | None, capacity: int
+) -> None:
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
+    recipe.attn_config = replace(
+        recipe.attn_config, speculative_num_draft_tokens=width, max_resident_requests=24
+    )
+    layers, batch, heads, dim = 34, 16, 8, 128
+    conv_channels = 3 * heads * dim
+    # The 16 execution slots plus the null and graph-padding rows each hold
+    # FP32 U/K/decay records per layer, plus one INT32 accepted count every
+    # layer shares. The 8 resident requests past max_bs hold none; the
+    # request-keyed KPool tail still has a row for each of the 26.
+    slots = 18
+    assert recipe.pool_options().num_request_slots == 26
+    expected = (
+        layers * batch * width * conv_channels * 2
+        + slots * (layers * 3 * heads * capacity * dim * 4 + 4)
+        + layers * (12 * 8 + 4)
+        + batch * 8
+    )
+    assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
+    recipe.server_args.disaggregation_mode = "prefill"
+    assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes
+
+
+@pytest.mark.parametrize(
+    ("width", "history_capacity"), [(1, None), (4, None), (20, 20)]
+)
+def test_glm_checkpoint_fields_are_independent_of_verify_width(width, history_capacity):
+    """Retained decode history stays in the request-slot workspace."""
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
+    schema = recipe.groups()
+    recipe.attn_config = replace(recipe.attn_config, speculative_num_draft_tokens=width)
+    assert recipe.groups() == schema
+    fields = {
+        field.field_id: field for _, fields in recipe.groups() for field in fields
+    }
+    assert {name for name in fields if name.startswith("layer.0.")} == {
+        "layer.0.conv_state",
+        "layer.0.recurrent_state",
+    }

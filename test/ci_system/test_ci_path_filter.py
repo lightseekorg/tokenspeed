@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pipeline
@@ -99,12 +101,14 @@ def test_shared_paths_require_every_group(path):
     "path",
     [
         "tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsa_amd.py",
-        "tokenspeed-kernel/test/amd/test_scheduling.py",
+        "tokenspeed-kernel/test/amd/test_extern.py",
         "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/_triton.py",
         "tokenspeed-kernel-amd/pyproject.toml",
         "tokenspeed-kernel/python/requirements/rocm.txt",
         "tokenspeed-kernel/benchmarks/amd/unknown.json",
         "test/ci_system/install_deps_rocm.sh",
+        "test/ci_system/install_kernel_deps_rocm.sh",
+        "test/ci_system/verify_rocm_stack.py",
         f"{KERNEL}/ops/attention/mha/gluon.py",
         f"{KERNEL}/ops/attention/dsv41/_gluon/indexer.py",
         f"{KERNEL}/ops/moe/gluon.py",
@@ -156,12 +160,16 @@ def test_unclassified_amd_paths_keep_both_full_suites(path):
         "mi450_sim_env.sh",
         "run_mi450_rocjitsu.sh",
         "run_mi450_rocjitsu_parallel.sh",
-        "mi450_rocjitsu_worker_python.sh",
         "mi450_sim_report_digest.py",
     ],
 )
 def test_simulator_scripts_select_only_mi450(name):
     assert required_groups(f"test/ci_system/{name}") == {"amd-mi450"}
+
+
+def test_the_digest_test_needs_no_runner_group():
+    # The lint workflow runs it on every pull request.
+    assert required_groups("test/ci_system/test_mi450_sim_report_digest.py") == set()
 
 
 @pytest.mark.parametrize(
@@ -333,7 +341,7 @@ def test_nvidia_owned_paths_require_only_nvidia_groups(path):
     "path",
     [
         f"{KERNEL}/ops/layernorm/ascend.py",
-        "test/ci_system/install_triton_ascend.sh",
+        "test/ci_system/install_deps_npu.sh",
         "test/ci_system/npu/changes.py",
         "test/ci/npu/manifest.json",
         "test/ci/npu/tests/scatter-test.py",
@@ -381,10 +389,18 @@ def test_deleted_kernel_solution_file_keeps_its_vendor(tmp_path):
     [
         (["amd-mi35x-1gpu-test", "amd-mi355-1gpu-bench"], {"amd-mi350"}),
         (["amd-mi450-1gpu", "amd-mi45x-cpu-test"], {"amd-mi450"}),
-        (["tokenspeed-npu-arm64"], set()),
-        (["tokenspeed-npu-arm64", "b200-1gpu"], {"nvidia-x86"}),
         (
-            ["tokenspeed-npu-arm64", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+            set(),
+        ),
+        (["tokenspeed-npu-arm64-1npu", "b200-1gpu"], {"nvidia-x86"}),
+        (
+            ["tokenspeed-npu-arm64-1npu", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
             {"amd-mi350", "amd-mi450"},
         ),
         (["b200-4gpu", "h100-1gpu"], {"nvidia-x86"}),
@@ -435,9 +451,9 @@ def test_unreadable_task_yaml_requires_every_group(tmp_path, text):
     [
         ["b200-1gpu"],
         ["gb200-4gpu"],
-        ["tokenspeed-npu-arm64"],
+        ["tokenspeed-npu-arm64-1npu"],
         ["amd-mi355-1gpu", "b200-1gpu"],
-        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64"],
+        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64-1npu"],
     ],
 )
 def test_unsupported_import_runners_fail_matrix_validation(tmp_path, labels):
@@ -462,6 +478,8 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
     ("path", "expected"),
     [
         ("test/ci/deepswe/run_deepswe.sh", set()),
+        (".github/workflows/run-ut-pack.yml", {"nvidia-x86"}),
+        (".github/workflows/run-slurm-ut-pack.yml", {"nvidia-x86"}),
         ("test/ci/run_slurm.sh", {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
         (
             "test/ci_system/slurm_submit.py",
@@ -548,3 +566,25 @@ def test_workflow_classifies_the_checkout_after_installing_pyyaml(
     )
     assert f"--runner-group {runner_group}" in classify["run"]
     assert '--repo-root "$GITHUB_WORKSPACE"' in classify["run"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"), [([], "false"), (["--full-tests"], "true")]
+)
+def test_full_tests_request_runs_a_group_a_change_does_not_need(
+    tmp_path, flags, expected
+):
+    changed = tmp_path / "changed.txt"
+    changed.write_text("docs/guide.md\n")
+    script = REPO_ROOT / "test/ci_system/ci_path_filter.py"
+    argv = [sys.executable, str(script), *flags, "--runner-group", "amd-mi350"]
+    argv += [
+        "--event-name",
+        "pull_request",
+        "--repo-root",
+        str(REPO_ROOT),
+        str(changed),
+    ]
+    output = subprocess.run(argv, check=True, capture_output=True, text=True).stdout
+
+    assert f"should_run={expected}" in output.splitlines()

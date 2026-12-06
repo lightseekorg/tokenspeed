@@ -40,6 +40,7 @@ def _make_config() -> ts.SchedulerConfig:
     cfg.num_snapshot_pages = 1  # never retracts
     cfg.max_scheduled_tokens = 64
     cfg.max_batch_size = 8
+    cfg.max_resident_requests = cfg.max_batch_size
     cfg.enable_l3_storage = False
     cfg.disable_l2_cache = True
     cfg.disable_prefix_cache = True
@@ -205,6 +206,9 @@ def test_k3_four_groups_share_one_global_id_namespace() -> None:
 
     _abort(scheduler, "r1")
     scheduler.next_execution_plan()
+    assert scheduler.available_lcm_blocks() < before
+    _advance_tokens(scheduler, "r1", [])
+    scheduler.next_execution_plan()
     assert scheduler.available_lcm_blocks() == before
 
 
@@ -233,6 +237,7 @@ def _make_k3_128k_config(num_device_pages: int) -> ts.SchedulerConfig:
     cfg.num_device_pages = num_device_pages
     cfg.max_scheduled_tokens = 8_192
     cfg.max_batch_size = 1
+    cfg.max_resident_requests = cfg.max_batch_size
     for group in cfg.cache_groups:
         if group.group_id == K3_GROUP_IDS[0]:
             group.block_granularity = cfg.prefix_granularity
@@ -246,26 +251,27 @@ def _make_k3_128k_config(num_device_pages: int) -> ts.SchedulerConfig:
 
 
 def test_k3_reports_group_aware_single_request_capacity() -> None:
-    # Each State group holds two slots (the input checkpoint and the live
-    # state) whatever the prompt length. The three groups therefore leave 278
-    # of the 284 usable parents for Full KV: 278 * 12 child pages, of which a
-    # tail handover holds one and the copy-in block of a prompt end another,
-    # so P=128 exposes (278 * 12 - 2) * 128 tokens.
+    # Each State group holds one live block in steady state whatever the prompt
+    # length. The three groups therefore leave 281 of the 284 usable parents
+    # for Full KV: 281 * 12 child pages, of which a tail handover holds one and
+    # the copy-in block of a prompt end another, so P=128 exposes
+    # (281 * 12 - 2) * 128 tokens.
     scheduler = ts.Scheduler(_make_k3_128k_config(285))
-    assert scheduler.max_single_request_tokens() == 426_752
+    assert scheduler.max_single_request_tokens() == 431_360
 
 
 def test_k3_128k_requires_group_aware_shared_pool_geometry() -> None:
     prompt = _spec("128k", list(range(131_072)))
 
-    # Six State parents plus 86 Full parents admit 128K; one fewer Full parent
-    # is 512 tokens short because each Full parent carries 12 * 128 tokens.
-    undersized = ts.Scheduler(_make_k3_128k_config(92))
+    # Three State parents plus 86 Full parents admit 128K; one fewer Full
+    # parent is 512 tokens short because each Full parent carries 12 * 128
+    # tokens.
+    undersized = ts.Scheduler(_make_k3_128k_config(89))
     assert undersized.max_single_request_tokens() < 131_072
 
-    corrected = ts.Scheduler(_make_k3_128k_config(93))
+    corrected = ts.Scheduler(_make_k3_128k_config(90))
     before = corrected.available_lcm_blocks()
-    assert before == 92
+    assert before == 89
     corrected.submit_requests([prompt])
     completed_tokens = 0
     for chunk in range(32):
@@ -306,6 +312,7 @@ def test_accepted_state_prompts_can_prefill_and_start_decode(
         cfg.num_snapshot_pages = 1  # never retracts
         cfg.max_scheduled_tokens = chunk_tokens
         cfg.max_batch_size = 1
+        cfg.max_resident_requests = cfg.max_batch_size
         cfg.disable_l2_cache = True
         cfg.disable_prefix_cache = not prefix_cache_enabled
         cfg.decode_input_tokens = decode_width
@@ -370,6 +377,7 @@ def test_state_checkpoints_are_published_at_prompt_end_and_finish(
     cfg.num_snapshot_pages = 1  # never retracts
     cfg.max_scheduled_tokens = 32
     cfg.max_batch_size = 2
+    cfg.max_resident_requests = cfg.max_batch_size
     cfg.disable_l2_cache = True
     cfg.disable_prefix_cache = False
     cfg.decode_input_tokens = decode_width
@@ -683,6 +691,7 @@ def _make_replay_config() -> ts.SchedulerConfig:
     cfg.num_snapshot_pages = 1  # never retracts
     cfg.max_scheduled_tokens = 64
     cfg.max_batch_size = 8
+    cfg.max_resident_requests = cfg.max_batch_size
     cfg.enable_l3_storage = False
     cfg.disable_l2_cache = True
     cfg.disable_prefix_cache = False
@@ -743,8 +752,10 @@ def test_prefix_hit_replays_window_and_exposes_extend_replay_lens() -> None:
     assert list(op.input_lengths) == [24]
     assert list(op.input_ids) == tokens[16:] + list(range(901, 909))
     swa_row = list(dict(op.block_tables)["swa"][0])
-    assert swa_row[:4] == [0, 0, 0, 0], "no swa page below the replay window"
-    assert all(page > 0 for page in swa_row[4:11]), "private swa pages from s=16"
+    # Prompt 40 tokens with window=16, grain=4 retains [25, 40) plus the decode
+    # slot -> private pages start at slot 6 (25 // 4); slots below stay holes.
+    assert swa_row[:6] == [0] * 6, "no swa page below the trailing retention window"
+    assert all(page > 0 for page in swa_row[6:11]), "private swa pages from slot 6"
     assert "extend_replay_lens=[16]" in repr(op)
 
 

@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from tokenspeed.runtime.configs.numerics import NUMERICS_ENVELOPES
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.load_config import LoadConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -39,11 +40,14 @@ if TYPE_CHECKING:
 class ModelProfile:
     """Model-owned answers to the questions architecture tables used to answer.
 
-    A registered model class exposes ``model_profile(hf_config)`` as a
-    classmethod returning one of these. ``ModelConfig`` resolves it once, and
+    A model registration publishes a lightweight profile factory returning one
+    of these; concrete classes may supply their ``model_profile(hf_config)``
+    classmethod. Reading a profile does not require importing a referenced
+    execution class. ``ModelConfig`` resolves it once, and
     every resolver that would otherwise match the architecture name against a
-    table reads the profile instead. Every field is explicit: a profile that
-    omits a fact is a construction error, never a silent fallback.
+    table reads the profile instead. Required facts are explicit. Optional
+    history lookback defaults to the complete history, preserving readers
+    that declare no bound.
 
     Attributes:
         configure_attention: Writes the attention geometry onto the
@@ -54,13 +58,23 @@ class ModelProfile:
             under ``server_args.numerics``, say); the in-tree hooks read none
             of it.
         cache_family: Registered cache recipe and pool family that owns this
-            model's per-request state.
+            model's per-request state, or None to derive it from the built
+            attention config. None is for a draft whose family must follow the
+            target's pool (an ordinary MHA view under an ordinary target, the
+            target's own recipe under a custom family); declaring one there
+            would contradict a custom target family and be refused. A target
+            model names its family.
         linear_attention: Registered linear-attention backend serving the
             model's linear layers, or None for a model without them.
         default_attention_backend: Attention backend used when the launch
             names none, or None to keep the architecture default.
         request_token_history: Whether the model reads each request's
             committed token history (``ForwardContext.request_token_history``).
+        request_token_history_lookback: Committed tokens behind the write
+            frontier the model reads (an n-gram hash reads its order minus
+            one), so a resuming extend seeds only that tail of its prefix.
+            Omitting it (None) preserves the complete history. Zero means the
+            model reads no committed tokens behind the frontier.
         is_multimodal: Whether this checkpoint has an active-capable media encoder.
         tokenizer_kwargs: Extra keyword arguments for the model's tokenizer.
         attention_instances_per_layer: Attention modules per decoder layer:
@@ -81,12 +95,18 @@ class ModelProfile:
             component afterwards. The factory owns validation of its cache
             format and execution constraints; its errors are not retried
             through the architecture's generator.
+        create_runtime_config: Optional access to a model's launch configuration.
+            The result is separate from HF metadata and passed as runtime_config
+            to the model entry. Plugins can return shared immutable server args.
+        create_model_kwargs: Optional constructor inputs from the actual model
+            and loading configurations. Use this for per-model owners such as
+            checkpoint loaders; these inputs never enter shared server args.
     """
 
     configure_attention: Callable[[ModelConfig, ServerArgs], None]
-    cache_family: str
+    cache_family: str | None
     linear_attention: str | None
-    default_attention_backend: str | None
+    default_attention_backend: str | Callable[[ServerArgs], str | None] | None
     request_token_history: bool
     is_multimodal: bool
     tokenizer_kwargs: Mapping[str, object]
@@ -95,16 +115,41 @@ class ModelProfile:
     create_attention_config: (
         Callable[[ServerArgs, ModelConfig, bool], AttnConfig] | None
     )
+    request_token_history_lookback: int | None = None
+    create_runtime_config: Callable[[ModelConfig, ServerArgs], object] | None = None
+    create_model_kwargs: Callable[[ModelConfig, LoadConfig], dict] | None = None
 
     def __post_init__(self) -> None:
+        if self.create_model_kwargs is not None and not callable(
+            self.create_model_kwargs
+        ):
+            raise TypeError("ModelProfile.create_model_kwargs must be callable or None")
+        if self.create_runtime_config is not None and not callable(
+            self.create_runtime_config
+        ):
+            raise TypeError(
+                "ModelProfile.create_runtime_config must be callable or None"
+            )
         if self.create_attention_config is not None and not callable(
             self.create_attention_config
         ):
             raise TypeError(
                 "ModelProfile.create_attention_config must be callable or None"
             )
-        if not self.cache_family:
-            raise ValueError("ModelProfile.cache_family must name a cache family")
+        if self.request_token_history_lookback is not None and (
+            not self.request_token_history
+            or type(self.request_token_history_lookback) is not int
+            or self.request_token_history_lookback < 0
+        ):
+            raise ValueError(
+                "ModelProfile.request_token_history_lookback needs a model that "
+                "reads request token history and a non-negative integer count"
+            )
+        if self.cache_family is not None and not self.cache_family:
+            raise ValueError(
+                "ModelProfile.cache_family must name a cache family, or be None "
+                "to derive it from the attention config"
+            )
         if self.linear_attention == "":
             raise ValueError("ModelProfile.linear_attention must be None or a name")
         if self.attention_instances_per_layer < 1:
@@ -127,4 +172,22 @@ class ModelProfile:
         )
 
 
-__all__ = ["ModelProfile"]
+def resolve_history_seed_lookback(*profiles: ModelProfile | None) -> int | None:
+    """Bound seeds for all history readers, including the draft model.
+
+    Unprofiled models and profiles that read no history add no requirement.
+    Any reader without a declared bound requires the complete prefix;
+    otherwise the largest lookback covers every reader. No readers returns
+    None, with history allocation and seeding still disabled by the caller.
+    """
+    lookbacks = [
+        profile.request_token_history_lookback
+        for profile in profiles
+        if profile is not None and profile.request_token_history
+    ]
+    if not lookbacks or any(value is None for value in lookbacks):
+        return None
+    return max(value for value in lookbacks if value is not None)
+
+
+__all__ = ["ModelProfile", "resolve_history_seed_lookback"]

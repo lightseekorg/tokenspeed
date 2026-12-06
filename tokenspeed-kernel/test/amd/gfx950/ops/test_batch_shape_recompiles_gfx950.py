@@ -27,7 +27,7 @@ specialization class, then sweep the batch-dependent value inside
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -186,6 +186,53 @@ def test_mha_prefill_batch_size(window_left, skip_softmax_threshold):
             _check_batch_matches_single_requests(run, lengths, out, lse)
 
 
+@pytest.mark.parametrize("window_left", [-1, 100])
+def test_rel_mha_prefill_batch_size(window_left):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.rmha import prefill
+
+    heads, kv_heads, dim, rel_extent = 32, 8, 128, 512
+
+    def run(lengths, single=None):
+        q, k, v, cu, cu_gpu = _prefill_inputs(heads, kv_heads, dim, lengths)
+        # Seeded apart from Q, K and V, so the bias is not a copy of Q.
+        generator = torch.Generator(device=DEVICE).manual_seed(1000 + len(lengths))
+        rel_logits = torch.randn(
+            cu[-1],
+            heads,
+            rel_extent,
+            device=DEVICE,
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        if single is not None:
+            rows = slice(cu[single], cu[single + 1])
+            q, k, v, rel_logits = q[rows], k[rows], v[rows], rel_logits[rows]
+            lengths = [lengths[single]]
+            cu = [0, lengths[0]]
+            cu_gpu = torch.tensor(cu, dtype=torch.int32, device=DEVICE)
+        return prefill.launch_gluon_rel_mha_prefill_gfx950(
+            q,
+            k,
+            v,
+            rel_logits,
+            cu_gpu,
+            cu,
+            max(lengths),
+            window_left=window_left,
+            return_lse=True,
+        )
+
+    # The batch size and longest query length are unspecialized: one compile.
+    run([5])
+    with assert_no_triton_compile(
+        prefill.gluon_rel_mha_prefill_gfx950,
+        prefill.gluon_rel_mha_prefill_sliding_gfx950,
+    ):
+        for lengths in _PREFILL_BATCHES:
+            out, lse = run(lengths)
+            _check_batch_matches_single_requests(run, lengths, out, lse)
+
+
 @pytest.mark.parametrize("window", [-1, 127])
 def test_mha_prefill_token_stride_and_request_count(window):
     from tokenspeed_kernel.numerics.torch.attention.mha import torch_dense_attention
@@ -250,10 +297,41 @@ def test_mha_prefill_token_stride_and_request_count(window):
         run([1], views=False)
 
 
-# FP8 caches run the products on the F8F6F4 MFMA, a separate set of variants.
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("window", [-1, 127, 2047])
-def test_mha_extend_startup_warmup_covers_every_variant(window, dtype):
+def _extend_warmup_cases():
+    """Full attention, which adds the split and reduce variants, in every
+    dtype and head dim; each sliding window in both dtypes and both head
+    dims, one dtype per head dim.
+
+    FP8 caches run the products on the F8F6F4 MFMA, a separate set of
+    variants. Head dim 256 (24 query heads over 4 KV heads) runs
+    single-buffered."""
+    bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
+    heads = {"hd64": (16, 2, 64), "hd256": (24, 4, 256)}
+    cases = [
+        ("hd64", -1, bf16),
+        ("hd64", -1, fp8),
+        ("hd256", -1, bf16),
+        ("hd256", -1, fp8),
+        ("hd64", 127, fp8),
+        ("hd256", 127, bf16),
+        ("hd64", 2047, bf16),
+        ("hd256", 2047, fp8),
+    ]
+    return [
+        pytest.param(
+            window,
+            dtype,
+            *heads[head],
+            id=f"{head}-{window}-dtype{0 if dtype == bf16 else 1}",
+        )
+        for head, window, dtype in cases
+    ]
+
+
+@pytest.mark.parametrize("window,dtype,heads,kv_heads,dim", _extend_warmup_cases())
+def test_mha_extend_startup_warmup_covers_every_variant(
+    window, dtype, heads, kv_heads, dim
+):
     from tokenspeed_kernel.numerics.torch.attention.mha import (
         gather_pages,
         torch_dense_attention,
@@ -262,7 +340,7 @@ def test_mha_extend_startup_warmup_covers_every_variant(window, dtype):
     from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha import extend
 
-    heads, kv_heads, dim, page, width, slots = 16, 2, 64, 64, 160, 80
+    page, width, slots = 64, 160, 80
     generator = torch.Generator(device=DEVICE).manual_seed(3)
     cache_shape = (1 + slots * width, page, kv_heads, dim)
     k_cache = torch.randn(cache_shape, device=DEVICE, generator=generator).to(dtype)
@@ -358,6 +436,40 @@ def test_mha_extend_startup_warmup_covers_every_variant(window, dtype):
         if window == 2047:
             for queries in ([1024] * 4, [4096, 100]):
                 run(queries, 2100)
+
+
+def test_attn_res_startup_covers_prefill_and_decode_warp_counts():
+    from tokenspeed_kernel.ops.residual import attn_res_fwd
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (
+        gluon_attn_res_fwd_gfx950,
+    )
+
+    torch.manual_seed(31)
+    hidden, tokens, blocks = 7168, 256, 5
+    residual = torch.randn(tokens, hidden, device=DEVICE, dtype=torch.bfloat16)
+    history = torch.randn(blocks, tokens, hidden, device=DEVICE, dtype=torch.bfloat16)
+    score_weight = torch.randn(hidden, device=DEVICE, dtype=torch.bfloat16) * 0.01
+    norm_weight = torch.ones(hidden, device=DEVICE, dtype=torch.bfloat16)
+
+    def run(rows):
+        return attn_res_fwd(
+            residual[:rows],
+            history[:, :rows],
+            score_weight,
+            norm_weight,
+            out_norm_weight=norm_weight,
+            num_valid_blocks=blocks,
+        )
+
+    # Prefill warms four warps. A small eager tail takes eight; graph capture
+    # can fuse that layer and never reach this ordinary tail kernel.
+    gluon_attn_res_fwd_gfx950.device_caches.clear()
+    with kernel_warmup(enabled=True):
+        expected = run(tokens)
+    with assert_no_triton_compile(gluon_attn_res_fwd_gfx950):
+        for rows in (1, 17):
+            torch.testing.assert_close(run(rows), expected[:rows], atol=2e-2, rtol=1e-2)
 
 
 # FP8 caches run their own variants.
@@ -507,6 +619,7 @@ def test_mxfp4_moe_sorting_route_count():
                 block,
                 use_minimum_route_chunks=False,
                 runtime_rows=False,
+                deterministic_order=False,
             )
         )
         assert int(valid[1]) == tokens
@@ -586,6 +699,7 @@ def test_iris_allreduce_sizes():
             NUM_TILES=tiles,
             NUM_WARPS=8,
             EXIT_BARRIER=True,
+            WAIT_STORES=policy.wait_stores,
             num_warps=8,
             grid=(1,),
             **common,
@@ -624,94 +738,160 @@ def test_iris_allreduce_sizes():
             one_stage(numel)
 
 
-def test_kda_fused_replay_batch_size():
-    from tokenspeed_kernel_amd.ops.gfx950.attention.kda import decode
+@pytest.mark.parametrize("moe", [False, True], ids=["plain", "moe_topk"])
+def test_iris_lamport_allreduce_row_count(moe):
+    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_lamport_allreduce,
+    )
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.moe_reduce import (
+        iris_k3moe_lamport_allreduce_topk,
+    )
 
-    layers = 4
-    descriptors = torch.zeros(layers, 10, dtype=torch.uint64, device=DEVICE)
-    groups = torch.zeros(layers, dtype=torch.int32, device=DEVICE)
+    data = torch.empty(512, device=DEVICE, dtype=torch.bfloat16)
+    epochs = torch.empty(8, device=DEVICE, dtype=torch.int32)
+    peers = tuple((1 << 40) + rank * (1 << 24) for rank in range(8))
+    common = dict(RANK=0, WORLD_SIZE=8, MAX_ELEMENTS=7168 * 256, NUM_STAGES=3)
+    common.update(PEER_SIGNAL_STORE_CACHE=".wt", num_warps=1, grid=(1,))
+    kernel = iris_k3moe_lamport_allreduce_topk if moe else iris_lamport_allreduce
 
-    # Compile only: the descriptors would have to address real layer buffers.
-    def compile_for(batch):
-        pages = torch.zeros(2, batch, dtype=torch.int32, device=DEVICE)
-        accepted = torch.zeros(batch, dtype=torch.int32, device=DEVICE)
-        metadata = torch.zeros(batch, 3, dtype=torch.int64, device=DEVICE)
-        stamps = torch.zeros(layers, batch, 4, 2, dtype=torch.int64, device=DEVICE)
-        activation_ref = torch.empty(0, dtype=torch.bfloat16, device=DEVICE)
-        decode.gluon_kda_fused_replay_gfx950.warmup(
-            descriptors,
-            groups,
-            pages,
-            pages,
-            accepted,
-            metadata,
-            stamps,
-            activation_ref,
-            activation_ref,
-            torch.empty(0, dtype=torch.float32, device=DEVICE),
-            BATCH=batch,
-            qkv_stride=4608,
-            conv_stride=13824,
-            state_stride=196608,
-            u_stride=1536,
-            kg_stride=3072,
-            record_slots=batch,
-            stamp_layer_stride=stamps.stride(0),
-            lower_bound=-5.0,
-            H=12,
-            D=128,
-            T=4,
-            CAPACITY=4,
-            BOUNDED=True,
-            num_warps=4,
-            debug=True,
+    # Compile only, as above. The payload follows the batch.
+    def compile_for(rows):
+        if moe:
+            kernel.warmup(
+                data,
+                data,
+                data,
+                data,
+                epochs,
+                peers,
+                TOTAL_ELEMENTS=rows * 10752,
+                ROUTED_ELEMENTS=rows * 3584,
+                ROUTED_WIDTH=3584,
+                TOPK=8,
+                **common,
+            )
+        else:
+            kernel.warmup(
+                data, data, data, epochs, *peers, TOTAL_ELEMENTS=rows * 7168, **common
+            )
+
+    assert_warmup_covers((kernel,), lambda: compile_for(1), compile_for, (5, 16, 63))
+
+
+# The plain reduction, the one that folds GLM-5's TP8 MoE finalize (top-8
+# routes and a shared expert) into its read of the partial, and the one that
+# also writes the norm as FP8 codes and per-128 group scales.
+@pytest.mark.parametrize(
+    "moe_combine,fp8_out",
+    [(None, False), ((8, True), False), (None, True)],
+    ids=["plain", "moe_combine", "fp8_out"],
+)
+def test_iris_lamport_residual_rmsnorm_row_count(moe_combine, fp8_out):
+    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_arch_policy,
+    )
+    from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+        LamportResidualRMSNorm,
+        iris_lamport_residual_rmsnorm,
+    )
+
+    width = 6144
+    data = torch.empty(width, device=DEVICE, dtype=torch.bfloat16)
+    heaps = tuple((1 << 40) + rank * (1 << 24) for rank in range(4))
+    policy = iris_arch_policy()
+
+    # Compile only, as above. The fused all-reduce + RMSNorm takes each
+    # window's row count, which follows the batch.
+    top_k, has_shared = moe_combine or (1, False)
+    # Without FP8 outputs the launch passes the norm output in their place.
+    codes = torch.empty(width, device=DEVICE, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(width // 128, device=DEVICE, dtype=torch.float32)
+    fp8_outputs = (codes, scales) if fp8_out else (data, data)
+
+    def compile_for(rows):
+        iris_lamport_residual_rmsnorm.warmup(
+            *(data,) * 7,
+            heaps,
+            rows,
+            data,
+            data,
+            *fp8_outputs,
+            RANK=0,
+            WIDTH=width,
+            MAX_LOCAL_ROWS=LamportResidualRMSNorm.MAX_ROWS // len(heaps),
+            EPS=1e-5,
+            CHUNKS=LamportResidualRMSNorm.CHUNKS,
+            ELEMENTS_PER_THREAD=8,
+            NUM_WARPS=LamportResidualRMSNorm.NUM_WARPS,
+            PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
+            WAIT_STORES=policy.wait_stores,
+            MOE_COMBINE=moe_combine is not None,
+            TOP_K=top_k,
+            HAS_SHARED=has_shared,
+            FP8_OUT=fp8_out,
+            num_warps=LamportResidualRMSNorm.NUM_WARPS,
             grid=(1,),
         )
 
-    compile_for(16)
-    compile_for(3)
-    with assert_no_triton_compile(decode.gluon_kda_fused_replay_gfx950):
-        for batch in (5, 7, 11, 13, 15):
-            compile_for(batch)
+    assert_warmup_covers(
+        (iris_lamport_residual_rmsnorm,),
+        lambda: compile_for(1),
+        compile_for,
+        (4, 5, 16, 63, 128),
+    )
 
 
-def test_kda_fused_decode_batch_size():
-    from tokenspeed_kernel_amd.ops.gfx950.attention.kda import decode
+def test_dsa_decode_scorer_table_width():
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+        _dsa_decode_logits_fp8_kernel,
+    )
 
-    heads, head_dim, pages = 12, 128, 96
-    width = heads * head_dim
-    # Q/K/V, output gate, f_a, and beta are column slices of one projection.
-    packed = torch.randn(48, 4 * width + head_dim + heads, device=DEVICE).bfloat16()
-    conv_weights = torch.randn(3 * width, 4, device=DEVICE).bfloat16()
-    conv_states = torch.zeros(pages, 3 * width, 3, device=DEVICE).bfloat16()
-    f_b_weight = torch.randn(width, head_dim, device=DEVICE).bfloat16()
-    state_pool = torch.zeros(pages, heads, head_dim, head_dim, device=DEVICE)
+    q = torch.empty(1, 32, 128, device=DEVICE, dtype=torch.bfloat16)
+    cache = torch.empty(256, device=DEVICE, dtype=torch.uint8)
+    weights = torch.empty(1, 32, device=DEVICE, dtype=torch.float32)
+    lengths = torch.empty(1, device=DEVICE, dtype=torch.int32)
+    table = torch.empty(16, device=DEVICE, dtype=torch.int32)
+    logits = torch.empty(512, device=DEVICE, dtype=torch.float32)
 
-    def run(batch):
-        rows = packed[:batch]
-        decode.gluon_kda_fused_decode_gfx950(
-            mixed_qkv=rows[:, : 3 * width],
-            conv_weights=conv_weights,
-            conv_states=conv_states,
-            f_a_out=rows[:, 4 * width : 4 * width + head_dim],
-            f_b_weight=f_b_weight,
-            beta_logits=rows[:, 4 * width + head_dim :],
-            A_log=torch.zeros(heads, device=DEVICE),
-            dt_bias=torch.zeros(width, device=DEVICE),
-            state_pool=state_pool,
-            read_indices=torch.arange(batch, device=DEVICE, dtype=torch.int32),
-            write_indices=torch.arange(
-                batch, 2 * batch, device=DEVICE, dtype=torch.int32
-            ),
-            num_heads=heads,
-            head_dim=head_dim,
-            cu_seqlens=torch.arange(batch + 1, device=DEVICE, dtype=torch.int32),
-            lower_bound=-5.0,
+    # Compile only. A KVP rank's block table and logits widths follow the
+    # batch's longest request.
+    def compile_for(columns):
+        _dsa_decode_logits_fp8_kernel.warmup(
+            q,
+            cache.view(torch.float8_e4m3fn),
+            cache.view(torch.int32),
+            weights,
+            lengths,
+            table,
+            logits,
+            columns,
+            columns * 64,
+            lengths,
+            EXPLICIT_ROWS=True,
+            INITIAL_TOKENS=0,
+            LOCAL_TOKENS=0,
+            page_size=64,
+            row_bytes=132,
+            page_stride_bytes=8448,
+            max_seq_len=columns * 64,
+            num_heads=32,
+            head_dim=128,
+            UE8M0=False,
+            num_groups=1,
+            softmax_scale=1.0,
+            q_len_per_req=1,
+            BLOCK_N=64,
+            BLOCK_D=64,
+            num_warps=4,
+            num_stages=1,
+            grid=(1,),
         )
 
-    # The state pipeline depth is bucketed by programs per CU.
-    for batch in (16, 32, 48):
-        run(batch)
-    with assert_no_triton_compile(decode.gluon_kda_fused_paged_decode_vmajor_gfx950):
-        for batch in (1, 3, 7, 21, 22, 33, 42, 43, 47):
-            run(batch)
+    assert_warmup_covers(
+        (_dsa_decode_logits_fp8_kernel,),
+        lambda: compile_for(16),
+        compile_for,
+        (1, 16386),
+    )

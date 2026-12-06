@@ -36,7 +36,11 @@ from tokenspeed.runtime.execution.types import PlannedForward
 
 
 def _execute(handle, plan, planned):
-    return handle.execute(plan, planned, cache_ops=cache_ops_from_plan(plan).device)
+    return handle.execute(
+        plan,
+        planned,
+        cache_ops=cache_ops_from_plan(plan, request_admission={}.__getitem__).device,
+    )
 
 
 class _PrefillPeer:
@@ -47,7 +51,8 @@ class _PrefillPeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del landing_fences, fence_device
         self._trace.append(("send-kv", op))
 
 
@@ -59,7 +64,10 @@ class _DecodePeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del op, fence_device
+        for fence in landing_fences:
+            fence.synchronize()
         self._trace.append("rdma")
 
 
@@ -79,10 +87,13 @@ def _handle(trace, kv_transfer=None):
             # A drafter's pending round, finished before every task but a
             # forward.
             complete_pending_drafting=lambda: trace.append("settle"),
-            prepare_remote_cache_slots=lambda rows: trace.append(("slots", rows)),
+            prepare_remote_cache_slots=lambda rows, *, remote_prefill: trace.append(
+                ("slots", rows)
+            ),
             reset_remote_prefill_cache_lengths=lambda op: trace.append("seed-lengths"),
         ),
         kv_transfer=kv_transfer,
+        fence_l2_transfers_before_forward=False,
     )
 
 
@@ -92,9 +103,12 @@ def _plan(*, pages_to_zero=(), cache=(), remote_decode=None, remote_prefill=None
     return SimpleNamespace(
         pages_to_zero={"kv": list(pages_to_zero), "state": []},
         pages_to_copy_arrays=dict,
+        state_folds_arrays=dict,
         cache=list(cache),
         remote_decode=remote_decode,
         remote_prefill=remote_prefill,
+        has_peer_fetches=False,
+        state_commit_fence=None,
     )
 
 
@@ -114,6 +128,7 @@ def _planned(*, num_extends=0):
         input_logprob_plan=None,
         sampled_top_k=0,
         stop_criteria=(),
+        admission_ids=(1,),
     )
 
 
@@ -134,10 +149,17 @@ def test_decode_node_triggers_the_receive_from_the_plan_stream():
     peer without waiting like any forward, behind the zeroing fence."""
     trace = []
     handle = _handle(trace, _DecodePeer(trace))
-    # The plan's own page zeroing: the RDMA fence waits on it because
-    # Mooncake writes are not ordered by the zeroing stream.
-    handle._executor.zero_cache_pages = lambda pages: SimpleNamespace(
-        synchronize=lambda: trace.append("zero-sync")
+    executor = handle._executor
+    executor.execution_stream = object()
+    executor.default_stream = SimpleNamespace(
+        wait_stream=lambda stream: trace.append(("wait", stream))
+    )
+    executor.zero_cache_pages = lambda pages: trace.append("zero")
+    executor.device_module = SimpleNamespace(
+        Event=lambda: SimpleNamespace(
+            record=lambda stream: trace.append(("record", stream)),
+            synchronize=lambda: trace.append("landing-sync"),
+        )
     )
     remote_prefill = SimpleNamespace(request_pool_indices=[3, 4], num_extends=lambda: 1)
 
@@ -150,9 +172,12 @@ def test_decode_node_triggers_the_receive_from_the_plan_stream():
     assert pending is None
     assert trace == [
         "settle",
+        "zero",
+        ("wait", executor.execution_stream),
+        ("record", executor.default_stream),
         ("slots", [3]),
         "seed-lengths",
-        "zero-sync",
+        "landing-sync",
         "rdma",
     ]
 
@@ -224,7 +249,8 @@ def test_a_failed_transfer_submission_fails_the_plan():
     trace = []
     peer = _PrefillPeer(trace)
 
-    def _boom(op):
+    def _boom(op, *, landing_fences, fence_device=None):
+        del op, landing_fences, fence_device
         raise RuntimeError("no bootstrap sender")
 
     peer.execute = _boom

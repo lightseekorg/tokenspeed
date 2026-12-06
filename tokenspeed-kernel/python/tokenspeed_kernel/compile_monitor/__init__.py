@@ -51,15 +51,18 @@ implementation; CUDA graphs captured during startup keep what they recorded.
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import os
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import _IS_NPU, triton
 
 if TYPE_CHECKING:
@@ -75,6 +78,7 @@ __all__ = [
     "install_compile_monitor",
     "is_serving",
     "mark_serving",
+    "reopen_startup",
     "uninstall_compile_monitor",
 ]
 
@@ -171,6 +175,16 @@ class CompileMonitor:
         self._startup_seconds = 0.0
         self._serving_compiles = 0
         self._serving_seconds = 0.0
+
+    def forget(self, modules: Iterable[str]) -> None:
+        """Drop the history of kernels defined in ``modules``, whose code was reloaded."""
+        prefixes = tuple(f"{module}." for module in modules)
+        with self._lock:
+            for kernel in [name for name in self._kernels if name.startswith(prefixes)]:
+                del self._kernels[kernel]
+            self._direct_calls = {
+                call for call in self._direct_calls if not call[0].startswith(prefixes)
+            }
 
     def stats(self) -> CompileStats:
         with self._lock:
@@ -353,6 +367,12 @@ def _specialization(fn: Any, compile_info: dict[str, Any]) -> tuple[
         rendered[name] = _render(kind, constants.get((index,)), attrs.get((index,), []))
     for option in _KEYED_OPTIONS:
         rendered[option] = repr(compile_info[option])
+    # The backend's other launch options (AMD's waves_per_eu, ...) key the
+    # cache as well; a kernel launched with two values of one has two
+    # specializations, not one compiled twice.
+    options = json.loads(compile_info["specialization_data"])["options"]
+    for option, value in options.items():
+        rendered.setdefault(option, repr(value))
     constexprs = {
         _param_name(names, path): value
         for path, value in constants.items()
@@ -464,7 +484,7 @@ def install_compile_monitor(on_violation: OnViolation) -> None:
     _hooks = _Hooks(CompileMonitor(on_violation, UNBOUNDED_VALUE_LIMIT))
     triton.knobs.runtime.jit_cache_hook = _hooks.cache_hook
     triton.knobs.runtime.jit_post_compile_hook = _hooks.post_compile_hook
-    if importlib.util.find_spec("cutlass") is None:
+    if not has_optional_package("cutlass"):
         return
     try:
         # Imported here: it imports this package, and cutlass, which only
@@ -495,6 +515,15 @@ def mark_serving() -> None:
     _serving = True
     if _hooks is not None:
         _hooks.monitor.serving = True
+
+
+def reopen_startup(reloaded_modules: Iterable[str]) -> None:
+    """Reopen the startup compile window for a recapture after ``reloaded_modules`` changed; :func:`mark_serving` closes it."""
+    global _serving
+    _serving = False
+    if _hooks is not None:
+        _hooks.monitor.serving = False
+        _hooks.monitor.forget(reloaded_modules)
 
 
 def is_serving() -> bool:

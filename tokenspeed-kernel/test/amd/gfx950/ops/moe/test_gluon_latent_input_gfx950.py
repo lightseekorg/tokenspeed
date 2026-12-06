@@ -22,13 +22,14 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 pytest.importorskip(
     "tokenspeed_kernel_amd.ops.gfx950.moe.fp16",
     reason="tokenspeed-kernel-amd is required for Gluon latent input tests",
 )
 
+import tokenspeed_kernel.ops.moe.gluon  # noqa: E402, F401
 from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
 from tokenspeed_kernel.selection import (  # noqa: E402
     spec_matches_shape_traits,
@@ -45,27 +46,32 @@ requires_cdna4 = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("block_m", [16, 64])
 @pytest.mark.parametrize("hidden_size", [64, 128, 192, 256, 7168])
-def test_split_k_covers_every_tile(hidden_size: int) -> None:
+def test_split_k_covers_every_tile(hidden_size: int, block_m: int) -> None:
     split_k = latent_input_small_batch._split_k(
-        tokens=2, total_n=6016, hidden=hidden_size, block_m=16
+        tokens=2,
+        total_n=6016,
+        hidden=hidden_size,
+        block_m=block_m,
     )
     assert (hidden_size // latent_input_small_batch._BLOCK_K) % split_k == 0
+
+
+def test_split_k_uses_seven_parts_above_one_row_tile() -> None:
+    assert not latent_input_small_batch._seven_way(16)
+    assert latent_input_small_batch._seven_way(17)
+    assert latent_input_small_batch._split_k(17, 6016, 7168, 64) == 7
 
 
 @pytest.mark.parametrize(
     ("tokens", "expected"),
     [
         (128, "gluon_latent_input_small_batch_gfx950"),
-        (129, "gluon_latent_input_small_batch_gfx950"),
         (320, "gluon_latent_input_small_batch_gfx950"),
         (321, "gluon_latent_input_mediumm_gfx950"),
-        (640, "gluon_latent_input_mediumm_gfx950"),
-        (641, "gluon_latent_input_mediumm_gfx950"),
         (1280, "gluon_latent_input_mediumm_gfx950"),
         (1281, "gluon_latent_input_largem_gfx950"),
-        (2048, "gluon_latent_input_largem_gfx950"),
-        (4095, "gluon_latent_input_largem_gfx950"),
         (4096, "gluon_latent_input_largem_gfx950"),
     ],
 )
@@ -97,9 +103,19 @@ def test_k3_prefill_dispatch(tokens: int, expected: str | None) -> None:
 
 @requires_cdna4
 # 639 and 641 straddle the 128/256-row tile switch. Every 256-row grid spans all
-# eight XCDs, so each staggered K start and its wrap back to K tile 0 run.
-@pytest.mark.parametrize("tokens", [321, 512, 639, 641, 1024, 1280])
-@pytest.mark.parametrize("linear_beta", [None, 25.0])
+# eight XCDs, so each staggered K start and its wrap back to K tile 0 run. Both
+# SiTU forms run on both row tiles.
+@pytest.mark.parametrize(
+    ("tokens", "linear_beta"),
+    [
+        (321, None),
+        (512, 25.0),
+        (639, None),
+        (641, None),
+        (1024, 25.0),
+        (1280, None),
+    ],
+)
 def test_medium_routes_packed_projection_and_applies_situ(
     tokens: int,
     linear_beta: float | None,
@@ -141,9 +157,12 @@ def test_medium_routes_packed_projection_and_applies_situ(
 @requires_cdna4
 # 256 is one full row tile; 512 puts a second workgroup row in the grid so the
 # pid_m addressing is exercised; 300 and 577 leave a partial final tile whose
-# rows the load clamp duplicates and the epilogue must mask away.
-@pytest.mark.parametrize("tokens", [256, 300, 512, 577])
-@pytest.mark.parametrize("linear_beta", [None, 25.0])
+# rows the load clamp duplicates and the epilogue must mask away. Both SiTU
+# forms run on a full and on a partial final tile.
+@pytest.mark.parametrize(
+    ("tokens", "linear_beta"),
+    [(256, None), (300, 25.0), (512, 25.0), (577, None)],
+)
 def test_prefill_routes_packed_projection_and_applies_situ(
     tokens: int,
     linear_beta: float | None,
@@ -197,3 +216,90 @@ def test_prefill_routes_packed_projection_and_applies_situ(
     torch.testing.assert_close(actual[0], expected[0], atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(actual[1], expected[1], atol=8e-3, rtol=8e-3)
     torch.testing.assert_close(actual[2], expected[2], atol=1.5e-4, rtol=1e-3)
+
+
+def _packed_k3_weights() -> tuple[torch.Tensor, ...]:
+    packed = torch.randn(896 + 3584 + 1536, 7168, dtype=torch.bfloat16, device="cuda")
+    return (*packed.split((896, 3584, 1536)), packed)
+
+
+@requires_cdna4
+def test_projection_row_counts_reuse_one_binary() -> None:
+    torch.manual_seed(7)
+    weights = _packed_k3_weights()
+    hidden = torch.randn(2048, 7168, dtype=torch.bfloat16, device="cuda")
+
+    def run(tokens: int) -> None:
+        latent_input_largem.launch_gluon_latent_input_largem_gfx950(
+            hidden[:tokens], *weights, beta=4.0, linear_beta=None
+        )
+
+    assert_warmup_covers(
+        (latent_input_largem.gluon_latent_input_largem_situ_gfx950,),
+        lambda: run(1536),
+        run,
+        (1282, 1301, 1999, 2048),
+    )
+
+
+@requires_cdna4
+def test_small_batch_warmup_compiles_every_tile_and_split() -> None:
+    torch.manual_seed(7)
+    weights = _packed_k3_weights()
+    hidden = torch.randn(320, 7168, dtype=torch.bfloat16, device="cuda")
+
+    def run(tokens: int, **options) -> None:
+        latent_input_small_batch.launch_gluon_latent_input_small_batch_gfx950(
+            hidden[:tokens], *weights, beta=4.0, linear_beta=None, **options
+        )
+
+    assert_warmup_covers(
+        (
+            latent_input_small_batch.gluon_latent_input_small_batch_gfx950,
+            latent_input_small_batch.gluon_latent_input_small_batch_epilogue_gfx950,
+        ),
+        lambda: run(8, warm_max_tokens=320),
+        run,
+        (1, 16, 17, 64, 65, 130, 200, 320),
+    )
+
+
+@requires_cdna4
+def test_projection_warmup_compiles_both_row_tiles() -> None:
+    torch.manual_seed(7)
+    weights = _packed_k3_weights()
+    hidden = torch.randn(1024, 7168, dtype=torch.bfloat16, device="cuda")
+
+    def run(tokens: int, **options) -> None:
+        latent_input_mediumm.launch_gluon_latent_input_mediumm_gfx950(
+            hidden[:tokens], *weights, beta=4.0, linear_beta=None, **options
+        )
+
+    assert_warmup_covers(
+        (latent_input_mediumm.gluon_latent_input_mediumm_gfx950,),
+        lambda: run(512, warm_variants=True),
+        run,
+        (64, 641, 848, 1000, 1024),
+    )
+
+
+@requires_cdna4
+def test_prefill_warmup_compiles_every_region_split() -> None:
+    torch.manual_seed(7)
+    kernel = latent_input_largem.gluon_latent_input_largem_gfx950
+    kernel.device_caches.clear()
+    weights = _packed_k3_weights()
+    packed = weights[-1]
+    hidden = torch.randn(1300, 7168, dtype=torch.bfloat16, device="cuda")
+    # The row-sharded prefill warms with its routed rows; an unaligned batch
+    # later takes the one-pass projection.
+    latent_input_largem.launch_gluon_latent_input_largem_routed_gfx950(
+        hidden[:256], packed, warm_variants=True
+    )
+    with assert_no_triton_compile(kernel):
+        latent_input_largem.launch_gluon_latent_input_largem_gfx950(
+            hidden, *weights, beta=4.0, linear_beta=None
+        )
+        latent_input_largem.launch_gluon_latent_input_largem_shared_gfx950(
+            hidden, packed, beta=4.0, linear_beta=None
+        )

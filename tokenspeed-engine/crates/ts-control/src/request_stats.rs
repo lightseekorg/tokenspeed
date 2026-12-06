@@ -18,13 +18,110 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! The per-request finish line: with
-//! `--enable-log-request-stats` a timing summary, otherwise the average
-//! accepted tokens per verify.
+//! Request lifecycle clocks and the per-request performance summary.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use ts_metrics::PdPhase;
 
 use crate::request::{FinishReason, RequestState};
+
+/// First occurrences of the local PD lifecycle boundaries.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PdMilestone {
+    Submitted,
+    Bootstrapped,
+    RemoteAdmitted,
+    Planned,
+    Scheduled,
+    PromptDone,
+    TransferDone,
+    OutputPrepared,
+}
+
+/// Request-owned monotonic timestamps, collected independently of exporters.
+#[derive(Debug, Clone)]
+pub(crate) struct PdTimings {
+    role: crate::output::Role,
+    registered: Instant,
+    pub(crate) submitted: Option<Instant>,
+    pub(crate) bootstrapped: Option<Instant>,
+    pub(crate) remote_admitted: Option<Instant>,
+    pub(crate) planned: Option<Instant>,
+    pub(crate) scheduled: Option<Instant>,
+    pub(crate) prompt_done: Option<Instant>,
+    pub(crate) transfer_done: Option<Instant>,
+    pub(crate) output_prepared: Option<Instant>,
+}
+
+impl PdTimings {
+    pub(crate) fn new(role: crate::output::Role, registered: Instant) -> Option<Box<Self>> {
+        if role == crate::output::Role::Plain {
+            return None;
+        }
+        Some(Box::new(Self {
+            role,
+            registered,
+            submitted: None,
+            bootstrapped: None,
+            remote_admitted: None,
+            planned: None,
+            scheduled: None,
+            prompt_done: None,
+            transfer_done: None,
+            output_prepared: None,
+        }))
+    }
+
+    /// Stamp a boundary once and return only the phase it completes.
+    pub(crate) fn mark(&mut self, milestone: PdMilestone, now: Instant) -> Option<(PdPhase, f64)> {
+        self.mark_with(milestone, || now)
+    }
+
+    /// `mark`, reading the clock only when the boundary is not yet stamped.
+    pub(crate) fn mark_with(
+        &mut self,
+        milestone: PdMilestone,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<(PdPhase, f64)> {
+        let at = match milestone {
+            PdMilestone::Submitted => &mut self.submitted,
+            PdMilestone::Bootstrapped => &mut self.bootstrapped,
+            PdMilestone::RemoteAdmitted => &mut self.remote_admitted,
+            PdMilestone::Planned => &mut self.planned,
+            PdMilestone::Scheduled => &mut self.scheduled,
+            PdMilestone::PromptDone => &mut self.prompt_done,
+            PdMilestone::TransferDone => &mut self.transfer_done,
+            PdMilestone::OutputPrepared => &mut self.output_prepared,
+        };
+        if at.is_some() {
+            return None;
+        }
+        let now = now();
+        assert!(now >= self.registered, "PD milestone precedes registration");
+        *at = Some(now);
+        use crate::output::Role;
+        let (phase, begin) = match (self.role, milestone) {
+            (_, PdMilestone::Bootstrapped) => (PdPhase::BootstrapWait, self.submitted),
+            (Role::Prefill, PdMilestone::Planned) => {
+                (PdPhase::PrefillScheduleWait, self.bootstrapped)
+            }
+            (Role::Prefill, PdMilestone::Scheduled) => (PdPhase::PrefillDispatchWait, self.planned),
+            (Role::Prefill, PdMilestone::PromptDone) => (PdPhase::Prefill, self.scheduled),
+            (Role::Prefill, PdMilestone::TransferDone) => {
+                (PdPhase::PrefillKvTransferTail, self.prompt_done)
+            }
+            (Role::Decode, PdMilestone::RemoteAdmitted) => {
+                (PdPhase::DecodeKvReserveWait, self.bootstrapped)
+            }
+            (Role::Decode, PdMilestone::TransferDone) => {
+                (PdPhase::DecodeKvArrivalWait, self.remote_admitted)
+            }
+            _ => return None,
+        };
+        begin.map(|begin| (phase, now.duration_since(begin).as_secs_f64()))
+    }
+}
 
 /// Wall-clock seconds, the clock the request's `created_time` uses.
 pub fn wall_seconds() -> f64 {
@@ -55,14 +152,17 @@ impl RequestTimings {
         }
     }
 
-    /// Its prompt completed.
+    /// Its prompt completed; on a decode node, the remote KV and bootstrap
+    /// token landed.
     pub fn mark_prefill_done(&mut self, now: f64) {
         if self.prefill_done == 0.0 {
             self.prefill_done = now;
         }
     }
 
-    /// Its first token committed.
+    /// Its first output token existed; on a decode node, its first local
+    /// decode output, or the bootstrap token when that token ends the
+    /// request.
     pub fn mark_first_token(&mut self, now: f64) {
         if self.first_token == 0.0 {
             self.first_token = now;
@@ -141,6 +241,10 @@ pub fn stats_line(
 ) -> String {
     let prompt = state.prompt_len;
     let output = state.output_ids.len() as i64;
+    // `first_token` is this role's first output, not a decode node's KV
+    // landing. The decode window therefore excludes queue, prefill and the
+    // wait for a decode execution permit; those are in TTFT and
+    // `decode_wait_ms` instead.
     let decode_window = if timings.first_token > 0.0 {
         finish - timings.first_token
     } else {
@@ -177,16 +281,28 @@ pub fn stats_line(
         0.0
     };
     let created = state.created_time;
+    // A decode node's remote prefill stamps `prefill_done` when the KV
+    // lands, before its first decode dispatch stamps `scheduled`; the gap is
+    // then decode admission wait, not prefill time. It is part of `ttft_ms`
+    // and outside the decode window. Keep each direction under its own name
+    // so no role prints a misleading negative.
+    let gap = ms(timings.prefill_done, timings.scheduled);
+    let (prefill_ms, decode_wait_ms) = if gap >= 0.0 {
+        (gap.abs(), 0.0)
+    } else {
+        (0.0, -gap)
+    };
     format!(
         "Req: {rid} Finish! RequestStats(status='{status}', reason='{reason}', \
          prompt_tokens={prompt}, cache_tokens={}, output_tokens={output}, cache_hit_rate={}, \
-         queue_ms={}, prefill_ms={}, ttft_ms={}, total_ms={}, preempt_ms={}, preempt_count={}, \
-         decode_tps={}, acc_len={acc_len}, acc_rate={acc_rate}, recv_ts={}, commit_ts={}, \
-         finish_ts={})",
+         queue_ms={}, prefill_ms={}, decode_wait_ms={}, ttft_ms={}, total_ms={}, \
+         preempt_ms={}, preempt_count={}, decode_tps={}, acc_len={acc_len}, \
+         acc_rate={acc_rate}, recv_ts={}, commit_ts={}, finish_ts={})",
         state.cached_tokens,
         py_float(hit_rate),
         py_float(ms(timings.scheduled, created)),
-        py_float(ms(timings.prefill_done, timings.scheduled)),
+        py_float(prefill_ms),
+        py_float(decode_wait_ms),
         py_float(ms(timings.first_token, created)),
         py_float(ms(finish, created)),
         py_float(round(timings.preempt_time * 1e3, 2)),
@@ -203,6 +319,111 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn metric_phases_use_monotonic_first_milestones() {
+        use crate::output::Role;
+        use std::time::Duration;
+
+        for (role, steps) in [
+            (
+                Role::Prefill,
+                vec![
+                    (PdMilestone::Submitted, 3, None),
+                    (
+                        PdMilestone::Bootstrapped,
+                        200,
+                        Some((PdPhase::BootstrapWait, 0.197)),
+                    ),
+                    (
+                        PdMilestone::Planned,
+                        211,
+                        Some((PdPhase::PrefillScheduleWait, 0.011)),
+                    ),
+                    (
+                        PdMilestone::Scheduled,
+                        224,
+                        Some((PdPhase::PrefillDispatchWait, 0.013)),
+                    ),
+                    (
+                        PdMilestone::PromptDone,
+                        309,
+                        Some((PdPhase::Prefill, 0.085)),
+                    ),
+                    (
+                        PdMilestone::TransferDone,
+                        334,
+                        Some((PdPhase::PrefillKvTransferTail, 0.025)),
+                    ),
+                    (PdMilestone::OutputPrepared, 340, None),
+                ],
+            ),
+            (
+                Role::Decode,
+                vec![
+                    (PdMilestone::Submitted, 3, None),
+                    (
+                        PdMilestone::Bootstrapped,
+                        20,
+                        Some((PdPhase::BootstrapWait, 0.017)),
+                    ),
+                    (
+                        PdMilestone::RemoteAdmitted,
+                        30,
+                        Some((PdPhase::DecodeKvReserveWait, 0.01)),
+                    ),
+                    (
+                        PdMilestone::TransferDone,
+                        250,
+                        Some((PdPhase::DecodeKvArrivalWait, 0.22)),
+                    ),
+                    (PdMilestone::Planned, 252, None),
+                    (PdMilestone::Scheduled, 255, None),
+                    (PdMilestone::OutputPrepared, 260, None),
+                ],
+            ),
+        ] {
+            let start = Instant::now();
+            let mut timings = PdTimings::new(role, start).unwrap();
+            for (milestone, ms, expected) in steps {
+                let now = start + Duration::from_millis(ms);
+                let actual = timings.mark(milestone, now);
+                match (actual, expected) {
+                    (Some((phase, seconds)), Some((expected_phase, expected_seconds))) => {
+                        assert_eq!(phase, expected_phase);
+                        assert!((seconds - expected_seconds).abs() < 1e-12);
+                    }
+                    (None, None) => {}
+                    other => panic!("unexpected phase sample: {other:?}"),
+                }
+                assert_eq!(
+                    timings.mark(milestone, now + Duration::from_millis(1)),
+                    None
+                );
+                assert_eq!(
+                    timings.mark_with(milestone, || panic!("clock read after the stamp")),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn absent_phase_starts_are_not_zero_samples_and_real_zero_is_preserved() {
+        let start = Instant::now();
+        let mut missing = PdTimings::new(crate::output::Role::Prefill, start).unwrap();
+        assert_eq!(missing.mark(PdMilestone::TransferDone, start), None);
+        assert_eq!(missing.transfer_done, Some(start));
+        assert_eq!(missing.prompt_done, None);
+        let mut zero = PdTimings::new(crate::output::Role::Prefill, start).unwrap();
+        assert_eq!(zero.mark(PdMilestone::Submitted, start), None);
+        assert_eq!(
+            zero.mark(PdMilestone::Bootstrapped, start),
+            Some((PdPhase::BootstrapWait, 0.0))
+        );
+        assert_eq!(zero.mark(PdMilestone::Bootstrapped, start), None);
+        assert!(PdTimings::new(crate::output::Role::Plain, start).is_none());
+    }
 
     #[test]
     fn the_stats_line_is_the_python_repr() {
@@ -223,13 +444,53 @@ mod tests {
             stats_line("r", &state, &timings, 101.0, Some(4)),
             "Req: r Finish! RequestStats(status='finished', reason='length', prompt_tokens=4, \
              cache_tokens=2, output_tokens=3, cache_hit_rate=0.5, queue_ms=500.0, \
-             prefill_ms=250.0, ttft_ms=750.0, total_ms=1000.0, preempt_ms=500.0, \
-             preempt_count=1, decode_tps=8.0, acc_len=1.0, acc_rate=0.0, recv_ts=100.0, \
-             commit_ts=100.5, finish_ts=101.0)"
+             prefill_ms=250.0, decode_wait_ms=0.0, ttft_ms=750.0, total_ms=1000.0, \
+             preempt_ms=500.0, preempt_count=1, decode_tps=8.0, acc_len=1.0, \
+             acc_rate=0.0, recv_ts=100.0, commit_ts=100.5, finish_ts=101.0)"
         );
         assert_eq!(
             accept_length_line("r", &state),
             "Req: r Finish! Accept_num_tokens_avg: 1.0"
         );
+    }
+
+    #[test]
+    fn decode_stats_report_the_kv_ready_gap_as_decode_wait() {
+        let mut state = RequestState::new(vec![1, 2, 3, 4], 8, BTreeSet::new(), true, None, false);
+        state.created_time = 100.0;
+        state.cached_tokens = 2;
+        state.output_ids = vec![5, 6, 7];
+        state.spec_verify_ct = 2;
+        state.finished_reason = Some(FinishReason::Length(3));
+        let mut timings = RequestTimings::default();
+        // D role: the KV lands, the first decode dispatches after a permit
+        // wait, and the first local output follows. The wait is decode_wait
+        // and TTFT, not the decode window.
+        timings.mark_scheduled(100.5);
+        timings.mark_prefill_done(100.25);
+        timings.mark_first_token(100.75);
+        assert_eq!(
+            stats_line("r", &state, &timings, 101.25, Some(4)),
+            "Req: r Finish! RequestStats(status='finished', reason='length', prompt_tokens=4, \
+             cache_tokens=2, output_tokens=3, cache_hit_rate=0.5, queue_ms=500.0, \
+             prefill_ms=0.0, decode_wait_ms=250.0, ttft_ms=750.0, total_ms=1250.0, \
+             preempt_ms=0.0, preempt_count=0, decode_tps=4.0, acc_len=1.0, acc_rate=0.0, \
+             recv_ts=100.0, commit_ts=100.5, finish_ts=101.25)"
+        );
+    }
+
+    #[test]
+    fn a_sub_rounding_gap_prints_zero_not_negative_zero() {
+        let mut state = RequestState::new(vec![1, 2, 3, 4], 8, BTreeSet::new(), true, None, false);
+        state.created_time = 100.0;
+        state.output_ids = vec![5];
+        let mut timings = RequestTimings::default();
+        // The KV lands a fraction of a microsecond before the dispatch: the
+        // gap rounds to -0.0, which must still print as 0.0.
+        timings.mark_scheduled(100.5);
+        timings.mark_prefill_done(100.5 - 1e-9);
+        let line = stats_line("r", &state, &timings, 101.0, None);
+        assert!(line.contains("prefill_ms=0.0,"), "{line}");
+        assert!(!line.contains("-0.0"), "{line}");
     }
 }

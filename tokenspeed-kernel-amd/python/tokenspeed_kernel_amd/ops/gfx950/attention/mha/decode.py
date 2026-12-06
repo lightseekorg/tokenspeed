@@ -27,7 +27,12 @@ import math
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel_amd._scheduling import sched_compile_options, wave_uniform_i32
+from tokenspeed_kernel_amd._extern import (
+    arithmetic_fence,
+    extern_compile_options,
+    wait_vmem,
+    wave_uniform_i32,
+)
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
@@ -54,13 +59,22 @@ _GFX950_SM_COUNT = 256
 # for a one-wave work-group; with more waves, each wave issues its share. The
 # loop is either this deep or single-buffered.
 _FULL_DECODE_STAGES = 4
+# Pipeline depth of the long-window sliding split decode (four-wave
+# workgroups): each split streams several pages, each a full load round trip
+# when single-buffered.
+_SLIDING_DECODE_STAGES = 2
 # s_waitcnt vmcnt(N) takes a 6-bit count: a wave can wait for all but at most
 # 63 of its outstanding vector memory loads.
 _GFX950_MAX_VMCNT = 63
+# LDS bytes a gfx950 work-group may allocate.
+_GFX950_LDS_BYTES = 160 * 1024
 # Full-attention decode takes its split count as a constexpr, so it is not held to
 # the runtime-reduce bound MAX_KV_SPLITS. Above 64, the split reduce and the
 # per-split prologue outweigh the extra waves.
 _FULL_DECODE_MAX_SPLITS = 64
+# Floats of split partials the one-wave decode reduce holds per tile: 128
+# registers per lane.
+_REDUCE_TILE_ELEMS = gl.constexpr(64 * 128)
 # Rows of a decode work-group: four waves of one 16-row MFMA tile each.
 _DECODE_MAX_BLOCK_M = 64
 # Sliding windows, or contexts, of at most this many pages are short: their
@@ -90,6 +104,11 @@ class AttentionConfig:
     IS_SLIDING: gl.constexpr
     WINDOW_LEFT: gl.constexpr
     IS_FP8: gl.constexpr
+    UNIFORM_ROWS: gl.constexpr
+    CAUSAL_ROWS: gl.constexpr
+    TREE_WINDOW: gl.constexpr
+    TREE_WORDS: gl.constexpr
+    ROW_MASKS: gl.constexpr
     GROUP_SIZE: gl.constexpr
     ROWS: gl.constexpr
     NUM_ROW_BLOCKS: gl.constexpr
@@ -123,11 +142,20 @@ class AttentionConfig:
         IS_SLIDING,
         WINDOW_LEFT,
         IS_FP8,
+        UNIFORM_ROWS,
         KV_DTYPE,
         q_strides,
+        TREE_WINDOW=0,
+        TREE_WORDS=0,
     ):
         assert NUM_Q_HEADS % NUM_KV_HEADS == 0
-        assert HEAD_DIM in (64, 128)
+        if TREE_WINDOW:
+            # One or two 64-bit visibility words per query position.
+            assert not UNIFORM_ROWS
+            assert TREE_WORDS in (1, 2) and TREE_WINDOW <= 64 * TREE_WORDS
+        else:
+            assert TREE_WORDS == 0
+        assert HEAD_DIM in (64, 128, 256)
         assert BLOCK_N == PAGE_SIZE
         # The waves split the rows into whole 16-row MFMA tiles.
         assert BLOCK_M % (16 * NUM_WARPS) == 0
@@ -172,6 +200,25 @@ class AttentionConfig:
         self.IS_SLIDING = gl.constexpr(IS_SLIDING)
         self.WINDOW_LEFT = gl.constexpr(WINDOW_LEFT)
         self.IS_FP8 = gl.constexpr(IS_FP8)
+        # UNIFORM_ROWS: every query position of a request sees all of its
+        # seq_len keys (a block drafter's block, which is non-causal), and
+        # the request's length and page-table row are those of its first
+        # position in metadata that lists one entry per position. Otherwise a
+        # request's positions are causal (verify): position p ends its keys at
+        # seq_len - (MAX_SEQLEN_Q - 1 - p).
+        self.UNIFORM_ROWS = gl.constexpr(UNIFORM_ROWS)
+        self.CAUSAL_ROWS = gl.constexpr(
+            MAX_SEQLEN_Q > 1 and not UNIFORM_ROWS and not TREE_WINDOW
+        )
+        # TREE_WINDOW > 0: a draft tree. A request's last TREE_WINDOW keys are
+        # its tree window; every query position sees all of the keys before it
+        # (the prefix, or its sliding window ending at the prefix end) and
+        # window key j when bit j % 64 of its mask word j // 64 is set.
+        self.TREE_WINDOW = gl.constexpr(TREE_WINDOW)
+        self.TREE_WORDS = gl.constexpr(TREE_WORDS)
+        # Rows of a block can see different keys, so a row can meet a page,
+        # or a whole split, without any of its keys.
+        self.ROW_MASKS = gl.constexpr(self.CAUSAL_ROWS or TREE_WINDOW > 0)
         self.GROUP_SIZE = gl.constexpr(NUM_Q_HEADS // NUM_KV_HEADS)
         # A request's queries for one KV head form MAX_SEQLEN_Q * GROUP_SIZE
         # rows, ordered by query position and then by query head, tiled into
@@ -217,6 +264,7 @@ class AttentionProgram:
     split_start: gl.tensor
     split_end: gl.tensor
     mask_start: gl.tensor
+    tree_mask_ptr: gl.tensor
 
     @gluon.constexpr_function
     def __init__(
@@ -239,6 +287,7 @@ class AttentionProgram:
         split_start,
         split_end,
         mask_start,
+        tree_mask_ptr,
     ):
         self.cfg = gl.constexpr(cfg)
         self.q_ptr = q_ptr
@@ -258,6 +307,9 @@ class AttentionProgram:
         self.split_start = split_start
         self.split_end = split_end
         self.mask_start = mask_start
+        # The draft tree's int64 visibility words (TREE_WINDOW > 0), else
+        # any pointer (unread).
+        self.tree_mask_ptr = tree_mask_ptr
 
     @gluon.jit
     def create(
@@ -269,8 +321,13 @@ class AttentionProgram:
         cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
+        batch,
+        head_block,
+        split_id,
+        tree_mask_ptr,
     ):
-        """Locate this program's request, KV head, row block and split.
+        """Locate a program's request, KV head, row block and split from its
+        request index, head block (KV head x row block) and split index.
 
         The rows of a block share one pass over the union of the keys they
         see: up to its last row's causal end and, under a sliding window, from
@@ -278,13 +335,18 @@ class AttentionProgram:
         its MAX_SEQLEN_Q query tokens, so query position p sees the keys
         before seq_len - (MAX_SEQLEN_Q - 1 - p).
         """
-        batch = gl.program_id(0)
-        head_block = gl.program_id(1)
         kv_head = head_block // cfg.NUM_ROW_BLOCKS
         row_start = (head_block - kv_head * cfg.NUM_ROW_BLOCKS) * cfg.BLOCK_M
-        split_id = gl.program_id(2)
-        seq_len = gl.load(cache_seqlens_ptr + batch)
-        if cfg.MAX_SEQLEN_Q == 1:
+        if cfg.UNIFORM_ROWS:
+            seq_len = gl.load(cache_seqlens_ptr + batch * cfg.MAX_SEQLEN_Q)
+        else:
+            seq_len = gl.load(cache_seqlens_ptr + batch)
+        if cfg.TREE_WINDOW > 0:
+            # Every row sees the prefix (and a sliding window ends there);
+            # only the window keys after it are masked per row.
+            first_end = maximum(seq_len - cfg.TREE_WINDOW, 0)
+            cache_len = maximum(seq_len, 0)
+        elif not cfg.CAUSAL_ROWS:
             first_end = maximum(seq_len, 0)
             cache_len = first_end
         else:
@@ -334,6 +396,7 @@ class AttentionProgram:
             split_start,
             split_end,
             mask_start,
+            tree_mask_ptr,
         )
 
     @gluon.jit
@@ -530,11 +593,27 @@ class AttentionProgram:
 
     @gluon.jit
     def shared_load_k(self, k_smem):
-        return k_smem.permute([1, 0]).load(self.cfg.k_layout)
+        # An FP8 cache read under a 16-bit query widens to the query's dtype
+        # (a no-op when they match).
+        k = k_smem.permute([1, 0]).load(self.cfg.k_layout)
+        return k.to(self.q_ptr.dtype.element_ty)
 
     @gluon.jit
     def shared_load_v(self, v_smem):
-        return v_smem.load(self.cfg.v_layout)
+        return v_smem.load(self.cfg.v_layout).to(self.q_ptr.dtype.element_ty)
+
+    @gluon.jit
+    def clean_tree_window_v(self, v, start_n):
+        """Zero the non-finite values of a draft tree's window page.
+
+        A window slot no row sees (a lane slot not yet drafted) can hold stale
+        or never-written bits, which would turn its zero probability into NaN
+        in P @ V. Prefix keys are written, and only window pages pay."""
+        cfg = self.cfg
+        if cfg.TREE_WINDOW > 0:
+            if start_n + cfg.BLOCK_N > self.seq_len - cfg.TREE_WINDOW:
+                v = _zero_nonfinite(v)
+        return v
 
     @gluon.jit
     def compute_qk(self, q, k):
@@ -550,7 +629,14 @@ class AttentionProgram:
         offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(0, cfg.qk_layout))
         tokens = start_n + offs_n[None, :]
         mask = (tokens >= self.kv_start) & (tokens < self.split_end)
-        if cfg.MAX_SEQLEN_Q > 1:
+        if cfg.TREE_WINDOW > 0:
+            # Rows differ only on window pages; give the mask its row axis
+            # first, as the branch below must keep its type.
+            mask &= gl.full([cfg.BLOCK_M, cfg.BLOCK_N], True, gl.int1, cfg.qk_layout)
+            prefix_end = self.seq_len - cfg.TREE_WINDOW
+            if start_n + cfg.BLOCK_N > prefix_end:
+                mask &= self.tree_window_visible(tokens, prefix_end)
+        if cfg.CAUSAL_ROWS:
             # Each query position ends its keys, and starts its sliding window,
             # at its own offset within the block's range.
             offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout))
@@ -562,25 +648,45 @@ class AttentionProgram:
         return gl.where(mask, qk, -float("inf"))
 
     @gluon.jit
+    def tree_window_visible(self, tokens, prefix_end):
+        """Which of the keys ``tokens`` ([1, BLOCK_N]) each row sees: every
+        prefix key, and window key j when its mask word has bit j set."""
+        cfg = self.cfg
+        offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.qk_layout))
+        words = (
+            self.tree_mask_ptr
+            + (self.batch * cfg.MAX_SEQLEN_Q + self.row_query_pos(offs_m))
+            * cfg.TREE_WORDS
+        )
+        column = tokens - prefix_end
+        word = gl.load(words)[:, None]
+        if cfg.TREE_WORDS == 2:
+            word = gl.where(column < 64, word, gl.load(words + 1)[:, None])
+        # Prefix columns are negative; their shift is unused.
+        shift = gl.where(column >= 0, column % 64, 0).to(gl.int64)
+        return (column < 0) | (((word >> shift) & 1) != 0)
+
+    @gluon.jit
     def softmax(self, qk, m_i, l_i, acc):
         cfg = self.cfg
         row_max = max(qk, axis=1)
         row_max = gl.convert_layout(row_max, gl.SliceLayout(1, cfg.pv_layout))
         m_new = maximum(m_i, row_max)
         m_new_scaled = m_new * cfg.SM_SCALE
-        if cfg.MAX_SEQLEN_Q > 1:
+        if cfg.ROW_MASKS:
             # A row can meet a page without any of its keys before one with
             # them: a later query position's window starts past the block's
-            # first pages, and an earlier one's causal end can precede a whole
-            # split. Keep -inf - -inf from turning its state into NaN. With
-            # one query position every row sees the same keys, so no row does.
+            # first pages, an earlier one's causal end can precede a whole
+            # split, and a tree row skips window keys. Keep -inf - -inf from
+            # turning its state into NaN. With one query position every row
+            # sees the same keys, so no row does.
             invalid = m_new == -float("inf")
             m_new_scaled = gl.where(invalid, 0.0, m_new_scaled)
         p_shift = fp8_probability_shift(m_new_scaled, cfg.IS_FP8)
         qk_shifted = qk * cfg.SM_SCALE - p_shift[:, None]
         p = gl.exp2(qk_shifted)
         m_diff = m_i * cfg.SM_SCALE - m_new_scaled
-        if cfg.MAX_SEQLEN_Q > 1:
+        if cfg.ROW_MASKS:
             m_diff = gl.where(invalid, 0.0, m_diff)
         alpha = gl.exp2(m_diff)
         l_ij = gl.sum(p, axis=1)
@@ -627,7 +733,34 @@ class AttentionProgram:
         cdna4.buffer_store(part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid)
 
     @gluon.jit
-    def store_output(self, acc, l_i):
+    def load_output_gate(self, gate_ptr, gate_stride):
+        """``load_output_gate`` of this row block's rows. Kernels issue it
+        before streaming the keys, so the gate is in registers by the store."""
+        cfg = self.cfg
+        offs_m = gl.arange(
+            0,
+            cfg.BLOCK_M,
+            layout=gl.SliceLayout(
+                1, output_gate_layout(cfg.NUM_WARPS, cfg.NUM_Q_HEADS, cfg.HEAD_DIM)
+            ),
+        )
+        return load_output_gate(
+            gate_ptr,
+            gate_stride,
+            self.row_tokens(offs_m),
+            self.row_heads(offs_m),
+            self.row_valid(offs_m),
+            cfg.NUM_Q_HEADS,
+            cfg.HEAD_DIM,
+            cfg.NUM_WARPS,
+        )
+
+    @gluon.jit
+    def store_output(
+        self, acc, l_i, gate, GATE_EPS: gl.constexpr, HAS_GATE: gl.constexpr
+    ):
+        """Store the output rows; with HAS_GATE, ``store_rmsnorm_gated`` of
+        them with ``gate`` (``load_output_gate``)."""
         cfg = self.cfg
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
@@ -637,47 +770,44 @@ class AttentionProgram:
         acc = gl.convert_layout(acc, cfg.store_layout)
         l_i = gl.convert_layout(l_i, gl.SliceLayout(1, cfg.store_layout))
         output = acc * (1.0 / l_i)[:, None]
-        output = output.to(self.mid_o_ptr.dtype.element_ty)
-        offsets = (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None]) * cfg.HEAD_DIM
-        offsets += offs_d[None, :]
-        cdna4.buffer_store(output, self.mid_o_ptr, offsets, mask=valid[:, None])
+        if HAS_GATE:
+            store_rmsnorm_gated(
+                output,
+                gate,
+                tokens,
+                q_heads,
+                valid,
+                self.mid_o_ptr,
+                cfg.NUM_Q_HEADS,
+                cfg.HEAD_DIM,
+                GATE_EPS,
+                cfg.NUM_WARPS,
+            )
+        else:
+            output = output.to(self.mid_o_ptr.dtype.element_ty)
+            offsets = (
+                tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None]
+            ) * cfg.HEAD_DIM
+            offsets += offs_d[None, :]
+            cdna4.buffer_store(output, self.mid_o_ptr, offsets, mask=valid[:, None])
 
     @gluon.jit
-    def finalize_splits(self, out_ptr, sink_ptr, counters_ptr, has_sink: gl.constexpr):
-        """Let the last arriving split merge this row block and reset its counter."""
-        cfg = self.cfg
-        counter_offset = (
-            self.batch * (cfg.NUM_KV_HEADS * cfg.NUM_ROW_BLOCKS)
-            + self.kv_head * cfg.NUM_ROW_BLOCKS
-            + self.row_start // cfg.BLOCK_M
-        )
-        if cfg.NUM_WARPS > 1:
-            # One thread performs the increment, and its release waits only
-            # for its own wave's stores. So every wave runs s_waitcnt
-            # vmcnt(0), which waits until its stores have reached L2 (CDNA4
-            # ISA 4.4); S_BARRIER waits on no counter, so the barrier the
-            # compiler places before the acq_rel atomic then orders every
-            # wave's stores before the increment. The release then writes
-            # back the L2 cache (BUFFER_WBL2), which makes all of those stores
-            # visible to the other L2 caches.
-            offs_m = gl.arange(
-                0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout)
-            )
-            gl.inline_asm_elementwise(
-                asm="s_waitcnt vmcnt(0)",
-                constraints="=v,0",
-                args=[offs_m],
-                dtype=gl.int32,
-                is_pure=False,
-                pack=1,
-            )
-        old = gl.atomic_add(
-            counters_ptr + counter_offset,
-            1,
-            sem="acq_rel",
-            scope="gpu",
-        )
-        if old == cfg.NUM_KV_SPLITS - 1:
+    def finalize_splits(
+        self,
+        out_ptr,
+        sink_ptr,
+        counters_ptr,
+        has_sink: gl.constexpr,
+        gate,
+        GATE_EPS: gl.constexpr,
+        HAS_GATE: gl.constexpr,
+    ):
+        """Let the last arriving split merge this row block and reset its
+        counter; with HAS_GATE it stores ``store_rmsnorm_gated`` of the rows
+        with ``gate`` (``load_output_gate``)."""
+        if self.arrive(counters_ptr) == self.cfg.NUM_KV_SPLITS - 1:
+            output = self.merge_splits(sink_ptr, has_sink)
+            cfg = self.cfg
             offs_m = gl.arange(
                 0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout)
             )
@@ -687,79 +817,145 @@ class AttentionProgram:
             tokens = self.row_tokens(offs_m)
             q_heads = self.row_heads(offs_m)
             valid = self.row_valid(offs_m)
-            final_m = gl.full(
-                [cfg.BLOCK_M],
-                value=-float("inf"),
-                dtype=gl.float32,
-                layout=gl.SliceLayout(1, cfg.store_layout),
-            )
-            final_l = gl.zeros(
-                [cfg.BLOCK_M],
-                dtype=gl.float32,
-                layout=gl.SliceLayout(1, cfg.store_layout),
-            )
-            final_acc = gl.zeros(
-                [cfg.BLOCK_M, cfg.HEAD_DIM],
-                dtype=gl.float32,
-                layout=cfg.store_layout,
-            )
-            # Each split's waves stored their partials before its acq_rel
-            # increment, so this split's increment orders the partial loads
-            # after all of them, and the loads can be ordinary cached loads;
-            # volatile loads would bypass the caches and slow the merge. Only
-            # the incrementing wave acquires, but its BUFFER_INV invalidates
-            # the CU's whole vector L1 cache, which all of the work-group's
-            # waves share, and the L2's non-coherently cached lines (CDNA4
-            # ISA 9.1.10.2, Table 52), and the barrier that
-            # broadcasts the old count orders their loads after it.
-            for split in range(0, cfg.NUM_KV_SPLITS):
-                base = (
-                    (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None])
-                    * cfg.NUM_KV_SPLITS
-                    + split
-                ) * cfg.HEAD_DIM + offs_d[None, :]
-                part_o = gl.load(
-                    self.mid_o_ptr + base,
-                    mask=valid[:, None],
-                    other=0.0,
-                ).to(gl.float32)
-                lse_offset = (
-                    tokens * cfg.NUM_Q_HEADS + q_heads
-                ) * cfg.NUM_KV_SPLITS + split
-                part_lse = gl.load(
-                    self.mid_lse_ptr + lse_offset,
-                    mask=valid,
-                    other=-float("inf"),
-                ).to(gl.float32)
-                next_m = maximum(final_m, part_lse)
-                if cfg.MAX_SEQLEN_Q > 1:
-                    # A later query position's first splits can all precede
-                    # its window, leaving -inf - -inf.
-                    next_m_safe = gl.where(next_m == -float("inf"), 0.0, next_m)
-                    alpha = gl.exp2(final_m - next_m_safe)
-                    beta = gl.exp2(part_lse - next_m_safe)
-                else:
-                    alpha = gl.exp2(final_m - next_m)
-                    beta = gl.exp2(part_lse - next_m)
-                final_acc = final_acc * alpha[:, None] + part_o * beta[:, None]
-                final_l = final_l * alpha + beta
-                final_m = next_m
-            if has_sink:
-                sink_log2 = (
-                    gl.load(sink_ptr + q_heads, mask=valid, other=0.0).to(gl.float32)
-                    * _INV_LN2
+            if HAS_GATE:
+                store_rmsnorm_gated(
+                    output,
+                    gate,
+                    tokens,
+                    q_heads,
+                    valid,
+                    out_ptr,
+                    cfg.NUM_Q_HEADS,
+                    cfg.HEAD_DIM,
+                    GATE_EPS,
+                    cfg.NUM_WARPS,
                 )
-                next_m = maximum(final_m, sink_log2)
-                alpha = gl.exp2(final_m - next_m)
-                beta = gl.exp2(sink_log2 - next_m)
-                final_acc *= alpha[:, None]
-                final_l = final_l * alpha + beta
-            output = (final_acc / final_l[:, None]).to(out_ptr.dtype.element_ty)
-            out_offsets = (
-                tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None]
+            else:
+                out_offsets = (
+                    tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None]
+                ) * cfg.HEAD_DIM + offs_d[None, :]
+                cdna4.buffer_store(
+                    output.to(out_ptr.dtype.element_ty),
+                    out_ptr,
+                    out_offsets,
+                    mask=valid[:, None],
+                )
+            gl.store(counters_ptr + self.split_counter_offset(), 0)
+
+    @gluon.jit
+    def split_counter_offset(self):
+        """This row block's arrival counter among the request's KV heads."""
+        cfg = self.cfg
+        return (
+            self.batch * (cfg.NUM_KV_HEADS * cfg.NUM_ROW_BLOCKS)
+            + self.kv_head * cfg.NUM_ROW_BLOCKS
+            + self.row_start // cfg.BLOCK_M
+        )
+
+    @gluon.jit
+    def arrive(self, counters_ptr):
+        """Count this split's partial as stored; return the splits counted
+        before it (NUM_KV_SPLITS - 1 for the last). The last arriver merges
+        the row block and resets its counter to 0."""
+        cfg = self.cfg
+        counter_offset = self.split_counter_offset()
+        if cfg.NUM_WARPS > 1:
+            # One thread performs the increment, and its release waits only
+            # for its own wave's stores. So every wave runs s_waitcnt
+            # vmcnt(0), which waits until its stores have reached L2 (CDNA4
+            # ISA 4.4); S_BARRIER waits on no counter, so the barrier the
+            # compiler places before the acq_rel atomic then orders every
+            # wave's stores before the increment. The release then writes
+            # back the L2 cache (BUFFER_WBL2), which makes all of those stores
+            # visible to the other L2 caches.
+            wait_vmem()
+        old = gl.atomic_add(
+            counters_ptr + counter_offset,
+            1,
+            sem="acq_rel",
+            scope="gpu",
+        )
+        return old
+
+    @gluon.jit
+    def merge_splits(self, sink_ptr, has_sink: gl.constexpr):
+        """Merge the row block's split partials (and the sink) into its FP32
+        output rows, ``[BLOCK_M, HEAD_DIM]`` in ``cfg.store_layout``. Only the
+        last arriver (see ``arrive``) may call it."""
+        cfg = self.cfg
+        offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
+        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
+        tokens = self.row_tokens(offs_m)
+        q_heads = self.row_heads(offs_m)
+        valid = self.row_valid(offs_m)
+        final_m = gl.full(
+            [cfg.BLOCK_M],
+            value=-float("inf"),
+            dtype=gl.float32,
+            layout=gl.SliceLayout(1, cfg.store_layout),
+        )
+        final_l = gl.zeros(
+            [cfg.BLOCK_M],
+            dtype=gl.float32,
+            layout=gl.SliceLayout(1, cfg.store_layout),
+        )
+        final_acc = gl.zeros(
+            [cfg.BLOCK_M, cfg.HEAD_DIM],
+            dtype=gl.float32,
+            layout=cfg.store_layout,
+        )
+        # Each split's waves stored their partials before its acq_rel
+        # increment, so this split's increment orders the partial loads
+        # after all of them, and the loads can be ordinary cached loads;
+        # volatile loads would bypass the caches and slow the merge. Only
+        # the incrementing wave acquires, but its BUFFER_INV invalidates
+        # the CU's whole vector L1 cache, which all of the work-group's
+        # waves share, and the L2's non-coherently cached lines (CDNA4
+        # ISA 9.1.10.2, Table 52), and the barrier that
+        # broadcasts the old count orders their loads after it.
+        for split in range(0, cfg.NUM_KV_SPLITS):
+            base = (
+                (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None])
+                * cfg.NUM_KV_SPLITS
+                + split
             ) * cfg.HEAD_DIM + offs_d[None, :]
-            cdna4.buffer_store(output, out_ptr, out_offsets, mask=valid[:, None])
-            gl.store(counters_ptr + counter_offset, 0)
+            part_o = gl.load(
+                self.mid_o_ptr + base,
+                mask=valid[:, None],
+                other=0.0,
+            ).to(gl.float32)
+            lse_offset = (
+                tokens * cfg.NUM_Q_HEADS + q_heads
+            ) * cfg.NUM_KV_SPLITS + split
+            part_lse = gl.load(
+                self.mid_lse_ptr + lse_offset,
+                mask=valid,
+                other=-float("inf"),
+            ).to(gl.float32)
+            next_m = maximum(final_m, part_lse)
+            if cfg.CAUSAL_ROWS:
+                # A later query position's first splits can all precede
+                # its window, leaving -inf - -inf.
+                next_m_safe = gl.where(next_m == -float("inf"), 0.0, next_m)
+                alpha = gl.exp2(final_m - next_m_safe)
+                beta = gl.exp2(part_lse - next_m_safe)
+            else:
+                alpha = gl.exp2(final_m - next_m)
+                beta = gl.exp2(part_lse - next_m)
+            final_acc = final_acc * alpha[:, None] + part_o * beta[:, None]
+            final_l = final_l * alpha + beta
+            final_m = next_m
+        if has_sink:
+            sink_log2 = (
+                gl.load(sink_ptr + q_heads, mask=valid, other=0.0).to(gl.float32)
+                * _INV_LN2
+            )
+            next_m = maximum(final_m, sink_log2)
+            alpha = gl.exp2(final_m - next_m)
+            beta = gl.exp2(sink_log2 - next_m)
+            final_acc *= alpha[:, None]
+            final_l = final_l * alpha + beta
+        return final_acc / final_l[:, None]
 
 
 # ===-----------------------------------------------------------------------===#
@@ -767,8 +963,199 @@ class AttentionProgram:
 # ===-----------------------------------------------------------------------===#
 
 
+@gluon.constexpr_function
+def _gate_values_per_lane(NUM_Q_HEADS, HEAD_DIM):
+    """Values of a head each lane holds in the Triton
+    ``weightless_rmsnorm_gated_sigmoid`` kernel, whose per-head sum of squares
+    the gated store must reproduce.
+
+    That kernel runs 4 warps of 64 lanes over one ``[next_power_of_2(heads),
+    head_dim]`` BF16 tile per token, and Triton's default layout spreads the
+    tile evenly over the lanes, at most one 16-byte vector (8 BF16 values) a
+    lane: 2 values at 8 heads, 4 at 16, 8 from 32 up.
+    """
+    separate_op_lanes = 4 * 64  # its num_warps times the gfx950 wave size
+    vector_values = 8  # 16 bytes of BF16
+    per_lane = triton.next_power_of_2(NUM_Q_HEADS) * HEAD_DIM // separate_op_lanes
+    if per_lane > vector_values:
+        return vector_values
+    if per_lane < 1:
+        return 1
+    return per_lane
+
+
 @gluon.jit
-def _stream_split_single_buffer(program, q, m_i, l_i, acc, k_smem, v_smem):
+def output_gate_layout(
+    NUM_WARPS: gl.constexpr, NUM_Q_HEADS: gl.constexpr, HEAD_DIM: gl.constexpr
+):
+    """The layout ``store_rmsnorm_gated`` normalizes heads in: that of the
+    Triton ``weightless_rmsnorm_gated_sigmoid`` kernel over ``[heads,
+    HEAD_DIM]`` at this head count (``_gate_values_per_lane`` values a lane,
+    the rest of a head across lanes), so a head's sum of squares reduces in
+    the same order. A fixed split matches that kernel only at the head counts
+    that give it the same split."""
+    PER_LANE: gl.constexpr = _gate_values_per_lane(NUM_Q_HEADS, HEAD_DIM)
+    HEAD_LANES: gl.constexpr = HEAD_DIM // PER_LANE
+    # A wave's 64 lanes: HEAD_LANES across a head, the rest across heads.
+    return gl.BlockedLayout(
+        [1, PER_LANE], [64 // HEAD_LANES, HEAD_LANES], [NUM_WARPS, 1], [1, 0]
+    )
+
+
+@gluon.jit
+def load_output_gate(
+    gate_ptr,
+    gate_stride,
+    tokens,
+    q_heads,
+    valid,
+    NUM_Q_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """The BF16 gate rows ``gate_ptr[token * gate_stride + head * HEAD_DIM]``
+    of (token, head) rows, in ``output_gate_layout``."""
+    layout: gl.constexpr = output_gate_layout(NUM_WARPS, NUM_Q_HEADS, HEAD_DIM)
+    rows: gl.constexpr = gl.SliceLayout(1, layout)
+    tokens = gl.convert_layout(tokens, rows).to(gl.int64)
+    q_heads = gl.convert_layout(q_heads, rows)
+    valid = gl.convert_layout(valid, rows)
+    offs_d = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, layout))
+    return gl.load(
+        gate_ptr
+        + tokens[:, None] * gate_stride
+        + q_heads[:, None] * HEAD_DIM
+        + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
+
+
+@gluon.jit
+def store_rmsnorm_gated(
+    output,
+    gate,
+    tokens,
+    q_heads,
+    valid,
+    out_ptr,
+    NUM_Q_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    GATE_EPS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Store ``rmsnorm(o) * sigmoid(gate)`` for each (token, head) row of the
+    final attention output ``output`` ``[rows, HEAD_DIM]``, with ``gate`` from
+    ``load_output_gate``: weightless RMSNorm over the head of the output
+    rounded to ``out_ptr``'s dtype, then the sigmoid output gate.
+
+    Bitwise equal to storing the output and running
+    ``weightless_rmsnorm_gated_sigmoid`` on it: same layout
+    (``output_gate_layout``), same arithmetic, ``tl.sigmoid`` written out.
+    """
+    layout: gl.constexpr = output_gate_layout(NUM_WARPS, NUM_Q_HEADS, HEAD_DIM)
+    rows: gl.constexpr = gl.SliceLayout(1, layout)
+    values = gl.convert_layout(output.to(out_ptr.dtype.element_ty), layout)
+    values = values.to(gl.float32)
+    gate = gl.convert_layout(gate, layout).to(gl.float32)
+    tokens = gl.convert_layout(tokens, rows).to(gl.int64)
+    q_heads = gl.convert_layout(q_heads, rows)
+    valid = gl.convert_layout(valid, rows)
+    offs_d = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, layout))
+    variance = gl.sum(values * values, axis=1) / HEAD_DIM
+    gated = values * gl.rsqrt(variance[:, None] + GATE_EPS) * (1 / (1 + gl.exp(-gate)))
+    gl.store(
+        out_ptr
+        + tokens[:, None] * (NUM_Q_HEADS * HEAD_DIM)
+        + q_heads[:, None] * HEAD_DIM
+        + offs_d[None, :],
+        gated.to(out_ptr.dtype.element_ty),
+        mask=valid[:, None],
+    )
+
+
+@gluon.jit
+def _store_head_rmsnorm_gated(
+    output,
+    gate,
+    q_index,
+    q_head,
+    out_ptr,
+    NUM_Q_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    GATE_EPS: gl.constexpr,
+):
+    """``store_rmsnorm_gated`` for one (query token, head) of a one-wave
+    program: ``output`` is its ``[HEAD_DIM]`` row, ``gate`` its
+    ``_load_head_output_gate``."""
+    layout: gl.constexpr = output_gate_layout(1, NUM_Q_HEADS, HEAD_DIM)
+    one: gl.constexpr = gl.SliceLayout(1, layout)
+    store_rmsnorm_gated(
+        gl.expand_dims(gl.convert_layout(output, gl.SliceLayout(0, layout)), 0),
+        gate,
+        gl.full([1], q_index, gl.int32, one),
+        gl.full([1], q_head, gl.int32, one),
+        gl.full([1], True, gl.int1, one),
+        out_ptr,
+        NUM_Q_HEADS,
+        HEAD_DIM,
+        GATE_EPS,
+        1,
+    )
+
+
+@gluon.jit
+def _load_head_output_gate(
+    gate_ptr,
+    gate_stride,
+    q_index,
+    q_head,
+    NUM_Q_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+):
+    """``load_output_gate`` of one (query token, head), ``[1, HEAD_DIM]``."""
+    one: gl.constexpr = gl.SliceLayout(1, output_gate_layout(1, NUM_Q_HEADS, HEAD_DIM))
+    return load_output_gate(
+        gate_ptr,
+        gate_stride,
+        gl.full([1], q_index, gl.int32, one),
+        gl.full([1], q_head, gl.int32, one),
+        gl.full([1], True, gl.int1, one),
+        NUM_Q_HEADS,
+        HEAD_DIM,
+        1,
+    )
+
+
+@gluon.constexpr_function
+def _nonfinite_bits(dtype):
+    """The bits that are all set in a NaN or infinity of dtype, and no
+    finite value."""
+    if dtype == gl.bfloat16:
+        return 0x7F80
+    if dtype == gl.float16:
+        return 0x7C00
+    if dtype == gl.float8e4nv:
+        # E4M3 (fn) has no infinities; its NaN is S.1111.111.
+        return 0x7F
+    assert dtype == gl.float8e5
+    return 0x7C
+
+
+@gluon.jit
+def _zero_nonfinite(x):
+    """x with its NaN and infinite values zeroed."""
+    exponent: gl.constexpr = _nonfinite_bits(x.dtype)
+    if x.dtype.primitive_bitwidth == 16:
+        bits = x.to(gl.int16, bitcast=True)
+    else:
+        bits = x.to(gl.int8, bitcast=True)
+    finite = (bits & exponent) != exponent
+    return gl.where(finite, x, gl.zeros_like(x))
+
+
+@gluon.jit
+def stream_split_single_buffer(program, q, m_i, l_i, acc, k_smem, v_smem):
     """Load, wait for and consume one K/V page at a time; enough when other
     waves of the grid cover the load latency."""
     cfg = program.cfg
@@ -789,13 +1176,13 @@ def _stream_split_single_buffer(program, q, m_i, l_i, acc, k_smem, v_smem):
 
         with gl.amd.warp_pipeline_stage("pv", priority=1):
             async_copy.wait_group(0)
-            v = program.shared_load_v(v_smem)
+            v = program.clean_tree_window_v(program.shared_load_v(v_smem), start_n)
             acc = program.compute_pv(p, v, acc)
     return m_i, l_i, acc
 
 
 @gluon.jit
-def _stream_split_pipelined(
+def stream_split_pipelined(
     program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES: gl.constexpr
 ):
     cfg = program.cfg
@@ -818,7 +1205,7 @@ def _stream_split_pipelined(
     # A split with fewer pages than buffers would spend more on the pipeline
     # prologue than it hides.
     if program.split_end - program.split_start < iteration_tokens:
-        return _stream_split_single_buffer(
+        return stream_split_single_buffer(
             program, q, m_i, l_i, acc, k_smem.index(0), v_smem.index(0)
         )
     # Prologue: prefetch the first NUM_STAGES - 1 pages.
@@ -859,15 +1246,29 @@ def _stream_split_pipelined(
             # Wait for this page; the NUM_STAGES - 1 prefetched pages stay
             # outstanding (s_waitcnt vmcnt(N), N = their copies).
             async_copy.wait_group(NUM_STAGES - 1)
-            k = program.shared_load_k(k_smem.index(stage))
-            qk = program.compute_qk(q, k)
-            # Full attention starts at token 0; only pages reaching past the
-            # split's end or the block's first causal end need a mask.
-            if start_n + cfg.BLOCK_N > program.mask_start:
-                qk = program.apply_kv_mask(qk, start_n)
-            p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
-            v = program.shared_load_v(v_smem.index(stage))
-            acc = program.compute_pv(p, v, acc)
+            # A page past the split (the last iteration's padding) is skipped,
+            # not masked: masked to -inf it would still rescale the running
+            # sums by exp2 of the max's FMA rounding error, so the result would
+            # differ from the single-buffered loop's in the last bit.
+            if start_n < program.split_end:
+                k = program.shared_load_k(k_smem.index(stage))
+                qk = program.compute_qk(q, k)
+                # Full attention starts at token 0; only pages reaching past the
+                # split's end or the block's first causal end need a mask. A
+                # sliding window also masks keys before each row's window start.
+                if cfg.IS_SLIDING or start_n + cfg.BLOCK_N > program.mask_start:
+                    qk = program.apply_kv_mask(qk, start_n)
+                p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
+                v = program.clean_tree_window_v(
+                    program.shared_load_v(v_smem.index(stage)), start_n
+                )
+                acc = program.compute_pv(p, v, acc)
+                # Each page must round as one iteration of the single-buffered
+                # loop does: there the running max enters as a loop-carried
+                # value, and m_i * SM_SCALE fuses into the rescale's FMA. Here
+                # the next page would reuse this page's rounded m_new *
+                # SM_SCALE instead, changing the last bit.
+                m_i = arithmetic_fence(m_i)
         pages = next_pages
         next_pages = later_pages
 
@@ -904,6 +1305,7 @@ def gluon_mha_decode_gfx950(
     IS_SLIDING: gl.constexpr,
     WINDOW_LEFT: gl.constexpr,
     IS_FP8: gl.constexpr,
+    UNIFORM_ROWS: gl.constexpr,
     NUM_STAGES: gl.constexpr,
 ):
     cfg = AttentionConfig(
@@ -921,6 +1323,7 @@ def gluon_mha_decode_gfx950(
         IS_SLIDING,
         WINDOW_LEFT,
         IS_FP8,
+        UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
     )
@@ -933,6 +1336,10 @@ def gluon_mha_decode_gfx950(
         cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
+        gl.program_id(0),
+        gl.program_id(1),
+        gl.program_id(2),
+        cache_seqlens_ptr,
     )
     q = program.load_q()
     m_i, l_i, acc, sink_log2 = program.init_state(q_ptr, False)
@@ -943,11 +1350,11 @@ def gluon_mha_decode_gfx950(
         v_smem = gl.allocate_shared_memory(
             v_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.v_smem_layout
         )
-        m_i, l_i, acc = _stream_split_single_buffer(
+        m_i, l_i, acc = stream_split_single_buffer(
             program, q, m_i, l_i, acc, k_smem, v_smem
         )
     else:
-        m_i, l_i, acc = _stream_split_pipelined(
+        m_i, l_i, acc = stream_split_pipelined(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
     program.store_split(acc, l_i, m_i)
@@ -962,6 +1369,8 @@ def gluon_mha_decode_sliding_gfx950(
     cache_seqlens_ptr,
     out_ptr,
     sink_ptr,
+    gate_ptr,
+    gate_stride,
     Q_STRIDE_B: gl.constexpr,
     Q_STRIDE_H: gl.constexpr,
     Q_STRIDE_D: gl.constexpr,
@@ -979,6 +1388,9 @@ def gluon_mha_decode_sliding_gfx950(
     WINDOW_LEFT: gl.constexpr,
     HAS_SINK: gl.constexpr,
     IS_FP8: gl.constexpr,
+    UNIFORM_ROWS: gl.constexpr,
+    GATE_EPS: gl.constexpr,
+    HAS_GATE: gl.constexpr,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -995,6 +1407,7 @@ def gluon_mha_decode_sliding_gfx950(
         IS_SLIDING,
         WINDOW_LEFT,
         IS_FP8,
+        UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
     )
@@ -1007,6 +1420,10 @@ def gluon_mha_decode_sliding_gfx950(
         cache_seqlens_ptr,
         out_ptr,
         out_ptr,
+        gl.program_id(0),
+        gl.program_id(1),
+        gl.program_id(2),
+        cache_seqlens_ptr,
     )
     k_smem = gl.allocate_shared_memory(
         k_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.k_smem_layout
@@ -1017,6 +1434,9 @@ def gluon_mha_decode_sliding_gfx950(
 
     q = program.load_q()
     m_i, l_i, acc, sink_log2 = program.init_state(sink_ptr, HAS_SINK)
+    gate = gate_ptr
+    if HAS_GATE:
+        gate = program.load_output_gate(gate_ptr, gate_stride)
 
     for start_n in range(program.split_start, program.split_end, cfg.BLOCK_N):
         physical_page = program.load_page(start_n)
@@ -1033,7 +1453,7 @@ def gluon_mha_decode_sliding_gfx950(
         acc = program.compute_pv(p, v, acc)
 
     l_i = program.apply_sinks(l_i, m_i, sink_log2, HAS_SINK)
-    program.store_output(acc, l_i)
+    program.store_output(acc, l_i, gate, GATE_EPS, HAS_GATE)
 
 
 @gluon.jit
@@ -1048,6 +1468,8 @@ def _mha_decode_sliding_split_atomic(
     out_ptr,
     sink_ptr,
     counters_ptr,
+    gate_ptr,
+    gate_stride,
     Q_STRIDE_B: gl.constexpr,
     Q_STRIDE_H: gl.constexpr,
     Q_STRIDE_D: gl.constexpr,
@@ -1065,6 +1487,10 @@ def _mha_decode_sliding_split_atomic(
     WINDOW_LEFT: gl.constexpr,
     HAS_SINK: gl.constexpr,
     IS_FP8: gl.constexpr,
+    UNIFORM_ROWS: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    GATE_EPS: gl.constexpr,
+    HAS_GATE: gl.constexpr,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -1081,6 +1507,7 @@ def _mha_decode_sliding_split_atomic(
         True,
         WINDOW_LEFT,
         IS_FP8,
+        UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
     )
@@ -1093,38 +1520,36 @@ def _mha_decode_sliding_split_atomic(
         cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
+        gl.program_id(0),
+        gl.program_id(1),
+        gl.program_id(2),
+        cache_seqlens_ptr,
     )
-    k_smem = gl.allocate_shared_memory(
-        k_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.k_smem_layout
-    )
-    v_smem = gl.allocate_shared_memory(
-        v_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.v_smem_layout
-    )
-
     q = program.load_q()
     m_i, l_i, acc, _ = program.init_state(sink_ptr, False)
-    physical_page = program.load_page(program.split_start)
-
-    for start_n in range(program.split_start, program.split_end, cfg.BLOCK_N):
-        with gl.amd.warp_pipeline_stage("load", priority=1):
-            program.issue_load_k(physical_page, k_smem)
-            program.issue_load_v(physical_page, v_smem)
-            physical_page = program.load_page(start_n + cfg.BLOCK_N)
-
-        with gl.amd.warp_pipeline_stage("qk_softmax", priority=0):
-            async_copy.wait_group(1)
-            k = program.shared_load_k(k_smem)
-            qk = program.compute_qk(q, k)
-            qk = program.apply_kv_mask(qk, start_n)
-            p, m_i, l_i, acc = program.softmax(qk, m_i, l_i, acc)
-
-        with gl.amd.warp_pipeline_stage("pv", priority=1):
-            async_copy.wait_group(0)
-            v = program.shared_load_v(v_smem)
-            acc = program.compute_pv(p, v, acc)
+    # Every split loads its row block's gate now; only the last arriver uses it.
+    gate = gate_ptr
+    if HAS_GATE:
+        gate = program.load_output_gate(gate_ptr, gate_stride)
+    if NUM_STAGES == 1:
+        k_smem = gl.allocate_shared_memory(
+            k_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.k_smem_layout
+        )
+        v_smem = gl.allocate_shared_memory(
+            v_cache_ptr.dtype.element_ty, [cfg.BLOCK_N, cfg.HEAD_DIM], cfg.v_smem_layout
+        )
+        m_i, l_i, acc = stream_split_single_buffer(
+            program, q, m_i, l_i, acc, k_smem, v_smem
+        )
+    else:
+        m_i, l_i, acc = stream_split_pipelined(
+            program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
+        )
 
     program.store_split(acc, l_i, m_i)
-    program.finalize_splits(out_ptr, sink_ptr, counters_ptr, HAS_SINK)
+    program.finalize_splits(
+        out_ptr, sink_ptr, counters_ptr, HAS_SINK, gate, GATE_EPS, HAS_GATE
+    )
 
 
 @gluon.jit
@@ -1133,6 +1558,8 @@ def gluon_mha_decode_reduce_gfx950(
     mid_lse_ptr,
     out_ptr,
     sink_ptr,
+    gate_ptr,
+    gate_stride,
     k_cache_ptr,  # unused for loads; only its dtype feeds the shared config
     SM_SCALE: gl.constexpr,
     PAGE_TABLE_STRIDE: gl.constexpr,
@@ -1145,6 +1572,10 @@ def gluon_mha_decode_reduce_gfx950(
     BLOCK_N: gl.constexpr,
     HAS_SINK: gl.constexpr,
     IS_FP8: gl.constexpr,
+    UNIFORM_ROWS: gl.constexpr,
+    GATE_EPS: gl.constexpr,
+    HAS_GATE: gl.constexpr,
+    EMPTY_ROWS: gl.constexpr = False,
 ):
     # One wave merges one (query token, head); the attention row tiling does
     # not apply, so the config takes a single-wave tile.
@@ -1163,40 +1594,87 @@ def gluon_mha_decode_reduce_gfx950(
         False,  # IS_SLIDING
         -1,  # WINDOW_LEFT
         IS_FP8,
+        UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(1, 1, 1),
     )
     q_index = gl.program_id(0)
     q_head = gl.program_id(1)
+    if HAS_GATE:
+        # Issued first, so the gate arrives while the partials merge.
+        gate = _load_head_output_gate(
+            gate_ptr, gate_stride, q_index, q_head, cfg.NUM_Q_HEADS, cfg.HEAD_DIM
+        )
 
     # SPLIT_TILE pads NUM_KV_SPLITS up to a power of 2.
     SPLIT_TILE: gl.constexpr = 1 << (NUM_KV_SPLITS - 1).bit_length()
+    # The partials stream in SPLIT_CHUNK-split tiles of at most
+    # _REDUCE_TILE_ELEMS floats, 128 registers per lane: 64 splits of head dim
+    # 256 in one tile would spill.
+    SPLIT_CHUNK: gl.constexpr = (
+        SPLIT_TILE
+        if SPLIT_TILE * cfg.HEAD_DIM <= _REDUCE_TILE_ELEMS
+        else _REDUCE_TILE_ELEMS // cfg.HEAD_DIM
+    )
     offs_s = gl.arange(0, SPLIT_TILE, layout=gl.SliceLayout(1, cfg.reduce_layout))
+    offs_c = gl.arange(0, SPLIT_CHUNK, layout=gl.SliceLayout(1, cfg.reduce_layout))
     offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.reduce_layout))
     # Every split stores its partial, with lse = -inf when it has no tokens, so
     # the loads need not wait on cache_seqlens; only the padding tail is masked.
-    split_valid = offs_s < cfg.NUM_KV_SPLITS
-    base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.NUM_KV_SPLITS + offs_s
-    part_lse = gl.load(mid_lse_ptr + base, mask=split_valid, other=-float("inf"))
-    o_off = base[:, None] * cfg.HEAD_DIM + offs_d[None, :]
-    part_o = cdna4.buffer_load(mid_o_ptr, o_off, mask=split_valid[:, None], other=0.0)
+    base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.NUM_KV_SPLITS
+    all_lse = gl.load(
+        mid_lse_ptr + base + offs_s,
+        mask=offs_s < cfg.NUM_KV_SPLITS,
+        other=-float("inf"),
+    )
 
     # Global softmax max over all splits (folding in the sink).
-    m_i = max(part_lse, axis=0)
+    m_i = max(all_lse, axis=0)
     if HAS_SINK:
         sink = gl.load(sink_ptr + q_head).to(gl.float32) * _INV_LN2
         m_i = maximum(m_i, sink)
+    if EMPTY_ROWS:
+        # A row may see no key at all (a draft tree's padding request): keep
+        # -inf - -inf out of its weights; it stores zeros.
+        m_i = gl.where(m_i == -float("inf"), 0.0, m_i)
     # Weighted sum of the split partials, normalized by the total softmax mass.
-    beta = gl.exp2(part_lse - m_i)
-    l_i = gl.sum(beta, axis=0)
+    l_i = gl.sum(gl.exp2(all_lse - m_i), axis=0)
     if HAS_SINK:
         l_i = l_i + gl.exp2(sink - m_i)
-    acc = gl.sum(part_o * beta[:, None], axis=0)
+    acc = gl.zeros(
+        [cfg.HEAD_DIM], gl.float32, layout=gl.SliceLayout(0, cfg.reduce_layout)
+    )
+    for chunk_start in gl.static_range(0, SPLIT_TILE, SPLIT_CHUNK):
+        split = chunk_start + offs_c
+        split_valid = split < cfg.NUM_KV_SPLITS
+        part_lse = gl.load(
+            mid_lse_ptr + base + split, mask=split_valid, other=-float("inf")
+        )
+        o_off = (base + split)[:, None] * cfg.HEAD_DIM + offs_d[None, :]
+        part_o = cdna4.buffer_load(
+            mid_o_ptr, o_off, mask=split_valid[:, None], other=0.0
+        )
+        acc += gl.sum(part_o * gl.exp2(part_lse - m_i)[:, None], axis=0)
 
-    out_base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.HEAD_DIM
-    output = acc * (1.0 / l_i)
-    output = output.to(out_ptr.dtype.element_ty)
-    cdna4.buffer_store(output, out_ptr, out_base + offs_d)
+    if EMPTY_ROWS:
+        output = acc * gl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    else:
+        output = acc * (1.0 / l_i)
+    if HAS_GATE:
+        _store_head_rmsnorm_gated(
+            output,
+            gate,
+            q_index,
+            q_head,
+            out_ptr,
+            cfg.NUM_Q_HEADS,
+            cfg.HEAD_DIM,
+            GATE_EPS,
+        )
+    else:
+        out_base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.HEAD_DIM
+        output = output.to(out_ptr.dtype.element_ty)
+        cdna4.buffer_store(output, out_ptr, out_base + offs_d)
 
 
 class LaunchConfig(NamedTuple):
@@ -1265,6 +1743,11 @@ def _full_decode_stages(
     # tiles, 16 bytes per lane per buffer_load_dwordx4.
     copies_per_page = 2 * page_size * head_dim * element_size // (64 * 16 * num_warps)
     if (_FULL_DECODE_STAGES - 1) * copies_per_page > _GFX950_MAX_VMCNT:
+        return 1
+    # Head dim 256 pages fill the LDS with fewer buffers than the pipeline
+    # holds (one K and one V page per stage).
+    page_bytes = page_size * head_dim * element_size
+    if _FULL_DECODE_STAGES * 2 * page_bytes > _GFX950_LDS_BYTES:
         return 1
     return _FULL_DECODE_STAGES
 
@@ -1354,8 +1837,22 @@ def get_config(
         head_dim=head_dim,
         page_size=page_size,
         num_kv_splits=num_kv_splits,
-        num_stages=_full_decode_stages(
-            num_kv_splits, page_size, head_dim, k_cache.element_size(), num_warps
+        # Short windows stay single-buffered: their one-wave blocks fill
+        # the grid, so other waves cover each page's load.
+        num_stages=(
+            1
+            if short_window
+            else (
+                _SLIDING_DECODE_STAGES
+                if is_sliding
+                else _full_decode_stages(
+                    num_kv_splits,
+                    page_size,
+                    head_dim,
+                    k_cache.element_size(),
+                    num_warps,
+                )
+            )
         ),
         block_m=block_m,
         block_n=block_n,
@@ -1364,6 +1861,40 @@ def get_config(
         is_sliding=is_sliding,
         window_left=window_left,
     )
+
+
+def _output_gate_args(
+    q: torch.Tensor,
+    out_dtype: torch.dtype,
+    output_gate: torch.Tensor | None,
+    output_gate_eps: float | None,
+    return_lse: bool,
+    kernel: str,
+) -> tuple[torch.Tensor, int, float, bool]:
+    """The (gate tensor, row stride, eps, enabled) kernel arguments of an
+    optional RMSNorm output gate; ``q`` stands in for an absent gate."""
+    if output_gate is None:
+        if output_gate_eps is not None:
+            raise ValueError(f"{kernel}: output_gate_eps without output_gate")
+        return q, 0, 0.0, False
+    width = q.shape[1] * q.shape[2]
+    if (
+        output_gate_eps is None
+        or return_lse
+        or out_dtype != torch.bfloat16
+        or output_gate.dtype != torch.bfloat16
+        # output_gate_layout reduces a 64-wide head in the separate op's order.
+        or q.shape[2] != 64
+        or output_gate.shape != (q.shape[0], width)
+        or output_gate.stride(1) != 1
+        or output_gate.device != q.device
+    ):
+        raise ValueError(
+            f"{kernel}: the output gate needs output_gate_eps, BF16 output, head "
+            f"dim 64 and a BF16 [{q.shape[0]}, {width}] gate with unit column "
+            "stride, and no return_lse"
+        )
+    return output_gate, output_gate.stride(0), float(output_gate_eps), True
 
 
 def launch_gluon_mha_decode_gfx950(
@@ -1382,11 +1913,39 @@ def launch_gluon_mha_decode_gfx950(
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
+    output_gate_eps: float | None = None,
+    uniform_row_groups: int = 1,
 ) -> torch.Tensor:
+    """Run paged MHA decode on the split grid.
+
+    ``uniform_row_groups`` G > 1 says the call lists one request per query
+    row (``max_seqlen_q`` 1) and that each run of G consecutive rows shares
+    its page-table row and length: a block drafter's block positions,
+    which see the same keys (non-causal). Each run then goes through the
+    kernel as one G-row request, which reads its keys once instead of G
+    times, with the same bits.
+
+    With ``output_gate`` (BF16 ``[tokens, heads * dim]``, unit column
+    stride), the output is ``weightless_rmsnorm_gated_sigmoid`` of the
+    attention output with that gate and ``output_gate_eps``, computed in the
+    kernel that stores the output and bitwise equal to the separate op.
+    """
     reject_block_scales(
         "gluon_mha_decode_gfx950", q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
     )
     total_q = q.shape[0]
+    page_table_stride = page_table.stride(0)
+    uniform_rows = uniform_row_groups > 1
+    if uniform_rows:
+        if max_seqlen_q != 1 or total_q % uniform_row_groups:
+            raise ValueError(
+                "uniform_row_groups needs one row per request and whole groups, got "
+                f"{max_seqlen_q=}, {total_q} rows, {uniform_row_groups=}"
+            )
+        # A group's metadata is its first row's: every G-th entry.
+        max_seqlen_q = uniform_row_groups
+        page_table_stride *= uniform_row_groups
 
     has_sink = sinks is not None
     sink_arg = sinks if sinks is not None else q
@@ -1398,9 +1957,42 @@ def launch_gluon_mha_decode_gfx950(
         window_left=window_left,
         softmax_scale=softmax_scale,
     )
+    if uniform_rows:
+        # Keep the split count of the one-row requests the call lists: splits
+        # set the order partials merge in, so the same count keeps their bits.
+        num_kv_splits = get_config(
+            q=q,
+            k_cache=k_cache,
+            max_seqlen_k=max_seqlen_k,
+            max_seqlen_q=1,
+            window_left=window_left,
+            softmax_scale=softmax_scale,
+        ).num_kv_splits
+        config = config._replace(
+            num_kv_splits=num_kv_splits,
+            num_stages=(
+                config.num_stages
+                if config.is_sliding
+                else _full_decode_stages(
+                    num_kv_splits,
+                    config.page_size,
+                    config.head_dim,
+                    k_cache.element_size(),
+                    config.num_warps,
+                )
+            ),
+        )
 
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     out_dtype = torch.bfloat16 if is_fp8 else q.dtype
+    gate, gate_stride, gate_eps, has_gate = _output_gate_args(
+        q,
+        out_dtype,
+        output_gate,
+        output_gate_eps,
+        return_lse,
+        "gluon_mha_decode_gfx950",
+    )
     output = torch.empty(q.shape, device=q.device, dtype=out_dtype)
     # One work-group per request, KV head, row block and split.
     head_blocks = config.num_kv_heads * config.num_row_blocks
@@ -1415,11 +2007,13 @@ def launch_gluon_mha_decode_gfx950(
             cache_seqlens,
             output,
             sink_arg,
+            gate,
+            gate_stride,
             q.stride(0),
             q.stride(1),
             q.stride(2),
             config.sm_scale,
-            page_table.stride(0),
+            page_table_stride,
             config.page_size,
             max_seqlen_q,
             config.num_q_heads,
@@ -1432,6 +2026,9 @@ def launch_gluon_mha_decode_gfx950(
             config.window_left,
             has_sink,
             is_fp8,
+            uniform_rows,
+            gate_eps,
+            has_gate,
             num_warps=config.num_warps,
         )
     elif config.is_sliding:
@@ -1458,11 +2055,13 @@ def launch_gluon_mha_decode_gfx950(
             output,
             sink_arg,
             counters,
+            gate,
+            gate_stride,
             q.stride(0),
             q.stride(1),
             q.stride(2),
             config.sm_scale,
-            page_table.stride(0),
+            page_table_stride,
             config.page_size,
             config.num_kv_splits,
             max_seqlen_q,
@@ -1475,7 +2074,12 @@ def launch_gluon_mha_decode_gfx950(
             config.window_left,
             has_sink,
             is_fp8,
+            uniform_rows,
+            config.num_stages,
+            gate_eps,
+            has_gate,
             num_warps=config.num_warps,
+            **extern_compile_options(),
         )
     else:
         # Always use split-k for full attention
@@ -1503,7 +2107,7 @@ def launch_gluon_mha_decode_gfx950(
             q.stride(1),
             q.stride(2),
             config.sm_scale,
-            page_table.stride(0),
+            page_table_stride,
             config.page_size,
             config.num_kv_splits,
             max_seqlen_q,
@@ -1516,9 +2120,10 @@ def launch_gluon_mha_decode_gfx950(
             config.is_sliding,
             config.window_left,
             is_fp8,
+            uniform_rows,
             config.num_stages,
             num_warps=config.num_warps,
-            **sched_compile_options(),
+            **extern_compile_options(),
         )
 
         # Sink is a single global softmax entry, so split-k must merge it once in
@@ -1529,9 +2134,11 @@ def launch_gluon_mha_decode_gfx950(
             mid_lse,
             output,
             sink_arg,
+            gate,
+            gate_stride,
             k_cache,
             config.sm_scale,
-            page_table.stride(0),
+            page_table_stride,
             config.num_kv_splits,
             max_seqlen_q,
             config.page_size,
@@ -1541,6 +2148,9 @@ def launch_gluon_mha_decode_gfx950(
             config.block_n,
             has_sink,
             is_fp8,
+            uniform_rows,
+            gate_eps,
+            has_gate,
             num_warps=1,
         )
     return output
@@ -1779,6 +2389,7 @@ def _locate_balanced(
         split_start,
         split_end,
         mask_start,
+        cache_seqlens_ptr,
     )
 
 
@@ -1825,7 +2436,7 @@ def _stream_balanced(
     NUM_STAGES: gl.constexpr,
 ):
     """Stream a balanced split, software-pipelined NUM_STAGES deep as
-    _stream_split_pipelined when the split spans at least one iteration,
+    stream_split_pipelined when the split spans at least one iteration,
     else single-buffered in the first LDS buffer: balanced splits can be
     shorter than one iteration, which the split grid's pipelined splits
     never are."""
@@ -1843,7 +2454,7 @@ def _stream_balanced(
     iteration_tokens: gl.constexpr = NUM_STAGES * cfg.BLOCK_N
     short = program.split_end - program.split_start < iteration_tokens
     if short:
-        return _stream_split_single_buffer(
+        return stream_split_single_buffer(
             program, q, m_i, l_i, acc, k_smem.index(0), v_smem.index(0)
         )
     pages = program.load_page_indices(program.split_start, NUM_STAGES)
@@ -1886,7 +2497,7 @@ def _stream_balanced(
             acc = program.compute_pv(p, v, acc)
         pages = next_pages
         next_pages = later_pages
-    # As _stream_split_pipelined: wait for this wave's prefetched copies
+    # As stream_split_pipelined: wait for this wave's prefetched copies
     # before the layout conversions reuse their LDS.
     async_copy.wait_group(0)
     return m_i, l_i, acc
@@ -1940,6 +2551,7 @@ def gluon_mha_decode_balanced_gfx950(
         False,  # IS_SLIDING
         -1,  # WINDOW_LEFT
         IS_FP8,
+        False,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
     )
@@ -2058,6 +2670,8 @@ def gluon_mha_decode_balanced_reduce_gfx950(
     mid_lse_ptr,
     out_ptr,
     sink_ptr,
+    gate_ptr,
+    gate_stride,
     k_cache_ptr,  # unused for loads; only its dtype feeds the shared config
     SM_SCALE: gl.constexpr,
     MAX_SEQLEN_Q: gl.constexpr,
@@ -2069,6 +2683,8 @@ def gluon_mha_decode_balanced_reduce_gfx950(
     BLOCK_N: gl.constexpr,
     HAS_SINK: gl.constexpr,
     IS_FP8: gl.constexpr,
+    GATE_EPS: gl.constexpr,
+    HAS_GATE: gl.constexpr,
 ):
     """Merge the balanced split partials of one (query token, head); one
     wave. The config keeps the decode's BLOCK_M to locate the row's work
@@ -2088,11 +2704,17 @@ def gluon_mha_decode_balanced_reduce_gfx950(
         False,  # IS_SLIDING
         -1,  # WINDOW_LEFT
         IS_FP8,
+        False,
         k_cache_ptr.dtype.element_ty,
         InputStrides(1, 1, 1),
     )
     q_index = gl.program_id(0)
     q_head = gl.program_id(1)
+    if HAS_GATE:
+        # Issued first, so the gate arrives while the partials merge.
+        gate = _load_head_output_gate(
+            gate_ptr, gate_stride, q_index, q_head, cfg.NUM_Q_HEADS, cfg.HEAD_DIM
+        )
     # The decode's row block and row of this (query token, head): rows run
     # over query positions, then over the KV head's query heads.
     request = q_index // cfg.MAX_SEQLEN_Q
@@ -2134,8 +2756,22 @@ def gluon_mha_decode_balanced_reduce_gfx950(
     offs_d = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, layout))
     # A row without keys and without a sink has no softmax mass: output 0.
     output = acc * gl.where(l_i > 0.0, 1.0 / l_i, 0.0)
-    out_base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.HEAD_DIM
-    cdna4.buffer_store(output.to(out_ptr.dtype.element_ty), out_ptr, out_base + offs_d)
+    if HAS_GATE:
+        _store_head_rmsnorm_gated(
+            output,
+            gate,
+            q_index,
+            q_head,
+            out_ptr,
+            cfg.NUM_Q_HEADS,
+            cfg.HEAD_DIM,
+            GATE_EPS,
+        )
+    else:
+        out_base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.HEAD_DIM
+        cdna4.buffer_store(
+            output.to(out_ptr.dtype.element_ty), out_ptr, out_base + offs_d
+        )
 
 
 def launch_gluon_mha_decode_schedule_gfx950(
@@ -2220,6 +2856,8 @@ def launch_gluon_mha_decode_balanced_gfx950(
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
+    output_gate_eps: float | None = None,
     *,
     schedule: torch.Tensor,
 ) -> torch.Tensor:
@@ -2242,6 +2880,8 @@ def launch_gluon_mha_decode_balanced_gfx950(
         return_lse: Must be False.
         softmax_scale: Score scale, or None for 1 / sqrt(dim).
         q_scale, k_scale, v_scale: Must be None.
+        output_gate, output_gate_eps: Optional RMSNorm output gate, as for
+            launch_gluon_mha_decode_gfx950.
         schedule: int32 [>= num_requests + 1, 2] schedule that
             launch_gluon_mha_decode_schedule_gfx950 computed from
             ``cache_seqlens``.
@@ -2278,9 +2918,16 @@ def launch_gluon_mha_decode_balanced_gfx950(
         softmax_scale = 1.0 / math.sqrt(head_dim)
     sm_scale = softmax_scale * _INV_LN2_VALUE
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    output = torch.empty(
-        q.shape, device=q.device, dtype=torch.bfloat16 if is_fp8 else q.dtype
+    out_dtype = torch.bfloat16 if is_fp8 else q.dtype
+    gate, gate_stride, gate_eps, has_gate = _output_gate_args(
+        q,
+        out_dtype,
+        output_gate,
+        output_gate_eps,
+        return_lse,
+        "gluon_mha_decode_balanced_gfx950",
     )
+    output = torch.empty(q.shape, device=q.device, dtype=out_dtype)
     if num_requests == 0:
         return output
     # A balanced schedule has at most TARGET items, or one per row block.
@@ -2315,7 +2962,7 @@ def launch_gluon_mha_decode_balanced_gfx950(
         is_fp8,
         _BALANCED_STAGES,
         num_warps=num_warps,
-        **sched_compile_options(),
+        **extern_compile_options(),
     )
     has_sink = sinks is not None
     gluon_mha_decode_balanced_reduce_gfx950[(q.shape[0], q.shape[1])](
@@ -2324,6 +2971,8 @@ def launch_gluon_mha_decode_balanced_gfx950(
         mid_lse,
         output,
         sinks if has_sink else q,
+        gate,
+        gate_stride,
         k_cache,
         sm_scale,
         max_seqlen_q,
@@ -2335,6 +2984,8 @@ def launch_gluon_mha_decode_balanced_gfx950(
         64,
         has_sink,
         is_fp8,
+        gate_eps,
+        has_gate,
         num_warps=1,
     )
     return output

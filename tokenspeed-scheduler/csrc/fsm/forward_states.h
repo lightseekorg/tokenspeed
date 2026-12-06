@@ -30,20 +30,31 @@
 #include <variant>
 #include <vector>
 
+#include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/storage_lease.h"
 #include "core/token_container.h"
 #include "resource/allocator/req_pool_allocator.h"
+#include "cache/tier/peer.h"
 #include "scheduler/request_spec.h"
 #include "utils.h"
 
 namespace tokenspeed::fsm {
 
+// Who fills a first chunk's pages: this engine's forward, the PD peer's
+// prefill (the D role), or another replica's cache (a peer prefix landing).
 enum class PrefillSource { kLocal, kRemote };
 
 // A scheduling attempt advances this in place and StagedCacheProgress
 // (scheduler/operations/progress.h) undoes the advance when the attempt
 // fails: a field an attempt changes must be restored there.
+struct MaterializedCheckpoint {
+    std::int32_t tokens;
+    std::int32_t computed_tokens;
+    std::vector<CacheBlockRef> blocks;
+    std::shared_ptr<CheckpointLifecycle> lifecycle;
+};
+
 struct CacheProgress {
     // One source of truth for both the next hash-chain seed and the cumulative
     // history needed to publish a resumable boundary across chunk edges.
@@ -55,7 +66,7 @@ struct CacheProgress {
     // so the next prompt resumes at the junction. Zero once passed or absent.
     std::int32_t junction_tokens{0};
     // The tail checkpoint the request resumed from on the Device
-    // (CacheCoordinator::AdmissionResult::resumed_tail_hash). The finish that
+    // (AdmissionResult::resumed_tail_hash). The finish that
     // publishes the end state marks it superseded.
     std::optional<std::string> resumed_tail_hash;
     // The in-forward State checkpoint a scheduled forward writes
@@ -65,38 +76,62 @@ struct CacheProgress {
     // (AdvanceRequestProgress); zero tokens means none is pending.
     std::int32_t state_checkpoint_tokens{0};
     std::vector<CacheBlockRef> state_checkpoint_blocks;
+    std::shared_ptr<CheckpointLifecycle> checkpoint_lifecycle;
+    std::optional<MaterializedCheckpoint> TakeMaterializedCheckpoint(std::int32_t computed_tokens) {
+        if (state_checkpoint_tokens == 0 || computed_tokens < state_checkpoint_tokens) return std::nullopt;
+        if (checkpoint_lifecycle) checkpoint_lifecycle->Materialize();
+        return MaterializedCheckpoint{std::exchange(state_checkpoint_tokens, 0), computed_tokens,
+                                      std::exchange(state_checkpoint_blocks, {}),
+                                      std::exchange(checkpoint_lifecycle, {})};
+    }
     // The blocks of the checkpoint the latest publication point published,
     // held until the next one so the publication's spans stay valid; the
-    // index keeps them cached. A retraction drops them once its publication
-    // is applied (a Retracted request holds no Device block).
+    // index keeps them cached, unless another request published the
+    // checkpoint first and these are the request's private copies. A
+    // retraction drops them once its publication is applied (a Retracted
+    // request holds no Device block).
     std::vector<CacheBlockRef> published_state_checkpoint_blocks;
+    std::shared_ptr<CheckpointLifecycle> published_checkpoint_lifecycle;
+    // The boundary of the in-forward State checkpoint the request published
+    // -- from its block, or from the live slot of a chunk that ended there --
+    // zero without one. Kept after the blocks are let go: the finish reads it
+    // (SchedulerConfig::demote_superseded_state_checkpoints).
+    std::int32_t published_state_checkpoint_tokens{0};
     // One aligned input checkpoint and its non-replayable sliding windows.
     // Kept while the request runs: restricted State cannot publish a decode
     // frontier to replace it. Admission may release this optional hold for
     // capacity, and retraction drops it before imaging the request.
     std::vector<CacheBlockRef> retained_input_checkpoint;
     // The boundary the first admission resumed from (its prefix hit; zero for
-    // none). The pre-tail State checkpoint makes the prompt end dead
+    // none). Never changes after the first admission. The pre-tail State
+    // checkpoint makes the prompt end dead
     // (SchedulerConfig::state_checkpoint_in_forward) only for a request that
     // resumed at or below it, which every admission of the prompt and its
-    // first decode read alike (Scheduler::promptEndCheckpoint).
+    // first decode read alike (Scheduler::promptEndCheckpoint). Superseded
+    // checkpoint demotion counts it at the first admission and reads it at
+    // the finish (Scheduler::demoteSupersededCheckpoint). Neither reads it on
+    // the D role, the only one whose first admission is a remote landing.
     std::int32_t resume_tokens{0};
+    // Whether the first decode published the prompt end and rotated the
+    // State slots (PublicationPoint::kOwnerContinues). Until a forward past
+    // the prompt end lands, the state there sits in slot 0, and slot 1 is a
+    // block no forward wrote: a finish at the prompt end, whose first decode
+    // ran as a padding row, publishes slot 0 (CompletedPages::state_slot).
+    bool prompt_end_rotated{false};
+    // Leading contiguous full pages of prefix_hashes confirmed to be in the
+    // shared L2 pool at first admission or freshly queued for it by an earlier
+    // streaming publication. Maintained only with a shared L2 pool; finish
+    // skips them so they are not re-queued and pinned as duplicate stores.
+    std::int32_t shared_l2_covered_prefix_pages{0};
 };
 
-inline std::vector<std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
-                                                        TokenContainer::Window window) {
+inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
+                                                            TokenContainer::Window window) {
     const std::int32_t shifted_start = window.begin + 1;
     const std::int32_t shifted_end = std::min(token_container->PrefillSize(), shifted_start + window.size);
     const std::int32_t shifted_size = std::max<std::int32_t>(0, shifted_end - shifted_start);
-
-    std::vector<std::int32_t> shifted;
-    shifted.reserve(static_cast<std::size_t>(window.size));
-    if (shifted_size > 0) {
-        auto slice = token_container->TokenSlice(TokenContainer::Window{shifted_start, shifted_size});
-        shifted.insert(shifted.end(), slice.begin(), slice.end());
-    }
-    shifted.resize(static_cast<std::size_t>(window.size), -1);
-    return shifted;
+    if (shifted_size == 0) return {};
+    return token_container->TokenSlice(TokenContainer::Window{shifted_start, shifted_size});
 }
 
 // Ready data stays charged to its storage ticket until normal admission has
@@ -109,14 +144,55 @@ struct StorageReadyHold {
 
 // Resources shared by pre-admission states. Moving a state carries the hold
 // with it, including when a PD bootstrap completes after the L3 read.
+// A holder's answer to a waiting prompt's lookup: the boundary it soft-pinned
+// under the lease (docs/rfcs/0004-peer-prefix-sharing.md).
+struct PeerHit {
+    PeerLeaseId lease;
+    std::int32_t num_tokens{0};
+    std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
+};
+
+// How far a waiting prompt's lookup at a shared L2 pool has come: not handed
+// out yet; handed out, its answer not applied yet; settled, that is answered
+// or never needed.
+enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
+
 struct AdmissionResources {
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
+    // Last admission probe's hit, for load reporting only; never reused by admission.
+    std::int32_t cached_prefix_tokens{0};
     bool storage_prepared{false};
     std::optional<StorageReadyHold> storage_hold;
+    // The Ready hold a peer Host landing extended: the landing's hold took
+    // `storage_hold`, and the prefix below it stays held for as long.
+    std::optional<StorageReadyHold> storage_base_hold;
+    // The request has asked its peer holder once (or has none to ask), and
+    // what the holder answered.
+    bool peer_prepared{false};
+    std::int32_t disk_wait_plans{0};
+    // Backoff gate when a partial Host-credit reservation retries in prepareDisk:
+    // skip re-probing until held Host blocks drop below this watermark, with
+    // `disk_read_retries` capping total retry attempts.
+    std::optional<std::size_t> disk_retry_below_held_blocks;
+    std::uint8_t disk_read_retries{0};
+    std::optional<PeerHit> peer_hit;
+    // Successful later first admissions while this is the oldest waiting prompt.
+    std::int32_t prefill_bypasses{0};
     // Fixed prompt identities for admission retries, never residency. Leaving
     // the pre-admission states releases them together with the storage hold.
     PreparedPrefixKeys prefix_keys;
+    // With a shared L2 pool: the prompt's lookup. It is handed out once, and
+    // the prompt is admitted only once the lookup is settled, so a prefix
+    // the pool holds is not recomputed. shared_l2_hit_blocks pins the proxy
+    // Host entries the answer mirrored until this state goes: admission
+    // consumes it (the load-back it starts holds its sources itself), or the
+    // request leaves. shared_l2_kv_tokens is how far the answer said the
+    // pool's KV reaches: past the hit, a junction the first chunk is cut at.
+    SharedL2LookupState shared_l2_lookup_state{SharedL2LookupState::kNotAsked};
+    std::vector<CacheBlockRef> shared_l2_hit_blocks;
+    std::int32_t shared_l2_kv_tokens{0};
+    std::int32_t shared_l2_hit_prefix_pages{0};
 };
 
 // Eligible for ordinary admission. A pending L3 dependency is Prefetching.
@@ -131,8 +207,8 @@ struct Submitted {
 };
 
 // Everything a page-holding state owns on the request's behalf: the KV
-// pages, the request-pool slot, the prefix-cache progress and the count of
-// forwards still out against those pages. Move-only, and moved as ONE
+// pages, the request-pool slot, any decode permit, the prefix-cache progress
+// and the count of forwards still out against those pages. Move-only, and moved as ONE
 // bundle: a transition hands it whole to exactly one successor state, or
 // returns the pages to the coordinator and lets the empty bundle die. There
 // is no third path, and no field that a transition could forget to carry.
@@ -140,10 +216,11 @@ struct ForwardResources {
     TokenContainer* token_container{};
     std::int32_t prefix_granularity{};
     ReqPoolIndex req_pool_index;
+    DecodeSlotIndex decode_slot;
     std::vector<BlockTable> block_tables;
     // Per cache group, the copy-in blocks the request holds for its prompt
     // end, which its first decode publishes and keeps writing past: aligned
-    // to CacheCoordinator::CopyInSlots, each reserved by the admission that
+    // to CacheStore::CopyInSlots, each reserved by the admission that
     // allocated the block of its slot, null until then. The first decode
     // spends them (CacheCoordinator::Admit); they go with the tables, so a
     // retraction releases them and a restore reserves them again. Empty
@@ -160,6 +237,12 @@ struct ForwardResources {
     // still writes KV into this request's tables -- retract it mid-flight
     // and the write lands on pages someone else now owns.
     std::int32_t results_in_flight{0};
+    // A model forward has already run on the request's execution slot
+    // (Request::ExecutionSlot). An admission and a restore build a new
+    // bundle, and the slot is acquired with it (or, for a D-role permit, at
+    // the first decode, the first forward that has one), so the first
+    // forward of each ownership finds this false.
+    bool execution_slot_forwarded{false};
 
     std::int32_t RequestPoolIndex() const { return req_pool_index.valid() ? req_pool_index.slot_ : -1; }
     void TrackScheduledForward() { ++results_in_flight; }
@@ -233,6 +316,9 @@ struct PrefillDone : RestoreMarker {
 
     ForwardResources resources;
     TokenContainer::Window window{};
+    // Deferred decode allocation: the error about this prompt's remote
+    // decode not being admitted was logged.
+    bool remote_decode_failure_logged{false};
 
 private:
     std::int32_t reserve_num_tokens_in_next_schedule_event_{};
@@ -280,10 +366,19 @@ using ResumeShape = std::variant<ResumePrefilling, ResumePrefillDone, ResumeDeco
 // where it was (a decoding victim decodes, a mid-prefill victim runs its next
 // chunk). Nothing is recomputed and nothing is rebased.
 struct Retracted {
+    // Frozen before the old RAII slot is released, not reconstructed at restore.
+    std::int32_t previous_slot{-1};
+    std::uint64_t previous_slot_generation{0};
+    std::int32_t committed_tokens{0};
+    std::int32_t computed_tokens{0};
     TokenContainer* token_container{};
     std::int32_t prefix_granularity{};
     CacheProgress cache_progress;
     RetractionImage image;
+    // The tails (boundaries in tokens) the image's published slots sit at,
+    // from their KV-event descriptors (Scheduler::kvEventTailsOf): the
+    // restore registers them again before its ACK republishes the slots.
+    std::vector<std::int32_t> kv_event_tails;
     // The slot-state blob's slot in the runtime's arena. Shared with the
     // store that exports into it and, later, the restore that imports from
     // it: whichever of the state and the in-flight op lives longer keeps the
@@ -324,10 +419,12 @@ struct Retracted {
 // the slot-state blob into is NOT in `resources` yet: the restore op owns it
 // until its ACK (an abort meanwhile must not re-grant a row still being
 // written), and RestoreDoneEvent installs it; `resources.req_pool_index` is
-// empty here.
+// empty here. A resumed decode's permit stays with that op too, so cancelling
+// the request cannot admit another decode before the restore retires.
 struct Restoring {
     ForwardResources resources;
     RetractionImage image;
+    std::vector<std::int32_t> kv_event_tails;  // Retracted::kv_event_tails
     std::shared_ptr<SnapshotSlotIndex> blob_slot;
     ResumeShape shape;
     std::uint32_t restore_op{0};
@@ -342,13 +439,17 @@ struct Restoring {
 // result still arrives and extends the tokens by what it reports (nothing
 // when the device stopped the request, which keeps the frontier before the
 // token the finish was decided on). Nothing is scheduled for it, and it is no
-// retraction victim.
+// retraction victim. Cancellation with queued forwards uses the same state
+// to retain their resources, but releases them without publishing a frontier.
 struct Finishing {
-    explicit Finishing(ForwardResources resources) : resources{std::move(resources)} {}
+    Finishing(ForwardResources resources, bool publish_completed_pages)
+        : resources{std::move(resources)}, publish_completed_pages{publish_completed_pages} {}
 
     void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
 
     ForwardResources resources;
+    // A cancelled request waits for its forwards too, but publishes nothing.
+    bool publish_completed_pages;
 };
 
 struct Finished {};

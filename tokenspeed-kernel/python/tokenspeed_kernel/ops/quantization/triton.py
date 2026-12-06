@@ -20,6 +20,8 @@ from typing import Optional
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.compile_monitor import is_serving
+from tokenspeed_kernel.ops._triton_ptx import rcp_approx_ftz_f32
+from tokenspeed_kernel.ops.quantization._triton_fp8_rows import fp8_row_codes
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -830,6 +832,90 @@ def triton_quantize_fp8_per_token_portable(
     return values.reshape(shape), scales.reshape(*shape[:-1], 1)
 
 
+@triton.jit
+def triton_quantize_fp8_per_token_amax_div_kernel(
+    x_ptr, codes_ptr, scales_ptr, k, BLOCK: tl.constexpr
+):
+    # One program per row; the row is one block (k <= BLOCK).
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < k
+    values = tl.load(x_ptr + row * k + offsets, mask=mask, other=0.0).to(tl.float32)
+    codes, scale = fp8_row_codes(values, mask)
+    tl.store(codes_ptr + row * k + offsets, codes, mask=mask)
+    tl.store(scales_ptr + row, scale)
+
+
+@register_kernel(
+    "quantization",
+    "fp8_with_scale",
+    name="triton_quantize_fp8_per_token_amax_div",
+    solution="triton",
+    features={"token_fp8_amax_div"},
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float16}),
+    traits={
+        "granularity": frozenset({"token"}),
+        "scale_encoding": frozenset({"float32"}),
+    },
+    # Below the shared token quantizer: only callers asking for this recipe
+    # (required_features={"token_fp8_amax_div"}) select it.
+    priority=Priority.PORTABLE,
+)
+def triton_quantize_fp8_per_token_amax_div(
+    x: torch.Tensor,
+    *,
+    granularity: str,
+    group_size: int | None,
+    scale_encoding: str,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The small-M FP8 GEMMs' quantize step, not a general token recipe.
+
+    The scale is ``max(row amax / 448, 1e-12)`` and the codes are
+    ``x / scale`` rounded once to nearest even, both by IEEE FP32 division
+    (``_triton_fp8_rows.fp8_row_codes``), the row code the weight conversion
+    and the layer boundary's FP8 copy share bit for bit; the shared token
+    quantizer multiplies by a rounded reciprocal instead, so it could not
+    match them. ``x`` must be finite; a row holding an infinite or NaN
+    element gets an unspecified scale and codes.
+
+    Args:
+        x: ``[M, K]`` BF16 or FP16 activations, contiguous.
+        granularity: Must be ``"token"``.
+        group_size: Must be None.
+        scale_encoding: Must be ``"float32"``.
+        enable_pdl: Must be False.
+
+    Returns:
+        FP8 E4M3 ``[M, K]`` codes and FP32 ``[M, 1]`` dequant scales.
+    """
+    if (
+        granularity != "token"
+        or group_size is not None
+        or scale_encoding != "float32"
+        or enable_pdl
+        or x.dim() != 2
+        or not x.is_contiguous()
+    ):
+        raise ValueError(
+            "the amax-division FP8 token quantizer takes a contiguous 2-D x, "
+            "token granularity, float32 scales and no PDL"
+        )
+    m, k = x.shape
+    codes = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+    if m:
+        triton_quantize_fp8_per_token_amax_div_kernel[(m,)](
+            x, codes, scales, k, triton.next_power_of_2(k), num_warps=8
+        )
+    return codes, scales
+
+
 # The widest SwiGLU half (intermediate size) one program holds: a row per
 # program, for the per-token amax of the FP8 output.
 _SILU_AND_MUL_FP8_MAX_INTERMEDIATE_SIZE = 16384
@@ -1078,7 +1164,9 @@ def _mxfp4_quantize_block(x):
     amax = amax.to(tl.float32, bitcast=True)
     scale_e8m0_unbiased = tl.log2(amax).floor() - 2
     scale_e8m0_unbiased = tl.clamp(scale_e8m0_unbiased, min=-127, max=127)
-    scale_byte = scale_e8m0_unbiased.to(tl.uint8) + 127
+    # Add the bias before narrowing: the unbiased exponent is negative for
+    # small blocks, and converting a negative float to uint8 is undefined.
+    scale_byte = (scale_e8m0_unbiased + 127).to(tl.uint8)
     qx = x * tl.exp2(-scale_e8m0_unbiased)
     qx = qx.to(tl.uint32, bitcast=True)
 
@@ -1225,19 +1313,6 @@ NVFP4_BLOCK = 16
 
 
 @triton.jit
-def _rcp_approx(x):
-    """flashinfer's reciprocal: the approximate, flush-to-zero PTX instruction."""
-    return tl.inline_asm_elementwise(
-        "rcp.approx.ftz.f32 $0, $1;",
-        "=f,f",
-        [x],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
 def _mailbox_row_dirty(halves, sentinel_half: tl.constexpr):
     """Whether any BF16 element of the row still holds the sentinel's half."""
     return tl.max((halves == sentinel_half).to(tl.int32), axis=0) != 0
@@ -1256,6 +1331,8 @@ def _rmsnorm_nvfp4_quant_kernel(
     sentinel_word: tl.constexpr,
     sentinel_half: tl.constexpr,
     MAILBOX: tl.constexpr,
+    MAILBOX_BLOCK_WIDTH: tl.constexpr,
+    MAILBOX_BLOCK_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
     SF_BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -1269,14 +1346,23 @@ def _rmsnorm_nvfp4_quant_kernel(
         # Dependents may launch now; their own wait still covers this grid's completion.
         tl.extra.cuda.gdc_launch_dependents()
     if MAILBOX:
-        # One row-wide poll load keeps the plain path's variance sum order bitwise.
-        half_ptr = x_ptr.to(tl.pointer_type(tl.int16)) + row * width + offsets
+        # One row-wide poll load over the blocks keeps the plain path's variance sum order bitwise.
+        element = (
+            (offsets // MAILBOX_BLOCK_WIDTH) * MAILBOX_BLOCK_STRIDE
+            + row * MAILBOX_BLOCK_WIDTH
+            + offsets % MAILBOX_BLOCK_WIDTH
+        )
+        half_ptr = x_ptr.to(tl.pointer_type(tl.int16)) + element
         halves = tl.load(half_ptr, mask=mask, other=0, volatile=True)
         while _mailbox_row_dirty(halves, sentinel_half):
             halves = tl.load(half_ptr, mask=mask, other=0, volatile=True)
         values = halves.to(tl.bfloat16, bitcast=True).to(tl.float32)
-        word_ptr = x_ptr.to(tl.pointer_type(tl.int32)) + row * (width // 2)
-        word_ptr += tl.arange(0, BLOCK // 2)
+        words = tl.arange(0, BLOCK // 2)
+        word_ptr = x_ptr.to(tl.pointer_type(tl.int32)) + (
+            (words // (MAILBOX_BLOCK_WIDTH // 2)) * (MAILBOX_BLOCK_STRIDE // 2)
+            + row * (MAILBOX_BLOCK_WIDTH // 2)
+            + words % (MAILBOX_BLOCK_WIDTH // 2)
+        )
         tl.store(word_ptr, tl.full([BLOCK // 2], sentinel_word, tl.int32))
     else:
         values = tl.load(x_ptr + row * width + offsets, mask=mask, other=0.0).to(
@@ -1292,12 +1378,13 @@ def _rmsnorm_nvfp4_quant_kernel(
     blocks = tl.reshape(values, [BLOCK // SF_BLOCK, SF_BLOCK])
     amax = tl.max(tl.abs(blocks), axis=1)
     global_scale = tl.load(global_scale_ptr) + tl.zeros_like(amax)
-    rcp_six = _rcp_approx(tl.full(amax.shape, 6.0, tl.float32))
+    rcp_six = rcp_approx_ftz_f32(tl.full(amax.shape, 6.0, tl.float32))
     sf_value = tl.where(amax != 0.0, global_scale * (amax * rcp_six), 0.0)
     sf_e4m3 = sf_value.to(tl.float8e4nv)
     sf_f32 = sf_e4m3.to(tl.float32)
-    out_scale = _rcp_approx(sf_f32 * _rcp_approx(global_scale))
-    out_scale = tl.where(amax != 0.0, out_scale, 0.0)
+    out_scale = rcp_approx_ftz_f32(sf_f32 * rcp_approx_ftz_f32(global_scale))
+    # A block whose E4M3 scale rounds to zero encodes zero values.
+    out_scale = tl.where(sf_f32 != 0.0, out_scale, 0.0)
     scaled = tl.reshape(blocks * out_scale[:, None], [BLOCK // 2, 2])
     low, high = tl.split(scaled)
     packed = tl.inline_asm_elementwise(
@@ -1340,9 +1427,19 @@ def triton_rmsnorm_nvfp4_quant(
     enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Triton kernel of :func:`tokenspeed_kernel.ops.quantization.rmsnorm_nvfp4_quant`."""
-    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda:
-        raise ValueError("x must be a BF16 GPU tensor shaped [rows, width]")
-    rows, width = x.shape
+    if x.ndim != (2 if mailbox_sentinel is None else 3):
+        raise ValueError(
+            "x must be [rows, width] rows or a [blocks, rows, block_width] mailbox"
+        )
+    if x.dtype != torch.bfloat16 or not x.is_cuda:
+        raise ValueError("x must be a BF16 GPU tensor")
+    if mailbox_sentinel is None:
+        rows, width = x.shape
+        block_width = block_stride = width
+    else:
+        blocks, rows, block_width = x.shape
+        width = blocks * block_width
+        block_stride = x.stride(0)
     if width % NVFP4_BLOCK:
         raise ValueError(f"width must be a multiple of {NVFP4_BLOCK}, got {width}")
     if weight.shape != (width,) or weight.device != x.device:
@@ -1354,9 +1451,13 @@ def triton_rmsnorm_nvfp4_quant(
             mailbox_sentinel >> 16
         ):
             raise ValueError("the mailbox sentinel is one word whose halves agree")
-        if width & (width - 1) or not x.is_contiguous():
-            raise ValueError("a mailbox needs contiguous rows of a power-of-two width")
-    values = x.contiguous()
+        if width & (width - 1) or block_width & (block_width - 1):
+            raise ValueError("a mailbox needs power-of-two row and block widths")
+        if x.stride()[1:] != (block_width, 1) or block_stride < rows * block_width:
+            raise ValueError(
+                "a mailbox must be the first rows of whole contiguous blocks"
+            )
+    values = x if mailbox_sentinel is not None else x.contiguous()
     packed = torch.empty((rows, width // 2), dtype=torch.uint8, device=x.device)
     # flashinfer's consumers may touch the round_up(rows, 16) tail; keep that storage.
     padded_rows = (rows + 15) // 16 * 16
@@ -1384,6 +1485,8 @@ def triton_rmsnorm_nvfp4_quant(
         sentinel_word=sentinel - (1 << 32) if sentinel >= 1 << 31 else sentinel,
         sentinel_half=(sentinel & 0xFFFF) - (1 << 16 if sentinel & 0x8000 else 0),
         MAILBOX=mailbox_sentinel is not None,
+        MAILBOX_BLOCK_WIDTH=block_width,
+        MAILBOX_BLOCK_STRIDE=block_stride,
         BLOCK=block,
         SF_BLOCK=NVFP4_BLOCK,
         ENABLE_PDL=use_pdl,
@@ -1539,7 +1642,7 @@ def _gated_fp8_quantize_kernel(
     tl.store(scale_ptr + row * groups + group, scale, valid_group)
 
 
-@triton.jit(do_not_specialize=["M", "X0"])
+@triton.jit(do_not_specialize=["M", "X0", "SA"])
 def _rmsnorm_fp8_group32_ue8m0(
     X,
     W,
@@ -1548,10 +1651,11 @@ def _rmsnorm_fp8_group32_ue8m0(
     S,
     M,
     X0,
+    SA,
     K: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK: tl.constexpr,
-    SWIZZLED: tl.constexpr,
+    LAYOUT: tl.constexpr,
     PADDED_GROUPS: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
@@ -1579,12 +1683,26 @@ def _rmsnorm_fp8_group32_ue8m0(
             (BLOCK,),
         ).to(tl.float8e4nv)
         tl.store(Q + row * K + col, quantized, col < K)
-        if SWIZZLED:
-            offsets = _fp8_swizzled_scale_offset(row, groups, k_tiles)
+        if LAYOUT == "packed":
+            # Four group bytes form one little-endian int32 word, and the words
+            # are MN-major: word w of this row sits at w * SA + row. Groups past
+            # K/32 contribute zero so a trailing word carries no stale byte.
+            words: tl.constexpr = BLOCK // 128
+            packed = tl.sum(
+                tl.reshape(tl.where(groups < K // 32, exponent, 0), (words, 4))
+                << (tl.arange(0, 4) * 8)[None, :],
+                1,
+            )
+            # SA grows with the token count; widen before multiplying it.
+            word = tl.arange(0, words).to(tl.int64)
+            tl.store(S + word * SA + row, packed, word < K // 128)
         else:
-            offsets = row * (K // 32) + groups
-        tl.store(S + offsets, exponent.to(tl.uint8), groups < K // 32)
-    if SWIZZLED:
+            if LAYOUT == "swizzled":
+                offsets = _fp8_swizzled_scale_offset(row, groups, k_tiles)
+            else:
+                offsets = row * (K // 32) + groups
+            tl.store(S + offsets, exponent.to(tl.uint8), groups < K // 32)
+    if LAYOUT == "swizzled":
         # The grid covers every row of the last 128-row tile. Padding rows and
         # the scale columns past K/32 read as zero; each program owns its row.
         padded = tl.arange(0, PADDED_GROUPS)
@@ -1681,13 +1799,16 @@ def triton_rmsnorm_fp8_group32_ue8m0(
     weight: torch.Tensor,
     eps: float,
     *,
-    swizzled_scales: bool,
+    scale_layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return BF16 normalized rows, E4M3 codes and group-32 UE8M0 scales.
 
-    The scales are canonical ``[M, K/32]``, or with ``swizzled_scales`` the
-    1-D F8_128x4 layout ``mm(prepacked_scales=True)`` reads directly.
+    The scales follow ``scale_layout``: ``"canonical"`` uint8 ``[M, K/32]``,
+    ``"swizzled"`` the 1-D F8_128x4 bytes ``mm(prepacked_scales=True)`` reads,
+    or ``"packed"`` int32 ``[M, K/128]`` words that ``fp8_projection`` reads.
     """
+    if scale_layout not in ("canonical", "swizzled", "packed"):
+        raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")
     if (
         x.ndim != 2
         or not x.is_cuda
@@ -1702,16 +1823,27 @@ def triton_rmsnorm_fp8_group32_ue8m0(
         or eps <= 0
     ):
         raise ValueError("Expected BF16 [M,K] input and [K] weight, K divisible by 32")
+    if scale_layout == "packed" and x.shape[1] % 128:
+        raise ValueError("Packed group-32 scales need K divisible by 128")
     m, k = x.shape
     normalized = torch.empty_like(x, memory_format=torch.contiguous_format)
     quantized = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
-    if swizzled_scales:
-        rows = triton.cdiv(m, 128) * 128
+    # Only the swizzled layout pads its row count; the kernel's padding-only
+    # programs zero the bytes the GEMM reads past M and past K/32.
+    rows = triton.cdiv(m, 128) * 128 if scale_layout == "swizzled" else m
+    scale_stride = 0
+    if scale_layout == "swizzled":
         scales = torch.empty(
             (rows * triton.cdiv(k, 128) * 4,), dtype=torch.uint8, device=x.device
         )
+    elif scale_layout == "packed":
+        # MN-major words with the token count padded to four, so each column
+        # starts 16-byte aligned for TMA; the row stride stays one.
+        scale_stride = (m + 3) // 4 * 4
+        scales = torch.empty(
+            k // 128 * scale_stride, dtype=torch.int32, device=x.device
+        ).as_strided((m, k // 128), (1, scale_stride))
     else:
-        rows = m
         scales = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
     if m:
         enable_pdl = pdl_enabled()
@@ -1723,10 +1855,11 @@ def triton_rmsnorm_fp8_group32_ue8m0(
             scales,
             m,
             x.stride(0),
+            scale_stride,
             k,
             eps,
             triton.next_power_of_2(k),
-            swizzled_scales,
+            scale_layout,
             triton.next_power_of_2(triton.cdiv(k, 128) * 4),
             enable_pdl,
             num_warps=4,
@@ -1921,3 +2054,55 @@ register_triton_warmup(
     _fp8_group32_ue8m0_quantize_swizzled,
     variants=({"GROUPS": (4, 16, 32, 64)},),
 )
+
+
+@triton.jit
+def _dequantize_fp8_block(
+    q,
+    scales,
+    out,
+    size,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SN: tl.constexpr,
+    SK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    col = index % K
+    row = index // K % N
+    expert = index // (N * K)
+    code = tl.load(q + index, index < size, other=0.0).to(tl.float32)
+    scale = tl.load(
+        scales + (expert * SN + row // 128) * SK + col // 128, index < size, other=0.0
+    )
+    tl.store(out + index, (code * scale).to(tl.bfloat16), index < size)
+
+
+@register_kernel(
+    "quantization",
+    "dequantize_fp8_block",
+    name="triton_dequantize_fp8_block",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures("x", "dense", (torch.float8_e4m3fn,)),
+    features={"batch_invariant", "cuda_graph"},
+    priority=Priority.REFERENCE,
+)
+def triton_dequantize_fp8_block(codes, scales):
+    """Decode E4M3 block weights through an FP32 product into temporary BF16."""
+    out = torch.empty(codes.shape, dtype=torch.bfloat16, device=codes.device)
+    n, k = codes.shape[-2:]
+    if out.numel():
+        _dequantize_fp8_block[(triton.cdiv(out.numel(), 1024),)](
+            codes,
+            scales,
+            out,
+            out.numel(),
+            n,
+            k,
+            (n + 127) // 128,
+            (k + 127) // 128,
+            1024,
+        )
+    return out

@@ -30,6 +30,10 @@ from types import MappingProxyType
 
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
+from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu_layout import (
+    interleave_linear_and_gate,
+    swizzle_blockscale_2d,
+)
 from tokenspeed_kernel.ops.gemm._flashinfer.fp8_quant import (
     flashinfer_fp8_blockscale_quantize_prepacked,
 )
@@ -46,13 +50,14 @@ from tokenspeed_kernel.ops.gemm._triton.kimi3 import (
 from tokenspeed_kernel.ops.gemm.triton_router_gemv import fp32_router_gemv_counters
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _quantize_fp8_group32_swizzled
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     Platform,
     current_platform,
     pdl_enabled,
 )
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
-from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.registry import KernelRegistry, Priority
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
@@ -81,12 +86,20 @@ __all__ = [
     # GEMM
     "bmm",
     "mm",
+    "mm_activation_scale_layout",
     "plan_dense_gemm",
     # NVFP4 x BF16 weight preparation
     "has_flashinfer_cute_dsl_nvfp4_a16",
     "prepare_nvfp4_a16_weights",
+    # NVFP4 GEMM+SwiGLU weight layout
+    "interleave_linear_and_gate",
+    "swizzle_blockscale_2d",
     # DeepSeek V4.1 projections
     "dsv4_linear_fp32",
+    # Low-latency BF16 router GEMM
+    "cute_dsl_ll_bf16_router",
+    "ll_bf16_router_supported",
+    "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
     "fp8_projection",
@@ -95,16 +108,25 @@ __all__ = [
     "has_grouped_fp8_projection",
     "prepare_fp8_projection",
     "prepare_grouped_fp8_projection",
+    "warmup_fp8_projection",
     "warmup_fp8_projections",
     # MV: small-M dense projection
     "mv",
+    "MV_FP8_WEIGHT_MAX_M",
+    "mv_fp8_weight",
+    "mv_rmsnorm",
+    "mv_rmsnorm_supported",
+    "mv_rmsnorm_gated_sigmoid",
+    "mv_rmsnorm_gated_sigmoid_supported",
     "mv_weightless_rmsnorm_gated_sigmoid",
     "mv_weightless_rmsnorm_gated_sigmoid_supported",
     # Linear AttnRes partials
     "fp32_router_gemv",
     "fp32_router_gemv_counters",
     "fp32_router_gemv_execute",
+    "fp32_router_gemv_execute_with_mm",
     "fp32_router_gemv_plan",
+    "fp32_router_gemv_with_mm_supported",
     "fp32_router_gemv_process_weight",
     "has_flashinfer_cute_dsl_nvfp4_a16",
     "linear_attnres_partials",
@@ -130,6 +152,8 @@ __all__ = [
     "mxfp4_swiglu_linear",
     "prepare_mxfp4_linear",
     "mm",
+    "prepare_fp8_channel_weight",
+    "mm_has_kernel_with_features",
     "prepare_mxfp8_weight_scales",
     "prepare_nvfp4_a16_weights",
 ]
@@ -151,6 +175,9 @@ _fp8_dtype = torch.float8_e4m3fn
 #   <dim>_min            spec only: set of accepted minimums for <dim>
 #   mnk_problem_filter   spec only: ``(m, n, k) -> bool`` predicates for rules
 #                        the above cannot express
+#   problem_filter       spec only: predicates over named request traits
+#                        (``selection.traits_problem_filter``), for rules that
+#                        also read traits other than m, n and k
 #
 # ``selection.spec_matches_shape_traits`` evaluates these; a spec that
 # constrains a dimension rejects a request that does not supply it. Every
@@ -185,6 +212,7 @@ _KERNELS_WITH_PDL: frozenset[str] = frozenset(
         "flashinfer_cute_dsl_mm_nvfp4",
         "flashinfer_cute_dsl_mm_nvfp4_a16",
         "flashinfer_mm_nvfp4",
+        "flashinfer_mm_bf16_small_n_splitk",
     }
 )
 
@@ -194,6 +222,23 @@ def _as_2d_tensor_scale(scale: torch.Tensor | None) -> torch.Tensor | None:
     if scale is not None and scale.dim() < 2 and scale.numel() == 1:
         return scale.view(1, 1)
     return scale
+
+
+def _online_fp8_rows(
+    A: torch.Tensor,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor | None,
+    quant: str | None,
+) -> bool:
+    """Whether mm quantizes ``A`` per token before the FP8 launch (16-bit A,
+    no A scales): the kernel then reads fresh contiguous, aligned codes and
+    one scale per row."""
+    return (
+        quant == "fp8"
+        and A_scales is None
+        and A.dtype != _fp8_dtype
+        and B_scales is not None
+    )
 
 
 def _infer_scale_type(
@@ -232,7 +277,9 @@ def _gemm_format_signature(
             raise ValueError("mxfp8 format selection requires B_scales")
         # Match the scale encoding used by online activation quantization.
         online_scale_dtype = (
-            torch.uint8 if B_scales.dtype == torch.uint8 else torch.float32
+            B_scales.dtype
+            if B_scales.dtype in (torch.uint8, torch.int32)
+            else torch.float32
         )
         a_scale = ScaleFormat(
             storage_dtype=(
@@ -335,13 +382,45 @@ def _online_quantize_mxfp8(
         group_size=block_size[1],
         scale_encoding=scale_encoding,
         enable_pdl=False if gfx1250_gluon else enable_pdl,
-        solution=None if gfx1250_gluon else "triton",
+        solution=(
+            None if gfx1250_gluon or scale_encoding == "packed_ue8m0" else "triton"
+        ),
     )
 
 
 def _kernel_handles_online_mxfp8(kernel_name: str) -> bool:
+    """Whether mm passes 16-bit activations to the kernel unquantized."""
     spec = KernelRegistry.get().get_by_name(kernel_name)
-    return spec is not None and spec.solution == "torch"
+    return spec is not None and (
+        spec.solution == "torch" or _kernel_reads_16bit_rows(kernel_name)
+    )
+
+
+def _kernel_reads_16bit_rows(kernel_name: str) -> bool:
+    """Whether an FP8 kernel takes the 16-bit rows of an online-quantized
+    ``mm(quant="fp8")`` or block-FP8 ``mm(quant="mxfp8")`` call itself
+    (feature ``a16_activations``): it multiplies them as they are or
+    quantizes them in the kernel, as its registration documents."""
+    spec = KernelRegistry.get().get_by_name(kernel_name)
+    return spec is not None and "a16_activations" in spec.features
+
+
+def _scales_major(scales: torch.Tensor | None) -> str | frozenset[str]:
+    """Which axis of 2-D scales is contiguous; empty when both orders fit."""
+    if scales is None or scales.dim() != 2:
+        return frozenset()
+    k_major = scales.shape[1] == 1 or scales.stride(1) == 1
+    mn_major = scales.shape[0] == 1 or scales.stride(0) == 1
+    if k_major and mn_major:
+        return frozenset()
+    return "k_major" if k_major else "mn_major" if mn_major else "strided"
+
+
+def _reads_mn_major_scales(kernel_name: str) -> bool:
+    spec = KernelRegistry.get().get_by_name(kernel_name)
+    return spec is not None and spec.traits.get("a_scales_layout") == frozenset(
+        {"mn_major"}
+    )
 
 
 def _validate_gemm_out(
@@ -499,6 +578,7 @@ def plan_dense_gemm(
     dtype: torch.dtype,
     batch_size: int | None,
     batch_invariant: bool,
+    solution: str | None = None,
 ) -> KernelPlan:
     """Plan dense MM/BMM from model geometry, without allocating example tokens.
 
@@ -517,10 +597,287 @@ def plan_dense_gemm(
         features=frozenset({"batch_invariant"}) if batch_invariant else frozenset(),
         static_traits=traits,
         variable_traits=frozenset({"m"}),
-        solution=None,
+        solution=solution,
         declared_traits=frozenset(),
         ignore_layout=False,
     )
+
+
+def _mm_traits(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor | None,
+    *,
+    M: int,
+    N: int,
+    K: int,
+    b_layout: str,
+    out: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    alpha: torch.Tensor | None,
+    quant: str | None,
+    block_size: list[int] | None,
+    enable_pdl: bool,
+) -> dict[str, object]:
+    """The traits mm selects its kernel with."""
+    block_scale_layout = (
+        "canonical_blackwell" if Platform.get().is_blackwell_plus else "canonical"
+    )
+    # Online FP32/UE8M0 quantizers write contiguous FP8; describe what GEMM sees.
+    online_contiguous_a = (
+        quant == "mxfp8"
+        and A_scales is None
+        and A.dtype in (torch.bfloat16, torch.float16)
+        and B_scales is not None
+        and block_size is not None
+        and (
+            (B_scales.dtype == torch.float32 and block_size[1] in (32, 128))
+            or (
+                B_scales.dtype == torch.uint8
+                and block_size[1] == 32
+                and A.stride(-1) == 1
+            )
+        )
+    ) or _online_fp8_rows(A, A_scales, B_scales, quant)
+    traits: dict[str, object] = {
+        "m": M,
+        "n": N,
+        "k": K,
+        "b_layout": b_layout,
+        "a_contiguous": online_contiguous_a or A.is_contiguous(),
+        "a_inner_stride_one": online_contiguous_a or A.stride(-1) == 1,
+        "a_scales_inner_stride_one": (A_scales is None or A_scales.stride(-1) == 1),
+        "a_scales_layout": _scales_major(A_scales),
+        "b_contiguous": B.is_contiguous(),
+        # A KN view of a contiguous [N, K] weight; a row-strided weight is not.
+        "b_t_contiguous": B.t().is_contiguous(),
+        "b_inner_stride_one": B.stride(-1) == 1,
+        "b_scales_contiguous": B_scales is None or B_scales.is_contiguous(),
+        "b_scales_inner_stride_one": (B_scales is None or B_scales.stride(-1) == 1),
+        "block_scale_layout": block_scale_layout,
+        "has_alpha": alpha is not None,
+        "out_contiguous": out is None or out.is_contiguous(),
+        "out_dtype": out_dtype,
+        "out_inner_stride_one": out is None or out.stride(-1) == 1,
+        "pdl_enabled": enable_pdl,
+    }
+    if quant == "fp8" or (
+        quant == "mxfp8" and block_size is not None and tuple(block_size) == (128, 128)
+    ):
+        # Offset views can break alignment; online quantization allocates aligned ones.
+        traits["operands_aligned_16"] = (
+            online_contiguous_a or A.data_ptr() % 16 == 0
+        ) and B.data_ptr() % 16 == 0
+        traits["out_aligned_16"] = out is None or out.data_ptr() % 16 == 0
+        traits["scales_aligned_16"] = (
+            A_scales is None or A_scales.data_ptr() % 16 == 0
+        ) and (B_scales is None or B_scales.data_ptr() % 16 == 0)
+        # The scale granularity says only "not both per-tensor"; these say
+        # which side has one scale per row (A, [M] or [M, 1]) or per output
+        # channel (B, [N], [N, 1] or [1, N]), and whether A's are contiguous.
+        # An online-quantized call gets contiguous per-token scales from mm.
+        online = _online_fp8_rows(A, A_scales, B_scales, quant)
+        # Whether A arrives as 16-bit rows mm quantizes (or, for a kernel with
+        # the a16_activations feature, hands over as they are).
+        traits["a_online_fp8"] = online
+        traits["a_scales_per_row"] = online or (
+            A_scales is not None and tuple(A_scales.shape) in ((M,), (M, 1))
+        )
+        traits["a_scales_contiguous"] = online or (
+            A_scales is not None and A_scales.is_contiguous()
+        )
+        traits["b_scales_per_channel"] = B_scales is not None and tuple(
+            B_scales.shape
+        ) in ((N,), (N, 1), (1, N))
+
+    if A.dtype == B.dtype == torch.bfloat16:
+        traits["operands_aligned_32"] = A.data_ptr() % 32 == B.data_ptr() % 32 == 0
+        traits["out_aligned_32"] = out is None or out.data_ptr() % 32 == 0
+    return traits
+
+
+def mm_activation_scale_layout(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    B_scales: torch.Tensor,
+    block_size: list[int],
+    out: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    solution: str | None = None,
+    override: str | None = None,
+) -> str:
+    """The activation-scale layout mm's block-FP8 kernel reads for 16-bit A.
+
+    Quantize ``A`` into this layout before ``mm(quant="mxfp8")`` so neither
+    the quantizer nor the kernel copies the scales into another layout.
+
+    Args:
+        A: BF16 or FP16 activations ``[M, K]`` that will be quantized.
+        B: E4M3 weights.
+        B_scales: Weight block scales, as passed to ``mm``.
+        block_size: Block size, as passed to ``mm``.
+        out: Output buffer, as passed to ``mm``.
+        out_dtype: Output dtype, as passed to ``mm``; defaults to ``A``'s.
+        solution: Implementation family, as passed to ``mm``.
+        override: Kernel name, as passed to ``mm``.
+
+    Returns:
+        ``"online"`` when the kernel ``mm`` selects takes 16-bit ``A``
+        itself (feature ``a16_activations``; pass ``A`` unquantized),
+        ``"mn_major"`` when it reads MN-major activation scales, otherwise
+        ``"k_major"``.
+    """
+    override = resolve_kernel_override("gemm", "mm", override)
+    out_dtype = out_dtype or (out.dtype if out is not None else A.dtype)
+    K = A.shape[-1]
+    b_layout = "KN" if B.shape[0] == K else "NK"
+    N = B.shape[-1] if b_layout == "KN" else B.shape[0]
+    traits = _mm_traits(
+        A,
+        B,
+        None,
+        B_scales,
+        M=A.shape[0],
+        N=N,
+        K=K,
+        b_layout=b_layout,
+        out=out,
+        out_dtype=out_dtype,
+        alpha=None,
+        quant="mxfp8",
+        block_size=block_size,
+        enable_pdl=pdl_enabled(),
+    )
+    signature = _gemm_format_signature(
+        A, B, None, B_scales, out_dtype, "mxfp8", block_size
+    )
+    kernel = select_kernel(
+        "gemm", "mm", signature, traits=traits, solution=solution, override=override
+    )
+    if _kernel_reads_16bit_rows(kernel.name):
+        return "online"
+    return "mn_major" if _reads_mn_major_scales(kernel.name) else "k_major"
+
+
+def mm_has_kernel_with_features(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    quant: str | None,
+    features: frozenset[str],
+) -> bool:
+    """Whether a registered ``gemm.mm`` kernel offering ``features`` serves
+    this problem, by the same signature and traits ``mm`` selects with.
+
+    A load-time capability check for a caller whose flag promises a kernel
+    family: it refuses at startup rather than let ``mm`` serve the problem
+    with another kernel.
+
+    Args:
+        A, B, A_scales, B_scales, out_dtype, quant: As for :func:`mm`.
+        features: Operator features the kernel must offer.
+
+    Returns:
+        True when such a kernel is selectable for these operands.
+    """
+    return (
+        _mm_selected_kernel_name(
+            A,
+            B,
+            A_scales=A_scales,
+            B_scales=B_scales,
+            out_dtype=out_dtype,
+            quant=quant,
+            features=features,
+        )
+        is not None
+    )
+
+
+def _mm_selected_kernel_name(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    quant: str | None,
+    features: frozenset[str] | None,
+) -> str | None:
+    """The kernel ``mm`` would select for these operands (no ``out``,
+    ``alpha`` or override), requiring ``features`` (None: no requirement);
+    None when no kernel serves them. The other arguments are as for
+    :func:`mm`."""
+    M, K = A.shape
+    # mm's own reading of B's layout and width.
+    b_layout = "KN" if B.shape[0] == K else "NK"
+    N = B.shape[-1] if b_layout == "KN" else B.shape[0]
+    traits = _mm_traits(
+        A,
+        B,
+        A_scales,
+        B_scales,
+        M=M,
+        N=N,
+        K=K,
+        b_layout=b_layout,
+        out=None,
+        out_dtype=out_dtype,
+        alpha=None,
+        quant=quant,
+        block_size=None,
+        enable_pdl=False,
+    )
+    signature = _gemm_format_signature(A, B, A_scales, B_scales, out_dtype, quant, None)
+    try:
+        selected = select_kernel(
+            "gemm", "mm", signature, traits=traits, features=features
+        )
+    except NoKernelFoundError:
+        return None
+    return selected.name
+
+
+def prepare_fp8_channel_weight(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert a BF16 ``[N, K]`` weight for ``mm(quant="fp8")`` with channel scales.
+
+    Each output channel is one row of the per-row FP8 E4M3 code the
+    activations use (``ops/quantization/_triton_fp8_rows.py``): its scale is
+    ``max(channel amax / 448, 1e-12)`` and its codes the channel divided by
+    that scale, both by IEEE FP32 division. ``weight`` must be finite.
+
+    Args:
+        weight: ``[N, K]`` BF16 weight.
+
+    Returns:
+        A contiguous FP8 E4M3 ``[N, K]`` copy and its FP32 ``[N]`` scales.
+    """
+    if weight.dtype != torch.bfloat16 or weight.dim() != 2:
+        raise ValueError(
+            f"expected a 2-D BF16 weight, got {weight.dtype} {weight.dim()}-D"
+        )
+    # Named, not selected through the registry: the weight must take the exact
+    # row code the activations take (the token_fp8_amax_div feature), and this
+    # portable Triton solution is the one that defines it.
+    from tokenspeed_kernel.ops.quantization.triton import (
+        triton_quantize_fp8_per_token_amax_div,
+    )
+
+    codes, scales = triton_quantize_fp8_per_token_amax_div(
+        weight.contiguous(),
+        granularity="token",
+        group_size=None,
+        scale_encoding="float32",
+        enable_pdl=False,
+    )
+    return codes, scales.view(-1)
 
 
 def mm(
@@ -545,14 +902,19 @@ def mm(
     Quantization type is inferred from input dtype and the presence of
     scales, or can be set explicitly via ``quant``.  When ``A_scales``
     is ``None`` for a quantized mode (e.g. ``quant="mxfp8"``), online
-    activation quantization is performed here before calling the kernel.
+    activation quantization is performed here before calling the kernel,
+    unless the selected kernel has the ``a16_activations`` feature and takes
+    the 16-bit activations itself.
 
     Args:
         A: Activation matrix ``[M, K]``.
         B: Weight matrix.
         A_scales: Activation scales. With ``quant="fp8"``, None for BF16/FP16
             ``A`` quantizes it per token here before the call (FP8 E4M3, one
-            FP32 scale per row, by ``quantize_fp8(granularity="token")``).
+            FP32 scale per row, by ``quantize_fp8(granularity="token")``),
+            unless the selected kernel has the ``a16_activations`` feature:
+            such a weight-streaming decode kernel multiplies the 16-bit rows
+            as they are (see the ops README, "Per-token/per-channel FP8").
         B_scales: Weight scales (layout depends on quant type).
         bias: Optional bias vector of shape ``[N]`` added to the
             output.  When the selected kernel supports a fused bias
@@ -579,7 +941,7 @@ def mm(
             ``[1, 32]`` from ``prepare_mxfp8_weight_scales``, and ``A`` may
             also be E4M3 codes with UE8M0 ``A_scales``, canonical
             ``[M, K/32]`` or already in the 1-D F8_128x4 layout (such as
-            ``rmsnorm_quantize_fp8_group32(swizzled_scales=True)`` writes).
+            ``rmsnorm_quantize_fp8_group32(scale_layout="swizzled")`` writes).
     """
     if plan is not None and prepacked_scales:
         raise ValueError("A GEMM plan cannot use prepacked online quantization")
@@ -685,8 +1047,16 @@ def mm(
         # the same bias-free tuning branch for FI's timing collectives, even
         # when this rank's actual GEMM retains the generic biased path.
         autotune_bf16_gemm(A, B)
+        if is_warming_up():
+            warm_tgv_decode_gemm(A, B)
+            warm_gluon_mm_a16w16_skinny(A, B)
+            warm_gluon_mm_a16w16_pipelined(A, B)
+            warm_gluon_mm_a16w16_decode(A, B)
+        # Let the registry check the small-N policy's layout/alignment traits.
+        small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
         if (
             bias is None
+            and not small_n
             and M <= BF16_GEMM_MAX_M
             and flashinfer_joint_bf16_supported(A, B, out)
             and not is_serving()
@@ -704,58 +1074,55 @@ def mm(
                 has_out=out is not None,
             ):
                 return flashinfer_bf16_gemm(A, B, out)
-        if bias is None and _use_mv(A, B):
+        # Decode rows on small weights take one pinned TGV tile on SM100/103/107
+        # under PDL (README "Decode GEMMs on small weights"). Like the joint
+        # path, only before serving: CUDA graphs captured at startup keep the
+        # tile, and eager calls while serving keep cuBLASLt. Registering the
+        # tile kernel instead (m bounds, a K-window, weight-size, and one-wave
+        # mnk_problem_filter, plus serving, bias, and 32-byte alignment traits
+        # that mm() does not pass today) was considered; it stays a shortcut
+        # like the joint path so both serving-gated FlashInfer routes sit
+        # here. So override= and solution= skip it, it cannot be benchmarked
+        # by name, and for the GEMMs it routes it precedes every registered
+        # BF16 gemm.mm kernel, plugins included.
+        tgv_tactic = (
+            flashinfer_tgv_decode_tactic(A, B, out)
+            if bias is None and not small_n and not is_serving()
+            else None
+        )
+        if tgv_tactic is not None:
+            shape_params = {"M": M, "N": N, "K": K}
+            ShapeCapture.get().record(
+                "gemm", "mm", "flashinfer_tgv_decode_gemm", A.dtype, shape_params
+            )
+            with kernel_scope(
+                "gemm",
+                "mm",
+                A.dtype,
+                kernel_name="flashinfer_tgv_decode_gemm",
+                **shape_params,
+                has_out=out is not None,
+            ):
+                return flashinfer_tgv_decode_gemm(A, B, out, tgv_tactic)
+        if bias is None and not small_n and _use_mv(A, B, out):
             return mv(A, B, out)
 
-    block_scale_layout = (
-        "canonical_blackwell" if Platform.get().is_blackwell_plus else "canonical"
+    traits = _mm_traits(
+        A,
+        B,
+        A_scales,
+        B_scales,
+        M=M,
+        N=N,
+        K=K,
+        b_layout=b_layout,
+        out=out,
+        out_dtype=out_dtype,
+        alpha=alpha,
+        quant=quant,
+        block_size=block_size,
+        enable_pdl=enable_pdl,
     )
-    # Supported online FP32/UE8M0 quantizers materialize contiguous FP8 operands.
-    # Describe the layout seen by GEMM, not the original dense activation view.
-    online_contiguous_a = (
-        quant == "mxfp8"
-        and A_scales is None
-        and A.dtype in (torch.bfloat16, torch.float16)
-        and B_scales is not None
-        and block_size is not None
-        and (
-            (B_scales.dtype == torch.float32 and block_size[1] in (32, 128))
-            or (
-                B_scales.dtype == torch.uint8
-                and block_size[1] == 32
-                and A.stride(-1) == 1
-            )
-        )
-    )
-    traits: dict[str, object] = {
-        "m": M,
-        "n": N,
-        "k": K,
-        "b_layout": b_layout,
-        "a_contiguous": online_contiguous_a or A.is_contiguous(),
-        "a_inner_stride_one": online_contiguous_a or A.stride(-1) == 1,
-        "a_scales_inner_stride_one": (A_scales is None or A_scales.stride(-1) == 1),
-        "b_contiguous": B.is_contiguous(),
-        "b_inner_stride_one": B.stride(-1) == 1,
-        "b_scales_contiguous": B_scales is None or B_scales.is_contiguous(),
-        "b_scales_inner_stride_one": (B_scales is None or B_scales.stride(-1) == 1),
-        "block_scale_layout": block_scale_layout,
-        "has_alpha": alpha is not None,
-        "out_contiguous": out is None or out.is_contiguous(),
-        "out_dtype": out_dtype,
-        "out_inner_stride_one": out is None or out.stride(-1) == 1,
-        "pdl_enabled": enable_pdl,
-    }
-    if quant == "mxfp8" and block_size is not None and tuple(block_size) == (128, 128):
-        # Contiguous offset views can still violate a backend's pointer alignment.
-        # Online quantization allocates aligned activation values and scales.
-        traits["operands_aligned_16"] = (
-            online_contiguous_a or A.data_ptr() % 16 == 0
-        ) and B.data_ptr() % 16 == 0
-        traits["out_aligned_16"] = out is None or out.data_ptr() % 16 == 0
-        traits["scales_aligned_16"] = (
-            A_scales is None or A_scales.data_ptr() % 16 == 0
-        ) and (B_scales is None or B_scales.data_ptr() % 16 == 0)
 
     signature = _gemm_format_signature(
         A, B, A_scales, B_scales, out_dtype, quant, block_size
@@ -794,17 +1161,22 @@ def mm(
         A, A_scales = _online_quantize_mxfp8(
             A,
             block_size,
-            "ue8m0" if B_scales.dtype == torch.uint8 else "float32",
+            (
+                "packed_ue8m0"
+                if B_scales.dtype == torch.int32
+                else "ue8m0" if B_scales.dtype == torch.uint8 else "float32"
+            ),
             enable_pdl=enable_pdl,
             kernel_name=kernel.name,
         )
+        if _reads_mn_major_scales(kernel.name) and _scales_major(A_scales) == "k_major":
+            # This kernel reads MN-major scales; the online quantizer writes K-major.
+            A_scales = A_scales.t().contiguous().t()
 
-    # Online per-token FP8 quantization of 16-bit activations.
-    if (
-        quant == "fp8"
-        and A_scales is None
-        and A.dtype != _fp8_dtype
-        and B_scales is not None
+    # Online per-token FP8 quantization of 16-bit activations, unless the
+    # kernel reads the 16-bit rows itself.
+    if _online_fp8_rows(A, A_scales, B_scales, quant) and not _kernel_reads_16bit_rows(
+        kernel.name
     ):
         A, A_scales = quantize_fp8(A, granularity="token", enable_pdl=enable_pdl)
 
@@ -1257,7 +1629,9 @@ def grouped_bf16_projection_quantize_fp8(
         ``[tokens, groups * output_dim / 32]`` of the BF16 projection, as
         ``quantize_fp8(granularity="token_group", group_size=32,
         scale_encoding="ue8m0")`` produces them. A kernel that quantizes in
-        its epilogue is used when one is registered for the geometry.
+        its epilogue is used when one is registered for the geometry; it may
+        split K differently from ``grouped_bf16_projection``, so a BF16 value
+        it quantizes can differ from that projection's by one ulp.
     """
     try:
         kernel = select_kernel(
@@ -1604,6 +1978,36 @@ def warmup_fp8_projections(
     torch.cuda.synchronize(device)
 
 
+def warmup_fp8_projection(
+    weight: torch.Tensor, weight_scales: torch.Tensor, max_tokens: int
+) -> None:
+    """Launch ``fp8_projection`` once per tile configuration up to max_tokens.
+
+    The kernel JIT-compiles a tile configuration on its first launch; running
+    every reachable one at startup keeps compilation out of serving.
+
+    Args:
+        weight: E4M3 ``[output_dim, input_dim]`` codes given to
+            ``prepare_fp8_projection``.
+        weight_scales: Scales from ``prepare_fp8_projection``.
+        max_tokens: Largest token count a forward can carry.
+    """
+    output_dim, input_dim = weight.shape
+    device = weight.device
+    codes = torch.zeros(max_tokens * input_dim, dtype=_fp8_dtype, device=device)
+    padded = (max_tokens + 3) // 4 * 4
+    scale_storage = torch.zeros(
+        input_dim // 128 * padded, dtype=torch.int32, device=device
+    )
+    # Largest first, so the outputs each launch allocates reuse cached blocks.
+    for tokens in reversed(_warmup_token_counts(max_tokens)):
+        aligned = (tokens + 3) // 4 * 4
+        x = codes[: tokens * input_dim].view(tokens, input_dim)
+        x_scales = scale_storage.as_strided((tokens, input_dim // 128), (1, aligned))
+        fp8_projection(x, x_scales, weight, weight_scales, None)
+    torch.cuda.synchronize(device)
+
+
 def dsv4_linear_fp32(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -1635,6 +2039,19 @@ def dsv4_linear_fp32(
 
     enable_pdl = pdl_enabled()
     k = int(weight.shape[1])
+    if (
+        is_warming_up()
+        and hidden_states.ndim == 2
+        and override is None
+        and solution in (None, "cute_dsl")
+    ):
+        warm_ll_bf16_splitk(
+            hidden_states,
+            weight,
+            out_dtype=torch.float32,
+            has_bias=False,
+            enable_pdl=enable_pdl,
+        )
     traits = {
         "n": int(weight.shape[0]),
         "k": k,
@@ -1716,9 +2133,9 @@ def dsv4_linear_fp32(
 # activations first. A layer that keeps the weight split from
 # :func:`mv_weight_split` passes it to :func:`mv`, and the
 # registry can then run the product on BF16 tensor cores
-# (``triton_bf16x3_gemm_fp32``). From 17 to 96 rows, for weights of up to 256
-# rows (a multiple of 4) with K a multiple of 512 up to 8192, the registry runs
-# it on CUDA cores from the FP32 weight instead, with or without the split
+# (``triton_bf16x3_gemm_fp32``). Without a split, from 17 to 96 rows, for
+# weights of up to 256 rows (a multiple of 4) with K a multiple of 512 up to
+# 8192, the registry runs it on CUDA cores from the FP32 weight
 # (``gluon_simt_gemm_fp32``).
 
 # Registry signature of each served (x dtype, weight dtype) pair.
@@ -1735,6 +2152,38 @@ _MV_SIGNATURES = {
 }
 
 
+@lru_cache(maxsize=16)
+def _mv_declares_alignment(x_dtype: torch.dtype, weight_dtype: torch.dtype) -> bool:
+    """Whether a registered mv kernel for the dtypes declares 16-byte alignment.
+
+    Registered in this process, whatever architecture it takes: a vendor's
+    other architectures then read addresses they need not."""
+    signature = _MV_SIGNATURES.get((x_dtype, weight_dtype))
+    return signature is not None and any(
+        "operands_aligned_16" in spec.traits or "out_aligned_16" in spec.traits
+        for spec in KernelRegistry.get().get_for_operator(
+            "gemm", "mv", format_signature=signature
+        )
+    )
+
+
+def _mv_alignment(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None
+) -> tuple[bool, bool]:
+    """The ``(operands_aligned_16, out_aligned_16)`` traits of an mv call.
+
+    Addresses are read only for CUDA tensors on a platform where a registered
+    kernel can decline on them; elsewhere the call reads none and selects as
+    it did before the traits. ``out`` is None for a call with no destination.
+    """
+    if not x.is_cuda or not _mv_declares_alignment(x.dtype, weight.dtype):
+        return True, True
+    return (
+        x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0,
+        out is None or out.data_ptr() % 16 == 0,
+    )
+
+
 @lru_cache(maxsize=64)
 def _select_mv(
     m: int,
@@ -1744,6 +2193,8 @@ def _select_mv(
     x_dtype: torch.dtype,
     weight_dtype: torch.dtype,
     weight_split: bool,
+    operands_aligned_16: bool,
+    out_aligned_16: bool,
 ):
     signature = _MV_SIGNATURES.get((x_dtype, weight_dtype))
     if not on_cuda or signature is None:
@@ -1753,7 +2204,17 @@ def _select_mv(
     # Honor each registered implementation's architecture gate and dtype
     # signature before its shape traits, including the specialized CDNA5
     # kernels. Kernels that take a split weight declare the weight_split trait.
-    traits = {"m": m, "n": n, "k": k, "weight_split": weight_split}
+    # A kernel that needs 16-byte aligned operands or output declares the
+    # alignment traits, as mm's kernels do, and an offset view selects the
+    # next match.
+    traits = {
+        "m": m,
+        "n": n,
+        "k": k,
+        "operands_aligned_16": operands_aligned_16,
+        "out_aligned_16": out_aligned_16,
+        "weight_split": weight_split,
+    }
     for spec in reg.get_for_operator(
         "gemm",
         "mv",
@@ -1767,7 +2228,13 @@ def _select_mv(
     return torch_decode_gemv
 
 
-def _use_mv(x: torch.Tensor, weight: torch.Tensor) -> bool:
+def _use_mv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    # Required, so that a caller cannot omit the out it hands to mv; None for
+    # a call with no destination.
+    out: torch.Tensor | None,
+) -> bool:
     if (
         flashinfer_joint_bf16_supported(x, weight, None)
         and x.shape[0] <= BF16_GEMM_MAX_M
@@ -1787,8 +2254,21 @@ def _use_mv(x: torch.Tensor, weight: torch.Tensor) -> bool:
     m, k = x.shape
     platform = current_platform()
     n = weight.shape[0]
+    # Addresses are read only for CUDA tensors when a registered mv kernel
+    # declares an alignment trait (_mv_alignment).
+    operands_aligned, out_aligned = _mv_alignment(x, weight, out)
     if platform.is_cdna4:
-        impl = _select_mv(m, n, k, True, x.dtype, weight.dtype, False)
+        impl = _select_mv(
+            m,
+            n,
+            k,
+            True,
+            x.dtype,
+            weight.dtype,
+            False,
+            operands_aligned,
+            out_aligned,
+        )
         if impl is torch_decode_gemv:
             return False
         # Single rows keep mm's own path (Torch's skinny GEMM or hipBLASLt)
@@ -1802,7 +2282,18 @@ def _use_mv(x: torch.Tensor, weight: torch.Tensor) -> bool:
     if not platform.is_cdna5 or k < 256:
         return False
     return (
-        _select_mv(m, n, k, True, x.dtype, weight.dtype, False) is not torch_decode_gemv
+        _select_mv(
+            m,
+            n,
+            k,
+            True,
+            x.dtype,
+            weight.dtype,
+            False,
+            operands_aligned,
+            out_aligned,
+        )
+        is not torch_decode_gemv
     )
 
 
@@ -1818,7 +2309,9 @@ def mv(
     FlashInfer owns runner/tactic selection on the supported BF16 range.
     The registry retains other architectures, unsupported input layouts and
     FP32 weights, which also take BF16 activations and return FP32.
-    Noncontiguous inputs and other dtypes take Torch.
+    Noncontiguous inputs and other dtypes take Torch. A kernel that declares
+    the 16-byte alignment traits is not selected for an operand or an ``out``
+    that starts off such a boundary.
 
     Args:
         x: ``[M, K]`` activations.
@@ -1862,6 +2355,7 @@ def mv(
         x.dtype,
         weight.dtype,
         weight_split is not None,
+        *_mv_alignment(x, weight, out),
     )
     if impl is triton_bf16x3_gemm_fp32:
         return impl(x, weight_split, out)
@@ -1911,6 +2405,57 @@ def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
     return split_fp32_weight_bf16x3(weight)
 
 
+# Rows one weight-only FP8 GEMV launch takes; larger calls run in chunks.
+MV_FP8_WEIGHT_MAX_M = 32
+
+
+def mv_fp8_weight(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``(x @ weight.T) * weight_scale`` with a weight-only FP8 weight.
+
+    The weight is E4M3 with one FP32 scale per row (output channel), as a
+    16-bit weight quantizes once at load. Up to ``MV_FP8_WEIGHT_MAX_M`` rows
+    take a registered GEMV that reads the weight once, or the Torch
+    reference, which upcasts the weight in chunks; more rows run as chunks of
+    that many.
+
+    Args:
+        x: ``[M, K]`` 16-bit activations.
+        weight: Contiguous ``[N, K]`` ``float8_e4m3fn`` weight.
+        weight_scale: Contiguous FP32 scale of each weight row, ``N``
+            elements.
+        out: Optional ``[M, N]`` destination in ``x``'s dtype with a unit
+            inner stride.
+
+    Returns:
+        ``[M, N]`` output in ``x``'s dtype.
+    """
+    m, k = x.shape
+    n = weight.shape[0]
+    if out is None:
+        out = x.new_empty((m, n))
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if m > MV_FP8_WEIGHT_MAX_M:
+        # Each chunk re-reads the weight: past this many rows the one-launch
+        # GEMV measured slower than chunks of it (and than a BF16 GEMM).
+        for start in range(0, m, MV_FP8_WEIGHT_MAX_M):
+            stop = min(start + MV_FP8_WEIGHT_MAX_M, m)
+            mv_fp8_weight(x[start:stop], weight, weight_scale, out[start:stop])
+        return out
+    kernel = select_kernel(
+        "gemm",
+        "mv_fp8_weight",
+        mv_fp8_weight_signature(x.dtype),
+        traits={"m": m, "n": n, "k": k},
+    )
+    return kernel(x, weight, weight_scale, out)
+
+
 def _select_mv_weightless_rmsnorm_gated_sigmoid(
     x: torch.Tensor,
     gate: torch.Tensor,
@@ -1953,7 +2498,17 @@ def _select_mv_weightless_rmsnorm_gated_sigmoid(
         "weightless_rmsnorm_gated_sigmoid",
         dense_format_signature(("x", "gate"), (x.dtype, gate.dtype)),
     )
-    gemv = _select_mv(m, n, k, True, x.dtype, weight.dtype, False)
+    # No destination here: the selection is only compared.
+    gemv = _select_mv(
+        m,
+        n,
+        k,
+        True,
+        x.dtype,
+        weight.dtype,
+        False,
+        *_mv_alignment(x, weight, None),
+    )
     if (
         norm.name != "triton_weightless_rmsnorm_gated_sigmoid"
         or gemv is not KernelRegistry.get().get_impl("gluon_rowcta_bf16_gemv_gfx950")
@@ -2027,6 +2582,254 @@ def mv_weightless_rmsnorm_gated_sigmoid(
             f"{tuple(x.shape)}, weight {tuple(weight.shape)}, {num_heads} heads"
         )
     return kernel(x, gate, weight, out, num_heads, eps)
+
+
+def _select_mv_rmsnorm_gated_sigmoid(
+    gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+) -> SelectedKernel | None:
+    """Select the one-launch gated GEMV for ``gate``'s rows, or None."""
+    if (
+        not gate.is_cuda
+        or gate.ndim != 2
+        or gate.stride(1) != 1
+        or norm_weight.ndim != 1
+        or not norm_weight.is_contiguous()
+        or weight.ndim != 2
+        or weight.shape[1] != gate.shape[1]
+        or not weight.is_contiguous()
+        or norm_weight.device != gate.device
+        or weight.device != gate.device
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    m, (n, k), head_dim = gate.shape[0], weight.shape, norm_weight.shape[0]
+    if head_dim == 0 or k % head_dim:
+        return None
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mv_rmsnorm_gated_sigmoid",
+            dense_format_signature(
+                ("x", "gate", "weight"), (gate.dtype, gate.dtype, weight.dtype)
+            ),
+            traits={"m": m, "n": n, "k": k, "head_dim": head_dim},
+        )
+    except NoKernelFoundError:
+        return None
+    # The launch reproduces rmsnorm_gated_sigmoid and the GEMV that mm runs on
+    # its rows bit for bit, so it only stands in where mm selects that GEMV.
+    # No destination here: the selection is only compared.
+    gemv = _select_mv(
+        m,
+        n,
+        k,
+        True,
+        gate.dtype,
+        weight.dtype,
+        False,
+        *_mv_alignment(gate, weight, None),
+    )
+    if gemv is not KernelRegistry.get().get_impl("gluon_gemv_a16w16_gfx950"):
+        return None
+    return kernel
+
+
+def mv_rmsnorm_gated_sigmoid_supported(
+    gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+) -> bool:
+    """Return whether :func:`mv_rmsnorm_gated_sigmoid` serves ``gate``'s rows.
+
+    A registered kernel must take the shape, and ``mm`` must select the GEMV
+    it reproduces for the normed rows.
+
+    Args:
+        gate: Gate logits ``[M, num_heads * head_dim]`` with a unit inner
+            stride; the rows to normalize have its shape.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+        weight: Output projection weight ``[N, num_heads * head_dim]``.
+
+    Returns:
+        ``True`` when one launch can replace ``rmsnorm_gated_sigmoid``
+        followed by ``mm``.
+    """
+    return _select_mv_rmsnorm_gated_sigmoid(gate, norm_weight, weight) is not None
+
+
+def mv_rmsnorm_gated_sigmoid(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Normalize, gate and project rows in one launch.
+
+    Computes ``mm(rmsnorm_gated_sigmoid(x, gate, norm_weight, eps, ...),
+    weight, out=out)`` bit for bit where
+    :func:`mv_rmsnorm_gated_sigmoid_supported` holds.
+
+    Args:
+        x: Contiguous BF16 rows with ``gate``'s shape.
+        gate: Gate logits with a unit inner stride.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+        weight: ``[N, K]`` weight.
+        eps: Epsilon added to each per-head variance.
+        out: ``[M, N]`` destination.
+
+    Returns:
+        ``out``.
+    """
+    kernel = _select_mv_rmsnorm_gated_sigmoid(gate, norm_weight, weight)
+    if (
+        kernel is None
+        or x.shape != gate.shape
+        or x.dtype != gate.dtype
+        or not x.is_contiguous()
+    ):
+        raise ValueError(
+            "mv_rmsnorm_gated_sigmoid needs supported gated rows (see "
+            f"mv_rmsnorm_gated_sigmoid_supported), got x {tuple(x.shape)}, "
+            f"gate {tuple(gate.shape)}, weight {tuple(weight.shape)}"
+        )
+    return kernel(x, gate, norm_weight, weight, out, eps)
+
+
+def _select_mv_rmsnorm(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    kv: torch.Tensor | None,
+    kv_norm_weight: torch.Tensor | None,
+) -> SelectedKernel | None:
+    """Select the one-launch RMSNorm GEMV for ``x``'s rows, or None."""
+    rows = (x,) if kv is None else (x, kv)
+    norms = (norm_weight,) if kv_norm_weight is None else (norm_weight, kv_norm_weight)
+    if (
+        not x.is_cuda
+        or (kv is None) != (kv_norm_weight is None)
+        or any(
+            t.ndim != 2 or t.shape[0] != x.shape[0] or t.dtype != x.dtype for t in rows
+        )
+        or any(
+            t.ndim != 1 or t.shape[0] != r.shape[1] or not t.is_contiguous()
+            for t, r in zip(norms, rows)
+        )
+        or weight.ndim != 2
+        or weight.shape[1] != x.shape[1]
+        or not weight.is_contiguous()
+        or any(t.device != x.device for t in (*rows, *norms, weight))
+        # The Triton rmsnorm_fused_parallel the launch reproduces loads 16-byte
+        # aligned rows in 16-byte vectors, which sets the order of its sums.
+        or any(t.stride(1) != 1 or t.stride(0) % 8 or t.data_ptr() % 16 for t in rows)
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    m, (n, k) = x.shape[0], weight.shape
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mv_rmsnorm",
+            dense_format_signature(("x", "weight"), (x.dtype, weight.dtype)),
+            traits={"m": m, "n": n, "k": k},
+        )
+    except NoKernelFoundError:
+        return None
+    registry = KernelRegistry.get()
+    # Fusing pays only at the rows a kernel was measured faster than the two
+    # launches, which shape-tuned registrations declare; a portable one would
+    # take every row count.
+    spec = registry.get_by_name(kernel.name)
+    if spec is None or spec.priority < Priority.SPECIALIZED:
+        return None
+    # The launch reproduces rmsnorm_fused_parallel and the GEMV that mm runs on
+    # its rows bit for bit, so it only stands in where mm selects that GEMV.
+    # No destination here: the selection is only compared.
+    gemv = _select_mv(
+        m,
+        n,
+        k,
+        True,
+        x.dtype,
+        weight.dtype,
+        False,
+        *_mv_alignment(x, weight, None),
+    )
+    if gemv is not registry.get_impl("gluon_gemv_a16w16_gfx950"):
+        return None
+    return kernel
+
+
+def mv_rmsnorm_supported(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    kv: torch.Tensor | None = None,
+    kv_norm_weight: torch.Tensor | None = None,
+) -> bool:
+    """Return whether :func:`mv_rmsnorm` serves ``x``'s rows.
+
+    A shape-tuned kernel (``Priority.SPECIALIZED`` or above) must take the
+    shape at this row count, which it does only where it measured faster than
+    the two launches; the rows must be 16-byte aligned, and ``mm`` must select
+    the GEMV it reproduces for the normalized rows.
+
+    Args:
+        x: Rows ``[M, K]`` to normalize, with a unit inner stride.
+        norm_weight: ``[K]`` RMSNorm weight.
+        weight: Projection weight ``[N, K]``.
+        kv: Optional ``[M, KV]`` rows normalized in place by the same launch.
+        kv_norm_weight: ``[KV]`` RMSNorm weight of ``kv``.
+
+    Returns:
+        ``True`` when one launch can replace ``rmsnorm_fused_parallel``
+        followed by ``mm``.
+    """
+    return _select_mv_rmsnorm(x, norm_weight, weight, kv, kv_norm_weight) is not None
+
+
+def mv_rmsnorm(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+    x_norm: torch.Tensor,
+    kv: torch.Tensor | None = None,
+    kv_norm_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Normalize rows and project them in one launch.
+
+    Computes the Triton ``rmsnorm_fused_parallel(x, norm_weight, x_norm, kv,
+    kv_norm_weight, kv, eps)`` (``kv`` normalized in place when given)
+    followed by ``mm(x_norm, weight, out=out)``, bit for bit, where
+    :func:`mv_rmsnorm_supported` holds.
+
+    Args:
+        x: Rows ``[M, K]`` with a unit inner stride.
+        norm_weight: ``[K]`` RMSNorm weight.
+        weight: ``[N, K]`` weight.
+        eps: Epsilon added to each row's variance (both norms).
+        out: ``[M, N]`` destination.
+        x_norm: ``[M, K]`` destination of the normalized rows.
+        kv: Optional ``[M, KV]`` rows to normalize in place.
+        kv_norm_weight: ``[KV]`` RMSNorm weight of ``kv``.
+
+    Returns:
+        ``out``.
+    """
+    kernel = _select_mv_rmsnorm(x, norm_weight, weight, kv, kv_norm_weight)
+    if kernel is None or x_norm.shape != x.shape or x_norm.dtype != x.dtype:
+        raise ValueError(
+            "mv_rmsnorm needs supported rows (see mv_rmsnorm_supported), got x "
+            f"{tuple(x.shape)}, x_norm {tuple(x_norm.shape)}, weight "
+            f"{tuple(weight.shape)}"
+        )
+    return kernel(x, norm_weight, weight, out, x_norm, eps, kv, kv_norm_weight)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2422,6 +3225,10 @@ _KIMI3_SHAPES = {
     (KIMI3_HIDDEN_SIZE, KIMI3_LATENT_SIZE),
     (KIMI3_LATENT_SIZE, KIMI3_HIDDEN_SIZE),
 }
+# Through the decode-verify rows one GEMM over the packed QKV/gate
+# weight beats two over its halves: cuBLAS and hipBLASLt run each half no faster than
+# the whole. Larger prefill keeps the split, which gathers only QKV rows.
+_KIMI3_MLA_FUSED_MAX_M = 512
 
 
 @dataclass(frozen=True)
@@ -2443,6 +3250,28 @@ def _use_gluon_mediumm(m: int, k: int, n: int) -> bool:
 
 def _use_gluon_largem(m: int, k: int, n: int) -> bool:
     return (k, n) in _KIMI3_SHAPES and supports_gluon_mm_a16w16_prefill_gfx950(m, n, k)
+
+
+# Above the K3 decode chain; in situ the split-K won at 128 rows and tied at 256.
+_KIMI3_SHARED_SPLITK_ROWS = range(65, 129)
+
+
+def _try_cute_dsl_splitk_sm107(
+    activation: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    """Run K3's shared gate/up on the SM107 cluster split-K into a new BF16
+    output, or return None when the call is ineligible."""
+    tactic = splitk_projection_tactic(
+        activation,
+        weight,
+        None,
+        rows=_KIMI3_SHARED_SPLITK_ROWS,
+        max_ctas=SPLITK_PROJECTION_CTAS,
+    )
+    if tactic is None:
+        return None
+    out = activation.new_empty((activation.shape[0], weight.shape[0]))
+    return cute_dsl_splitk_projection(activation, weight, out, tactic)
 
 
 def _try_gluon_largem_gfx950(
@@ -2695,7 +3524,7 @@ def kimi3_latent_projection(
             weight,
             out=out,
         )
-    if routed and _use_mv(hidden_states, weight):
+    if routed and _use_mv(hidden_states, weight, out):
         return mv(hidden_states, weight, out)
     if out is None:
         return torch.nn.functional.linear(hidden_states, weight)
@@ -2712,7 +3541,7 @@ def kimi3_mla_qkv_gate_projection(
     """Project K3 MLA QKV-a and gate rows with an architecture-selected schedule.
 
     ``packed`` is populated when communication should retain the fused row
-    layout. The split CDNA4 prefill schedule returns independent QKV and gate
+    layout. The split prefill schedule returns independent QKV and gate
     tensors so callers can communicate only the QKV rows.
     """
 
@@ -2771,7 +3600,12 @@ def kimi3_mla_qkv_gate_projection(
             else (
                 "gluon_largem_gfx1250"
                 if gfx1250_largem
-                else ("fused" if m <= 32 or _use_mv(hidden_states, weight) else "split")
+                else (
+                    "fused"
+                    if m <= _KIMI3_MLA_FUSED_MAX_M
+                    or _use_mv(hidden_states, weight, None)
+                    else "split"
+                )
             )
         )
 
@@ -2966,20 +3800,21 @@ def kimi3_latent_projection_add3(
     """Project K3 latent rows and add the residual and shared-expert output.
 
     Args:
-        hidden_states: Contiguous BF16 latent rows shaped ``[M, K]``.
-        weight: Contiguous BF16 projection weight shaped ``[N, K]``.
+        hidden_states: BF16 latent rows shaped ``[M, K]``.
+        weight: BF16 projection weight shaped ``[N, K]``.
         prefix: BF16 residual rows shaped ``[M, N]``.
         shared_output: BF16 shared-expert rows shaped ``[M, N]``.
         norm_weight: Optional contiguous BF16 RMSNorm weight shaped ``[K]``.
             When provided, RMSNorm is applied to ``hidden_states`` before the
             projection.
         eps: Positive RMSNorm epsilon required with ``norm_weight``.
-        solution: ``"auto"`` selects the dual-residual skinny epilogue where
-            it holds a measured win (sm103, M <= 2), the fused row-CTA GEMV
+        solution: ``"auto"`` selects the CuTe fused GEMM on Blackwell BF16
+            inputs with 16-byte-aligned pointers and rows, the dual-residual
+            skinny epilogue where supported, the fused row-CTA GEMV
             for other one-token execution, the fused MFMA epilogue for CDNA4
             decode batches (2 <= M <= 32), the fused WMMA epilogue for CDNA5
             batches of 2 to 64 rows, and otherwise composes the
-            registered projection and add kernels. ``"rowcta_gemv"``, ``"skinny_add3"``,
+            projection and add kernels. ``"cute_dsl"``, ``"rowcta_gemv"``, ``"skinny_add3"``,
             ``"gluon_mfma_add3"``, ``"gluon_wmma_add3"``,
             ``"triton_wmma_add3"``, and ``"composed"`` force an implementation.
 
@@ -3011,6 +3846,7 @@ def kimi3_latent_projection_add3(
 
     if solution not in {
         "auto",
+        "cute_dsl",
         "rowcta_gemv",
         "skinny_add3",
         "gluon_mfma_add3",
@@ -3079,9 +3915,24 @@ def kimi3_latent_projection_add3(
     elif eps is not None:
         raise ValueError("Kimi K3 RMSNorm epsilon requires a norm weight")
 
+    cute_dsl_supported = (
+        current_platform().is_blackwell
+        and hidden_states.is_cuda
+        and hidden_states.dtype == weight.dtype == torch.bfloat16
+        and n % 8 == 0
+        and all(
+            tensor.stride(1) == 1
+            and tensor.stride(0) % 8 == 0
+            and tensor.data_ptr() % 16 == 0
+            for tensor in (hidden_states, weight, prefix, shared_output)
+        )
+    )
     if solution == "auto":
-        autotune_bf16_gemm(hidden_states, weight)
-        if specialized and _skinny_add3_supported(m, n, k, hidden_states.device):
+        if not cute_dsl_supported:
+            autotune_bf16_gemm(hidden_states, weight)
+        if cute_dsl_supported:
+            solution = "cute_dsl"
+        elif specialized and _skinny_add3_supported(m, n, k, hidden_states.device):
             # Dual-residual skinny epilogue: 1.06x over rowcta_gemv_add3.
             solution = "skinny_add3"
         elif m == 1 and specialized:
@@ -3103,6 +3954,16 @@ def kimi3_latent_projection_add3(
             solution = "gluon_wmma_add3"
         else:
             solution = "composed"
+    if solution == "cute_dsl":
+        if not cute_dsl_supported:
+            raise ValueError(
+                "cute_dsl projection-add3 requires Blackwell BF16 inputs with unit "
+                "inner strides, 16-byte-aligned pointers and rows, "
+                "and N divisible by 8"
+            )
+        from tokenspeed_kernel.thirdparty.cute_dsl.linear_add3 import linear_add3
+
+        return linear_add3(hidden_states, weight, prefix, shared_output)
     if solution == "skinny_add3":
         if not specialized:
             raise ValueError(
@@ -3225,10 +4086,10 @@ def kimi3_shared_situ_projection(
         beta: Positive SiTU gate soft-clipping scale.
         linear_beta: Optional positive SiTU up-branch soft-clipping scale.
         out: Optional contiguous BF16 output shaped ``[M, 768]``.
-        solution: ``"auto"`` selects the fused gfx950 decode kernel, or the
-            Gluon large-M projection for measured prefill token counts, and
-            otherwise uses the portable Torch projection plus TokenSpeed SiTU
-            kernel.
+        solution: ``"auto"`` selects the fused gfx950 decode kernel, the
+            Gluon large-M projection for measured prefill token counts, or the
+            SM107 cluster split-K at its decode widths, and otherwise uses the
+            portable Torch projection plus TokenSpeed SiTU kernel.
 
     Returns:
         The local activated shared-expert rows shaped ``[M, 768]``.
@@ -3283,7 +4144,7 @@ def kimi3_shared_situ_projection(
             hidden_states, gate_up_weight, out, beta, linear_beta
         )
 
-    if routed and _use_mv(hidden_states, gate_up_weight):
+    if routed and _use_mv(hidden_states, gate_up_weight, None):
         gate_up = mv(hidden_states, gate_up_weight)
     else:
         gate_up = None
@@ -3291,6 +4152,8 @@ def kimi3_shared_situ_projection(
             gate_up = _try_gluon_largem_gfx1250(hidden_states, gate_up_weight)
             if gate_up is None:
                 gate_up = _try_gluon_largem_gfx950(hidden_states, gate_up_weight)
+            if gate_up is None:
+                gate_up = _try_cute_dsl_splitk_sm107(hidden_states, gate_up_weight)
         if gate_up is None:
             gate_up = torch.nn.functional.linear(hidden_states, gate_up_weight)
     if gate_up.is_cuda:
@@ -3416,7 +4279,7 @@ def kimi3_shared_down_projection(
             solution = "gluon_largem_gfx1250"
         else:
             solution = "torch"
-    if routed and _use_mv(hidden_states, weight):
+    if routed and _use_mv(hidden_states, weight, out):
         return mv(hidden_states, weight, out)
     if solution == "triton_gemv":
         if not specialized:
@@ -3489,7 +4352,8 @@ def kimi3_qkvfab_projection(
         weight_scale: f32 ``[N/128, 7168/128]`` block dequant multipliers
             (FP8 weights only).
         out: Optional contiguous BF16 output buffer shaped ``[M, N]``.
-        solution: ``"auto"`` selects the architecture-specific BF16 route;
+        solution: ``"auto"`` selects the architecture-specific BF16 route,
+            where decode rows may take the pinned TGV tile :func:`mm` takes;
             ``"triton_gemv"``, ``"gluon_wmma_gfx1250"``,
             ``"gluon_largem_gfx1250"``, ``"gluon_largem"`` (gfx950 prefill),
             and ``"torch"`` force one. (BF16 path only.)
@@ -3542,6 +4406,7 @@ def kimi3_qkvfab_projection(
     )
     if solution == "auto":
         autotune_bf16_gemm(hidden_states, weight)
+        warm_tgv_decode_gemm(hidden_states, weight)
         if (
             Platform.get().is_cdna5
             and hidden_states.is_cuda
@@ -3581,9 +4446,15 @@ def kimi3_qkvfab_projection(
             and supports_gluon_mm_a16w16_prefill_gfx950(m, output_width, input_width)
         ):
             solution = "gluon_largem"
-        elif specialized or _use_mv(hidden_states, weight):
+        elif specialized or _use_mv(hidden_states, weight, None):
             # Let the registry pick per (M, N, K); unlisted shapes hit torch.mm.
             solution = "mv"
+        elif (
+            not is_serving()
+            and (tactic := flashinfer_tgv_decode_tactic(hidden_states, weight, out))
+            is not None
+        ):
+            return flashinfer_tgv_decode_gemm(hidden_states, weight, out, tactic)
         else:
             solution = "torch"
     if solution == "gluon_wmma_gfx1250":
@@ -3767,6 +4638,14 @@ def kimi3_router_projection(
         ):
             solution = "gluon_decode"
         elif platform.is_hopper_plus and specialized:
+            if is_warming_up():
+                warm_ll_bf16_splitk(
+                    hidden_states,
+                    weight,
+                    out_dtype=torch.float32,
+                    has_bias=False,
+                    enable_pdl=pdl_enabled(),
+                )
             if _ll_bf16_usable(hidden_states, weight, m):
                 solution = "ll_bf16"
             elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
@@ -3869,18 +4748,26 @@ import tokenspeed_kernel.ops.gemm.trtllm  # noqa: E402,F401
 from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm  # noqa: E402
 from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
     cute_dsl_ll_bf16_router,
+    cute_dsl_splitk_projection,
     ll_bf16_router_supported,
+    SPLITK_PROJECTION_CTAS,
+    splitk_projection_tactic,
+    warm_ll_bf16_splitk,
 )
 from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
     BF16_GEMM_MAX_M,
     autotune_bf16_gemm,
     flashinfer_bf16_gemm,
     flashinfer_joint_bf16_supported,
+    flashinfer_tgv_decode_gemm,
+    flashinfer_tgv_decode_tactic,
     gemm_fp8_nt_groupwise,
     has_flashinfer_cute_dsl_nvfp4_a16,
     has_flashinfer_mxfp8,
+    prefer_bf16_small_n_splitk,
     prepare_nvfp4_a16_weights,
     swizzle_mxfp8_scale,
+    warm_tgv_decode_gemm,
 )
 
 if has_flashinfer_mxfp8():
@@ -3890,8 +4777,14 @@ if has_flashinfer_mxfp8():
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
     prepare_mxfp4_linear_mfma_weight,
+    warm_gluon_mm_a16w16_decode,
+    warm_gluon_mm_a16w16_pipelined,
+    warm_gluon_mm_a16w16_skinny,
 )
-from tokenspeed_kernel.ops.gemm.native import torch_decode_gemv  # noqa: E402
+from tokenspeed_kernel.ops.gemm.native import (  # noqa: E402
+    mv_fp8_weight_signature,
+    torch_decode_gemv,
+)
 from tokenspeed_kernel.ops.gemm.triton import (  # noqa: E402
     MXFP4_LINEAR_LINEAR_LAYOUT,
     MXFP4_LINEAR_SIGNATURE,
@@ -3941,6 +4834,7 @@ class _FP32RouterGEMVPlan:
     hidden_size: int
     output_size: int
     dtype: torch.dtype
+    batch_invariant: bool
 
 
 def fp32_router_gemv_plan(
@@ -3985,6 +4879,7 @@ def fp32_router_gemv_plan(
         hidden_size=hidden_size,
         output_size=output_size,
         dtype=dtype,
+        batch_invariant=batch_invariant,
     )
 
 
@@ -4047,7 +4942,7 @@ def fp32_router_gemv_execute(
         or not x.is_contiguous()
     ):
         raise ValueError(
-            "router input must be contiguous FP32 " f"[rows, {typed_plan.hidden_size}]"
+            f"router input must be contiguous FP32 [rows, {typed_plan.hidden_size}]"
         )
     return typed_plan.kernel(
         x,
@@ -4056,3 +4951,136 @@ def fp32_router_gemv_execute(
         counters,
         enable_pdl,
     )
+
+
+def _select_fp32_router_gemv_with_mm(
+    plan: _FP32RouterGEMVPlan,
+    x: torch.Tensor,
+    mm_a: torch.Tensor,
+    mm_b: torch.Tensor,
+) -> SelectedKernel | None:
+    """Select the launch that runs the router next to a decode GEMM, or None."""
+    if (
+        plan.batch_invariant
+        or x.ndim != 2
+        or x.shape[1] != plan.hidden_size
+        or x.dtype != plan.dtype
+        or not x.is_contiguous()
+        or not x.is_cuda
+        or mm_a.ndim != 2
+        or mm_b.ndim != 2
+        or mm_a.shape != (x.shape[0], mm_b.shape[1])
+        or not mm_a.is_contiguous()
+        or not mm_b.is_contiguous()
+        or mm_a.device != x.device
+        or mm_b.device != x.device
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    rows, (mm_n, mm_k) = x.shape[0], mm_b.shape
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "prepared_fp32_router_gemv_with_mm",
+            dense_format_signature(
+                ("x", "weight", "mm_a", "mm_b"),
+                (x.dtype, plan.dtype, mm_a.dtype, mm_b.dtype),
+            ),
+            traits={
+                "m": rows,
+                "n": mm_n,
+                "k": mm_k,
+                "router_n": plan.output_size,
+                "router_k": plan.hidden_size,
+            },
+        )
+    except NoKernelFoundError:
+        return None
+    registry = KernelRegistry.get()
+    spec = registry.get_by_name(kernel.name)
+    # The launch reads the plan's prepared weight and writes the bits mm would
+    # write, so it only stands in where both match.
+    if (
+        spec is None
+        or spec.weight_preprocessor is not plan.weight_preprocessor
+        or not _use_mv(mm_a, mm_b, None)
+        or _select_mv(
+            rows,
+            mm_n,
+            mm_k,
+            True,
+            mm_a.dtype,
+            mm_b.dtype,
+            False,
+            # No destination here: the selection is only compared.
+            *_mv_alignment(mm_a, mm_b, None),
+        )
+        is not registry.get_impl("gluon_mm_a16w16_decode_gfx950")
+    ):
+        return None
+    return kernel
+
+
+def fp32_router_gemv_with_mm_supported(
+    plan: object,
+    x: torch.Tensor,
+    mm_a: torch.Tensor,
+    mm_b: torch.Tensor,
+) -> bool:
+    """Return whether :func:`fp32_router_gemv_execute_with_mm` serves these operands.
+
+    Args:
+        plan: Opaque router GEMV plan.
+        x: FP32 router rows.
+        mm_a: ``[rows, K]`` activations of the independent GEMM.
+        mm_b: ``[N, K]`` weight of the independent GEMM.
+
+    Returns:
+        ``True`` when one launch can run the router and ``mm(mm_a, mm_b)``.
+    """
+    return (
+        _select_fp32_router_gemv_with_mm(
+            _require_fp32_router_gemv_plan(plan), x, mm_a, mm_b
+        )
+        is not None
+    )
+
+
+def fp32_router_gemv_execute_with_mm(
+    plan: object,
+    x: torch.Tensor,
+    prepared_weight: torch.Tensor,
+    multiplier: float,
+    mm_a: torch.Tensor,
+    mm_b: torch.Tensor,
+    mm_out: torch.Tensor,
+) -> torch.Tensor:
+    """Project router rows and compute an independent GEMM in one launch.
+
+    Where :func:`fp32_router_gemv_with_mm_supported` holds, the two share a
+    launch instead of paying a kernel boundary each. ``mm_out`` receives
+    ``mm(mm_a, mm_b)`` bit for bit; the router runs its split-K GEMM at every
+    supported row count, so its logits may differ from the plan's single-row
+    GEMV in the last bits.
+
+    Args:
+        plan: Opaque router GEMV plan.
+        x: Contiguous FP32 router rows.
+        prepared_weight: Result of :func:`fp32_router_gemv_process_weight`.
+        multiplier: Scale applied to the router logits.
+        mm_a: Contiguous ``[rows, K]`` BF16 activations.
+        mm_b: Contiguous ``[N, K]`` BF16 weight.
+        mm_out: ``[rows, N]`` BF16 destination.
+
+    Returns:
+        FP32 router logits in ``[rows, outputs]`` layout.
+    """
+    typed_plan = _require_fp32_router_gemv_plan(plan)
+    kernel = _select_fp32_router_gemv_with_mm(typed_plan, x, mm_a, mm_b)
+    if kernel is None:
+        raise ValueError(
+            "fp32_router_gemv_execute_with_mm needs supported operands "
+            "(see fp32_router_gemv_with_mm_supported), got router rows "
+            f"{tuple(x.shape)} and a {tuple(mm_b.shape)} GEMM"
+        )
+    return kernel(x, prepared_weight, multiplier, mm_a, mm_b, mm_out)

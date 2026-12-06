@@ -30,13 +30,14 @@ indexer projections and consumes the resulting generic DSA metadata.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
+from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
 from tokenspeed_kernel.ops.residual import mhc_post, mhc_pre
 from tokenspeed_kernel.ops.transform import hadamard_transform
 from tokenspeed_kernel.platform import pdl_enabled
@@ -76,6 +77,9 @@ from tokenspeed.runtime.layers.moe.block import MoEBlock, MoEBlockFusion
 from tokenspeed.runtime.layers.moe.topk import TopK
 from tokenspeed.runtime.layers.moe.utils import RoutingMethodType
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.model_loader.weight_utils import (
@@ -105,6 +109,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalDataItem,
 )
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
 # ===----------------------------------------------------------------------=== #
 # Multimodal vision path
@@ -887,6 +892,8 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         # Every rank selects every prefill row (validated configuration).
         self.prefill_topk_tp_split = False
         self.skip_indexer_topk = config.indexer_types[layer_id] == "shared"
+        # The mixin's host contract; GLM-5.3-Flash selects on the main stream.
+        self.decode_topk_fork = StreamFork(None)
         self.indexer = (
             None
             if self.skip_indexer_topk
@@ -1123,8 +1130,12 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         num_tokens: int,
         num_decode_tokens: int,
         topk: int,
+        query_rider: torch.Tensor | None = None,
+        rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
         del topk
+        if query_rider is not None or rider_ready is not None:
+            raise ValueError("GLM-5.3-Flash selects no owned decode top-k")
         writes_full_workspace = decode_start == 0 and num_decode_tokens == num_tokens
         topk_indices = self._get_decode_topk_workspace(
             num_tokens,
@@ -1181,6 +1192,10 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
             kv_seq_lens=selected.kv_seq_lens,
             max_seq_len=selected.max_seq_len,
             kv_workspace_slots=selected.kv_workspace_slots,
+            topk_slots=workspace_topk_to_global_slots(
+                workspace_indices=selected.workspace_indices,
+                kv_workspace_slots=selected.kv_workspace_slots,
+            ),
         )
 
 
@@ -1834,6 +1849,11 @@ class Glm53FlashForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         """Route vision weights and stream the normalized text weights."""
+        # Quark MXFP4 checkpoints name block-FP8 weight scales
+        # ``weight_scale``; the loaders below read ``weight_scale_inv``.
+        weights = preprocess_mxfp4_checkpoint_weights(
+            weights, self.quant_config, dequantize_mxfp4_module=lambda module: False
+        )
         vision_params = (
             dict(self.vision.named_parameters(remove_duplicate=False))
             if self.vision is not None

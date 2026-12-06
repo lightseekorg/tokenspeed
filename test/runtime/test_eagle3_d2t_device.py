@@ -2,10 +2,8 @@
 
 The draft vocabulary map is built as ``loaded_weight + torch.arange(n)``.
 ``torch.arange`` defaults to CPU, which matched every CPU-staging weight
-loader and so went unnoticed -- until a GPU-direct loader
-(``--load-format instanttensor``) started yielding ``loaded_weight`` already
-on the device, making the addition raise "Expected all tensors to be on the
-same device".
+loader. A GPU-direct loader yields ``loaded_weight`` already on the device,
+making a CPU arange raise "Expected all tensors to be on the same device".
 """
 
 import os

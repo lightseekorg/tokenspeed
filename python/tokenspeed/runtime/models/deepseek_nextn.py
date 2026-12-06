@@ -26,6 +26,7 @@ import logging
 from collections.abc import Iterable
 
 import torch
+from tokenspeed_kernel.ops.layernorm import nextn_input_rmsnorm
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -35,7 +36,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.layers.layernorm import RMSNorm
-from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.linear import ReplicatedLinear, RowParallelLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
@@ -55,6 +56,20 @@ from tokenspeed.runtime.models.deepseek_v3 import (
 )
 
 logger = logging.getLogger(__name__)
+
+# NextN-only weights that live on the draft model, not its decoder layer.
+_NEXTN_SPEC_WEIGHT_NAMES = (
+    "shared_head.norm",
+    "eh_proj",
+    "enorm",
+    "hnorm",
+)
+
+_STACKED_PARAMS_MAPPING = (
+    # (param_name, shard_name, shard_id)
+    ("gate_up_proj", "gate_proj", 0),
+    ("gate_up_proj", "up_proj", 1),
+)
 
 
 class DeepseekV3DraftDecoderLayer(DeepseekV3DecoderLayer):
@@ -81,6 +96,13 @@ class DeepseekV3DraftDecoderLayer(DeepseekV3DecoderLayer):
 
 
 class DeepseekModelNextN(nn.Module):
+    # The draft's decoder layer; a backbone variant swaps in its own.
+    decoder_cls: type[nn.Module] = DeepseekV3DraftDecoderLayer
+    # Whether the draft layer's modules are named after its checkpoint layer
+    # (``model.layers.<num_hidden_layers>``), so per-module quantization
+    # entries resolve for it, or keep unprefixed names.
+    decoder_named_after_checkpoint_layer: bool = False
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -90,26 +112,46 @@ class DeepseekModelNextN(nn.Module):
         super().__init__()
         self.mapping = mapping
 
+        # The draft aliases the target's embedding table (set_embed_and_head),
+        # which the DeepSeek-layout targets keep whole on every rank, so the
+        # lookup is unsharded too: a vocab-sharded module would index that
+        # table by shard-local ids, and would need an all-reduce.
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
         )
 
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        self.eh_proj = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+        # Row-parallel over the attention TP group: each rank reads its
+        # 1 / tp_size of the [hidden, 2 * hidden] BF16 weight and builds only
+        # the input columns it multiplies (eh_proj_input); the all-reduce
+        # returns the whole projection, replicated as the decoder's rows are.
+        self.eh_proj = RowParallelLinear(
+            2 * config.hidden_size,
+            config.hidden_size,
+            bias=False,
+            input_is_parallel=True,
+            reduce_results=True,
+            quant_config=None,
+            tp_rank=self.mapping.attn.tp_rank,
+            tp_size=self.mapping.attn.tp_size,
+            tp_group=self.mapping.attn.tp_group,
+        )
 
         self.alt_stream = torch.cuda.Stream()
-        self.decoder = DeepseekV3DraftDecoderLayer(
+        self.decoder = self.decoder_cls(
             config,
             0,
             mapping=self.mapping,
             quant_config=quant_config,
             is_nextn=True,
+            prefix=(
+                f"model.layers.{config.num_hidden_layers}"
+                if self.decoder_named_after_checkpoint_layer
+                else ""
+            ),
             alt_stream=self.alt_stream,
         )
 
@@ -127,20 +169,15 @@ class DeepseekModelNextN(nn.Module):
             # A DP idle forward carries no rows and exists only so this
             # rank joins the decoder's MoE collectives; there is no target
             # hidden state to fuse, so feed eh_proj an empty row block.
-            fused = self.eh_proj.weight.new_zeros((0, self.eh_proj.in_features))
+            fused = self.eh_proj.weight.new_zeros(
+                (0, self.eh_proj.input_size_per_partition)
+            )
         else:
             if captured_hidden_states is None:
                 raise ValueError("DeepSeek NextN requires captured_hidden_states.")
-            hidden_states = self.embed_tokens(input_ids)
-            fused = torch.cat(
-                (
-                    self.enorm(hidden_states),
-                    self.hnorm(captured_hidden_states),
-                ),
-                dim=-1,
-            )
+            fused = self.eh_proj_input(input_ids, None, captured_hidden_states)
 
-        hidden_states = self.eh_proj(fused)
+        hidden_states, _ = self.eh_proj(fused)
 
         residual = None
         hidden_states, residual = self.decoder(
@@ -156,132 +193,86 @@ class DeepseekModelNextN(nn.Module):
             )
         return hidden_states, None
 
-
-class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
-
-    def __init__(
+    def eh_proj_input(
         self,
-        config: PretrainedConfig,
-        mapping: Mapping,
-        quant_config: QuantizationConfig | None = None,
-    ) -> None:
-        nn.Module.__init__(self)
-        self.config = config
-        self.mapping = mapping
-        # ``q_a_proj`` / ``kv_a_proj_with_mqa`` checkpoint tensors waiting for
-        # their partner before the fused projection is written. Kept on the
-        # instance because a live update streams the checkpoint in chunks and
-        # the pair may straddle a ``load_weights`` call.
-        self._pending_a_proj: dict[str, torch.Tensor] = {}
-
-        # FP4 quantization is not used for the NextN draft model.
-        # The NVIDIA FP4 checkpoint stores NextN MoE weights in BF16,
-        # so the draft model runs entirely in BF16.
-        if quant_config is not None and quant_config.get_name() == "nvfp4":
-            logger.warning(
-                "Overriding DeepseekV3ForCausalLMNextN quant config: "
-                "FP4 quantization not used for NextN draft model."
-            )
-            quant_config = None
-
-        self.quant_config = quant_config
-
-        self.model = DeepseekModelNextN(
-            config, mapping=self.mapping, quant_config=quant_config
-        )
-
-        # The draft shares the target's LM-head layout (mapping.lm_head):
-        # replicated under attention DP unless --lm-head-tp-size shards it.
-        if self.mapping.attn.has_dp and not self.mapping.lm_head.has_tp:
-            self.lm_head = ReplicatedLinear(
-                config.hidden_size,
-                config.vocab_size,
-                bias=False,
-            )
-        else:
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-                tp_rank=self.mapping.lm_head.tp_rank,
-                tp_size=self.mapping.lm_head.tp_size,
-                tp_group=self.mapping.lm_head.tp_group,
-            )
-        self.logits_processor = LogitsProcessor(
-            config,
-            skip_all_gather=self.mapping.attn.has_dp,
-            do_argmax=True,
-            tp_rank=self.mapping.lm_head.tp_rank,
-            tp_size=self.mapping.lm_head.tp_size,
-            tp_group=self.mapping.lm_head.tp_group,
-            dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
-        )
-
-    @torch.no_grad()
-    def forward(
-        self,
-        ctx: ForwardContext,
         input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        captured_hidden_states: torch.Tensor | None = None,
+        positions: torch.Tensor | None,
+        captured_hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
-            hidden_states, _ = self.model(
-                input_ids,
-                positions,
-                ctx,
-                captured_hidden_states=captured_hidden_states,
-            )
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, logits_metadata
+        """This rank's input columns of ``eh_proj``.
+
+        The whole input is ``[enorm(embed(input_ids)) | hnorm(hidden)]``, the
+        embedding zeroed at position 0 when ``positions`` is given; one launch
+        gathers, normalizes and keeps the window the rank's weight shard
+        multiplies, bit-identical to the separate lookup, norms and
+        concatenation.
+        """
+        width = self.eh_proj.input_size_per_partition
+        return nextn_input_rmsnorm(
+            self.embed_tokens.weight,
+            input_ids,
+            positions,
+            captured_hidden_states,
+            self.enorm.weight,
+            self.hnorm.weight,
+            self.enorm.variance_epsilon,
+            column_start=self.eh_proj.tp_rank * width,
+            width=width,
         )
 
-    def get_hot_token_id(self):
-        # MTP drafts every vocab token; the hot-token-id mechanism is an
-        # EAGLE3-only optimization (see deepseek_v3.py:2063, llama_eagle3.py).
-        return None
 
-    def checkpoint_weight_name_filter(self, name: str) -> bool:
-        """Shard preselection for ``load_weights`` (see DefaultModelLoader).
+class DeepseekNextNWeights:
+    """Loads a DeepSeek-layout NextN layer into a single-layer draft."""
 
-        Accepts a superset of the checkpoint names ``load_weights`` consumes:
-        the NextN layer(s) stored at/after ``num_hidden_layers``, or the
-        whole checkpoint when it is a standalone draft.
-        """
-        num_nextn_layers = getattr(self.config, "num_nextn_predict_layers", None)
-        if num_nextn_layers == self.config.num_hidden_layers:
-            # Standalone draft checkpoint: every shard holds draft weights.
-            return True
+    def _nextn_layer_prefix(self, name: str) -> str | None:
+        if not hasattr(self.config, "num_nextn_predict_layers"):
+            raise ValueError("num_nextn_predict_layers is not in the config")
+        if self.config.num_nextn_predict_layers != 1:
+            raise ValueError("Only 1 nextn layer is supported")
+
+        if self.config.num_nextn_predict_layers == self.config.num_hidden_layers:
+            prefix = "model.layers.0"
+            return prefix if name.startswith(prefix) else None
+
         if not name.startswith("model.layers."):
-            return False
-        name_list = name.split(".")
-        if len(name_list) < 3:
-            return False
+            return None
+        name_parts = name.split(".")
+        if len(name_parts) < 3:
+            return None
         try:
-            return int(name_list[2]) >= self.config.num_hidden_layers
+            layer_id = int(name_parts[2])
         except ValueError:
-            return False
+            return None
+        if layer_id < self.config.num_hidden_layers:
+            return None
+        return f"model.layers.{layer_id}"
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+    def _map_checkpoint_name(self, raw_name: str) -> str | None:
+        nextn_layer_prefix = self._nextn_layer_prefix(raw_name)
+        if nextn_layer_prefix is None:
+            return None
+        # Use shared head and embed weights from target model
+        if "shared_head.head" in raw_name or "embed_tokens" in raw_name:
+            return None
+        if "rotary_emb.inv_freq" in raw_name:
+            return None
 
+        if any(weight_name in raw_name for weight_name in _NEXTN_SPEC_WEIGHT_NAMES):
+            return raw_name.replace(nextn_layer_prefix, "model")
+        return raw_name.replace(nextn_layer_prefix, "model.decoder")
+
+    def _nextn_param(
+        self, params_dict: dict[str, nn.Parameter], name: str
+    ) -> nn.Parameter | None:
+        """The parameter a plain checkpoint tensor loads into; None skips it."""
+        return params_dict[name]
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         # Fuse q_a_proj and kv_a_proj_with_mqa along output dimension when q_lora_rank is not None
         fuse_qkv_a_proj = hasattr(self.config, "q_lora_rank") and (
             self.config.q_lora_rank is not None
         )
         cached_a_proj = self._pending_a_proj
-
-        nextn_spec_weight_names = [
-            "shared_head.norm",
-            "eh_proj",
-            "enorm",
-            "hnorm",
-        ]
 
         params_dict = dict(self.named_parameters())
         # MoE expert weights, scales, and activation scales are handled
@@ -297,45 +288,11 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
             ep_rank=self.mapping.moe.ep_rank,
             ep_size=self.mapping.moe.ep_size,
         )
-        for name, loaded_weight in weights:
-            if hasattr(self.config, "num_nextn_predict_layers"):
-                num_nextn_layers = self.config.num_nextn_predict_layers
-                if num_nextn_layers != 1:
-                    raise ValueError("Only 1 nextn layer is supported")
-                nextn_layer_prefix = "model.layers.0"
-                if num_nextn_layers != self.config.num_hidden_layers:
-                    if name.startswith("model.layers"):
-                        name_list = name.split(".")
-                        if (
-                            len(name_list) >= 3
-                            and int(name_list[2]) >= self.config.num_hidden_layers
-                        ):
-                            nextn_layer_prefix = "model.layers." + str(name_list[2])
-                        else:
-                            continue
-                if not name.startswith(nextn_layer_prefix):
-                    continue
-            else:
-                raise ValueError("num_nextn_predict_layers is not in the config")
-
-            # Use shared head and embed weights from target model
-            if "shared_head.head" in name or "embed_tokens" in name:
+        for raw_name, loaded_weight in weights:
+            name = self._map_checkpoint_name(raw_name)
+            if name is None:
                 continue
-
-            is_decoder = True
-            # For nextn specific weights
-            for weight_name in nextn_spec_weight_names:
-                if weight_name in name:
-                    name = name.replace(nextn_layer_prefix, "model")
-                    is_decoder = False
-                    break
-            # For decoder layer weights
-            if is_decoder:
-                name = name.replace(nextn_layer_prefix, "model.decoder")
-
-            if "rotary_emb.inv_freq" in name:
-                continue
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 # Skip non-stacked layers and experts (experts handled below).
                 if weight_name not in name:
                     continue
@@ -412,7 +369,9 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
                     # belong to other ranks.
                     if ".mlp.experts." in name:
                         continue
-                    param = params_dict[name]
+                    param = self._nextn_param(params_dict, name)
+                    if param is None:
+                        continue
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
                     )
@@ -443,6 +402,115 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
                 "the partner tensor the fused q/kv a-projection needs"
             )
         super().end_weight_update()
+
+
+class DeepseekV3ForCausalLMNextN(DeepseekNextNWeights, DeepseekV3ForCausalLM):
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        mapping: Mapping,
+        quant_config: QuantizationConfig | None = None,
+    ) -> None:
+        nn.Module.__init__(self)
+        self.config = config
+        self.mapping = mapping
+        # ``q_a_proj`` / ``kv_a_proj_with_mqa`` checkpoint tensors waiting for
+        # their partner before the fused projection is written. Kept on the
+        # instance because a live update streams the checkpoint in chunks and
+        # the pair may straddle a ``load_weights`` call.
+        self._pending_a_proj: dict[str, torch.Tensor] = {}
+
+        # FP4 quantization is not used for the NextN draft model.
+        # The NVIDIA FP4 checkpoint stores NextN MoE weights in BF16,
+        # so the draft model runs entirely in BF16.
+        if quant_config is not None and quant_config.get_name() == "nvfp4":
+            logger.warning(
+                "Overriding DeepseekV3ForCausalLMNextN quant config: "
+                "FP4 quantization not used for NextN draft model."
+            )
+            quant_config = None
+
+        self.quant_config = quant_config
+
+        self.model = DeepseekModelNextN(
+            config, mapping=self.mapping, quant_config=quant_config
+        )
+
+        # The draft shares the target's LM-head layout (mapping.lm_head):
+        # replicated under attention DP unless --lm-head-tp-size shards it.
+        if self.mapping.attn.has_dp and not self.mapping.lm_head.has_tp:
+            self.lm_head = ReplicatedLinear(
+                config.hidden_size,
+                config.vocab_size,
+                bias=False,
+            )
+        else:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                tp_rank=self.mapping.lm_head.tp_rank,
+                tp_size=self.mapping.lm_head.tp_size,
+                tp_group=self.mapping.lm_head.tp_group,
+            )
+        self.logits_processor = LogitsProcessor(
+            config,
+            skip_all_gather=self.mapping.attn.has_dp,
+            do_argmax=True,
+            tp_rank=self.mapping.lm_head.tp_rank,
+            tp_size=self.mapping.lm_head.tp_size,
+            tp_group=self.mapping.lm_head.tp_group,
+            attn_tp_size=self.mapping.attn.tp_size,
+            dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
+        )
+
+    @torch.no_grad()
+    def forward(
+        self,
+        ctx: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        captured_hidden_states: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
+            hidden_states, _ = self.model(
+                input_ids,
+                positions,
+                ctx,
+                captured_hidden_states=captured_hidden_states,
+            )
+            # Keep the narrowed draft row counts active through the head exchange.
+            logits_metadata = LogitsMetadata.from_forward_context(ctx)
+            return self.logits_processor(
+                input_ids, hidden_states, self.lm_head, logits_metadata
+            )
+
+    def get_hot_token_id(self):
+        # MTP drafts every vocab token; the hot-token-id mechanism is an
+        # EAGLE3-only optimization (see deepseek_v3.py:2063, llama_eagle3.py).
+        return None
+
+    def checkpoint_weight_name_filter(self, name: str) -> bool:
+        """Shard preselection for ``load_weights`` (see DefaultModelLoader).
+
+        Accepts a superset of the checkpoint names ``load_weights`` consumes:
+        the NextN layer(s) stored at/after ``num_hidden_layers``, or the
+        whole checkpoint when it is a standalone draft.
+        """
+        num_nextn_layers = getattr(self.config, "num_nextn_predict_layers", None)
+        if num_nextn_layers == self.config.num_hidden_layers:
+            # Standalone draft checkpoint: every shard holds draft weights.
+            return True
+        if not name.startswith("model.layers."):
+            return False
+        name_list = name.split(".")
+        if len(name_list) < 3:
+            return False
+        try:
+            return int(name_list[2]) >= self.config.num_hidden_layers
+        except ValueError:
+            return False
 
     def post_load_weights(self):
         absorb_mla_kv_b_proj(self.model.decoder.self_attn)

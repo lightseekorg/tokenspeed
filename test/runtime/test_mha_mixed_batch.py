@@ -27,6 +27,8 @@ Registered kernel numerics and graph execution require separate GPU tests.
 
 import os
 import sys
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -39,13 +41,12 @@ from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.attention.backends.paged import mha
-from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry import (
-    CacheGroupGeometry,
-)
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -71,6 +72,7 @@ def _backend(
         kv_cache_quant_method="none",
         context_len=1024,
         max_bs=16,
+        max_resident_requests=16,
         speculative_num_draft_tokens=width,
         is_draft=is_draft,
         draft_block_decode=block_decode,
@@ -177,24 +179,24 @@ def test_router_refreshes_both_real_leaves_and_padded_writes_across_mixed_rounds
         gid: _backend(width=width, page_size=size) for gid, size in groups.items()
     }
     router = CacheGroupRouter(
-        None,
+        lambda gid, grain: leaves[gid],
         is_draft=False,
         spec_num_tokens=width,
         device="cpu",
         consumed_group_ids=None,
     )
-    router.bind(
-        CacheGroupGeometry(
-            granularities={gid: 16 for gid in groups},
-            attn_kinds={
-                "full_attention": "full_history",
-                "sliding_attention": "sliding",
-            },
-            full_history_group_id="full_attention",
-            row_geometry={gid: (16, 1) for gid in groups},
-            windows={"full_attention": None, "sliding_attention": 512},
-        ),
-        leaves,
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (
+                CacheGroupSpec(
+                    "full_attention", "full_history", 16, 1, replayable=False
+                ),
+                CacheGroupSpec(
+                    "sliding_attention", "sliding_window", 16, 1, 512, replayable=False
+                ),
+            ),
+            device="cpu",
+        )
     )
     bucket = 64
     router.init_cuda_graph_state(4, max_extend_tokens=bucket)
@@ -338,12 +340,13 @@ def _stop_before_weights(*args, **kwargs):
 def _block_runtime():
     """Real metadata owners; omit only GPU execution and learned weights."""
     groups = ("full_attention", "sliding_attention", "draft_attention")
-    geometry = CacheGroupGeometry(
-        granularities=dict.fromkeys(groups, 16),
-        attn_kinds=dict(zip(groups, ("full_history", "sliding", "sliding"))),
-        full_history_group_id=groups[0],
-        row_geometry=dict.fromkeys(groups, (16, 1)),
-        windows=dict(zip(groups, (None, 512, 4096))),
+    pool = make_mha_pool_for_groups(
+        (
+            CacheGroupSpec(groups[0], "full_history", 16, 1, replayable=False),
+            CacheGroupSpec(groups[1], "sliding_window", 16, 1, 512, replayable=False),
+            CacheGroupSpec(groups[2], "sliding_window", 16, 1, 4096, replayable=False),
+        ),
+        device="cpu",
     )
     leaves = {
         gid: _backend(
@@ -357,13 +360,13 @@ def _block_runtime():
     routers = []
     for is_draft, selected in ((False, groups[:2]), (True, groups[2:])):
         router = CacheGroupRouter(
-            None,
+            lambda gid, grain: leaves[gid],
             is_draft=is_draft,
             spec_num_tokens=16,
             device="cpu",
             consumed_group_ids=selected,
         )
-        router.bind(geometry, {gid: leaves[gid] for gid in selected})
+        router.set_cache_pool(pool)
         router.init_cuda_graph_state(4, max_extend_tokens=64)
         routers.append(router)
     layers = {}
@@ -388,6 +391,9 @@ def _block_runtime():
     drafter.input_buffers = InputBuffers(4, 64, 16, device="cpu")
     drafter.runtime_states = RuntimeStates(16, 32, 32, 16, device="cpu")
     drafter.draft_seq_lens_buf = torch.zeros(4, dtype=torch.int32)
+    drafter.context_starts_buf = torch.zeros(4, dtype=torch.int64)
+    drafter.context_locs_buf = torch.zeros(4 * 16, dtype=torch.int64)
+    drafter.draft_block_end_lens_buf = torch.zeros(4, dtype=torch.int32)
     drafter.block_ids_buf = torch.ones((4, 16), dtype=torch.int32)
     drafter.block_positions_buf = torch.zeros((4, 16), dtype=torch.int64)
     drafter.block_offsets = torch.arange(16, dtype=torch.int64).unsqueeze(0)
@@ -396,7 +402,13 @@ def _block_runtime():
     drafter.token_to_kv_pool = None  # No model/cache-storage operation is reached.
     drafter.round_block_tables = None
     drafter.embed_tokens = _stop_before_weights
+    # wire_target's choice for a one-rank layout: the lookup is the input.
+    drafter._first_layer_input = "full"
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
+    runner.dp_local_graph = False
     runner.attn_backend, runner.draft_attn_backend = routers
     runner.drafter = drafter
     runner.max_tokens_per_req = 16
@@ -568,8 +580,10 @@ def test_block_draft_mixed_to_decode_refreshes_all_owners_and_reordered_slots(
         if for_graph_replay:
             # Select the in-graph metadata branch without constructing a GPU
             # stream or graph. The outer CPU test runner denies initialization.
-            capture.setattr(torch.cuda, "is_available", lambda: True)
-            capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            capture.setattr(
+                "tokenspeed.runtime.execution.drafter.dflash.is_current_stream_capturing",
+                lambda device: True,
+            )
         drafter._update_draft_prefix_lengths(decode_ctx, next_accepts)
         assert (
             drafter.draft_seq_lens_buf[:block_bs].tolist() == block_prefixes[:block_bs]
@@ -666,17 +680,45 @@ def _cached_attention_cpu(
     return torch.stack(outputs).to(q.dtype)
 
 
+def _decode_attention_cpu(
+    q,
+    k_cache,
+    v_cache,
+    page_table,
+    cache_seqlens,
+    *,
+    window_left,
+    block_draft,
+    **kwargs
+):
+    """CPU stand-in for single-token decode attention, using its public ABI."""
+    assert not block_draft and kwargs["max_seqlen_q"] == 1
+    return _cached_attention_cpu(
+        q=q,
+        cu_seqlens_q=torch.arange(q.shape[0] + 1),
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        window_left=window_left,
+    )
+
+
 @pytest.mark.parametrize("window", [-1, 2])
 @pytest.mark.parametrize("width", [1, 16])
 @pytest.mark.parametrize("heads", [(12, 2, 1), (48, 8, 8)])
+# A plan may send a mixed batch's single-token decode rows to decode attention.
+@pytest.mark.parametrize("mixed_decode", [False, True])
 def test_mixed_forward_keeps_decode_history_and_drops_only_padding(
-    monkeypatch, window, width, heads
+    monkeypatch, window, width, heads, mixed_decode
 ):
     backend = _backend(width=width, heads=heads)
     # Some registry solutions can prefer fresh-prefill without cache. Mixed
     # decode rows must still consume their history even when prefills are fresh.
-    monkeypatch.setattr(backend, "plan", lambda **kwargs: {"extend_mode": "postwrite"})
+    plan = {"extend_mode": "postwrite", "mixed_decode": mixed_decode}
+    monkeypatch.setattr(backend, "plan", lambda **kwargs: plan)
     monkeypatch.setattr(mha, "mha_extend_with_kvcache", _cached_attention_cpu)
+    monkeypatch.setattr(mha, "mha_decode_with_kvcache", _decode_attention_cpu)
     layer = PagedAttention(
         backend.tp_q_head_num,
         128,
@@ -806,9 +848,11 @@ def test_cached_extend_bounds_keys_by_the_longest_request(monkeypatch, mode):
     torch.testing.assert_close(output, torch.cat(expected).flatten(1), rtol=0, atol=0)
 
 
-def _cached_decode_cpu(*, q, **kwargs):
+def _cached_decode_cpu(*, q, uniform_row_groups, **kwargs):
     # Block drafting expands each request to sixteen one-query metadata rows,
-    # all seeing the same complete block (non-causal within the block).
+    # all seeing the same complete block (non-causal within the block), and
+    # tells the decode op that each request's sixteen rows share their row.
+    assert uniform_row_groups == 16
     return _cached_attention_cpu(
         q=q, cu_seqlens_q=torch.arange(q.shape[0] + 1), **kwargs
     )
@@ -875,6 +919,118 @@ def test_block_decode_after_mixed_excludes_poison_beyond_accepted_history_and_bl
     torch.testing.assert_close(
         output, expected[:, None, None, None].expand_as(output), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("for_graph_replay", [False, True])
+def test_a_block_drafter_writes_context_before_publishing_its_block(
+    monkeypatch, for_graph_replay
+):
+    """Context KV uses the draft's pages before its proposal window is published."""
+    runner, drafter, leaves, layers = _block_runtime()
+    buffers = drafter.input_buffers
+    slots = torch.tensor([7, 2, 9], dtype=torch.int64)
+    buffers.req_pool_indices_buf[:3].copy_(slots)
+    written = {}
+
+    def capture(self, hidden, positions, cache_locs, decode_only=False):
+        written["locs"] = cache_locs.tolist()
+
+    monkeypatch.setattr(DFlash2, "_write_native_cache", capture)
+    ctx = ForwardContext(
+        attn_backend=runner.attn_backend,
+        token_to_kv_pool=None,
+        bs=3,
+        num_extends=0,
+        input_num_tokens=3 * 16,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 3, 16),
+    )
+    # Only the ROW count is checked on this path; the width is free.
+    hidden = torch.zeros(3 * 16, 8)
+    for generation in (1, 2):
+        lengths = torch.tensor([19, 48, 80], dtype=torch.int32) + 16 * (generation - 1)
+        starts = (lengths - 16).tolist()
+        tables = _round_tables(leaves, slots.tolist(), generation)
+        buffers.positions_buf[: 3 * 16].copy_(
+            torch.cat([torch.arange(start, start + 16) for start in starts])
+        )
+        # Each target round restores context locations after the prior draft
+        # published its proposal window, including when replaying a graph.
+        runner._prepare_decode_metadata(
+            3,
+            3,
+            slots,
+            lengths,
+            forward_mode=ForwardMode.DECODE,
+            use_graph=for_graph_replay,
+            settle=lambda: None,
+            block_tables=tables,
+        )
+        drafter._update_native_cache_from_target(
+            ctx,
+            SimpleNamespace(hidden_states=hidden),
+            torch.ones(3, dtype=torch.int32),
+        )
+        assert written["locs"] == _expected_locations(
+            tables["draft_attention"], starts, 16
+        )
+
+        # Only after writing context does the draft switch to proposal rows.
+        runner.draft_attn_backend.publish_draft_step_locations(
+            cache_start=lengths.to(torch.int64), num_tokens=16
+        )
+        assert runner.draft_attn_backend.decode_window_locations().tolist() == (
+            _expected_locations(tables["draft_attention"], lengths.tolist(), 16)
+        )
+
+
+def test_an_unsharded_draft_is_not_handed_the_targets_query_shard(monkeypatch):
+    """A target may compute a query-context shard while its draft does not.
+
+    A draft that plans its own attention family is configured unsharded
+    (``model_wide_kwargs``'s draft_unsharded) because it is handed the rows
+    the target computed and runs its forward over them whole. Passing the
+    target's plan on would claim a sharding the draft never sees, and an MHA
+    leaf refuses one outright (``reject_query_shard``).
+    """
+    runner, drafter, leaves, layers = _block_runtime()
+    assert not runner.draft_attn_backend.query_sharded
+
+    # Record the plan each side's extend init received; the decode refresh
+    # that follows on the draft side takes no plan at all.
+    seen = []
+
+    def record(self, *args, **kwargs):
+        seen.append(kwargs.get("query_shard", "absent"))
+
+    monkeypatch.setattr(CacheGroupRouter, "init_forward_metadata", record)
+    monkeypatch.setattr(
+        CacheGroupRouter, "refresh_decode_metadata", lambda *a, **k: None
+    )
+
+    slots = torch.tensor([7, 2, 9], dtype=torch.int64)
+    lengths = torch.tensor([19, 48, 80], dtype=torch.int32)
+    query, prefix = torch.tensor([3]), torch.tensor([16])
+    runner._init_forward_metadata(
+        3,
+        1,
+        slots,
+        lengths,
+        ForwardMode.MIXED,
+        block_tables=_round_tables(leaves, slots.tolist(), 1),
+        extend_seq_lens=query,
+        extend_seq_lens_cpu=query,
+        extend_prefix_lens=prefix,
+        extend_prefix_lens_cpu=prefix,
+        extend_replay_lens_cpu=torch.zeros_like(prefix),
+        extend_prompt_lens_cpu=query + prefix,
+        extend_with_prefix=True,
+        query_shard="target-plan",
+        block_tables_cpu={},
+    )
+
+    # Two extend inits: the target's with the plan, the draft's without.
+    assert seen == ["target-plan", None]
 
 
 if __name__ == "__main__":

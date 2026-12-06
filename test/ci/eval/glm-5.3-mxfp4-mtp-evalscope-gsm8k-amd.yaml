@@ -1,0 +1,60 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-glm-5.3-mxfp4-mtp-gsm8k-amd
+type: eval
+workflow_stage: model-test
+# Not on pull requests: a run holds a 4-GPU MI35x runner for about 12 minutes.
+triggers:
+  - post-submit
+  - manual
+runner:
+  labels:
+    - amd-mi35x-4gpu-test
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps_rocm.sh
+server:
+  command: >-
+    ts serve
+    --model amd/GLM-5.3-Quark-MXFP4-AttnFP8
+    --trust-remote-code
+    --quantization mxfp4
+    --attn-tp-size 4
+    --ep-size 1
+    --kv-cache-dtype fp8
+    --max-model-len 65536
+    --max-num-seqs 32
+    --max-prefill-tokens 8192
+    --chunked-prefill-size 8192
+    --max-cudagraph-capture-size 32
+    --sampling-backend greedy
+    --disable-kvstore
+    --draft-model-path-use-base
+    --speculative-algorithm MTP
+    --speculative-num-steps 3
+    --speculative-eagle-topk 1
+    --speculative-num-draft-tokens 4
+    --host 127.0.0.1
+    --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 2400
+    interval: 10
+# GLM-5.3 cannot turn reasoning off; reasoning_effort low keeps answers short.
+eval:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.11.1'
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-perf/bin/evalscope eval
+    --model amd/GLM-5.3-Quark-MXFP4-AttnFP8
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets gsm8k
+    --dataset-hub huggingface
+    --dataset-args '{"gsm8k":{"dataset_id":"openai/gsm8k"}}'
+    --eval-batch-size 32
+    --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":4096,"extra_body":{"reasoning_effort":"low"}}'
+report:
+  github_step_summary: true
+score_threshold: 0.94

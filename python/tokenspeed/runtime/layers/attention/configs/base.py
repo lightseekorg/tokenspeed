@@ -42,22 +42,22 @@ import torch
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.spec_block_geometry import resolve_draft_query_width
 
 ComponentT = TypeVar("ComponentT", bound="AttnComponentSpec")
 
 
 def resolve_speculative_num_tokens(
-    server_args: ServerArgs, is_draft: bool = False
+    server_args: ServerArgs, is_draft: bool, *, sample_from_anchor: bool
 ) -> int:
     """Return the query width seen by this attention backend.
 
-    Target verification consumes the full candidate window. DSpark's draft
-    model samples from its anchor row, so seven draft queries produce the seven
-    proposals in an eight-token verify window.
+    Target verification consumes the full candidate window. Draft queries
+    follow the checkpoint's normalized anchor-sampling policy.
     """
     width = int(server_args.speculative_num_draft_tokens)
-    if is_draft and server_args.speculative_algorithm == "DSPARK":
-        return width - 1
+    if is_block_drafter(server_args.speculative_algorithm, is_draft):
+        return resolve_draft_query_width(width, sample_from_anchor)
     return width
 
 
@@ -120,6 +120,10 @@ def resolve_dtype(kv_cache_dtype_str: str) -> torch.dtype:
     elif kv_cache_dtype_str == "mxfp8":
         # fp8-e4m3 data; the UE8M0 scale sidecar lives in the pool's scale buffers (kv_cache_mxfp8)
         return torch.float8_e4m3fn
+    elif kv_cache_dtype_str == "nvfp4":
+        # Packed E2M1 pairs; the pool stores uint8 payloads of half the head
+        # dim plus one E4M3 scale byte per 16 channels (Qwen4-Exp QSA only).
+        return torch.float4_e2m1fn_x2
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype_str!r}")
 
@@ -141,7 +145,13 @@ class AttnComponentSpec:
 class SoftmaxAttnConfig(AttnComponentSpec):
     """Base of the softmax-attention families (MHA / MLA / DSA / MSA)."""
 
+    # Optional model-specific implementation of this paged attention family.
+    paged_backend_cls: type | None = None
     is_dsa: ClassVar[bool] = False
+    # Whether this family stores a latent KV page (MLA and its DSA variant) as
+    # opposed to K/V head rows (MHA, MSA). A draft of the latter kind plans an
+    # attention family of its own beside an MLA target.
+    is_latent_kv: ClassVar[bool] = False
 
     num_attention_heads: int
     num_kv_heads: int
@@ -200,6 +210,8 @@ class AttnConfig:
     # against this; user-facing limits stay on the logical context_len.
     context_len: int
     max_bs: int
+    # Real resident requests. Null row 0 and graph padding are additional rows.
+    max_resident_requests: int
     # True iff server_args.disaggregation_mode != "null"; cache recipes use
     # it to stamp transfer policies onto the cache group specs.
     pd_disaggregation_enabled: bool = False
@@ -219,14 +231,25 @@ class AttnConfig:
     kvp_size: int = 1
     kvp_rank: int = 0
     kvp_group: tuple[int, ...] = (0,)
-    # Query context parallelism: the extend rows this rank computes are a
-    # contiguous shard of the chunk; the group is the attention TP group.
+    # Query context parallelism: each rank computes early and late segments
+    # of every request; the group is the attention TP group.
     qcp_size: int = 1
     qcp_rank: int = 0
     qcp_group: tuple[int, ...] = (0,)
+    # The attention TP group: a long sparse prefill can hand each rank a row
+    # shard with every head of it (replicated KV only).
+    attn_tp_rank: int = 0
+    attn_tp_group: tuple[int, ...] = (0,)
     components: tuple[AttnComponentSpec, ...]
 
     def __post_init__(self):
+        from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+
+        if type(self.max_bs) is not int or self.max_bs <= 0:
+            raise ValueError("max_bs must be a positive integer")
+        RequestSlotLayout(self.max_resident_requests)
+        if self.max_resident_requests < self.max_bs:
+            raise ValueError("max_resident_requests must be at least max_bs")
         softmax_components = [
             c for c in self.components if isinstance(c, SoftmaxAttnConfig)
         ]
@@ -253,27 +276,53 @@ class AttnConfig:
                 raise ValueError(
                     "DSA query context parallelism requires KVP equal to QCP"
                 )
-            if torch.device(self.device).type != "cuda":
-                raise ValueError("GPU query context parallelism requires CUDA")
-            # The sharded KV write gathers the rotated latent and stores it
-            # with latent_store, which writes native (bf16) rows only.
+            device_type = torch.device(self.device).type
+            if device_type != "cuda" and not (is_v41 and device_type == "npu"):
+                raise ValueError("QCP requires CUDA, or Ascend NPU for V4.1")
+            # The sharded write gathers BF16 rotated latent rows, then
+            # latent_store writes native rows or packs group-32 MXFP8 rows.
+            native_bf16 = (
+                self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
+            )
+            packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
             if not is_v41 and (
-                self.kv_cache_dtype is not torch.bfloat16
-                or self.kv_cache_mxfp8
+                not (native_bf16 or packed_mxfp8)
                 or self.kv_cache_quant_method != "none"
             ):
                 raise ValueError(
-                    "query context parallelism requires a bf16 KV cache; got "
+                    "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
                     f"{self.kv_cache_dtype} (mxfp8={self.kv_cache_mxfp8}, quant "
                     f"method {self.kv_cache_quant_method!r})"
                 )
         if self.kvp_size > 1:
             softmax = softmax_components[0]
+            if self.is_draft and not softmax.is_latent_kv:
+                # A draft storing K/V head rows in the target's page-sharded
+                # full-history group puts head-partitioned K/V inside a sharded
+                # group, which PD refuses to transfer (ts-pd layout/route.rs).
+                # An MHA draft is configured without KVP instead
+                # (model_wide_kwargs). Refused here, at startup, not per
+                # request once traffic arrives.
+                raise ValueError(
+                    "--kv-parallel-size > 1 page-shards the cache group a "
+                    "block drafter shares with the target, but this draft "
+                    "stores K/V head rows, which PD cannot transfer from a "
+                    "page-sharded group; launch with --kv-parallel-size 1 "
+                    "(and --query-context-parallel-size 1), or use a draft "
+                    "that plans the target's own attention"
+                )
             if softmax.backend_name == "flashmla":
                 if torch.device(self.device).type != "cuda":
                     raise ValueError("FlashMLA DCP decode requires CUDA")
             elif softmax.backend_name == "tokenspeed_mla":
                 pass
+            elif softmax.backend_name in ("mla", "gluon") and not softmax.is_dsa:
+                # The leaf refuses a platform without a decode kernel that
+                # returns the LSE (MLABackend.configure_runtime).
+                if self.draft_block_decode and not self.draft_block_causal:
+                    raise ValueError(
+                        "MLA DCP decode does not support non-causal block drafts"
+                    )
             elif softmax.is_dsa and softmax.backend_name in (None, "dsa"):
                 device_type = torch.device(self.device).type
                 if device_type not in ("cuda", "npu"):
@@ -294,7 +343,7 @@ class AttnConfig:
             else:
                 raise ValueError(
                     "--kv-parallel-size > 1 (DCP decode) currently requires "
-                    "DSA, FlashMLA or CuTe MLA attention"
+                    "DSA, FlashMLA, CuTe MLA or MLA attention"
                 )
 
     def component(self, cls: type[ComponentT]) -> ComponentT | None:
@@ -322,13 +371,29 @@ def model_wide_kwargs(
     draft_block_decode: bool = False,
     draft_block_causal: bool = False,
     speculative_num_draft_tokens: int | None = None,
+    shards_query_context: bool = False,
+    shards_kv_history: bool = True,
 ) -> dict:
     """The AttnConfig fields shared by every family's generate().
 
     The softmax family passes in the facts its policies decide (cache dtype,
     block-decode mode, and — for families that bypass the DSpark width
     convention — the raw speculative width).
+
+    ``shards_query_context`` says whether this family can compute a query
+    context parallel shard (GPU DSA through the MLA config, and V4.1). It only
+    affects a draft config; ``__post_init__`` refuses a target that cannot shard.
+
+    ``shards_kv_history`` says whether this family's draft can live in a
+    page-sharded history group. One that stores K/V head rows cannot (PD
+    cannot transfer them out of one), nor can an MLA block draft whose every
+    layer slides (MLA DCP decode reads no window), so it is configured without
+    KVP and its recipe must give it an unsharded group; the registry refuses a
+    plan that page-shards it.
     """
+    max_bs = server_args.max_num_seqs // (
+        server_args.data_parallel_size or server_args.mapping.attn.dp_size
+    )
     kwargs = dict(
         device=server_args.device,
         dtype=model_config.dtype,
@@ -336,21 +401,30 @@ def model_wide_kwargs(
         kv_cache_mxfp8=kv_cache_mxfp8,
         kv_cache_quant_method=server_args.kv_cache_quant_method,
         context_len=model_config.context_len + server_args.spec_context_pad,
-        max_bs=server_args.max_num_seqs
-        // (server_args.data_parallel_size or server_args.mapping.attn.dp_size),
+        max_bs=max_bs,
+        max_resident_requests=max_bs + server_args.disaggregation_decode_extra_slots,
         pd_disaggregation_enabled=server_args.disaggregation_mode != "null",
         is_draft=is_draft,
         draft_block_decode=draft_block_decode,
         draft_block_causal=draft_block_causal,
     )
     attn_mapping = server_args.mapping.attn
+    # QCP shards the target's extend rows. A draft takes that shard only when it
+    # plans the target's own sharded attention (an MTP depth). A draft with its
+    # own ordinary attention is handed the rows the target computed and runs
+    # over them whole (the DFlash drafter builds its logits metadata with
+    # ``query_shard=None``), so it is configured unsharded.
+    draft_unsharded = is_draft and not shards_query_context
+    draft_history_unsharded = is_draft and not shards_kv_history
     kwargs.update(
-        kvp_size=attn_mapping.kvp_size,
-        kvp_rank=attn_mapping.kvp_rank,
-        kvp_group=attn_mapping.kvp_group,
-        qcp_size=attn_mapping.qcp_size,
-        qcp_rank=attn_mapping.qcp_rank,
-        qcp_group=attn_mapping.qcp_group,
+        kvp_size=1 if draft_history_unsharded else attn_mapping.kvp_size,
+        kvp_rank=0 if draft_history_unsharded else attn_mapping.kvp_rank,
+        kvp_group=(0,) if draft_history_unsharded else attn_mapping.kvp_group,
+        qcp_size=1 if draft_unsharded else attn_mapping.qcp_size,
+        qcp_rank=0 if draft_unsharded else attn_mapping.qcp_rank,
+        qcp_group=(0,) if draft_unsharded else attn_mapping.qcp_group,
+        attn_tp_rank=attn_mapping.tp_rank,
+        attn_tp_group=attn_mapping.tp_group,
     )
     if server_args.speculative_algorithm is not None:
         kwargs.update(
@@ -358,7 +432,15 @@ def model_wide_kwargs(
             speculative_num_draft_tokens=(
                 speculative_num_draft_tokens
                 if speculative_num_draft_tokens is not None
-                else resolve_speculative_num_tokens(server_args, is_draft)
+                else resolve_speculative_num_tokens(
+                    server_args,
+                    is_draft,
+                    sample_from_anchor=(
+                        model_config.draft_sample_from_anchor
+                        if is_block_drafter(server_args.speculative_algorithm, is_draft)
+                        else False
+                    ),
+                )
             ),
         )
     return kwargs

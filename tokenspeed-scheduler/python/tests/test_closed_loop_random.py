@@ -62,6 +62,8 @@ import pytest
 
 ts = pytest.importorskip("tokenspeed_scheduler")
 
+from conftest import _event  # noqa: E402
+
 P = 8
 HISTORY = "full_attention"
 STATES = ("linear_attention_0", "linear_attention_1")
@@ -90,6 +92,7 @@ def _config(
     cfg.debug_force_retraction_interval = force_retraction_interval
     cfg.max_scheduled_tokens = 48
     cfg.max_batch_size = 6
+    cfg.max_resident_requests = cfg.max_batch_size
     cfg.enable_l3_storage = False
     # A Host tier states what feeds it; Validate refuses what it cannot run.
     cfg.disable_l2_cache = host_pages == 0
@@ -135,14 +138,6 @@ def _config(
     return cfg
 
 
-def _event(kind: str, request_id: str, **fields):
-    event = getattr(ts.ForwardEvent, kind)()
-    event.request_id = request_id
-    for name, value in fields.items():
-        setattr(event, name, value)
-    return event
-
-
 class _Loop:
     def __init__(
         self,
@@ -157,6 +152,7 @@ class _Loop:
         mixed: bool,
         inject_aborts: bool,
         shuffle_groups: bool,
+        configure=None,
     ):
         self.rng = random.Random(seed)
         # Mid-run aborts draw from their own stream.
@@ -193,6 +189,10 @@ class _Loop:
             cfg.host_group_packing = [
                 group.cache_blocks_per_lcm_block for group in cfg.cache_groups
             ]
+        if configure is not None:
+            # What a scenario adds to the drawn configuration (a shared L2
+            # rank its pool's settings); it draws nothing from this loop.
+            configure(cfg)
         self.history_group = [group.group_id for group in cfg.cache_groups].index(
             HISTORY
         )
@@ -206,6 +206,9 @@ class _Loop:
             for _ in range(3)
         ]
         self.live: dict[str, dict] = {}
+        # Ended (aborted or failed) while their transfer may still touch their
+        # pages: the peer reports each transfer stopped some rounds later.
+        self.stopping: set[str] = set()
         self.done: list[list[int]] = []
         self.pending: list = []
         self.next_id = 0
@@ -295,7 +298,7 @@ class _Loop:
     def peer(self, plan) -> None:
         """The transfer peer: bootstraps waiting prompts; on the D lands the
         plan's remote prefills, on the P acknowledges (or fails) the decodes
-        it was handed."""
+        it was handed; on both, reports the ended transfers stopped."""
         events = ts.ExecutionEvent()
         count = 0
         if plan is not None and plan.remote_decode is not None:
@@ -307,14 +310,19 @@ class _Loop:
                 state["bootstrapped"] = True
                 count += 1
             if state["transferring"] and self.rng.random() < 0.5:
-                kind = (
-                    ts.PD.FailedEvent
-                    if self.rng.random() < 0.1
-                    else ts.PD.SucceededEvent
-                )
-                events.add_event(kind(request_id))
+                if self.rng.random() < 0.1:
+                    events.add_event(ts.PD.FailedEvent(request_id))
+                    self.stopping.add(request_id)
+                else:
+                    events.add_event(ts.PD.SucceededEvent(request_id))
                 state["transferring"] = False
                 state["finished"] = True
+                count += 1
+        # Sorted: a set's order would vary from run to run.
+        for request_id in sorted(self.stopping):
+            if self.rng.random() < 0.5:
+                events.add_event(ts.PD.TransferStoppedEvent(request_id))
+                self.stopping.remove(request_id)
                 count += 1
         if plan is not None and plan.remote_prefill is not None:
             for request_id in plan.remote_prefill.request_ids:
@@ -379,46 +387,50 @@ class _Loop:
     def run(self, rounds: int) -> None:
         self.submit(self.rng.randrange(2, 6))
         for self.round in range(rounds):
-            if self.rng.random() < 0.3:
-                self.submit(self.rng.randrange(1, 4))
-            if self.remote or self.prefill_only:
-                self.peer(None)
-            plan = self.scheduler.next_execution_plan()
-            assert (
-                self.scheduler.host_cache_stats().retraction_stores.image_refused == 0
-            )
-            self.queue_acks(plan)
-            self.pending.append(plan)
-            if self.remote or self.prefill_only:
-                self.peer(plan)
-            if self.abort_rng is not None:
-                # One in twenty rounds, and from mid-run on until one is aborted.
-                abortable = sorted(r for r, s in self.live.items() if not s["finished"])
-                if abortable and (
-                    self.abort_rng.random() < 0.05
-                    or (self.aborts == 0 and self.round >= rounds // 2)
-                ):
-                    request_id = self.abort_rng.choice(abortable)
-                    events = ts.ExecutionEvent()
-                    events.add_event(_event("Abort", request_id))
-                    self.scheduler.advance(events)
-                    del self.live[request_id]
-                    self.aborts += 1
-            if len(self.pending) > 1:
+            self.step(rounds)
+
+    def step(self, rounds: int) -> None:
+        """Round self.round of a run of `rounds`."""
+        if self.rng.random() < 0.3:
+            self.submit(self.rng.randrange(1, 4))
+        if self.remote or self.prefill_only:
+            self.peer(None)
+        plan = self.scheduler.next_execution_plan()
+        assert self.scheduler.host_cache_stats().retraction_stores.image_refused == 0
+        self.queue_acks(plan)
+        self.pending.append(plan)
+        if self.remote or self.prefill_only:
+            self.peer(plan)
+        if self.abort_rng is not None:
+            # One in twenty rounds, and from mid-run on until one is aborted.
+            abortable = sorted(r for r, s in self.live.items() if not s["finished"])
+            if abortable and (
+                self.abort_rng.random() < 0.05
+                or (self.aborts == 0 and self.round >= rounds // 2)
+            ):
+                request_id = self.abort_rng.choice(abortable)
+                events = ts.ExecutionEvent()
+                events.add_event(_event("Abort", request_id))
+                self.scheduler.advance(events)
+                del self.live[request_id]
+                if self.role != ts.SchedulerConfig.Role.Fused:
+                    self.stopping.add(request_id)
+                self.aborts += 1
+        if len(self.pending) > 1:
+            self.land(self.pending.pop(0))
+        if self.rng.random() < 0.1:
+            while self.pending:
                 self.land(self.pending.pop(0))
-            if self.rng.random() < 0.1:
-                while self.pending:
-                    self.land(self.pending.pop(0))
-            for request_id in [r for r, s in self.live.items() if s["finished"]]:
-                if self.scheduler.request_token_size(request_id) == -1:
-                    state = self.live.pop(request_id)
-                    # Every landed token but the last was consumed.
-                    sequence = state["prompt"] + state["out"][:-1]
-                    if len(self.done) < 20:
-                        self.done.append(sequence)
-                    else:
-                        self.done[self.rng.randrange(20)] = sequence
-            self.acknowledge(everything=False)
+        for request_id in [r for r, s in self.live.items() if s["finished"]]:
+            if self.scheduler.request_token_size(request_id) == -1:
+                state = self.live.pop(request_id)
+                # Every landed token but the last was consumed.
+                sequence = state["prompt"] + state["out"][:-1]
+                if len(self.done) < 20:
+                    self.done.append(sequence)
+                else:
+                    self.done[self.rng.randrange(20)] = sequence
+        self.acknowledge(everything=False)
 
 
 # Seed 42 on the D role reaches the sliding-window tail hit inside a prompt's
@@ -467,11 +479,6 @@ def test_random_closed_loop_never_raises(role: str, seed: int) -> None:
     ],
 )
 @pytest.mark.parametrize("host_pages", [9, 17, 33])
-@pytest.mark.skip(
-    reason="A request within MaxSingleRequestTokens can stall alone: placement "
-    "fills holes beside cached pages of a packed group, which the dense-packing "
-    "capacity bound does not count, so the loop may not drain."
-)
 def test_random_host_acks_leave_nothing_in_flight(
     policy: str,
     role: str,
@@ -527,6 +534,7 @@ def test_random_host_acks_leave_nothing_in_flight(
                 del loop.live[request_id]
             if (
                 not loop.live
+                and not loop.stopping
                 and not any(op.request_ids for op in plan.forward)
                 and not plan.cache
                 and plan.remote_decode is None

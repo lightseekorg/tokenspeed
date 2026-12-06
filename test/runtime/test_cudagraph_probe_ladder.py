@@ -77,11 +77,14 @@ def _enter(observer, result):
 def _decode_runner(capture_bs, variants=None):
     """A ForwardStepRunner with only what ``capture`` reads."""
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.dp_local_graph = False
     runner.capture_bs = list(capture_bs)
     runner.global_rank = 1
-    runner.enable_cudagraph_gc = False
     runner.disable = False
     runner.max_tokens_per_req = 1
+    runner.drafter = None
+    runner.draft_overlap = None
+    runner._reported_query_graphs = set()
     runner.graphs = {}
     runner.output_buffers = {}
     runner._placeholder_tables = {}
@@ -121,6 +124,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
     graph.reset_backend = []
     graph.dummies = []
     graph.attn_backend = SimpleNamespace(
+        prefill_graph_allows_empty_slots=False,
         admits_prefill_graph=lambda *_a: True,
         prepare_prefill_metadata=lambda *_a, **_k: True,
         init_prefill_graph_state=lambda **kwargs: graph.reset_backend.append(kwargs),
@@ -128,8 +132,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
     graph.input_buffers = SimpleNamespace(
         input_ids_buf=torch.zeros(max(buckets), dtype=torch.int32)
     )
-    graph._embed_tokens = lambda ids: ids
-    graph._land_input_embeds = lambda _embeds, _bucket: None
+    graph._input_embeds_buf = torch.empty(max(buckets), 1)
     graph.make_dummy_batch = lambda rows, bs: graph.dummies.append((rows, bs)) or (
         SimpleNamespace(capture_hidden_mode=None, forward_mode=None, rows=rows)
     )
@@ -360,7 +363,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
     monkeypatch.setattr(
         prefill_graph,
         "BreakableCapture",
-        lambda pool, stream, handoff_storage: _Recorder("capture", pool, stream),
+        lambda pool, stream, **_options: _Recorder("capture", pool, stream),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
     monkeypatch.setattr(torch.cuda, "stream", on_stream)
@@ -480,7 +483,7 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     given = []
 
     class _Capture:
-        def __init__(self, pool, stream, handoff_storage):
+        def __init__(self, pool, stream, handoff_storage, **_options):
             given.append(handoff_storage)
             self.pool = pool or "pool"
             self.stream = SimpleNamespace(wait_stream=lambda _stream: None)
@@ -531,10 +534,20 @@ def test_a_rebind_hands_back_views_of_the_rebuilt_pool(monkeypatch) -> None:
     monkeypatch.setattr(
         scheduler_utils, "scheduler_cache_geometry_from_pool", lambda p: ("geometry", p)
     )
-    monkeypatch.setattr(
-        scheduler_utils, "pool_to_cache_groups", lambda p: ("groups", p)
+    groups = {
+        pool: [SimpleNamespace(group_id=f"{pool} state", deferred_decode_state=False)]
+        for pool in ("probe", "real")
+    }
+    monkeypatch.setattr(scheduler_utils, "pool_to_cache_groups", groups.__getitem__)
+    # The views mark the State groups whose decode state the rebuilt backend
+    # defers, as the scheduler's retraction folds need.
+    rebuilt = SimpleNamespace(
+        token_to_kv_pool="real",
+        draft_token_to_kv_pool="draft",
+        attn_backend=SimpleNamespace(
+            deferred_decode_state_groups=lambda: frozenset({"real state"})
+        ),
     )
-    rebuilt = SimpleNamespace(token_to_kv_pool="real", draft_token_to_kv_pool="draft")
     seen = []
     args = SimpleNamespace(
         attention_backend="hybrid_linear_attn", drafter_attention_backend=None
@@ -576,8 +589,10 @@ def test_a_rebind_hands_back_views_of_the_rebuilt_pool(monkeypatch) -> None:
         token_to_kv_pool="real",
         draft_token_to_kv_pool="draft",
         cache_geometry=("geometry", "real"),
-        cache_groups=("groups", "real"),
+        cache_groups=groups["real"],
     )
+    assert [group.deferred_decode_state for group in views.cache_groups] == [True]
+    assert not groups["probe"][0].deferred_decode_state
 
 
 @pytest.mark.parametrize("side", ["target", "draft"])

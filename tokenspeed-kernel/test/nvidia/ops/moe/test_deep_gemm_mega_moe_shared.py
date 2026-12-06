@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepGEMM MegaMoE running an MXFP8 shared expert inside its launch."""
+"""DeepGEMM MegaMoE through its apply: an MXFP8 shared expert run inside its
+launch, and the filler rows of a padded decode replay."""
 
 import importlib.util
 import tempfile
@@ -36,8 +37,12 @@ if not (
 ):
     pytest.skip("DeepGEMM MegaMoE needs an SM100-family GPU", allow_module_level=True)
 
-from tokenspeed_kernel.ops.activation import silu_and_mul  # noqa: E402
-from tokenspeed_kernel.ops.moe import deep_gemm as mega_moe  # noqa: E402
+from tokenspeed_kernel.numerics.torch.quantization import (  # noqa: E402
+    dequantize_fp8_groups,
+    fake_quantize_fp8_groups,
+)
+from tokenspeed_kernel.ops.activation import silu_and_mul
+from tokenspeed_kernel.ops.moe import deep_gemm as mega_moe
 
 EXPERTS, HIDDEN, INTER, TOP_K, LIMIT = 16, 2048, 512, 4, 10.0
 
@@ -62,6 +67,7 @@ class _Experts(nn.Module):
         self.w13_weight_scale = tensor((e, 2 * i, h // 32), 118, 122)
         self.w2_weight = tensor((e, h, i // 2), 0, 256)
         self.w2_weight_scale = tensor((e, h, i // 32), 118, 122)
+        self.tp_size = 1
         self.num_local_experts = self.num_experts = e
         self.hidden_size, self.intermediate_size, self.top_k = h, i, TOP_K
         self.swiglu_arg = type("SwigluArg", (), {"limit": LIMIT})()
@@ -70,19 +76,8 @@ class _Experts(nn.Module):
 
 def _fp8_round_trip(x):
     """Group-32 UE8M0 E4M3 quantize and dequantize, as the input staging rounds."""
-    tokens, size = x.shape
-    groups = x.float().view(tokens, size // 32, 32)
-    amax = groups.abs().amax(-1).clamp_min(1e-4)
-    bits = (amax / 448.0).view(torch.int32)
-    exponent = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()).clamp(1, 254)
-    scale = (exponent << 23).view(torch.float32)[..., None]
-    return ((groups / scale).to(torch.float8_e4m3fn).float() * scale).view(tokens, size)
-
-
-def _dequantize(codes, scales):
-    scale = (scales.int() << 23).view(torch.float32)
-    return (codes.float().view(codes.shape[0], -1, 32) * scale[..., None]).view(
-        codes.shape
+    return fake_quantize_fp8_groups(
+        x, 32, power_of_two_scale=True, min_scale=1e-4 / 448
     )
 
 
@@ -138,7 +133,8 @@ def test_fused_shared_expert_adds_its_output():
     gate_up, gate_up_scale, down, down_scale = _shared_weights(2)
     # Reference: E4M3 inputs, BF16 gate/up as the kernel clamps them, then the
     # FP8 round trip of the activations before the down projection.
-    w1, w2 = _dequantize(gate_up, gate_up_scale), _dequantize(down, down_scale)
+    w1 = dequantize_fp8_groups(gate_up, gate_up_scale, 32)
+    w2 = dequantize_fp8_groups(down, down_scale, 32)
     g = torch.Generator(device="cuda").manual_seed(3)
     cases = []
     for tokens in (1, 64, 200):
@@ -220,3 +216,50 @@ def test_mismatched_shared_expert_stays_unfused():
     for tensor, original in zip((*wide, down, down_scale), before):
         assert torch.equal(tensor.view(torch.uint8), original.view(torch.uint8))
     assert w._moe_backend_state.num_shared_experts == 0
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.usefixtures("process_group")
+def test_filler_rows_get_no_routed_output(fused):
+    plan = {
+        "persistent_max_num_tokens_per_gpu": 256,
+        "process_group": None,
+        "fast_math": True,
+    }
+    w = _Experts()
+    mega_moe.deep_gemm_mxfp4_mega_moe_process_weights(plan, w)
+    if fused:
+        assert mega_moe.fuse_deep_gemm_mxfp4_mega_moe_shared_expert(
+            plan, w, *_shared_weights(6)
+        )
+    live_requests = mega_moe.mega_moe_live_requests("cuda")
+    g = torch.Generator(device="cuda").manual_seed(7)
+    # (rows, live requests, padded requests): a rank with only filler, 8
+    # requests of 5 rows with 3 live, and 8 requests of 25 rows with 5 live.
+    for tokens, live, padded in ((16, 0, 4), (40, 3, 8), (200, 5, 8)):
+        x = torch.randn(
+            tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g
+        )
+        ids = torch.stack(
+            [
+                torch.randperm(EXPERTS, device="cuda", generator=g)[:TOP_K]
+                for _ in range(tokens)
+            ]
+        ).int()
+        weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
+        every_row = _apply(plan, w, x, weights, ids)
+        # Zero routing weights leave only the shared expert's output: zero
+        # when it is not fused.
+        unrouted = _apply(plan, w, x, torch.zeros_like(weights), ids)
+        live_requests.copy_(torch.tensor([live, padded]))
+        try:
+            got = _apply(plan, w, x, weights, ids)
+        finally:
+            live_requests.fill_(1)
+        rows = tokens * live // padded
+        # The live requests' rows are unchanged; a filler row reaches no
+        # routed expert.
+        assert torch.equal(got[:rows], every_row[:rows])
+        assert torch.equal(got[rows:], unrouted[rows:])
+        if not fused:
+            assert not got[rows:].any()

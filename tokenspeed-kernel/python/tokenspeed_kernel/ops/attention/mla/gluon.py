@@ -22,19 +22,34 @@
 
 from __future__ import annotations
 
+import logging
+from typing import TYPE_CHECKING
+
 import torch
+from tokenspeed_kernel.ops.embedding.triton import (
+    MLARopeSetKVBufferLaunch,
+    launch_mla_rope_set_kv_buffer,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
     format_signatures,
 )
 from tokenspeed_kernel.workspace import zeroed_state
+
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
+        GluonDcpValueTail,
+    )
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.decode import (
@@ -61,6 +76,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.decode import (
         launch_gluon_mla_decode_projected_value_gfx950 as _mla_decode_projected_value_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.decode import (
+        launch_gluon_mla_decode_query_rows_gfx950 as _mla_decode_query_rows_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.extend import (
         launch_gluon_mla_extend_gfx950 as _mla_extend_gfx950_impl,
     )
@@ -75,6 +93,12 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.project_value import (
         launch_gluon_mla_project_value_gfx950 as _mla_project_value_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
+        MLAWriteFold,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
+        launch_gluon_bmm_a16w16_heads_gfx950 as _heads_bmm_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         gluon_grouped_mm_a16w16_decode_num_counters_gfx950 as _grouped_decode_counters,
@@ -93,6 +117,9 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (
         launch_gluon_mla_decode_query_blocks_gfx1250 as _mla_decode_query_blocks_gfx1250_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (
+        launch_gluon_mla_decode_query_blocks_projected_value_gfx1250 as _mla_decode_query_blocks_projected_value_gfx1250_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.extend import (
         launch_gluon_mla_extend_gfx1250 as _mla_extend_gfx1250_impl,
@@ -131,6 +158,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh16bn64(*args, **kwargs):
@@ -161,6 +189,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh16_multiblock(*args, **kwargs):
@@ -191,6 +220,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh64_small(*args, **kwargs):
@@ -225,6 +255,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xfp8_gfx950_bh16bn128(*args, **kwargs):
@@ -257,6 +288,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_fp8xfp8_gfx950_bh16bn128(*args, **kwargs):
@@ -288,6 +320,39 @@ if current_platform().is_amd:
     )
     def gluon_mla_decode_fp8_query_blocks_gfx950(*args, **kwargs):
         return _mla_decode_fp8_query_blocks_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "mla_decode_query_rows",
+        name="gluon_mla_decode_query_rows_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            format_signature(
+                q=dense_tensor_format(q_dtype),
+                kv_cache=dense_tensor_format(kv_dtype),
+            )
+            for q_dtype, kv_dtype in (
+                (torch.bfloat16, torch.float8_e4m3fn),
+                (torch.bfloat16, torch.float8_e5m2),
+                (torch.float8_e4m3fn, torch.float8_e4m3fn),
+            )
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "q_len": frozenset(range(1, 17)),
+            "page_size": frozenset({64}),
+            "kv_lora_rank": frozenset({512}),
+            "qk_rope_head_dim": frozenset({64}),
+            "return_lse": frozenset({False, True}),
+        },
+    )
+    def gluon_mla_decode_query_rows_gfx950(*args, **kwargs):
+        return _mla_decode_query_rows_impl(*args, **kwargs)
 
     @register_kernel(
         "attention",
@@ -362,6 +427,142 @@ if current_platform().is_amd:
     )
     def gluon_mla_project_value_gfx950(*args, **kwargs):
         return _mla_project_value_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "mla_project_value_fp8",
+        name="gluon_mla_project_value_fp8_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    attention=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                    out=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # The per-head GEMM's measured (N, K): GLM-5.3's w_vc.
+            "value_head_dim": frozenset({256}),
+            "kv_lora_rank": frozenset({512}),
+            "weight_k_major": frozenset({True}),
+        },
+    )
+    def gluon_mla_project_value_fp8_gfx950(
+        *,
+        attention: torch.Tensor,
+        weight: torch.Tensor,
+        codes_out: torch.Tensor,
+        scales_out: torch.Tensor,
+    ) -> None:
+        """The per-head GEMM with its token-group quantizing epilogue: E4M3
+        codes and FP32 scales bit for bit as the quantizer writes them for
+        the BF16 projection, which is never materialized."""
+        batch, heads, _ = attention.shape
+        _heads_bmm_impl(
+            attention,
+            weight,
+            codes_out.view(batch, heads, weight.shape[2]),
+            scales=scales_out,
+            quant_group=128,
+            mla_write=None,
+        )
+
+    # Past this many token-heads the absorbing prologue absorbs in the
+    # per-head GEMM, writing the query's absorbed part directly in its dtype.
+    # The GEMM and the one-launch Triton write tie at 512 rows of 16 heads and
+    # 1024 of 8 (GLM-5.3, NoPE, FP8 cache); past that the GEMM gains with the
+    # row count over bmm then the assembling prologue, which writes the BF16
+    # absorbed query and reads it back.
+    _ABSORB_PROLOGUE_GEMM_MIN_TOKEN_HEADS = 8192
+
+    def _absorbs_in_heads_gemm(num_tokens: int, num_q_heads: int) -> bool:
+        return num_tokens * num_q_heads > _ABSORB_PROLOGUE_GEMM_MIN_TOKEN_HEADS
+
+    @register_kernel(
+        "attention",
+        "mla_absorb_prologue",
+        name="gluon_mla_absorb_prologue_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    query=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        # Ahead of the one-launch Triton write wherever both take the rows.
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            # The per-head GEMM's measured (N, K): GLM-5.3's w_kc.
+            "qk_nope_head_dim": frozenset({192}),
+            "kv_lora_rank": frozenset({512}),
+            # Every GEMM lane moves 16 bytes of a row or a K-major weight column.
+            "inputs_aligned": frozenset({True}),
+            "rotary": frozenset({False, True}),
+            "weight_k_major": frozenset({True}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _absorbs_in_heads_gemm, "num_tokens", "num_q_heads"
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_mla_absorb_prologue_gfx950(
+        *,
+        launch: MLARopeSetKVBufferLaunch,
+        q_nope: torch.Tensor,
+        w_kc: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """The per-head GEMM absorbing ``q_nope`` into ``out``, which for a
+        NoPE write also makes ``launch``'s RoPE part and latent rows
+        (``MLAWriteFold``) with the Triton prologue's store conversions and
+        clamp; a rotary write runs the prologue's own launch beside it."""
+        if launch.constexprs["APPLY_ROPE"]:
+            # The rotation keeps the prologue's own launch, whose FMA
+            # rounding the per-head GEMM does not reproduce.
+            _heads_bmm_impl(
+                q_nope, w_kc, out, scales=None, quant_group=0, mla_write=None
+            )
+            launch_mla_rope_set_kv_buffer(launch, enable_pdl=False)
+            return
+        # mla_rope_set_kv_buffer_args' leading arguments are the write's
+        # tensors; its write mask follows the token count (args[10]).
+        q_rope, k_nope, k_rope, q_rope_out, kv_buffer, loc = launch.args[:6]
+        _heads_bmm_impl(
+            q_nope,
+            w_kc,
+            out,
+            scales=None,
+            quant_group=0,
+            mla_write=MLAWriteFold(
+                q_pe=q_rope,
+                query_rope=q_rope_out,
+                k_nope=k_nope,
+                k_rope=k_rope,
+                kv_buffer=kv_buffer,
+                loc=loc,
+                write_mask=launch.args[10],
+                sanitize=launch.constexprs["SANITIZE"],
+                max_finite=launch.constexprs["MAX_FINITE"],
+            ),
+        )
 
     @register_kernel(
         "attention",
@@ -545,6 +746,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh64(*args, **kwargs):
@@ -579,6 +781,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_gfx1250(*args, **kwargs):
@@ -662,6 +865,59 @@ if current_platform().is_amd:
     )
     def gluon_mla_decode_projected_value_gfx1250(*args, **kwargs):
         return _mla_decode_projected_value_gfx1250_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "mla_decode_projected_value",
+        name="gluon_mla_decode_query_blocks_projected_value_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.float8_e4m3fn),
+                    kv_cache=dense_tensor_format(torch.float8_e4m3fn),
+                    value_weight=dense_tensor_format(torch.bfloat16),
+                    out=dense_tensor_format(torch.bfloat16),
+                ),
+                format_signature(
+                    q=dense_tensor_format(torch.float8_e5m2),
+                    kv_cache=dense_tensor_format(torch.float8_e5m2),
+                    value_weight=dense_tensor_format(torch.bfloat16),
+                    out=dense_tensor_format(torch.bfloat16),
+                ),
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # Every (token, head) row reloads its value-weight slice, so past
+            # 16 rows the batched projection GEMM wins.
+            "batch_size": frozenset({1, 2, 3, 4}),
+            "q_len": frozenset({2, 3, 4}),
+            "num_q_heads": frozenset(range(1, 129)),
+            "value_head_dim": frozenset({128}),
+            "qk_nope_head_dim": frozenset({128}),
+            "kv_lora_rank": frozenset({512}),
+            "qk_rope_head_dim": frozenset({64}),
+            "page_size": frozenset({64}),
+            "gate_kind": frozenset({"none", "sigmoid"}),
+            "logit_cap": frozenset({False}),
+            "sliding_window": frozenset({False}),
+            "block_on_query_axis": frozenset({True}),
+            "noncausal_block_size": frozenset({1}),
+        },
+    )
+    def gluon_mla_decode_query_blocks_projected_value_gfx1250(*, q, **kwargs):
+        counters = zeroed_state(
+            q.shape[0] * q.shape[1] * q.shape[2], dtype=torch.int32, device=q.device
+        )
+        return _mla_decode_query_blocks_projected_value_gfx1250_impl(
+            q=q, counters=counters, **kwargs
+        )
 
     @register_kernel(
         "attention",
@@ -898,3 +1154,73 @@ if current_platform().is_amd:
     )
     def gluon_mla_prefill_gfx1250(*args, **kwargs):
         return _mla_prefill_gfx1250_impl(*args, **kwargs)
+
+
+def create_gluon_dcp_value_tail(
+    group: torch.distributed.ProcessGroup,
+    device: torch.device,
+    *,
+    heads: int,
+    rows: int,
+    eligible: bool,
+) -> GluonDcpValueTail | None:
+    """Collectively build a KVP group's gfx950 decode value tail, or None.
+
+    The tail (``GluonDcpValueTail``) merges the eight ranks' partials of this
+    rank's ``heads`` heads and projects them through ``W_UV`` in one launch,
+    projecting each source before the merge. Every rank of the group calls
+    this at the same program point, before graph capture and before the KV
+    cache is sized; every refusal is voted on, so all ranks get a tail or
+    None.
+
+    Args:
+        group: CPU (gloo) process group over eight ranks.
+        device: This rank's device, with its index.
+        heads: Local query heads per rank, equal on every rank.
+        rows: Most decode rows of one call, equal on every rank.
+        eligible: The caller's own verdict for this rank, voted on with the rest.
+
+    Returns:
+        The tail, or None on every rank.
+    """
+    import torch.distributed as dist
+
+    local_ok = (
+        eligible
+        and current_platform().is_cdna4
+        and device.type == "cuda"
+        and group.size() == 8
+        and 0 < heads
+        and 0 < rows
+    )
+    if local_ok:
+        # Imported before the vote: a rank failing after it would strand its peers.
+        try:
+            from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
+                GluonDcpValueTail,
+                dcp_value_tail_supported,
+            )
+        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+            logger.warning(
+                f"gluon dcp value tail: kernel module import failed: {exc!r}"
+            )
+            local_ok = False
+        else:
+            local_ok = dcp_value_tail_supported(heads, rows)
+    votes = torch.tensor([int(local_ok), heads, -heads, rows, -rows], dtype=torch.int64)
+    dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
+    ok, low_heads, high_heads, low_rows, high_rows = votes.tolist()
+    if ok and (low_heads != -high_heads or low_rows != -high_rows):
+        raise ValueError(
+            "gluon dcp value tail: heads or rows differ across ranks "
+            f"{dist.get_process_group_ranks(group)}"
+        )
+    if not ok:
+        return None
+    return GluonDcpValueTail(
+        group,
+        dist.get_group_rank(group, dist.get_rank()),
+        device,
+        heads=heads,
+        max_rows=rows,
+    )

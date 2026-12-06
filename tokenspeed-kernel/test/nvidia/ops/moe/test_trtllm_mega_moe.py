@@ -20,7 +20,8 @@
 
 """NVFP4 MegaMoE gated SiLU and SiTU correctness, including EP and graph replay.
 
-Run directly with torchrun; WORLD_SIZE=16 uses all 896 K3 experts.
+Run directly with torchrun: the ranks hold K3's 896 experts, with redundant
+slots when WORLD_SIZE does not divide them (WORLD_SIZE=20: 900 slots, 45 per rank).
 Pass --autotune to sweep all tactics before checking eager and graph results.
 Pass --intermediate-size 3072 for the full K3 shape. Pytest uses 192.
 """
@@ -28,6 +29,7 @@ Pass --intermediate-size 3072 for the full K3 shape. Pytest uses 192.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import tempfile
 from contextlib import nullcontext
@@ -40,6 +42,9 @@ import torch.distributed as dist
 from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_nvfp4_blocks as _dequant,
 )
+from tokenspeed_kernel.numerics.torch.quantization import (
+    fake_quantize_nvfp4,
+)
 from utils import is_nvidia
 
 if not is_nvidia():
@@ -49,6 +54,7 @@ from flashinfer.autotuner import AutoTuner  # noqa: E402
 from tokenspeed_kernel.ops.moe import (  # noqa: E402
     moe_apply,
     moe_plan,
+    moe_prepare_input_buffers,
     moe_process_weights,
 )
 from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize  # noqa: E402
@@ -61,28 +67,10 @@ from tokenspeed_kernel.ops.tuning import (  # noqa: E402
 
 HIDDEN = 3584
 INTERMEDIATE = 192
-LOCAL_EXPERTS = 56
+LOCAL_EXPERTS = (
+    math.ceil(896 / int(os.environ["WORLD_SIZE"])) if "WORLD_SIZE" in os.environ else 56
+)
 TOP_K = 16
-
-
-def _requant(x, scale):
-    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=x.device)
-    blocks = x.reshape(*x.shape[:-1], -1, 16)
-    sf = (blocks.abs().amax(-1) / (6 * scale)).to(torch.float8_e4m3fn).float()
-    normalized = blocks / (sf.unsqueeze(-1) * scale).clamp_min(1e-30)
-    # Ties select an even E2M1 code, matching round-to-nearest-even.
-    distances = (normalized.abs().unsqueeze(-1) - values).abs()
-    nearest = distances.argmin(-1)
-    tie = (nearest % 2 == 1) & (nearest < 7)
-    next_distance = distances.gather(
-        -1, (nearest + 1).clamp_max(7).unsqueeze(-1)
-    ).squeeze(-1)
-    nearest = torch.where(
-        tie & (next_distance == distances.amin(-1)), nearest + 1, nearest
-    )
-    return (values[nearest] * normalized.sign() * sf.unsqueeze(-1) * scale).reshape_as(
-        x
-    )
 
 
 def _weights(plan, activation: str, intermediate: int):
@@ -205,7 +193,7 @@ def _reference(x, ids, weights, reference, capacity, activation):
                 * (25 * torch.tanh(up / 25))
             )
         partial = (
-            ((_requant(activated, 1.25) / 1.25) @ w2[local_expert].T)
+            ((fake_quantize_nvfp4(activated, 1.25) / 1.25) @ w2[local_expert].T)
             .mul(1.25 * scale2)
             .bfloat16()
             .float()
@@ -306,9 +294,8 @@ def run_correctness(
                 apply(x)
         x, ids, weights = external_inputs
     if prequantized:
-        values_out, scales_out, ids_out, weights_out = runner.input_buffers(
-            tokens, capacity
-        )
+        input_buffers = moe_prepare_input_buffers(plan, w)
+        values_out, scales_out, ids_out, weights_out = input_buffers(tokens, capacity)
         values_out.copy_(x[0])
         scales_out[:tokens].copy_(x[1].view(torch.uint8))
         ids_out.copy_(ids)
@@ -336,6 +323,17 @@ def run_correctness(
         output = run()
     torch.cuda.synchronize()
     _check(output, expected, "eager")
+    if (
+        capacity <= 4
+        and min(capacity, 2) * TOP_K <= 32
+        and TOP_K % 2 == 0
+        and dist.get_world_size() <= 32
+    ):
+        assert all(
+            kernel.dense_routing
+            for (kernel_capacity, _), kernel in runner.workspace.kernels.items()
+            if kernel_capacity == capacity
+        )
     # Later capacity changes overwrite producer views. Keep each graph's
     # source inputs independent so every replay stages its own data again.
     x, ids, weights = external_inputs
@@ -446,6 +444,35 @@ def run_correctness(
             f"PASS NVFP4 {activation} MegaMoE eager, graph replay, idle ranks, and shared-arena capacity switching",
             flush=True,
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(("top_k", "capacity"), [(8, 4), (32, 1)])
+def test_dense_routing_other_geometry(top_k, capacity, monkeypatch):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/SM103")
+    monkeypatch.setitem(globals(), "HIDDEN", 512)
+    monkeypatch.setitem(globals(), "LOCAL_EXPERTS", 40)
+    monkeypatch.setitem(globals(), "TOP_K", top_k)
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
+    maximum = get_autotune_max_num_tokens()
+    with tempfile.TemporaryDirectory() as tmp:
+        dist.init_process_group(
+            "nccl",
+            init_method=f"file://{tmp}/rendezvous",
+            rank=0,
+            world_size=1,
+            timeout=timedelta(minutes=10),
+            device_id=torch.cuda.current_device(),
+        )
+        try:
+            set_autotune_max_num_tokens(capacity)
+            set_autotune_process_group(dist.group.WORLD)
+            run_correctness(capacity, capacity, False, "silu", 128, prequantized=True)
+        finally:
+            set_autotune_process_group(None)
+            set_autotune_max_num_tokens(maximum)
+            dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

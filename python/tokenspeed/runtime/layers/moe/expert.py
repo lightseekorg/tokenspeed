@@ -21,17 +21,23 @@
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
+from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
+from tokenspeed_kernel.ops.moe import (
+    moe_prepare_input_buffers as kernel_moe_prepare_input_buffers,
+)
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
 from tokenspeed_kernel.ops.moe.flashinfer import (
     TRTLLM_NVFP4_ISPP_ALIGNMENT,
     TRTLLM_NVFP4_RELU2_ISPP_ALIGNMENT,
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
 )
+from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -39,6 +45,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.layers.activation import SwigluArg
+from tokenspeed.runtime.layers.moe.peer_weights import MoEPeerWeights
 from tokenspeed.runtime.layers.moe.topk import TopKOutput, TopKOutputFormat
 from tokenspeed.runtime.layers.moe.types import MoELayerSpec
 from tokenspeed.runtime.layers.moe.utils import (
@@ -62,9 +69,36 @@ from tokenspeed.runtime.layers.quantization.utils import (
     should_ignore_quant_layer,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
-from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_communication
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+    initialize_communication,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _moe_quant_config(quant_config, prefix: str):
+    """The MoE layer at ``prefix``'s quantization config, or None when its
+    experts stay unquantized. ignored_layers (compressed-tensors) keys the MoE
+    block; exclude_modules (ModelOpt) keys the fused experts."""
+    if (
+        quant_config is None
+        or should_ignore_quant_layer(prefix, quant_config.ignored_layers)
+        or should_exclude_quant_module(
+            f"{prefix}.experts", quant_config.exclude_modules
+        )
+    ):
+        return None
+    return quant_config.get_moe_quant_config(prefix)
+
+
+def moe_expert_weight_dtype(quant_config, prefix: str) -> str:
+    """The stored weight format of the routed experts of the MoE layer at
+    ``prefix`` ("unquant", "fp8", "mxfp4", ...), as that layer resolves it."""
+    moe_quant_config = _moe_quant_config(quant_config, prefix)
+    if moe_quant_config is None:
+        return "unquant"
+    return moe_quant_config.moe_weight_dtype(prefix)
 
 
 class MoELayer(torch.nn.Module):
@@ -92,12 +126,19 @@ class MoELayer(torch.nn.Module):
         with_bias=False,
         routing_config: dict = {},
         routing_mode: str | None = None,
+        requires_deferred_finalize: bool = False,
         internal_activation_dtype_override: str | None = None,
         persistent_max_num_tokens_per_gpu: int | None = None,
         input_dtype: torch.dtype | None = None,
+        peer_weights: MoEPeerWeights | None = None,
+        a2a_backend: str | None = None,
+        # The routed-expert bank layout the selected kernel must read
+        # (``moe_plan``'s ``expert_layout``); None leaves it to selection.
+        expert_layout: str | None = None,
     ):
         super().__init__()
         self.layer_index = layer_index
+        self.peer_weights = peer_weights
         # Deployment-level override for the activation precision (e.g. a K3
         # w4a8 flag), forcing the value the quant_config would otherwise derive.
         self._internal_activation_dtype_override = internal_activation_dtype_override
@@ -155,9 +196,6 @@ class MoELayer(torch.nn.Module):
             ep_rank, ep_size = 0, 1
         self.ep_rank, self.ep_size = ep_rank, ep_size
 
-        if tp_size > 1 and ep_size > 1:
-            raise ValueError("Mixed TP and EP is not supported yet.")
-
         if num_experts % self.ep_size:
             raise ValueError(
                 f"num_experts ({num_experts}) must be divisible by ep_size "
@@ -166,7 +204,10 @@ class MoELayer(torch.nn.Module):
         self.num_local_experts = num_experts // self.ep_size
 
         # TODO: Unify alltoall backends at MoELayer level
-        a2a_backend = get_all2all_backend().value
+        # `None` selects the server's `--all2all-backend`. A model passes a
+        # backend, such as "none", for layers that exchange tokens themselves.
+        if a2a_backend is None:
+            a2a_backend = get_all2all_backend().value
         if a2a_backend in ("agrs", "flashinfer"):
             a2a_backend = "none"
         self._spec = MoELayerSpec(
@@ -213,22 +254,15 @@ class MoELayer(torch.nn.Module):
         ):
             raise ValueError("fp32_correction_bias requires DeepSeekV3 routing")
 
-        # Quantization config. ignored_layers (compressed-tensors) keys the MoE
-        # block; exclude_modules (ModelOpt) keys the fused experts.
         self._quant_kind = "unquant"
-        if (
-            quant_config is not None
-            and not should_ignore_quant_layer(self.prefix, quant_config.ignored_layers)
-            and not should_exclude_quant_module(
-                f"{self.prefix}.experts", quant_config.exclude_modules
-            )
-        ):
-            self.quant_config = quant_config.get_moe_quant_config(self.prefix)
+        moe_quant_config = _moe_quant_config(quant_config, self.prefix)
+        if moe_quant_config is not None:
+            self.quant_config = moe_quant_config
             self._quant_kind = self.quant_config.moe_weight_dtype(self.prefix)
 
         fp8_scale_block_shape = None
         internal_activation_dtype = "input"
-        if self._quant_kind == "fp8":
+        if self._quant_kind in ("fp8", "w8a16_fp8_block"):
             fp8_scale_block_shape = tuple(self.quant_config.weight_block_size)
             # The loader slices each rank's block scales at ceil(ispp / block)
             # rows, which follow its weight rows only for a block-aligned
@@ -313,8 +347,17 @@ class MoELayer(torch.nn.Module):
                 raise ValueError(
                     "Gluon Petit MegaMoE requires MoE tensor parallel size 1"
                 )
-            if mapping.world_size != 8 or mapping.moe.ep_size != 8 or self.ep_size != 8:
-                raise ValueError("Gluon Petit MegaMoE requires world_size=ep_size=8")
+            if (
+                mapping.world_size not in GLUON_PETIT_WORLD_SIZES
+                or mapping.moe.ep_size != mapping.world_size
+                or self.ep_size != mapping.world_size
+            ):
+                raise ValueError(
+                    "Gluon Petit MegaMoE requires world_size=ep_size in "
+                    f"{sorted(GLUON_PETIT_WORLD_SIZES)}; got world_size="
+                    f"{mapping.world_size}, moe.ep_size={mapping.moe.ep_size}, "
+                    f"layer ep_size={self.ep_size}"
+                )
             if (
                 global_server_args_dict["enable_eplb"]
                 or self.ep_num_redundant_experts
@@ -505,6 +548,8 @@ class MoELayer(torch.nn.Module):
             activation=self.activation,
             # e.g. "precomputed_topk" when fused kernels cannot reproduce the routing; None = unconstrained.
             routing_mode=routing_mode,
+            # True for callers that always finalize the routes themselves.
+            requires_deferred_finalize=requires_deferred_finalize,
             a2a_backend=self._spec.a2a_backend,
             ep_size=self.ep_size,
             ispp=self.intermediate_size // self.tp_size,
@@ -518,6 +563,7 @@ class MoELayer(torch.nn.Module):
             expert_id_repeats=self.zero_expert_num > 0,
             fp8_scale_block_shape=fp8_scale_block_shape,
             internal_activation_dtype=internal_activation_dtype,
+            expert_layout=expert_layout,
             with_bias=with_bias,
             process_group=process_group,
             deepep_mode=deepep_mode,
@@ -560,9 +606,55 @@ class MoELayer(torch.nn.Module):
             self.plan["supports_deferred_finalize"] = False
             self.plan["precision_policy"] = precision_policy
             self.plan["output_scale"] = output_scale
+        if (
+            self.tp_size > 1
+            and self.ep_size > 1
+            and not self.plan["supports_mixed_tp_ep"]
+        ):
+            raise ValueError(
+                f"MoE kernel {self.plan['apply_kernel_name']!r} does not declare "
+                f"supports_mixed_tp_ep, so it cannot run MoE TP {self.tp_size} with "
+                f"EP {self.ep_size}; choose a --moe-backend whose kernel declares it, "
+                "or set --moe-tp-size 1 or --ep-size 1"
+            )
+
+        self._storage_spec = self._spec
+        if peer_weights is not None:
+            partition = peer_weights.partition
+            if (
+                self.tp_size != 1
+                or self.ep_size != 1
+                or num_experts != partition.num_experts
+            ):
+                raise ValueError(
+                    "Peer weights require local full-expert TP1/EP1 compute"
+                )
+            if not (
+                self.plan["supports_peer_weights"]
+                or (
+                    self.activation == "situ"
+                    and (self.plan["solution"], self._quant_kind)
+                    in {
+                        ("flashinfer_trtllm", "nvfp4"),
+                        ("flashinfer_trtllm", "mxfp4"),
+                        ("flashinfer_cutedsl", "nvfp4"),
+                    }
+                )
+            ):
+                raise ValueError(
+                    "Peer weights require a MoE kernel that declares "
+                    "supports_peer_weights, or FlashInfer TRTLLM NVFP4/MXFP4 "
+                    "or CuTe DSL NVFP4 SiTU"
+                )
+            self._storage_spec = replace(
+                self._spec,
+                ep_rank=partition.rank,
+                ep_size=partition.size,
+                num_local_experts=partition.count,
+            )
 
         create_layer_weights(
-            self._spec,
+            self._storage_spec,
             self,
             self._quant_kind,
             self.quant_config,
@@ -571,6 +663,13 @@ class MoELayer(torch.nn.Module):
         )
         self._weights_processed = False
         self._moe_backend_state: object | None = None
+        self._input_buffer_factory: (
+            Callable[
+                [int, int],
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+            ]
+            | None
+        ) = None
 
     def _swiglu_form(self) -> str | None:
         """``"standard"`` for silu(gate)*up with an optional clamp, ``"generalized"``
@@ -618,10 +717,38 @@ class MoELayer(torch.nn.Module):
 
         if self._quant_kind == "fp8_channel":
             check_fp8_channel_scales(module, self.prefix)
-        kernel_moe_process_weights(
+        if self._quant_kind == "w8a16_fp8_block":
+            from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
+                validate_w8a16_weights,
+            )
+
+            validate_w8a16_weights(module.w13_weight, module.w13_weight_scale_inv)
+            validate_w8a16_weights(module.w2_weight, module.w2_weight_scale_inv)
+        prepared = kernel_moe_process_weights(
             self.plan, module, communication_initializer=initialize_communication
         )
+        if self.peer_weights is not None:
+            if not isinstance(prepared, PreparedExpertWeights):
+                raise RuntimeError(
+                    "Selected MoE kernel cannot publish processed expert weights"
+                )
+            self.peer_weights.publish(self.layer_index, module, prepared)
         self._weights_processed = True
+
+    def input_buffers(
+        self, num_tokens: int, max_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The selected kernel's activation, scale, ID and routing-weight views."""
+        if self._input_buffer_factory is None:
+            saver = TorchMemorySaverAdapter.create(
+                enable=global_server_args_dict["enable_memory_saver"],
+                device=global_server_args_dict["device"],
+            )
+            with saver.named_region("workspace"):
+                self._input_buffer_factory = kernel_moe_prepare_input_buffers(
+                    self.plan, self
+                )
+        return self._input_buffer_factory(num_tokens, max_tokens)
 
     @property
     def support_routing(self) -> bool:
@@ -648,6 +775,16 @@ class MoELayer(torch.nn.Module):
         return self.plan["supports_deferred_finalize"]
 
     @property
+    def deferred_finalize_is_slot_sum(self) -> bool:
+        """Whether a deferred call's routes finalize to the kernel's own result
+        under ``moe_finalize_gate_add``'s arithmetic (FP32 slot-order sum of
+        BF16 route rows times weights, one BF16 rounding)."""
+        return (
+            self.supports_deferred_finalize
+            and self.plan["deferred_finalize_is_slot_sum"]
+        )
+
+    @property
     def deferred_output_is_token_order(self) -> bool:
         """Whether deferred row ``token * topk + slot`` holds that route.
 
@@ -659,6 +796,16 @@ class MoELayer(torch.nn.Module):
     def supports_deferred_out(self) -> bool:
         """Whether the kernel accepts a caller-owned deferred destination."""
         return self.plan["supports_deferred_out"]
+
+    @property
+    def supports_out(self) -> bool:
+        """Whether ``forward`` takes a destination for the finalized rows."""
+        return self.plan["supports_out"]
+
+    @property
+    def supports_defer_topk_reduce(self) -> bool:
+        """Whether ``forward`` can leave the top-k slot rows to the caller."""
+        return self.plan["supports_defer_topk_reduce"]
 
     @property
     def supports_deferred_cuda_finalize(self) -> bool:
@@ -674,11 +821,45 @@ class MoELayer(torch.nn.Module):
         return self.plan["supports_prequantized_input"]
 
     @property
+    def sorted_route_rows(self) -> frozenset[int]:
+        """Row counts at which the apply takes routes already sorted by expert."""
+        return self.plan["sorted_route_rows"]
+
+    @property
+    def sorted_route_block_size(self) -> int | None:
+        """Expert padding block of the sort those rows take."""
+        return self.plan["sorted_route_block_size"]
+
+    @property
     def supports_all_to_all_ep(self) -> bool:
         """Whether the kernel owns all-to-all dispatch, so each rank routes only
         its own tokens. Otherwise every rank routes every token and an expert
         placement must pick the same replica for a route on every rank."""
         return self.plan["supports_all_to_all_ep"]
+
+    def _apply_weights(self, hidden_states, router_logits, **kwargs):
+        reader = (
+            self.peer_weights.read(self.layer_index)
+            if self.peer_weights is not None
+            else nullcontext()
+        )
+        with reader:
+            return kernel_moe_apply(
+                self.plan, hidden_states, self, router_logits, **kwargs
+            )
+
+    def prepare_routing(self, num_tokens: int) -> object | None:
+        """Routing buffers a fused router can fill for this call's kernel.
+
+        Passed to the router (``moe_topk(prepared_routing=...)``) and then to
+        this layer's forward as ``routing_prepared``, so the kernel skips its
+        own routing launch. None when the kernel has no such buffers or the
+        batch is too large for them.
+        """
+        hook = self.plan.get("prepare_routing")
+        if hook is None:
+            return None
+        return hook(self.plan, self, num_tokens, self.top_k)
 
     def fuse_shared_expert(
         self,
@@ -723,6 +904,8 @@ class MoELayer(torch.nn.Module):
         routing_prepared: object | None = None,
         deferred_out: torch.Tensor | None = None,
         valid_token_mask: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        defer_topk_reduce: bool = False,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -746,19 +929,29 @@ class MoELayer(torch.nn.Module):
                 activation format (for NVFP4: packed E2M1 rows and linear E4M3
                 block scales); the kernel then skips its own quantize.
                 Only kernels advertising the format accept it.
-            routing_prepared: Routing metadata already populated from the
-                precomputed top-k, so the kernel skips its routing launch.
-                Only kernels advertising prepared routing accept it.
+            routing_prepared: Routing metadata for the selected apply kernel,
+                such as MegaMoE's EPLB tables and live-row mask.
             deferred_out: Optional caller-owned route destination for
                 ``do_finalize=False``; requires ``supports_deferred_out``.
             valid_token_mask: Optional live-row mask for a kernel that declares
                 ``valid_token_mask`` support. It is never silently discarded.
+            out: Optional caller-owned destination for the finalized rows;
+                requires ``supports_out``. The kernel returns its own tensor
+                when the destination's shape or layout does not fit.
+            defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
+                slot rows for the caller to reduce; requires
+                ``supports_defer_topk_reduce``.
 
         Returns:
-            Finalized ``[tokens, hidden]`` hidden states, or with
-            ``do_finalize=False`` ``(route_outputs, route_weights,
+            Finalized ``[tokens, hidden]`` hidden states, the
+            ``[tokens * top_k, hidden]`` slot rows with ``defer_topk_reduce``,
+            or with ``do_finalize=False`` ``(route_outputs, route_weights,
             expanded_idx)`` for the caller's finalize. Precomputed routes
-            always come with their weights.
+            always come with their weights. ``expanded_idx`` is None when the
+            routes are in token order and every row is defined. A shared
+            expert run in the routed launch (``fuse_shared_expert``) adds one
+            row per token after the ``tokens * top_k`` routed rows, which the
+            finalize adds to the rounded routed sum.
         """
         if not do_finalize and not self.supports_deferred_finalize:
             raise AssertionError("MoELayer does not support do_finalize=False")
@@ -790,10 +983,8 @@ class MoELayer(torch.nn.Module):
                 raise ValueError(
                     "selected MoE kernel does not support in-kernel routing"
                 )
-            output = kernel_moe_apply(
-                self.plan,
+            output = self._apply_weights(
                 hidden_states,
-                self,
                 topk_output.router_logits,
                 num_tokens_global=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
@@ -805,6 +996,8 @@ class MoELayer(torch.nn.Module):
                 routing_prepared=routing_prepared,
                 deferred_out=deferred_out,
                 valid_token_mask=valid_token_mask,
+                out=out,
+                defer_topk_reduce=defer_topk_reduce,
             )
             output_scale = topk_output.output_scale
             if isinstance(output_scale, torch.Tensor):
@@ -816,10 +1009,8 @@ class MoELayer(torch.nn.Module):
             raise ValueError(
                 "selected MoE kernel does not support precomputed top-k routing"
             )
-        output = kernel_moe_apply(
-            self.plan,
+        output = self._apply_weights(
             hidden_states,
-            self,
             topk_output.router_logits,
             topk_weights=topk_output.topk_weights,
             topk_ids=topk_output.topk_ids,
@@ -833,6 +1024,8 @@ class MoELayer(torch.nn.Module):
             routing_prepared=routing_prepared,
             deferred_out=deferred_out,
             valid_token_mask=valid_token_mask,
+            out=out,
+            defer_topk_reduce=defer_topk_reduce,
         )
         if not do_finalize and output[1] is None:
             # Some precomputed-route kernels (Triton MXFP4) return no route

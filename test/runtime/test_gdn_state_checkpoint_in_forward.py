@@ -116,9 +116,13 @@ def _scheduler(ts, make_config, *, in_forward: bool):
     ]
     return ts.Scheduler(
         make_config(
+            prefix_cache_evict_policy="lru",
+            prefix_cache_gds_prefill_cost=None,
+            prefix_cache_gds_disk_block_costs=(),
             num_device_pages=65,
             max_scheduled_tokens=BUDGET,
             max_batch_size=4,
+            max_resident_requests=4,
             prefix_granularity=PAGE,
             num_host_pages=0,
             disable_l2_cache=True,
@@ -128,9 +132,15 @@ def _scheduler(ts, make_config, *, in_forward: bool):
             host_group_packing=(),
             max_retracted_requests=0,
             host_write_policy="write_through",
+            prefill_decode_interval=0,
+            prefill_decode_min_interval=0,
+            max_consecutive_prefill_rounds=0,
+            prefill_interval_min_decoding=0,
             storage_config=None,
             cache_groups=groups,
             state_checkpoint_in_forward=in_forward,
+            num_disk_pages=0,
+            disk_config=None,
         )
     )
 
@@ -149,7 +159,7 @@ class TestGdnStateCheckpointInForward:
                 make_extend_result_event,
             )
 
-            import tokenspeed_scheduler as ts
+            import tokenspeed_engine.scheduler as ts
             from tokenspeed_kernel.ops.attention.gdn import (
                 gdn_chunk_prefill_stores_state_checkpoints,
             )
@@ -160,7 +170,7 @@ class TestGdnStateCheckpointInForward:
                 GdnAttnBackend,
             )
         except (ImportError, ModuleNotFoundError) as exc:
-            pytest.skip(f"needs tokenspeed_scheduler + tokenspeed_kernel: {exc}")
+            pytest.skip(f"needs tokenspeed_engine.scheduler + tokenspeed_kernel: {exc}")
         if not gdn_chunk_prefill_stores_state_checkpoints(
             torch.bfloat16,
             head_dim=self.D,
@@ -200,7 +210,9 @@ class TestGdnStateCheckpointInForward:
             layer_id=0,
         )
 
-    def _backend(self, state_dtype, *, spec_tokens=1):
+    def _backend(
+        self, state_dtype, *, writes_state_checkpoints_in_forward, spec_tokens=1
+    ):
         conv = torch.zeros(
             65, 3 * self.H * self.D, self.WIDTH - 1, device="cuda", dtype=torch.bfloat16
         )
@@ -215,7 +227,9 @@ class TestGdnStateCheckpointInForward:
                 spec_tokens=spec_tokens,
                 max_bs=4,
                 device="cuda",
-            )
+            ),
+            writes_state_checkpoints_in_forward=writes_state_checkpoints_in_forward,
+            defer_recurrent_state=False,
         )
         backend.set_kv_pool(_ContractPool({0: ("linear_attention", conv, recurrent)}))
         backend.init_cuda_graph_state(max_bs=4)
@@ -301,7 +315,9 @@ class TestGdnStateCheckpointInForward:
         Returns the live slot's ``(conv, recurrent)`` state.
         """
         reference = _scheduler(self.ts, self.make_config, in_forward=False)
-        backend, conv, recurrent = self._backend(state_dtype)
+        backend, conv, recurrent = self._backend(
+            state_dtype, writes_state_checkpoints_in_forward=False
+        )
         self._submit(reference, "r", BOUNDARY)
         self._prefill(reference, backend, inputs)
         last, row, _ = self._prefill(reference, backend, inputs)
@@ -327,7 +343,9 @@ class TestGdnStateCheckpointInForward:
     ):
         inputs = (self.raw, self.a, self.b)
         scheduler = _scheduler(self.ts, self.make_config, in_forward=True)
-        backend, conv, recurrent = self._backend(state_dtype)
+        backend, conv, recurrent = self._backend(
+            state_dtype, writes_state_checkpoints_in_forward=True
+        )
         self._submit(scheduler, "x", PROMPT)
         first, _, _ = self._prefill(scheduler, backend, inputs)
         second, row, cold_output = self._prefill(scheduler, backend, inputs)
@@ -380,26 +398,35 @@ class TestGdnStateCheckpointInForward:
             tokens, 1, self.ForwardMode.EXTEND, capture=True
         )
 
-    def test_a_captured_shape_keeps_the_checkpoint_forwards_live_metadata(
-        self, state_dtype
+    @pytest.mark.parametrize("checkpoint_slots", [True, False])
+    def test_a_captured_shape_stores_the_checkpoint_of_its_forward(
+        self, state_dtype, checkpoint_slots
     ):
         # The second chunk (144 tokens, one request) has a startup-captured
-        # GDN shape. Its eager forward still prepares that shape's metadata,
-        # which carries no checkpoint: the forward keeps its own instead and
-        # stores the checkpoint.
+        # GDN shape, and its eager forward prepares that shape's metadata.
+        # With checkpoint slots (the server writes in-forward checkpoints) it
+        # runs on the shape's fixed metadata, whose scan stores at every page;
+        # without them the forward keeps its own live metadata. Either way the
+        # checkpoint block holds what a forward ending at the boundary leaves.
         inputs = (self.raw, self.a, self.b)
         scheduler = _scheduler(self.ts, self.make_config, in_forward=True)
-        backend, conv, recurrent = self._backend(state_dtype)
+        backend, conv, recurrent = self._backend(
+            state_dtype, writes_state_checkpoints_in_forward=checkpoint_slots
+        )
         self._retain_capture_shape(backend, PROMPT - BUDGET)
         self._submit(scheduler, "x", PROMPT)
         self._prefill(scheduler, backend, inputs)
         op, row = self._plan(scheduler, backend)
         assert list(op.extend_state_checkpoint_lens) == [BOUNDARY - BUDGET]
         live = backend.forward_metadata
-        assert not backend.prepare_prefill_metadata(
-            PROMPT - BUDGET, 1, self.ForwardMode.EXTEND, capture=False
+        assert (
+            backend.prepare_prefill_metadata(
+                PROMPT - BUDGET, 1, self.ForwardMode.EXTEND, capture=False
+            )
+            is checkpoint_slots
         )
-        assert backend.forward_metadata is live
+        assert (backend.forward_metadata is live) is not checkpoint_slots
+        assert backend.prefill_metadata_is_capture_ready is checkpoint_slots
         self._forward(backend, *(t[BUDGET:] for t in inputs))
         ref_conv, ref_recurrent = self._reference(state_dtype, inputs)
         assert torch.equal(conv[row[2]], ref_conv)
@@ -418,7 +445,9 @@ class TestGdnStateCheckpointInForward:
 
         inputs = (self.raw, self.a, self.b)
         scheduler = _scheduler(self.ts, self.make_config, in_forward=True)
-        backend, conv, recurrent = self._backend(state_dtype)
+        backend, conv, recurrent = self._backend(
+            state_dtype, writes_state_checkpoints_in_forward=True
+        )
         bucket = 256
         static = [
             torch.zeros(bucket, *t.shape[1:], dtype=t.dtype, device="cuda")
@@ -486,7 +515,9 @@ class TestGdnStateCheckpointInForward:
         accepted = torch.tensor([1, 1, 2, 3], dtype=torch.int32, device="cuda")
 
         def resuming_backend():
-            backend, conv, recurrent = self._backend(state_dtype, spec_tokens=width)
+            backend, conv, recurrent = self._backend(
+                state_dtype, writes_state_checkpoints_in_forward=True, spec_tokens=width
+            )
             conv[resumed] = resumed_conv
             recurrent[resumed] = resumed_recurrent
             return backend, conv, recurrent
@@ -662,7 +693,12 @@ def test_startup_refuses_a_state_consumer_that_cannot_store_the_checkpoint(
     # The checkpoints sit at multiples of the bound pool's prefix granularity.
     pool.arena.runtime_contract.prefix_granularity = prefix_granularity
 
-    gdn = GdnAttnBackend(config, spec)
+    gdn = GdnAttnBackend(
+        config,
+        spec,
+        writes_state_checkpoints_in_forward=True,
+        defer_recurrent_state=False,
+    )
     gdn.set_cache_pool(pool)
     if prefix_granularity % 64 == 0:
         validate_state_checkpoint_in_forward(attn_backend=gdn, kv_pool=pool)
@@ -675,8 +711,8 @@ def test_startup_refuses_a_state_consumer_that_cannot_store_the_checkpoint(
         )
 
 
-def _checkpointing_state_backend(spec_tokens):
-    """The shared recurrent-state backend on CPU slabs, planning checkpoints.
+def _checkpointing_state_backend(spec_tokens, *, device):
+    """The shared recurrent-state backend planning checkpoints on small slabs.
 
     Building metadata launches no kernel, so the backend only declares the
     checkpointing scan (GDN's FlashInfer prefill) this host may lack.
@@ -690,12 +726,18 @@ def _checkpointing_state_backend(spec_tokens):
 
     backend = CheckpointingStateBackend(
         *_mamba_config_pair(
-            torch, heads=2, head_dim=2, spec_tokens=spec_tokens, max_bs=4
+            torch, heads=2, head_dim=2, spec_tokens=spec_tokens, max_bs=4, device=device
         )
     )
     backend.set_kv_pool(
         _ContractPool(
-            {0: ("linear_attention", torch.zeros(10, 12, 3), torch.zeros(10, 2, 2, 2))}
+            {
+                0: (
+                    "linear_attention",
+                    torch.zeros(10, 12, 3, device=device),
+                    torch.zeros(10, 2, 2, 2, device=device),
+                )
+            }
         )
     )
     backend.init_cuda_graph_state(max_bs=4)
@@ -710,7 +752,7 @@ def test_a_mixed_forward_with_verify_rows_gives_its_extend_rows_their_checkpoint
     # prompt -- the checkpoints being the second and the third.
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
-    backend = _checkpointing_state_backend(spec_tokens=3)
+    backend = _checkpointing_state_backend(spec_tokens=3, device="cpu")
     _init_mixed_round(backend, ForwardMode.EXTEND, 2, checkpoints=True, device="cpu")
     extend = backend.forward_metadata
     _init_mixed_round(backend, ForwardMode.MIXED, 4, checkpoints=True, device="cpu")
@@ -749,9 +791,38 @@ def test_a_mixed_forward_without_drafts_plans_its_checkpoints_over_every_row():
     # extend rows, so the plan counts every row; the decode rows store none.
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
-    backend = _checkpointing_state_backend(spec_tokens=1)
+    backend = _checkpointing_state_backend(spec_tokens=1, device="cpu")
     _init_mixed_round(backend, ForwardMode.MIXED, 4, checkpoints=True, device="cpu")
     assert backend._mixed_forward_metadata is None
     metadata = backend.forward_metadata
     assert metadata.scan_state_checkpoints.cu_starts.tolist() == [0, 2, 3, 3, 3]
     assert metadata.scan_checkpoint_rows.tolist() == [1, 2]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_scan_checkpoint_metadata_upload_does_not_synchronize():
+    from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
+        in_forward_state_checkpoints,
+    )
+
+    backend = _checkpointing_state_backend(spec_tokens=1, device="cuda")
+    lengths = torch.tensor([144, 100], dtype=torch.int32)
+    checkpoints = in_forward_state_checkpoints(
+        torch.tensor([128, 64], dtype=torch.int32),
+        lengths,
+        2,
+        {
+            "linear_attention": torch.tensor(
+                [[0, 1, 2]] * 2, dtype=torch.int32, device="cuda"
+            )
+        },
+        ("linear_attention",),
+    )
+    backend._scan_state_checkpoints(checkpoints, lengths)
+    torch.cuda.synchronize()
+    previous_sync_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        backend._scan_state_checkpoints(checkpoints, lengths)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_sync_mode)

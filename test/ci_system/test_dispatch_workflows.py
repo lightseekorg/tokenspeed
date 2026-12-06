@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import os
 import re
@@ -29,7 +30,6 @@ PR_TEST_WORKFLOWS = (
 MI450_STACK_KEYS = (
     "ROCM_NIGHTLY_INDEX",
     "ROCM_SDK_VERSION",
-    "ROCM_SYSTEMS_REF",
     "TORCH_DEVICE_PACKAGE",
     "TORCH_INDEX_URL",
     "TORCH_VERSION",
@@ -155,6 +155,11 @@ def test_amd_workflow_builds_architecture_matrices(
         .replace("${{ steps.changes.outputs.should_run }}", str(full).lower())
         .replace(
             "${{ steps.changes.outputs.should_run_import_check }}", str(imports).lower()
+        )
+        # No reviewer asked for every test.
+        .replace(
+            "${{ steps.changes.outputs.full_tests == 'true' && '--full-tests' || '' }}",
+            "",
         )
     )
     script = re.sub(r"\$\{\{ github.event_name.*?\}\}", "per-commit", script)
@@ -431,8 +436,8 @@ def test_k8s_dispatch_lists_every_supported_ci_yaml():
 
 
 def test_kernel_ut_tasks_cover_every_test_once_per_runner():
-    # NVIDIA runners split the kernel suite across part-i, part-ii and the
-    # post-submit task; AMD runs it in a single task.
+    # Include the remainder partitions and post-submit so future files cannot
+    # silently fall out of coverage or run twice on the same runner.
     root = REPO_ROOT / "tokenspeed-kernel/test"
     files = {
         path
@@ -442,7 +447,17 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
     assert files
     tasks = [
         load_yaml(REPO_ROOT / f"test/ci/ut/ut-tokenspeed-kernel{suffix}.yaml")
-        for suffix in ("-part-i", "-part-ii", "-post-submit", "")
+        for suffix in (
+            "-part-i",
+            "-part-ii",
+            "-part-iii",
+            "-part-iv",
+            "-part-v",
+            "-post-submit",
+            "",
+            "-part-amd-monokernel",
+            "-part-amd-ops",
+        )
     ]
     labels = {label for task in tasks for label in task["runner"]["labels"]}
     # Pin the runner set so dropping a runner from every task fails here.
@@ -451,7 +466,7 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
         "b200-1gpu",
         "gb200-1gpu",
         "b300-1gpu",
-        "amd-mi355-1gpu",
+        "amd-mi35x-1gpu-test",
     }
     for label in labels:
         executions = Counter()
@@ -462,18 +477,29 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
                 tokens = shlex.split(command)
                 arguments = tokens[tokens.index("pytest") + 1 :]
                 targets = [
-                    REPO_ROOT / arg for arg in arguments if not arg.startswith("-")
+                    path
+                    for arg in arguments
+                    if not arg.startswith("-")
+                    for path in REPO_ROOT.glob(arg.rstrip("/"))
                 ]
                 ignores = [
                     REPO_ROOT / arg.removeprefix("--ignore=")
                     for arg in arguments
                     if arg.startswith("--ignore=")
                 ]
+                patterns = [
+                    arg.removeprefix("--ignore-glob=")
+                    for arg in arguments
+                    if arg.startswith("--ignore-glob=")
+                ]
                 executions.update(
                     path
                     for path in files
                     if any(path.is_relative_to(target) for target in targets)
                     and not any(path.is_relative_to(ignore) for ignore in ignores)
+                    and not any(
+                        fnmatch.fnmatch(str(path), pattern) for pattern in patterns
+                    )
                 )
 
         assert executions == Counter({path: 1 for path in files}), label
@@ -960,6 +986,7 @@ def test_only_dedicated_tasks_declare_gb300():
         "kimi-k3-nvfp4-dspark-tp8-two-node-evalscope-aime26-gb300-slurm.yaml",
         "kimi-k3-nvfp4-tp8-two-node-evalscope-aime26-gb300-slurm.yaml",
         "qwen3.8-flash-next-nvfp4-tp4ep4-evalscope-agentic.yaml",
+        "ut-bf16-tp-projection-gb300-slurm.yaml",
     ]
 
 
@@ -1131,11 +1158,7 @@ def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
     gate = next(
         step for step in scan_steps if step.get("name") == "Check trusted source"
     )
-    matrix_step = next(
-        step
-        for step in scan_steps
-        if step.get("name") == "Build multi-node task matrix"
-    )
+    matrix_step = next(step for step in scan_steps if step.get("id") == "matrix")
     submit_script = next(
         step["run"]
         for step in submit["steps"]
@@ -1267,6 +1290,55 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
         "${{ matrix.runner == 'amd-mi45x-cpu-test'"
         " && 30 || inputs.timeout_minutes }}"
     )
+
+
+@pytest.mark.parametrize(
+    ("task_type", "runner", "task_name", "job_local_triton_cache"),
+    [
+        # AMD kernel unit tests share the warm Triton cache; AMD runtime unit
+        # tests, NVIDIA unit tests and eval jobs compile into a job-local one.
+        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel", False),
+        ("ut", "amd-mi35x-1gpu-test", "ut-tokenspeed-kernel-part-amd-ops", False),
+        ("ut", "amd-mi35x-1gpu-test", "import-tokenspeed-kernel-mi350", False),
+        ("ut", "amd-mi355-1gpu", "ut-runtime-1gpu-part-i", True),
+        ("ut", "b200-1gpu", "ut-tokenspeed-kernel", True),
+        ("eval", "amd-mi355-1gpu", "ut-tokenspeed-kernel", True),
+        ("perf", "amd-mi355-1gpu", "kernel-benchmark-amd-gfx950", False),
+    ],
+)
+def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
+    tmp_path, task_type, runner, task_name, job_local_triton_cache
+):
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    setup = next(
+        step
+        for step in workflow["jobs"]["test"]["steps"]
+        if step["name"] == "Set work directory"
+    )
+    script = setup["run"]
+    for expression, value in {
+        "github.workspace": str(tmp_path),
+        "github.run_id": "1234",
+        "github.run_attempt": "1",
+        "matrix.name": task_name,
+        "matrix.runner": runner,
+        "matrix.workflow_stage": "unit-test",
+        "matrix.type": task_type,
+    }.items():
+        script = script.replace("${{ " + expression + " }}", value)
+    env_file = tmp_path / "env"
+    subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "GITHUB_ENV": str(env_file)},
+        check=True,
+    )
+    job_env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    if job_local_triton_cache:
+        assert Path(job_env["TRITON_CACHE_DIR"]).is_relative_to(
+            Path(job_env["WORK_DIR"])
+        )
+    else:
+        assert "TRITON_CACHE_DIR" not in job_env
 
 
 @pytest.mark.parametrize(
@@ -1425,10 +1497,14 @@ def test_mi450_sim_uses_bounded_smoke_suite():
 
     assert task["env"]["MI450_SIM_RUN_TIMEOUT"] == "600"
     assert task["env"]["MI450_SIM_THREADS_PER_WORKER"] == "2"
-    assert 'config["cpu_thread_budget"] = thread_budget' in setup_script
+    assert 'config["max_ticks"] = 0' in setup_script
+    assert "rocm-systems" not in setup_script
+    assert "UV_CACHE_DIR=${UV_CACHE_DIR:-${PIP_CACHE_DIR}/uv}" in setup_script
     assert 'threads_per_emulator="${MI450_SIM_THREADS_PER_WORKER:-2}"' in (
         parallel_script
     )
+    assert '-n "${workers}"' in parallel_script
+    assert "--tx" not in parallel_script
     assert "/sys/fs/cgroup/cpu.max" in parallel_script
     assert task["env"]["MI450_SIM_TEST_ROOT"] != "tokenspeed-kernel/test"
     assert "tokenspeed-kernel/test/amd/ops/attention" in task["env"]["MI450_SIM_TESTS"]
@@ -1465,14 +1541,14 @@ def test_mi450_installers_receive_shared_stack(tmp_path, task_name, case):
         # A shared-file edit must reach both installers without task YAML edits.
         profile.write_text(
             (REPO_ROOT / "test/ci_system/mi450_sim_env.sh").read_text()
-            + "\nexport ROCM_SYSTEMS_REF=test-shared-revision\n"
+            + "\nexport ROCM_SDK_VERSION=test-shared-version\n"
         )
     # Replace only the installers that need root and external package downloads.
     (scripts / "setup_mi450_sim.sh").write_text(
         f"{mi450_env_dump_command()} > setup-env.json\n"
         f"exit {73 if case == 'setup-failure' else 0}\n"
     )
-    (scripts / "install_deps_rocm.sh").write_text(
+    (scripts / "install_kernel_deps_rocm.sh").write_text(
         'test "$WORKSPACE" = "$PWD" || exit 1\n'
         'test "$GFX_ARCH" = gfx1250 || exit 1\n'
         f"{mi450_env_dump_command()} > deps-env.json\n"
@@ -1522,6 +1598,10 @@ def test_standalone_mi450_setup_loads_shared_stack(tmp_path):
 def test_mi450_sim_pins_one_rocm_nightly():
     env = read_mi450_sim_env(REPO_ROOT / "test/ci_system/mi450_sim_env.sh")
 
+    assert env["ROCM_SDK_VERSION"] == "10.3.0a20261107"
+    assert env["TORCH_VERSION"] == "2.14.0+rocm10.3.0a20261107"
+    assert env["TORCHVISION_VERSION"] == "0.29.0+rocm10.3.0a20261107"
+
     # PyTorch requires the exact ROCm SDK build it was built against.
     rocm_build = f"+rocm{env['ROCM_SDK_VERSION']}"
     for name in ("TORCH_VERSION", "TORCHVISION_VERSION", "TORCH_DEVICE_PACKAGE"):
@@ -1529,9 +1609,12 @@ def test_mi450_sim_pins_one_rocm_nightly():
     assert env["TORCH_INDEX_URL"] == env["ROCM_NIGHTLY_INDEX"]
 
 
-def test_mi450_sim_uses_stock_triton_compatible_libhip_path():
+def test_mi450_sim_uses_stock_mirage_and_triton_compatible_libhip_path():
     script = (REPO_ROOT / "test/ci_system/run_mi450_rocjitsu.sh").read_text()
 
+    assert 'mirage="${rocm_root}/bin/mirage"' in script
+    assert "run --in-process" in script
+    assert "--cpu-thread-budget" in script
     assert 'libhip_path="${rocm_root}/lib/libamdhip64.so"' in script
     assert 'test -f "${libhip_path}"' in script
     assert 'export TRITON_LIBHIP_PATH="${libhip_path}"' in script

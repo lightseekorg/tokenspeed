@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -55,7 +56,8 @@ CacheGroupConfig Sliding(const std::string& id, std::int32_t block_granularity, 
     };
 }
 
-// A State group declares no token span: two slots per request.
+// A State group declares no token span: one live block per request in steady
+// state.
 CacheGroupConfig State(const std::string& id, std::int32_t packing) {
     return CacheGroupConfig{
         .group_id = id,
@@ -75,6 +77,7 @@ SchedulerConfig SizingConfig(Role role, std::int32_t prefix_granularity, std::in
     cfg.prefix_granularity = prefix_granularity;
     cfg.max_scheduled_tokens = chunk_tokens;
     cfg.max_batch_size = 1;
+    cfg.max_resident_requests = cfg.max_batch_size;
     cfg.decode_input_tokens = decode_width;
     cfg.overlap_schedule_depth = overlap_depth;
     cfg.disable_prefix_cache = disable_prefix_cache;
@@ -98,6 +101,21 @@ SchedulerConfig SizedConfig(SchedulerConfig cfg, std::int32_t usable_lcm_blocks)
     }
     SetTestSnapshotPool(cfg);
     return cfg;
+}
+
+TEST(CapacityModelSink, CountsTheRetainedHeadOncePerRequest) {
+    for (const auto role : {Role::kP, Role::kD, Role::kFused}) {
+        auto config = SizingConfig(role, 128, 4096, 8, 1, false, {Sliding("swa", 128, 1024, 24)});
+        config.max_batch_size = 8;
+        config.max_resident_requests = config.max_batch_size;
+        const auto without = CapacityModel(config);
+        config.cache_groups[0].sink_tokens = 16;
+        const auto with = CapacityModel(config);
+        EXPECT_EQ(with.SingleRequestGroupPages(524288)[0], without.SingleRequestGroupPages(524288)[0] + 1);
+        EXPECT_EQ(with.ConcurrentGroupPages(8LL * 524288, 524288)[0],
+                  without.ConcurrentGroupPages(8LL * 524288, 524288)[0] + 8);
+        EXPECT_EQ(with.SingleRequestGroupPages(0)[0], without.SingleRequestGroupPages(0)[0]);
+    }
 }
 
 std::vector<SchedulerConfig> Sweep() {
@@ -153,6 +171,34 @@ TEST(CapacityModelTest, MatchesTheSchedulerStartupBound) {
     }
 }
 
+TEST(CapacityModelTest, StopsTheTokenLimitShortOfInt32ByTheDecodeAndRoundingHeadroom) {
+    // 40000 pages of 65536 tokens would hold a request past INT32_MAX. On
+    // every role the bound stops short of it by the decode windows a step
+    // reserves past the limit, (overlap depth + 1) * decode width, and one
+    // prefix page.
+    constexpr std::int32_t kInt32Max = std::numeric_limits<std::int32_t>::max();
+    for (const Role role : {Role::kFused, Role::kP, Role::kD}) {
+        const CapacityModel eager{
+            SizingConfig(role, 65536, 65536, /*decode_width=*/1, /*overlap_depth=*/0, false, {Full("full", 65536, 1)})};
+        EXPECT_EQ(eager.MaxSingleRequestTokens(40000), kInt32Max - 1 - 65536);
+        const CapacityModel overlapped{
+            SizingConfig(role, 65536, 65536, /*decode_width=*/4, /*overlap_depth=*/1, false, {Full("full", 32768, 2)})};
+        EXPECT_EQ(overlapped.MaxSingleRequestTokens(40000), kInt32Max - 8 - 65536);
+    }
+}
+
+TEST(CapacityModelTest, SubmitRejectsATokenLimitPastTheInt32Headroom) {
+    constexpr std::int32_t kLimit = std::numeric_limits<std::int32_t>::max() - 1 - 65536;
+    Scheduler scheduler{WithHostPackingFromDevice(
+        SizedConfig(SizingConfig(Role::kFused, 65536, 65536, 1, 0, false, {Full("full", 65536, 1)}), 40000))};
+    EXPECT_EQ(scheduler.MaxSingleRequestTokens(), kLimit);
+    // One prompt token, and the rest of the limit as the generation budget.
+    EXPECT_NO_THROW(
+        scheduler.SubmitRequests({RequestSpec{.request_id = "at", .tokens = {1}, .max_new_tokens = kLimit - 1}}));
+    EXPECT_THROW(scheduler.SubmitRequests({RequestSpec{.request_id = "past", .tokens = {1}, .max_new_tokens = kLimit}}),
+                 std::invalid_argument);
+}
+
 TEST(CapacityModelTest, ConcurrentDemandCoversEveryAdmissibleSingleRequest) {
     // A pool sized for one live request of L tokens must hold the working
     // set the startup bound charges that request, in every group.
@@ -177,6 +223,7 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
     SchedulerConfig cfg = SizingConfig(Role::kFused, 64, 8192, /*decode_width=*/4, /*overlap_depth=*/1, false,
                                        {Full("full", 64, 12), State("state", 1), Sliding("swa", 64, 128, 3)});
     cfg.max_batch_size = 16;
+    cfg.max_resident_requests = cfg.max_batch_size;
     const CapacityModel model{cfg};
     const std::vector<std::int64_t> pages =
         model.ConcurrentGroupPages(/*max_total_tokens=*/65536, /*max_context_len=*/4096);
@@ -186,11 +233,11 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
     // an admission and the copy-in block it may hold beside it: 1024 + 16 *
     // (ceil(67 / 64) + 2 * ceil(63 / 64)).
     EXPECT_EQ(pages[0], 1024 + 16 * (2 + 1 + 1));
-    // A State group is two slots per request -- the checkpoint the next
-    // forward reads and the block it writes -- whatever its history.
-    EXPECT_EQ(model.SingleRequestGroupPages(4096)[1], 2);
+    // A State group's steady-state working set is one live block per request,
+    // whatever its history.
+    EXPECT_EQ(model.SingleRequestGroupPages(4096)[1], 1);
     EXPECT_EQ(model.SingleRequestGroupPages(0)[1], 0);
-    EXPECT_EQ(pages[1], 16 * 2);
+    EXPECT_EQ(pages[1], 16);
     // Each request retains ceil((127 + 4 + 4 + 63) / 64) window pages plus
     // the one lookback block a tail handover holds and the copy-in block
     // beside it; one in-flight chunk adds the three blocks a 128-token window
@@ -199,7 +246,7 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
 
     // The prefill role protects no in-flight decode step and keeps writing
     // past no published tail block: the full group's protected spill and its
-    // copy-in block disappear; the State group's two slots hold on every
+    // copy-in block disappear; the State group's live slot holds on every
     // role.
     SchedulerConfig prefill = cfg;
     prefill.role = Role::kP;
@@ -209,10 +256,10 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
     }
     const std::vector<std::int64_t> prefill_pages = CapacityModel{prefill}.ConcurrentGroupPages(65536, 4096);
     EXPECT_EQ(prefill_pages[0], 1024 + 16 * (1 + 1));
-    EXPECT_EQ(prefill_pages[1], 16 * 2);
+    EXPECT_EQ(prefill_pages[1], 16);
     SchedulerConfig decode = prefill;
     decode.role = Role::kD;
-    EXPECT_EQ(CapacityModel{decode}.ConcurrentGroupPages(65536, 4096)[1], 16 * 2);
+    EXPECT_EQ(CapacityModel{decode}.ConcurrentGroupPages(65536, 4096)[1], 16);
 }
 
 // A request holds copy-in blocks beside the copy sources a tail handover

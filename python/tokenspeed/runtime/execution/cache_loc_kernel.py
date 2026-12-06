@@ -32,7 +32,7 @@ from tokenspeed.runtime.utils.triton import tl, triton
 logger = get_colorful_logger(__name__)
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["max_pages", "uniform_input_length"])
 def compute_out_cache_loc_kernel(
     # Input pointers
     input_lengths_ptr,  # [batch_size] or None for uniform mode
@@ -74,10 +74,11 @@ def compute_out_cache_loc_kernel(
     width. It only feeds the overflow test, the clamp and the row stride,
     none of which need a compile-time constant.
     """
+    tl.static_assert(out_cache_loc_ptr.dtype.element_ty == tl.int64)
     # Program ID represents which request we're processing
-    req_idx = tl.program_id(0)
+    req_idx = tl.program_id(0).to(tl.int64)
 
-    valid_cache_len = tl.load(cache_start_ptr + req_idx)
+    valid_cache_len = tl.load(cache_start_ptr + req_idx).to(tl.int64)
 
     if input_lengths_ptr is not None:
         input_length = tl.load(input_lengths_ptr + req_idx)
@@ -111,7 +112,7 @@ def compute_out_cache_loc_kernel(
 
         # Load page IDs from the batch-ordered page table.
         page_ptrs = page_table_ptr + req_idx * max_pages + page_indices
-        page_ids = tl.load(page_ptrs, mask=mask, other=0)
+        page_ids = tl.load(page_ptrs, mask=mask, other=0).to(tl.int64)
 
         # Compute physical cache locations
         cache_locs = page_ids * page_size + offsets_in_page
@@ -127,7 +128,7 @@ def compute_out_cache_loc_kernel(
         tl.store(output_ptrs, cache_locs, mask=mask)
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["uniform_input_length"])
 def fused_decode_input_prep_kernel(
     # Inputs
     req_pool_indices_ptr,  # [batch_size]
@@ -197,13 +198,14 @@ def fused_decode_input_prep(
     )
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["max_draft_prefix"])
 def dflash_prepare_decode_kernel(
     output_tokens_ptr,
     accept_lengths_ptr,
     req_pool_indices_ptr,
     valid_cache_lengths_ptr,
     draft_seq_lens_ptr,
+    block_end_lens_ptr,
     block_ids_ptr,
     block_positions_ptr,
     verify_width: tl.constexpr,
@@ -219,6 +221,7 @@ def dflash_prepare_decode_kernel(
     prefix_len = old_len + accept_len
     prefix_len = tl.minimum(prefix_len, max_draft_prefix)
     tl.store(draft_seq_lens_ptr + req_idx, prefix_len)
+    tl.store(block_end_lens_ptr + req_idx, prefix_len + draft_query_width)
 
     safe_accept = tl.minimum(tl.maximum(accept_len, 1), verify_width)
     current_token = tl.load(
@@ -242,6 +245,7 @@ def dflash_prepare_decode(
     req_pool_indices: torch.Tensor,
     valid_cache_lengths: torch.Tensor,
     draft_seq_lens: torch.Tensor,
+    block_end_lens: torch.Tensor,
     block_ids: torch.Tensor,
     block_positions: torch.Tensor,
     verify_width: int,
@@ -249,7 +253,8 @@ def dflash_prepare_decode(
     max_draft_prefix: int,
 ) -> None:
     """Advance the DFLASH block anchor in one launch: the committed prefix
-    length (clamped to the draft table's capacity), the anchor token, and the
+    length (clamped to the draft table's capacity), the block-end length
+    (prefix plus ``draft_query_width``), the anchor token, and the
     block's positions. Write locations are NOT computed here — the drafter
     publishes the block window through the draft router
     (``publish_draft_step_locations``), the single slot-math owner."""
@@ -262,6 +267,7 @@ def dflash_prepare_decode(
         req_pool_indices,
         valid_cache_lengths,
         draft_seq_lens,
+        block_end_lens,
         block_ids,
         block_positions,
         verify_width=verify_width,

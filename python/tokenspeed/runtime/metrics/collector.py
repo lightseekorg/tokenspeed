@@ -62,13 +62,19 @@ class EngineMetrics:
         labelnames = list(labels.keys())
         self.num_requests_running = factory.gauge(
             name="tokenspeed:num_requests_running",
-            documentation="Requests with scheduler-side generation state (decode path).",
+            documentation="Requests in the dispatched forward batch, excluding idle padding and transfer waits.",
+            labelnames=labelnames,
+            multiprocess_mode="livemax",
+        )
+        self.num_requests_inflight = factory.gauge(
+            name="tokenspeed:num_requests_inflight",
+            documentation="Requests admitted and not finished, including PD transfer and waiting states.",
             labelnames=labelnames,
             multiprocess_mode="livemax",
         )
         self.num_requests_waiting = factory.gauge(
             name="tokenspeed:num_requests_waiting",
-            documentation="Requests waiting in the C++ scheduler queue.",
+            documentation="Requests waiting for scheduler admission, restore, a decode execution permit, or pause resume.",
             labelnames=labelnames,
             multiprocess_mode="livemax",
         )
@@ -101,6 +107,73 @@ class EngineMetrics:
                 4096.0,
                 8192.0,
             ],
+        )
+        self.spec_decode_accept_length = factory.histogram(
+            name="tokenspeed:spec_decode_accept_length",
+            documentation="Accepted tokens including bonus per verify request-slot.",
+            labelnames=labelnames,
+            buckets=[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0],
+        )
+        self.request_spec_decode_accept_length = factory.histogram(
+            name="tokenspeed:request_spec_decode_accept_length",
+            documentation=(
+                "Mean output tokens per verify round, including bonus, "
+                "per ended speculative request."
+            ),
+            labelnames=labelnames,
+            buckets=[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0],
+        )
+        self.prefix_cache_hit_ratio = factory.histogram(
+            name="tokenspeed:prefix_cache_hit_ratio",
+            documentation="Admission cache hits divided by prompt tokens, weighted by prompt tokens.",
+            labelnames=labelnames,
+            buckets=[0.0, 0.25, 0.5, 0.75, 1.0],
+        )
+        self.prefix_device_hit_ratio = factory.histogram(
+            name="tokenspeed:prefix_device_hit_ratio",
+            documentation="Admission Device cache hits divided by prompt tokens, weighted by prompt tokens.",
+            labelnames=labelnames,
+            buckets=[0.0, 0.25, 0.5, 0.75, 1.0],
+        )
+        self.prefix_host_hit_ratio = factory.histogram(
+            name="tokenspeed:prefix_host_hit_ratio",
+            documentation="Admission Host cache hits divided by prompt tokens, weighted by prompt tokens.",
+            labelnames=labelnames,
+            buckets=[0.0, 0.25, 0.5, 0.75, 1.0],
+        )
+        self.decode_prefix_cache_hit_ratio = factory.histogram(
+            name="tokenspeed:decode_prefix_cache_hit_ratio",
+            documentation="Decode-local admission cache hits divided by prompt tokens, weighted by prompt tokens.",
+            labelnames=labelnames,
+            buckets=[0.0, 0.25, 0.5, 0.75, 1.0],
+        )
+        self.decode_prefix_prompt_tokens = factory.counter(
+            name="tokenspeed:decode_prefix_prompt_tokens",
+            documentation="Prompt tokens admitted by the decode-local scheduler.",
+            labelnames=labelnames,
+        )
+        self.decode_prefix_hit_tokens = factory.counter(
+            name="tokenspeed:decode_prefix_hit_tokens",
+            documentation="Prompt tokens served by the decode-local prefix cache at admission.",
+            labelnames=labelnames,
+        )
+        self.kv_cache_resident_usage_perc = factory.gauge(
+            name="tokenspeed:kv_cache_resident_usage_perc",
+            documentation="Resident KV pages including reclaimable prefix entries divided by usable pages, 0-1.",
+            labelnames=labelnames,
+            multiprocess_mode="livemax",
+        )
+        self.num_resident_kv_tokens = factory.gauge(
+            name="tokenspeed:num_resident_kv_tokens",
+            documentation="KV tokens held by resident pages including reclaimable prefix entries.",
+            labelnames=labelnames,
+            multiprocess_mode="livemax",
+        )
+        self.request_completion_tokens = factory.histogram(
+            name="tokenspeed:request_completion_tokens",
+            documentation="Output tokens per ended request, including a prefill bootstrap token.",
+            labelnames=labelnames,
+            buckets=[0.0, 1.0, 8.0, 32.0, 128.0, 512.0, 2048.0, 8192.0],
         )
         self.spec_decode_num_accepted_tokens = factory.counter(
             name="tokenspeed:spec_decode_num_accepted_tokens",
@@ -149,9 +222,11 @@ class EngineMetrics:
             documentation=(
                 "Requests the scheduler aborted because a capacity retraction "
                 "could not image its victim (retraction snapshot pool, image "
-                "rows or Host L2 exhausted); clients may resubmit them. Forced "
-                "retractions from --debug-force-retraction-interval aborted "
-                "the same way count too."
+                "rows or Host L2 exhausted), or because a lone request made no "
+                "progress for 4096 consecutive scheduler plans; clients may "
+                "resubmit them. Forced retractions from "
+                "--debug-force-retraction-interval aborted the same way count "
+                "too."
             ),
             labelnames=labelnames,
         )
@@ -174,15 +249,15 @@ class EngineMetrics:
         self.kv_token_usage_ratio = factory.gauge(
             name="tokenspeed:kv_token_usage_perc",
             documentation=(
-                "Fraction of usable KV pages resident (active plus reclaimable "
-                "prefix-cache entries), 0-1."
+                "Fraction of usable KV pages held by active requests "
+                "(excludes reclaimable entries), 0-1."
             ),
             labelnames=labelnames,
             multiprocess_mode="livemax",
         )
         self.num_used_tokens = factory.gauge(
             name="tokenspeed:num_used_tokens",
-            documentation="KV tokens held by resident pages (active plus reclaimable).",
+            documentation="KV tokens held by active requests (excludes reclaimable entries).",
             labelnames=labelnames,
             multiprocess_mode="livemax",
         )
@@ -200,7 +275,7 @@ class EngineMetrics:
         )
         self.num_prefill_inflight_queue_reqs = factory.gauge(
             name="tokenspeed:num_prefill_inflight_queue_reqs",
-            documentation="Prefill requests whose KV a transfer still pins.",
+            documentation="Prefill requests after their final forward result and before PD completion.",
             labelnames=labelnames,
             multiprocess_mode="livemax",
         )
@@ -210,9 +285,15 @@ class EngineMetrics:
             labelnames=labelnames,
             multiprocess_mode="livemax",
         )
+        self.num_decode_kv_wait_reqs = factory.gauge(
+            name="tokenspeed:num_decode_kv_wait_reqs",
+            documentation="Decode requests waiting for the prefill peer's KV: admitted with destination pages held, with no schedulable work.",
+            labelnames=labelnames,
+            multiprocess_mode="livemax",
+        )
         self.num_decode_transfer_queue_reqs = factory.gauge(
             name="tokenspeed:num_decode_transfer_queue_reqs",
-            documentation="Decode requests whose KV a transfer still pins.",
+            documentation="Decode requests waiting for remote prefill KV (alias of KV wait).",
             labelnames=labelnames,
             multiprocess_mode="livemax",
         )
@@ -242,7 +323,11 @@ class EngineMetrics:
         self.time_to_first_token_seconds = factory.histogram(
             name="tokenspeed:time_to_first_token_seconds",
             documentation=(
-                "Wall time from request creation to its first output token, on this role."
+                "Wall time from request creation to this role's first output token. "
+                "On a decode role this is the first local decode output; a remote "
+                "prefill's bootstrap token alone does not end it, except when that "
+                "token ends the request, so the wait for a decode execution permit "
+                "is included."
             ),
             labelnames=labelnames,
             buckets=[
@@ -288,7 +373,10 @@ class EngineMetrics:
         )
         self.decode_time_seconds = factory.histogram(
             name="tokenspeed:decode_time_seconds",
-            documentation="Wall time from the first token to the request's end.",
+            documentation=(
+                "Wall time from this role's first output token to the request's end. "
+                "On a decode role this starts at the first local decode output."
+            ),
             labelnames=labelnames,
             buckets=[
                 0.001,
@@ -308,9 +396,28 @@ class EngineMetrics:
                 60.0,
             ],
         )
+        self.e2e_time_per_output_token_seconds = factory.histogram(
+            name="tokenspeed:e2e_time_per_output_token_seconds",
+            documentation="Time from first emitted chunk to request end divided by tokens after the first chunk.",
+            labelnames=labelnames,
+            buckets=[
+                0.001,
+                0.002,
+                0.005,
+                0.01,
+                0.02,
+                0.05,
+                0.1,
+                0.2,
+                0.5,
+                1.0,
+                2.0,
+                5.0,
+            ],
+        )
         self.time_per_output_token_seconds = factory.histogram(
             name="tokenspeed:time_per_output_token_seconds",
-            documentation="Decode time divided by generated tokens after the first one.",
+            documentation="Time between nonempty emitted chunks divided by tokens in the later chunk.",
             labelnames=labelnames,
             buckets=[
                 0.001,
@@ -351,6 +458,11 @@ class EngineMetrics:
             documentation=(
                 "Admitted prompt tokens served from the Device prefix cache (L1)."
             ),
+            labelnames=labelnames,
+        )
+        self.prefix_peer_hit_tokens = factory.counter(
+            name="tokenspeed:prefix_peer_hit_tokens",
+            documentation="Additional Device peer tokens used at first prefill dispatch.",
             labelnames=labelnames,
         )
         self.prefix_host_hit_tokens = factory.counter(
@@ -403,11 +515,17 @@ class EngineMetrics:
         )
 
     def set_scheduler_snapshot(
-        self, *, running: int, waiting: int, kv_cache_usage_ratio: float
+        self,
+        *,
+        running: int,
+        inflight: int,
+        waiting: int,
+        kv_cache_usage_ratio: float,
     ) -> None:
         if not self.enabled:
             return
         self.num_requests_running.labels(**self.labels).set(running)
+        self.num_requests_inflight.labels(**self.labels).set(inflight)
         self.num_requests_waiting.labels(**self.labels).set(waiting)
         self.kv_cache_usage_ratio.labels(**self.labels).set(kv_cache_usage_ratio)
 
@@ -419,6 +537,7 @@ class EngineMetrics:
         self,
         *,
         running: int,
+        inflight: int,
         waiting: int,
         num_active_pages: int,
         num_total_pages: int,
@@ -429,6 +548,7 @@ class EngineMetrics:
         ratio = num_active_pages / num_total_pages if num_total_pages else 0.0
         self.set_scheduler_snapshot(
             running=running,
+            inflight=inflight,
             waiting=waiting,
             kv_cache_usage_ratio=ratio,
         )
@@ -450,6 +570,10 @@ class EngineMetrics:
         )
         self.spec_decode_num_accepted_tokens.labels(**self.labels).inc(
             max(0, accepted_draft_tokens)
+        )
+        total = max(0, accepted_draft_tokens) + num_decode_slots
+        self.spec_decode_accept_length.labels(**self.labels).observe_weighted(
+            total / num_decode_slots, total=total, weight=num_decode_slots
         )
 
     def record_jit_compiles(self, stats: "CompileStats | None") -> None:
@@ -499,13 +623,14 @@ class EngineMetrics:
             return
         used = min(max(used_pages, 0), total_pages)
         active = min(max(active_pages, 0), total_pages)
-        self.kv_token_usage_ratio.labels(**self.labels).set(used / total_pages)
-        self.num_used_tokens.labels(**self.labels).set(
+        self.kv_token_usage_ratio.labels(**self.labels).set(active / total_pages)
+        self.kv_cache_resident_usage_perc.labels(**self.labels).set(used / total_pages)
+        active_tokens = active * token_capacity // total_pages
+        self.num_used_tokens.labels(**self.labels).set(active_tokens)
+        self.num_resident_kv_tokens.labels(**self.labels).set(
             used * token_capacity // total_pages
         )
-        self.num_free_tokens.labels(**self.labels).set(
-            (total_pages - active) * token_capacity // total_pages
-        )
+        self.num_free_tokens.labels(**self.labels).set(token_capacity - active_tokens)
 
     def record_prefill_queues(
         self, *, prealloc: int, inflight: int, retracted: int
@@ -517,11 +642,12 @@ class EngineMetrics:
         self.num_retracted_queue_reqs.labels(**self.labels).set(max(retracted, 0))
 
     def record_decode_queues(
-        self, *, prealloc: int, transfer: int, retracted: int
+        self, *, prealloc: int, kv_wait: int, transfer: int, retracted: int
     ) -> None:
         if not self.enabled:
             return
         self.num_decode_prealloc_queue_reqs.labels(**self.labels).set(max(prealloc, 0))
+        self.num_decode_kv_wait_reqs.labels(**self.labels).set(max(kv_wait, 0))
         self.num_decode_transfer_queue_reqs.labels(**self.labels).set(max(transfer, 0))
         self.num_retracted_queue_reqs.labels(**self.labels).set(max(retracted, 0))
 
@@ -554,9 +680,34 @@ class EngineMetrics:
         if self.enabled and math.isfinite(seconds) and seconds >= 0.0:
             self.time_per_output_token_seconds.labels(**self.labels).observe(seconds)
 
+    def observe_e2e_time_per_output_token(self, seconds: float) -> None:
+        if self.enabled and math.isfinite(seconds) and seconds >= 0.0:
+            self.e2e_time_per_output_token_seconds.labels(**self.labels).observe(
+                seconds
+            )
+
     def record_completion_tokens(self, count: int) -> None:
         if self.enabled and count > 0:
             self.completion_tokens.labels(**self.labels).inc(count)
+
+    def observe_request_completion_tokens(self, count: int) -> None:
+        if self.enabled:
+            self.request_completion_tokens.labels(**self.labels).observe(count)
+
+    def observe_request_spec_decode_accept_length(self, accept_length: float) -> None:
+        if self.enabled:
+            self.request_spec_decode_accept_length.labels(**self.labels).observe(
+                accept_length
+            )
+
+    def record_decode_prefix_hits(self, prompt: int, hit: int) -> None:
+        if not self.enabled or prompt <= 0:
+            return
+        self.decode_prefix_prompt_tokens.labels(**self.labels).inc(prompt)
+        self.decode_prefix_hit_tokens.labels(**self.labels).inc(hit)
+        self.decode_prefix_cache_hit_ratio.labels(**self.labels).observe_weighted(
+            hit / prompt, total=hit, weight=prompt
+        )
 
     def record_grammar_queue(self, waiting: int) -> None:
         if self.enabled:
@@ -568,16 +719,30 @@ class EngineMetrics:
         device_hit_tokens: int,
         host_hit_tokens: int,
         l3_hit_tokens: int,
+        peer_hit_tokens: int = 0,
     ) -> None:
         """Counters gained since the last report (the Rust host diffs them)."""
         if not self.enabled:
             return
         if prompt_tokens > 0:
             self.prefix_prompt_tokens.labels(**self.labels).inc(prompt_tokens)
+            for metric, hit in (
+                (
+                    self.prefix_cache_hit_ratio,
+                    device_hit_tokens + host_hit_tokens + peer_hit_tokens,
+                ),
+                (self.prefix_device_hit_ratio, device_hit_tokens),
+                (self.prefix_host_hit_ratio, host_hit_tokens),
+            ):
+                metric.labels(**self.labels).observe_weighted(
+                    hit / prompt_tokens, total=hit, weight=prompt_tokens
+                )
         if device_hit_tokens > 0:
             self.prefix_device_hit_tokens.labels(**self.labels).inc(device_hit_tokens)
         if host_hit_tokens > 0:
             self.prefix_host_hit_tokens.labels(**self.labels).inc(host_hit_tokens)
+        if peer_hit_tokens > 0:
+            self.prefix_peer_hit_tokens.labels(**self.labels).inc(peer_hit_tokens)
         if l3_hit_tokens > 0:
             self.prefix_l3_hit_tokens.labels(**self.labels).inc(l3_hit_tokens)
 
@@ -632,12 +797,21 @@ class KVTransferMetrics:
             ],
         )
         # `stage` is the bounded TransferPoll state the request was stuck in:
-        # "bootstrapping" (prefill never received the cache manifest) or
+        # "bootstrapping" (prefill never received the cache manifest),
+        # "waiting_for_announcement" (a prefill under deferred allocation
+        # never admitted the request: decode never announced it),
+        # "waiting_for_admission" (decode never published its manifest) or
         # "waiting_for_input" (decode never received the transfer-done signal).
         self.kv_transfer_timeouts = factory.counter(
             name="tokenspeed:kv_transfer_timeouts",
             documentation="KV transfers that timed out, by transfer stage.",
             labelnames=[*labelnames, "stage"],
+        )
+        self.kv_transfer_request_size_bytes = factory.histogram(
+            name="tokenspeed:kv_transfer_request_size_bytes",
+            documentation="Bytes moved by one KV transfer send.",
+            labelnames=labelnames,
+            buckets=[0.0, 1024.0, 1048576.0, 1073741824.0],
         )
         self.kv_transfer_size_bytes = factory.counter(
             name="tokenspeed:kv_transfer_size_bytes",
@@ -665,7 +839,10 @@ class KVTransferMetrics:
         self.kv_transfer_failures.labels(**self.labels).inc()
 
     def record_kv_transfer_size(self, bytes_moved: int) -> None:
-        if self.enabled and bytes_moved > 0:
+        if not self.enabled or bytes_moved < 0:
+            return
+        self.kv_transfer_request_size_bytes.labels(**self.labels).observe(bytes_moved)
+        if bytes_moved > 0:
             self.kv_transfer_size_bytes.labels(**self.labels).inc(bytes_moved)
 
     def observe_kv_transfer_latency(self, transfer_time_seconds: float) -> None:

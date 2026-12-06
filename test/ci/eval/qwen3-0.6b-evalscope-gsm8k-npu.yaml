@@ -1,0 +1,67 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-qwen3-0.6b-gsm8k-npu
+type: eval
+workflow_stage: model-test
+triggers:
+  - per-commit
+  - post-submit
+  - manual
+model_sources:
+  - python/tokenspeed/runtime/models/qwen3.py
+runner:
+  labels:
+    - tokenspeed-npu-arm64-1npu
+env:
+  CI: "true"
+  TORCH_DEVICE_BACKEND_AUTOLOAD: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:False"
+  TORCH_HCCL_ZERO_COPY: "0"
+  TASK_QUEUE_ENABLE: "1"
+  ASCEND_LAUNCH_BLOCKING: "0"
+  CARGO_BUILD_JOBS: "8"
+  CMAKE_BUILD_PARALLEL_LEVEL: "8"
+install:
+  - test -r /data/weights/Qwen3-0.6B/config.json
+  - bash test/ci_system/install_deps_npu.sh
+server:
+  command: >-
+    PYTHONPATH="$PWD/python:$PWD/tokenspeed-kernel/python:$PWD/tokenspeed-kernel-npu/python:$PWD/tokenspeed-scheduler/python"
+    python3 -m tokenspeed.cli serve
+    --model /data/weights/Qwen3-0.6B
+    --served-model-name Qwen3-0.6B
+    --device npu --tensor-parallel-size 1 --dtype bfloat16
+    --attention-backend mha --sampling-backend greedy
+    --disable-prefill-graph --enforce-eager --disable-pdl
+    --max-model-len 4096 --max-num-seqs 4 --max-total-tokens 16384
+    --host 127.0.0.1 --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 600
+    interval: 5
+eval:
+  install:
+    - |
+      if [ -n "${EVALSCOPE_VENV:-}" ]; then
+        test -x "$EVALSCOPE_VENV/bin/evalscope" &&
+        PYTHONPATH= "$EVALSCOPE_VENV/bin/python" -c 'from importlib.metadata import version; assert version("evalscope") == "1.15.1"'
+      else
+        python3 -m uv venv --seed --clear /tmp/evalscope-perf &&
+        python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.15.1'
+      fi
+  command: >-
+    PYTHONPATH=
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    ${EVALSCOPE_VENV:-/tmp/evalscope-perf}/bin/evalscope eval
+    --model Qwen3-0.6B
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets gsm8k
+    --dataset-hub huggingface
+    --dataset-args '{"gsm8k":{"dataset_id":"openai/gsm8k"}}'
+    --limit 100
+    --eval-batch-size 4
+    --stream
+    --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":1024,"extra_body":{"chat_template_kwargs":{"enable_thinking":false}}}'
+report:
+  github_step_summary: true
+score_threshold: 0.6

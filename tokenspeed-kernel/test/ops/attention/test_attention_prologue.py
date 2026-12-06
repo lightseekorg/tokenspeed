@@ -50,22 +50,31 @@ from attention_prologue_helpers import (
     slots,
     split,
 )
+from tokenspeed_kernel.numerics.torch.kvcache import torch_quantize_fp4_kv
 from tokenspeed_kernel.ops.attention.prologue import (
+    ConvBatch,
+    ConvStream,
+    FP4BlockScales,
     FP8TensorScales,
     HeadKVCache,
     HeadNorm,
     KVCacheFormat,
+    KVShortConv,
     MLAExpandedKV,
     MRope,
     MXFP8Scales,
     PerTokenHeadPlanes,
+    RelativeHeadNorm,
     RopeStyle,
     Rotary,
     gqa_prologue,
     mla_prologue,
     qk_norm_rope,
 )
-from tokenspeed_kernel.ops.attention.prologue.triton import _gqa_prologue_kernel
+from tokenspeed_kernel.ops.attention.prologue.triton import (
+    _gqa_prologue_fp4_parallel_kernel,
+    _gqa_prologue_kernel,
+)
 from tokenspeed_kernel.ops.embedding import apply_rope, apply_rope_mla
 from tokenspeed_kernel.ops.kvcache.triton import (
     fused_fp8_set_kv_buffer,
@@ -79,7 +88,20 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-from utils import assert_no_triton_compile
+from utils import (
+    ARENA_DIM,
+    ARENA_HKV,
+    ARENA_HQ,
+    ARENA_LARGE_SLOTS,
+    ARENA_SMALL_SLOTS,
+    ARENA_TOKENS,
+    arena_caches,
+    arena_slots,
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    needs_amd_arena_key,
+    skip_without_arena_memory,
+)
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -197,6 +219,150 @@ def test_triton_rounds_once(
     )
 
 
+@pytest.mark.parametrize("solution", [None, "composite", "triton"])
+@pytest.mark.parametrize("tokens", [1, 17])
+def test_required_norm_rounding_matches_bf16_norm_then_rope(solution, tokens):
+    hq, hkv, dim = 4, 2, 128
+    inputs = qkv(tokens, hq, hkv, dim, seed=821)
+    norm = dataclasses.replace(head_norm(dim, 0.0, 822), round_before_rope=True)
+    rotary = Rotary(
+        cos_sin_cache(dim),
+        torch.arange(tokens, device="cuda") + 31,
+        RopeStyle.NEOX,
+        None,
+    )
+    locations = slots(tokens, tokens + 5, seed=823)
+    q, k, v = split(inputs.clone(), hq, hkv, dim)
+    q, k = qk_rmsnorm(
+        q, k, norm.q_weight, norm.k_weight, norm.eps, weight_offset=norm.weight_offset
+    )
+    prepared = torch.cat((q, k, v), dim=-1)
+    actual = run_gqa(
+        solution,
+        inputs,
+        hq,
+        hkv,
+        dim,
+        norm=norm,
+        rotary=rotary,
+        fmt=KVCacheFormat.NATIVE,
+        return_kv=True,
+        slots=locations,
+        total=tokens + 5,
+    )
+    expected = run_gqa(
+        None,
+        prepared,
+        hq,
+        hkv,
+        dim,
+        norm=None,
+        rotary=rotary,
+        fmt=KVCacheFormat.NATIVE,
+        return_kv=True,
+        slots=locations,
+        total=tokens + 5,
+    )
+    for produced, reference in zip(actual, expected):
+        assert bytes_equal(produced, reference)
+
+
+def test_required_norm_rounding_rejects_an_incompatible_override():
+    q, k, v = split(qkv(1, 4, 2, 128, seed=824), 4, 2, 128)
+    norm = dataclasses.replace(head_norm(128, 0.0, 825), round_before_rope=True)
+    key, value = gqa_cache(2, 2, 128, BF16)
+    with pytest.raises(NoKernelFoundError, match="materialized_qk_norm"):
+        gqa_prologue(
+            q,
+            k,
+            v,
+            norm=norm,
+            rotary=None,
+            cache=HeadKVCache(key, value, None, torch.tensor([1], device="cuda")),
+            query_dtype=q.dtype,
+            return_kv=True,
+            solution=None,
+            override="triton_relative_gqa_prologue",
+        )
+
+
+@pytest.mark.parametrize(
+    "head_dim, style, weight_offset, scale",
+    [
+        (128, RopeStyle.NEOX, 0.0, 30.0),
+        (64, RopeStyle.GPTJ, 1.0, 1.0),
+        (256, RopeStyle.NEOX, 0.0, 0.02),
+    ],
+)
+def test_required_norm_rounding_solutions_agree_on_large_batches(
+    head_dim, style, weight_offset, scale
+):
+    """The fused solution sums each head's statistic in qk_rmsnorm's order:
+    a different order moves about one element in a million by a unit in the
+    last place, so a batch this size exposes it."""
+    tokens, hq, hkv = 520, 12, 2
+    inputs = qkv(tokens, hq, hkv, head_dim, seed=831) * scale
+    norm = dataclasses.replace(
+        head_norm(head_dim, weight_offset, 832), round_before_rope=True
+    )
+    rotary = Rotary(
+        cos_sin_cache(head_dim),
+        torch.randperm(tokens, device="cuda") * 7,
+        style,
+        None,
+    )
+    locations = slots(tokens, tokens + 5, seed=833)
+    args = dict(
+        norm=norm,
+        rotary=rotary,
+        fmt=KVCacheFormat.NATIVE,
+        return_kv=True,
+        slots=locations,
+        total=tokens + 5,
+    )
+    fused = run_gqa("triton", inputs, hq, hkv, head_dim, **args)
+    composite = run_gqa("composite", inputs, hq, hkv, head_dim, **args)
+    for produced, reference in zip(fused, composite):
+        assert bytes_equal(produced, reference)
+
+
+def test_required_norm_rounding_replays_changed_inputs_and_slots():
+    tokens, hq, hkv, dim = 17, 4, 2, 128
+    inputs = qkv(tokens, hq, hkv, dim, seed=826)
+    norm = dataclasses.replace(head_norm(dim, 0.0, 827), round_before_rope=True)
+    rotary = Rotary(
+        cos_sin_cache(dim), torch.arange(tokens, device="cuda"), RopeStyle.NEOX, None
+    )
+    locations = slots(tokens, tokens + 5, seed=828)
+
+    def run():
+        return run_gqa(
+            None,
+            inputs,
+            hq,
+            hkv,
+            dim,
+            norm=norm,
+            rotary=rotary,
+            fmt=KVCacheFormat.NATIVE,
+            return_kv=True,
+            slots=locations,
+            total=tokens + 5,
+        )
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for seed in (829, 830):
+        inputs.copy_(qkv(tokens, hq, hkv, dim, seed=seed))
+        locations.copy_(locations.roll(1))
+        graph.replay()
+        for produced, reference in zip(captured, run()):
+            assert bytes_equal(produced, reference)
+
+
 @pytest.mark.parametrize("solution", [None, "composite"])
 def test_a_zero_offset_keeps_negative_zero_weights(solution):
     """A -0.0 weight flips each normalized value's sign, as the multiplication does."""
@@ -208,7 +374,7 @@ def test_a_zero_offset_keeps_negative_zero_weights(solution):
         q.clone(),
         k.clone(),
         v,
-        norm=HeadNorm(weight, weight, 0.0, 1e-6),
+        norm=HeadNorm(weight, weight, 0.0, 1e-6, round_before_rope=False),
         rotary=None,
         cache=HeadKVCache(k_cache, v_cache, None, slots(tokens, 8, seed=61)),
         query_dtype=q.dtype,
@@ -296,6 +462,8 @@ def test_a_q_pe_view_with_singleton_strides_is_the_rope_channels():
 
 
 def test_an_mla_override_past_its_token_head_limit_raises():
+    if not current_platform().is_nvidia:
+        pytest.skip("only NVIDIA caps the one-launch MLA prologue's token-heads")
     tokens, heads, rank, rope = 2049, 16, 512, 64
     q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=145)
     with pytest.raises(ValueError, match="does not serve"):
@@ -312,6 +480,83 @@ def test_an_mla_override_past_its_token_head_limit_raises():
             solution=None,
             override="triton_mla_prologue",
         )
+
+
+def test_amd_prefill_chunks_take_the_one_launch_mla_prologue():
+    """On AMD a prefill chunk (here 4096 rows of 16 heads, past NVIDIA's
+    token-head cap) selects the one-launch MLA prologue, which agrees with the
+    composite: the same cache rows, the FP8 query within one E4M3 step where
+    the two round the rotation differently."""
+    if not current_platform().is_amd:
+        pytest.skip("the uncapped one-launch MLA prologue is AMD's")
+    tokens, heads, rank, rope = 4096, 16, 512, 64
+    q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=146)
+    g = torch.Generator(device="cuda").manual_seed(147)
+    rotary = Rotary(
+        cos_sin_cache(rope, max_pos=8192),
+        torch.randint(0, 8192, (tokens,), device="cuda", generator=g),
+        RopeStyle.GPTJ,
+        None,
+    )
+    destination = torch.randperm(2 * tokens, device="cuda", generator=g)[:tokens]
+    runs = []
+    for override in (None, "composite_mla_prologue"):
+        cache = poisoned_latent(2 * tokens, rank + rope, FP8)
+        out = mla_prologue(
+            mla_query(q_nope, rope),
+            q_pe,
+            latent.clone(),
+            expanded=None,
+            rotary=rotary,
+            cache=latent_target(cache, destination),
+            solution=None,
+            override=override,
+        )
+        runs.append((out.query, cache[destination]))
+    (query, rows), (composite_query, composite_rows) = runs
+    assert query.dtype == composite_query.dtype == FP8
+    torch.testing.assert_close(
+        query.float(), composite_query.float(), rtol=2**-3, atol=2**-9
+    )
+    torch.testing.assert_close(
+        rows.float(), composite_rows.float(), rtol=2**-3, atol=2**-9
+    )
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_a_nope_prefill_chunk_is_the_store_conversion(owned):
+    """A GLM-5.3 TP4 prefill chunk (16 heads, ragged 8195 rows, NoPE) through
+    the one-launch MLA prologue: the FP8 query and latent rows are exactly the
+    BF16 inputs converted, every row in its own slot, and a row the write
+    mask does not own keeps the slot's poison."""
+    if not current_platform().is_amd:
+        pytest.skip("the uncapped one-launch MLA prologue is AMD's")
+    tokens, heads, rank, rope = 8195, 16, 512, 64
+    q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=148)
+    g = torch.Generator(device="cuda").manual_seed(149)
+    destination = torch.randperm(2 * tokens, device="cuda", generator=g)[:tokens]
+    mask = torch.rand(tokens, device="cuda", generator=g) < 0.75 if owned else None
+    cache = poisoned_latent(2 * tokens, rank + rope, FP8)
+    poison = cache.clone()
+    out = mla_prologue(
+        mla_query(q_nope, rope),
+        q_pe,
+        latent,
+        expanded=None,
+        rotary=None,
+        cache=latent_target(cache, destination, write_mask=mask),
+        solution=None,
+        override="triton_mla_prologue",
+    )
+    assert out.query.dtype == FP8
+    assert bytes_equal(out.query[..., :rank], q_nope.to(FP8))
+    assert bytes_equal(out.query[..., rank:], q_pe.to(FP8))
+    rows = cache[destination, 0]
+    if mask is None:
+        assert bytes_equal(rows, latent.to(FP8))
+    else:
+        assert bytes_equal(rows[mask], latent[mask].to(FP8))
+        assert bytes_equal(rows[~mask], poison[destination[~mask], 0])
 
 
 @pytest.mark.parametrize("override", ["composite_mla_prologue", "triton_mla_prologue"])
@@ -1538,11 +1783,19 @@ def test_mla_triton_declines_what_it_does_not_cover(case):
     "token_heads,expected",
     [
         (32768, "triton_mla_prologue"),
-        (32769, "composite_mla_prologue"),
+        (
+            32769,
+            (
+                "composite_mla_prologue"
+                if current_platform().is_nvidia
+                else "triton_mla_prologue"
+            ),
+        ),
     ],
 )
 def test_mla_selection_follows_the_measured_limit(token_heads, expected):
-    """DeepSeek at TP8 with 16 heads reaches 32768 at 2048 tokens."""
+    """DeepSeek at TP8 with 16 heads reaches 32768 at 2048 tokens; NVIDIA
+    caps the one-launch write there, AMD measured it faster at every size."""
     traits = {
         "token_heads": token_heads,
         "expanded": False,
@@ -1885,8 +2138,12 @@ def _mrope(rotary: Rotary, section: tuple[int, ...]) -> Rotary:
         (dict(q=lambda r: r["q"].view(4, 4, 1, 64)), "is not \\[tokens"),
         (dict(q=lambda r: r["q"][0, 0]), "is not \\[tokens"),
         # Caches: dense rows of packed heads, one geometry and dtype.
-        (dict(cache__k_cache=lambda c: c.k_cache.unsqueeze(1)), "slots, heads"),
+        (
+            dict(cache__k_cache=lambda c: c.k_cache.unsqueeze(1).unsqueeze(1)),
+            "slots, heads",
+        ),
         (dict(cache__k_cache=lambda c: c.k_cache.flatten(1)), "slots, heads"),
+        (dict(cache__k_cache=lambda c: c.k_cache.unsqueeze(1)), "one geometry"),
         (dict(cache__v_cache=lambda c: c.v_cache[..., :32]), "one geometry"),
         (dict(cache__v_cache=lambda c: c.v_cache[:, :1].contiguous()), "one geometry"),
         (dict(cache__v_cache=lambda c: c.v_cache[:2]), "one geometry"),
@@ -2172,16 +2429,19 @@ def _scale(dtype: torch.dtype, rows: int, width: int = 1):
     [
         # Query, q_pe and latent: shapes, one dtype, dense channels, RoPE width.
         (dict(query=lambda r: r["query"].flatten(1)), "tokens, heads"),
-        (dict(query=lambda r: r["query"].float()), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].double()), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].to(FP8)), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].to(torch.int16)), "fp16 or bf16"),
+        (dict(query=lambda r: r["query"].float()), "fp16, bf16"),
+        (dict(query=lambda r: r["query"].double()), "fp16, bf16"),
+        (
+            dict(query=lambda r: r["query"].to(FP8)),
+            "absorbed NoPE attention with an FP8 cache",
+        ),
+        (dict(query=lambda r: r["query"].to(torch.int16)), "fp16, bf16"),
         (
             dict(
                 query=lambda r: r["query"].float(),
                 override=lambda r: "triton_mla_prologue",
             ),
-            "fp16 or bf16",
+            "fp16, bf16",
         ),
         (dict(latent_cache=lambda r: r["latent_cache"][:, :64]), "latent_cache"),
         (dict(latent_cache=lambda r: r["latent_cache"].unsqueeze(1)), "latent_cache"),
@@ -2378,7 +2638,7 @@ def test_prologue_kernels_constrain_only_traits_the_entries_state(monkeypatch):
 
     stated = {}
 
-    def spy(mode, dtype, traits, solution, override):
+    def spy(mode, dtype, traits, features, solution, override):
         stated[mode] = {key for key, _ in traits}
         raise LookupError
 
@@ -2393,16 +2653,132 @@ def test_prologue_kernels_constrain_only_traits_the_entries_state(monkeypatch):
             assert set(spec.traits) <= keys | bounds, spec.name
 
 
+@pytest.mark.parametrize("inline_scales", [False, True], ids=["separate", "inline"])
+@pytest.mark.parametrize("tokens", [7, 513], ids=["small", "prefill"])
+@pytest.mark.parametrize(
+    ("dim", "rope_dim", "style", "mrope", "dtype", "query_dtype"),
+    [
+        (256, 64, RopeStyle.NEOX, MRope((11, 11, 10), True), BF16, BF16),
+        (64, 40, RopeStyle.NEOX, MRope((8, 7, 5), False), BF16, BF16),
+        (128, 128, RopeStyle.GPTJ, None, torch.float16, FP8),
+        (64, 0, RopeStyle.NEOX, None, BF16, BF16),
+    ],
+    ids=["interleaved-mrope", "non-power-of-two-mrope", "gptj-fp8-query", "no-rope"],
+)
+def test_fp4_gqa_prologue_matches_composite(
+    inline_scales, tokens, dim, rope_dim, style, mrope, dtype, query_dtype
+):
+    hq, hkv = 4, 2
+    q_with_gate = qkv(tokens, hq * 2, hkv, dim, seed=41, dtype=dtype)
+    q, k, v = split(q_with_gate, hq * 2, hkv, dim)
+    q = q.view(tokens, hq, 2, dim)[:, :, 0]
+    positions = torch.arange(tokens, device="cuda") + 21
+    if mrope is not None:
+        positions = torch.stack((positions, positions + 5, positions + 7))
+    rotary = (
+        Rotary(cos_sin_cache(rope_dim), positions, style, mrope) if rope_dim else None
+    )
+    norm = head_norm(dim, 1.0, seed=42) if rope_dim else None
+    if tokens == 7:
+        loc = torch.tensor([5, 12, 1, 0, -1], dtype=torch.int32, device="cuda")
+    else:
+        loc = torch.arange(tokens - 2, -2, -1, dtype=torch.int32, device="cuda")
+        v[0, :6] = torch.tensor(
+            [-0.0, 0.25, -float("nan"), float("nan"), -float("inf"), float("inf")],
+            dtype=dtype,
+            device="cuda",
+        )
+    # Separate V scales interleave groups of four slots.
+    cache_rows = max(16, ((tokens + 3) // 4) * 4)
+
+    def run(solution):
+        # The allocator can leave padding between token rows, including for
+        # FlatKV heads whose packed byte width is not a multiple of 16.
+        width = dim // 2 + (dim // 16 if inline_scales else 0)
+        keys, values = (
+            torch.zeros(
+                (cache_rows, hkv * width + 3), dtype=torch.uint8, device="cuda"
+            )[:, : hkv * width].view(cache_rows, hkv, width)
+            for _ in range(2)
+        )
+        scales = None
+        if not inline_scales:
+            scale_pages = torch.zeros(
+                (2, cache_rows, hkv, dim // 16), dtype=torch.uint8, device="cuda"
+            )
+            scales = FP4BlockScales(k=scale_pages[0], v=scale_pages[1])
+        out = gqa_prologue(
+            q,
+            k,
+            v,
+            norm=norm,
+            rotary=rotary,
+            cache=HeadKVCache(keys, values, scales, loc),
+            query_dtype=query_dtype,
+            return_kv=True,
+            solution=solution,
+            override=None,
+        )
+        written = (
+            (keys, values) if scales is None else (keys, values, scales.k, scales.v)
+        )
+        return out.q, out.k, out.v, *written
+
+    for fused, reference in zip(run("triton"), run("composite"), strict=True):
+        assert bytes_equal(fused, reference)
+
+
+@pytest.mark.parametrize("tokens", [2, 257], ids=["small", "prefill"])
+def test_fp4_gqa_prologue_writes_past_int32_byte_offsets(tokens):
+    dim, hkv = 256, 2
+    width = dim // 2 + dim // 16
+    far_slot = (1 << 31) // (hkv * width) + 1
+    if torch.cuda.mem_get_info()[0] < 6 * 1024**3:
+        pytest.skip("FP4 far-end caches require at least 6 GiB of device memory")
+    k_cache, v_cache = (
+        torch.empty((far_slot + 1, hkv, width), dtype=torch.uint8, device="cuda")
+        for _ in range(2)
+    )
+    k_cache[0].zero_()
+    v_cache[0].zero_()
+    q, k, v = split(qkv(tokens, 4, hkv, dim, seed=61), 4, hkv, dim)
+    k[1].fill_(float("nan"))
+    v[1].fill_(float("nan"))
+    loc = torch.tensor([far_slot, 0], dtype=torch.int32, device="cuda")
+    out = gqa_prologue(
+        q,
+        k,
+        v,
+        norm=head_norm(dim, 1.0, seed=62) if tokens > 2 else None,
+        rotary=None,
+        cache=HeadKVCache(k_cache, v_cache, None, loc),
+        query_dtype=q.dtype,
+        return_kv=True,
+        solution="triton",
+        override=None,
+    )
+    for dest, rows in ((k_cache, out.k), (v_cache, out.v)):
+        payload, scales = torch_quantize_fp4_kv(rows[0].view(hkv, dim))
+        assert torch.equal(dest[far_slot], torch.cat((payload, scales), dim=-1))
+        assert not dest[0].any()
+
+
 @pytest.mark.parametrize("mrope", [None, MRope((16, 8, 8), False)])
-def test_gqa_token_count_reuses_compiled_tiles(mrope):
+@pytest.mark.parametrize(
+    ("fp4", "dim"),
+    [(False, 64), (True, 64), (True, 256)],
+    ids=["native", "fp4-inline", "fp4-d256"],
+)
+def test_gqa_token_count_reuses_compiled_tiles(mrope, fp4, dim):
     """Warm each tile size once; token counts and index offsets then reuse it."""
-    from tokenspeed_kernel.ops.attention.prologue.triton import _gqa_prologue_kernel
     from utils import assert_no_triton_compile
 
-    hq, hkv, dim = 4, 2, 64
-    table = cos_sin_cache(dim)
+    hq, hkv = 4, 2
+    table = cos_sin_cache(64)
     norm = head_norm(dim, 1.0, seed=201)
-    k_cache, v_cache = gqa_cache(2048, hkv, dim, BF16)
+    width = dim // 2 + dim // 16 if fp4 else dim
+    k_cache, v_cache = gqa_cache(2048, hkv, width, torch.uint8 if fp4 else BF16)
+    first_slot = int(fp4)
 
     def run(count, offset):
         q, k, v = split(qkv(count, hq, hkv, dim, seed=202), hq, hkv, dim)
@@ -2420,19 +2796,28 @@ def test_gqa_token_count_reuses_compiled_tiles(mrope):
                 k_cache,
                 v_cache,
                 None,
-                torch.arange(-offset, count, device="cuda")[offset:],
+                torch.arange(first_slot - offset, first_slot + count, device="cuda")[
+                    offset:
+                ],
             ),
             query_dtype=q.dtype,
             return_kv=True,
             solution="triton",
             override=None,
         )
-        assert bytes_equal(k_cache[:count].flatten(1), out.k)
-        assert bytes_equal(v_cache[:count].flatten(1), v)
+        for dest, rows in ((k_cache, out.k), (v_cache, v)):
+            actual = dest[first_slot : first_slot + count]
+            if fp4:
+                packed, scale = torch_quantize_fp4_kv(rows.view(count, hkv, dim))
+                assert torch.equal(actual, torch.cat((packed, scale), dim=-1))
+            else:
+                assert bytes_equal(actual.flatten(1), rows)
 
     for count in (32, 128, 512):
         run(count, 0)
-    with assert_no_triton_compile(_gqa_prologue_kernel):
+    with assert_no_triton_compile(
+        _gqa_prologue_kernel, _gqa_prologue_fp4_parallel_kernel
+    ):
         for count in (1, 7, 33, 48, 63, 97, 129, 192, 255, 320, 513, 777, 1024):
             for offset in (0, 1):
                 run(count, offset)
@@ -2472,12 +2857,14 @@ def test_mla_token_count_reuses_compiled_tiles():
 
 
 def test_mla_token_count_needs_one_binary_per_token_tile():
-    """The token count is unspecialized: one count per token tile size warms
-    every count of that tile, including 1 and multiples of 16."""
+    """The token count is unspecialized: one launch under kernel warmup
+    prepares every token tile for every count, including 1 and multiples of
+    16."""
     from tokenspeed_kernel.ops.embedding.triton import (
         _mla_rope_set_kv_buffer_kernel,
         select_mla_kv_block_n,
     )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     heads, rank, rope = 4, 512, 64
     table = cos_sin_cache(rope)
@@ -2500,17 +2887,14 @@ def test_mla_token_count_needs_one_binary_per_token_tile():
         assert bytes_equal(out.query[..., :rank], q_nope)
         assert bytes_equal(cache[:count, 0, :rank], latent[:, :rank])
 
-    # Warm counts are neither 1 nor multiples of 16, a class the sweep never hits.
-    warm = (33, 257, 449, 673, 897, 1121)
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(33)
+
     sweep = (1, 16, 48, 208, 224, 256, 320, 432, 448, 512, 640, 672, 768, 880, 896)
     sweep += (960, 1088, 1120, 1280, 1536)
-    tiles = {select_mla_kv_block_n(count, heads) for count in warm}
-    assert {select_mla_kv_block_n(count, heads) for count in sweep} <= tiles
-    for count in warm:
-        run(count)
-    with assert_no_triton_compile(_mla_rope_set_kv_buffer_kernel):
-        for count in sweep:
-            run(count)
+    assert {select_mla_kv_block_n(count, heads) for count in sweep} == set(range(1, 7))
+    assert_warmup_covers((_mla_rope_set_kv_buffer_kernel,), warm, run, sweep)
 
 
 @pytest.mark.parametrize("fused", ["composite", "triton"])
@@ -2593,7 +2977,7 @@ def test_the_fused_kernel_declines_the_storeless_form():
             solution=None,
             override="triton_mla_prologue",
         )
-    with pytest.raises(ValueError, match="native latent caches"):
+    with pytest.raises(ValueError, match="native or packed MXFP8 latent caches"):
         from tokenspeed_kernel.ops.attention.prologue import latent_store
 
         latent_store(
@@ -2655,3 +3039,421 @@ def test_mla_writes_strided_fp8_pages_without_touching_padding(
     assert bytes_equal(got, ref)
     assert bytes_equal(cache, flat.view_as(cache))
     assert bytes_equal(storage[:, page_size:], padding)
+
+
+def _relative_norm(
+    tokens, hq, hkv, dim, rel_dim, extent, *, value_norm, tau, seed, kv_conv=None
+):
+    """Relative head steps with strided relative rows, as the model slices them."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rand(*shape, dtype=BF16):
+        return torch.randn(*shape, generator=g, device="cuda").to(dtype)
+
+    relative = rand(tokens, 8 + hq * rel_dim)[:, 8:].view(tokens, hq, rel_dim)
+    return RelativeHeadNorm(
+        relative=relative,
+        projection=(0.1 * rand(rel_dim, extent, dtype=torch.float32)).to(BF16),
+        q_scale=(1 + 0.25 * rand(hq, dim, dtype=torch.float32)).to(BF16),
+        k_scale=(1 + 0.25 * rand(hkv, dim, dtype=torch.float32)).to(BF16),
+        rel_scale=(1 + 0.25 * rand(hq, rel_dim, dtype=torch.float32)).to(BF16),
+        q_threshold=6.0,
+        k_threshold=5.0,
+        rel_threshold=3.0,
+        clip_eps=1e-6,
+        value_norm_eps=1e-6 if value_norm else None,
+        q_output_scale=(
+            0.5 + torch.rand(tokens, generator=g, device="cuda") if tau else None
+        ),
+        kv_conv=kv_conv,
+    )
+
+
+def _kv_conv(tokens, requests, hkv, dim, *, dynamic, publish, extend, seed):
+    """A K/V convolution over ``requests`` uniform chunks, K and V adjacent in
+    one wider ring as local layers keep them. With three or more requests the
+    second has no prior state, the third publishes into a hole, and the last
+    is a padded row."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g, device="cuda")
+
+    taps, chunk, channels = 4, tokens // requests, hkv * dim
+    ring_rows = taps - 1 + max(chunk, 8)
+    ring = rand(requests + 2, ring_rows, 8 + 2 * channels).to(BF16)[:, :, 8:]
+    pages = requests + 3
+    checkpoints = [rand(pages, taps - 1, channels).to(BF16) for _ in range(2)]
+    if dynamic:
+        weights = [(0.5 * rand(taps, channels)).to(BF16).mT for _ in range(2)]
+        coefficients = [0.3 * rand(tokens, hkv, taps) for _ in range(2)]
+    else:
+        weights = [(0.5 * rand(channels, taps)).to(BF16) for _ in range(2)]
+        coefficients = [None, None]
+    indices = torch.arange(1, requests + 1, dtype=torch.int32, device="cuda")
+    has_state = torch.ones(requests, dtype=torch.bool, device="cuda")
+    seq_lens = torch.arange(requests, dtype=torch.int32, device="cuda") * 37 + 1000
+    live = torch.arange(2, requests + 2, dtype=torch.int32, device="cuda")
+    if requests >= 3:
+        has_state[1] = False
+        seq_lens[1] = chunk
+        live[2] = 0
+        indices[-1] = -1
+    block_table = torch.zeros(requests, 4, dtype=torch.int32, device="cuda")[:, 1:]
+    block_table[:, 0] = live + 1
+    block_table[:, 1] = live
+    streams = [
+        ConvStream(
+            weight=weights[i],
+            dynamic_weights=coefficients[i],
+            ring=ring[:, :, i * channels : (i + 1) * channels],
+            checkpoint=checkpoints[i],
+        )
+        for i in range(2)
+    ]
+    return KVShortConv(
+        k=streams[0],
+        v=streams[1],
+        batch=ConvBatch(
+            cu_seqlens=torch.arange(
+                0, tokens + 1, chunk, dtype=torch.int32, device="cuda"
+            ),
+            # A graph bucket's index buffer outlasts the batch's rows.
+            seq_idx=(
+                torch.arange(tokens + 5, dtype=torch.int32, device="cuda") // chunk
+            ).clamp(max=requests - 1),
+            cache_indices=indices,
+            has_initial_state=has_state,
+            seq_lens=seq_lens,
+            block_table=block_table,
+            num_extends=requests if extend else 0,
+            publish_live=publish,
+        ),
+        output_scale=(taps * (2 if dynamic else 1) + 1) ** -0.5,
+    )
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 33, 200])  # 200: the heads, then one GEMM
+@pytest.mark.parametrize("value_norm", [True, False])
+@pytest.mark.parametrize("tau", [True, False])
+@pytest.mark.parametrize("return_kv", [True, False])
+def test_relative_head_steps_fuse_with_the_kv_write(tokens, value_norm, tau, return_kv):
+    """The fused prologue under relative head steps writes the composite's
+    bytes (``rel_mha_head_norms``, then the cache store): query, K/V rows,
+    relative logits and both caches, rows past the slots left unwritten."""
+    hq, hkv, dim, rel_dim, extent, total = 12, 2, 128, 32, 1024, 512
+    inputs = qkv(tokens, hq, hkv, dim, seed=3)
+    norm = _relative_norm(
+        tokens, hq, hkv, dim, rel_dim, extent, value_norm=value_norm, tau=tau, seed=4
+    )
+    rows = slots(max(tokens - 2, 1), total, seed=5)  # graph padding past the slots
+    results = {}
+    for solution in ("composite", "triton"):
+        q, k, v = split(inputs.clone(), hq, hkv, dim)
+        k_cache, v_cache = gqa_cache(total, hkv, dim, BF16)
+        out = gqa_prologue(
+            q.view(tokens, hq, dim),
+            k,
+            v,
+            norm=norm,
+            rotary=None,
+            cache=HeadKVCache(k_cache, v_cache, None, rows),
+            query_dtype=q.dtype,
+            return_kv=return_kv,
+            solution=solution,
+            override=None,
+        )
+        results[solution] = (out, k_cache, v_cache)
+    (want, want_k, want_v), (got, got_k, got_v) = (
+        results["composite"],
+        results["triton"],
+    )
+    assert bytes_equal(got.q, want.q)
+    assert bytes_equal(got.rel_logits, want.rel_logits)
+    assert got.rel_logits.shape == (tokens, hq, extent)
+    assert bytes_equal(got_k, want_k) and bytes_equal(got_v, want_v)
+    if return_kv:
+        assert bytes_equal(got.k, want.k) and bytes_equal(got.v, want.v)
+    else:
+        assert got.k is None and got.v is None
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 33, 200])
+@pytest.mark.parametrize("value_norm", [True, False])
+@pytest.mark.parametrize("conv", [False, True])
+def test_relative_head_steps_fuse_with_an_mxfp8_kv_write(tokens, value_norm, conv):
+    """Into an MXFP8 cache the fused prologue writes the composite's bytes
+    (``rel_mha_head_norms``, then ``quantize_store_kv_mxfp8``): fp8 rows and
+    their interleaved scale words, rows past the slots left unwritten, with
+    and without the decode K/V convolution."""
+    hq, hkv, dim, rel_dim, extent, total = 12, 2, 128, 32, 1024, 512
+    inputs = qkv(tokens, hq, hkv, dim, seed=23)
+    rows = slots(max(tokens - 2, 1), total, seed=25)  # graph padding past the slots
+    results = {}
+    for solution in ("composite", "triton"):
+        kv_conv = (
+            _kv_conv(
+                tokens,
+                tokens,
+                hkv,
+                dim,
+                dynamic=False,
+                publish=True,
+                extend=False,
+                seed=26,
+            )
+            if conv
+            else None
+        )
+        norm = _relative_norm(
+            tokens,
+            hq,
+            hkv,
+            dim,
+            rel_dim,
+            extent,
+            value_norm=value_norm,
+            tau=False,
+            seed=24,
+            kv_conv=kv_conv,
+        )
+        q, k, v = split(inputs.clone(), hq, hkv, dim)
+        k_cache, v_cache = gqa_cache(total, hkv, dim, FP8)
+        k_sf, v_sf = (
+            torch.full(
+                (total // 128, hkv, 1, 32, 4, 4), 255, dtype=torch.uint8, device="cuda"
+            ).view(torch.float8_e8m0fnu)
+            for _ in range(2)
+        )
+        out = gqa_prologue(
+            q.view(tokens, hq, dim),
+            k,
+            v,
+            norm=norm,
+            rotary=None,
+            cache=HeadKVCache(
+                k_cache, v_cache, MXFP8Scales(k=k_sf, v=v_sf, page_tokens=128), rows
+            ),
+            query_dtype=q.dtype,
+            return_kv=False,
+            solution=solution,
+            override=None,
+        )
+        results[solution] = (out, k_cache, v_cache, k_sf, v_sf)
+    (want, *want_planes), (got, *got_planes) = results["composite"], results["triton"]
+    assert bytes_equal(got.q, want.q)
+    assert bytes_equal(got.rel_logits, want.rel_logits)
+    assert all(bytes_equal(a, b) for a, b in zip(got_planes, want_planes))
+
+
+def test_relative_head_steps_select_the_fused_kernel_for_native_caches():
+    """A native cache takes the fused kernel; an FP8 cache, which it does not
+    convert, takes the composite, and an override that cannot serve raises.
+    A query asked for in FP8 is the fused query converted once."""
+    hq, hkv, dim, total, tokens = 12, 2, 128, 64, 8
+    inputs = qkv(tokens, hq, hkv, dim, seed=6)
+    norm = _relative_norm(
+        tokens, hq, hkv, dim, 32, 1024, value_norm=True, tau=False, seed=7
+    )
+    rows = slots(tokens, total, seed=8)
+
+    def run(cache_dtype, query_dtype=BF16, **kwargs):
+        q, k, v = split(inputs.clone(), hq, hkv, dim)
+        k_cache, v_cache = gqa_cache(total, hkv, dim, cache_dtype)
+        return gqa_prologue(
+            q.view(tokens, hq, dim),
+            k,
+            v,
+            norm=norm,
+            rotary=None,
+            cache=HeadKVCache(k_cache, v_cache, None, rows),
+            query_dtype=query_dtype,
+            return_kv=False,
+            **kwargs,
+        )
+
+    fused = run(BF16, solution=None, override=None)
+    named = run(BF16, solution=None, override="triton_relative_gqa_prologue")
+    assert bytes_equal(fused.q, named.q)
+    fp8_query = run(
+        BF16,
+        torch.float8_e4m3fn,
+        solution=None,
+        override="triton_relative_gqa_prologue",
+    )
+    assert fp8_query.q.dtype == torch.float8_e4m3fn
+    assert bytes_equal(fp8_query.q, fused.q.to(torch.float8_e4m3fn))
+    assert bytes_equal(fp8_query.rel_logits, fused.rel_logits)
+    composite = run(FP8, solution=None, override=None)
+    assert bytes_equal(composite.rel_logits, fused.rel_logits)
+    with pytest.raises(ValueError):
+        run(FP8, solution=None, override="triton_relative_gqa_prologue")
+    with pytest.raises(ValueError):
+        run(BF16, solution=None, override="triton_gqa_prologue")
+
+
+@pytest.mark.parametrize("requests,chunk", [(1, 8), (4, 4), (4, 1)])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("publish", [False, True])
+@pytest.mark.parametrize("return_kv", [False, True])
+def test_relative_head_steps_fuse_the_kv_convolution(
+    requests, chunk, dynamic, publish, return_kv
+):
+    """Over a decode batch the fused prologue convolves the K/V rows as
+    ``inkling_ring_sconv`` does: the composite's bytes in the query, relative
+    logits, K/V rows and caches, and in the conv ring rows and published
+    windows, padded requests, stateless requests and holes included."""
+    hq, hkv, dim, rel_dim, extent, total = 12, 2, 128, 16, 1024, 256
+    tokens = requests * chunk
+    inputs = qkv(tokens, hq, hkv, dim, seed=13)
+    rows = slots(tokens, total, seed=15)
+    results = {}
+    for solution in ("composite", "triton"):
+        conv = _kv_conv(
+            tokens,
+            requests,
+            hkv,
+            dim,
+            dynamic=dynamic,
+            publish=publish,
+            extend=False,
+            seed=16,
+        )
+        norm = _relative_norm(
+            tokens,
+            hq,
+            hkv,
+            dim,
+            rel_dim,
+            extent,
+            value_norm=True,
+            tau=dynamic,
+            seed=14,
+            kv_conv=conv,
+        )
+        q, k, v = split(inputs.clone(), hq, hkv, dim)
+        k_cache, v_cache = gqa_cache(total, hkv, dim, BF16)
+        out = gqa_prologue(
+            q.view(tokens, hq, dim),
+            k,
+            v,
+            norm=norm,
+            rotary=None,
+            cache=HeadKVCache(k_cache, v_cache, None, rows),
+            query_dtype=q.dtype,
+            return_kv=return_kv,
+            solution=solution,
+            override=None,
+        )
+        state = (conv.k.ring, conv.k.checkpoint, conv.v.checkpoint)
+        results[solution] = (out, k_cache, v_cache, *state)
+    (want, *want_state), (got, *got_state) = results["composite"], results["triton"]
+    assert bytes_equal(got.q, want.q)
+    assert bytes_equal(got.rel_logits, want.rel_logits)
+    assert all(bytes_equal(a, b) for a, b in zip(got_state, want_state))
+    before = _kv_conv(
+        tokens,
+        requests,
+        hkv,
+        dim,
+        dynamic=dynamic,
+        publish=publish,
+        extend=False,
+        seed=16,
+    )
+    assert not bytes_equal(got_state[2], before.k.ring)
+    assert bytes_equal(got_state[3], before.k.checkpoint) != publish
+    if return_kv:
+        assert bytes_equal(got.k, want.k) and bytes_equal(got.v, want.v)
+
+
+def test_relative_kv_convolution_of_extend_batches_takes_the_composite():
+    """An extend batch, whose pre-chunk taps read the checkpoint, takes the
+    composite; the fused kernel, decode batches only, cannot serve it."""
+    hq, hkv, dim, total, tokens = 12, 2, 128, 64, 8
+    inputs = qkv(tokens, hq, hkv, dim, seed=17)
+    rows = slots(tokens, total, seed=18)
+
+    def run(extend, override):
+        conv = _kv_conv(
+            tokens,
+            1,
+            hkv,
+            dim,
+            dynamic=False,
+            publish=True,
+            extend=extend,
+            seed=19,
+        )
+        norm = _relative_norm(
+            tokens,
+            hq,
+            hkv,
+            dim,
+            16,
+            1024,
+            value_norm=True,
+            tau=False,
+            seed=20,
+            kv_conv=conv,
+        )
+        q, k, v = split(inputs.clone(), hq, hkv, dim)
+        k_cache, v_cache = gqa_cache(total, hkv, dim, BF16)
+        return gqa_prologue(
+            q.view(tokens, hq, dim),
+            k,
+            v,
+            norm=norm,
+            rotary=None,
+            cache=HeadKVCache(k_cache, v_cache, None, rows),
+            query_dtype=q.dtype,
+            return_kv=False,
+            solution=None,
+            override=override,
+        )
+
+    decode = run(False, "triton_relative_gqa_prologue")
+    assert decode.rel_logits is not None
+    extend = run(True, None)
+    assert bytes_equal(extend.q, run(True, "composite_gqa_prologue").q)
+    with pytest.raises(ValueError):
+        run(True, "triton_relative_gqa_prologue")
+
+
+# A small KV arena and one past 2 GiB: serving sizes the arena after startup's
+# warm-up (a small probe arena, then the full one), and on AMD Triton keys a
+# binary on whether a tensor's storage fits in 2 GiB, so the kernels that write
+# the arena do not specialize its pointers.
+@needs_amd_arena_key
+def test_gqa_prologue_serves_a_large_arena_with_the_small_arenas_binary():
+    skip_without_arena_memory()
+    q, k, v = split(
+        qkv(ARENA_TOKENS, ARENA_HQ, ARENA_HKV, ARENA_DIM, seed=3),
+        ARENA_HQ,
+        ARENA_HKV,
+        ARENA_DIM,
+    )
+
+    def write(slots: int, first: int):
+        k_cache, v_cache = arena_caches(slots)
+        loc = arena_slots(first)
+        gqa_prologue(
+            q,
+            k,
+            v,
+            norm=None,
+            rotary=None,
+            cache=HeadKVCache(k_cache, v_cache, None, loc),
+            query_dtype=q.dtype,
+            return_kv=False,
+            solution="triton",
+            override=None,
+        )
+        return k_cache[loc].clone(), v_cache[loc].clone()
+
+    small = write(ARENA_SMALL_SLOTS, 0)
+    # The large arena's rows sit past 2 GiB, at its far end.
+    with assert_no_triton_compile(_gqa_prologue_kernel):
+        large = write(ARENA_LARGE_SLOTS, ARENA_LARGE_SLOTS - ARENA_SMALL_SLOTS)
+    torch.cuda.synchronize()
+    assert bytes_equal(small[0], large[0]) and bytes_equal(small[1], large[1])

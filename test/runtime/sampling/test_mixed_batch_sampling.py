@@ -108,6 +108,7 @@ def test_verify_reads_decode_rows_own_coins():
         device="cuda",
         enable_output_logprobs=False,
         enable_nan_detection=False,
+        enable_packed_verify=False,
     )
     backend = FlashInferSamplingBackend(config)
 
@@ -123,7 +124,7 @@ def test_verify_reads_decode_rows_own_coins():
         p.verify(VOCAB)
 
     backend.prepare_step(
-        request_ids=rids,
+        admission_ids=list(range(1, len(rids) + 1)),
         request_pool_indices=pool,
         sampling_params_list=sp,
         num_tokens_per_req=n,
@@ -192,6 +193,7 @@ def test_mixed_round_preserves_prefill_outputs():
         device="cuda",
         enable_output_logprobs=False,
         enable_nan_detection=False,
+        enable_packed_verify=False,
     )
     backend = FlashInferSamplingBackend(config)
 
@@ -203,7 +205,7 @@ def test_mixed_round_preserves_prefill_outputs():
     for p in sp:
         p.verify(VOCAB)
     backend.prepare_step(
-        request_ids=rids,
+        admission_ids=list(range(1, len(rids) + 1)),
         request_pool_indices=pool,
         sampling_params_list=sp,
         num_tokens_per_req=n,
@@ -274,6 +276,7 @@ def test_mixed_round_preserves_prefill_logprobs():
         device="cuda",
         enable_output_logprobs=True,
         enable_nan_detection=False,
+        enable_packed_verify=False,
     )
     backend = TritonSamplingBackend(config)
 
@@ -285,7 +288,7 @@ def test_mixed_round_preserves_prefill_logprobs():
     for p in sp:
         p.verify(VOCAB)
     backend.prepare_step(
-        request_ids=rids,
+        admission_ids=list(range(1, len(rids) + 1)),
         request_pool_indices=pool,
         sampling_params_list=sp,
         num_tokens_per_req=n,
@@ -378,6 +381,7 @@ def test_mixed_round_takes_fused_argmax_ids():
         device="cuda",
         enable_output_logprobs=False,
         enable_nan_detection=False,
+        enable_packed_verify=False,
     )
     backend = GreedySamplingBackend(config)
     assert backend.reads_only_argmax()

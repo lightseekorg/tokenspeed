@@ -44,6 +44,7 @@ class TinyModel(nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.quant_config = None
         self.weight = nn.Parameter(torch.arange(4.0))
         self.register_buffer("constant", torch.tensor([2, 3]))
 
@@ -69,7 +70,16 @@ def test_remap_restores_constants_but_only_complete_update_restores_usability():
     model = TinyModel()
     address = model.weight.data_ptr()
     state = WeightMemoryState(policy="discard", models=[model])
+    with pytest.raises(RuntimeError, match="Release KV"):
+        state.check_memory_transition(["weights", "kv_cache"], release=True)
+    state.check_memory_transition(["kv_cache", "weights"], release=True)
+    assert not state.kv_released
+    state.require_usable()
     discard(model, state)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        state.check_memory_transition(["weights", "kv_cache"], release=False)
+    state.check_memory_transition(["weights"], release=False)
+    assert not state.resident and state.kv_released
     with pytest.raises(RuntimeError, match="unavailable"):
         state.require_usable()
     state.resume(lambda: None)
@@ -83,8 +93,12 @@ def test_remap_restores_constants_but_only_complete_update_restores_usability():
         model.weight.copy_(torch.arange(4.0) + 10)
     state.finish_update(success=True)
     with pytest.raises(RuntimeError, match="unavailable"):
+        state.check_memory_transition(["kv_cache"], release=False)
+    with pytest.raises(RuntimeError, match="unavailable"):
         state.before_kv_resume()
     state.commit_update(True)
+    state.check_memory_transition(["kv_cache"], release=False)
+    assert state.kv_released
     state.before_kv_resume()
     state.mark_kv_resumed()
     state.require_usable()
@@ -112,6 +126,30 @@ def test_constants_cannot_alias_even_a_slice_of_parameter_storage():
 def test_discard_requires_audited_models(models):
     with pytest.raises(ValueError):
         WeightMemoryState(policy="discard", models=models)
+
+
+def test_quantized_discard_requires_a_separate_resolved_config_opt_in():
+    from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
+
+    model = TinyModel()
+    model.quant_config = Fp8Config()
+    with pytest.raises(ValueError, match="Fp8Config does not support weight discard"):
+        WeightMemoryState(policy="discard", models=[model])
+    WeightMemoryState(policy="cpu_backup", models=[model]).require_usable()
+
+    class AuditedFp8Config(Fp8Config):
+        supports_weight_discard = True
+
+    model.quant_config = AuditedFp8Config()
+    state = WeightMemoryState(policy="discard", models=[model])
+    discard(model, state)
+    state.resume(lambda: None)
+    with pytest.raises(RuntimeError, match="complete weight update"):
+        state.require_usable()
+
+    model.supports_weight_discard = False
+    with pytest.raises(ValueError, match="TinyModel does not support weight discard"):
+        WeightMemoryState(policy="discard", models=[model])
 
 
 def test_discard_requires_kv_release_and_resident_update_storage():
@@ -188,7 +226,12 @@ def test_cpu_backup_preserves_legacy_kv_before_weight_resume_order():
     state = WeightMemoryState(policy="cpu_backup", models=[model])
     assert state.preserved == []
     saved = model.weight.detach().clone()
+    state.check_memory_transition(["weights"], release=True)
+    state.mark_kv_released()
     state.release(lambda: None)
+    state.check_memory_transition(["weights", "kv_cache"], release=False)
+    state.check_memory_transition(["kv_cache"], release=False)
+    assert not state.resident and state.kv_released
     state.before_kv_resume()
     state.mark_kv_resumed()
     state.resume(lambda: None)

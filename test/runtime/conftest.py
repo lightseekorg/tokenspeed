@@ -32,8 +32,11 @@ def kimi_recipe(
     text_config=None,
     tp_size: int = 8,
     draft_layers: int = 0,
+    draft_attn: str = "mla",
+    draft_window: int | None = None,
     pd_enabled: bool = False,
     max_bs: int = 1,
+    max_resident_requests: int | None = None,
     max_scheduled_tokens: int = 128,
     context_len: int = 4096,
     decode_input_tokens: int = 1,
@@ -43,6 +46,7 @@ def kimi_recipe(
     kv_cache_dtype: torch.dtype = torch.float8_e4m3fn,
     mamba_ssm_dtype: str = "float32",
     dsa_index_k_format: str | None = None,
+    kda_history_capacity: int | None = None,
 ):
     """A Kimi-K3 recipe over the reference config, with tiny scheduler limits.
 
@@ -58,6 +62,7 @@ def kimi_recipe(
     from tokenspeed.runtime.layers.attention.configs.linear_attn import (
         LinearAttnConfig,
     )
+    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
     from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.kimi_k3 import (
         KimiK3Recipe,
@@ -75,6 +80,7 @@ def kimi_recipe(
         conv_kernel_size=int(kda["short_conv_kernel_size"]),
         layer_ids=tuple(text_config.linear_layer_ids),
         tp_size=tp_size,
+        kda_history_capacity=kda_history_capacity,
     )
     mla = MLAConfig(
         backend_name="mla",
@@ -102,6 +108,7 @@ def kimi_recipe(
             index_head_dim=128,
             index_n_heads=32,
             index_k_format=dsa_index_k_format,
+            indexer_logits_dtype=torch.float32,
         )
     attn_config = AttnConfig(
         device="cpu",
@@ -109,6 +116,9 @@ def kimi_recipe(
         kv_cache_dtype=kv_cache_dtype,
         kv_cache_quant_method=None,
         max_bs=max_bs,
+        max_resident_requests=(
+            max_bs if max_resident_requests is None else max_resident_requests
+        ),
         # K3's per-group demand reads the scheduler's concurrency through
         # CacheRecipe.scheduler_limits, context length included.
         context_len=context_len,
@@ -116,16 +126,42 @@ def kimi_recipe(
         speculative_num_draft_tokens=speculative_num_draft_tokens,
         components=(target_softmax, linear_attn),
     )
-    # The real K3 draft is BF16 MLA over the FP8 target arena.
-    draft_attn_config = (
-        dataclasses.replace(
+    # The real K3 drafts are BF16 over the FP8 target arena: MLA (Inferact
+    # DSpark preview) or a GQA block draft (speculators DSpark, 96 query and
+    # 16 KV heads of 64), whose pages the K3 plan lays out at its own P=128.
+    if not draft_layers:
+        draft_attn_config = None
+    elif draft_attn == "mla":
+        draft_attn_config = dataclasses.replace(
             attn_config,
             kv_cache_dtype=torch.bfloat16,
             components=(mla, linear_attn),
         )
-        if draft_layers
-        else None
-    )
+    elif draft_attn == "mla_block":
+        # A DFlash2 MLA block draft: the target's latent geometry, no KDA.
+        draft_attn_config = dataclasses.replace(
+            attn_config,
+            is_draft=True,
+            draft_block_decode=True,
+            components=(mla,),
+        )
+    elif draft_attn == "mha":
+        gqa = MHAConfig(
+            backend_name="mha",
+            num_attention_heads=96,
+            num_kv_heads=16,
+            head_dim=64,
+            attn_tp_size=tp_size,
+        )
+        draft_attn_config = dataclasses.replace(
+            attn_config,
+            kv_cache_dtype=torch.bfloat16,
+            is_draft=True,
+            draft_block_decode=True,
+            components=(gqa,),
+        )
+    else:
+        raise ValueError(f"unknown draft_attn {draft_attn!r}")
     return KimiK3Recipe(
         server_args=SimpleNamespace(
             kv_offload_config=None,
@@ -140,7 +176,21 @@ def kimi_recipe(
         model_config=SimpleNamespace(hf_text_config=text_config),
         attn_config=attn_config,
         draft_model_config=(
-            SimpleNamespace(num_attention_layers=draft_layers) if draft_layers else None
+            SimpleNamespace(
+                num_attention_layers=draft_layers,
+                # Every draft layer slides over this HF window (speculators
+                # DSpark: 2048).
+                hf_config=(
+                    SimpleNamespace(
+                        layer_types=["sliding_attention"] * draft_layers,
+                        sliding_window=draft_window,
+                    )
+                    if draft_window is not None
+                    else None
+                ),
+            )
+            if draft_layers
+            else None
         ),
         draft_attn_config=draft_attn_config,
         cache_budget_bytes=1 << 34,
@@ -173,28 +223,23 @@ def kimi_layout(recipe):
     return groups, layout
 
 
-def kimi_tp8_plan(*, num_lcm_blocks: int = 7):
-    return kimi_tp8_layout()[2].bind(num_lcm_blocks)
+def make_kimi_pool(
+    device,
+    usable_pages: int = 6,
+    *,
+    mamba_ssm_dtype: str = "float32",
+):
+    from test.runtime.cache_pool_test_utils import make_pool
 
-
-def _kimi_group_specs(group_ids, layer_types, plan):
-    del group_ids, layer_types, plan
-    return tuple(spec for spec, _ in kimi_recipe().groups())
-
-
-def make_kimi_pool(device, usable_pages: int = 6, *, with_mla_dims: bool = True):
     from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
     from tokenspeed.runtime.layers.attention.kv_cache.hybrid_kda import (
         HybridKDATokenToKVPool,
     )
 
-    del with_mla_dims
     text_config = KimiLinearConfig()
-    plan = kimi_tp8_plan(num_lcm_blocks=usable_pages)
-    recipe = kimi_recipe()
-    group_ids = recipe.target_group_ids
-    layer_types = recipe.layer_types
-    from test.runtime.cache_pool_test_utils import make_pool
+    recipe = kimi_recipe(mamba_ssm_dtype=mamba_ssm_dtype)
+    groups, layout = kimi_layout(recipe)
+    plan = layout.bind(usable_pages)
 
     _, pool = make_pool(
         HybridKDATokenToKVPool,
@@ -207,8 +252,8 @@ def make_kimi_pool(device, usable_pages: int = 6, *, with_mla_dims: bool = True)
         qk_rope_head_dim=MLA_QK_ROPE_DIM,
         layer_num=text_config.num_hidden_layers,
         rank=0,
-        layer_types=layer_types,
-        cache_group_specs=_kimi_group_specs(group_ids, layer_types, plan),
+        layer_types=recipe.layer_types,
+        cache_group_specs=tuple(spec for spec, _ in groups),
     )
     return pool
 
@@ -231,6 +276,10 @@ def mla_layer_id(pool) -> int:
 
 def kda_layer_id(pool) -> int:
     return min(pool.state_group_by_layer)
+
+
+def whole_row_windows(arrays):
+    return {group_id: (array, array.shape[1]) for group_id, array in arrays.items()}
 
 
 def whole_row_spans(arrays):
@@ -257,7 +306,8 @@ def cache_metadata_for(contract, tables, device, *, filler_page: int = 1):
             arrays[spec.group_id] = np.full((bs, 1), filler_page, dtype=np.int32)
     spans = whole_row_spans(arrays)
     forward_op = SimpleNamespace(
-        block_tables_arrays=lambda: arrays, block_table_spans=lambda: spans
+        block_table_windows=lambda: whole_row_windows(arrays),
+        block_table_spans=lambda: spans,
     )
     metadata = CacheBatchMetadata.from_forward_op(
         forward_op,

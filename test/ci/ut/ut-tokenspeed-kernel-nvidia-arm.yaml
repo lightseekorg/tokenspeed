@@ -53,20 +53,51 @@ install:
 
 ut:
   commands:
-    - python3 -c 'import torch; assert torch.cuda.get_device_capability() == (10, 7)'
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_deep_gemm.py -v --junitxml=/tmp/deepgemm.xml
-    - PYTHONPATH="tokenspeed-mla/python${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest tokenspeed-mla/tests/test_mla_decode.py::TestGPU -v --junitxml=/tmp/mla.xml
+    # Direct Slurm dispatch keeps the combined suite unless a part is selected.
+    - |
+      part="${TOKENSPEED_KERNEL_TEST_PART:-all}"
+      case "$part" in
+        all|i|ii) ;;
+        *) echo "Unknown kernel test part: $part" >&2; exit 2 ;;
+      esac
+      echo "NVIDIA kernel test part: $part"
+      python3 -c 'import torch; assert torch.cuda.get_device_capability() == (10, 7)'
     - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != ii ]; then
+      python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_deep_gemm.py -v --junitxml=/tmp/deepgemm.xml;
+      fi
+    - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != ii ]; then
+      PYTHONPATH="tokenspeed-mla/python${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest tokenspeed-mla/tests/test_mla_decode.py::TestGPU -v --junitxml=/tmp/mla.xml;
+      fi
+    - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != ii ]; then
       python3 -c 'import xml.etree.ElementTree as ET;
       counts = [ET.parse(path).getroot().find("testsuite").attrib
       for path in ("/tmp/deepgemm.xml", "/tmp/mla.xml")];
       assert int(counts[0]["tests"]) == 2
       and int(counts[1]["tests"]) > 0
-      and all(int(c["skipped"]) == 0 for c in counts)'
-    - python3 -m pytest tokenspeed-kernel/test/test_numerics.py -v --junitxml=/tmp/kernel-numerics.xml
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py -v --junitxml=/tmp/kernel-trtllm-comm.xml
-    - PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py -v --junitxml=/tmp/kernel-cuda.xml
-    - bash test/ci_system/run_kernel_gpu_ut.sh
-    - PYTHONPATH="python:tokenspeed-kernel/python${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest test/runtime/distributed/test_dp_parallel_linear.py -v --junitxml=/tmp/dp-parallel-linear.xml
+      and all(int(c["skipped"]) == 0 for c in counts)';
+      fi
+    - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != i ]; then
+      python3 -m pytest tokenspeed-kernel/test/test_numerics.py -v --junitxml=/tmp/kernel-numerics.xml;
+      fi
+    - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != i ]; then
+      python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py -v --junitxml=/tmp/kernel-trtllm-comm.xml;
+      fi
+    - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != i ]; then
+      PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py -v --junitxml=/tmp/kernel-cuda.xml;
+      fi
+    - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != i ]; then
+      bash test/ci_system/run_kernel_gpu_ut.sh;
+      fi
+    - >-
+      if [ "${TOKENSPEED_KERNEL_TEST_PART:-all}" != i ]; then
+      PYTHONPATH="python:tokenspeed-kernel/python${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest test/runtime/distributed/test_dp_parallel_linear.py -v --junitxml=/tmp/dp-parallel-linear.xml;
+      fi
 report:
   github_step_summary: true

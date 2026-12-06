@@ -55,6 +55,7 @@ from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
+    PrefillRequestLayout,
     reject_bounded_replay,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
@@ -65,6 +66,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry imp
     learn_cache_group_geometry,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
+    GROUP_WRITE_SLOT_DTYPE,
     GroupTableSpec,
     GroupTableStacks,
 )
@@ -140,6 +142,7 @@ class CacheGroupRouter(AttentionBackend):
         spec_num_tokens: int,
         device,
         consumed_group_ids: tuple[str, ...] | None,
+        query_sharded: bool = False,
     ) -> None:
         """Args:
         leaf_factory: ``(group_id, block_granularity) -> leaf``; called once
@@ -153,6 +156,8 @@ class CacheGroupRouter(AttentionBackend):
         device: Buffer device.
         consumed_group_ids: Groups served by attention leaves, or None to
             serve every local paged group. Other groups go to peer consumers.
+        query_sharded: Whether this side's config carries a query-context
+            shard; False without ``--query-context-parallel-size``.
         """
         self._leaf_factory = leaf_factory
         self._consumed_group_ids = consumed_group_ids
@@ -162,6 +167,7 @@ class CacheGroupRouter(AttentionBackend):
         self.is_draft = bool(is_draft)
         self.spec_num_tokens = max(int(spec_num_tokens or 1), 1)
         self.device = device
+        self._query_sharded = bool(query_sharded)
         # Draft-tree verify: compaction's K/V address table, rebuilt on every pool bind.
         self._tree_verify_armed = False
         self._tree_window_rows: dict[str, tuple[torch.Tensor, int]] = {}
@@ -190,6 +196,16 @@ class CacheGroupRouter(AttentionBackend):
     @property
     def group_ids(self) -> tuple[str, ...]:
         return tuple(self.leaves)
+
+    @property
+    def query_sharded(self) -> bool:
+        """Whether this side computes a query-context shard of the extend span.
+
+        Taken from this side's attention config by :func:`create_paged_router`.
+        A draft planning its own attention family is configured ``qcp_size`` 1
+        even under a sharded target (``model_wide_kwargs``'s ``draft_unsharded``).
+        """
+        return self._query_sharded
 
     def child_backends(self) -> tuple[PagedAttentionBackend, ...]:
         return tuple(self.leaves.values())
@@ -251,6 +267,8 @@ class CacheGroupRouter(AttentionBackend):
     def validate_cache_pool(self, cache_pool: CachePool) -> None:
         super().validate_cache_pool(cache_pool)
         self._learn(cache_pool)
+        for gid, leaf in self.leaves.items():
+            leaf.validate_cache_group_read_range(cache_pool, gid)
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         """A first bind builds and binds the leaves; every bind drops the tables."""
@@ -259,13 +277,13 @@ class CacheGroupRouter(AttentionBackend):
             self._geometry = geometry
             self._forget_bound_pool_state()
         else:
-            self.bind(
-                geometry,
-                {
-                    gid: self._leaf_factory(gid, geometry.granularity_of(gid))
-                    for gid in group_ids
-                },
-            )
+            leaves = {
+                gid: self._leaf_factory(gid, geometry.granularity_of(gid))
+                for gid in group_ids
+            }
+            for gid, leaf in leaves.items():
+                leaf.validate_cache_group_read_range(cache_pool, gid)
+            self.bind(geometry, leaves)
             for leaf in self.leaves.values():
                 leaf.set_cache_pool(cache_pool)
         super()._publish_cache_pool(cache_pool)
@@ -367,6 +385,11 @@ class CacheGroupRouter(AttentionBackend):
                 block_granularity=self.geometry.granularity_of(gid),
                 kernel_page_size=leaf.kernel_page_size,
                 max_num_pages=leaf.max_num_pages,
+                atom_pages_per_block=self.cache_pool.atom_pages_per_block(
+                    gid,
+                    leaf.kernel_page_size,
+                    write_slot_dtype=GROUP_WRITE_SLOT_DTYPE,
+                ),
             )
             for gid, leaf in self.leaves.items()
         ]
@@ -448,9 +471,11 @@ class CacheGroupRouter(AttentionBackend):
     def decode_window_locations(self) -> torch.Tensor:
         """The full-history group's current decode write window view
         (``[decode_bs * tokens_per_req]``, address-stable; a MIXED round's
-        extend requests are skipped). DFLASH reads the TARGET router's verify
-        window through this to copy target-aligned KV into the draft cache
-        (the pools share one page-id space)."""
+        extend requests are skipped). A block drafter writes its KV through the
+        window of ITS OWN router: the target's full-history group when the
+        draft's fields are the target's shape (an MLA depth), a group of its own
+        when its family declares another (a DFlash GQA stack). The page-id
+        spaces differ, so the side asking must be the side writing."""
         return self._decode_window_of(self.group_ids[self._draft_history_index()])
 
     def _decode_window_of(self, gid: str) -> torch.Tensor:
@@ -570,6 +595,19 @@ class CacheGroupRouter(AttentionBackend):
         """
         if self._offload_adapter is not None:
             self._offload_adapter.prefetch(layer, selection, positions)
+
+    def offloads_sparse_kv(self, layer) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        return (
+            self._offload_adapter is not None
+            and self._offload_adapter.offloads_layer(layer.layer_id)
+        )
+
+    def sparse_kv_read_indices(self, layer, selection):
+        """Return prepared hot-buffer read slots for an offloaded layer."""
+        if self._offload_adapter is not None:
+            return self._offload_adapter.read_indices(layer, selection)
+        return selection
 
     def write_locations(
         self, layer: PagedAttention, forward_mode: ForwardMode
@@ -713,6 +751,13 @@ class CacheGroupRouter(AttentionBackend):
                 "decode metadata goes through refresh_decode_metadata; "
                 f"init_forward_metadata only serves extend/mixed/idle ({forward_mode})"
             )
+        self._prefill_request_layout = (
+            PrefillRequestLayout.from_cpu_lengths(
+                num_extends, extend_seq_lens_cpu, extend_prefix_lens_cpu
+            )
+            if num_extends and not forward_mode.is_idle()
+            else None
+        )
         live_bs = 0 if forward_mode.is_idle() else bs
         self._check_live_delivery(live_bs, block_tables)
         self.stacks.fill(bs, live_bs, block_tables)
@@ -748,7 +793,7 @@ class CacheGroupRouter(AttentionBackend):
                     if sharded
                     or (
                         gid in self._page_sharded_groups
-                        and (extend_with_prefix or forward_mode.is_extend())
+                        and (extend_with_prefix or forward_mode.is_extend_or_mixed())
                     )
                     or (num_extends > 0 and leaf.prefill_needs_host_page_table)
                     else None
@@ -771,6 +816,8 @@ class CacheGroupRouter(AttentionBackend):
     ) -> None:
         """The single decode path: fill the stacks from this step's tables,
         derive the decode write window, refresh every leaf in place."""
+        if num_extends == 0:
+            self._prefill_request_layout = None
         del kwargs
         self.sparse_topk.clear()
         if forward_mode.is_extend_or_mixed():
@@ -778,39 +825,12 @@ class CacheGroupRouter(AttentionBackend):
                 f"refresh_decode_metadata serves decode only ({forward_mode})"
             )
         self._check_live_delivery(actual_bs, block_tables)
-        self.stacks.fill(bs, actual_bs, block_tables)
-        # The window covers every request; DECODE reads skip the extend
-        # requests a MIXED round's draft refresh carries (num_extends is 0 on
-        # targets).
+        targets = self._fill_decode_stacks(bs, actual_bs, block_tables, seq_lens)
+        # Draft refreshes after mixed rounds still publish only their decode tail.
         self._decode_request_offset = num_extends
-        self._refresh_decode_locations(bs, seq_lens)
+        self._publish_decode_locations(bs, self._decode_tokens_per_req)
         if num_extends and self._extend_write_locations is not None:
             self._append_decode_rows(bs, num_extends)
-        targets = {
-            gid: leaf.decode_buffer_targets(bs) for gid, leaf in self.leaves.items()
-        }
-        batched = [gid for gid, pair in targets.items() if pair is not None]
-        if batched:
-            # One launch fills every such leaf (plus one clamp per seq_lens
-            # floor); two stream copies per leaf cost ~4 us each at bs=1.
-            floored = {}
-            for gid in batched:
-                floor = self.leaves[gid].decode_seq_lens_floor
-                if floor not in floored:
-                    floored[floor] = (
-                        seq_lens[:bs] if floor <= 1 else seq_lens[:bs].clamp_min(floor)
-                    )
-            torch._foreach_copy_(
-                [buf for gid in batched for buf in targets[gid]],
-                [
-                    src
-                    for gid in batched
-                    for src in (
-                        floored[self.leaves[gid].decode_seq_lens_floor],
-                        self.stacks.table(gid, bs),
-                    )
-                ],
-            )
         for gid, leaf in self.leaves.items():
             if targets[gid] is None:
                 leaf.refresh_decode_metadata(
@@ -824,6 +844,34 @@ class CacheGroupRouter(AttentionBackend):
             else:
                 leaf.publish_decode_metadata(bs, seq_lens, num_extends=num_extends)
             leaf.set_request_slots(req_pool_indices[:bs])
+
+    def _fill_decode_stacks(
+        self,
+        bs: int,
+        actual_bs: int,
+        block_tables: Mapping[str, torch.Tensor],
+        seq_lens: torch.Tensor,
+    ) -> dict:
+        """Fill the stacks, the decode write window and the leaves' copy-only
+        buffers for a decode step of ``actual_bs`` live requests (0: idle);
+        returns each leaf's buffer targets (None for a leaf that refreshes
+        itself)."""
+        targets = {
+            gid: leaf.decode_buffer_targets(bs) for gid, leaf in self.leaves.items()
+        }
+        self.stacks.fill_decode(
+            bs,
+            actual_bs,
+            block_tables,
+            seq_lens,
+            self._decode_tokens_per_req,
+            targets={
+                gid: (*pair, self.leaves[gid].decode_seq_lens_floor)
+                for gid, pair in targets.items()
+                if pair is not None
+            },
+        )
+        return targets
 
     def init_forward_metadata_capture_cuda_graph(
         self,
@@ -844,7 +892,10 @@ class CacheGroupRouter(AttentionBackend):
             raise NotImplementedError(
                 f"{type(self).__name__} CUDA graphs record decode only, got {forward_mode}"
             )
-        self.stacks.fill(bs, 0, block_tables)
+        self._prefill_request_layout = None
+        # The idle arm of the refresh replay runs, so capture compiles the
+        # kernel replay launches.
+        self._fill_decode_stacks(bs, 0, block_tables, seq_lens)
         self._decode_request_offset = 0
         self._refresh_decode_locations(bs, seq_lens)
         for gid, leaf in self.leaves.items():
@@ -906,6 +957,8 @@ class CacheGroupRouter(AttentionBackend):
     ) -> torch.Tensor:
         """Scratch-buffer slot resolve over the full-history table (side
         writes that must not clobber the published step window)."""
+        if out.dtype != GROUP_WRITE_SLOT_DTYPE:
+            raise ValueError("draft write slots require an int64 destination")
         view = self.draft_history_view()
         if view.table.is_cuda:
             from tokenspeed.runtime.execution.cache_loc_kernel import (
@@ -930,7 +983,7 @@ class CacheGroupRouter(AttentionBackend):
         pages = view.table[:bs].to(torch.int64).gather(1, page_idx)
         locs = pages * view.page_size + pos % view.page_size
         locs = torch.where(overflow | (pages <= 0), torch.zeros_like(locs), locs)
-        out[: bs * num_tokens].copy_(locs.reshape(-1).to(out.dtype))
+        out[: bs * num_tokens].copy_(locs.reshape(-1))
         return out
 
     def publish_draft_step_locations(
@@ -996,8 +1049,34 @@ class CacheGroupRouter(AttentionBackend):
     def cache_placement(self, layer):
         return self._leaf_for(layer).cache_placement(layer)
 
+    def takes_owned_decode_topk(self, layer):
+        # Offloaded layers read prepared hot rows of the scheduler slots.
+        if self._offload_adapter is not None and self._offload_adapter.offloads_layer(
+            layer.layer_id
+        ):
+            return False
+        return self._leaf_for(layer).takes_owned_decode_topk(layer)
+
+    def projects_decode_values(self, layer, **sizes):
+        if self._offload_adapter is not None and self._offload_adapter.offloads_layer(
+            layer.layer_id
+        ):
+            return False
+        return self._leaf_for(layer).projects_decode_values(layer, **sizes)
+
+    def dcp_decode_query_rider(self, layer, q):
+        if not self.takes_owned_decode_topk(layer):
+            return None
+        return self._leaf_for(layer).dcp_decode_query_rider(layer, q)
+
     def reads_fp8_kv_scales(self, layer):
         return self._leaf_for(layer).reads_fp8_kv_scales(layer)
+
+    def gates_decode_output(self, layer):
+        return self._leaf_for(layer).gates_decode_output(layer)
+
+    def decode_kv_view(self, layer, token_to_kv_pool):
+        return self._leaf_for(layer).decode_kv_view(layer, token_to_kv_pool)
 
     def query_dtype(self, layer, forward_mode, activation):
         return self._leaf_for(layer).query_dtype(layer, forward_mode, activation)
@@ -1140,7 +1219,21 @@ class CacheGroupRouter(AttentionBackend):
     def supports_layer_sliding_window(self) -> bool:
         # A window dropped by any leaf is a window dropped, so this is all().
         return bool(self.leaves) and all(
-            getattr(leaf, "supports_layer_sliding_window", False)
+            leaf.supports_layer_sliding_window for leaf in self.leaves.values()
+        )
+
+    @property
+    def supports_layer_window_sink(self) -> bool:
+        # A sink dropped by any leaf is a sink dropped, as for the window.
+        return bool(self.leaves) and all(
+            leaf.supports_layer_window_sink for leaf in self.leaves.values()
+        )
+
+    @property
+    def supports_draft_forward_batch_invariance(self) -> bool:
+        # A leaf that never reads the flag leaves its groups batch-dependent.
+        return bool(self.leaves) and all(
+            leaf.supports_draft_forward_batch_invariance
             for leaf in self.leaves.values()
         )
 
@@ -1184,6 +1277,14 @@ class CacheGroupRouter(AttentionBackend):
         return self._sole_leaf("gather_history_index_k").gather_history_index_k(
             layer_id, token_to_kv_pool, group
         )
+
+    def gather_history_index_k_pages(self, layer_id: int, token_to_kv_pool, group):
+        return self._sole_leaf(
+            "gather_history_index_k_pages"
+        ).gather_history_index_k_pages(layer_id, token_to_kv_pool, group)
+
+    def history_prefill_plan(self):
+        return self._sole_leaf("history_prefill_plan").history_prefill_plan()
 
     # DSA KVP prefill: top-k over KVP pages tiles by the leaf's planned owned width.
 

@@ -19,6 +19,7 @@ from tokenspeed.runtime.execution.drafter.mtp import (
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 from tokenspeed.runtime.multimodal.inputs import (
     Modality,
     MultimodalDataItem,
@@ -158,8 +159,16 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
     modes."""
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.types import DpForwardMetadata
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
 
     target_calls: list[ForwardMode] = []
+    with maybe_inference_mode():
+        workspace = torch.zeros(1, requires_grad=True)
+
+    def target_forward(ctx, **kwargs):
+        workspace.add_(1)
+        target_calls.append(ctx.forward_mode)
+
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cpu"
     executor.device_module = torch.get_device_module(executor.device)
@@ -175,9 +184,7 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
     )
     executor.attn_backend = SimpleNamespace()
     executor.token_to_kv_pool = SimpleNamespace()
-    executor.model_runner = SimpleNamespace(
-        forward=lambda ctx, **kwargs: target_calls.append(ctx.forward_mode)
-    )
+    executor.model_runner = SimpleNamespace(forward=target_forward)
     executor._model_input_kwargs = lambda num_tokens, bs, rows: {}
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = drafter
@@ -193,6 +200,7 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
             need_idle_forward=True,
         )
     )
+    assert workspace.item() == 1
     return target_calls
 
 
@@ -347,7 +355,10 @@ class TestDrafterAcceptIndexing:
         assert (seq_lens_k.tolist()) == ([8, 4])  # last edit = advance
         assert (metadata._dsa_seq_lens_2d) is (rows_before)
         assert (metadata._dsa_seq_lens_2d.view(bs, k).tolist()) == ([[7] * k, [3] * k])
-        assert (plans[0]["seq_lens_2d"]) is (metadata._dsa_seq_lens_2d)
+        torch.testing.assert_close(
+            plans[0]["seq_lens_2d"], rows_before.view(bs, k), rtol=0, atol=0
+        )
+        assert plans[0]["seq_lens_2d"].data_ptr() == rows_before.data_ptr()
         assert (plans[0]["out"]) is (metadata._dsa_plan)
         assert (plans[0]["page_size"]) == (64)
         # The Eagle advance plans [bs, 1] rows and leaves the per-token rows
@@ -440,7 +451,10 @@ class TestDrafterAcceptIndexing:
         assert (metadata.seq_lens_k.tolist()) == ([7, 3])
         assert ([p.get("out") for p in plans]) == ([None, plan, plan])
         for p in plans:
-            assert (p["seq_lens_2d"]) is (rows)
+            torch.testing.assert_close(
+                p["seq_lens_2d"], rows.view(bs, k), rtol=0, atol=0
+            )
+            assert p["seq_lens_2d"].data_ptr() == rows.data_ptr()
             assert (p["page_size"]) == (64)
         # Drafts never read the decode core's published KV rows.
         assert (metadata._dsa_kv_seq_lens) is None
@@ -817,6 +831,7 @@ def _draft_sampler(monkeypatch, *, top_k_rows, temperatures, vocab_map=None):
         runtime_states=states,
         input_buffers=buffers,
         spec_num_tokens=N,
+        sampling_stream="batch",
         vocab_map=vocab_map,
         device="cpu",
     )
@@ -1063,11 +1078,11 @@ def test_sample_draft_step_keeps_argmax_when_the_flag_is_off():
     logits = torch.tensor([[0.0, 3.0, 1.0], [2.0, 0.0, 1.0]])
     fused = torch.tensor([7, 8], dtype=torch.int32)
     out = drafter.sample_draft_step(
-        SimpleNamespace(next_token_logits=logits, next_token_ids=fused), step=0
+        LogitsProcessorOutput(next_token_logits=logits, next_token_ids=fused), step=0
     )
     assert out is fused
     out = drafter.sample_draft_step(
-        SimpleNamespace(next_token_logits=logits, next_token_ids=None), step=0
+        LogitsProcessorOutput(next_token_logits=logits, next_token_ids=None), step=0
     )
     assert out.tolist() == [1, 0]
     # The verifier's pools are not consulted without draft_probs.
@@ -1075,14 +1090,20 @@ def test_sample_draft_step_keeps_argmax_when_the_flag_is_off():
     assert drafter.draft_sampler is None
 
 
-def test_bind_refuses_block_drafters_and_arms_chain_drafters(monkeypatch):
+def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
     from tokenspeed.runtime.execution.drafter import speculative_sampling as spec
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+    from tokenspeed.runtime.sampling.backends.base import (
+        SamplingBackendConfig,
+        SpeculativeSamplingPools,
+    )
 
     assert Eagle.supports_speculative_sampling and Mtp.supports_speculative_sampling
-    assert not DFlash.supports_speculative_sampling
+    # Base DFLASH samples its block and records the dense q; a drafter that
+    # proposes greedily (the base class) refuses the flag.
+    assert DFlash.supports_speculative_sampling
+    assert not BaseDrafter.supports_speculative_sampling
 
     states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cpu")
     states.init_draft_probs(spec_num_tokens=N, reject_threshold=2.0)
@@ -1093,7 +1114,16 @@ def test_bind_refuses_block_drafters_and_arms_chain_drafters(monkeypatch):
         top_p=torch.ones(POOL + 1),
         seed=torch.zeros(POOL + 1, dtype=torch.int64),
     )
-    backend = SimpleNamespace(speculative_sampling_pools=lambda: pools)
+    backend = SimpleNamespace(
+        config=SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=True,
+            sampling_stream="batch",
+            logprob_order="torch",
+            enable_packed_verify=False,
+        ),
+        speculative_sampling_pools=lambda: pools,
+    )
 
     block = BaseDrafter(spec_num_tokens=N, runtime_states=states, input_buffers=buffers)
     with pytest.raises(ValueError, match="whole block greedily"):
@@ -1101,7 +1131,7 @@ def test_bind_refuses_block_drafters_and_arms_chain_drafters(monkeypatch):
     # Forgetting to bind is loud, not a silent all-reject verifier.
     with pytest.raises(RuntimeError, match="bind_sampling_backend"):
         block.sample_draft_step(
-            SimpleNamespace(
+            LogitsProcessorOutput(
                 next_token_logits=torch.zeros(1, VOCAB), next_token_ids=None
             ),
             step=0,
@@ -1140,7 +1170,7 @@ def test_bind_refuses_block_drafters_and_arms_chain_drafters(monkeypatch):
 
     monkeypatch.setattr(eagle.draft_sampler, "propose", fake_propose)
     eagle.sample_draft_step(
-        SimpleNamespace(next_token_logits=torch.zeros(2, 3), next_token_ids=None),
+        LogitsProcessorOutput(next_token_logits=torch.zeros(2, 3), next_token_ids=None),
         step=1,
     )
     assert seen == dict(step=1, rows=2)
@@ -1158,10 +1188,168 @@ def test_bind_refuses_block_drafters_and_arms_chain_drafters(monkeypatch):
     assert len(full_vocab_requests) == 2
     monkeypatch.setattr(mtp.draft_sampler, "propose", fake_propose)
     mtp.sample_draft_step(
-        SimpleNamespace(next_token_logits=torch.zeros(3, VOCAB), next_token_ids=None),
+        LogitsProcessorOutput(
+            next_token_logits=torch.zeros(3, VOCAB), next_token_ids=None
+        ),
         step=1,
     )
     assert seen == dict(step=1, rows=3)
+
+
+# --- Base DFLASH: sampled block drafting -------------------------------------
+
+HIDDEN = 4
+
+
+def _dflash_block(monkeypatch, *, top_k_rows, temperatures):
+    """A DFlash holding just what ``_sample_block`` reads, over a real head and
+    logits processor and a real sampler; only the sampling kernels are stood in.
+
+    ``DFlash.__init__`` needs a model runner with loaded weights, so the
+    instance is built without it (as test_dflash_replicated_head does).
+    """
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    sampler, states, buffers, pools, calls = _draft_sampler(
+        monkeypatch, top_k_rows=top_k_rows, temperatures=temperatures
+    )
+    head = ParallelLMHead(
+        VOCAB,
+        HIDDEN,
+        bias=False,
+        params_dtype=torch.float32,
+        org_num_embeddings=VOCAB,
+        padding_size=1,
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+        prefix="lm_head",
+    )
+    torch.manual_seed(1)
+    head.weight_loader(head.weight, torch.randn(VOCAB, HIDDEN))
+    drafter = DFlash.__new__(DFlash)
+    drafter.spec_num_tokens = N
+    drafter.hidden_size = HIDDEN
+    drafter.lm_head = head
+    drafter.logits_processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=VOCAB),
+        skip_all_gather=True,
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    drafter.draft_sampler = sampler
+    return drafter, states, buffers, head, calls
+
+
+def test_dflash_block_samples_every_row_and_records_each_step_at_its_column(
+    monkeypatch,
+):
+    from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+        DRAFT_SAMPLE_OFFSET_SALT,
+    )
+
+    top_k = [1 << 30] * (POOL + 1)
+    temps = [1.0] * (POOL + 1)
+    temps[2] = 0.5
+    drafter, states, buffers, head, calls = _dflash_block(
+        monkeypatch, top_k_rows=top_k, temperatures=temps
+    )
+    slots = torch.tensor([1, 2], dtype=torch.int64)
+    bs = slots.numel()
+    buffers.req_pool_indices_buf[:bs] = slots
+    buffers.state_write_req_pool_indices_buf[:bs] = slots
+    states.valid_cache_lengths[slots] = torch.tensor([10, 20], dtype=torch.int32)
+    torch.manual_seed(2)
+    hidden = torch.randn(bs, N, HIDDEN)  # row 0 is the anchor
+    block_ids = torch.tensor([[5, 0, 0], [6, 0, 0]], dtype=torch.int32)
+    next_tokens = torch.zeros(bs, N, dtype=torch.int32)
+
+    drafter._sample_block(hidden, block_ids, next_tokens)
+
+    logits = hidden[:, 1:, :] @ head.weight.T  # [bs, N - 1, V]
+    temperature = torch.tensor([1.0, 0.5]).view(bs, 1)
+    # The anchor column is the verified token; every other column is sampled.
+    assert next_tokens[:, 0].tolist() == [5, 6]
+    # q for the token proposed in column k + 1 is row k's distribution, at the
+    # request's own slot and temperature; the bonus column stays zero.
+    for step in range(N - 1):
+        want = torch.softmax(logits[:, step] / temperature, -1)
+        torch.testing.assert_close(states.draft_probs[slots, step], want)
+        # The stand-in draw is the second-highest logit of that row.
+        second = logits[:, step].topk(2, dim=-1).indices[:, 1]
+        assert next_tokens[:, step + 1].tolist() == second.tolist()
+    assert torch.count_nonzero(states.draft_probs[slots, -1]) == 0
+    # One draw per row, each with its own noise offset (step salted), so no two
+    # positions of a request share a draw.
+    assert len(calls) == N - 1
+    offsets = [c["offsets"][slots] for c in calls]
+    for step, got in enumerate(offsets):
+        want = states.valid_cache_lengths[slots].long() * N
+        assert torch.equal(got, want + DRAFT_SAMPLE_OFFSET_SALT + step)
+    assert len({tuple(o.tolist()) for o in offsets}) == N - 1
+
+
+def test_dflash_block_keeps_greedy_rows_as_argmax_with_a_one_hot_q(monkeypatch):
+    top_k = [1 << 30] * (POOL + 1)
+    top_k[3] = 1  # slot 3 is greedy
+    drafter, states, buffers, head, _ = _dflash_block(
+        monkeypatch, top_k_rows=top_k, temperatures=[1.0] * (POOL + 1)
+    )
+    slots = torch.tensor([3, 1], dtype=torch.int64)
+    bs = slots.numel()
+    buffers.req_pool_indices_buf[:bs] = slots
+    buffers.state_write_req_pool_indices_buf[:bs] = slots
+    torch.manual_seed(3)
+    hidden = torch.randn(bs, N, HIDDEN)
+    next_tokens = torch.zeros(bs, N, dtype=torch.int32)
+
+    drafter._sample_block(hidden, torch.zeros(bs, N, dtype=torch.int32), next_tokens)
+
+    logits = hidden[:, 1:, :] @ head.weight.T
+    for step in range(N - 1):
+        argmax = logits[0, step].argmax().item()
+        one_hot = torch.zeros(VOCAB)
+        one_hot[argmax] = 1.0
+        # Verify then checks the greedy row by exact match, as without the flag.
+        assert next_tokens[0, step + 1].item() == argmax
+        assert torch.equal(states.draft_probs[3, step], one_hot)
+        # The sampling row beside it is not forced to its argmax.
+        assert states.draft_probs[1, step].max() < 1.0
+
+
+def test_dflash_block_without_a_sampler_stays_greedy(monkeypatch):
+    drafter, states, buffers, head, calls = _dflash_block(
+        monkeypatch, top_k_rows=[1 << 30] * (POOL + 1), temperatures=[1.0] * (POOL + 1)
+    )
+    drafter.draft_sampler = None
+    bs = 2
+    torch.manual_seed(4)
+    hidden = torch.randn(bs, N, HIDDEN)
+    block_ids = torch.tensor([[5, 0, 0], [6, 0, 0]], dtype=torch.int32)
+    next_tokens = torch.zeros(bs, N, dtype=torch.int32)
+    argmax_inputs = []
+
+    # The vocab-parallel argmax needs the process group and buffers that
+    # ``DFlash.__init__`` sets up; stand in a plain argmax over the same head.
+    def greedy(hidden_states, out=None, *, base_logits=None):
+        argmax_inputs.append(hidden_states)
+        logits = hidden_states @ head.weight.T if base_logits is None else base_logits
+        out.copy_(logits.argmax(-1).view_as(out))
+        return out
+
+    monkeypatch.setattr(drafter, "_greedy_sample_from_vocab_parallel_head", greedy)
+
+    drafter._sample_block(hidden, block_ids, next_tokens)
+
+    logits = hidden[:, 1:, :] @ head.weight.T
+    assert next_tokens[:, 1:].tolist() == logits.argmax(-1).tolist()
+    assert len(argmax_inputs) == 1
+    # No draw happened and nothing was recorded: every row still holds the sentinel.
+    assert not calls
+    assert torch.all(states.draft_probs[:, :-1] == states.draft_probs_sentinel)
 
 
 if __name__ == "__main__":

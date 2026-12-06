@@ -30,7 +30,8 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 
 
-@triton.jit
+# Mixed batches place the candidate window immediately after the prefill tokens.
+@triton.jit(do_not_specialize_on_alignment=["candidates_ptr"])
 def _apply_penalties_logit_bias_inplace_kernel(
     logits_ptr,
     req_pool_indices_ptr,
@@ -39,6 +40,9 @@ def _apply_penalties_logit_bias_inplace_kernel(
     freq_pen_pool_ptr,
     pres_pen_pool_ptr,
     rep_pen_pool_ptr,
+    candidates_ptr,
+    candidate_row_stride,
+    candidate_col_stride,
     vocab_size: tl.constexpr,
     logits_row_stride: tl.constexpr,
     counts_row_stride: tl.constexpr,
@@ -49,7 +53,7 @@ def _apply_penalties_logit_bias_inplace_kernel(
     row = tl.program_id(0)
     block = tl.program_id(1)
     req_row = row // NUM_TOKENS_PER_REQ
-    pool_idx = tl.load(req_pool_indices_ptr + req_row)
+    pool_idx = tl.load(req_pool_indices_ptr + req_row).to(tl.int64)
     cols = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < vocab_size
 
@@ -58,13 +62,23 @@ def _apply_penalties_logit_bias_inplace_kernel(
     bias_offsets = pool_idx * bias_row_stride + cols
 
     vals = tl.load(logits_ptr + logits_offsets, mask=mask, other=0.0).to(tl.float32)
-    counts = tl.load(counts_ptr + state_offsets, mask=mask, other=0).to(tl.float32)
-    active = counts > 0.0
+    counts = tl.load(counts_ptr + state_offsets, mask=mask, other=0)
 
     rep = tl.load(rep_pen_pool_ptr + pool_idx).to(tl.float32)
     freq = tl.load(freq_pen_pool_ptr + pool_idx).to(tl.float32)
     presence = tl.load(pres_pen_pool_ptr + pool_idx).to(tl.float32)
 
+    # Elide the candidate pointer at compile time for ordinary sampling.
+    if candidates_ptr is not None and NUM_TOKENS_PER_REQ > 1:  # noqa: SIM102
+        if freq != 0.0 or presence != 0.0 or rep != 1.0:
+            # Column zero anchors the window. Row j predicts after drafts 1..j.
+            chain = candidates_ptr + req_row.to(tl.int64) * candidate_row_stride
+            for j in range(1, row % NUM_TOKENS_PER_REQ + 1):
+                token = tl.load(chain + j.to(tl.int64) * candidate_col_stride)
+                counts += (cols == token).to(tl.int32)
+
+    counts = counts.to(tl.float32)
+    active = counts > 0.0
     rep_vals = tl.where(vals > 0.0, vals / rep, vals * rep)
     vals = tl.where(active, rep_vals, vals)
     vals = vals - freq * counts - presence * active.to(tl.float32)
@@ -83,8 +97,9 @@ def apply_penalties_logit_bias_inplace(
     rep_pen_pool: torch.Tensor,
     *,
     num_tokens_per_req: int = 1,
+    candidates: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply repetition/frequency/presence penalties and logit_bias in-place."""
+    """Apply penalties and bias in-place, optionally including each row's draft prefix."""
     if logits.ndim != 2:
         raise ValueError(f"logits must be 2D, got {logits.ndim}D")
     if counts.ndim != 2 or logit_bias.ndim != 2:
@@ -112,6 +127,14 @@ def apply_penalties_logit_bias_inplace(
             f"got rows={rows}, num_tokens_per_req={num_tokens_per_req}"
         )
     request_rows = rows // num_tokens_per_req
+    if candidates is not None and (
+        candidates.shape != (request_rows, num_tokens_per_req)
+        or candidates.device != logits.device
+        or candidates.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError(
+            "candidates must be integer token IDs shaped [requests, width] on the logits device"
+        )
     if req_pool_indices.shape[0] != request_rows:
         raise ValueError(
             "req_pool_indices length must match request rows, "
@@ -134,6 +157,9 @@ def apply_penalties_logit_bias_inplace(
         freq_pen_pool,
         pres_pen_pool,
         rep_pen_pool,
+        candidates,
+        candidate_row_stride=candidates.stride(0) if candidates is not None else 0,
+        candidate_col_stride=candidates.stride(1) if candidates is not None else 0,
         vocab_size=vocab_size,
         logits_row_stride=logits.stride(0),
         counts_row_stride=counts.stride(0),

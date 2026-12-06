@@ -64,6 +64,10 @@ import dataclasses
 import sys
 from datetime import timedelta
 from pathlib import Path
+from test.runtime.dsa_index_k_test_utils import (
+    assert_top_k_up_to_ties,
+    index_candidate_scores,
+)
 
 import pytest
 import torch
@@ -138,8 +142,10 @@ def _page_table(placed: list[list[int]], columns: int) -> torch.Tensor:
 
 
 def _plane(keys, virtual_blocks, placement, device):
-    from tokenspeed_kernel.ops.kvcache.triton import index_k_block_split_scatter
-    from tokenspeed_kernel.ops.quantization import quantize_fp8
+    from tokenspeed_kernel.ops.kvcache.triton import (
+        index_k_block_split_scatter,
+        quantize_index_k_rows,
+    )
 
     from tokenspeed.runtime.layers.attention.dcp.placement import resolve_cache_slots
 
@@ -148,9 +154,7 @@ def _plane(keys, virtual_blocks, placement, device):
     plane = torch.zeros(
         local_blocks * _BLOCK, _DIM + 4, dtype=torch.uint8, device=device
     )
-    values, scales = quantize_fp8(
-        keys, granularity="token_group", group_size=128, scale_encoding="float32"
-    )
+    values, scales = quantize_index_k_rows(keys, group_size=128)
     slots, owned = resolve_cache_slots(
         torch.arange(keys.shape[0], device=device), placement
     )
@@ -184,20 +188,14 @@ def _index_scorer(q, weights, plane, table, requests, causal, placement):
     """The FP32 index scores the selections rank, for chosen query rows.
 
     ``scorer(rows)`` scores ``rows`` against the unsharded ``plane`` with
-    the candidate leaf the selections use, keeping every visible token as a
-    candidate, so each token carries the score the selections saw, bit for
-    bit. It returns ``[rows, longest causal length]`` scores by logical
-    position, -inf past each row's causal length.
+    the candidate leaf the selections use (:func:`index_candidate_scores`).
     """
-    from tokenspeed_kernel.ops.attention.dsa import dsa_index_candidates
-
     from tokenspeed.runtime.layers.attention.dcp.indexer import _local_index_table
 
     local_table = _local_index_table(table, placement, _PAGE)
 
     def scorer(rows: torch.Tensor) -> torch.Tensor:
-        width = int(causal[rows].max().clamp_min(1))
-        positions, values = dsa_index_candidates(
+        return index_candidate_scores(
             q[rows].contiguous(),
             weights[rows].contiguous(),
             plane,
@@ -205,57 +203,11 @@ def _index_scorer(q, weights, plane, table, requests, causal, placement):
             requests[rows].contiguous(),
             causal[rows].contiguous(),
             page_size=_PAGE,
-            # A power of two no smaller than any row's visible tokens.
-            topk=1 << (width - 1).bit_length(),
             softmax_scale=0.1,
-            initial_tokens=0,
-            local_tokens=0,
-            solution=None,
+            q_scales=None,
         )
-        scores = values.new_full((rows.numel(), width + 1), -float("inf"))
-        # Invalid candidates (-1, -inf) land in the spare last column.
-        scores.scatter_(1, torch.where(positions >= 0, positions, width).long(), values)
-        return scores[:, :width]
 
     return scorer
-
-
-def _assert_top_k_up_to_ties(row, selections, length, scores):
-    """Both ``selections`` (one row's positions, padding -1) are exact top-k
-    selections of the row's ``length`` visible tokens under ``scores`` and
-    differ only in tokens that score the k-th score T bit for bit."""
-    visible = scores[:length]
-    k = min(length, _TOPK)
-    assert k > 0, f"row {row}: no visible tokens, yet the selections differ"
-    # The k-th score, as a one-element tensor to compare bit patterns.
-    threshold = visible.topk(k).values[-1:]
-    above = int((visible > threshold).sum())
-    chosen = []
-    for selection in selections:
-        positions = selection[selection >= 0].long()
-        count = positions.numel()
-        assert count == k, f"row {row}: {count} tokens selected, expected {k}"
-        assert positions.unique().numel() == k, f"row {row}: a token selected twice"
-        past = positions[positions >= length].tolist()
-        assert not past, f"row {row}: tokens {past[:8]} past causal length {length}"
-        picked = visible[positions]
-        below = positions[picked < threshold].tolist()
-        assert not below, (
-            f"row {row}: tokens {below[:8]} score below the k-th score "
-            f"{float(threshold).hex()}"
-        )
-        missed = above - int((picked > threshold).sum())
-        assert not missed, (
-            f"row {row}: {missed} tokens above the k-th score "
-            f"{float(threshold).hex()} not selected"
-        )
-        chosen.append(set(positions.tolist()))
-    differ = sorted(chosen[0] ^ chosen[1])
-    tied = visible[differ].view(torch.int32) == threshold.view(torch.int32)
-    assert bool(tied.all()), (
-        f"row {row}: tokens {differ[:8]} differ but do not all score the k-th "
-        f"score {float(threshold).hex()} exactly"
-    )
 
 
 def _assert_same_sets(actual, expected, causal, scorer=None):
@@ -285,8 +237,8 @@ def _assert_same_sets(actual, expected, causal, scorer=None):
     for start in range(0, differ.numel(), 16):
         rows = differ[start : start + 16]
         for row, scores in zip(rows.tolist(), scorer(rows), strict=True):
-            _assert_top_k_up_to_ties(
-                row, (mine[row], theirs[row]), int(causal[row]), scores
+            assert_top_k_up_to_ties(
+                row, (mine[row], theirs[row]), int(causal[row]), scores, _TOPK
             )
 
 
@@ -314,9 +266,14 @@ def _assert_matches_native(selected, lens, q, weights, plane, table, seq_lens):
         q_len_per_req=_Q_LEN,
         index_k_cache=plane,
         seq_lens_2d=seq_lens_2d,
-        plan=dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d, solution="deep_gemm"),
+        plan=dsa_plan(
+            page_size=_PAGE,
+            seq_lens_2d=seq_lens_2d.view(-1, _Q_LEN),
+            solution="deep_gemm",
+        ),
         solution="deep_gemm",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     offsets = selected[rows]
     requests = rows // _Q_LEN
@@ -413,6 +370,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
             assert metadata.pages is not None
             assert metadata.pages.kernel == "deep_gemm_dsa_index_candidates"
@@ -427,6 +385,7 @@ def _worker(rank, degree, columns, rendezvous):
                 max_logits_bytes=None,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             # The planned pages, row-sliced across a logits budget's tiles.
             planned_tiled = select_dsa_topk(
@@ -440,6 +399,7 @@ def _worker(rank, degree, columns, rendezvous):
                 max_logits_bytes=budget,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             tiled = select_dsa_topk(
                 q,
@@ -451,6 +411,7 @@ def _worker(rank, degree, columns, rendezvous):
                 placement=sharded,
                 max_logits_bytes=budget,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             reference = select_dsa_topk(
                 q,
@@ -462,6 +423,7 @@ def _worker(rank, degree, columns, rendezvous):
                 placement=unsharded,
                 max_logits_bytes=None,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             # ~5% of bs-64 draws tie at the k-th score; the kept tokens may differ.
             scorer = _index_scorer(q, weights, full, table, requests, causal, unsharded)
@@ -488,6 +450,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
             return [
                 select_dsa_topk(
@@ -501,6 +464,7 @@ def _worker(rank, degree, columns, rendezvous):
                     max_logits_bytes=layer_budget,
                     metadata=metadata,
                     **kwargs,
+                    logits_dtype=torch.float32,
                 )
                 for layer_budget in (None, budget)
             ]
@@ -638,6 +602,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 placement=sharded,
                 max_logits_bytes=budget,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             metadata = build_dcp_index_metadata(
                 q,
@@ -649,6 +614,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 placement=sharded,
                 page_size=_PAGE,
                 columns=columns,
+                logits_dtype=torch.float32,
             )
             assert metadata.columns == min(columns, width)
             if ownership == "one_owner":
@@ -669,6 +635,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 max_logits_bytes=budget,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             per_tile = select_dsa_topk(
                 q,
@@ -681,6 +648,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 max_logits_bytes=budget,
                 columns=columns,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             _assert_same_sets(planned, full, causal)
             _assert_same_sets(per_tile, full, causal)
@@ -698,6 +666,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                     row_owner=True,
                     **owned,
                     **kwargs,
+                    logits_dtype=torch.float32,
                 )
                 _assert_same_sets(owner, full, causal)
             print(
@@ -849,6 +818,7 @@ def _row_owner_worker(rank, degree, rendezvous):
                     local_tokens=0,
                     max_logits_bytes=budget,
                     row_owner=row_owner,
+                    logits_dtype=torch.float32,
                 )
 
             reference = select(unsharded, full, None, False)
@@ -869,7 +839,9 @@ def _row_owner_worker(rank, degree, rendezvous):
         requests, causal = _prefill_rows(_PREFILL, device)
         rows = causal.numel()
         assert rows >= 1024
-        tile_rows = indexer._tile_rows(rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET)
+        tile_rows = indexer._tile_rows(
+            rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET, logits_dtype=torch.float32
+        )
         exchange_rows = indexer._exchange_rows(
             rows, tile_rows, degree, _TOPK, _PREFILL_BUDGET, row_owner=True
         )
@@ -968,19 +940,20 @@ class _IndexKPool:
     def __init__(self, plane: torch.Tensor):
         self.plane = plane
         self.index_k_page_size = _PAGE
+        self.index_k_format = "fp8_scaled"
 
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
         return self.plane
 
     def set_index_k_buffer(self, layer_id, loc, keys, *, write_mask, key_norm):
         """The FP8 arm of ``DSATokenToKVPool.set_index_k_buffer``."""
-        from tokenspeed_kernel.ops.kvcache.triton import index_k_block_split_scatter
-        from tokenspeed_kernel.ops.quantization import quantize_fp8
+        from tokenspeed_kernel.ops.kvcache.triton import (
+            index_k_block_split_scatter,
+            quantize_index_k_rows,
+        )
 
         assert key_norm is None
-        values, scales = quantize_fp8(
-            keys, granularity="token_group", group_size=128, scale_encoding="float32"
-        )
+        values, scales = quantize_index_k_rows(keys, group_size=128)
         index_k_block_split_scatter(
             self.plane,
             values,
@@ -1046,6 +1019,10 @@ class _KvpPrefillBackend:
     def prefill_index_columns(self) -> int | None:
         return self._index_columns
 
+    def history_prefill_plan(self):
+        # The sharded extend arm, not a prefill over gathered histories.
+        return None
+
 
 class _IdentityAttnComm:
     """A prefill rank's pre-attention communication (attention DP 1): the
@@ -1075,7 +1052,9 @@ def _k31_dsa_layer(records: list):
         def __init__(self):
             self.weights_softmax_scale = 0.1
 
-        def __call__(self, hidden_states, q_norm, positions):
+        def __call__(self, hidden_states, q_norm, positions, q_norm_fp8):
+            # No producer quantizes this layer's q latent.
+            assert q_norm_fp8 is None
             return GlmDsaIndexerOutput(
                 query=q_norm.view(-1, _HEADS, _DIM),
                 key=hidden_states[:, :_DIM].contiguous(),
@@ -1087,6 +1066,7 @@ def _k31_dsa_layer(records: list):
             self.attn_mqa = _AttentionLayer(layer_id=3)
             self.indexer = Indexer()
             self.index_topk = _TOPK
+            self.indexer_logits_dtype = torch.float32
             self.skip_indexer_topk = False
             self.is_nextn = False
             self.num_local_heads = 1
@@ -1106,7 +1086,10 @@ def _k31_dsa_layer(records: list):
             output,
             *,
             prefill_topk,
+            output_gate=None,
+            output_fp8=None,
         ):
+            assert output_gate is None and output_fp8 is None
             self.records.append(prefill_topk)
             output.copy_(q)
             return output

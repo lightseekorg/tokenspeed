@@ -36,7 +36,6 @@ import multiprocessing as mp
 import os
 import signal
 import sys
-import threading
 import time
 from collections.abc import Callable
 
@@ -53,6 +52,7 @@ from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.relay import MetricsRelay
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.pd.utils import DisaggregationMode, TransferBackend
+from tokenspeed.runtime.plugins import ensure_loaded
 from tokenspeed.runtime.utils import (
     configure_logger,
     get_colorful_logger,
@@ -63,9 +63,11 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.launcher import (
     interface_for_host,
+    prepare_worker_start_context,
     set_pinned_allocator_default,
     set_rocm_tool_registration_default,
 )
+from tokenspeed.runtime.utils.network import split_host_port
 from tokenspeed.runtime.utils.process import (
     kill_process_tree,
     receive_ready_messages,
@@ -87,7 +89,7 @@ def _set_socket_interface(server_args: ServerArgs):
     if server_args.mapping.nnodes <= 1 or not server_args.dist_init_addr:
         return
 
-    head = server_args.dist_init_addr.rsplit(":", 1)[0]
+    head = split_host_port(server_args.dist_init_addr)[0]
     interface = interface_for_host(head)
     if interface is None:
         logger.warning(
@@ -112,17 +114,19 @@ def _force_env(owner: str, key: str, value: str) -> None:
 
 
 def _set_envs_and_config(server_args: ServerArgs):
+    """Configure the launcher while preserving explicit CUDA allocator and loading choices."""
     # Set global environments
     if server_args.device == "cuda":
         set_pinned_allocator_default()
         set_rocm_tool_registration_default()
     os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
     if server_args.disable_symm_mem:
-        os.environ["NCCL_CUMEM_ENABLE"] = "0"
+        os.environ.setdefault("NCCL_CUMEM_ENABLE", "0")
     if server_args.disable_nccl_nvls:
         os.environ["NCCL_NVLS_ENABLE"] = "0"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "4"
-    os.environ["CUDA_MODULE_LOADING"] = "AUTO"
+    # Preserve the caller's work-queue setting before launching CUDA workers.
+    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    os.environ.setdefault("CUDA_MODULE_LOADING", "AUTO")
     if server_args._beam_checkpoint is None:
         # A hub id the local cache does not hold yet (a first launch): fetch
         # its config.json now, before any process starts.
@@ -190,6 +194,26 @@ def _scheduler_ranks(server_args: ServerArgs) -> range:
     return range(rank_start, rank_start + server_args.mapping.nprocs_per_node)
 
 
+def _cleanup_partial_start(procs: list, readers: list) -> None:
+    """Release only this launch's ranks if a later rank fails to spawn.
+
+    The caller has not received these handles yet, so its ordinary shutdown
+    cannot own them. Startup has no serving requests to drain.
+    """
+    descendants = []
+    for proc in procs:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            descendants.extend(psutil.Process(proc.pid).children(recursive=True))
+        proc.kill()
+    for proc in procs:
+        proc.join(timeout=5)
+    for descendant in descendants:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            descendant.kill()
+    for reader in readers:
+        reader.close()
+
+
 def _start_ranks(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -202,28 +226,42 @@ def _start_ranks(
     ``utils.process.set_parent_death_signal``)."""
     binary = host_binary()
     memory_saver_adapter = TorchMemorySaverAdapter.create(
-        enable=server_args.enable_memory_saver
+        enable=server_args.enable_memory_saver, device=server_args.device
+    )
+    ranks = _scheduler_ranks(server_args)
+    start_context = prepare_worker_start_context(
+        server_args.device,
+        server_args.mapping,
+        len(ranks),
+        memory_saver_adapter.configure_subprocess,
     )
     procs, readers = [], []
-    for rank in _scheduler_ranks(server_args):
-        rank_server_args = copy.copy(server_args)
-        rank_server_args.mapping = copy.deepcopy(server_args.mapping)
-        rank_server_args.mapping.rank = rank
-        proc, reader = start_rust_host(
-            binary,
-            rank_server_args,
-            port_args,
-            memory_saver_adapter.configure_subprocess(),
-            metrics_relay.endpoint if metrics_relay is not None else None,
-            parent_death_signal,
-        )
-        procs.append(proc)
-        readers.append(reader)
+    try:
+        for rank in ranks:
+            rank_server_args = copy.copy(server_args)
+            rank_server_args.mapping = copy.deepcopy(server_args.mapping)
+            rank_server_args.mapping.rank = rank
+            proc, reader = start_rust_host(
+                binary,
+                rank_server_args,
+                port_args,
+                start_context(rank_server_args.mapping),
+                metrics_relay.endpoint if metrics_relay is not None else None,
+                parent_death_signal,
+            )
+            procs.append(proc)
+            readers.append(reader)
+    except BaseException:
+        _cleanup_partial_start(procs, readers)
+        raise
     return procs, readers
 
 
 def _start_encode_ranks(
-    server_args: ServerArgs, port_args: PortArgs, parent_death_signal: bool
+    server_args: ServerArgs,
+    port_args: PortArgs,
+    metrics_relay: MetricsRelay | None,
+    parent_death_signal: bool,
 ) -> tuple[list, list]:
     """Start this node's EPD encode ranks, one ``ts-host`` process each in
     encode mode (``epd/encode_host.py``), and return them with their ready
@@ -231,27 +269,37 @@ def _start_encode_ranks(
     (``server_args.zmq_handshake_endpoint()``), which then sends it the
     encode requests. ``parent_death_signal`` as for ``_start_ranks``."""
     binary = host_binary()
+    ranks = _scheduler_ranks(server_args)
+    start_context = prepare_worker_start_context(
+        server_args.device, server_args.mapping, len(ranks), contextlib.nullcontext
+    )
     procs, readers = [], []
-    for rank in _scheduler_ranks(server_args):
-        rank_server_args = copy.copy(server_args)
-        rank_server_args.mapping = copy.deepcopy(server_args.mapping)
-        rank_server_args.mapping.rank = rank
-        proc, reader = start_rust_host(
-            binary,
-            rank_server_args,
-            port_args,
-            contextlib.nullcontext(),
-            None,
-            parent_death_signal,
-        )
-        procs.append(proc)
-        readers.append(reader)
+    try:
+        for rank in ranks:
+            rank_server_args = copy.copy(server_args)
+            rank_server_args.mapping = copy.deepcopy(server_args.mapping)
+            rank_server_args.mapping.rank = rank
+            proc, reader = start_rust_host(
+                binary,
+                rank_server_args,
+                port_args,
+                start_context(rank_server_args.mapping),
+                metrics_relay.endpoint if metrics_relay is not None else None,
+                parent_death_signal,
+            )
+            procs.append(proc)
+            readers.append(reader)
+    except BaseException:
+        _cleanup_partial_start(procs, readers)
+        raise
     return procs, readers
 
 
 # How long a headless launcher waits for its schedulers to exit after asking
 # them to, before killing them.
 _SCHEDULER_EXIT_GRACE_S = 30.0
+# How long the launcher's final cleanup joins each scheduler before killing its tree.
+_SCHEDULER_CLEANUP_JOIN_S = 5.0
 
 
 def _start_kv_bootstrap_server(server_args: ServerArgs):
@@ -346,7 +394,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
     # SIGUSR1 reports a child's internal failure (a rank's host sends it as
     # it fails), so record the failure here: an exit status alone may not
     # tell the supervisor.
-    child_failed = threading.Event()
+    child_failed = False
     # When the first termination was requested; schedulers still running a
     # grace period later are killed with the rest of the tree.
     terminate_requested_at: list[float] = []
@@ -357,10 +405,11 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
 
     def _terminate_schedulers(signum=None, _frame=None):
         """Forward a shutdown (or child-failure SIGUSR1) to every scheduler."""
-        if signum is not None:
-            logger.info(f"received signal {signum!s}; terminating scheduler(s)")
+        # A signal can interrupt a buffered log write. Logging here can raise
+        # reentrantly before we record the failure or request any shutdown.
+        nonlocal child_failed
         if signum == signal.SIGUSR1:
-            child_failed.set()
+            child_failed = True
         if not terminate_requested_at:
             terminate_requested_at.append(time.monotonic())
         for proc in scheduler_procs:
@@ -392,39 +441,49 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
 
         metrics_service.start(server_args, port_args)
         kv_bootstrap_server = _start_kv_bootstrap_server(server_args)
-        # Nothing else stops a follower node's ranks, so they must not outlive
-        # it, even when it is SIGKILLed; the first node's frontend notices.
-        parent_death_signal = server_args.node_rank >= 1
-        if server_args.disaggregation_mode == "encode":
-            # The encode ranks host the node's EPD bootstrap server themselves.
-            procs, readers = _start_encode_ranks(
-                server_args, port_args, parent_death_signal
-            )
-        else:
+        # Every launcher owns its ranks, including node zero. A hard launcher
+        # failure must release them before this independent engine is replaced.
+        parent_death_signal = True
+        if server_args.disaggregation_mode != "encode":
             # Fail before any rank loads the model.
             refusals = rust_host_refusals(server_args)
             if refusals:
                 raise NotImplementedError(
                     "The engine host does not support " + ", ".join(refusals) + " yet"
                 )
-            # A host's control thread runs no Python: the selected output
-            # plugins run in the node's relay, which the ranks feed.
-            if port_args.metrics_producer_configs:
-                metrics_relay = MetricsRelay(port_args.metrics_producer_configs)
+        # The selected reporter is node-owned for every Rust host mode.
+        if port_args.metrics_producer_configs:
+            metrics_relay = MetricsRelay(port_args.metrics_producer_configs)
+        if server_args.disaggregation_mode == "encode":
+            # The encode ranks host the node's EPD bootstrap server themselves.
+            procs, readers = _start_encode_ranks(
+                server_args, port_args, metrics_relay, parent_death_signal
+            )
+        else:
             procs, readers = _start_ranks(
                 server_args, port_args, metrics_relay, parent_death_signal
             )
         scheduler_procs.extend(procs)
         scheduler_pipe_readers.extend(readers)
-        for data in receive_ready_messages(scheduler_pipe_readers, scheduler_procs):
-            if data.get("status") != "ready":
-                raise RuntimeError(
-                    "Scheduler initialization failed. See the error messages above."
-                )
-        logger.info(
-            "headless scheduler(s) ready; SMG handshake endpoint="
-            f"{server_args.zmq_handshake_endpoint()!s}",
-        )
+        try:
+            ready_messages = receive_ready_messages(
+                scheduler_pipe_readers,
+                scheduler_procs,
+                stop_requested=lambda: bool(terminate_requested_at),
+            )
+        except InterruptedError:
+            # A request during rank creation may precede their registration.
+            _terminate_schedulers()
+        else:
+            for data in ready_messages:
+                if data.get("status") != "ready":
+                    raise RuntimeError(
+                        "Scheduler initialization failed. See the error messages above."
+                    )
+            logger.info(
+                "headless scheduler(s) ready; SMG handshake endpoint="
+                f"{server_args.zmq_handshake_endpoint()!s}",
+            )
 
         failed = _supervise_schedulers(
             scheduler_procs,
@@ -432,32 +491,35 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
             terminate_requested_at,
             exit_grace_s=_SCHEDULER_EXIT_GRACE_S,
         )
-        if failed or child_failed.is_set():
+        if failed or child_failed:
             sys.exit(1)
     finally:
         # Backstop: never leak GPU-holding scheduler trees, whichever path
         # (signal, dead rank, readiness failure) unwound this launcher.
         _terminate_schedulers()
         for proc in scheduler_procs:
-            proc.join(timeout=5)
+            proc.join(timeout=_SCHEDULER_CLEANUP_JOIN_S)
         # The ranks sent their last events: the relay flushes its sinks
         # before the process tree, which it belongs to, goes down.
-        if metrics_relay is not None:
-            metrics_relay.close(timeout=2.0)
-        if scheduler_procs:
-            kill_process_tree(os.getpid(), include_parent=False)
-        for descendant in scheduler_descendants:
-            with contextlib.suppress(psutil.NoSuchProcess):
-                descendant.kill()
-        if kv_bootstrap_server is not None:
-            kv_bootstrap_server.close()
-        metrics_service.close(timeout=2.0)
+        try:
+            if metrics_relay is not None:
+                metrics_relay.close(timeout=2.0)
+        finally:
+            if scheduler_procs:
+                kill_process_tree(os.getpid(), include_parent=False)
+            for descendant in scheduler_descendants:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    descendant.kill()
+            if kv_bootstrap_server is not None:
+                kv_bootstrap_server.close()
+            metrics_service.close(timeout=2.0)
 
 
 def run_scheduler_headless_from_cli(argv: list[str] | None = None) -> None:
     """CLI shim: ``python -m tokenspeed.runtime.entrypoints.engine <ServerArgs>``."""
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
+    ensure_loaded()
     server_args = prepare_server_args(sys.argv[1:] if argv is None else argv)
     launch_scheduler_headless(server_args)
 
