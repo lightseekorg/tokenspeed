@@ -298,7 +298,7 @@ def verify_state_groups(
 
 @triton.jit(
     do_not_specialize=["bs", "draft_tokens", "table_stride", "out_row", "out_stride"],
-    do_not_specialize_on_alignment=["accepted", "table"],
+    do_not_specialize_on_alignment=["accepted", "table", "steps_out"],
 )
 def _commit_state_pages_kernel(
     accepted,

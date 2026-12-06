@@ -406,8 +406,8 @@ def _shifted(values: torch.Tensor, elements: int) -> torch.Tensor:
 
 
 def test_state_page_resolves_do_not_specialize_on_input_alignment():
-    """A table or accepted row slice sits at any 4-byte offset in serving (a row
-    of a larger table, a request-count-dependent view); that alignment class
+    """A table, accepted, or steps row slice sits at any 4-byte offset in serving
+    (a row of a larger table, a request-count-dependent view); that alignment class
     must not key a binary, or the first batch landing on a new one compiles."""
     g = torch.Generator(device="cuda").manual_seed(7)
 
@@ -423,7 +423,9 @@ def test_state_page_resolves_do_not_specialize_on_input_alignment():
         verify_state_blocks(table, batch_size=bs, pages_out=pages)
         assert torch.equal(pages, torch_verify_state_blocks(table, batch_size=bs))
         write = torch.empty((1, bs), dtype=torch.int32, device="cuda")
-        steps = torch.empty(bs, dtype=torch.int32, device="cuda")
+        # A commit caller passes the second row of a [2, bs] allocation, so
+        # its steps pointer moves with the batch size too.
+        steps = _shifted(torch.zeros(bs, dtype=torch.int32, device="cuda"), elements)
         commit_state_pages(
             accepted,
             table,
