@@ -180,7 +180,10 @@ def run_unittest_files(
         return _Attempt(index, test, attempt, process, output, time.perf_counter())
 
     def finish(run: _Attempt, timed_out: bool) -> bool:
-        """Print the run's output and record its result; True if it passed."""
+        """Print the run's output and record its result.
+
+        Returns True if the run passed or a retry of it is scheduled.
+        """
         nonlocal success
         filename = run.test.filename
         elapsed = time.perf_counter() - run.started
@@ -269,6 +272,7 @@ def run_unittest_files(
     finally:
         for run in running:
             kill_process_tree(run.process.pid)
+            run.output.close()
 
     elapsed_total = time.perf_counter() - tic
 

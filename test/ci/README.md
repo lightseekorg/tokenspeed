@@ -82,7 +82,7 @@ running it in one job takes longer than the kernel unit tests.
 
 `run_ci_suite.py --max-parallel-files N` runs up to `N` of those processes at
 once on the task's GPUs. A file that reads device-wide free memory, starts an
-engine (which sizes its cache from that memory and binds default ports) or
+engine (which sizes its cache from that memory and binds default ports), or
 asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
 the shared files. A pre-commit check requires it for runtime tests that call
 `mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
