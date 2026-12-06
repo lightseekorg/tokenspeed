@@ -93,23 +93,25 @@ so a prefill takes the same path without a larger mailbox:
 
 - Each round is a use of the next parity. Half the SMs merge round after
   round; the other CTAs push the next round while the current one merges.
-- A round refills the parity of the round two before it, so a rank sends it
-  to an owner only once that owner's credit, the last round it merged and
-  re-armed (raised in every peer's symmetric memory), reaches that round.
+- A round refills the parity of the round two before it, so a rank sends that
+  round to an owner only once that owner's credit reaches the earlier round.
+  The credit records the last round that the owner merged and re-armed, and
+  the owner raises it in every peer's symmetric memory.
 - Such a call raises its credit when it starts and ends only once every peer
   merged all of its rounds but the last, so the next call's first round, like
   every single-round call, waits for no credit.
 
-On a 212-SM GPU, eight ranks over two nodes, 12 heads per rank, the
-decode-sized 512-row mailbox, CUDA graphs of back-to-back calls, microseconds
-per call:
+The following table compares the merge with dispatch, all-to-all and combine,
+in microseconds per call, on a 212-SM GPU with eight ranks over two nodes, 12
+heads per rank, the decode-sized 512-row mailbox, and CUDA graphs of
+back-to-back calls:
 
 | rows | merge | dispatch, all-to-all, combine |
 |-----:|-----:|-----:|
-| 2048 | 189 | 408 |
-| 4096 | 363 | 780 |
-| 8192 | 716 | 1463 |
-| 16384 | 1420 | 2823 |
+| 2,048 | 189 | 408 |
+| 4,096 | 363 | 780 |
+| 8,192 | 716 | 1,463 |
+| 16,384 | 1,420 | 2,823 |
 
 On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
 back-to-back calls, microseconds per call:

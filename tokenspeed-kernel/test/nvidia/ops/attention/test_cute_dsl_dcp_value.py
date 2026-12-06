@@ -236,6 +236,14 @@ def test_dcp_value_is_the_combine_and_projection_bit_for_bit(degree):
 
 
 def _prefill_worker(rank, degree, port):
+    """Merges past the mailbox capacity, run by every rank with the same collective calls.
+
+    Eager merges of many rounds between decode-sized ones match the records exchange bit for
+    bit and advance the use count by one per mailbox of rows; other row counts reuse the
+    compiled kernel; a captured graph of a multi-round and a decode-sized merge replays on
+    fresh inputs. A strided tensor whose rows start past 2**31 elements checks that each
+    round addresses its partials from a 64-bit base.
+    """
     device = _init(rank, degree, port)
     try:
         from tokenspeed_kernel.ops.attention.mla.cute_dsl import create_dcp_value_tail
