@@ -420,3 +420,64 @@ def test_up_proj_inject_ar_applies_the_next_mix_as_a_row_junction(
         multimem.assert_called_once()
         torch.testing.assert_close(output, reduced, rtol=0, atol=0)
         assert output.data_ptr() != reduced.data_ptr()
+
+
+@pytest.mark.parametrize("block_write_idx", [-1, 3])
+def test_up_proj_inject_ar_mixes_the_next_input_in_the_decode_junction(
+    monkeypatch, block_write_idx
+):
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
+
+    from tokenspeed.runtime.models.kimi_k3 import (
+        _AttentionBankPremix,
+        _AttnResMixSpec,
+    )
+
+    m = 128
+    hidden = torch.zeros(m, 16, dtype=torch.bfloat16)
+
+    class RecordingJunction(AttnResJunction):
+        def __init__(self):
+            self.hidden_size, self.min_rows, self.max_rows = 16, 74, 512
+            self.calls = []
+
+        def __call__(self, *args):
+            self.calls.append(args)
+            return hidden
+
+    junction = RecordingJunction()
+    monkeypatch.setattr(mod.K3AttnComm, "attnres_junction", junction)
+    monkeypatch.setattr(mod, "all_reduce", Mock(side_effect=AssertionError("BT")))
+    comm = _shared_output_comm()
+    comm.up_proj = SimpleNamespace(
+        shard_slice=(4, 2), weight=torch.full((2, 3), 2, dtype=torch.bfloat16)
+    )
+    latent = torch.ones(m, 3, dtype=torch.bfloat16)
+    shared = torch.ones(m, 16, dtype=torch.bfloat16)
+    blocks = torch.zeros(4, m, 16, dtype=torch.bfloat16)
+    weights = tuple(torch.full((16,), float(i)) for i in range(3))
+    bank = _AttentionBankPremix(
+        _AttnResMixSpec(
+            block_residual=blocks,
+            res_weight=weights[0],
+            rms_weight=weights[1],
+            eps=1e-5,
+            out_norm_weight=weights[2],
+            out_norm_eps=1e-5,
+            num_valid_blocks=3,
+            block_write_idx=block_write_idx,
+            next_weight=None,
+            gather_next_projection=False,
+        )
+    )
+    output = comm.up_proj_inject_ar(
+        latent, shared, None, attention_mix=bank, next_mix=None
+    )
+    assert bank.out is hidden
+    partial, parity, residual, has_delta, mixed_blocks, valid = junction.calls[0][:6]
+    assert partial.data_ptr() == shared.data_ptr() and torch.all(partial[:, 4:6] == 7)
+    assert parity == mod._MOE_JUNCTION and has_delta is False and valid == 3
+    assert mixed_blocks.shape == (3, m, 16) and junction.calls[0][6:9] == weights
+    assert residual is output and output.shape == (m, 16)
+    # A block-write layer's snapshot is the junction's residual, not a copy of it.
+    assert (output.data_ptr() == blocks[3].data_ptr()) == (block_write_idx == 3)
