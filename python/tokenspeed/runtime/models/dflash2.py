@@ -29,6 +29,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.conv import dflash2_grouped_conv
+from tokenspeed_kernel.ops.kvcache.triton import LatentPlanes
 from torch import nn
 
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -57,6 +58,12 @@ from tokenspeed.runtime.models.dflash import (
     _get_dflash_layer_sliding_window,
 )
 from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkAttention
+from tokenspeed.runtime.models.mla_context_writer import (
+    can_fuse_mla_context_write,
+    stack_mla_latent_kv_rows,
+    stack_mla_latent_norms,
+    write_fused_mla_context_kv,
+)
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import (
     DFlash2MonokernelLayer,
     DFlash2MonokernelState,
@@ -517,6 +524,13 @@ class DFlash2DraftModel(DFlashDraftModel):
         # set when enable_draft_monokernels packs them after loading. None
         # runs every forward on the regular code.
         self.monokernel_state: DFlash2MonokernelState | None = None
+        # Stacked MLA context-injection weights (built in post_load_weights)
+        # and cached latent-plane pointers for one-launch context writes.
+        self._kv_a_weight: torch.Tensor | None = None
+        self._kv_norm_weight: torch.Tensor | None = None
+        self._kv_norm_eps: torch.Tensor | None = None
+        self._latent_planes: LatentPlanes | None = None
+        self._latent_planes_key: tuple | None = None
 
     def _build_candidate_selector(
         self, dtype: torch.dtype, prefix: str
@@ -672,6 +686,45 @@ class DFlash2DraftModel(DFlashDraftModel):
     def _uses_mla(self) -> bool:
         return _dflash2_uses_mla(self.config)
 
+    def clear_latent_planes(self) -> None:
+        """Drop cached plane pointers when the draft cache pool changes."""
+        self._latent_planes = None
+        self._latent_planes_key = None
+
+    def post_load_weights(self) -> None:
+        """Precompute absorbed MLA factors and stacked context-write buffers."""
+        if not self._uses_mla:
+            return
+        for layer in self.layers:
+            absorb_mla_kv_b_proj(layer.self_attn)
+        if self.layers:
+            attns = [layer.self_attn for layer in self.layers]
+            self._kv_norm_weight, self._kv_norm_eps = stack_mla_latent_norms(
+                attns,
+                self._kv_norm_weight,
+                self._kv_norm_eps,
+                strict=False,
+                label="DFlash2 MLA",
+            )
+            self._kv_a_weight = stack_mla_latent_kv_rows(attns, self._kv_a_weight)
+
+    def _can_fuse_mla_context_write(
+        self,
+        ctx_hidden: torch.Tensor,
+        token_to_kv_pool,
+        attns: list,
+        attn_backend,
+    ) -> bool:
+        """Return whether all MLA draft layers can take the fused write."""
+        return can_fuse_mla_context_write(
+            ctx_hidden,
+            token_to_kv_pool,
+            attns,
+            attn_backend,
+            kv_norm_weight=self._kv_norm_weight,
+            kv_norm_eps=self._kv_norm_eps,
+        )
+
     @torch.no_grad()
     def write_context_kv(
         self,
@@ -682,6 +735,18 @@ class DFlash2DraftModel(DFlashDraftModel):
         *,
         attn_backend,
     ) -> None:
+        """Project and write target context rows into each draft KV layer.
+
+        MLA drafts take one fused GEMM plus scatter launch when eligible and
+        fall back per layer otherwise; GQA drafts delegate to the base class.
+
+        Args:
+            ctx_hidden: Context hidden states ``[rows, hidden]``.
+            positions: Token positions ``[rows]``.
+            cache_locs: Logical KV cache slots ``[rows]``.
+            token_to_kv_pool: Draft KV cache pool.
+            attn_backend: Draft attention backend supplying cache placements.
+        """
         if not self._uses_mla:
             return super().write_context_kv(
                 ctx_hidden,
@@ -690,10 +755,28 @@ class DFlash2DraftModel(DFlashDraftModel):
                 token_to_kv_pool,
                 attn_backend=attn_backend,
             )
-        if ctx_hidden.shape[0] == 0:
+        if ctx_hidden.shape[0] == 0 or not self.layers:
             return
-        for layer in self.layers:
-            attn = layer.self_attn
+        attns = [layer.self_attn for layer in self.layers]
+        if self._can_fuse_mla_context_write(
+            ctx_hidden, token_to_kv_pool, attns, attn_backend
+        ):
+            self._latent_planes, self._latent_planes_key = write_fused_mla_context_kv(
+                ctx_hidden,
+                positions,
+                cache_locs,
+                token_to_kv_pool,
+                attns,
+                attn_backend=attn_backend,
+                kv_a_weight=self._kv_a_weight,
+                kv_norm_weight=self._kv_norm_weight,
+                kv_norm_eps=self._kv_norm_eps,
+                cached_planes=self._latent_planes,
+                cached_key=self._latent_planes_key,
+                label="DFlash2 MLA",
+            )
+            return
+        for attn in attns:
             latent = attn.project_latent_kv(ctx_hidden)
             latent = attn.apply_latent_rope(positions, latent)
             # Context injection writes the same sharded cache as attention:
@@ -788,8 +871,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             raise ValueError(
                 f"DFlash2 MLA checkpoint is missing {len(missing)} weights: {missing[:8]}"
             )
-        for layer in self.layers:
-            absorb_mla_kv_b_proj(layer.self_attn)
+        self.post_load_weights()
         return loaded
 
     @torch.no_grad()
