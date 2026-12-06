@@ -52,6 +52,11 @@ _LARGEM_NUM_XCDS = 8
 # wave that leaves most CUs idle. The dense tiles re-read all of A, so only a
 # narrow strip pays.
 _LARGEM_TAIL_MAX_N = 256
+# Likewise, fewer rows than the large-M kernels take past the most 256-row
+# tiles that one round fewer of warp pipeline CTAs holds run as their own row
+# count would, instead of in a mostly idle extra round, on reductions this
+# deep, where a round is long (qkvfab 2576 rows 144.9 -> 94.1 us).
+_LARGEM_ROW_TAIL_MIN_K = 7168
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
@@ -2987,6 +2992,31 @@ def _largem_warp_pipeline_bulk_n(
     return bulk_n
 
 
+def _warp_pipeline_rounds(m: int, n: int, k: int, cluster: tuple[int, int]) -> int:
+    cta_m, cta_n = cluster
+    bulk_n = _largem_warp_pipeline_bulk_n(m, n, k, cluster)
+    clusters = triton.cdiv(m, 256 * cta_m) * triton.cdiv(bulk_n, 256 * cta_n)
+    return triton.cdiv(clusters * cta_m * cta_n, _NUM_CUS)
+
+
+def _warp_pipeline_lead(m: int, n: int, k: int, cluster: tuple[int, int]) -> int:
+    """Return the leading rows of an ``[m, n]`` output that the warp pipeline
+    kernel runs in ``cluster``, or ``m`` for all of them (see
+    ``_LARGEM_ROW_TAIL_MIN_K``)."""
+    if k < _LARGEM_ROW_TAIL_MIN_K:
+        return m
+    rounds = _warp_pipeline_rounds(m, n, k, cluster)
+    lead = (m - 1) // 256 * 256
+    while lead > 0 and m - lead < _LARGEM_MIN_M:
+        lead_cluster = _largem_warp_pipeline_cluster(lead, n)
+        if lead_cluster is None:
+            break
+        if _warp_pipeline_rounds(lead, n, k, lead_cluster) < rounds:
+            return lead if use_gluon_wmma_dense_gfx1250(m - lead, k, n) else m
+        lead -= 256
+    return m
+
+
 def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     """Store ``A @ B.T`` in ``out``'s dtype with the large-M kernels."""
     m, k = A.shape
@@ -2994,6 +3024,12 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     # The warp pipeline kernel writes its tile with one TDM store, so it needs a
     # contiguous output.
     cluster = _largem_warp_pipeline_cluster(m, n) if out.is_contiguous() else None
+    if cluster is not None and A.is_contiguous() and out.dtype == torch.bfloat16:
+        lead = _warp_pipeline_lead(m, n, k, cluster)
+        if lead < m:
+            _launch_largem(A[:lead], B, out[:lead])
+            gluon_wmma_tdm_dense_gfx1250(A[lead:], B, out=out[lead:], split_k=None)
+            return
     if cluster is not None:
         cta_m, cta_n = cluster
         bulk_n = _largem_warp_pipeline_bulk_n(m, n, k, cluster)
