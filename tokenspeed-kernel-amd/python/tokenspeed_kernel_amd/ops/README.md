@@ -1476,14 +1476,20 @@ of four 1.18 times). A program takes
 row), and walks the union of their selections in 128-key tiles:
 
 1. `gluon_dsa_prefill_union_build_gfx950` builds each group's union once per
-   launch: every live entry joins an LDS hash table (double hashing over
-   `slot << 4 | bits` words, at most a quarter full where 64 KB allows) by
-   compare-and-swap or OR, through the extern library's LDS atomics (three
-   probes unconditionally, then a loop until none is pending); then each
-   entry whose slot no lower row selected writes `slot << ROWS | bits` in
+   launch: every live entry joins an LDS hash table (`slot << 4 | bits`
+   words, at most a quarter full where 64 KB allows) by compare-and-swap or
+   OR, through the extern library's LDS atomics (three probes
+   unconditionally, then a loop until none is pending); then each entry
+   whose slot no lower row selected writes `slot << ROWS | bits` in
    row-major entry order (first selection order), positions from one scan.
    The order does not depend on the slot values or the build's timing, so
-   pools of any size reproduce the same bits.
+   pools of any size reproduce the same bits. An entry's first probe is its
+   slot's Fibonacci hash, which spreads a run of consecutive slots evenly
+   over the table; each later probe is a fresh word, murmur3's finalizer of
+   the slot plus the probe number in golden-ratio steps. Double hashing (a
+   fixed odd stride on from the first word) took hundreds of probes on
+   strided slot sets (arithmetic progressions, every 64th slot): their first
+   words fall on a lattice that the strides keep landing on.
 2. The attention gathers each tile's 128 rows from the pool into LDS once
    for all `ROWS` rows (asynchronous buffer copies; the tile's entries reach
    the gather and mask layouts through LDS, prefetched a tile ahead). The
@@ -1505,8 +1511,11 @@ row), and walks the union of their selections in 128-key tiles:
 
 At GLM-5.3's prefill shape (8192 rows, top-2048, union of two rows 1.09
 times one row) the core with its build is faster than the one-row core at 16
-and at 8 heads over every prefix length measured, and it stays faster with
-unrelated rows (union 1.97 times one row). The build depends only on the
+and at 8 heads over every prefix length measured. Rows that share no keys
+(unions of 1.98 times one row at 16 heads, 3.9 at 8) gain nothing from the
+union: over a 131K-token prefix the core matches the one-row core (1379
+against 1404 us at 16 heads, 1346 against 1388 at 8), and the build (102
+and 231 us) makes the pair 5% and 13% slower. The build depends only on the
 selection, which GLM-5.3 shares across about 3.6 layers: building it once
 per selection would save most of its cost.
 

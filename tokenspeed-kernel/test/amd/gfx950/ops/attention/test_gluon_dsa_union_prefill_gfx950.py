@@ -139,6 +139,28 @@ def _union_pairs(entries, length, rows):
     return pairs
 
 
+def _assert_union(sel, lens, rows, entries, union_lens):
+    """Each group's union lists every live (slot, row) pair of its rows once,
+    in first selection order: row 0's slots as listed, then the slots row 1
+    adds, and so on."""
+    tokens = sel.shape[0]
+    for group in range(entries.shape[0]):
+        length = int(union_lens[group])
+        expected, order, seen = [], [], set()
+        for r in range(rows):
+            t = group * rows + r
+            if t >= tokens:
+                continue
+            live = sel[t, : lens[t]]
+            for s in live[live >= 0].tolist():
+                expected.append((s, r))
+                if s not in seen:
+                    seen.add(s)
+                    order.append(s)
+        assert sorted(_union_pairs(entries[group], length, rows)) == sorted(expected)
+        assert [e >> rows for e in entries[group, :length].tolist()] == order
+
+
 @pytest.mark.parametrize("rows", (1, 2, 4))
 @pytest.mark.parametrize("topk", (512, 2048, 2051))
 def test_union_lists_each_live_pair_once_in_first_selection_order(
@@ -153,34 +175,28 @@ def test_union_lists_each_live_pair_once_in_first_selection_order(
         length = int(union_lens[group])
         # Deterministic, whatever the timing of the hash-table build.
         assert torch.equal(entries[group, :length], again[group, :length])
-        expected = []
-        for r in range(rows):
-            t = group * rows + r
-            if t >= tokens:
-                continue
-            live = sel[t, : lens[t]]
-            expected += [(s, r) for s in live[live >= 0].tolist()]
-        got = _union_pairs(entries[group], length, rows)
-        assert sorted(got) == sorted(expected)
-        slots = [e >> rows for e in entries[group, :length].tolist()]
-        assert len(slots) == len(set(slots))
-        # First selection order: row 0's slots as listed, then the slots
-        # row 1 adds, and so on.
-        order, seen = [], set()
-        for r in range(rows):
-            t = group * rows + r
-            if t >= tokens:
-                continue
-            live = sel[t, : lens[t]]
-            for s in live[live >= 0].tolist():
-                if s not in seen:
-                    seen.add(s)
-                    order.append(s)
-        assert slots == order
+    _assert_union(sel, lens, rows, entries, union_lens)
+
+
+@pytest.mark.parametrize("rows", (2, 4))
+def test_union_of_strided_selections(rows: int) -> None:
+    """Strided slot sets, whose first hash words fall on a lattice: each
+    row an arithmetic progression of its own step over a 131K-token prefix
+    (the kernel benchmark's extend selections), and every 64th slot with
+    pairs of rows sharing their slots."""
+    topk, prefix, tokens = 2048, 131072, 4 * rows
+    t = torch.arange(tokens, dtype=torch.int64)[:, None]
+    c = torch.arange(topk, dtype=torch.int64)[None, :]
+    lens = torch.full((tokens,), topk, device="cuda", dtype=torch.int32)
+    for sel in ((c * 1_000_003 + t * 7_919) % (prefix + t + 1), c * 64 + t // 2):
+        sel = sel.to(torch.int32).cuda()
+        entries, union_lens = union_prefill.build_union_selection(sel, lens, rows=rows)
+        _assert_union(sel, lens, rows, entries, union_lens)
 
 
 def test_union_resolves_colliding_slots() -> None:
-    """Slots that all hash to one table word probe past each other."""
+    """Slots that all take one first table word (their Fibonacci hash)
+    probe past each other."""
     rows, topk = 2, 512
     bits = union_prefill._union_table_bits(rows * topk)
     candidates = torch.arange(1 << 22, dtype=torch.int64)

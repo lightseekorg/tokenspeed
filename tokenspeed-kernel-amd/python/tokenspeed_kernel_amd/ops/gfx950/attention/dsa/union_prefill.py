@@ -124,9 +124,10 @@ _UNION_UNCHECKED_PROBES = 3
 
 
 @gluon.jit
-def _probe(table, index, stride, pending, word, slot, bit, TABLE: gl.constexpr):
-    """One probe of the pending entries: claim an empty word, or OR the
-    entry's bit into its slot's word; step the rest to their next word."""
+def _probe(table, index, pending, word, slot, bit):
+    """One probe of the pending entries at ``index``: claim an empty word, or
+    OR the entry's bit into its slot's word. Returns the entries still
+    pending."""
     EMPTY: gl.constexpr = -1
     NEVER: gl.constexpr = -2
     old = shared_compare_swap_i32(
@@ -134,8 +135,21 @@ def _probe(table, index, stride, pending, word, slot, bit, TABLE: gl.constexpr):
     )
     same = pending & (old != EMPTY) & ((old >> 4) == slot)
     shared_or_i32(_lds_address(table), index, gl.where(same, bit, 0))
-    pending = pending & (old != EMPTY) & ~same
-    return gl.where(pending, (index + stride) & (TABLE - 1), index), pending
+    return pending & (old != EMPTY) & ~same
+
+
+@gluon.jit
+def _rehash(slot, probe, TABLE_BITS: gl.constexpr):
+    """The word of a slot's probe ``probe`` (1 and on): the high bits of
+    murmur3's 32-bit finalizer of the slot plus ``probe`` golden-ratio
+    steps. Each probe is a fresh word, not a fixed stride on from the last,
+    so the probes of a strided slot set do not line up with the words such
+    a set fills first."""
+    mixed = slot.to(tl.uint32) + probe.to(tl.uint32) * 0x9E3779B9
+    mixed = (mixed ^ (mixed >> 16)) * 0x85EBCA6B
+    mixed = (mixed ^ (mixed >> 13)) * 0xC2B2AE35
+    mixed = mixed ^ (mixed >> 16)
+    return (mixed >> (32 - TABLE_BITS)).to(tl.int32)
 
 
 @gluon.jit(
@@ -164,10 +178,13 @@ def gluon_dsa_prefill_union_build_gfx950(
     The slots appear in order of first selection: row 0's live slots in its
     order, then row 1's not in row 0, and so on, whatever the timing of the
     build, so a launch is deterministic. Each live entry joins an LDS hash
-    table of ``slot << 4 | bits`` words by double hashing: it claims an
-    empty word or ORs its bit into its slot's word (the table has a word
-    for every entry and the strides are odd, so probing ends). An entry then
-    lists its slot when no lower row selected it."""
+    table of ``slot << 4 | bits`` words: it claims an empty word or ORs its
+    bit into its slot's word. All entries of a slot probe the same words in
+    the same steps, so they meet. The table has a word for every entry, and
+    a slot's probes reach every word (the finalizer is a bijection), so
+    probing ends; at the table's load of at most about a half, each probe
+    finds a free word at least half the time. An entry then lists its slot
+    when no lower row selected it."""
     EMPTY: gl.constexpr = -1
     TABLE: gl.constexpr = 1 << TABLE_BITS
     W: gl.constexpr = gl.num_warps()
@@ -202,22 +219,30 @@ def gluon_dsa_prefill_union_build_gfx950(
     bit = gl.where(live, 1 << rank, 0)
     # The launcher bounds the pool to 2**27 slots, so the word stays positive.
     word = (slot << 4) | bit
-    # Double hashing (Fibonacci hashing for the first word, an odd stride
-    # from a second multiplier) keeps probe sequences apart.
+    # The first probe takes the slot's Fibonacci hash, which spreads a run
+    # of consecutive slots evenly over the table. Later probes take fresh
+    # mixed words (_rehash): with a fixed stride from that first word, a
+    # strided slot set (an arithmetic progression, every 64th slot) collides
+    # on a lattice of words that its strides keep landing on, and such a
+    # group took hundreds of probes instead of about ten.
     index = ((slot.to(tl.uint32) * 2654435769) >> (32 - TABLE_BITS)).to(tl.int32)
-    stride = (((slot.to(tl.uint32) * 2246822519) >> (32 - TABLE_BITS)) | 1).to(tl.int32)
     # Gluon's barrier analysis does not see the extern library's raw-address
     # LDS accesses: the barriers here order them after the table's
     # initialization, across the waves, and before scratch that the scan
     # below may place over the table.
     gl.barrier()
-    pending = live
+    pending = _probe(table, index, live, word, slot, bit)
+    probe = gl.to_tensor(1)
     # A few probes settle nearly every entry (the table is mostly empty);
     # the loop, whose test is a workgroup reduction, finishes the rest.
-    for _ in gl.static_range(UNCHECKED_PROBES):
-        index, pending = _probe(table, index, stride, pending, word, slot, bit, TABLE)
+    for _ in gl.static_range(UNCHECKED_PROBES - 1):
+        index = gl.where(pending, _rehash(slot, probe, TABLE_BITS), index)
+        pending = _probe(table, index, pending, word, slot, bit)
+        probe += 1
     while gl.max(pending.to(gl.int32), axis=0) > 0:
-        index, pending = _probe(table, index, stride, pending, word, slot, bit, TABLE)
+        index = gl.where(pending, _rehash(slot, probe, TABLE_BITS), index)
+        pending = _probe(table, index, pending, word, slot, bit)
+        probe += 1
     gl.barrier()
 
     bits = gl.where(live, shared_load_i32(_lds_address(table), index) & 15, 0)
