@@ -288,7 +288,7 @@ def mla_absorb_prologue(
     library need not do: it may differ from a standalone ``bmm``'s by one BF16
     step, so bitwise numerics keep the standalone launches. On gfx950 a
     one-launch Triton write takes decode-sized rows and a per-head GEMM
-    prefill-sized ones (``docs/design/attention-prologue.md``).
+    prefill-sized ones (``ops/attention/mla/README.md``).
 
     Args:
         launch: The write, whose ``q_rope_out`` is the query's RoPE part and
@@ -593,13 +593,11 @@ def mla_project_value_fp8(
     output projection, which then reads E4M3 rows instead of BF16.
 
     Exactly :func:`mla_project_value`'s BF16 values quantized per 128
-    columns in the token-group quantizer's reciprocal form (``scale =
-    max(amax, 1e-10) / 448``, ``code = e4m3(clamp(y * (1 / scale)))``), the
-    form the block-FP8 linear applies to BF16 rows of a prefill chunk; a
-    registered kernel folds the quantization into the projection's epilogue,
-    otherwise the two run in turn. That form quantizes with the AMD
-    token-group quantizer (``fp8_group_quantize_into``); only gfx950 reads
-    these rows today, so elsewhere it raises :class:`NotImplementedError`.
+    columns in reciprocal form (``scale = max(amax, 1e-10) / 448``,
+    ``code = e4m3(clamp(y * (1 / scale)))``), the form the block-FP8 linear
+    applies to BF16 rows of a prefill chunk; a registered kernel folds the
+    quantization into the projection's epilogue, otherwise the two run in
+    turn.
 
     Args:
         attention: Absorbed values ``[batch, heads, latent_dim]``.

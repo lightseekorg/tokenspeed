@@ -1,5 +1,21 @@
 # MLA kernels
 
+## Absorbing prologue (`mla_absorb_prologue`)
+
+`mla_absorb_prologue` writes the query absorption (`q_nope @ w_kc`) straight
+into the attention query alongside the MLA prologue's write, whose RoPE part
+and latent rows stay the `triton` `mla_prologue` solution's bytes
+(`docs/design/attention-prologue.md`). `mla_absorb_prologue_folds` tells the
+caller whether a kernel takes the rows. On gfx950:
+
+- `triton_mla_absorb_prologue` runs the absorption tiles and the write's
+  per-token programs in one launch, for up to 1024 rows.
+- `gluon_mla_absorb_prologue_gfx950` absorbs in the per-head GEMM
+  (`gluon_bmm_a16w16_heads_gfx950`) past 8192 token-heads, where the two tie,
+  for GLM-5.3's K-major `w_kc`. Its epilogue also makes a NoPE layer's write;
+  a rotary layer's write stays the `triton` solution's own launch, whose FMA
+  rounding the GEMM does not reproduce.
+
 ## Value projection (`mla_project_value`)
 
 After absorbed MLA attention, each head's `[512]` latent output is projected
@@ -44,13 +60,10 @@ copy both.
 
 `mla_project_value_fp8` (ungated) writes the projection as the block-FP8
 output projection's input instead: E4M3 codes and FP32 scales per 128
-columns in the token-group quantizer's reciprocal form, the form
-`o_proj`'s own quantization of a prefill chunk takes. GLM DSA prefill chunks
-use it when `o_proj` takes producer-quantized rows. On gfx950
-`gluon_mla_project_value_fp8_gfx950` (the per-head GEMM's quantizing
-epilogue, for GLM-5.3's K-major 512 -> 256 `w_vc`) never materializes the
-BF16 values; other shapes project then quantize with the AMD token-group
-quantizer, and off AMD, where nothing reads these rows yet, raise.
+columns, in the reciprocal form `o_proj`'s own quantization of a prefill
+chunk uses. On gfx950 `gluon_mla_project_value_fp8_gfx950` quantizes in the
+per-head GEMM's epilogue (GLM-5.3's K-major 512 -> 256 `w_vc`); other shapes
+project, then quantize (AMD only).
 
 ## KVP decode value tail (`DcpValueTail`)
 

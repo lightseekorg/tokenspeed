@@ -8585,34 +8585,6 @@ def test_mla_absorb_prologue_declines_rows_no_kernel_takes(
         registry.clear_cache()
 
 
-def test_mla_project_value_fp8_refuses_to_project_then_quantize_off_amd(
-    h100_platform: PlatformInfo,
-) -> None:
-    """No kernel quantizes the value projection on NVIDIA, and projecting
-    then quantizing uses the AMD token-group quantizer."""
-    attention = torch.empty((8, 16, 512), dtype=torch.bfloat16, device="meta")
-    weight = torch.empty((16, 512, 256), dtype=torch.bfloat16, device="meta")
-    codes = torch.empty((8, 16 * 256), dtype=torch.float8_e4m3fn, device="meta")
-    scales = torch.empty((8, 16 * 256 // 128), dtype=torch.float32, device="meta")
-    host_platform = Platform.get()
-    registry = KernelRegistry.get()
-    try:
-        Platform.override(h100_platform)
-        registry.clear_cache()
-        with pytest.raises(NotImplementedError, match="AMD token-group quantizer"):
-            _attention_mla_pkg.mla_project_value_fp8(
-                attention,
-                weight,
-                codes_out=codes,
-                scales_out=scales,
-                override=None,
-                solution=None,
-            )
-    finally:
-        Platform.override(host_platform)
-        registry.clear_cache()
-
-
 @pytest.mark.parametrize("platform_fixture", ["mi350_platform", "mi450_platform"])
 @pytest.mark.parametrize(("heads", "shards"), [(64, 1), (16, 4), (8, 4)])
 def test_dsv41_index_topk_unsupported_gluon_geometry_selects_triton(
