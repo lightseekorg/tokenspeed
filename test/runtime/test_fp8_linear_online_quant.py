@@ -70,10 +70,23 @@ def _linear(monkeypatch, n: int, k: int):
 
 
 def _launched(fn) -> list[str]:
+    """The kernel launch calls ``fn`` makes, as host runtime API events.
+
+    The profiler records a launch call when it returns. A kernel's GPU record
+    is less reliable: on ROCm, rocprofiler-sdk writes it from the HSA
+    completion handler, which can run after ``torch.cuda.synchronize()``
+    returns, so a short session can stop before it arrives and list no kernel.
+    """
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         fn()
         torch.cuda.synchronize()
-    return [event.name for event in prof.events() if event.device_type.name == "CUDA"]
+    return [
+        event.name
+        for event in prof.events()
+        if event.device_type.name == "CPU"
+        and "Launch" in event.name
+        and "Kernel" in event.name
+    ]
 
 
 def _token_group_codes(x: torch.Tensor, reciprocal: bool):
