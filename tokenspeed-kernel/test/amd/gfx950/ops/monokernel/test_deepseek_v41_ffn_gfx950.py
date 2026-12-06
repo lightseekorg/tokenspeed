@@ -275,7 +275,7 @@ def _worker(rank, port, rows, chain, same, tail):
         shareds = [_shared(r, device) for r in range(WORLD)]
         ctx = get_or_create_context(heap_size=512 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, device)
-        plan = layer.ffn_plan(FLASH_TP4, rows, chain, tail)
+        plan = layer.ffn_plan(FLASH_TP4, rows, chain, tail, False)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
         for k in range(LAUNCHES):

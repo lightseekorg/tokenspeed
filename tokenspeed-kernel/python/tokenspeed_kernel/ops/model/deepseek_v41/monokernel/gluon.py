@@ -44,6 +44,12 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         dims as _dsv41_dims,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        front as _dsv41_front,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        head as _dsv41_head,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         layer as _dsv41_layer,
     )
 
@@ -76,6 +82,12 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         experts: tuple  # raw gdot128 (w13, s13, w2, s2)
         # The next layer's attention boundary (fn, scale, base, norm), or None.
         tail: tuple | None
+        # The attention front's operands (wqkv, wqkv_s, q_norm, kv_norm, wqb,
+        # wqb_s, cos_sin) and norm epsilons (q, kv), or None.
+        front: tuple | None
+        front_eps: tuple | None
+        # The output projections (woa, wob, wob_s), or None.
+        head: tuple | None
 
     def _require(cond: bool, what: str) -> None:
         if not cond:
@@ -142,6 +154,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                     and tensor.is_contiguous(),
                     "the next layer's attention boundary",
                 )
+        front, front_eps = _pack_front(t.get("front"), H, world)
         return _Weights(
             dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
             hc=(fn, scale, base),
@@ -150,7 +163,117 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             shared_ops=(w13, s13, w2, s2),
             experts=(rw13, rs13, rw2, rs2),
             tail=tail,
+            front=front,
+            front_eps=front_eps,
+            head=_pack_head(t.get("head"), H, world),
         )
+
+    def _pack_front(front: dict | None, H: int, world: int):
+        if front is None:
+            return None, None
+        e4m3, u8, bf16 = torch.float8_e4m3fn, torch.uint8, torch.bfloat16
+        n = _dsv41_front.local_heads(world) * 512
+        want = {
+            "wqkv": (e4m3, (1792, H)),
+            "wqkv_s": (u8, (1792, H // 32)),
+            "q_norm": (bf16, (1280,)),
+            "kv_norm": (bf16, (512,)),
+            "wqb": (e4m3, (n, 1280)),
+            "wqb_s": (u8, (n, 40)),
+        }
+        for name, (dtype, shape) in want.items():
+            tensor = front[name]
+            _require(
+                tensor.dtype == dtype
+                and tensor.shape == shape
+                and tensor.is_contiguous(),
+                f"attention front {name}",
+            )
+        cos_sin = front["cos_sin"]
+        _require(
+            cos_sin.dtype == torch.float32
+            and cos_sin.shape[1] == 64
+            and cos_sin.is_contiguous(),
+            "attention front RoPE table",
+        )
+        ops = tuple(front[name] for name in want) + (cos_sin,)
+        return ops, (front["q_eps"], front["kv_eps"])
+
+    def _pack_head(head: dict | None, H: int, world: int):
+        if head is None:
+            return None
+        g = _dsv41_head.groups(world)
+        woa, wob, wob_s = head["woa"], head["wob"], head["wob_s"]
+        _require(
+            woa.dtype == torch.bfloat16
+            and woa.shape == (g, 1024, 4096)
+            and wob.dtype == torch.float8_e4m3fn
+            and wob.shape == (H, g * 1024)
+            and wob_s.dtype == torch.uint8
+            and wob_s.shape == (H, g * 32)
+            and all(t.is_contiguous() for t in (woa, wob, wob_s)),
+            "output projections",
+        )
+        return (woa, wob, wob_s)
+
+    def _core_ops(core: tuple) -> tuple[tuple, tuple[int, int]]:
+        """``core.CoreOps``'s fields (its constants last) from the attention
+        core's operands, and the core's (window, top-k) widths."""
+        q, swa, swa_slots, swa_lens, glb, glb_slots, glb_lens = core[:7]
+        sink, positions, rope, scale = core[7:]
+        rows, heads = q.shape[:2]
+        _require(
+            q.dtype == torch.bfloat16 and q.shape[2] == 512 and q.is_contiguous(),
+            "the rotated query",
+        )
+        for cache, width in ((swa, 528), (glb, 288)):
+            _require(
+                cache.dtype == torch.uint8
+                and cache.shape[1:] == (64, width)
+                and cache.stride(1) == width
+                and cache.stride(2) == 1
+                and cache.stride(0) % 16 == 0,
+                "a page-planar KV cache",
+            )
+        for slots, lens in ((swa_slots, swa_lens), (glb_slots, glb_lens)):
+            _require(
+                slots.dtype == torch.int32
+                and slots.shape[0] == rows
+                and slots.is_contiguous()
+                and lens.dtype == torch.int32
+                and lens.shape == (rows,),
+                "the attention core's slots",
+            )
+        _require(
+            sink.dtype == torch.float32 and sink.shape[0] >= heads, "attention sink"
+        )
+        _require(
+            rope.dtype == torch.float32
+            and rope.shape[1] == 64
+            and rope.is_contiguous()
+            and positions.shape == (rows,),
+            "the inverse RoPE table",
+        )
+        widths = (swa_slots.shape[1], glb_slots.shape[1])
+        ops = (
+            q,
+            swa,
+            swa.stride(0),
+            swa.shape[0] * 64,
+            swa_slots,
+            swa_lens,
+            glb,
+            glb.stride(0),
+            glb.shape[0] * 64,
+            glb_slots,
+            glb_lens,
+            sink,
+            positions,
+            rope,
+            *widths,
+            float(scale),
+        )
+        return ops, widths
 
     def _expert_ops(w: _Weights, out: torch.Tensor) -> tuple:
         rw13, rs13, rw2, rs2 = w.experts
@@ -201,7 +324,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     )
     def gluon_deepseek_v41_ffn_prepare_gfx950(
         tensors: dict[str, Any], max_rows: int, world: int
-    ) -> tuple[_Weights, int]:
+    ) -> tuple[_Weights, int, int]:
         """Check and pack a layer's FFN weights for the gfx950 launch.
 
         Args:
@@ -210,18 +333,26 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             world: Ranks of the tensor-parallel group.
 
         Returns:
-            The packed weights (the weights are referenced, not copied) and
-            the int64 mailbox pairs the widest launch needs.
+            The packed weights (the weights are referenced, not copied), the
+            int64 mailbox pairs the widest FFN launch needs, and those of the
+            widest attention front (0 without one).
 
         Raises:
             ValueError: A weight or model constant does not match the kernel.
         """
         weights = _pack(tensors, world)
         # Every row count lays the mailbox out alike; the widest needs the most.
+        proj = weights.head is not None
         plan = _dsv41_layer.ffn_plan(
-            weights.dims, max_rows, 1, weights.tail is not None
+            weights.dims, max_rows, 1, weights.tail is not None, proj
         )
-        return weights, plan.scratch_pairs
+        # Every FFN plan lays the mailbox out alike (``ffn_plan``).
+        front_pairs = 0
+        if weights.front is not None:
+            front_pairs = _dsv41_layer.front_plan(
+                weights.dims, max_rows, 1
+            ).scratch_pairs
+        return weights, plan.scratch_pairs, front_pairs
 
     @register_kernel(
         "monokernel",
@@ -252,6 +383,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         bases: torch.Tensor,
         rank: int,
         tail_outputs: tuple | None = None,
+        proj: bool = False,
+        core: tuple | None = None,
     ) -> None:
         """Launch the FFN half of one layer for one decode step on this rank.
 
@@ -259,11 +392,24 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         weights in place of the layer. The launch writes residual_out,
         pre_out, post_out, comb_out and out (or, with tail_outputs, the next
         layer's attention boundary), and it exchanges partials with the other
-        ranks through scratch.
+        ranks through scratch. With proj, attn_part is the attention output
+        and the launch runs wo_a and wo_b first; with core as well, the
+        launch starts with the attention core from the rotated query.
         """
         tail = tail_outputs is not None
         _require(not tail or weights.tail is not None, "no next layer's boundary")
-        plan = _dsv41_layer.ffn_plan(weights.dims, attn_part.shape[0], 1, tail)
+        _require(not proj or weights.head is not None, "no output projections")
+        _require(core is None or proj, "the attention core feeds the projections")
+        core_ops = None
+        widths = None
+        if core is not None:
+            core_ops, widths = _core_ops(core)
+        plan = _dsv41_layer.ffn_plan(
+            weights.dims, attn_part.shape[0], 1, tail, proj=proj, core_widths=widths
+        )
+        head_ops = None
+        if proj:
+            head_ops = (attn_part, attn_part.stride(0), *weights.head)
         _dsv41_layer.launch_gluon_deepseek_v41_ffn_gfx950(
             plan,
             scratch=scratch,
@@ -287,6 +433,68 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             expert_ops=_expert_ops(weights, out),
             trace_buf=None,
             tail_ops=(_tail_ops(weights, residual_out, tail_outputs) if tail else None),
+            head_ops=head_ops,
+            core_ops=core_ops,
+        )
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_front_decode",
+        name="gluon_deepseek_v41_front_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_TRAITS,
+    )
+    def gluon_deepseek_v41_front_gfx950(
+        weights: _Weights,
+        x8: torch.Tensor,
+        x8s: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        swa: torch.Tensor,
+        q_out: torch.Tensor,
+        qc_out: torch.Tensor,
+        qs_out: torch.Tensor,
+        scratch: torch.Tensor,
+        step: torch.Tensor,
+        layer_index: int,
+    ) -> None:
+        """Launch one layer's attention front for one decode step on this
+        rank: the rotated query to q_out, its normed latent's E4M3 codes and
+        exponents to qc_out and qs_out, and the rows' SWA records into swa.
+        The arguments are those of deepseek_v41_front_decode, with the packed
+        weights in place of the layer."""
+        _require(weights.front is not None, "no attention front")
+        wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
+        plan = _dsv41_layer.front_plan(weights.dims, x8.shape[0], 1)
+        _dsv41_layer.launch_gluon_deepseek_v41_front_gfx950(
+            plan,
+            scratch,
+            step,
+            layer_index,
+            (
+                x8,
+                x8s,
+                wqkv,
+                wqkv_s,
+                q_norm,
+                kv_norm,
+                wqb,
+                wqb_s,
+                positions,
+                cos_sin,
+                slots,
+                swa,
+                q_out,
+                qc_out,
+                qs_out,
+            ),
+            swa.stride(0),
+            swa.shape[0],
+            *weights.front_eps,
+            None,
         )
 
     @register_kernel(
@@ -300,7 +508,13 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         traits=_TRAITS,
     )
     def gluon_deepseek_v41_ffn_compile_gfx950(
-        weights: _Weights, rows: int, device: torch.device, rank: int, tail: bool
+        weights: _Weights,
+        rows: int,
+        device: torch.device,
+        rank: int,
+        tail: bool,
+        proj: bool = False,
+        core_widths: tuple[int, int] | None = None,
     ) -> None:
         """Compile the launch for rows token rows on rank without running it.
 
@@ -314,14 +528,53 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             rank: This rank in the tensor-parallel group.
             tail: Whether the launch ends with the next layer's attention
                 boundary.
+            proj: Whether the launch starts from the attention output.
+            core_widths: The attention core's (window, top-k) widths, for a
+                launch that starts from the rotated query; else None.
         """
         H = weights.dims.hidden
         part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
         res = torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device)
         mix = torch.empty(rows, 4, dtype=torch.float32, device=device)
         comb = torch.empty(rows, 4, 4, dtype=torch.float32, device=device)
-        plan = _dsv41_layer.ffn_plan(weights.dims, rows, 1, tail)
+        plan = _dsv41_layer.ffn_plan(
+            weights.dims, rows, 1, tail, proj=proj, core_widths=core_widths
+        )
         seam_ops = _seam_ops(weights, part, res, mix, comb, mix, (res, mix, mix, comb))
+        core_ops, core_dims = (torch.empty(16, dtype=torch.int64, device=device),), (
+            0,
+            0,
+            0.0,
+        )
+        if core_widths is not None:
+            # Placeholders that specialize as the serving operands do: the
+            # caches' page strides and capacities are multiples of 16.
+            heads = _dsv41_front.local_heads(weights.dims.world)
+            i32 = {"dtype": torch.int32, "device": device}
+            swa = torch.empty(1, 64, 528, dtype=torch.uint8, device=device)
+            glb = torch.empty(1, 64, 288, dtype=torch.uint8, device=device)
+            f32 = torch.empty(64, 64, dtype=torch.float32, device=device)
+            core_ops, _ = _core_ops(
+                (
+                    torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device),
+                    swa,
+                    torch.empty(rows, core_widths[0], **i32),
+                    torch.empty(rows, **i32),
+                    glb,
+                    torch.empty(rows, core_widths[1], **i32),
+                    torch.empty(rows, **i32),
+                    f32[0],
+                    torch.empty(rows, dtype=torch.int64, device=device),
+                    f32,
+                    512**-0.5,
+                )
+            )
+            core_ops, core_dims = core_ops[:-3], core_ops[-3:]
+        head_ops = _dsv41_layer.unread_head_ops(seam_ops)
+        if proj:
+            heads = _dsv41_front.local_heads(weights.dims.world)
+            attn = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device)
+            head_ops = (attn, attn.stride(0), *weights.head)
         if tail:
             fn, scale, base = weights.hc
             tail_ops = (
@@ -345,11 +598,73 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             weights.shared_ops,
             _expert_ops(weights, part),
             tail_ops,
+            head_ops,
+            core_ops,
             None,
             plan.key,
             rank,
             _dsv41_layer.RMS_EPS,
             _dsv41_layer.HC_EPS,
+            core_dims,
+            num_warps=_dsv41_layer.NUM_WARPS,
+            **extern_compile_options(),
+        )
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_front_compile",
+        name="gluon_deepseek_v41_front_compile_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_TRAITS,
+    )
+    def gluon_deepseek_v41_front_compile_gfx950(
+        weights: _Weights, rows: int, device: torch.device
+    ) -> None:
+        """Compile the attention front for rows token rows without running it.
+
+        Args:
+            weights: The packed weights from the prepare entry point.
+            rows: The launch's token rows.
+            device: The device to compile for.
+        """
+        H = weights.dims.hidden
+        heads = _dsv41_front.local_heads(weights.dims.world)
+        x8 = torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device)
+        x8s = torch.empty(rows, H // 32, dtype=torch.uint8, device=device)
+        index = torch.empty(rows, dtype=torch.int64, device=device)
+        swa = torch.empty(1, 64, 528, dtype=torch.uint8, device=device)
+        wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
+        plan = _dsv41_layer.front_plan(weights.dims, rows, 1)
+        compile_ahead(
+            _dsv41_layer.gluon_deepseek_v41_front_gfx950,
+            torch.empty(16, dtype=torch.int64, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            0,
+            (
+                x8,
+                x8s,
+                wqkv,
+                wqkv_s,
+                q_norm,
+                kv_norm,
+                wqb,
+                wqb_s,
+                index,
+                cos_sin,
+                index,
+                swa,
+                torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device),
+                torch.empty(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
+                torch.empty(rows, 40, dtype=torch.uint8, device=device),
+            ),
+            swa.stride(0),
+            swa.shape[0],
+            None,
+            plan.key,
+            *weights.front_eps,
             num_warps=_dsv41_layer.NUM_WARPS,
             **extern_compile_options(),
         )
