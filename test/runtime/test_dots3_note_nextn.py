@@ -28,6 +28,7 @@ import pytest
 import torch
 from torch import nn
 
+from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.dots3_note_nextn import Dots3NoteForCausalLMNextN
 
 
@@ -38,7 +39,11 @@ def test_draft_loader_preserves_own_embedding_and_shares_only_head(monkeypatch):
     nn.Module.__init__(draft)
     draft.config = SimpleNamespace(mtp_layer_offset=46)
     draft.model = nn.Module()
-    draft.model.embed_tokens = nn.Embedding(8, 4)
+    # The draft's real embedding class, whose table set_embed_and_head
+    # aliases (alias_weight) only when it holds the same vocab partition.
+    draft.model.embed_tokens = VocabParallelEmbedding(
+        8, 4, params_dtype=torch.float32, padding_size=8
+    )
     draft.model.eh_proj = nn.Linear(8, 4, bias=False)
     draft.model.decoder = nn.Module()
     draft.model.decoder.input_layernorm = nn.LayerNorm(4, bias=False)

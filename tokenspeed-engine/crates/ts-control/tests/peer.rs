@@ -78,45 +78,19 @@ fn interpreter() {
     });
 }
 
-/// Where a replica lands peer prefixes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Landing {
-    Device,
-    /// Into a Host pool of `PAGES` one-page blocks, before admission.
-    Host,
-}
-
-/// A replica's scheduler in `role` (`Fused` or `P`), landing as `landing`.
 fn scheduler(
     name: &str,
     incarnation: u64,
     role: &str,
-    landing: Landing,
     timeout_us: i64,
     pages: u64,
     soft_pin_us: i64,
 ) -> Scheduler {
     interpreter();
-    let host = match landing {
-        Landing::Device => "cfg.disable_l2_cache = True".to_owned(),
-        Landing::Host => format!(
-            "cfg.disable_l2_cache = False\n\
-             cfg.num_host_pages = {pages}\n\
-             cfg.host_group_packing = [1]\n\
-             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
-        ),
-    };
-    let tier = match landing {
-        Landing::Device => {
-            "landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=True"
-                .to_owned()
-        }
-        Landing::Host => format!(
-            "landing_tier=ts.PeerLandingTier.Host, max_host_landing_blocks={}, \
-             host_ready_timeout_us=1_000_000, versioned_shards=True",
-            pages - 1
-        ),
-    };
+    let host = format!(
+        "cfg.disable_l2_cache = False\ncfg.num_host_pages = {pages}\ncfg.host_group_packing = [1]\ncfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
+    );
+    let credits = pages - 1;
     Python::attach(|py| {
         let code = format!(
             r#"
@@ -136,7 +110,8 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granula
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
                                 soft_pin_us={soft_pin_us}, hard_pin_us=1_000_000,
                                 lookup_timeout_us={timeout_us}, min_fetch_tokens={PAGE},
-                                {tier})
+                                landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={credits} * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1,
+                                host_ready_timeout_us=1_000_000, versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#
         );
@@ -252,10 +227,9 @@ impl Replica {
         Self::with_landing(
             settings,
             listener,
-            geometry(base),
+            geometry_with_host(base, base + 50_000),
             arena,
             role,
-            Landing::Device,
         )
     }
 
@@ -269,7 +243,6 @@ impl Replica {
             geometry_with_host(base, host_base),
             arena,
             "Fused",
-            Landing::Host,
         )
     }
 
@@ -279,16 +252,8 @@ impl Replica {
         geometry: RankGeometry,
         arena: &Arena,
         role: &str,
-        landing: Landing,
     ) -> Self {
-        Self::with_reader(
-            settings,
-            listener,
-            geometry,
-            Arc::new(arena.clone()),
-            role,
-            landing,
-        )
+        Self::with_reader(settings, listener, geometry, Arc::new(arena.clone()), role)
     }
 
     fn with_reader(
@@ -297,13 +262,11 @@ impl Replica {
         geometry: RankGeometry,
         reader: Arc<dyn PageReader>,
         role: &str,
-        landing: Landing,
     ) -> Self {
         let scheduler = Arc::new(Mutex::new(scheduler(
             &settings.peer.name,
             settings.peer.incarnation,
             role,
-            landing,
             settings.peer.timeouts.answer_us,
             settings.pages,
             settings.soft_pin_us,
@@ -517,36 +480,22 @@ fn a_reader_lands_the_holders_prefix_byte_for_byte_and_computes_the_rest() {
         .unwrap();
     let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
 
-    assert_eq!(landings.len(), 1, "one landing");
-    let landing = &landings[0];
-    assert_eq!(landing.begin_tokens, 0);
-    assert_eq!(
-        prefix, landing.end_tokens,
-        "it computes on from the landed boundary"
-    );
-    assert!(landing.end_tokens >= 5 * PAGE);
-    // Every destination holds one of the holder's pages, byte for byte.
-    for destination in &landing.destinations {
-        let page = arena.read_bytes(
-            READER_BASE + destination.block_id as u64 * PAGE_BYTES,
-            PAGE_BYTES as usize,
-        );
-        assert!(
-            page[0] != 0 && page.iter().all(|&byte| byte == page[0]),
-            "slot {}",
-            destination.slot
-        );
-    }
+    assert!(landings.is_empty());
+    assert!(prefix >= 5 * PAGE);
+    let copied = (0..PAGES)
+        .map(|i| arena.read_bytes(READER_HOST_BASE + i * PAGE_BYTES, PAGE_BYTES as usize))
+        .filter(|p| p[0] != 0 && p.iter().all(|&b| b == p[0]))
+        .count();
+    assert_eq!(copied, (prefix / PAGE) as usize);
     // The holder applied the release at its next head.
     holder.round();
     let stats = holder.scheduler.lock().peer_stats();
     assert_eq!((stats.leases, stats.pinned_blocks), (0, 0));
     assert_eq!(
         reader.scheduler.lock().peer_stats().landed_tokens,
-        landing.end_tokens as u64
+        prefix as u64
     );
     assert_eq!(reader.landed, vec![("r".into(), 0, prefix)]);
-    assert!(reader.decisions.contains(&("r".into(), "admission")));
 }
 
 #[test]
@@ -606,10 +555,9 @@ fn a_prefill_replica_lands_a_prefix_from_a_plan_with_no_other_device_work() {
             landing_plans.push(needs_device);
         }
         if let Some((_, prefix)) = rows.into_iter().find(|(rid, _)| rid == "r") {
-            assert_eq!(
-                landing_plans,
-                [true],
-                "one landing, from a plan the data plane runs"
+            assert!(
+                landing_plans.is_empty(),
+                "background Host reads need no Device plan"
             );
             assert!(
                 prefix >= 5 * PAGE,
@@ -639,18 +587,13 @@ fn a_reader_cannot_pin_device_pages_during_replay_retirement() {
         .submit_requests(&[spec("blocked", longer.clone(), &holder.name)])
         .unwrap();
     let (prefix, fetches) = rounds_until_prefill(&mut reader, Some(&mut holder), "blocked");
-    // A reader reserves the landing before it asks the holder to pin.
-    assert_eq!(fetches.len(), 1);
     assert_eq!(prefix, 0);
+    assert!(fetches.is_empty());
     assert_eq!(reader.scheduler.lock().peer_stats().landed_tokens, 0);
-    for destination in &fetches[0].destinations {
-        let page = arena.read_bytes(
-            READER_BASE + destination.block_id as u64 * PAGE_BYTES,
-            PAGE_BYTES as usize,
-        );
-        assert!(page.iter().all(|&byte| byte == 0));
-    }
-
+    assert!(arena
+        .read_bytes(READER_HOST_BASE, (PAGES * PAGE_BYTES) as usize)
+        .iter()
+        .all(|&b| b == 0));
     reader.advance(&[
         event(ForwardEventKind::ExtendResult, "blocked", vec![7]),
         event(ForwardEventKind::Abort, "blocked", Vec::new()),
@@ -664,9 +607,12 @@ fn a_reader_cannot_pin_device_pages_during_replay_retirement() {
         .submit_requests(&[spec("ready", longer, &holder.name)])
         .unwrap();
     let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "ready");
-    assert_eq!(landings.len(), 1);
+    assert!(landings.is_empty());
     assert!(prefix >= 5 * PAGE);
-    assert_eq!(prefix, landings[0].end_tokens);
+    assert_eq!(
+        prefix as u64,
+        reader.scheduler.lock().peer_stats().landed_tokens
+    );
 }
 
 #[test]
