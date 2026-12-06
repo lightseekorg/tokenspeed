@@ -597,9 +597,6 @@ if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.moe.kimi3_sigmoid_topk import (
         kimi3_sigmoid_bias_topk_gfx1250,
     )
-    from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.routing import (
-        invoke_sigmoid_bias_topk_route_prefill_gluon as invoke_sigmoid_bias_topk_route_prefill_gfx1250,
-    )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.sigmoid_bias_topk import (
         launch_gluon_sigmoid_bias_topk_route_gfx1250,
     )
@@ -751,14 +748,19 @@ if platform.is_amd:
         normalize_topk_weights: bool,
         weights_dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        topk_ids, topk_weights = invoke_sigmoid_bias_topk_route_prefill_gfx1250(
-            router_logits,
-            correction_bias,
-            topk,
+        # The Kimi K3 kernel's selection with the one-row prefill route's
+        # rounding: the same ids, order and weights (MI455X graph replay:
+        # 1024 rows 7.50 -> 4.03 us, 3072 rows 13.04 -> 6.85).
+        if topk != 16:
+            raise ValueError(f"Kimi K3 top-k supports only topk=16, got {topk}")
+        return kimi3_sigmoid_bias_topk_gfx1250(
+            router_logits.contiguous(),
+            correction_bias.contiguous(),
             routed_scaling_factor=routed_scaling_factor,
             normalize_topk_weights=normalize_topk_weights,
+            weights_dtype=weights_dtype,
+            prefill_rounding=True,
         )
-        return topk_weights.to(weights_dtype), topk_ids
 
     @register_kernel(
         "moe",

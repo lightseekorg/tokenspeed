@@ -52,10 +52,13 @@ def _kimi3_sigmoid_bias_topk_gfx1250_kernel(
     ROUTED_SCALING_FACTOR: gl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: gl.constexpr,
     HAS_DISPATCH_MAP: gl.constexpr,
+    PREFILL_ROUNDING: gl.constexpr = False,
 ):
     """Route one row: the top 16 of 896 ``sigmoid(logit) + bias`` scores,
     lower expert ids first among equal scores, with the unbiased sigmoid
     weights. NaN scores rank as -inf, as in the packed Triton kernel.
+    PREFILL_ROUNDING rounds the sigmoids and normalized weights as the
+    one-row prefill route (``gluon_sigmoid_bias_topk_gfx1250``) does.
 
     Each key packs the ordered FP32 score above the inverse expert id, so
     keys are distinct. Each of 32 groups of 32 consecutive keys holds at
@@ -87,7 +90,10 @@ def _kimi3_sigmoid_bias_topk_gfx1250_kernel(
     all_logits = cdna5.buffer_load(logits, expert, mask=valid, other=-float("inf")).to(
         gl.float32
     )
-    scores = 1 / (1 + gl.exp(-all_logits))
+    if PREFILL_ROUNDING:
+        scores = gl.fdiv(1.0, 1.0 + gl.exp(-all_logits))
+    else:
+        scores = 1 / (1 + gl.exp(-all_logits))
     bias = cdna5.buffer_load(correction_bias, expert, mask=valid, other=0.0).to(
         gl.float32
     )
@@ -154,11 +160,16 @@ def _kimi3_sigmoid_bias_topk_gfx1250_kernel(
     # The packed kernel's epilogue, in its [16] layout: one weight a lane.
     selected_ids = PADDED - (selected & 0xFFFFFFFF).to(gl.int32)
     selected_weights = sigmoids.gather(selected_ids, 0)
-    if NORMALIZE_TOPK_WEIGHTS:
+    if NORMALIZE_TOPK_WEIGHTS and PREFILL_ROUNDING:
         denominator = gl.sum(selected_weights, axis=0)
         denominator = gl.where(denominator != 0.0, denominator, 1.0)
-        selected_weights = selected_weights / denominator
-    selected_weights = selected_weights * ROUTED_SCALING_FACTOR
+        selected_weights = selected_weights * (ROUTED_SCALING_FACTOR / denominator)
+    else:
+        if NORMALIZE_TOPK_WEIGHTS:
+            denominator = gl.sum(selected_weights, axis=0)
+            denominator = gl.where(denominator != 0.0, denominator, 1.0)
+            selected_weights = selected_weights / denominator
+        selected_weights = selected_weights * ROUTED_SCALING_FACTOR
     if HAS_DISPATCH_MAP:
         selected_ids = cdna5.buffer_load(logical_to_physical, selected_ids).to(gl.int32)
     offset = gl.arange(0, 16, vector)
@@ -177,10 +188,13 @@ def kimi3_sigmoid_bias_topk_gfx1250(
     logical_to_physical_map: torch.Tensor | None = None,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    prefill_rounding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route Kimi K3 tokens to their top 16 of 896 experts, one row per CTA.
 
-    Same contract and bits as ``kimi3_sigmoid_bias_topk``.
+    Same contract and bits as ``kimi3_sigmoid_bias_topk``; with
+    ``prefill_rounding``, the bits of ``gluon_sigmoid_bias_topk_gfx1250``
+    instead (same ids and order for finite logits).
 
     Args:
         router_logits: Contiguous FP32 logits shaped ``[tokens, 896]``.
@@ -244,6 +258,7 @@ def kimi3_sigmoid_bias_topk_gfx1250(
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         HAS_DISPATCH_MAP=logical_to_physical_map is not None,
+        PREFILL_ROUNDING=prefill_rounding,
         num_warps=_NUM_WARPS,
     )
     return topk_weights, topk_ids
