@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
     RNG_TAG_DRAFT,
 )
+from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
@@ -349,6 +350,10 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
                 )
 
 
+@pytest.mark.skipif(
+    not current_platform().is_nvidia,
+    reason="packed probability sampling requires NVIDIA CUDA",
+)
 def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs():
     cute_verify = pytest.importorskip("tokenspeed_kernel.ops.sampling._cute_dsl")
     del cute_verify
