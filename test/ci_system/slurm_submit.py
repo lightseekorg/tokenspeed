@@ -586,7 +586,14 @@ nvidia_smi="$(command -v nvidia-smi 2>/dev/null || true)"
     if task.nodes == 1:
         packed_resources = ""
         if slot is not None:
-            timeout = 90 if task.name.startswith("ut-tokenspeed-kernel") else 60
+            # Runtime partitions include setup and hundreds of test files.
+            timeout = (
+                90
+                if task.name.startswith(
+                    ("ut-tokenspeed-kernel", "ut-runtime-1gpu-part-")
+                )
+                else 60
+            )
             packed_resources = f"""
 srun_args+=(--exclusive --exact --cpus-per-task="$pack_cpus_per_task"
   --mem="$pack_mem_per_task" --time={timeout})

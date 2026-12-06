@@ -21,6 +21,7 @@
 import json
 import os
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -345,3 +346,56 @@ sys.exit(1 if slot == 0 else 0)
     assert (report / "123-0.log").read_text().strip() == "task 0"
     assert (report / "123-1.log").read_text().strip() == "task 1"
     assert json.loads((report / "123-1-result.json").read_text())["ok"] is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Slurm job scripts target Linux.")
+@pytest.mark.parametrize("partition", ["i", "ii"])
+def test_packed_runtime_partition_can_finish_after_one_hour(tmp_path, partition):
+    """Execute the packed script with a Slurm step requiring 70 minutes."""
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    (commands / "scontrol").write_text("#!/bin/sh\necho RealMemory=1024\n")
+    (commands / "ldconfig").write_text("#!/bin/sh\nexit 0\n")
+    # Slurm and the container are unavailable in this test environment.
+    (commands / "srun").write_text("""#!/usr/bin/env python3
+import json,sys
+from pathlib import Path
+minutes = int(next(a.split("=",1)[1] for a in sys.argv if a.startswith("--time=")))
+if minutes < 70:
+    sys.exit(124)
+mounts = next(a.split("=",1)[1] for a in sys.argv if a.startswith("--container-mounts="))
+directory = Path(next(m.rsplit(":",1)[0] for m in mounts.split(",") if m.endswith(":/workspace/.ci-artifacts")))
+(directory / "result.json").write_text(json.dumps({"ok": True}))
+""")
+    for executable in commands.iterdir():
+        executable.chmod(0o755)
+    source = tmp_path / "source.tar"
+    with tarfile.open(source, "w"):
+        pass
+    task = Task(
+        f"test/ci/ut/ut-runtime-1gpu-part-{partition}.yaml",
+        f"ut-runtime-1gpu-part-{partition}",
+        "ut",
+        "b200-1gpu",
+        1,
+    )
+    runs = tmp_path / "runs"
+    script = render_pack_script(
+        [PackedTask(task, False, None)], source, runs, tmp_path / "cache", "image"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{commands}:{os.environ['PATH']}",
+            "SLURM_JOB_ID": "123",
+            "SLURM_CPUS_ON_NODE": "8",
+            "SLURMD_NODENAME": "node",
+            "SLURM_TMPDIR": str(tmp_path),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert (runs / "123/0/exit-code").read_text().strip() == "0"
+    assert json.loads((runs / "123/0/result.json").read_text())["ok"] is True
