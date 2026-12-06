@@ -9,6 +9,25 @@ export default defineConfig({
   cleanUrls: true,
   lastUpdated: true,
   head: [
+    [
+      "link",
+      {
+        rel: "icon",
+        type: "image/svg+xml",
+        href: "/tokenspeed/brand/ts-monogram.svg"
+      }
+    ],
+    [
+      "link",
+      {
+        rel: "preload",
+        href: "/tokenspeed/fonts/inter-latin.woff2",
+        as: "font",
+        type: "font/woff2",
+        crossorigin: "anonymous"
+      }
+    ],
+    ["meta", { name: "theme-color", content: "#ffffff" }],
     ["meta", { property: "og:title", content: "TokenSpeed Docs" }],
     [
       "meta",
@@ -20,6 +39,12 @@ export default defineConfig({
     ]
   ],
   themeConfig: {
+    logo: {
+      light: "/brand/tokenspeed-logo.svg",
+      dark: "/brand/tokenspeed-logo.svg",
+      alt: "TokenSpeed"
+    },
+    siteTitle: false,
     nav: [
       { text: "Home", link: "/" },
       { text: "Get started", link: "/guides/getting-started" },
@@ -275,7 +300,7 @@ export default defineConfig({
     socialLinks: [
       { icon: "github", link: "https://github.com/lightseekorg/tokenspeed" }
     ],
-    outline: "deep",
+    outline: [2, 3],
     outlineTitle: "On this page",
     docFooter: {
       prev: "Previous page",
