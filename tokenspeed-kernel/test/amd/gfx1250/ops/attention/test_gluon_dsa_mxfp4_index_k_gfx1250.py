@@ -336,6 +336,48 @@ def test_ring_scores_match_register_tiles(requests, seq_lens):
         )
 
 
+# One request's decode rows take each program's ring pages at a stride of the
+# program count (owned rows keep the balanced ring): spans shorter than one
+# page per program, about one, and several (the ring's slots wrap), with -1
+# columns past the span as KVP tables have.
+@pytest.mark.parametrize("seq_lens", [True, False])
+@pytest.mark.parametrize("last", [9, 64, 12345, 70001, 300000])
+def test_one_request_ring_scores_match_register_tiles(seq_lens, last):
+    torch.manual_seed(7)
+    pages, group = 200, 8
+    columns = math.ceil(300000 / _PAGE) + 3
+    plane, _ = _random_plane(pages)
+    q, q_scales, _ = _mxfp4_query(group)
+    weights = torch.rand(group, 32, device="cuda")
+    table = torch.randint(0, pages, (1, columns), device="cuda", dtype=torch.int32)
+    table[:, math.ceil(last / _PAGE) :] = -1
+    ends = last - (group - 1) + torch.arange(group, device="cuda")
+    if seq_lens:
+        lengths = torch.tensor([last], device="cuda", dtype=torch.int32)
+    else:
+        table = table.repeat_interleave(group, dim=0)
+        lengths = ends.to(torch.int32)
+    common = dict(
+        rows=group,
+        page_size=_PAGE,
+        softmax_scale=_SCALE,
+        group_size=group,
+        seq_lens=seq_lens,
+    )
+    ring = owned_rows_logits._launch_rows_logits(
+        q, q_scales, weights, plane, table, lengths, **common
+    )
+    tiles = owned_rows_logits._launch_rows_logits(
+        q, q_scales, weights, plane, table, lengths, ring=False, **common
+    )
+    for row in range(group):
+        visible = int(ends[row])
+        assert torch.equal(
+            ring[row, :visible].view(torch.int32),
+            tiles[row, :visible].view(torch.int32),
+        )
+
+
 def test_owned_rows_scores_long_shares():
     """MTP groups over long owned runs, so each program's share streams more
     key pages than the ring has slots and may span requests, of which some
