@@ -269,6 +269,8 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         mapping=Mapping(rank=0, world_size=1),
         # Read by the EPD receive pool sizing (#2714): no external encoder here.
         enable_external_encoder=False,
+        # Read by communication.prepare: no quantized prefill all-reduce here.
+        allreduce_quantization="none",
         chunked_prefill_size=8192,
         attention_backend=None,
         drafter_attention_backend=None,

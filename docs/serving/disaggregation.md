@@ -92,10 +92,8 @@ writing the destination pages, so leave it unset unless the platform is
 known to support it. `--disaggregation-ib-device` selects RDMA devices
 explicitly.
 
-On AMD GPUs, install the ROCm build of `tokenspeed-mooncake` (see
-[nightly wheels](../guides/getting-started.md#nightly-wheels)); the PyPI
-wheel is a CUDA build. Between hosts it transfers over RDMA and registers
-device memory with the NICs through dma-buf, which needs a kernel with
+On AMD GPUs, Mooncake transfers between hosts over RDMA and registers device
+memory with the NICs through dma-buf, which needs a kernel with
 `CONFIG_PCI_P2PDMA` and `CONFIG_DMABUF_MOVE_NOTIFY`. Between engines on one
 host it uses its HIP IPC transport; `MC_DISABLE_HIP=1` forces RDMA there too.
 
