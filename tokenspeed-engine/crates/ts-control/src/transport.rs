@@ -376,6 +376,9 @@ pub fn output_batch(
     load: Load,
 ) -> BatchTokenIDOutSlim {
     let n = outputs.len();
+    let prefill_work = load
+        .prefill_work
+        .map(|projection| projection.sample(Instant::now()));
     let mut batch = BatchTokenIDOutSlim {
         rids: Some(Vec::with_capacity(n)),
         request_timing: Vec::with_capacity(n),
@@ -396,6 +399,8 @@ pub fn output_batch(
         kv_used_pages: load.kv_used_pages,
         num_resident_tokens: Some(load.num_resident_tokens),
         num_waiting_uncached_tokens: Some(load.num_waiting_uncached_tokens),
+        estimated_running_prefill_tokens: prefill_work.map(|work| work.0),
+        estimated_prefill_token_rate: prefill_work.map(|work| work.1),
         finish_reason_details: Vec::with_capacity(n),
         spec_verify_ct: Vec::new(),
         accept_draft_tokens: Vec::new(),
@@ -850,6 +855,7 @@ mod tests {
             kv_used_pages: 9,
             num_resident_tokens: 5_000_000_000,
             num_waiting_uncached_tokens: 3_000_000_000,
+            prefill_work: None,
         };
         transport.send(vec![output.clone()], load);
         let [EngineOutput::Batch(batch)] = <[_; 1]>::try_from(sent(&mut outputs)).unwrap() else {

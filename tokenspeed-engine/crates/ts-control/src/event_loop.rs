@@ -525,7 +525,7 @@ impl Ranks {
 }
 
 /// The scheduler's load as reported with each output batch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Load {
     /// Registered requests outside the scheduler's waiting queue.
     pub num_running: i64,
@@ -541,6 +541,8 @@ pub struct Load {
     pub num_resident_tokens: i64,
     /// Waiting prompts less observed cache hits, plus unscheduled prefill tokens.
     pub num_waiting_uncached_tokens: i64,
+    /// Prefill work in dispatched forwards; absence means not calibrated.
+    pub prefill_work: Option<crate::prefill_work::Projection>,
 }
 
 /// The frontend: requests in, outputs out.
@@ -753,6 +755,19 @@ struct ReplayRetirements {
     completed: u64,
 }
 
+struct PrefillTiming {
+    features: crate::prefill_work::Features,
+    started_at: Option<Instant>,
+    uncontended: bool,
+}
+
+struct InFlight<P> {
+    batch: ForwardBatchView,
+    input_logprobs: Option<InputLogprobPlan>,
+    pending: P,
+    prefill: Option<PrefillTiming>,
+}
+
 /// One rank's scheduling loop.
 pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// Held for the whole round. A peer holder's endpoint answers from the
@@ -796,7 +811,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The token-history rows' owners, for a model that reads them.
     history: Option<HistoryRows>,
     /// Dispatched forwards, oldest first, with the prompt rows each gathers.
-    in_flight: VecDeque<(ForwardBatchView, Option<InputLogprobPlan>, D::Pending)>,
+    in_flight: VecDeque<InFlight<D::Pending>>,
+    prefill_estimator: crate::prefill_work::Estimator,
     /// Forwards queued on the device and forwards whose results came back.
     forwards_dispatched: u64,
     forwards_completed: u64,
@@ -955,6 +971,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             grammar_queue: Vec::new(),
             last_prefix_hits: Default::default(),
             in_flight: VecDeque::new(),
+            prefill_estimator: crate::prefill_work::Estimator::new(64, 8),
             forwards_dispatched: 0,
             forwards_completed: 0,
             copies_confirmed_at: None,
@@ -1577,7 +1594,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     .and_then(|peer| {
                         peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
                     });
-                let pending = &self.in_flight.front().expect("non-empty").2;
+                let pending = &self.in_flight.front().expect("non-empty").pending;
                 let data_plane = &self.data_plane;
                 let issued = ArcMutexGuard::unlocked(&mut self.scheduler, || {
                     data_plane.wait_for_launch(pending, FORWARD_PROGRESS_WAIT)
@@ -1617,6 +1634,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             kv_used_pages: self.config.kv_total_pages - i64::from(sizes.empty_lcm_blocks),
             num_resident_tokens: self.outputs.num_resident_tokens(),
             num_waiting_uncached_tokens: sizes.pending_prefill_tokens,
+            prefill_work: self.prefill_work_projection(),
         };
         if !outputs.is_empty()
             || self.reported_load != Some(load)
@@ -1629,6 +1647,31 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.reported_load = Some(load);
             self.last_load_report = Some(Instant::now());
         }
+    }
+
+    fn prefill_work_projection(&self) -> Option<crate::prefill_work::Projection> {
+        use crate::prefill_work::Projection;
+        if self.outputs.role() != crate::output::Role::Prefill {
+            return None;
+        }
+        let Some(front) = self.in_flight.front() else {
+            return Some(Projection::Idle);
+        };
+        let started_at = front.prefill.as_ref()?.started_at?;
+        let mut seconds = 0.;
+        let mut token_rate = 0.;
+        for forward in &self.in_flight {
+            let (duration, rate) = self
+                .prefill_estimator
+                .predict(forward.prefill.as_ref()?.features)?;
+            seconds += duration;
+            token_rate = rate;
+        }
+        Some(Projection::Active {
+            started_at,
+            seconds,
+            token_rate,
+        })
     }
 
     /// The round's plan, dispatched, and the forwards older than the
@@ -1782,6 +1825,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut queued = false;
         let device_work = plan.needs_device() || idle_forward || retirement_id.is_some();
         if device_work {
+            let prefill = if self.outputs.role() == crate::output::Role::Prefill {
+                forward
+                    .as_ref()
+                    .and_then(crate::prefill_work::Features::of)
+                    .map(|features| {
+                        let uncontended = self.in_flight.is_empty();
+                        PrefillTiming {
+                            features,
+                            started_at: uncontended.then(Instant::now),
+                            uncontended,
+                        }
+                    })
+            } else {
+                None
+            };
             let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
             let executed = if copies_clear
                 && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -1800,7 +1858,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 // The batch itself waits for its commit: nothing below reads it.
                 let batch = forward.take().expect("a pending forward has a batch");
                 let input_logprobs = logprobs.and_then(|plan| plan.input);
-                self.in_flight.push_back((batch, input_logprobs, pending));
+                self.in_flight.push_back(InFlight {
+                    batch,
+                    input_logprobs,
+                    pending,
+                    prefill,
+                });
                 self.forwards_dispatched += 1;
                 forwarded = true;
                 queued = true;
@@ -4592,7 +4655,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
             self.wait_for_launch(events, outputs, released)?;
-            let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
+            let InFlight {
+                batch,
+                input_logprobs,
+                pending,
+                prefill,
+            } = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let result = {
                 let _window = self
@@ -4604,6 +4672,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
+            let completed_at = Instant::now();
+            if let Some(timing) = prefill {
+                if timing.uncontended {
+                    self.prefill_estimator.observe(
+                        timing.features,
+                        completed_at.duration_since(
+                            timing.started_at.expect("uncontended forward started"),
+                        ),
+                    );
+                }
+            }
+            if let Some(next) = self.in_flight.front_mut().and_then(|f| f.prefill.as_mut()) {
+                next.started_at = Some(completed_at);
+            }
             if let Some(metrics) = &self.metrics {
                 let prefill_requests = batch.num_extends;
                 let prefill_tokens = batch.input_lengths[..prefill_requests]

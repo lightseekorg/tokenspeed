@@ -233,6 +233,8 @@ class BatchTokenIDOutSlim(BaseBatchReq, kw_only=True):
     # Request timing metadata: only terminal rows carry a map. Older producers omit it.
     request_timing: list[RequestTiming | None] = []
     output_full_vocab_topk: list[bytes] = []
+    estimated_running_prefill_tokens: float | None = None
+    estimated_prefill_token_rate: float | None = None
 
 
 class GetAdmissionReqInput(BaseReq, kw_only=True):

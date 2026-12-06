@@ -418,6 +418,8 @@ def _output_slim() -> list[bytes]:
         kv_used_pages=1500,
         num_resident_tokens=5_000_000_000,
         num_waiting_uncached_tokens=3_000_000_000,
+        estimated_running_prefill_tokens=32_768.5,
+        estimated_prefill_token_rate=8_192.25,
     )
     return [bytes(f) for f in _ENCODER.encode(batch)]
 
