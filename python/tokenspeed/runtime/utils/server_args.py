@@ -1636,10 +1636,6 @@ class ServerArgs:
         if self.gpu_memory_utilization is None:
             self.gpu_memory_utilization = 0.95
 
-        # Set the chunked prefill token budget.
-        if self.chunked_prefill_size is None:
-            self.chunked_prefill_size = 8192
-
         # Set CUDA graph max capture size.
         if self.max_cudagraph_capture_size is None:
             # Based on detailed statistics, when serving TP1/TP2 models on lower-end GPUs with HBM<25G, you can either disable CUDA graph or set max_cudagraph_capture_size to a very small value to reduce graph memory overhead, with almost no impact on performance. TP4/TP8 serving still needs CUDA graph for high performance, and 80 is enough for lower-end GPUs.
@@ -3432,15 +3428,28 @@ class ServerArgs:
                     "--prefill-chunk-yield-tokens is for prefill servers "
                     "(--disaggregation-mode prefill; a decode server ignores it)"
                 )
-            if (
-                self.disaggregation_mode == "prefill"
-                and self.prefill_chunk_yield_tokens > self.chunked_prefill_size // 2
-            ):
-                raise ValueError(
-                    "--prefill-chunk-yield-tokens must be at most half of "
-                    f"--chunked-prefill-size ({self.chunked_prefill_size}); got "
-                    f"{self.prefill_chunk_yield_tokens}"
-                )
+
+    def validate_chunked_prefill_size(self):
+        """Refuse a --chunked-prefill-size the rest of the launch cannot use."""
+        if self.chunked_prefill_size is None:
+            return
+        if (
+            self.mapping.has_attn_dp
+            and self.chunked_prefill_size > self.max_prefill_tokens
+        ):
+            raise ValueError(
+                f"chunked_prefill_size must be <= max_prefill_tokens: {self.chunked_prefill_size=} > {self.max_prefill_tokens=}"
+            )
+        if (
+            self.prefill_chunk_yield_tokens > 0
+            and self.disaggregation_mode == "prefill"
+            and self.prefill_chunk_yield_tokens > self.chunked_prefill_size // 2
+        ):
+            raise ValueError(
+                "--prefill-chunk-yield-tokens must be at most half of "
+                f"--chunked-prefill-size ({self.chunked_prefill_size}); got "
+                f"{self.prefill_chunk_yield_tokens}"
+            )
 
     def validate_forward_reload(self):
         """A forward reload recaptures graphs, which tagged pools cannot, and spans one engine, which PD roles are not."""
@@ -3670,31 +3679,10 @@ class ServerArgs:
                 raise ValueError(
                     "Gluon Petit MegaMoE requires attention TP1 and dense TP1"
                 )
-            decode_tokens_per_request = (
-                self.speculative_num_draft_tokens
-                if self.speculative_algorithm is not None
-                else 1
-            )
-            decode_tokens_per_rank = (
-                self.max_num_seqs // self.mapping.attn.dp_size
-            ) * decode_tokens_per_request
-            if decode_tokens_per_rank > 1024:
+            if self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
                 raise ValueError(
-                    "Gluon Petit MegaMoE supports at most 1024 decode tokens "
-                    "per rank; reduce --max-num-seqs or the speculative draft "
-                    f"token count (configured {decode_tokens_per_rank} tokens "
-                    "per rank)"
-                )
-            if (
-                self.chunked_prefill_size <= 0
-                or self.chunked_prefill_size > 1024
-                or self.max_prefill_tokens > 1024
-            ):
-                raise ValueError(
-                    "Gluon Petit MegaMoE supports at most 1024 prefill tokens "
-                    "per rank; set --chunked-prefill-size to a positive value "
-                    "no greater than 1024 and --max-prefill-tokens no greater "
-                    "than 1024"
+                    "Gluon Petit MegaMoE sizes its workspace from "
+                    "--chunked-prefill-size; set it to a positive value"
                 )
 
     def validate_rank_emulation(self):
@@ -4071,11 +4059,7 @@ class ServerArgs:
                 "--speculative-draft-model-quantization"
             )
 
-        if self.mapping.has_attn_dp:
-            if self.chunked_prefill_size > self.max_prefill_tokens:
-                raise ValueError(
-                    f"chunked_prefill_size must be <= max_prefill_tokens: {self.chunked_prefill_size=} > {self.max_prefill_tokens=}"
-                )
+        self.validate_chunked_prefill_size()
 
         self.validate_expert_placement_options()
 
