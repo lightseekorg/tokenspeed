@@ -158,6 +158,7 @@ def attn_res_fwd(
     delta=None,
     num_valid_blocks=None,
     block_write_idx=-1,
+    live_rows=None,
 ):
     """Fused Attention-Residual forward.
 
@@ -182,6 +183,10 @@ def attn_res_fwd(
             all rows in ``block_residual``.
         block_write_idx: Optional snapshot row receiving the updated layer
             residual. It must immediately follow the valid snapshots.
+        live_rows: Optional int32 device tensor of one count; the rows from
+            it on must be zero padding (zero residual, delta and snapshots).
+            A kernel may then store their results without reading them;
+            either way every row's result is the same.
 
     Returns:
         bf16 ``[T, H]`` mixed residual (normed when ``out_norm_weight`` given).
@@ -212,6 +217,7 @@ def attn_res_fwd(
         delta=delta,
         num_valid_blocks=valid_blocks,
         block_write_idx=block_write_idx,
+        live_rows=live_rows,
     )
 
 

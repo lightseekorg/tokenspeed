@@ -1008,6 +1008,7 @@ class PrefillGraph:
             stream=stream,
             handoff_storage=self._handoff_storage,
             memory_saver_adapter=self.memory_saver_adapter,
+            live_rows=True,
         )
         cap.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(cap.stream):
