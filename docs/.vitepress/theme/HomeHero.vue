@@ -3,119 +3,78 @@ import { withBase } from "vitepress";
 
 const tasks = [
   {
-    index: "01",
-    title: "Install and launch",
-    description:
-      "Choose your runtime, verify the environment, and serve an OpenAI-compatible endpoint.",
+    title: "Getting started",
+    description: "Install TokenSpeed, launch a server, and make your first request.",
     link: "/guides/getting-started",
-    action: "Follow the quickstart"
+    action: "Read the getting started guide"
   },
   {
-    index: "02",
-    title: "Choose a model recipe",
-    description:
-      "Start from validated launch patterns for your model family, hardware, and quantization.",
+    title: "Model recipes",
+    description: "Find validated launch configurations for supported models and hardware.",
     link: "/recipes/models",
-    action: "Browse 19 model recipes"
+    action: "Browse model recipes"
   },
   {
-    index: "03",
-    title: "Configure and scale",
-    description:
-      "Tune memory, backends, and parallel layouts for your hardware and serving workload.",
+    title: "Server parameters",
+    description: "Configure model loading, memory, backends, runtime behavior, and APIs.",
+    link: "/configuration/server",
+    action: "View server parameters"
+  },
+  {
+    title: "Parallelism",
+    description: "Plan tensor, expert, and multi-node parallelism for your serving workload.",
     link: "/serving/parallelism",
-    action: "Plan your deployment"
+    action: "Explore parallelism"
   },
   {
-    index: "04",
-    title: "Operate and validate",
-    description:
-      "Check readiness and inference, measure startup, and follow operational release runbooks.",
+    title: "Validation",
+    description: "Check server readiness and validate your parallel deployment.",
     link: "/serving/parallelism/validation",
-    action: "Validate your server"
+    action: "Run validation checks"
+  },
+  {
+    title: "Operations",
+    description: "Follow release, rollback, and operational guides for production serving.",
+    link: "/operations/l3-release-validation",
+    action: "Read operational runbooks"
   }
 ];
 </script>
 
 <template>
   <div class="ts-home">
-    <section class="ts-hero" aria-labelledby="ts-hero-title">
+    <header class="ts-hero" aria-labelledby="ts-hero-title">
       <div class="ts-hero-inner">
         <div class="ts-hero-copy">
-          <div class="ts-eyebrow">
-            <span class="ts-mark"><img :src="withBase('/brand/ts-monogram.svg')" alt="" /></span>
-            <span>TokenSpeed documentation</span>
-          </div>
-          <h1 id="ts-hero-title">
-            LLM inference for<br />
-            <span>agentic workloads.</span>
-          </h1>
+          <p class="ts-eyebrow">LLM inference engine</p>
+          <h1 id="ts-hero-title" class="ts-hero-title">TokenSpeed documentation</h1>
           <p class="ts-hero-lede">
-            Install, launch, configure, and operate production model serving with an
-            OpenAI-compatible API.
+            Guides and references for installing, configuring, validating, and operating
+            TokenSpeed.
           </p>
-          <div class="ts-hero-actions">
-            <a class="ts-button ts-button-primary" :href="withBase('/guides/getting-started')">
-              Get started <span aria-hidden="true">→</span>
-            </a>
-            <a class="ts-button ts-button-secondary" :href="withBase('/recipes/models')">
-              Choose a model recipe
-            </a>
-          </div>
-          <ul class="ts-hero-signals" aria-label="Platform capabilities">
-            <li>OpenAI-compatible</li>
-            <li>Multi-GPU</li>
-            <li>NVIDIA, AMD, and Ascend</li>
-          </ul>
-        </div>
-
-        <div class="ts-console" aria-label="TokenSpeed quick start example">
-          <div class="ts-console-header">
-            <div class="ts-console-controls" aria-hidden="true"><span></span><span></span><span></span></div>
-            <span>Quick start</span>
-            <span class="ts-console-version">v1</span>
-          </div>
-          <div class="ts-console-body">
-            <div class="ts-console-label">START A SERVER</div>
-            <pre><code><span class="ts-prompt">$</span> tokenspeed serve <span class="ts-command">openai/gpt-oss-20b</span> \
-    <span class="ts-flag">--host</span> 0.0.0.0 \
-    <span class="ts-flag">--port</span> 8000 \
-    <span class="ts-flag">--tensor-parallel-size</span> 1</code></pre>
-            <div class="ts-console-divider"></div>
-            <div class="ts-console-label">CHECK READINESS</div>
-            <pre><code><span class="ts-prompt">$</span> curl http://127.0.0.1:8000/readiness</code></pre>
-            <div class="ts-console-result">
-              <span><span class="ts-status-dot" aria-hidden="true"></span>SERVER READY</span>
-              <strong>200 OK</strong>
-            </div>
-          </div>
-          <div class="ts-console-footer">
-            <span>OpenAI-compatible API</span>
-            <code>/v1</code>
-          </div>
         </div>
       </div>
-    </section>
+    </header>
 
     <section class="ts-tasks" aria-labelledby="ts-tasks-title">
       <div class="ts-section-heading">
-        <div>
-          <p class="ts-section-kicker">START WITH A TASK</p>
-          <h2 id="ts-tasks-title">Find your path to production.</h2>
-        </div>
-        <p>Focused guides and references for each stage of your deployment.</p>
+        <h2 id="ts-tasks-title">Explore the documentation</h2>
       </div>
       <div class="ts-task-grid">
-        <a v-for="task in tasks" :key="task.index" class="ts-task-card" :href="withBase(task.link)">
-          <div class="ts-task-topline">
-            <span class="ts-task-index">{{ task.index }}</span>
-            <span class="ts-task-arrow" aria-hidden="true">↗</span>
-          </div>
+        <article v-for="task in tasks" :key="task.title" class="ts-task-card">
           <h3>{{ task.title }}</h3>
           <p>{{ task.description }}</p>
-          <span class="ts-task-link">{{ task.action }} <span aria-hidden="true">→</span></span>
-        </a>
+          <a class="ts-task-link" :href="withBase(task.link)">
+            {{ task.action }} <span aria-hidden="true">→</span>
+          </a>
+        </article>
       </div>
     </section>
+
+    <p class="ts-help">
+      <strong>Need help?</strong> If you found a documentation issue, please
+      <a href="https://github.com/lightseekorg/tokenspeed/issues/new">open an issue</a>
+      with as much detail as possible.
+    </p>
   </div>
 </template>

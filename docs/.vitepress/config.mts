@@ -8,6 +8,12 @@ export default defineConfig({
   srcDir: ".",
   cleanUrls: true,
   lastUpdated: true,
+  markdown: {
+    theme: {
+      light: "github-light",
+      dark: "github-dark-dimmed"
+    }
+  },
   head: [
     [
       "link",
@@ -40,11 +46,11 @@ export default defineConfig({
   ],
   themeConfig: {
     logo: {
-      light: "/brand/tokenspeed-logo.svg",
-      dark: "/brand/tokenspeed-logo.svg",
+      light: "/brand/ts-monogram.svg",
+      dark: "/brand/ts-monogram.svg",
       alt: "TokenSpeed"
     },
-    siteTitle: false,
+    siteTitle: "TokenSpeed",
     nav: [
       { text: "Home", link: "/" },
       { text: "Get started", link: "/guides/getting-started" },
