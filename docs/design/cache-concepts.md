@@ -3841,7 +3841,11 @@ rejects the producing request.
 `CheckpointTree` owns lineage, freshness and reuse stamps. Its non-owning
 `RecoveryIndex` registrations describe history, sliding windows, sinks and
 partial tails with shared binary ranges. Canonical residency handles update
-shared ancestors and affected cached routes. Destroy registrations before
+shared ancestors and affected cached routes. Planners share immutable path coordinates
+while the registered leaf topology is unchanged. Adding or retiring a leaf
+invalidates the cached coordinates. A publication preview with new leaves owns
+its expanded layout until the trial ends. Each plan evaluates current residency,
+held pages, capacity and checkpoint scores independently. Destroy registrations before
 cache groups so callbacks cannot query destroyed matchers. LRU does not
 register ranges. Matching and planning share the exact-boundary resolver:
 one Device-prefix/Host-suffix split, whole tails on one tier, independent

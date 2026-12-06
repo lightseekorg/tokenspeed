@@ -34,7 +34,7 @@ class PublicationPreview {
 public:
     PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,
                        const CheckpointPublication& publication);
-    std::vector<RecoveryIndex::Leaf> Leaves(const CacheStore& store) const;
+    std::span<const RecoveryIndex::Leaf> Leaves() const { return leaves_; }
     std::vector<CheckpointTree::RecoveryPoint> Points(const CacheStore& store) const;
     void Apply(RecoveryIndex::View& view) const { view.Apply(publications_); }
     const RecoveryIndex::Entry& At(const ContentHash& hash, const RecoveryIndex::View& view) const;

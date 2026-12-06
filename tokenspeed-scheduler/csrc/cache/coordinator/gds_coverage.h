@@ -41,7 +41,7 @@ struct RecoveryInterval {
 
 // Heavy-path coordinates for the current dependency forest. A checkpoint's
 // history/window path becomes O(log(leaves)) intervals, not one edge per KV.
-// Coordinates are plan-local; cache residency and dependencies remain indexed.
+// Coordinates are immutable and shared while the dependency forest is unchanged.
 class RecoveryLayout {
     struct KeyOf {
         const CacheKey& operator()(const CacheKey* key) const { return *key; }

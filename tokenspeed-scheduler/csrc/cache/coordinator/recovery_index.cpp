@@ -20,6 +20,8 @@
 
 #include "cache/coordinator/recovery_index.h"
 
+#include "cache/coordinator/gds_coverage.h"
+
 #include "cache/prefix/flat_pointer_index.h"
 
 #include "core/profile_span.h"
@@ -94,6 +96,7 @@ struct RecoveryIndex::Impl {
                 std::erase(left->parents, this);
                 if (right) std::erase(right->parents, this);
             } else if (listed) {
+                owner.layout.reset();
                 owner.leaves.erase(leaf_position);
             }
             owner.ranges.ExtractObject(key, *this);
@@ -125,6 +128,8 @@ struct RecoveryIndex::Impl {
     };
     FlatPointerIndex<Node*, RangeKey, NodeKey, RangeHash> ranges{nullptr};
     std::list<Node*> leaves;
+    // Coordinates depend on leaf keys and their parents. Residency changes only affect routes.
+    std::shared_ptr<const RecoveryLayout> layout;
     // Records own the range DAG. An index slot stays with each live range;
     // a retired slot links to the next one without allocating at destruction.
     static constexpr auto kNoSlot = std::numeric_limits<std::size_t>::max();
@@ -190,6 +195,7 @@ struct RecoveryIndex::Impl {
                 store.DiskPool() && store.Groups()[group].Index().Contains(*store.DiskPool(), key.last);
             UpdateUnions(node->counts, node->pending);
             node->leaf_position = leaves.insert(leaves.end(), node.get());
+            layout.reset();
             node->listed = true;
         }
         ranges.FindOrInsert(key, [&] { return node.get(); });
@@ -918,6 +924,20 @@ std::vector<RecoveryIndex::Leaf> RecoveryIndex::Leaves() const {
     result.reserve(impl_->leaves.size());
     for (const auto* node : impl_->leaves) result.push_back({node->key.last, node->previous});
     return result;
+}
+std::shared_ptr<const RecoveryLayout> RecoveryIndex::Layout(std::span<const Leaf> publication_leaves) const {
+    std::vector<Leaf> added;
+    std::unordered_set<CacheKey, CacheKeyHash> seen;
+    for (const auto& leaf : publication_leaves) {
+        if (!impl_->ranges.Find({leaf.key, 0}) && seen.insert(leaf.key).second) added.push_back(leaf);
+    }
+    if (added.empty() && impl_->layout) return impl_->layout;
+    auto leaves = Leaves();
+    leaves.insert(leaves.end(), added.begin(), added.end());
+    auto layout = std::make_shared<RecoveryLayout>(std::move(leaves));
+    // A preview may introduce keys that never reach the committed index.
+    if (added.empty()) impl_->layout = layout;
+    return layout;
 }
 RecoveryIndex::Stats RecoveryIndex::GetStats() const {
     impl_->FlushRoutes();

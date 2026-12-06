@@ -106,15 +106,6 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
     std::erase_if(points_, [&](const auto& point) { return !routes_.contains(point.hash); });
 }
 
-std::vector<RecoveryIndex::Leaf> PublicationPreview::Leaves(const CacheStore& store) const {
-    auto result = store.RecoveryDependencies().Leaves();
-    std::unordered_set<CacheKey, CacheKeyHash> known;
-    for (const auto& leaf : result) known.insert(leaf.key);
-    for (const auto& leaf : leaves_)
-        if (known.insert(leaf.key).second) result.push_back(leaf);
-    return result;
-}
-
 std::vector<CheckpointTree::RecoveryPoint> PublicationPreview::Points(const CacheStore& store) const {
     auto result = store.Checkpoints().RecoveryPoints();
     std::unordered_set<ContentHash> existing;

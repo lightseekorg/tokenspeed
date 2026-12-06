@@ -69,7 +69,8 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
     const auto& pool = store.DevicePool();
     const auto started = std::chrono::steady_clock::now();
     const auto* preview = constraints.publication.get();
-    const RecoveryLayout layout{preview ? preview->Leaves(store) : store.RecoveryDependencies().Leaves()};
+    const auto layout =
+        store.RecoveryDependencies().Layout(preview ? preview->Leaves() : std::span<const RecoveryIndex::Leaf>{});
     RecoveryIndex::View view{store.RecoveryDependencies()};
     if (preview) preview->Apply(view);
     std::vector<Component> components;
@@ -85,7 +86,7 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
                               metadata && (metadata->demoted || (metadata->session && metadata->session->demoted)),
                               constraints.request_reclaim_locations.contains(candidate->location),
                               index.KeyOf(pool, candidate->location)
-                                  ? layout.Position(*index.KeyOf(pool, candidate->location))
+                                  ? layout->Position(*index.KeyOf(pool, candidate->location))
                                   : std::nullopt});
     }
     std::vector<Unit> units;
@@ -94,7 +95,7 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
         const auto entry =
             preview ? preview->Resolve(point.hash, view, false) : store.RecoveryDependencies().At(point.hash);
         const bool held = entry.pending || (preview && preview->Holds(point.hash));
-        Unit unit{std::move(point),   layout.Intervals(entry.device_paths),
+        Unit unit{std::move(point),   layout->Intervals(entry.device_paths),
                   entry.device_ready, entry.ready,
                   entry.pending,      held};
         // Live State owners exclude the unit. Other owned pages are absent
@@ -108,8 +109,8 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
         by_hash.emplace(unit.point.hash, units.size());
         units.push_back(std::move(unit));
     }
-    std::vector<std::int64_t> count_delta(layout.Size() + 1, 0);
-    std::vector<std::size_t> owner_delta(layout.Size() + 1, 0);
+    std::vector<std::int64_t> count_delta(layout->Size() + 1, 0);
+    std::vector<std::size_t> owner_delta(layout->Size() + 1, 0);
     std::vector<std::vector<std::size_t>> children(units.size());
     std::vector<std::size_t> roots;
     for (std::size_t u = 0; u < units.size(); ++u) {
@@ -134,8 +135,8 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
             roots.push_back(child);
         }
     }
-    std::vector<RecoveryCoverage::Leaf> leaves(layout.Size());
-    std::vector<std::size_t> component_at(layout.Size(), components.size());
+    std::vector<RecoveryCoverage::Leaf> leaves(layout->Size());
+    std::vector<std::size_t> component_at(layout->Size(), components.size());
     for (std::size_t c = 0; c < components.size(); ++c) {
         if (auto position = components[c].position) {
             leaves[*position].eligible = true;

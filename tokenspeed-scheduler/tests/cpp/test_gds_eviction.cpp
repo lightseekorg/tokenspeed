@@ -922,6 +922,34 @@ TEST_F(GdsEviction, CancelledImportDropsItsMetadataWithoutChangingResidency) {
     EXPECT_EQ(tree.PrefixSegments(), 0u);
 }
 
+TEST_F(GdsWriteBack, LayoutTracksRegisteredLeavesAndKeepsPreviewKeysPrivate) {
+    const Point point{16};
+    Publish(point);
+    RecoveryIndex index{CacheCoordinatorTestAccess::Store(cache)};
+    auto empty = index.Layout({});
+    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
+    auto registration = index.Register(point.Hash(), 16);
+    auto committed = index.Layout({});
+    EXPECT_FALSE(empty->Position(state));
+    ASSERT_TRUE(committed->Position(state));
+
+    const CacheKey child{.group_id = 1, .content_hash = Point{20}.Hash()};
+    const std::array additions{RecoveryIndex::Leaf{child, state}, RecoveryIndex::Leaf{child, state}};
+    auto preview = index.Layout(additions);
+    EXPECT_EQ(preview->Size(), committed->Size() + 1);
+    const std::array path{RecoveryIndex::Path{state, child}};
+    std::vector<CacheKey> covered;
+    for (const auto range : preview->Intervals(path))
+        for (auto pos = range.first; pos < range.past_end; ++pos) covered.push_back(preview->KeyAt(pos));
+    EXPECT_EQ(covered, (std::vector<CacheKey>{state, child}));
+    EXPECT_FALSE(index.Layout({})->Position(child));
+
+    registration.Reset();
+    EXPECT_EQ(index.Layout({})->Size(), 0u);
+    EXPECT_TRUE(committed->Position(state));
+    EXPECT_TRUE(preview->Position(child));
+}
+
 TEST_F(GdsWriteBack, HostSuffixChangesInvalidateAndRepairIndexedRoutes) {
     const Point point{32};
     Publish(point);

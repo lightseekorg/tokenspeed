@@ -31,6 +31,7 @@
 
 namespace tokenspeed {
 class CacheStore;
+class RecoveryLayout;
 
 struct RecoveryResidencyEvent {
     CacheKey key;
@@ -205,6 +206,7 @@ public:
     void Apply(const RecoveryPromiseEvent& event);
     const Entry& At(const ContentHash& hash) const;
     std::vector<Leaf> Leaves() const;
+    std::shared_ptr<const RecoveryLayout> Layout(std::span<const Leaf> publication_leaves) const;
     Stats GetStats() const;
 
 private:

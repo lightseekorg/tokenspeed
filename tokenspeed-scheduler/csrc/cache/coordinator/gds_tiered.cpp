@@ -142,7 +142,8 @@ public:
           started_{started},
           host_exclusions_{candidate_scope == CandidateScope::kDeviceWithoutMigration ? constraints : nullptr},
           preview_{constraints ? constraints->publication.get() : nullptr},
-          layout_{preview_ ? preview_->Leaves(store) : store.RecoveryDependencies().Leaves()},
+          layout_{store.RecoveryDependencies().Layout(preview_ ? preview_->Leaves()
+                                                               : std::span<const RecoveryIndex::Leaf>{})},
           points_{preview_ ? preview_->Points(store) : store.Checkpoints().RecoveryPoints()},
           by_location_{FlatHashMap<CacheBlockLocation, std::size_t>{&scratch_},
                        FlatHashMap<CacheBlockLocation, std::size_t>{&scratch_}},
@@ -206,7 +207,7 @@ public:
                     tier == 0 && constraints && constraints->request_reclaim_locations.contains(c->location);
                 components_[tier].push_back(
                     {{c->group_id, c->location, key, reclaim},
-                     key ? layout_.Position(*key) : std::nullopt,
+                     key ? layout_->Position(*key) : std::nullopt,
                      metadata && (metadata->demoted || (metadata->session && metadata->session->demoted))});
             }
             for (std::size_t u = 0; u < points_.size(); ++u) {
@@ -243,8 +244,8 @@ public:
         const bool can_use_required_device_mask = protection && !preview_ && store_.PendingHostKeys().empty();
         std::vector<std::int32_t> required_device;
         if (can_use_required_device_mask) {
-            required_device.assign(layout_.Size() + 1, 0);
-            for (const auto interval : layout_.Intervals(protection->RequiredPaths())) {
+            required_device.assign(layout_->Size() + 1, 0);
+            for (const auto interval : layout_->Intervals(protection->RequiredPaths())) {
                 ++required_device[interval.first];
                 --required_device[interval.past_end];
             }
@@ -338,14 +339,14 @@ public:
         });
         KeySet kept;
         std::vector<std::size_t> copy_positions;
-        for (const auto& key : work_.copies) copy_positions.push_back(*layout_.Position(key));
+        for (const auto& key : work_.copies) copy_positions.push_back(*layout_->Position(key));
         std::ranges::sort(copy_positions);
         std::vector<RecoveryIndex::Path> kept_paths;
         for (std::size_t u = 0; u < points_.size(); ++u) {
             if (!baseline_[u] || work_.dropped.contains(u)) continue;
             const auto& route = Route(points_[u].hash);
             FatalCheck(route.Available(), "a joint GDS plan lost an unauthorized recovery point");
-            const bool migrating = std::ranges::any_of(layout_.Intervals(route.host_paths), [&](auto range) {
+            const bool migrating = std::ranges::any_of(layout_->Intervals(route.host_paths), [&](auto range) {
                 const auto at = std::ranges::lower_bound(copy_positions, range.first);
                 return at != copy_positions.end() && *at < range.past_end;
             });
@@ -395,7 +396,7 @@ public:
                 for (const auto& path : coverage->routes[u]->host_paths)
                     if (path.first.group_id == group) group_paths.push_back(path);
                 std::size_t blocks = 0;
-                for (const auto range : layout_.Intervals(group_paths)) blocks += range.past_end - range.first;
+                for (const auto range : layout_->Intervals(group_paths)) blocks += range.past_end - range.first;
                 if (blocks > 0)
                     extra_read_cost += static_cast<double>(blocks) * store_.EvictionConfig().disk_block_costs.at(group);
             }
@@ -430,14 +431,14 @@ private:
             if (!location || !CanRemoveHost(key, *location) ||
                 !by_location_[1].TryEmplace(*location, components_[1].size()).second)
                 return;
-            components_[1].push_back({{key.group_id, *location, key, false}, layout_.Position(key), false});
+            components_[1].push_back({{key.group_id, *location, key, false}, layout_->Position(key), false});
         };
         for (std::size_t g = 0; g < store_.Groups().size(); ++g)
             if (store_.GroupIsState(g))
                 add({.group_id = static_cast<std::uint32_t>(g), .content_hash = points_[unit].hash});
-        for (const auto range : layout_.Intervals(coverage.routes[unit]->host_paths))
+        for (const auto range : layout_->Intervals(coverage.routes[unit]->host_paths))
             for (auto pos = range.first; pos < range.past_end; ++pos)
-                if (coverage.counts->users[1][pos] == 1) add(layout_.KeyAt(pos));
+                if (coverage.counts->users[1][pos] == 1) add(layout_->KeyAt(pos));
     }
     std::optional<std::size_t> CandidateForKey(std::size_t tier, const CacheKey& key) const {
         const auto location = store_.LocationOf(Pool(tier), key.group_id, key);
@@ -577,8 +578,8 @@ private:
     }
     template <typename F>
     void Visit(std::span<const RecoveryIndex::Path> paths, F&& f) const {
-        for (auto interval : layout_.Intervals(paths))
-            for (auto p = interval.first; p < interval.past_end; ++p) f(layout_.KeyAt(p));
+        for (auto interval : layout_->Intervals(paths))
+            for (auto p = interval.first; p < interval.past_end; ++p) f(layout_->KeyAt(p));
     }
     void ApplyChanges(std::span<const RecoveryIndex::View::Change> changes) {
         if (changes.empty()) return;
@@ -636,7 +637,7 @@ private:
     void AdjustCoverage(CoverageCounts& counts, const RecoveryIndex::Entry& route, std::size_t unit,
                         std::int64_t delta) const {
         for (std::size_t tier = 0; tier < 2; ++tier)
-            for (const auto range : layout_.Intervals(tier == 0 ? route.device_paths : route.host_paths))
+            for (const auto range : layout_->Intervals(tier == 0 ? route.device_paths : route.host_paths))
                 for (auto position = range.first; position < range.past_end; ++position) {
                     counts.users[tier][position] += delta;
                     counts.owners[tier][position] ^= unit + 1;
@@ -671,16 +672,16 @@ private:
         auto& result = *coverage;
         result.routes.reserve(points_.size());
         result.active.reserve(points_.size());
-        std::array<std::vector<std::int64_t>, 2> delta{std::vector<std::int64_t>(layout_.Size() + 1),
-                                                       std::vector<std::int64_t>(layout_.Size() + 1)};
-        std::array<std::vector<std::size_t>, 2> owner_delta{std::vector<std::size_t>(layout_.Size() + 1),
-                                                            std::vector<std::size_t>(layout_.Size() + 1)};
+        std::array<std::vector<std::int64_t>, 2> delta{std::vector<std::int64_t>(layout_->Size() + 1),
+                                                       std::vector<std::int64_t>(layout_->Size() + 1)};
+        std::array<std::vector<std::size_t>, 2> owner_delta{std::vector<std::size_t>(layout_->Size() + 1),
+                                                            std::vector<std::size_t>(layout_->Size() + 1)};
         for (std::size_t unit = 0; unit < points_.size(); ++unit) {
             auto route = Route(points_[unit].hash);
             const bool active = baseline_[unit] && !work_.dropped.contains(unit);
             if (active)
                 for (std::size_t tier = 0; tier < 2; ++tier)
-                    for (const auto range : layout_.Intervals(tier == 0 ? route.device_paths : route.host_paths)) {
+                    for (const auto range : layout_->Intervals(tier == 0 ? route.device_paths : route.host_paths)) {
                         ++delta[tier][range.first];
                         --delta[tier][range.past_end];
                         owner_delta[tier][range.first] ^= unit + 1;
@@ -690,11 +691,11 @@ private:
             result.active.push_back(active);
         }
         for (std::size_t tier = 0; tier < 2; ++tier) {
-            counts->users[tier].resize(layout_.Size());
-            counts->owners[tier].resize(layout_.Size());
+            counts->users[tier].resize(layout_->Size());
+            counts->owners[tier].resize(layout_->Size());
             std::int64_t users = 0;
             std::size_t owners = 0;
-            for (std::size_t position = 0; position < layout_.Size(); ++position) {
+            for (std::size_t position = 0; position < layout_->Size(); ++position) {
                 users += delta[tier][position];
                 owners ^= owner_delta[tier][position];
                 counts->users[tier][position] = users;
@@ -830,7 +831,7 @@ private:
         }
         if (tier == 1)
             for (const auto& key : work_.copies) {
-                const auto p = layout_.Position(key);
+                const auto p = layout_->Position(key);
                 if (p && coverage->counts->users[1][*p] == 1) {
                     const auto u = coverage->counts->owners[1][*p] - 1;
                     sizes[u] += 1.0 / Pool(1).Packing(key.group_id);
@@ -905,7 +906,7 @@ private:
         }
         std::vector<CacheKey> cancelled;
         for (const auto& key : work_.copies) {
-            const auto p = layout_.Position(key);
+            const auto p = layout_->Position(key);
             if ((store_.GroupIsState(key.group_id) && key.content_hash == points_[u].hash) ||
                 (p && coverage->counts->users[1][*p] == 1 && coverage->counts->owners[1][*p] == u + 1))
                 cancelled.push_back(key);
@@ -923,7 +924,7 @@ private:
     const std::chrono::steady_clock::time_point started_;
     const AdmissionCandidateConstraints* const host_exclusions_;
     const PublicationPreview* const preview_;
-    RecoveryLayout layout_;
+    std::shared_ptr<const RecoveryLayout> layout_;
     std::vector<CheckpointTree::RecoveryPoint> points_;
     std::unordered_map<ContentHash, std::size_t> by_hash_;
     std::vector<bool> baseline_, held_;
