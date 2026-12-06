@@ -143,6 +143,33 @@ def _backend():
     return MLAAttnBackend(*_geometry("cuda"), kernel_page_size=64)
 
 
+def test_only_the_copy_only_refresh_hands_the_router_its_buffers():
+    """The router fills a leaf's lengths and page table only where its
+    refresh is exactly those two copies; a subclass with its own refresh
+    (Ascend's DCP work) keeps refreshing itself."""
+    config, spec = _geometry("cpu")
+
+    class _OwnRefresh(MLAAttnBackend):
+        def refresh_decode_metadata(self, *args, **kwargs):
+            super().refresh_decode_metadata(*args, **kwargs)
+
+    for cls, advertises in (
+        (MLAMetadataBackend, True),
+        (MLAAttnBackend, True),
+        (_OwnRefresh, False),
+    ):
+        leaf = cls(config, spec, kernel_page_size=64)
+        leaf.init_cuda_graph_state(2)
+        targets = leaf.decode_buffer_targets(2)
+        if not advertises:
+            assert targets is None, cls
+            continue
+        lengths, table = targets
+        assert lengths.data_ptr() == leaf.seq_lens_buf.data_ptr(), cls
+        assert table.data_ptr() == leaf.page_table_buf.data_ptr(), cls
+        assert (lengths.numel(), table.shape[0]) == (2, 2), cls
+
+
 def test_delegate_refreshes_decode_metadata_without_an_attention_provider(monkeypatch):
     from tokenspeed_kernel.registry import KernelRegistry
     from tokenspeed_kernel.selection import NoKernelFoundError
