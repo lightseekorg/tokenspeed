@@ -18,13 +18,18 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``copy_rows``, ``scatter_rows`` and ``gather_rows``: row copies into
-strided destinations, scattered slots and gathered rows, as ``copy_``,
-``index_put_`` + ``index_fill_`` and ``index_select`` + ``clamp_``."""
+"""``copy_rows``, ``scatter_rows``, ``gather_rows`` and ``fill_flagged_rows``:
+one launch each for ``copy_``, ``index_put_`` + ``index_fill_``,
+``index_select`` + ``clamp_`` and a gathered-flag ``masked_fill_``."""
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.copy.triton import copy_rows, gather_rows, scatter_rows
+from tokenspeed_kernel.ops.copy.triton import (
+    copy_rows,
+    fill_flagged_rows,
+    gather_rows,
+    scatter_rows,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -143,3 +148,31 @@ def test_gather_rows_is_index_select_then_clamp(slots, rows, cols, dtype, clamp)
 
     assert torch.equal(out[: rows * cols].view(rows, cols), expected)
     assert out[rows * cols :].tolist() == [1] * 7
+
+
+@pytest.mark.parametrize(
+    "groups,rows,cols,dtype",
+    [
+        (0, 1, 1, torch.int32),
+        (1, 1, 1, torch.int32),
+        (2, 5, 9, torch.int32),
+        (3, 33, 64, torch.int64),
+        (2, 4, 2500, torch.int32),
+    ],
+)
+def test_fill_flagged_rows_is_masked_fill_of_the_gathered_flags(
+    groups, rows, cols, dtype
+):
+    gen = torch.Generator(device="cuda").manual_seed(groups * 100 + rows)
+    shape = (rows, cols) if groups == 0 else (groups, rows, cols)
+    table = torch.randint(0, 1000, shape, generator=gen, device="cuda").to(dtype)
+    flags = torch.rand(17, generator=gen, device="cuda") < 0.5
+    flags[3] = True
+    index = torch.randint(0, 17, (rows,), generator=gen, device="cuda")
+    index[0] = 3
+    expected = table.clone()
+    expected.masked_fill_(flags.index_select(0, index)[:, None], -1)
+
+    fill_flagged_rows(table, flags, index, -1)
+
+    assert torch.equal(table, expected)

@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Row copies into strided destinations, scattered slots and gathered rows."""
+"""Row copies into strided destinations, scattered slots and gathered rows,
+and row fills behind per-slot flags."""
 
 from __future__ import annotations
 
@@ -256,5 +257,79 @@ def gather_rows(
         COLS=cols,
         BLOCK=block,
         CLAMP=clamp is not None,
+        num_warps=1 if block <= 64 else 4,
+    )
+
+
+@triton.jit
+def _fill_flagged_rows_kernel(
+    table,
+    flags,
+    index,
+    groups,
+    group_stride,
+    row_stride,
+    value,
+    COLS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if tl.load(flags + tl.load(index + row).to(tl.int64)):
+        columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        mask = columns < COLS
+        base = table + row.to(tl.int64) * row_stride + columns
+        for group in range(groups):
+            tl.store(base + group * group_stride, value, mask=mask)
+
+
+def fill_flagged_rows(
+    table: torch.Tensor, flags: torch.Tensor, index: torch.Tensor, value: int
+) -> None:
+    """``table.masked_fill_(flags.index_select(0, index)[:, None], value)``.
+
+    On AMD the flag gather and the fill take one launch; other shapes and
+    platforms take the two ops.
+
+    Args:
+        table: Integer ``[rows, cols]`` table, or ``[groups, rows, cols]``
+            tables filled alike, with a unit column stride.
+        flags: ``[slots]`` bool flags; row ``r`` is filled when
+            ``flags[index[r]]`` is set.
+        index: ``[rows]`` int32/int64 slots of ``flags``, each in range.
+        value: The fill value.
+    """
+    stacked = table if table.ndim == 3 else table.unsqueeze(0)
+    if (
+        not current_platform().is_amd
+        or not table.is_cuda
+        or table.ndim not in (2, 3)
+        or table.dtype not in (torch.int32, torch.int64)
+        or flags.dtype != torch.bool
+        or flags.ndim != 1
+        or not flags.is_contiguous()
+        or index.dtype not in (torch.int32, torch.int64)
+        or index.ndim != 1
+        or not index.is_contiguous()
+        or index.shape[0] != stacked.shape[1]
+        or stacked.stride(2) != 1
+        or flags.device != table.device
+        or index.device != table.device
+    ):
+        table.masked_fill_(flags.index_select(0, index)[:, None], value)
+        return
+    groups, rows, cols = stacked.shape
+    if rows == 0 or cols == 0 or groups == 0:
+        return
+    block = min(_SCATTER_ROWS_BLOCK, triton.next_power_of_2(cols))
+    _fill_flagged_rows_kernel[(rows, triton.cdiv(cols, block))](
+        stacked,
+        flags,
+        index,
+        groups,
+        stacked.stride(0),
+        stacked.stride(1),
+        value,
+        COLS=cols,
+        BLOCK=block,
         num_warps=1 if block <= 64 else 4,
     )

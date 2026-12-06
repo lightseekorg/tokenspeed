@@ -25,7 +25,7 @@ import itertools
 from collections.abc import Mapping, Sequence
 
 import torch
-from tokenspeed_kernel.ops.copy.triton import scatter_rows
+from tokenspeed_kernel.ops.copy.triton import fill_flagged_rows, scatter_rows
 from tokenspeed_kernel.ops.metadata import apply_stop_conditions
 
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
@@ -591,16 +591,16 @@ class RuntimeStates:
         The tables are this step's own upload, so the rows are padded in
         place: they stay views of the one packed upload, which the attention
         routers unpack in a single launch. The upload holds the state groups'
-        tables end to end, so one launch pads them all; tables laid out any
-        other way take one launch each.
+        tables end to end, so one launch pads them all, the stopped flags'
+        gather included; tables laid out any other way take one launch each.
         """
-        stopped_rows = self.stopped.index_select(0, req_pool_indices)[:, None]
         tables = dict(block_tables)
         state_tables = [tables[group_id] for group_id in state_group_ids]
         stacked = _stacked_view(state_tables)
         if stacked is not None:
-            stacked.masked_fill_(stopped_rows, -1)
+            fill_flagged_rows(stacked, self.stopped, req_pool_indices, -1)
             return tables
+        stopped_rows = self.stopped.index_select(0, req_pool_indices)[:, None]
         for table in state_tables:
             table.masked_fill_(stopped_rows, -1)
         return tables
