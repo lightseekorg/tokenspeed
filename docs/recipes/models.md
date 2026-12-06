@@ -4,9 +4,7 @@ Choose a model, your hardware, and the features you need to generate a launch
 command. Each command starts from a validated configuration in the model's
 recipe page, which also explains the configuration and its tuning options.
 
-<ClientOnly>
-  <RecipeBuilder />
-</ClientOnly>
+<RecipeBuilder />
 
 The commands are templates. Validate exact model IDs, checkpoint formats, and
 backend choices against the build you deploy.
