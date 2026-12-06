@@ -319,34 +319,87 @@ class SamplingBackend(ABC):
         # syncs predict, accept_length and accept_index across TP ranks.
         # Backends with DP padding re-carve it for their padded batch.
         self._predict_max: int = 0
-        self._output_pack_buf: torch.Tensor = torch.empty(
+        self._output_storage: torch.Tensor = torch.empty(
             (0,), dtype=torch.int32, device=config.device
         )
+        self._output_pack_buf: torch.Tensor = self._output_storage
+        self._output_tail: torch.Tensor = self._output_storage
         self._predict_buf: torch.Tensor = self._output_pack_buf
         self._accept_length_buf: torch.Tensor = self._output_pack_buf
         self._accept_index_buf: torch.Tensor = self._output_pack_buf
         self._allocate_verify_outputs(config.max_bs, config.max_draft_tokens_per_req)
 
-    def _allocate_verify_outputs(self, max_rows: int, max_n: int) -> None:
+    def _allocate_verify_outputs(
+        self, max_rows: int, max_n: int, tail: int = 0
+    ) -> None:
         """Carve predict / accept_length / accept_index out of one buffer.
 
         Layout: ``[0, max_rows * max_n)`` predict, then ``max_rows``
         accept_length entries, then ``max_rows * max_n`` accept_index entries.
         Each region is flat so ``[:bs * n].view(bs, n)`` is contiguous for
         any bs/n, and the whole buffer is what ``broadcast_verify_outputs``
-        sends.
+        sends. ``tail`` more int32 entries follow it in the same storage
+        (``reserve_output_tail``), outside the broadcast.
         """
         self._predict_max = max_rows * max_n
-        self._output_pack_buf = torch.zeros(
-            (2 * self._predict_max + max_rows,),
-            dtype=torch.int32,
-            device=self.config.device,
+        size = 2 * self._predict_max + max_rows
+        self._output_storage = torch.zeros(
+            (size + tail,), dtype=torch.int32, device=self.config.device
         )
+        self._output_pack_buf = self._output_storage[:size]
+        self._output_tail = self._output_storage[size:]
         self._predict_buf = self._output_pack_buf[: self._predict_max]
         self._accept_length_buf = self._output_pack_buf[
             self._predict_max : self._predict_max + max_rows
         ]
         self._accept_index_buf = self._output_pack_buf[self._predict_max + max_rows :]
+
+    def reserve_output_tail(self, rows: int) -> torch.Tensor:
+        """Re-carve the verify outputs with ``rows`` zeroed int32 entries
+        after them and return those entries, for a per-row output the D2H
+        copies with the packed outputs (``outputs_to_host``). Call before
+        graph capture: the outputs move."""
+        max_rows = self._accept_length_buf.numel()
+        self._allocate_verify_outputs(
+            max_rows, self._predict_max // max(max_rows, 1), tail=rows
+        )
+        return self._output_tail
+
+    def outputs_to_host(
+        self,
+        output_tokens: torch.Tensor,
+        output_lengths: torch.Tensor,
+        request_ends: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """:meth:`get_packed_output_d2h`, with ``request_ends`` in the same
+        D2H when it is this backend's output tail (``reserve_output_tail``),
+        else in its own. None when the outputs are not packed; the caller
+        then copies each."""
+        if (
+            output_tokens.data_ptr() != self._output_pack_buf.data_ptr()
+            or output_lengths.data_ptr() != self._accept_length_buf.data_ptr()
+        ):
+            return None
+        n_e = request_ends.numel()
+        tail_start = self._output_pack_buf.numel()
+        if (
+            request_ends.data_ptr() != self._output_tail.data_ptr()
+            or n_e > self._output_tail.numel()
+            or not request_ends.is_contiguous()
+        ):
+            packed = self.get_packed_output_d2h(output_tokens, output_lengths)
+            return *packed, request_ends.to("cpu", non_blocking=True)
+        n_t = output_tokens.numel()
+        n_l = output_lengths.numel()
+        # The accept_index region between the lengths and the tail rides
+        # along; one launch beats the bytes.
+        cpu_pack = torch.empty(tail_start + n_e, dtype=torch.int32, pin_memory=True)
+        cpu_pack.copy_(self._output_storage[: tail_start + n_e], non_blocking=True)
+        return (
+            cpu_pack[:n_t].view(output_tokens.shape),
+            cpu_pack[self._predict_max : self._predict_max + n_l],
+            cpu_pack[tail_start:],
+        )
 
     def _allocate_pool_index_buffer(self, max_rows: int) -> None:
         """Size the int32 pool-index staging buffer for up to ``max_rows`` rows."""

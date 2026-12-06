@@ -758,9 +758,12 @@ class ModelExecutor:
             )
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
-            # the control plane's word for publishing a request's state.
-            self.request_ends = torch.zeros(
-                max_bs, dtype=torch.int32, device=self.device
+            # the control plane's word for publishing a request's state. It
+            # trails the sampler's packed outputs, so one D2H returns both.
+            self.request_ends = (
+                torch.zeros(max_bs, dtype=torch.int32, device=self.device)
+                if sampling_backend is None
+                else sampling_backend.reserve_output_tail(max_bs)
             )
         # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
         self.nan_guard = NanGuard.create(
@@ -3264,11 +3267,14 @@ class ModelExecutor:
                     with maybe_inference_mode():
                         output_tokens.clamp_(0, vocab_size - 1)
 
-                packed = self.sampling_backend.get_packed_output_d2h(
-                    output_tokens, output_lengths
+                # Every row's request end as the stop conditions and the
+                # commit left it rides the packed outputs' D2H.
+                output_request_ends = None
+                packed = self.sampling_backend.outputs_to_host(
+                    output_tokens, output_lengths, self.request_ends[:bs]
                 )
                 if packed is not None:
-                    output_tokens, output_lengths = packed
+                    output_tokens, output_lengths, output_request_ends = packed
                 else:
                     output_tokens = output_tokens.to("cpu", non_blocking=True)
                     output_lengths = output_lengths.to("cpu", non_blocking=True)
@@ -3285,10 +3291,10 @@ class ModelExecutor:
                     forward_logprobs = ForwardLogprobs()
 
                 output_nan_flags = self.nan_guard.flags_cpu
-                # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
-                )
+                if output_request_ends is None:
+                    output_request_ends = self.request_ends[:bs].to(
+                        "cpu", non_blocking=True
+                    )
 
                 copy_event = self.device_module.Event()
                 copy_event.record()
