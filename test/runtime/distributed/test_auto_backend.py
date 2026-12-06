@@ -180,11 +180,11 @@ def test_installed_reduction_serves_its_group_past_the_staged_limit(monkeypatch)
     assert reduction.reduced == [draft_rows]
 
 
-def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
+def test_iris_preparation_keeps_requested_staging(monkeypatch):
     backend = IrisBackend(Mock(), producer_direct_max_bytes=256)
     group = (0, 1)
     state = SimpleNamespace(
-        staged_max_numel=128,
+        staged_max_numel=512,
         producer_direct_max_numel=512,
         dtype=torch.bfloat16,
     )
@@ -203,10 +203,95 @@ def test_iris_preparation_caps_only_ordinary_staging(monkeypatch):
         staged_max_numel=512, producer_direct_max_numel=512, dtype=torch.bfloat16
     )
     assert backend.prepare_all_reduce_buffers(group, **capacities)
-    assert created == [(group, torch.bfloat16, 128, 512)]
+    assert created == [(group, torch.bfloat16, 512, 512)]
     assert backend.prepare_all_reduce_buffers(group, **capacities)
     assert backend.state(group, torch.bfloat16) is state
     assert len(created) == 1
+
+
+def test_prepared_group_stages_ordinary_all_reduces_up_to_its_capacity(monkeypatch):
+    backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
+    group, other_group = (0, 1, 2, 3), (4, 5, 6, 7)
+    staged = 8192 * 6144
+    monkeypatch.setattr(
+        iris_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
+    )
+    monkeypatch.setattr(
+        backend,
+        "_create",
+        lambda group, dtype, staged, producer: backend.install(
+            group,
+            SimpleNamespace(
+                staged_max_numel=staged,
+                producer_direct_max_numel=producer,
+                dtype=dtype,
+            ),
+        ),
+    )
+    assert backend.prepare_all_reduce_buffers(
+        group,
+        staged_max_numel=staged,
+        producer_direct_max_numel=512 * 1024,
+        dtype=torch.bfloat16,
+    )
+
+    def rows(count):
+        return Mock(
+            is_cuda=True,
+            is_contiguous=Mock(return_value=True),
+            dtype=torch.bfloat16,
+            numel=Mock(return_value=count * 6144),
+        )
+
+    assert backend.can_run(rows(8192), group)
+    assert not backend.can_run(rows(8193), group)
+    # Unprepared groups keep the 512 KiB default.
+    assert not backend.can_run(rows(8192), other_group)
+
+
+class _PullExchange:
+    """A two-rank pull exchange whose peer holds ``peer_words``."""
+
+    def __init__(self, max_bytes: int, peer_words: list[int]):
+        self.buffer = torch.zeros(max_bytes, dtype=torch.uint8)
+        self.peer_words = peer_words
+        self.gathered = []
+
+    def input(self, nbytes: int):
+        return self.buffer[:nbytes] if nbytes <= self.buffer.numel() else None
+
+    def can_all_gather(self, output, input) -> bool:
+        return input.nbytes % 16 == 0 and output.nbytes == 2 * input.nbytes
+
+    def all_gather(self, output, input) -> None:
+        words = input.view(torch.int64)
+        self.gathered.append(words.tolist())
+        output[0].copy_(words)
+        output[1].fill_(torch.iinfo(torch.int64).min)
+        output[1, : len(self.peer_words)] = torch.tensor(self.peer_words)
+
+
+@pytest.mark.parametrize("numel", [3, 4])
+def test_pull_exchange_word_max_serves_groups_without_lamport(numel):
+    backend = IrisBackend(Mock())
+    group = (0, 1)
+    peer = [5, -2, 7, 1][:numel]
+    exchange = _PullExchange(64, peer)
+    backend.install_pull_exchange(group, exchange)
+    words = torch.tensor([1, 4, -9, 3][:numel], dtype=torch.int64)
+
+    assert backend.try_word_max(words, group)
+    assert words.tolist() == [5, 4, 7, 3][:numel]
+    # Odd counts send a pad word holding the MAX identity.
+    assert len(exchange.gathered[0]) == 4
+    assert exchange.gathered[0][numel:] == [torch.iinfo(torch.int64).min] * (4 - numel)
+
+    # Wrong dtype or rank, past capacity, or no exchange: the caller keeps RCCL.
+    assert not backend.try_word_max(words.int(), group)
+    assert not backend.try_word_max(words.view(1, -1), group)
+    assert not backend.try_word_max(torch.zeros(9, dtype=torch.int64), group)
+    assert not backend.try_word_max(words, (2, 3))
+    assert len(exchange.gathered) == 1
 
 
 @needs_iris

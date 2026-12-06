@@ -46,6 +46,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=60, suite="runtime-4gpu")
 
 _HIDDEN = 5120
+_ENGRAM_WIDTH = 6144
 _SERVING = {
     "max_cudagraph_capture_size": 32,
     "max_num_seqs": 32,
@@ -57,7 +58,12 @@ _SERVING = {
 def _mapping(group, *, moe_group=None):
     moe_group = group if moe_group is None else moe_group
     return SimpleNamespace(
-        attn=SimpleNamespace(head_tp_size=len(group), head_tp_group=group),
+        attn=SimpleNamespace(
+            head_tp_size=len(group),
+            head_tp_group=group,
+            tp_size=len(group),
+            tp_group=group,
+        ),
         moe=SimpleNamespace(tp_ep_size=len(moe_group), tp_ep_group=moe_group),
     )
 
@@ -90,10 +96,12 @@ def backend(monkeypatch):
 
 def test_dspark_c32_prepares_one_shared_group(v41, backend):
     group = (0, 1, 2, 3)
-    assert v41.prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 8192)
+    assert v41.prepare_v41_all_reduce_buffers(
+        _mapping(group), _HIDDEN, _ENGRAM_WIDTH, 8192
+    )
     backend.prepare_all_reduce_buffers.assert_called_once_with(
         group,
-        staged_max_numel=8192 * _HIDDEN,
+        staged_max_numel=8192 * _ENGRAM_WIDTH,
         producer_direct_max_numel=32 * 6 * _HIDDEN,
         dtype=torch.bfloat16,
     )
@@ -102,43 +110,97 @@ def test_dspark_c32_prepares_one_shared_group(v41, backend):
 def test_distinct_moe_group_is_prepared_too(v41, backend):
     attn, moe = (0, 1, 2, 3), (0, 1, 2, 3, 4, 5, 6, 7)
     assert v41.prepare_v41_all_reduce_buffers(
-        _mapping(attn, moe_group=moe), _HIDDEN, 8192
+        _mapping(attn, moe_group=moe), _HIDDEN, 0, 8192
     )
     groups = [call.args[0] for call in backend.prepare_all_reduce_buffers.mock_calls]
     assert groups == [attn, moe]
+
+
+def test_reservation_covers_every_new_group(v41, backend, monkeypatch):
+    from tokenspeed_kernel.ops.communication import iris
+
+    reserved = []
+    monkeypatch.setattr(
+        iris.IrisAllReduce, "heap_bytes", staticmethod(lambda s, p, w, d: s + p)
+    )
+    monkeypatch.setattr(
+        iris.IrisAllReduce, "lamport_heap_bytes", staticmethod(lambda s, p, w, d: 0)
+    )
+    monkeypatch.setattr(
+        iris, "reserve_iris_heap", lambda owner, nbytes: reserved.append(nbytes)
+    )
+    attn, moe = (0, 1, 2, 3), (0, 1, 2, 3, 4, 5, 6, 7)
+    mapping = _mapping(attn, moe_group=moe)
+    # Groups with a state (the draft's call) reserve nothing.
+    v41.reserve_v41_all_reduce_heap(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    assert reserved == []
+    backend.iris.state.return_value = None
+    v41.reserve_v41_all_reduce_heap(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    producer = 32 * 6 * _HIDDEN
+    assert reserved == [8192 * (_ENGRAM_WIDTH + _HIDDEN) + 2 * producer]
 
 
 def test_capacity_is_bounded(v41, backend, monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 1024)
-    assert v41.prepare_v41_all_reduce_buffers(_mapping((0, 1, 2, 3)), _HIDDEN, 1 << 20)
+    assert v41.prepare_v41_all_reduce_buffers(
+        _mapping((0, 1, 2, 3)), _HIDDEN, 0, 1 << 20
+    )
     kwargs = backend.prepare_all_reduce_buffers.call_args.kwargs
     rows = v41._IRIS_PRODUCER_DIRECT_MAX_BYTES // (_HIDDEN * 2)
     assert kwargs["producer_direct_max_numel"] == rows * _HIDDEN
+    # Without chunked prefill, the staged buffers stay bounded too.
+    rows = v41._IRIS_STAGED_MAX_BYTES // (_HIDDEN * 2)
+    assert kwargs["staged_max_numel"] == rows * _HIDDEN
 
 
-def test_default_capacity_is_left_alone(v41, backend, monkeypatch):
+def test_default_producer_capacity_is_kept(v41, backend, monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    # 8 x 6 rows fit the 1 MiB default.
+    # 8 x 6 rows fit the 1 MiB default; prefill still needs the staged rows.
     monkeypatch.setitem(global_server_args_dict, "max_cudagraph_capture_size", 8)
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 8)
-    assert not v41.prepare_v41_all_reduce_buffers(_mapping((0, 1, 2, 3)), _HIDDEN, 8192)
-    backend.prepare_all_reduce_buffers.assert_not_called()
+    assert v41.prepare_v41_all_reduce_buffers(_mapping((0, 1, 2, 3)), _HIDDEN, 0, 8192)
+    backend.prepare_all_reduce_buffers.assert_called_once_with(
+        (0, 1, 2, 3),
+        staged_max_numel=8192 * _HIDDEN,
+        producer_direct_max_numel=(1 << 20) // 2,
+        dtype=torch.bfloat16,
+    )
 
 
 def test_declined_group_reports_unprepared(v41, backend):
     # Batch-invariant or deterministic collectives decline Iris preparation.
     backend.prepare_all_reduce_buffers.return_value = False
-    assert not v41.prepare_v41_all_reduce_buffers(_mapping((0, 1, 2, 3)), _HIDDEN, 8192)
+    assert not v41.prepare_v41_all_reduce_buffers(
+        _mapping((0, 1, 2, 3)), _HIDDEN, 0, 8192
+    )
+
+
+def test_declined_group_needs_no_heap(v41, backend, monkeypatch):
+    from tokenspeed_kernel.ops.communication import iris
+
+    def fail(*args):
+        raise AssertionError("a declined group must not touch the Iris heap")
+
+    monkeypatch.setattr(iris, "reserve_iris_heap", fail)
+    monkeypatch.setattr(iris, "create_iris_heap", fail)
+    backend.iris.state.return_value = None
+    backend.can_prepare_all_reduce_buffers.return_value = False
+    mapping = _mapping((0, 1, 2, 3))
+    v41.reserve_v41_all_reduce_heap(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    assert not v41.prepare_v41_all_reduce_buffers(mapping, _HIDDEN, _ENGRAM_WIDTH, 8192)
+    backend.prepare_all_reduce_buffers.assert_not_called()
 
 
 def test_other_platforms_do_nothing(v41, backend, monkeypatch):
     monkeypatch.setattr(
         v41, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
     )
-    assert not v41.prepare_v41_all_reduce_buffers(_mapping((0, 1, 2, 3)), _HIDDEN, 8192)
+    assert not v41.prepare_v41_all_reduce_buffers(
+        _mapping((0, 1, 2, 3)), _HIDDEN, 0, 8192
+    )
     backend.prepare_all_reduce_buffers.assert_not_called()
 
 
@@ -169,6 +231,7 @@ def _tp4_worker(rank, world_size, port, error_dict):
         )
         from tokenspeed.runtime.models.deepseek_v41 import (
             prepare_v41_all_reduce_buffers,
+            reserve_v41_all_reduce_heap,
         )
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -183,9 +246,10 @@ def _tp4_worker(rank, world_size, port, error_dict):
         shape = (rows, _HIDDEN)
         # The 1 MiB default holds 102 rows: this step took RCCL.
         assert not can_acquire_all_reduce_outputs((shape,), like, group)
-        assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 8192)
+        reserve_v41_all_reduce_heap(_mapping(group), _HIDDEN, 0, 8192)
+        assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
         # The draft prepares the same group again; the state already fits.
-        assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 8192)
+        assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
         assert can_acquire_all_reduce_outputs((shape,), like, group)
         (out,) = acquire_all_reduce_outputs((shape,), like, group)
         assert backend.iris.can_reduce_outputs((out,), group)

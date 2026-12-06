@@ -76,6 +76,8 @@ class IrisBackend(CommBackend):
             min(producer_direct_max_bytes, _DEFAULT_ALL_REDUCE_MAX_BYTES)
             // torch.bfloat16.itemsize
         )
+        # Staged payload bounds a model prepared above the default, per group.
+        self._staged_limits: dict[tuple[Group, torch.dtype], int] = {}
 
     @property
     def producer_direct_max_bytes(self) -> int:
@@ -219,6 +221,29 @@ class IrisBackend(CommBackend):
     ) -> "IrisAllGather | None":
         return self._gathers.get((group, dtype))
 
+    def _pull_word_max(self, words: torch.Tensor, group: Group) -> bool:
+        """MAX of int64 words through the group's pull exchange, for groups the
+        Lamport word MAX does not serve (two ranks): every rank's words are
+        gathered and reduced locally, exactly. The exchange moves 16-byte
+        shares, so an odd count gains a pad word holding the MAX identity."""
+        exchange = self._pull_exchanges.get(group)
+        if exchange is None or words.dtype != torch.int64 or words.dim() != 1:
+            return False
+        numel = words.numel()
+        padded = numel + numel % 2
+        source = exchange.input(padded * words.element_size())
+        gathered = torch.empty(
+            (len(group), padded), dtype=torch.int64, device=words.device
+        )
+        if source is None or not exchange.can_all_gather(gathered, source):
+            return False
+        source = source.view(torch.int64)
+        source[:numel].copy_(words)
+        source[numel:].fill_(torch.iinfo(torch.int64).min)
+        exchange.all_gather(gathered, source)
+        words.copy_(gathered[:, :numel].amax(dim=0))
+        return True
+
     def broadcast_from_first_rank(self, tensor: torch.Tensor, group: Group) -> bool:
         state = self._broadcasts.get(group)
         if state is None or not state.can_run(tensor):
@@ -257,9 +282,10 @@ class IrisBackend(CommBackend):
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)
+        if state is None:
+            return self._pull_word_max(words, group)
         if (
-            state is None
-            or words.dtype != torch.int64
+            words.dtype != torch.int64
             or words.dim() != 1
             or not 0 < words.numel() <= state.max_rows
         ):
@@ -325,7 +351,6 @@ class IrisBackend(CommBackend):
             return False
         if dtype != torch.bfloat16:
             return False
-        staged_max_numel = min(staged_max_numel, self._max_numel)
         requested = (staged_max_numel, producer_direct_max_numel)
         if min(requested) < 0 or not any(requested):
             raise ValueError(f"invalid all-reduce buffer capacities: {requested}")
@@ -339,6 +364,12 @@ class IrisBackend(CommBackend):
                     "all-reduce buffers were initialized below the requested "
                     f"capacities: available={available}, requested={requested}"
                 )
+        # Ordinary all-reduces up to the prepared capacity stay on Iris: its
+        # two-shot matches RCCL at prefill sizes (8192 x 5120 BF16 on 4x
+        # gfx950: 788 us against 811 us).
+        self._staged_limits[group, dtype] = max(
+            self._staged_limits.get((group, dtype), 0), staged_max_numel
+        )
         return True
 
     def can_run(self, tensor: torch.Tensor, group: Group, op=None) -> bool:
@@ -348,7 +379,9 @@ class IrisBackend(CommBackend):
         if self._prepared_reduction(tensor, group, op) is not None:
             return True
         state = self.state(group, tensor.dtype)
-        max_numel = self._max_numel
+        max_numel = max(
+            self._max_numel, self._staged_limits.get((group, tensor.dtype), 0)
+        )
         if state is not None:
             max_numel = min(max_numel, state.staged_max_numel)
         return (
