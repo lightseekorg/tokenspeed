@@ -108,6 +108,12 @@ _SAMPLE_REACH = gl.constexpr(4)
 # sweeps store through branches (128/192/256 rows 107/115/122 -> 66/97/105 us).
 _WIDE_SPLIT_MAX_SEGMENTS = 8
 _WIDE_SPLIT_LONE_SEGMENTS = 3
+# Prefill rows over wide workspaces score and select in launch pairs of at
+# most this many rows per compute unit, whole rounds of the wide plan's two
+# programs per unit: a short last round costs as much as a full one (history
+# rows of ~218k-225k keys, 768/1024 rows in 595-row pairs 741.9/949.8 us, in
+# 512-row pairs 654.4/835.8 us).
+_PREFILL_TOPK_ROWS_PER_CU = 2
 # The split plan lists a row's first-pass bucket in global memory, at most this
 # many keys (larger buckets finish on one program), and ranks the list CHUNK
 # keys at a time.
@@ -3190,6 +3196,8 @@ def _dsa_wide_split_topk(
 def _wide_split_plan(rows: int, device: torch.device) -> tuple[int, bool]:
     """Segments per row of the split wide plan (1: the one-program plan) and
     whether its sweep stores through branches (see :func:`_list_wide_tile`)."""
+    if rows == 0:
+        return 1, False
     device_index = device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -4514,6 +4522,14 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
         max_query_rows = q.shape[0]
     else:
         max_query_rows = max(1, int(max_logits_bytes) // (max(workspace_rows, 1) * 4))
+    if workspace_rows >= _TOPK_COMPACT_MIN_COLS:
+        device_index = q.device.index
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        max_query_rows = min(
+            max_query_rows,
+            _PREFILL_TOPK_ROWS_PER_CU * _device_compute_units(device_index),
+        )
 
     block_n = _STANDARD_PREFILL_BLOCK_N
     num_warps = _STANDARD_PREFILL_NUM_WARPS
