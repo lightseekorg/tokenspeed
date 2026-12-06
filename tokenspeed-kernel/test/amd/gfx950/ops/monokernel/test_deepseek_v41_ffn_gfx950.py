@@ -234,13 +234,13 @@ def _regular_moe(x, x8, x8s, module, shared, gate_w, bias):
 
 
 def _assert_mostly_close(got, want):
-    """The MoE output against the regular path's: the shared expert's
-    split-K chains add in another order than the regular GEMM's, so a rare
-    E4M3 code of its SiLU output sits one step off, and the sums near it."""
-    close = torch.isclose(got, want, rtol=2**-6, atol=2**-6).float().mean().item()
-    assert close > 0.999, close
+    """The MoE output against the regular path's: the shared expert's sums
+    add in another order than the regular GEMM's, so some E4M3 codes of its
+    SiLU output sit one step off, and every output column moves a little."""
+    top = want.float().abs().max().item()
+    close = torch.isclose(got, want, rtol=2**-6, atol=2**-7 * top)
     err = (got.float() - want.float()).abs().max().item()
-    assert err <= 2**-3 * want.float().abs().max().item(), err
+    assert close.float().mean().item() > 0.999 and err <= 2**-4 * top, (err, top)
 
 
 def _check_boundary(
