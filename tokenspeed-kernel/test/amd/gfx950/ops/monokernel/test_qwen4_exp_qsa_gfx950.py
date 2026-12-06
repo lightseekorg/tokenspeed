@@ -18,19 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen3.8-Flash-Next QSA attention stages of the decode monokernel."""
+"""Qwen4-Exp QSA attention stages of the decode monokernel, at the
+Qwen3.8-Flash-Next and Qwen4-35B-A3B dimensions."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
-from qwen4_exp_reference import a16w8
-from qwen4_exp_reference import bf as _bf
-from qwen4_exp_reference import cos_sin as _cos_sin
-from qwen4_exp_reference import fp8_rows
-from qwen4_exp_reference import gemma as _gemma
-from qwen4_exp_reference import index_norm as _index_norm
-from qwen4_exp_reference import rotate
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -40,6 +36,18 @@ from monokernel_testing import (  # noqa: E402
     fill,
     payloads,
 )
+from qwen4_exp_reference import fp8_rows  # noqa: E402
+from qwen4_exp_reference import rotate  # noqa: E402
+from qwen4_exp_reference import (  # noqa: E402
+    FLASH_NEXT,
+    QWEN4_35B,
+    QWEN4_35B_1M,
+    a16w8,
+)
+from qwen4_exp_reference import bf as _bf  # noqa: E402
+from qwen4_exp_reference import cos_sin as _cos_sin  # noqa: E402
+from qwen4_exp_reference import gemma as _gemma  # noqa: E402
+from qwen4_exp_reference import index_norm as _index_norm  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
     mailbox,
@@ -57,13 +65,23 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
     bf16_tiles,
 )
 
-HIDDEN, HEADS, HEAD, IDX = 2560, 24, 256, 128
+HEAD, IDX = 256, 128
 PAGE = 256
 STEP = 7
 TAG = launch_tag(STEP, 0)
-PLAN = qsa_plan(False, 1, 1, "mxfp4", False).only(
-    ("q1", "q2", "q3", "q4", "q4f", "q5", "q6")
-)
+
+
+@gluon.constexpr_function
+def _score_pages(plan):
+    return plan.plan.dims.score_pages
+
+
+@gluon.jit
+def _select(mb, length, PLAN: gl.constexpr):
+    """One row's Q4 task of this CTA."""
+    task, active = schedule.stage_task(PLAN, "q4")
+    if active:
+        qsa.topk_stage(mb, task, length, "q4")
 
 
 @gluon.jit
@@ -80,13 +98,8 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
         qsa.prologue_stage(mb, task, 0, weights, row, "q2")
     task, active = schedule.stage_task(PLAN, "q3")
     if active:
-        qsa.score_stage(mb, task, 0, row, 1, "q3")
-    task, active = schedule.stage_task(PLAN, "q4")
-    if active:
-        qsa.topk_stage(mb, task, row.length(), "q4")
-    task, active = schedule.stage_task(PLAN, "q4f")
-    if active:
-        qsa.topk_final_stage(mb, task, row.length(), "q4f")
+        qsa.score_stage(mb, task, 0, row, 1, _score_pages(PLAN), "q3")
+    _select(mb, row.length(), PLAN)
     task, active = schedule.stage_task(PLAN, "q5")
     if active:
         qsa.attention_stage(mb, task, 0, row, 1, "q5")
@@ -96,31 +109,53 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
     trace.flush(table, trace_buf)
 
 
-# The far case compresses into a QSA page whose slot and element offset pass 2^31.
+# "qsa" compresses into a QSA page whose slot and element offset pass 2^31.
+# "kv" puts the token's KV page (it is the page's first token) and the page
+# before it past slot 2^31 (a 1-element slot stride keeps the cache at 4 GiB,
+# the two pages far enough apart not to overlap): the token's K / V write and
+# the gather of the earlier page address them.
 # An FP8 E4M3 KV cache (unit scale) holds the k and v rounded once from FP32.
 # At 140003 tokens a Q3 task scores two key tiles over pages it stages in
-# LDS, and the top-k runs over five chunks and their final selection.
+# LDS, and the top-k runs over five chunks. At 300003 tokens of the
+# 1048576-position geometry a Q3 task scores three key tiles and the top-k
+# runs over ten chunks.
 @pytest.mark.parametrize(
-    ("L", "far_qsa_page", "kv_dtype"),
+    ("geo", "L", "far", "kv_dtype"),
     [
-        (999, False, torch.bfloat16),
-        (2601, False, torch.bfloat16),
-        (2603, False, torch.bfloat16),
-        (1023, True, torch.bfloat16),
-        (999, False, torch.float8_e4m3fn),
-        (2603, False, torch.float8_e4m3fn),
-        (140003, False, torch.float8_e4m3fn),
+        (FLASH_NEXT, 999, None, torch.bfloat16),
+        (FLASH_NEXT, 2601, None, torch.bfloat16),
+        (FLASH_NEXT, 2603, None, torch.bfloat16),
+        (FLASH_NEXT, 1023, "qsa", torch.bfloat16),
+        (FLASH_NEXT, 999, None, torch.float8_e4m3fn),
+        (FLASH_NEXT, 2603, None, torch.float8_e4m3fn),
+        (FLASH_NEXT, 140003, None, torch.float8_e4m3fn),
         # Weight-only FP8 projections (and an FP8 KV cache): the AttnFP8
         # checkpoint's QSA layer.
-        pytest.param(2603, False, torch.float8_e4m3fn, id="fp8-proj"),
+        pytest.param(FLASH_NEXT, 2603, None, torch.float8_e4m3fn, id="fp8-proj"),
+        (QWEN4_35B, 999, None, torch.bfloat16),
+        (QWEN4_35B, 2603, None, torch.bfloat16),
+        (QWEN4_35B, 1023, "qsa", torch.bfloat16),
+        (QWEN4_35B, 2560, "kv", torch.bfloat16),
+        (QWEN4_35B, 36003, None, torch.bfloat16),
+        (QWEN4_35B_1M, 2603, None, torch.bfloat16),
+        (QWEN4_35B_1M, 36003, None, torch.bfloat16),
+        (QWEN4_35B_1M, 300003, None, torch.float8_e4m3fn),
+        (QWEN4_35B, 2603, None, torch.float8_e4m3fn),
+        pytest.param(QWEN4_35B, 2603, None, torch.bfloat16, id="qwen4-fp8-proj"),
     ],
 )
-def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
+def test_qsa_stages_match_tokenspeed_math(request, geo, L, far, kv_dtype):
+    HIDDEN, HEADS, QKV_N = geo.hidden, geo.heads, geo.qkv_n
+    K_OFF, V_OFF = 2 * HEADS * HEAD, (2 * HEADS + 2) * HEAD
+    dims = geo.qsa_dims()
+    PLAN = qsa_plan(dims, False, 1, 1, "mxfp4", False).only(
+        ("q1", "q2", "q3", "q4", "q5", "q6")
+    )
     g = torch.Generator().manual_seed(L)
     dev = "cuda"
     mixed = (torch.randn(HIDDEN, generator=g) * 0.5).bfloat16()
     # qkv_proj, then index_qk_proj.
-    proj_w = (torch.randn(13952, HIDDEN, generator=g) * 0.02).bfloat16().cuda()
+    proj_w = (torch.randn(QKV_N + 640, HIDDEN, generator=g) * 0.02).bfloat16().cuda()
     fp8_proj = "fp8-proj" in request.node.callspec.id
     proj_s = None
     if fp8_proj:
@@ -140,12 +175,31 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
     slots = (n_pages + 1) * PAGE
     k_cache = torch.randn(slots, 2, HEAD, generator=g).to(kv_dtype).cuda()
     v_cache = torch.randn(slots, 2, HEAD, generator=g).to(kv_dtype).cuda()
+    if far == "kv":
+        assert L % PAGE == 0
+        far_page = (1 << 23) + 1
+        full_table[L // PAGE] = far_page
+        full_table[L // PAGE - 1] = far_page + 4
+
+        def far_view(values):
+            # Slot s at element s (the rows overlap): the slots below the far
+            # pages and the earlier far page hold random rows.
+            flat = torch.zeros(
+                (far_page + 5) * PAGE + 2 * HEAD, dtype=kv_dtype, device=dev
+            )
+            near = values.flatten()[: slots + 2 * HEAD]
+            flat[: near.numel()] = near
+            start = (far_page + 4) * PAGE
+            flat[start:] = near[: flat.numel() - start]
+            return flat.as_strided(((far_page + 5) * PAGE, 2, HEAD), (1, HEAD, 1))
+
+        k_cache, v_cache = far_view(k_cache), far_view(v_cache)
     q_pages = (max_pos + 255) // 256
     qsa_table = (torch.randperm(q_pages, generator=g) + 1).int().cuda()
     compressed = (
         (torch.randn(q_pages + 1, 64, 1, IDX, generator=g) * 0.3).bfloat16().cuda()
     )
-    if far_qsa_page:
+    if far == "qsa":
         far_page = (1 << 23) + 1
         qsa_table[L // 256] = far_page
         # Pages 256 elements apart keep the far page in a 4 GiB buffer.
@@ -156,7 +210,10 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
     raw_key = (torch.randn(r_pages + 1, 4, 1, IDX, generator=g)).bfloat16().cuda()
     rope_position = torch.zeros(r_pages + 1, 3, dtype=torch.int64, device=dev)
     ring = int(recent_table[L // 64])
-    rope_position[ring] = (L // 4) * 4
+    # The ring page holds its block's first position once that token has
+    # written it. The block's first token finds what was there before, which
+    # must not index the rotary cache.
+    rope_position[ring] = (1 << 40) if L % 4 == 0 else (L // 4) * 4
     raw_before = raw_key.clone()
 
     plan = PLAN
@@ -166,14 +223,14 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
         scratch,
         torch.full((1,), STEP, dtype=torch.int32, device=dev),
         (
-            bf16_tiles(proj_w[:13312].contiguous()),
-            bf16_tiles(proj_w[13312:].contiguous()),
+            bf16_tiles(proj_w[:QKV_N].contiguous()),
+            bf16_tiles(proj_w[QKV_N:].contiguous()),
             q_norm_w,
             k_norm_w,
             iq_w,
             ik_w,
-            None if proj_s is None else proj_s[:13312].contiguous(),
-            None if proj_s is None else proj_s[13312:].contiguous(),
+            None if proj_s is None else proj_s[:QKV_N].contiguous(),
+            None if proj_s is None else proj_s[QKV_N:].contiguous(),
         ),
         # One row: nothing uses the per-row strides.
         (
@@ -215,7 +272,11 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
     torch.cuda.synchronize()
 
     # Projection.
-    got = payloads(scratch, PLAN, "qp", 6976, TAG).view(torch.bfloat16).float()
+    got = (
+        payloads(scratch, PLAN, "qp", (QKV_N + 640) // 2, TAG)
+        .view(torch.bfloat16)
+        .float()
+    )
     if fp8_proj:
         # Against the regular FP8-weight GEMV: at most one BF16 step apart
         # (the FP32 sums run in another order).
@@ -236,14 +297,14 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
     k_new = torch.stack(
         [
             rotate(
-                _gemma(proj[12288 + kh * 256 : 12544 + kh * 256], k_norm_w),
+                _gemma(proj[K_OFF + kh * 256 : K_OFF + 256 + kh * 256], k_norm_w),
                 cos_sin,
                 L,
             )
             for kh in range(2)
         ]
     )
-    v_new = proj[12800:13312].view(2, HEAD)
+    v_new = proj[V_OFF:QKV_N].view(2, HEAD)
     if kv_dtype == torch.bfloat16:
         torch.testing.assert_close(
             k_cache[slot(L)].float(), _bf(k_new), rtol=1e-2, atol=1e-2
@@ -256,7 +317,7 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
         )
     assert torch.equal(v_cache[slot(L)].float(), v_new.to(kv_dtype).float())
     got_q = (
-        payloads(scratch, PLAN, "qn", 3072, TAG)
+        payloads(scratch, PLAN, "qn", HEADS * HEAD // 2, TAG)
         .view(torch.bfloat16)
         .float()
         .view(HEADS, HEAD)
@@ -264,7 +325,7 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
     torch.testing.assert_close(got_q, q, rtol=1e-2, atol=1e-2)
 
     # Indexer: ring write, compression.
-    k_raw = proj[13824:13952]
+    k_raw = proj[QKV_N + 512 : QKV_N + 640]
     assert torch.equal(raw_key[ring, L % 4, 0].float(), k_raw)
     complete = (L + 1) // 4
     comp_ref = compressed.clone()
@@ -309,47 +370,197 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
     vt = torch.stack([v_cache[slot(t)].float() for t in tokens])
     outs = []
     for h in range(HEADS):
-        kh = h // 12
+        kh = h // geo.group
         s = (kt[:, kh] @ q[h]) / 16.0
         p = torch.softmax(s, 0)
         a = _bf(p @ vt[:, kh])
         gate = proj[h * 512 + 256 : h * 512 + 512]
         outs.append(_bf(a * torch.sigmoid(gate)))
     ref = torch.cat(outs)
-    obf = payloads(scratch, PLAN, "obf", 3072, TAG).view(torch.bfloat16)
+    obf = payloads(scratch, PLAN, "obf", HEADS * HEAD // 2, TAG).view(torch.bfloat16)
     torch.testing.assert_close(obf.float(), ref, rtol=1e-2, atol=2e-2)
 
 
-TOPK_PLAN = qsa_plan(False, 1, 1, "mxfp4", False).only(("q4", "q4f"))
+TOPK_PLAN = qsa_plan(QWEN4_35B.qsa_dims(), False, 1, 1, "mxfp4", False).only(("q4",))
+TOPK_PLAN_1M = qsa_plan(QWEN4_35B_1M.qsa_dims(), False, 1, 1, "mxfp4", False).only(
+    ("q4",)
+)
+# 24 chunks a row: three groups of chunks, which is no power of two.
+TOPK_PLAN_786K = qsa_plan(
+    dataclasses.replace(QWEN4_35B, max_positions=786432).qsa_dims(),
+    False,
+    1,
+    1,
+    "mxfp4",
+    False,
+).only(("q4",))
 
 
 @gluon.jit
 def _topk_kernel(scratch, step, seq_len, PLAN: gl.constexpr):
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
-    task, active = schedule.stage_task(PLAN, "q4")
-    if active:
-        qsa.topk_stage(mb, task, gl.load(seq_len), "q4")
-    task, active = schedule.stage_task(PLAN, "q4f")
-    if active:
-        qsa.topk_final_stage(mb, task, gl.load(seq_len), "q4f")
+    _select(mb, gl.load(seq_len), PLAN)
 
 
-# One chunk, exactly one chunk, a second chunk of one block, and many chunks.
-@pytest.mark.parametrize("blocks", [600, 8192, 8193, 20000, 65536])
-def test_topk_selects_tokenspeeds_blocks(blocks):
-    """The best 512 blocks (ties: the lower block) in ascending order."""
-    g = torch.Generator().manual_seed(blocks)
-    # Few distinct scores, so ties cross chunk boundaries.
-    scores = torch.randint(0, 40, (blocks,), generator=g).float() * 0.25
-    scratch = torch.zeros(TOPK_PLAN.scratch_pairs, dtype=torch.int64, device="cuda")
-    start = TOPK_PLAN.offset("isc")
+def _selected(plan, scores):
+    """Q4's selection of a row of block ``scores``; every entry is of this
+    launch."""
+    blocks = scores.numel()
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    start = plan.offset("isc")
     words = scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
     scratch[start : start + blocks] = (launch_tag(STEP, 0) << 32) | words.cuda()
     seq_len = torch.tensor([blocks * 4 + 1], dtype=torch.int32, device="cuda")
     step = torch.full((1,), STEP, dtype=torch.int32, device="cuda")
-    _topk_kernel[(TOPK_PLAN.grid,)](scratch, step, seq_len, TOPK_PLAN.key, num_warps=8)
+    _topk_kernel[(plan.grid,)](scratch, step, seq_len, plan.key, num_warps=8)
     torch.cuda.synchronize()
-    order = sorted(range(blocks), key=lambda b: (-scores[b].item(), b))
-    pairs = scratch[TOPK_PLAN.offset("sel") : TOPK_PLAN.offset("sel") + 512].cpu()
+    pairs = scratch[plan.offset("sel") : plan.offset("sel") + 512].cpu()
     assert torch.all((pairs >> 32) == launch_tag(STEP, 0))
-    assert (pairs & 0xFFFFFFFF).tolist() == sorted(order[:512])
+    return (pairs & 0xFFFFFFFF).tolist()
+
+
+def _tokenspeeds_blocks(scores):
+    """The best 512 blocks (ties: the lower block) in ascending order."""
+    best = torch.sort(scores.double(), descending=True, stable=True).indices[:512]
+    return sorted(best.tolist())
+
+
+# One chunk, exactly one chunk, a second chunk of one block, and many chunks;
+# in the 1048576-position plan also 8 chunks and a block, a last chunk of
+# fewer blocks than the top-k, and every chunk full.
+@pytest.mark.parametrize(
+    ("TOPK_PLAN", "blocks"),
+    [
+        *((TOPK_PLAN, blocks) for blocks in (600, 8192, 8193, 20000, 65536)),
+        *(
+            (TOPK_PLAN_1M, blocks)
+            for blocks in (
+                600,
+                8193,
+                65536,
+                65537,
+                65836,
+                73729,
+                140000,
+                262144,
+            )
+        ),
+    ],
+    ids=lambda value: str(value) if isinstance(value, int) else "",
+)
+def test_topk_selects_tokenspeeds_blocks(TOPK_PLAN, blocks):
+    """The best 512 blocks (ties: the lower block) in ascending order."""
+    g = torch.Generator().manual_seed(blocks)
+    # Few distinct scores, so ties cross chunk boundaries.
+    scores = torch.randint(0, 40, (blocks,), generator=g).float() * 0.25
+    assert _selected(TOPK_PLAN, scores) == _tokenspeeds_blocks(scores)
+
+
+def _topk_scores(kind, blocks):
+    """Block scores that take the chunks' shared radix passes down
+    different ways."""
+    g = torch.Generator().manual_seed(blocks)
+    if kind == "equal":
+        # Every block ties: the selection is the first 512 blocks.
+        return torch.full((blocks,), 3.5)
+    if kind == "distinct":
+        # Both signs, distinct values: the passes run past the high digits.
+        return torch.randn(blocks, generator=g) * 40
+    if kind == "low-bits":
+        # The scores differ in their lowest 12 bits only: all four passes.
+        low = torch.randint(0, 4096, (blocks,), generator=g, dtype=torch.int32)
+        return (torch.tensor(100.0).view(torch.int32) + low).view(torch.float32)
+    if kind == "last-chunk":
+        # The whole selection is in the last 600 blocks.
+        scores = torch.rand(blocks, generator=g)
+        scores[-600:] += 2 + torch.rand(600, generator=g)
+        return scores
+    if kind == "one-chunk-and-ties":
+        # 300 blocks of the second chunk lead; 4000 blocks around the end
+        # of the first chunk tie for the other 212 places.
+        scores = torch.rand(blocks, generator=g)
+        scores[6000:10000] = 7.0
+        scores[12000:12300] = 9.0 + torch.rand(300, generator=g)
+        return scores
+    # Ties for the last places in every chunk: each chunk's 5 best blocks
+    # lead, and 40 blocks in the middle of each chunk tie below them.
+    scores = torch.rand(blocks, generator=g)
+    for first in range(0, blocks - 4040, 8192):
+        scores[first + 10 : first + 15] = 9.0 + torch.rand(5, generator=g)
+        scores[first + 4000 : first + 4040] = 8.0
+    return scores
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["equal", "distinct", "low-bits", "last-chunk", "one-chunk-and-ties", "chunk-ties"],
+)
+@pytest.mark.parametrize(
+    ("TOPK_PLAN", "blocks"),
+    [
+        (TOPK_PLAN, 16384),
+        (TOPK_PLAN, 65536),
+        (TOPK_PLAN_1M, 16385),
+        (TOPK_PLAN_1M, 131072),
+        (TOPK_PLAN_1M, 260001),
+        (TOPK_PLAN_1M, 262144),
+        (TOPK_PLAN_786K, 140000),
+        (TOPK_PLAN_786K, 196608),
+    ],
+    ids=lambda value: str(value) if isinstance(value, int) else "",
+)
+def test_topk_ties_and_digits(TOPK_PLAN, blocks, kind):
+    """The selection where blocks tie within and across chunks, where one
+    chunk holds all of it, and where the scores differ in any digit."""
+    scores = _topk_scores(kind, blocks)
+    assert _selected(TOPK_PLAN, scores) == _tokenspeeds_blocks(scores)
+
+
+TOPK_PLAN_ROWS = qsa_plan(QWEN4_35B_1M.qsa_dims(), False, 4, 4, "mxfp4", False).only(
+    ("q4",)
+)
+
+
+@gluon.constexpr_function
+def _select_chunks(plan):
+    return plan.plan.dims.select_chunks
+
+
+@gluon.jit
+def _topk_rows_kernel(scratch, step, seq_len, PLAN: gl.constexpr):
+    """Q4 of every row of one request: row ``r`` is ``rows - 1 - r`` tokens
+    short of ``seq_len``."""
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
+    task, active = schedule.stage_task(PLAN, "q4")
+    if active:
+        row, chunk, _ = schedule.row_task(PLAN, task, _select_chunks(PLAN))
+        length = gl.load(seq_len) + row - (schedule.rows(PLAN) - 1)
+        qsa.topk_stage(mb.row(row), chunk, length, "q4")
+
+
+# The rows of a verify differ by a token: two rows end with a full chunk,
+# the next two have one block more (a second chunk); at 131072 blocks the
+# later rows start a 17th chunk.
+@pytest.mark.parametrize("blocks", [8193, 131073])
+def test_topk_rows_select_their_own_blocks(blocks):
+    """Each row of a launch selects from its own blocks and scores."""
+    plan = TOPK_PLAN_ROWS
+    g = torch.Generator().manual_seed(blocks)
+    scores = torch.randint(0, 4000, (4, blocks), generator=g).float() * 0.25
+    lengths = [4 * blocks - 2 + r for r in range(4)]
+    assert [length // 4 for length in lengths] == [blocks - 1] * 2 + [blocks] * 2
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+    words = scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    for r in range(4):
+        start = r * plan.row_pairs + plan.offset("isc")
+        scratch[start : start + blocks] = (launch_tag(STEP, 0) << 32) | words[r].cuda()
+    seq_len = torch.tensor([lengths[-1]], dtype=torch.int32, device="cuda")
+    step = torch.full((1,), STEP, dtype=torch.int32, device="cuda")
+    _topk_rows_kernel[(plan.grid,)](scratch, step, seq_len, plan.key, num_warps=8)
+    torch.cuda.synchronize()
+    for r in range(4):
+        start = r * plan.row_pairs + plan.offset("sel")
+        pairs = scratch[start : start + 512].cpu()
+        assert torch.all((pairs >> 32) == launch_tag(STEP, 0))
+        row_scores = scores[r, : lengths[r] // 4]
+        assert (pairs & 0xFFFFFFFF).tolist() == _tokenspeeds_blocks(row_scores)

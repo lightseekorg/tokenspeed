@@ -1,9 +1,44 @@
-# Qwen3.8-Flash-Next decode monokernels
+# Qwen4-Exp decode monokernels
 
-These kernels run one decoder layer of Qwen3.8-Flash-Next (`qwen4_exp`) as one
-persistent launch, for 1 to 8 token rows. They use the building blocks in
+These kernels run one decoder layer of the Qwen4-Exp architecture
+(`qwen4_exp`: Qwen3.8-Flash-Next, Qwen4-35B-A3B) as one persistent launch,
+for 1 to 8 token rows. They use the building blocks in
 [`../README.md`](../README.md). That file also gives the launch contract and
 the rules for writing a stage.
+
+## Dimensions
+
+A plan carries its layer's dimensions (`Plan.dims`: `dims.DeltaDims` or
+`dims.QsaDims`), and every stage reads them at compile time
+(`schedule.dims(plan)`), so one source serves each checkpoint and each
+geometry compiles its own launches. `weights.delta_dims` / `weights.qsa_dims`
+read them from a layer's tensors (and the router's `top_k`); the task
+counts, mailbox regions and plans follow from them.
+
+| Dimension | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| `hidden` (a stream; 4 streams) | 2560 | 2048 |
+| hyper-connection low rank | 320 | 256 |
+| GDN key / value heads (of 128) | 16 / 48 | 16 / 32 |
+| attention query / KV heads (of 256) | 24 / 2 | 16 / 2 |
+| routed experts / top k | 512 / 10 | 256 / 8 |
+| expert (and shared expert) intermediate | 640 | 512 |
+
+The architecture's fixed dimensions stay constants of the stage modules and
+the packing checks them: 4 streams, 128-wide GDN heads with a 4-tap conv,
+256-wide attention heads with 64 rotary dims, the indexer's 4 heads of 128
+with a top 512 of 4-token blocks, 16 n-gram heads of `hidden / 16` with a
+9-tap PLE state. `Dims.unsupported` (and `gdn.unsupported`,
+`moe_bf16.unsupported`) state the structural preconditions on the others:
+`hidden` a multiple of 256 up to 4096 (MXFP4 K cells, 16-column C1 / M5
+tasks in one round, a stream tile of at most 128 groups); a low rank of
+multiples of 32 up to 512 (16 LDS slots of the up projection); 128, 256 or
+512 experts (the routing's logit lanes, 9-bit expert keys); a top k of at
+most 15 (16 rank lanes); an intermediate of multiples of 128 up to 1024
+(M5's LDS and scale runs); whole value-head groups and at most 256 B1 / Q1
+/ M4 tasks; 2 KV heads with at most 16 query heads each (Q5's tasks, a KV
+head's MFMA rows), and Q6's tasks before C1's. A layer that breaks one packs
+no kernel: the kernel boundary's `prepare_*` returns None.
 
 ## Kernels
 
@@ -19,8 +54,8 @@ the rules for writing a stage.
 
 ### Contract
 
-- The input is the hyper-connection streams, BF16 `[rows, 4 * HIDDEN]`. For
-  the first layer, the input is the embedding, `[rows, HIDDEN]`: one row that
+- The input is the hyper-connection streams, BF16 `[rows, 4 * hidden]`. For
+  the first layer, the input is the embedding, `[rows, hidden]`: one row that
   stands for all four streams. The output is the new streams, with no pending
   residual.
 - `rows` is 1 to `MAX_ROWS` (8). `chain` is 1 for decode and `k + 1` for an
@@ -76,39 +111,41 @@ monokernel classes `Qwen4ExpMonokernelLinearDecoderLayer` and
 ## Stages
 
 ```
-Gated DeltaNet layer:  [p1 p2] a1 a2 | b1 b3             [w1] | c1 | m1 m2 m3 m4 m5
-QSA attention layer:   a1 a2 | q1 q2 q3 q4 q4f q5 q6          | c1 | m1 m2 m3 m4 m5 [f1 f2]
+Gated DeltaNet layer:  [p1 p2] a1 a2 | b1 b3             [w1] | c1 | m1 m2 m3 [m4s] m4 m5
+QSA attention layer:   a1 a2 | q1 q2 q3 q4 q5 q6              | c1 | m1 m2 m3 [m4s] m4 m5 [f1 f2]
 ```
 
 Tasks are for one row. "+ per row" means that the count grows with each row.
 A stage without that note serves every row in each task and reads each weight
-once.
+once. The counts are Qwen3.8-Flash-Next's, then Qwen4-35B-A3B's (the plan
+functions derive them from the dimensions).
 
 | Stage | Module | Tasks | Base | Work |
 |---|---|---|---|---|
-| `p1` | `ple.py` | 200 | 0 | Hashes the token's n-gram ids, gathers the embedding row, and projects the PLE key and value (BF16 `kv_proj`). |
-| `p2` | `ple.py` | 40 per row | 96 | The gate, the Gemma norms, and the dilated depthwise conv of 256 channels of one stream, in two passes. Writes the next conv state. |
-| `a1`, `m1`, `f1` | `hc.py` | 80 + 8 per row | 0, 0 (28 with `w1`), 57 | Mixer reduce: the per-stream Gemma norm and the low-rank down projection of 16 low-rank columns of one stream, for every row; or one row's inject logit of one stream half. |
-| `a2`, `m2`, `f2` | `hc.py` | 80 | 176, 176, 0 | Mixer mix: the up projection of 32 columns of each stream. Publishes the mixed row as BF16 (`m2` also as MXFP4, the experts' input). |
-| `b1` | `gdn.py` | 256 | 0 | 64 rows of `in_proj_qkvzba`. Tasks 0 to 159 also run the causal conv. Tasks 160 to 255 also compute one `in_proj_b` / `in_proj_a` logit each. |
-| `b3` | `gdn.py` | 48 per request | 28 | The gated delta rule of one value head, then the gated RMS norm, for each token of the request in order. Publishes the result as BF16. Past 5 requests, the tasks run in rounds. |
-| `q1` | `qsa.py` | 218 | 28 | 64 rows of `qkv_proj` or `index_qk_proj`. |
-| `q2` | `qsa.py` | 31 per row | 200 | Q and K norm and MRoPE, the KV cache write (rounded once to the cache dtype), the index q heads, and the index key with its block compression. |
+| `p1` | `ple.py` | 200; 160 | 0 | Hashes the token's n-gram ids, gathers the embedding row, and projects the PLE key and value (BF16 `kv_proj`). |
+| `p2` | `ple.py` | 40; 32 per row | 96 | The gate, the Gemma norms, and the dilated depthwise conv of 256 channels of one stream, in two passes. Writes the next conv state. |
+| `a1`, `m1`, `f1` | `hc.py` | 80; 64 + 8 per row | 0, 0 (28 with `w1`), 57 | Mixer reduce: the per-stream Gemma norm and the low-rank down projection of 16 low-rank columns of one stream, for every row; or one row's inject logit of one stream half. |
+| `a2`, `m2`, `f2` | `hc.py` | 80; 64 | 176; 192 (`a2`), 176, 0 | Mixer mix: the up projection of 32 columns of each stream. Publishes the mixed row as BF16 (`m2` also as MXFP4, the experts' input). |
+| `b1` | `gdn.py` | 256; 192 | 0 | 64 rows of `in_proj_qkvzba`. The conv tasks (160; 128) also run the causal conv. The z tasks (96; 64, one per `in_proj_b` / `in_proj_a` logit) also compute one logit each. |
+| `b3` | `gdn.py` | 48; 32 per request | 28; 192 | The gated delta rule of one value head, then the gated RMS norm, for each token of the request in order. Publishes the result as BF16. Past the grid (6; 9 requests), the tasks run in rounds. |
+| `q1` | `qsa.py` | 218; 154 | 28 | 64 rows of `qkv_proj` or `index_qk_proj`. |
+| `q2` | `qsa.py` | 31; 23 per row | 200 | Q and K norm and MRoPE, the KV cache write (rounded once to the cache dtype), the index q heads, and the index key with its block compression. |
 | `q3` | `qsa.py` | 255 per group of up to 4 rows of a request | 0 | Block scores `sum_h relu(q_h . k_b)` of a run of blocks for every row of the group: the rows' 16 index heads are the rows of one MFMA, which reads each compressed-key tile once for them; the next tile loads while the task scores one. Only when there are more complete blocks than `TOPK_BLOCKS`. |
-| `q4` | `qsa.py` | 8 per row | 20 | The top `TOPK_BLOCKS` blocks of one chunk of `SELECT_CHUNK` blocks: four 8-bit radix passes in LDS. |
-| `q4f` | `qsa.py` | 1 per row | 255 | The top blocks of the chunks' candidates, when there is more than one chunk. |
+| `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of the row, one task per chunk of `SELECT_CHUNK` blocks of the longest context (`QsaDims.max_blocks`: 262144 positions; the Qwen4-35B-A3B checkpoint's 1048576): up to four 8-bit radix passes over the chunk's keys in LDS. In a context of more than one chunk, the chunks of a row run each pass together: each publishes its digit counts and takes the digit from the sum of every chunk's counts, then publishes its own selected blocks at their places in the selection. A chunk past the row's blocks does nothing. |
 | `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens (BF16 MFMAs; an FP8 cache's K / V widen to BF16). Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. |
-| `q6` | `qsa.py` | 48 per row, up to 2 rows | 0 | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. Past 2 rows, a task also merges the same dims of the further rows. |
+| `q6` | `qsa.py` | 48; 32 per row, up to 2 rows | 0 | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. Past 2 rows, a task also merges the same dims of the further rows. |
 | `w1` | `warm.py` | 28, past 2 rows | 0 | Reads the next layer's late first-projection weights (`layer.late_weights`) into the memory-side cache. |
-| `c1` | `out_proj.py` | 160 | 96 | The output projection of 16 hidden columns, then the gated residual combine of the 4 streams. |
-| `m3` | `moe.py` | 65 (130 past 2 rows) | 28 | Router logits of 8 experts each, for every row or (past 2 rows) for 2 rows. The last block of experts is the shared expert gate. |
-| `m4` | `moe.py` | 220 (200 + 20 / C past 1 row) | 93 | Routes, then the gate and up projection of 32 intermediate columns of one routed rank, or of `C` (`shared_blocks`) 32-column blocks of the shared expert, read once for every row. Publishes `silu(gate) * up` as MXFP4. |
-| `m5` | `moe.py` | 160 | 96 | Routes, then the down projections of 16 hidden columns of every (row, rank) chain, 16 chains per rank-3 MFMA. Combines each row's chains in rank order into the output streams. Past 4 rows, it runs the rows in passes of 4 (`moe.DOWN_PASS_ROWS`). |
+| `c1` | `out_proj.py` | 160; 128 | 96 (a Qwen4-35B-A3B Gated DeltaNet layer: 64) | The output projection of 16 hidden columns, then the gated residual combine of the 4 streams. |
+| `m3` | `moe.py` | 65; 33 (twice past 2 rows) | 28 | Router logits of 8 experts each, for every row or (past 2 rows) for 2 rows. The last block of experts is the shared expert gate. |
+| `m4s` | `moe.py` | none; 16, for an even row count | 240 | Only when `m4` and `m5` run in parts (`moe.expert_parts`): the gate and up projection of 32 intermediate columns of the shared expert, read once for every row. Publishes `silu(gate) * up` as MXFP4. |
+| `m4` | `moe.py` | 220 (200 + 20 / C past 1 row); 144 (128 + 16 / C), or 256 in parts | 93; 96 | Routes, then the gate and up projection of 32 intermediate columns of one routed rank, or of `C` (`shared_blocks`) 32-column blocks of the shared expert, read once for every row. Publishes `silu(gate) * up` as MXFP4. In parts, each half of the rows has its own routed tasks and `m4s` runs the shared expert. |
+| `m5` | `moe.py` | 160; 128, or 256 in parts | 96 | Routes, then the down projections of 16 hidden columns of every (row, rank) chain, 16 chains per rank-3 MFMA. Combines each row's chains in rank order into the output streams. Past 4 rows, it runs the rows in passes of 4 (`moe.DOWN_PASS_ROWS`). In parts, each half of the rows has its own tasks. |
 
 A layer whose routed experts are BF16 (the MTP draft layer of the MXFP4
-checkpoint) runs `m3` to `m5` from `moe_bf16.py`: `m4` has 440 tasks of 16
-intermediate columns of one rank, and publishes `bf16(silu(gate) * up)` as
-BF16. `m5` is as above, with BF16 MFMAs.
+checkpoint) runs `m3` to `m5` from `moe_bf16.py`: `m4` has a task (440;
+288, in rounds past the grid) of 16 intermediate columns of each rank, and
+publishes `bf16(silu(gate) * up)` as BF16. `m5` is as above, with BF16
+MFMAs.
 
 Each module's docstring gives the exact math, the rounding points, and the
 mailbox regions. The plan functions `delta_plan` and `qsa_plan` in `layer.py`
@@ -124,9 +161,18 @@ timeline:
 - `q1` starts at CTA 28, on CTAs without a mixer task at one row. Its
   weights stream from the start of the launch.
 - `b1` starts at CTA 0. Its z tasks, which also compute the `in_proj_b` /
-  `in_proj_a` logits and are the slowest, run in slots 80 to 175
-  (`Z_FIRST`), on the CTAs before A2's (base 176). So they start at the
+  `in_proj_a` logits and are the slowest, run in slots from 80
+  (`Z_FIRST`: 80 to 175; 80 to 143), on the CTAs before A2's. So they start at the
   launch or after A1, not after A2.
+- `a2` takes the grid's last CTAs (176 to 255; 192 to 255). The first
+  projection fills the grid from the low CTAs, so as few of its tasks as
+  the geometry allows wait for A2 before they start their loads: none of
+  Qwen4-35B-A3B's (with `a2` at 176, its 16 `b1` tasks there ended 3 us
+  after the others at 4 rows).
+- Where `b1` leaves CTAs free (Qwen4-35B-A3B: 192 to 255), `b3` starts
+  there and `c1` on the CTAs before them (64). Past 2 rows `b3` does not
+  share B1's loads, and after a B1 task its state loads started 4 to 8 us
+  later. With `a2`: 2 us at 4 rows.
 - The CTAs without a mixer task wait for `HEAD_SLEEP` units at the start.
   Without this wait, their weight streams compete with the mixer's.
 - `m1` uses the CTAs of `a1`. The `a1` tasks end long before the MLP half
@@ -138,7 +184,8 @@ timeline:
   cache: about 3 us less per warmed layer at 4 rows. At 1 or 2 rows, `m1`
   at CTA 28 costs about as much as the warm saves. A QSA layer has no CTAs
   that are idle long enough: its warm tasks slowed it more than they
-  saved.
+  saved. Qwen4-35B-A3B has no first-projection task on A2's CTAs
+  (`layer.late_weights` is None), so its warm tasks read nothing.
 - A CTA that runs two stages issues the loads of the second stage early,
   through one helper:
   - `projection_recurrence_stage` (`b1` and `b3`) issues the recurrent state
@@ -147,6 +194,27 @@ timeline:
     weights during the last M4 GEMV, and the other groups right after M4.
 
   These early loads gave the largest wins of the tuning.
+- The shared expert's `m4` tasks follow the routed ones and end about 2 us
+  after them, so they take CTAs without an `m5` task: an `m5` task behind
+  one ended last. At base 93 they do when the routed tasks outnumber
+  `m5`'s (Qwen3.8-Flash-Next). Qwen4-35B-A3B has as many of each, so its
+  `m4` starts at `m5`'s base (96): 2 to 3 us at 4 rows.
+- `m4` and `m5` serve an even row count in two parts when both their
+  routed and column tasks fit the grid twice (`moe.expert_parts`:
+  Qwen4-35B-A3B). A task's time grows with its rows, and the routed `m4`
+  tasks and `m5`'s each take half the grid: with 8 rows on 128 CTAs, `m5`
+  ran two 4-row passes one after the other (22 us) while the other CTAs
+  were idle. In parts, task `t` of each stage serves rows
+  `(t // tasks) * rows / 2 ..` through a mailbox of those rows, so the
+  stages' code is that of a launch of half the rows. The shared expert then
+  has its own stage (`m4s`, a block per task): it needs no routing, loads
+  its weights before its input poll, and ends before the routing does, so
+  its CTAs start their routed task on time. A Gated DeltaNet verify: 85.9
+  to 76.6 us at 8 rows, 59.8 to 57.2 us at 4 rows, 51.0 to 49.8 us at 2
+  rows. `m4` itself gains nothing: its 256 tasks of 4 rows take as long as
+  128 tasks of 8 rows (about 22 us for 64 MB), so the experts' weight
+  stream is bound by the memory system, not by a CU's rate. Only splitting
+  `m5` (128 CTAs polling for `m4` while it ran) slowed `m4` by 7 us.
 - `q1` and `q5` do not share such a helper. Next to the 320 KiB of BF16
   weights of a `q1` task, the K / V gather spilled, and the QSA layer was
   1 to 10 us slower (1 to 4 rows).
@@ -160,11 +228,33 @@ timeline:
   Q1 tasks end early and which have no `q2` task: their K / V gathers
   issue right after Q1. The QSA layer at 4 rows was 2 to 6 us faster (300
   to 1500 tokens), the catch-up step 5 us.
-- `q4f` has its own CTA (255). On a shared CTA, it was about 20 us late at
-  128K tokens.
+- The longest context sizes the selection (`QsaDims.blocks_of` of the
+  rotary cache's positions, which the runtime passes as
+  `index_max_positions`): the score region holds every block, `q3` stages
+  the pages of a 255th of them, and `q4` has a task per chunk. No task
+  reads another chunk's keys: a chunk reads the other chunks' digit counts
+  of a radix pass (256 bins as 128 words a chunk), so a pass costs one
+  mailbox round trip whatever the context, and real scores end after three
+  passes, sometimes four. Levels of candidates (a chunk's top blocks, then
+  a selection from 8 chunks' candidates, and a third level past 8 chunks)
+  took about 12 us each: a poll of 4096 keys and ids, a radix select and a
+  compaction per level. At 1040000 tokens the selection ends 20 us after
+  the last score instead of 35 us. `q4`'s tasks wait on each other, so the
+  stage is one round (one task a CTA) at 8 rows, which bounds the contexts
+  at 32 chunks (1048576 tokens); `prepare_*` refuses longer ones.
 - `f1` and `f2` run on CTAs that are idle after the MoE.
 
 ## Rows and verify
+
+A launch serves at most 8 rows (`layer.MAX_ROWS`): the routing takes one
+wave per row, a GEMV's rows are its 16 MFMA rows, and `q2` runs in one
+round of the grid. Past 8 rows the per-row work of the MoE dominates: a
+routed `m4` task streams one expert per row and `m5` runs passes of 4 rows,
+while the regular path's grouped experts read each selected expert once.
+Measured at Qwen4-35B-A3B (2048 tokens, cold): a GDN verify takes 65, 91 and
+135 us at 4, 8 and 12 rows (12 rows with the routing in groups of 8 rows),
+against about 110 to 150 us for the regular path's layer at 4 to 32 rows:
+the crossover is near 12 rows.
 
 - The weight stages (`p1`, the mixer mix stages, `b1`, `q1`, `c1`, `m3` to
   `m5`) keep the rows as the leading tensor dimension. Past 2 rows, `m3`
@@ -177,7 +267,9 @@ timeline:
 - Past 4 rows, `m5` runs the rows in passes of 4 rows (`moe.DOWN_PASS_ROWS`).
   A pass has the chains, the LDS and the registers of a 4-row launch: 8 rows
   in one pass would need about 200 KiB of LDS for the intermediates and the
-  scale runs alone. A pass reads its rows' routes from LDS and its
+  scale runs alone. At Qwen4-35B-A3B's 4 k-iterations and 2 scale cells one
+  8-row pass fits the LDS, but it measured slower (a GDN verify of 8 rows
+  took 98 instead of 91 us, a QSA one 122 instead of 113 us). A pass reads its rows' routes from LDS and its
   rows' regions through a mailbox of a 4-row plan (`moe.pass_mailbox`). A
   row's chains and epilogue do not depend on the other rows of its pass, so
   the passes give the bits of one launch.
@@ -269,8 +361,9 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
 - The BF16 projections (the mixers, `in_proj_qkvzba`, `qkv_proj`,
   `index_qk_proj`, the output projections, and PLE `kv_proj`) are copied once into the
   GEMV's tile order (`bf16_tiles`): a wave loads 1 KiB of contiguous weights
-  per instruction. The copies add about 6.7 GB per GPU. The regular path
-  keeps its row-major weights for prefill.
+  per instruction. The copies add about 6.7 GB per GPU for
+  Qwen3.8-Flash-Next and 3.3 GB for Qwen4-35B-A3B. The regular path keeps
+  its row-major weights for prefill.
 - A per-channel FP8 projection (E4M3 rows, an FP32 scale each) is copied
   into the same value order (512 bytes a load) with its scales. `b1`, `q1`
   and `c1` widen its values to BF16 exactly before the MFMA and scale each
@@ -279,8 +372,9 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
 - The shared expert's MXFP4 projections in TokenSpeed's MFMA linear layout
   are already in N16 tile order. `pack_moe` uses them in place and builds
   only their `"n32"` scale cells.
-- The routed MXFP4 experts are TokenSpeed's N16 MoE banks, read in place
-  with their `"n32"` scales. BF16 experts (`pack_moe_bf16`) are read in
+- The routed MXFP4 experts are TokenSpeed's N16 MoE banks (of the W4A4
+  kernels, with the top-k before them or folded in), read in place with
+  their `"n32"` scales. BF16 experts (`pack_moe_bf16`) are read in
   place, row-major.
 - The shared expert's gate and up blocks alternate like the banks' blocks
   (`alternate_gate_up`). Thus every M4 rank reads its weights the same way.
@@ -291,7 +385,7 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
 | File | Contents |
 |---|---|
 | `layer.py` | The plans, the two layer kernels, and their launchers. |
-| `dims.py` | The dimensions that several modules use. |
+| `dims.py` | The layers' dimensions (`Plan.dims`) and their preconditions. |
 | `hc.py` | The hyper-connection mixer stages. |
 | `ple.py` | The PLE stages. |
 | `gdn.py` | The Gated DeltaNet stages. |
@@ -315,11 +409,15 @@ Tests are in `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/`:
 | `test_qwen4_exp_layer_gfx950.py` | Both layers (with PLE and the final mixer), the one-row input, rows against one-row launches, verify against decode steps, and draft steps against decode steps. |
 
 Each stage test runs a slice of the real plan (`Plan.only`) and compares it
-with a torch reference of TokenSpeed's math.
+with a torch reference of TokenSpeed's math. The tests run both geometries
+(`qwen4_exp_reference.GEOMETRIES`); the layer test also checks that
+`prepare_*` refuses dimensions that break a precondition, and that a layer
+compiles once per plan across per-step values.
 
 ## Benchmark
 
 `tokenspeed-kernel/benchmarks/amd/gfx950/qwen4_exp/monokernel/layer_bench.py`
-times one layer launch on one GPU (random weights of the real shapes, the
-caches of requests at given context lengths, decode, verify or MTP draft
-rows, cold or warm caches) and prints the stage timeline with `--trace`.
+times one layer launch on one GPU (random weights of the real shapes of
+`--geometry`, the caches of requests at given context lengths, decode,
+verify or MTP draft rows, cold or warm caches) and prints the stage timeline
+with `--trace`.
