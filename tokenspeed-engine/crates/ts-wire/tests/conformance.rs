@@ -466,6 +466,8 @@ fn output_slim() {
         kv_used_pages: 1500,
         num_resident_tokens: Some(5_000_000_000),
         num_waiting_uncached_tokens: Some(3_000_000_000),
+        estimated_running_prefill_tokens: Some(32_768.5),
+        estimated_prefill_token_rate: Some(8_192.25),
         ..no_tail()
     };
     let frames = fixture("output_slim");
@@ -537,6 +539,8 @@ fn no_tail() -> BatchTokenIDOutSlim {
         reasoning_tokens: vec![],
         num_resident_tokens: None,
         num_waiting_uncached_tokens: None,
+        estimated_running_prefill_tokens: None,
+        estimated_prefill_token_rate: None,
         request_timing: vec![],
         engine_index: 0,
         num_running: 0,
@@ -850,10 +854,14 @@ fn shared_prefix_publication_nonce_rank_and_namespace_cross_python_wire() {
 #[test]
 fn output_without_request_timing_preserves_the_existing_load_tail() {
     let frames = fixture("output_slim");
-    let expected: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
+    let mut expected: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
     let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
         panic!("output messages must be arrays");
     };
+    assert_eq!(fields.pop(), Some(Value::Float(8_192.25)));
+    assert_eq!(fields.pop(), Some(Value::Float(32_768.5)));
+    expected.estimated_running_prefill_tokens = None;
+    expected.estimated_prefill_token_rate = None;
     assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.last(), Some(&Value::from(3_000_000_000_i64)));

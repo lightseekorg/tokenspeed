@@ -141,6 +141,17 @@ set to the gateway only while every report is less than three seconds old.
 The gateway converts these allocator counts to capacity ratios; it must not
 interpret an LCM block as a fixed-size token page.
 
+Prefill load may additionally report estimated running token-work and its
+decay rate. A bounded rank-local fit learns from completed, uncontended
+forwards using their token counts, query/context work and elapsed time. It
+does not sample CUDA or allocate device storage. Queued forwards do not enter
+the timing fit because their dispatch-to-completion interval includes earlier
+work. Running-work projections are immutable between scheduling events; the
+transport samples their clock when encoding a report, so elapsed time alone
+does not cause extra reports. An uncalibrated estimate is absent; an idle
+prefill rank reports zero. Waiting uncached tokens retain their exact,
+separate meaning. Frontends age the running estimate from the sample time.
+
 For EPD encode-mode metric ownership and units, see
 [EPD encode metrics](encoder-metrics.md).
 
