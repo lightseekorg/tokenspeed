@@ -1222,7 +1222,9 @@ export const recipes: Recipe[] = [
           "--moe-backend flashinfer_trtllm",
           "--kv-cache-dtype nvfp4",
           "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
+          "--speculative-num-steps 3",
+          "--reasoning-parser qwen3_thinking",
+          "--tool-call-parser qwen_coder"
         ],
         verify: readiness
       },
@@ -1240,7 +1242,9 @@ export const recipes: Recipe[] = [
           "--moe-backend flashinfer_cutlass",
           "--kv-cache-dtype nvfp4",
           "--speculative-algorithm MTP",
-          "--speculative-num-steps 3"
+          "--speculative-num-steps 3",
+          "--reasoning-parser qwen3_thinking",
+          "--tool-call-parser qwen_coder"
         ],
         verify: readiness
       },
@@ -1264,7 +1268,9 @@ export const recipes: Recipe[] = [
           "--speculative-eagle-topk 1",
           "--speculative-num-draft-tokens 4",
           "--speculative-draft-lm-head-quantization fp8_weight_only",
-          "--speculative-draft-moe-quantization mxfp4"
+          "--speculative-draft-moe-quantization mxfp4",
+          "--reasoning-parser qwen3_thinking",
+          "--tool-call-parser qwen_coder"
         ],
         verify: readiness,
         notes: [
