@@ -276,6 +276,36 @@ def test_decode_rows_take_their_slots_lengths_and_cache_starts(buffers):
     assert ib.positions_buf.tolist() == starts + [0] * (MAX_TOKENS - 3)
 
 
+def test_lone_decode_request_takes_its_slot(buffers):
+    """A one-request decode round's slot lands over whatever the buffer held
+    (on AMD its prep launch writes the slot instead of an upload)."""
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    _submit(scheduler, "a", [300, 301, 302, 303])
+    _fill(ib, runtime, scheduler.next_execution_plan().forward[0])
+    op = scheduler.next_execution_plan().forward[0]
+    assert op.num_extends() == 0 and len(op.request_ids) == 1
+    (slot,) = op.request_pool_indices
+    runtime.valid_cache_lengths[slot] = 17
+    for buf in (
+        ib.req_pool_indices_buf,
+        ib.state_write_req_pool_indices_buf,
+        ib.input_lengths_buf,
+        ib.seq_lens_buf,
+        ib.positions_buf,
+    ):
+        buf.fill_(-7)
+    assert _fill(ib, runtime, op) == 1
+
+    assert ib.req_pool_indices_buf.tolist() == [slot] + [0] * (MAX_BS - 1)
+    assert ib.state_write_req_pool_indices_buf.tolist() == [slot] + [PAD_POOL] * (
+        MAX_BS - 1
+    )
+    assert ib.input_lengths_buf.tolist() == [1] + [0] * (MAX_TOKENS - 1)
+    assert ib.seq_lens_buf.tolist() == [18] + [1] * (MAX_BS - 1)
+    assert ib.positions_buf.tolist() == [17] + [0] * (MAX_TOKENS - 1)
+
+
 def test_runtime_update_clamps_output_tokens_where_asked(buffers):
     """The cache-length update clamps the round's output tokens into the
     vocabulary when asked and says so; otherwise it leaves them alone."""

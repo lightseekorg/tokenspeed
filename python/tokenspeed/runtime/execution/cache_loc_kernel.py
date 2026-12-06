@@ -128,10 +128,10 @@ def compute_out_cache_loc_kernel(
         tl.store(output_ptrs, cache_locs, mask=mask)
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["max_pages", "slot"])
 def fused_decode_input_prep_kernel(
     # Inputs
-    req_pool_indices_ptr,  # [batch_size]
+    req_pool_indices_ptr,  # [batch_size]; written instead when WRITE_SLOT
     valid_cache_lengths_ptr,  # [req_pool_size+1]
     # Outputs
     positions_ptr,  # [batch_size * uniform_input_length]
@@ -140,8 +140,10 @@ def fused_decode_input_prep_kernel(
     input_lengths_out_ptr,  # [batch_size] when WRITE_ROWS
     # Scalars
     uniform_input_length,
+    slot,  # the one request's slot when WRITE_SLOT
     BLOCK_SIZE: tl.constexpr,
     WRITE_ROWS: tl.constexpr,
+    WRITE_SLOT: tl.constexpr,
 ):
     """One launch fuses the decode-uniform path's small prep kernels.
 
@@ -150,7 +152,8 @@ def fused_decode_input_prep_kernel(
       compute_position_triton (decode branch)
       torch.add(input_lengths, valid_cache_lengths, out=seq_lens)
     and, with WRITE_ROWS, the uploads of the state-write slots (the request
-    slots) and of the uniform input lengths.
+    slots) and of the uniform input lengths; with WRITE_SLOT, a one-request
+    batch's upload of its slot.
 
     Each program handles one request. We do one GMEM read of
     `valid_cache_lengths[pool_idx]` (runtime state is pool-indexed) and reuse
@@ -159,7 +162,11 @@ def fused_decode_input_prep_kernel(
     (CacheGroupRouter / write_locations).
     """
     req_idx = tl.program_id(0)
-    pool_idx = tl.load(req_pool_indices_ptr + req_idx)
+    if WRITE_SLOT:
+        pool_idx = slot
+        tl.store(req_pool_indices_ptr + req_idx, pool_idx)
+    else:
+        pool_idx = tl.load(req_pool_indices_ptr + req_idx)
     if WRITE_ROWS:
         tl.store(state_write_out_ptr + req_idx, pool_idx)
         tl.store(input_lengths_out_ptr + req_idx, uniform_input_length)
@@ -191,6 +198,7 @@ def fused_decode_input_prep(
     *,
     state_write_out: torch.Tensor | None = None,
     input_lengths_out: torch.Tensor | None = None,
+    slot: int | None = None,
 ) -> None:
     """Decode-only fast path: one Triton launch writes positions and
     seq_lens, reading `valid_cache_lengths[pool_idx]` directly so the
@@ -198,11 +206,15 @@ def fused_decode_input_prep(
 
     With ``state_write_out`` and ``input_lengths_out`` (both or neither) the
     launch also copies the request slots into the first and writes
-    ``uniform_input_length`` into the second, ``[batch_size]`` each.
+    ``uniform_input_length`` into the second, ``[batch_size]`` each. With
+    ``slot`` (a one-request batch) it writes the slot into
+    ``req_pool_indices`` rather than reading it from there.
     """
     if (state_write_out is None) != (input_lengths_out is None):
         raise ValueError("state_write_out and input_lengths_out go together")
     batch_size = req_pool_indices.shape[0]
+    if slot is not None and batch_size != 1:
+        raise ValueError("slot is a one-request batch's slot")
     BLOCK_SIZE = 128
     grid = (batch_size,)
     write_rows = state_write_out is not None
@@ -214,8 +226,10 @@ def fused_decode_input_prep(
         state_write_out if write_rows else req_pool_indices,
         input_lengths_out if write_rows else seq_lens_out_ptr,
         uniform_input_length,
+        0 if slot is None else slot,
         BLOCK_SIZE=BLOCK_SIZE,
         WRITE_ROWS=write_rows,
+        WRITE_SLOT=slot is not None,
     )
 
 

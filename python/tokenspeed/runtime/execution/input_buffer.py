@@ -430,7 +430,8 @@ class InputBuffers:
         input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
         # On AMD a uniform decode round's prep launch below writes the
         # state-write slots and the input lengths, which would otherwise take
-        # an upload each; the request-token history reads the lengths first.
+        # an upload each, and a lone request's slot as well; the
+        # request-token history reads the lengths first.
         decode_rows_in_prep = (
             num_extends == 0
             and batch_size > 0
@@ -439,10 +440,12 @@ class InputBuffers:
             and not runtime_states.has_request_token_history
             and all(n == input_lengths[0] for n in input_lengths)
         )
-        self.req_pool_indices_buf[:batch_size].copy_(
-            req_pool_indices_cpu,
-            non_blocking=True,
-        )
+        slot_in_prep = decode_rows_in_prep and batch_size == 1
+        if not slot_in_prep:
+            self.req_pool_indices_buf[:batch_size].copy_(
+                req_pool_indices_cpu,
+                non_blocking=True,
+            )
         if not decode_rows_in_prep:
             self.state_write_req_pool_indices_buf[:batch_size].copy_(
                 req_pool_indices_cpu,
@@ -520,6 +523,8 @@ class InputBuffers:
                     state_write_out=self.state_write_req_pool_indices_buf[:batch_size],
                     input_lengths_out=input_lengths_device,
                 )
+            if slot_in_prep:
+                rows["slot"] = int(req_pool_indices[0])
             fused_decode_input_prep(
                 positions_ptr=self.positions_buf[:total_tokens],
                 seq_lens_out_ptr=self.seq_lens_buf[:batch_size],
