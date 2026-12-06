@@ -149,6 +149,48 @@ def test_int64_write_slots_across_kernel_page_boundary(device):
     assert stacks.padded_extend_span(FULL, 3).tolist() == expected + [0]
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])
+def test_strided_write_slots_preserve_tail_and_storage_gaps(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if device == "npu" and not pytest.importorskip("torch_npu").npu.is_available():
+        pytest.skip("requires Ascend NPU")
+    pages = [[2**28, 2**27, 3], [-1, 7, 2**29]]
+    # Every group shares the underlying table. Odd columns and the extra final
+    # column are outside the view; neither logical table dimension is its stride.
+    tables = torch.full((2, 7), -99, dtype=torch.int32, device=device)
+    tables[:, :6:2] = torch.tensor(pages, dtype=torch.int32, device=device)
+    tables = tables[:, :6:2].expand(2, -1, -1)
+    sizes = torch.tensor([4, -1, 16, -1], dtype=torch.int32, device=device)[::2]
+    starts = torch.tensor([3, -1, 7, -1], dtype=torch.int32, device=device)[::2]
+    ends = torch.tensor([6, -1, 10, -1], dtype=torch.int32, device=device)[::2]
+    lengths = torch.tensor([3, -1, 2, -1], dtype=torch.int32, device=device)[::2]
+    backing = torch.full((2, 16), -5, dtype=torch.int64, device=device)
+    out = backing[:, ::2]
+
+    def check(widths):
+        n = sum(widths)
+        for group, size in enumerate((4, 16)):
+            expected = []
+            for row, width in enumerate(widths):
+                for pos in range((3, 7)[row], (3, 7)[row] + width):
+                    page = pages[row][pos // size]
+                    expected.append(page * size + pos % size if page > 0 else 0)
+            assert out[group].tolist() == expected + [-5] * (out.shape[1] - n)
+        assert bool((backing[:, 1::2] == -5).all())
+
+    decode_write_locations(tables, sizes, ends, out, 2, 3)
+    check([3, 3])
+    backing.fill_(-5)
+    window_write_locations(tables, sizes, starts, out, 2, 3)
+    check([3, 3])
+    backing.fill_(-5)
+    extend_write_locations(tables, sizes, starts, lengths, 5, out)
+    check([3, 2])
+    with pytest.raises(RuntimeError, match="need 5"):
+        extend_write_locations(tables, sizes, starts, lengths, 5, out[:, :4])
+
+
 class _StubLeaf(PagedAttentionBackend):
     """Buffer-only leaf (no kernels) for the router re-anchor test."""
 

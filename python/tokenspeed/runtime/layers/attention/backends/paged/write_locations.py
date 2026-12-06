@@ -57,8 +57,12 @@ def _decode_locs_kernel(
     out_ptr,  # [G, cap] int64
     stride_g,
     stride_b,
+    stride_page,
+    stride_page_size,
+    stride_seq,
     max_num_pages,
     out_stride_g,
+    out_stride_tok,
     num_tokens,  # bs * tokens_per_req
     tokens_per_req,
     seq_len_offset,  # added to every loaded length
@@ -70,18 +74,20 @@ def _decode_locs_kernel(
     mask = tok < num_tokens
     req = tok // tokens_per_req
     step = tok % tokens_per_req
-    seq_len = tl.load(seq_lens_ptr + req, mask=mask, other=1).to(tl.int64)
+    seq_len = tl.load(seq_lens_ptr + req * stride_seq, mask=mask, other=1).to(tl.int64)
     pos = tl.maximum(seq_len + seq_len_offset - tokens_per_req + step, 0)
-    page_size = tl.load(page_sizes_ptr + g).to(tl.int64)
+    page_size = tl.load(page_sizes_ptr + g * stride_page_size).to(tl.int64)
     page_idx = pos // page_size
     overflow = page_idx >= max_num_pages
     page_idx = tl.minimum(page_idx, max_num_pages - 1)
     page = tl.load(
-        tables_ptr + g * stride_g + req * stride_b + page_idx, mask=mask, other=0
+        tables_ptr + g * stride_g + req * stride_b + page_idx * stride_page,
+        mask=mask,
+        other=0,
     ).to(tl.int64)
     loc = page * page_size + pos % page_size
     loc = tl.where(overflow | (page <= 0), 0, loc)
-    tl.store(out_ptr + g * out_stride_g + tok, loc, mask=mask)
+    tl.store(out_ptr + g * out_stride_g + tok * out_stride_tok, loc, mask=mask)
 
 
 @triton.jit(do_not_specialize=["max_num_pages", "out_stride_g"])
@@ -90,20 +96,25 @@ def _extend_locs_kernel(
     page_sizes_ptr,  # [G] int32
     prefix_lens_ptr,  # [bs] int32
     extend_lens_ptr,  # [bs] int32
-    cu_extend_lens_ptr,  # [bs + 1] int32
+    cu_extend_lens_ptr,  # [bs + 1] int64
     out_ptr,  # [G, total] int64
     stride_g,
     stride_b,
+    stride_page,
+    stride_page_size,
+    stride_prefix,
+    stride_extend,
     max_num_pages,
     out_stride_g,
+    out_stride_tok,
     BLOCK: tl.constexpr,
 ):
     g = tl.program_id(0).to(tl.int64)
     req = tl.program_id(1).to(tl.int64)
-    prefix = tl.load(prefix_lens_ptr + req).to(tl.int64)
-    num_new = tl.load(extend_lens_ptr + req)
+    prefix = tl.load(prefix_lens_ptr + req * stride_prefix).to(tl.int64)
+    num_new = tl.load(extend_lens_ptr + req * stride_extend)
     out_base = tl.load(cu_extend_lens_ptr + req).to(tl.int64)
-    page_size = tl.load(page_sizes_ptr + g).to(tl.int64)
+    page_size = tl.load(page_sizes_ptr + g * stride_page_size).to(tl.int64)
     for block_start in range(0, num_new, BLOCK):
         offs = block_start + tl.arange(0, BLOCK)
         mask = offs < num_new
@@ -112,13 +123,17 @@ def _extend_locs_kernel(
         overflow = page_idx >= max_num_pages
         page_idx = tl.minimum(page_idx, max_num_pages - 1)
         page = tl.load(
-            tables_ptr + g * stride_g + req * stride_b + page_idx,
+            tables_ptr + g * stride_g + req * stride_b + page_idx * stride_page,
             mask=mask,
             other=0,
         ).to(tl.int64)
         loc = page * page_size + pos % page_size
         loc = tl.where(overflow | (page <= 0), 0, loc)
-        tl.store(out_ptr + g * out_stride_g + out_base + offs, loc, mask=mask)
+        tl.store(
+            out_ptr + g * out_stride_g + (out_base + offs) * out_stride_tok,
+            loc,
+            mask=mask,
+        )
 
 
 @triton.jit(do_not_specialize=["stride_g", "stride_b", "max_num_pages", "out_stride_g"])
@@ -320,8 +335,12 @@ def _write_locations(
             out,
             tables.stride(0),
             tables.stride(1),
+            tables.stride(2),
+            page_sizes.stride(0),
+            seq_lens.stride(0),
             tables.shape[2],
             out.stride(0),
+            out.stride(1),
             num_tokens,
             n,
             seq_len_offset,
@@ -357,8 +376,8 @@ def extend_write_locations(
         extend_seq_lens: ``[bs]`` int32 new tokens per request.
         total_tokens: ``sum(extend_seq_lens)`` from the host mirror — no
             device sync here.
-        out: ``[G, total_tokens]`` int64 rows to fill; a view of the router's
-            persistent buffer, so a captured graph can record its address.
+        out: ``[G, capacity >= total_tokens]`` int64 persistent buffer. Only
+            the first ``total_tokens`` slots of each row are written.
 
     Returns:
         ``out``. The optional ``page_sizes_cpu`` host tuple replaces only
@@ -369,7 +388,12 @@ def extend_write_locations(
         raise ValueError("write locations require an int64 destination")
     if total_tokens == 0 or tables.shape[0] == 0 or bs == 0:
         return out
-    cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
+    if out.shape[1] < total_tokens:
+        raise RuntimeError(
+            f"extend write-location buffer holds {out.shape[1]} slots per group, "
+            f"need {total_tokens}"
+        )
+    cu_extend = torch.zeros(bs + 1, dtype=torch.int64, device=tables.device)
     torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
     if tables.is_cuda:
         _extend_locs_kernel[(tables.shape[0], bs)](
@@ -381,8 +405,13 @@ def extend_write_locations(
             out,
             tables.stride(0),
             tables.stride(1),
+            tables.stride(2),
+            page_sizes.stride(0),
+            extend_prefix_lens.stride(0),
+            extend_seq_lens.stride(0),
             tables.shape[2],
             out.stride(0),
+            out.stride(1),
             BLOCK=128,
         )
         return out
@@ -413,11 +442,11 @@ def extend_write_locations(
     _validate_cpu_page_sizes(page_sizes_cpu, tables.shape[0])
     lens = extend_seq_lens.to(torch.int64)
     req = torch.arange(bs, device=tables.device).repeat_interleave(lens)
-    starts = cu_extend[:-1].to(torch.int64).repeat_interleave(lens)
+    starts = cu_extend[:-1].repeat_interleave(lens)
     pos = extend_prefix_lens.to(torch.int64)[req] + (
         torch.arange(total_tokens, device=tables.device) - starts
     )
     for g in range(tables.shape[0]):
         page_size = int(page_sizes[g]) if page_sizes_cpu is None else page_sizes_cpu[g]
-        out[g] = _gather_slots(tables[g], req, pos, page_size)
+        out[g, :total_tokens] = _gather_slots(tables[g], req, pos, page_size)
     return out
