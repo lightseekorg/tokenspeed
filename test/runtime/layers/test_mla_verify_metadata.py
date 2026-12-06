@@ -282,6 +282,7 @@ def test_the_metadata_fold_rows_are_every_spec_th_expanded_row() -> None:
     backend._block_seq_lens_buf = None
     backend.page_table_buf = torch.zeros(bs * spec, pages, dtype=torch.int32)
     backend.seq_lens_buf = torch.zeros(bs * spec, dtype=torch.int32)
+    backend._init_block_row_buffers()
 
     page_table = torch.arange(bs * pages, dtype=torch.int32).view(bs, pages)
     seq_lens = torch.tensor([64, 128], dtype=torch.int32)
@@ -464,6 +465,7 @@ def test_the_cutedsl_metadata_carries_the_rows_the_block_expanded_from() -> None
     backend._decode_split_kvs_buf = None
     backend.page_table_buf = torch.zeros(bs * spec, pages, dtype=torch.int32)
     backend.seq_lens_buf = torch.zeros(bs * spec, dtype=torch.int32)
+    backend._init_block_row_buffers()
 
     page_table = torch.arange(bs * pages, dtype=torch.int32).view(bs, pages)
     seq_lens = torch.tensor([64, 128], dtype=torch.int32)
