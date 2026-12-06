@@ -401,7 +401,7 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         """Check a leaf-specific read index limit for the group bound by its router."""
 
     def decode_buffer_targets(
-        self, bs: int
+        self, bs: int, *, replay: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The ``(seq_lens, page_table)`` buffer views a decode refresh copies into.
 
@@ -413,7 +413,11 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
 
         Args:
             bs: Requests to prepare (the padded graph batch under replay).
+            replay: The refresh is a live graph replay (``for_graph_replay``
+                with live requests). A leaf whose replay refresh is only the
+                table copy may return a seq_lens view nothing reads then.
         """
+        del bs, replay
         return None
 
     @property

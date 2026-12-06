@@ -778,7 +778,7 @@ class TestCacheGroupRouterTest:
 
     def test_refresh_fills_copy_only_leaves_in_one_batched_copy(self):
         class _CopyOnlyLeaf(_StubLeaf):
-            def decode_buffer_targets(self, bs):
+            def decode_buffer_targets(self, bs, *, replay=False):
                 return self.seq_lens_buf[:bs], self.page_table_buf[:bs]
 
             def publish_decode_metadata(self, bs, seq_lens, *, num_extends):
