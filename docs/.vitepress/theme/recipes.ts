@@ -1467,7 +1467,7 @@ export const recipes: Recipe[] = [
   },
   {
     id: "muse-spark-open",
-    family: "Other",
+    family: "Muse Spark",
     name: "Muse Spark Open",
     page: "muse-spark-open",
     variants: [
@@ -1569,7 +1569,7 @@ export const recipes: Recipe[] = [
   },
   {
     id: "nemotron-3-super",
-    family: "Other",
+    family: "Nemotron",
     name: "Nemotron-3 Super",
     page: "nemotron-3-super",
     variants: [
@@ -1610,7 +1610,7 @@ export const recipes: Recipe[] = [
   },
   {
     id: "beam",
-    family: "Other",
+    family: "Beam",
     name: "Beam",
     page: "beam",
     variants: [
