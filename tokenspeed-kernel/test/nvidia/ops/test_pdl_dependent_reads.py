@@ -317,6 +317,7 @@ def _case_stage_mxfp4_mega_moe_inputs():
 
 
 def _dsv41_cos_sin_cache(rotary_dim: int = 64) -> torch.Tensor:
+    """Return a synthetic RoPE cosine/sine table for DSV4.1 race cases."""
     angles = torch.arange(4096, device=DEVICE)[:, None].float() * torch.exp(
         -torch.arange(rotary_dim // 2, device=DEVICE).float() / 4
     )

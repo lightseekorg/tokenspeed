@@ -76,9 +76,9 @@ def _clean_logits_block_max(
     PAGE: tl.constexpr,
     PAGED: tl.constexpr,
     BLOCKS: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
@@ -104,7 +104,7 @@ def _clean_logits_block_max(
     tl.store(S + row * STRIDE + block, maxima, block < STRIDE)
     if tile == 0:
         tl.store(E + row, tl.cdiv(end, 8))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -163,7 +163,7 @@ def clean_logits_and_block_max(
             page_size,
             table is not None,
             128,
-            enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )

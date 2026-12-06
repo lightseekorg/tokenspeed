@@ -139,9 +139,9 @@ def _pack_kernel(
     SCALE_BYTES: tl.constexpr,
     FORMAT: tl.constexpr,
     SCATTER: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     # The row reads a caller-sized input, so its offset is 64-bit like the
     # gather's output offset; the cache side is already 64-bit through slot.
@@ -233,7 +233,7 @@ def _pack_kernel(
                 base + _planar_offset(scale_byte_offset + s, CR, CB, ROW_BYTES),
                 tl.where(s < QUANTIZED // GROUP, scale_byte, 0),
             )
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -431,7 +431,7 @@ def _pack(rows, cache, slots, cache_format):
             SCALE_BYTES=_scale_bytes(cache_format),
             FORMAT=cache_format,
             SCATTER=slots is not None,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -553,9 +553,9 @@ def _compressor_tail_scatter_kernel(
     # Rows the destination holds; it follows the buffer's size, which can
     # track the batch, so it stays a runtime bound.
     CAPACITY,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(Slots + row * LS).to(tl.int64)
@@ -564,7 +564,7 @@ def _compressor_tail_scatter_kernel(
         base = Tail + slot // 2 * TP + slot % 2 * TR + d * TD
         tl.store(base, tl.load(Content + row * CS0 + d * CS1))
         tl.store(base + TK, tl.load(Scores + row * SS0 + d * SS1))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -605,7 +605,7 @@ def compressor_tail_scatter(content, scores, tail, slots):
             *tail.stride(),
             slots.stride(0),
             CAPACITY=tail.shape[0] * 2,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -1097,9 +1097,9 @@ def _finish_topk_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_CANDIDATES: tl.constexpr,
     BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, BLOCK)
@@ -1123,7 +1123,7 @@ def _finish_topk_kernel(
         i < K,
     )
     tl.store(Lens + row, tl.sum(live.to(tl.int32), axis=0))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -1154,7 +1154,7 @@ def _finish_topk(scores, ids, output, lengths, candidates=None):
         BLOCK_SIZE=8,
         HAS_CANDIDATES=candidates is not None,
         BLOCK=triton.next_power_of_2(max(1, output.shape[1])),
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=8,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
@@ -1372,9 +1372,9 @@ def _compressor_pool(
     O0: tl.constexpr,
     O1: tl.constexpr,
     PAGES,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     channels = tl.arange(0, 512)
@@ -1411,7 +1411,7 @@ def _compressor_pool(
         pooled = pooled * inv_rms
         pooled = pooled * tl.load(NORM + channels).to(tl.float32)
     tl.store(OUT + row * O0 + channels * O1, pooled)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -1492,7 +1492,7 @@ def compressor_pool(
             *tail.stride(),
             *out.stride(),
             tail.shape[0],
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -1533,10 +1533,10 @@ def _swa_rope_insert(
     VALUES: tl.constexpr,
     SCALE_BYTES: tl.constexpr,
     HAS_OUT: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
     PREFILL_COUNTS=None,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     _swa_rope_insert_row(
         tl.program_id(0).to(tl.int64),
@@ -1566,7 +1566,7 @@ def _swa_rope_insert(
         HAS_OUT,
         PREFILL_COUNTS,
     )
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -1763,7 +1763,7 @@ def triton_dsv41_swa_rope_scatter(
         value_bytes,
         _scale_bytes(cache_format),
         out is not None,
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         PREFILL_COUNTS=prefill_counts,
         num_warps=4,
         enable_fp_fusion=False,
@@ -1807,9 +1807,9 @@ def _rope_inplace_kernel(
     W1,
     WEIGHT_SCALE,
     SCALE_WEIGHTS: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1) * HB + tl.arange(0, HB)
@@ -1835,7 +1835,7 @@ def _rope_inplace_kernel(
     out_odd = _rotate_interleaved(odd, even, cosine, sine, True)
     tl.store(base, out_even.to(even.dtype), mask)
     tl.store(base + 1, out_odd.to(odd.dtype), mask)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -1880,7 +1880,7 @@ def _launch_rope_inplace(values, positions, cache, weights, weight_scale):
         0 if fused_weights is None else fused_weights.stride(1),
         weight_scale,
         fused_weights is not None,
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=4,
         enable_fp_fusion=False,
         debug=True,
@@ -1905,9 +1905,9 @@ def _rope_pad_query(
     HP: tl.constexpr,
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     _rope_pad_query_head(
         tl.program_id(0).to(tl.int64),
@@ -1925,7 +1925,7 @@ def _rope_pad_query(
         R,
         MAX_POS,
     )
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -1992,7 +1992,7 @@ def _launch_query(values, positions, cache, output, heads_to_write):
             hp,
             cache.shape[1],
             cache.shape[0],
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
@@ -2432,9 +2432,9 @@ def _dspark_rows_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_WINDOW: tl.constexpr,
     HAS_OUT: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, 512)
@@ -2461,7 +2461,7 @@ def _dspark_rows_kernel(
         page = tl.maximum(slot, 0) // P
         row = tl.maximum(slot, 0) % P
         tl.store(WINDOW + page * W0 + row * W1 + d, restored, live)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -2551,7 +2551,7 @@ def triton_dsv41_dspark_rows(
         has_rope,
         has_window,
         out is not None,
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=4,
         enable_fp_fusion=False,
         debug=True,
@@ -2605,9 +2605,9 @@ def _dspark_workspace_kernel(
     EPS: tl.constexpr,
     HAS_NORM: tl.constexpr,
     HAS_ROPE: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     request = tl.program_id(0).to(tl.int64)
     column = tl.program_id(1).to(tl.int64)
@@ -2639,7 +2639,7 @@ def _dspark_workspace_kernel(
             HAS_ROPE,
         )
     tl.store(OUT + request * O0 + column * 512 + d, value)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -2748,7 +2748,7 @@ def triton_dsv41_dspark_workspace(
             EPS=norm_eps if norm_weight is not None else 0.0,
             HAS_NORM=norm_weight is not None,
             HAS_ROPE=has_rope,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
@@ -2772,9 +2772,9 @@ def _dspark_anchors_kernel(
     WIDTH: tl.constexpr,
     SPEC: tl.constexpr,
     BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     one = tl.arange(0, 1)
@@ -2801,7 +2801,7 @@ def _dspark_anchors_kernel(
     anchor_mask = decode & (one == 0)
     anchor = tl.load(POSITIONS + offset + accepted - 1 + one, anchor_mask, -1)
     tl.store(START + index + one, anchor.to(tl.int64), anchor_mask)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -2844,7 +2844,7 @@ def triton_dsv41_dspark_anchors(
         WIDTH=width,
         SPEC=next_tokens.shape[1],
         BLOCK=triton.next_power_of_2(next_tokens.shape[1]),
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=1,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
@@ -2874,9 +2874,9 @@ def _dspark_block_kernel(
     BLOCK_P2: tl.constexpr,
     HC_P2: tl.constexpr,
     WIDTH_P2: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     request = tl.program_id(0).to(tl.int64)
     j = tl.arange(0, BLOCK_P2)
@@ -2913,7 +2913,7 @@ def _dspark_block_kernel(
         tl.broadcast_to(value[None, :], (BLOCK_P2, WIDTH_P2)),
         in_block[:, None] & in_width[None, :],
     )
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -2970,7 +2970,7 @@ def triton_dsv41_dspark_block(
             BLOCK_P2=triton.next_power_of_2(block_size),
             HC_P2=triton.next_power_of_2(hc_mult),
             WIDTH_P2=triton.next_power_of_2(window + block_size),
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -2993,12 +2993,12 @@ def _pack_index_query_row(X, V, S, X0, X1, X2, row, HEADS: tl.constexpr):
 
 @triton.jit(do_not_specialize=["X0", "X1", "X2"])
 def _pack_index_queries(
-    X, V, S, X0, X1, X2, HEADS: tl.constexpr, ENABLE_PDL: tl.constexpr
+    X, V, S, X0, X1, X2, heads: tl.constexpr, enable_pdl: tl.constexpr
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    _pack_index_query_row(X, V, S, X0, X1, X2, tl.program_id(0).to(tl.int64), HEADS)
-    if ENABLE_PDL:
+    _pack_index_query_row(X, V, S, X0, X1, X2, tl.program_id(0).to(tl.int64), heads)
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -3298,9 +3298,9 @@ def _quantize_index_queries_kernel(
     F0,
     F1,
     D: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -3313,7 +3313,7 @@ def _quantize_index_queries_kernel(
     tl.store(QOut + row * O0 + head * O1 + d, quantized.to(tl.float8e4nv))
     weight = tl.load(W + row * W0 + head * W1).to(tl.float32)
     tl.store(WOut + row * F0 + head * F1, weight * scale)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -3347,7 +3347,7 @@ def quantize_index_queries(index_q, weights):
             *quantized.stride()[:2],
             *folded.stride(),
             D=dim,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -3377,8 +3377,8 @@ def pack_index_queries(values):
             data,
             scales,
             *rows.stride(),
-            HEADS=heads,
-            ENABLE_PDL=enable_pdl,
+            heads=heads,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -3900,9 +3900,9 @@ def _safe_metadata(
     CAP,
     P: tl.constexpr,
     B: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1)
     column = tile * B + tl.arange(0, B)
@@ -3914,7 +3914,7 @@ def _safe_metadata(
             tl.maximum(tl.load(L + row * L0), 0), tl.minimum(CAP, TC * P)
         )
         tl.store(OL + row, length.to(tl.int32))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -3936,7 +3936,7 @@ def safe_metadata(table, lengths, pages, capacity, page_size):
             capacity,
             page_size,
             256,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -3963,9 +3963,9 @@ def _clean_logits(
     PAGED: tl.constexpr,
     LIVE_TILES_ONLY: tl.constexpr,
     B: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), CAP)
@@ -3987,7 +3987,7 @@ def _clean_logits(
         # Write the entire last live 1024-value tile, including its -inf tail.
         # DeepSelect can prefetch the last 512-value segment before masking it.
         tl.store(O + row * O0 + column, value, column < O0)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -4014,9 +4014,9 @@ def _mask_invalid_pages(
     NP,
     P: tl.constexpr,
     B: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     # One program per query row, looping only over its live pages.
     row = tl.program_id(0).to(tl.int64)
@@ -4034,7 +4034,7 @@ def _mask_invalid_pages(
             column = page_index[:, None] * P + tl.arange(0, P)[None, :]
             value = tl.full((B, P), float("-inf"), X.dtype.element_ty)
             tl.store(X + row * X0 + column, value, invalid[:, None] & (column < end))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -4073,7 +4073,7 @@ def mask_invalid_pages(values, lengths, history_pages, starts, pages, page_size)
             pages,
             page_size,
             256,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -4096,9 +4096,9 @@ def _mask_invalid_table_pages(
     P: tl.constexpr,
     B: tl.constexpr,
     G: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     # Program (row, chunk) checks table pages [chunk * B, chunk * B + B) of its
     # row, so a long row's chunks run in parallel instead of one CTA looping
@@ -4129,7 +4129,7 @@ def _mask_invalid_table_pages(
                     float("-inf"),
                     hole[:, None] & (column < end),
                 )
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -4172,7 +4172,7 @@ def mask_invalid_table_pages(values, lengths, table, pages, page_size):
             page_size,
             1024,
             max(1, 1024 // page_size),
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -4289,9 +4289,9 @@ def _prepare_dense(
     W,
     SW,
     B: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1)
     p = tile * B + tl.arange(0, B)
@@ -4300,7 +4300,7 @@ def _prepare_dense(
     tl.store(S + row * S0 + p, value, p < SW)
     if tile == 0:
         tl.store(E + row, end)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -4324,9 +4324,9 @@ def _reduce_blocks(
     FULL_WIDTH: tl.constexpr,
     ALIGNMENT: tl.constexpr,
     B: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     lane = tl.arange(0, GROUP)
@@ -4359,7 +4359,7 @@ def _reduce_blocks(
         tl.store(S + row * S0 + block, scores, block < stop)
     if tile == 0:
         tl.store(E + row, count)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -4459,9 +4459,9 @@ def _finish_selection(
     HAS_CANDIDATES: tl.constexpr,
     POSITION_SORT: tl.constexpr,
     B: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, B)
@@ -4479,7 +4479,7 @@ def _finish_selection(
     if POSITION_SORT:
         position = tl.sort(position, descending=False)
     tl.store(O + row * K + i, tl.where(position != 2147483647, position, -1), i < K)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -4548,7 +4548,7 @@ def prepare_native_block_scores(logits, lengths, block_size, alignment):
             False,
             alignment,
             128,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return scores, ends
@@ -4576,7 +4576,7 @@ def prepare_scores(logits, lengths, block_size, alignment, pin_newest):
             width,
             stride,
             1024,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     else:
@@ -4597,7 +4597,7 @@ def prepare_scores(logits, lengths, block_size, alignment, pin_newest):
             True,
             alignment,
             128,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return scores, end
@@ -4685,7 +4685,7 @@ def finish_selection(
         candidates is not None,
         sort_positions,
         triton.next_power_of_2(indices.shape[1]),
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=8,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
@@ -4709,9 +4709,9 @@ def _write_selection(
     C,
     ROW_BLOCK: tl.constexpr,
     CANDIDATE_BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     k = tl.arange(0, ROW_BLOCK)
@@ -4729,7 +4729,7 @@ def _write_selection(
         candidates = tl.where(candidates == 2147483647, -1, candidates)
         tl.store(Blocks + row * C + c, candidates, c < C)
     tl.store(BlockLengths + row, count)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -4756,7 +4756,7 @@ def write_selection(selected, candidates, out):
         blocks.shape[1],
         triton.next_power_of_2(rows.shape[1]),
         triton.next_power_of_2(max(1, blocks.shape[1])),
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=8,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
@@ -4864,9 +4864,9 @@ def _finish_write_selection(
     RS: tl.constexpr,
     ROW_BLOCK: tl.constexpr,
     POOL_BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     # Program (row, 0) finishes the row picks; (row, 1) the candidate-block
     # picks of a pass that sources a pool, concurrently.
@@ -4914,7 +4914,7 @@ def _finish_write_selection(
             ids = _finished_ids(J, T, F, J, row, c, J0, T0, 0, CK, 0, 1, False, False)
             tl.store(Blocks + row * CK + c, ids, c < CK)
             tl.store(BlockLengths + row, tl.sum((ids >= 0).to(tl.int32)))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5001,7 +5001,7 @@ def finish_write_selection(rows, pool, out, slots, short_rows_unscored):
         slots.requests.stride(0) if slots is not None else 1,
         triton.next_power_of_2(k),
         triton.next_power_of_2(pool_k) if pool is not None else 1,
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=8,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
@@ -5023,9 +5023,9 @@ def _decode_rows_kernel(
     RAGGED: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     token = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     row = token // WIDTH
@@ -5063,7 +5063,7 @@ def _decode_rows_kernel(
     pool = tl.load(Req + token, live_request, other=-1)
     tl.store(Lengths + token, length, token < BS)
     tl.store(PoolRows + token, pool, token < BS)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5107,7 +5107,7 @@ def decode_rows(
             RAGGED=query_start_loc is not None,
             WIDTH=width,
             BLOCK=256,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
 
@@ -5130,9 +5130,9 @@ def _decode_window_kernel(
     PS: tl.constexpr,
     RS: tl.constexpr,
     SWA_PAGES,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     pos = tl.load(Positions + row * PS).to(tl.int64)
@@ -5149,7 +5149,7 @@ def _decode_window_kernel(
     tl.store(Write + row, write)
     tl.store(Read + row * 128 + offsets, slots)
     tl.store(ReadLen + row, tl.minimum(tl.maximum(pos + 1, 0), 128))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5193,7 +5193,7 @@ def decode_window(
             positions.stride(0),
             requests.stride(0),
             swa_pages,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -5222,9 +5222,9 @@ def _global_slots_kernel(
     RATIO: tl.constexpr,
     PAGES,
     BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = i // K
@@ -5238,7 +5238,7 @@ def _global_slots_kernel(
     )
     slots = resolve_group_slot(Table, raw, req, TR, TC, TS0, TS1, 64, RATIO, 1, PAGES)
     tl.store(Out + i, slots, i < N)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5280,7 +5280,7 @@ def write_global_slots(rows, positions, requests, table, ratio, pages, out):
             ratio,
             pages,
             BLOCK=256,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
 
@@ -5394,9 +5394,9 @@ def _selection_table_kernel(
     RS: tl.constexpr,
     RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -5407,7 +5407,7 @@ def _selection_table_kernel(
     tl.store(Out + row * TC + col, tl.where(page > 0, page, -1), col < TC)
     if tl.program_id(1) == 0:
         tl.store(Lens + row, tl.maximum((pos + 1) // RATIO, 0))
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5443,7 +5443,7 @@ def selection_table(positions, requests, table, ratio):
             requests.stride(0),
             ratio,
             BLOCK=256,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return out, lengths
@@ -5474,9 +5474,9 @@ def _compressor_metadata(
     TS1,
     PAGES,
     BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     position = tl.load(Positions + row * P0, row < N, -1).to(tl.int64)
@@ -5507,7 +5507,7 @@ def _compressor_metadata(
     tl.store(Previous + row, previous, row < N)
     tl.store(ReadSlots + row, read_slot, row < N)
     tl.store(WriteSlots + row, write_slot, row < N)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5565,7 +5565,7 @@ def compressor_metadata(
             *table.stride(),
             pages,
             BLOCK=256,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -5583,9 +5583,9 @@ def _block_maxima_kernel(
     visible_stride,
     blocks,
     TILE: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1) * TILE + tl.arange(0, TILE)
@@ -5608,7 +5608,7 @@ def _block_maxima_kernel(
         (block == newest) & (maxima > -float("inf")), float("inf"), maxima
     )
     tl.store(Output + row * blocks + block, maxima, mask=block < blocks)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5648,7 +5648,7 @@ def block_maxima_with_lengths(
             visible.stride(0),
             blocks,
             128,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return output, ends
@@ -5684,9 +5684,9 @@ def _clean_block_maxima_kernel(
     blocks,
     workers,
     TILE: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     worker = tl.program_id(1)
@@ -5717,7 +5717,7 @@ def _clean_block_maxima_kernel(
             (block == end - 1) & (maximum > -float("inf")), float("inf"), maximum
         )
         tl.store(Maxima + row * blocks + block, maximum, block < end)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5769,7 +5769,7 @@ def clean_block_maxima(
             blocks,
             workers,
             1024,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return cleaned, maxima, ends
@@ -5791,9 +5791,9 @@ def _pack_index_inputs(
     W1: tl.constexpr,
     CONVERT_WEIGHTS: tl.constexpr,
     ROWS: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = (tl.program_id(0) * ROWS + tl.arange(0, ROWS)).to(tl.int64)
     d = tl.arange(0, 128)
@@ -5813,7 +5813,7 @@ def _pack_index_inputs(
     if CONVERT_WEIGHTS:
         weight = tl.load(W + token * W0 + head * W1, row < N, other=0).to(tl.float32)
         tl.store(OW + row, weight, row < N)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -5856,7 +5856,7 @@ def pack_index_inputs(values, weights, weights_dtype):
             *weights.stride(),
             convert,
             rows,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -6002,9 +6002,9 @@ def _compact_slots_kernel(
     S1,
     LS,
     BLOCK: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     i = tl.arange(0, BLOCK)
@@ -6017,7 +6017,7 @@ def _compact_slots_kernel(
     tl.store(Out + row * K + prefix - 1, value, valid)
     tl.store(Out + row * K + i, -1, (i < K) & (i >= count))
     tl.store(Counts + row, count)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -6103,7 +6103,7 @@ def _clean_logits_output(
             table is not None,
             live_tiles_only,
             1024,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -6523,7 +6523,7 @@ def compact_slots(slots, lengths):
             *slots.stride(),
             lengths.stride(0),
             BLOCK=triton.next_power_of_2(max(1, slots.shape[1])),
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return out, counts
@@ -6571,9 +6571,9 @@ def _verify_layout_kernel(
     BLOCK: tl.constexpr,
     USE_LATEST: tl.constexpr,
     HAS_ACTIVE_COUNT: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     index = tl.arange(0, BLOCK).to(tl.int64)
     request = index // DRAFT
@@ -6637,7 +6637,7 @@ def _verify_layout_kernel(
     total = tl.sum(counts, 0)
     rows = owner.to(tl.int64) * (DRAFT + 1) + index - before
     tl.store(Rows + index, tl.where(index < total, rows, 0), index < CAPACITY)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -6683,7 +6683,7 @@ def triton_dsv41_verify_layout(
         BLOCK=block,
         USE_LATEST=latest_scores is not None,
         HAS_ACTIVE_COUNT=active_count is not None,
-        ENABLE_PDL=enable_pdl,
+        enable_pdl=enable_pdl,
         num_warps=4,
         **({"launch_pdl": True} if enable_pdl else {}),
     )

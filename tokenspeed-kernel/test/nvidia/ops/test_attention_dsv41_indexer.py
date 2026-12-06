@@ -1181,7 +1181,7 @@ def test_live_logits_masks_prefetched_tail_for_selection(poison):
             True,
             True,
             1024,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )

@@ -102,9 +102,9 @@ def _index_key_norm_rope(
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
     ROWS: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     d = tl.arange(0, 128)
@@ -112,7 +112,7 @@ def _index_key_norm_rope(
         X, W, POS, CS, N, X0, X1, P0, CS0, EPS, R, MAX_POS, ROWS
     )
     tl.store(OUT + rows[:, None] * 128 + d[None, :], result, rows[:, None] < N)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -202,7 +202,7 @@ def triton_dsv41_index_key_norm_rope(
             cos_sin_cache.shape[1],
             cos_sin_cache.shape[0],
             4,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
@@ -227,9 +227,9 @@ def _index_query_rope_weights(
     CS0: tl.constexpr,
     SCALE: tl.constexpr,
     MAX_POS: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -251,7 +251,7 @@ def _index_query_rope_weights(
     # Match Torch's FP32 multiplication followed by BF16 rounding.
     scaled = (weight * tl.full((), SCALE, tl.float32)).to(tl.bfloat16)
     tl.store(OUT + token * tl.num_programs(1) + head, scaled)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -334,7 +334,7 @@ def triton_dsv41_index_query_rope_weights(
             cos_sin_cache.stride(0),
             weight_scale,
             cos_sin_cache.shape[0],
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=1,
             enable_fp_fusion=False,
             debug=True,
@@ -365,9 +365,9 @@ def _index_key_norm_rope_scatter(
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
     ROWS: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     values = (
@@ -395,7 +395,7 @@ def _index_key_norm_rope_scatter(
         exponent.to(tl.uint8),
         valid[:, None],
     )
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -440,7 +440,7 @@ def triton_dsv41_index_key_norm_rope_scatter(
             cos_sin_cache.shape[1],
             cos_sin_cache.shape[0],
             4,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
@@ -477,9 +477,9 @@ def _index_query_rope_quant(
     DENSE_WEIGHTS: tl.constexpr,
     DENSE_POSITIONS: tl.constexpr,
     DENSE_ROPE: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     # Layout specialization restores vector addressing without putting live
     # counts or arbitrary strides in the compilation key.
@@ -505,7 +505,7 @@ def _index_query_rope_quant(
             )
             tl.store(SCALES + rows, 0x01010101, rows < N)
             tl.store(WEIGHTS + rows, 0, rows < N)
-            if ENABLE_PDL:
+            if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
             return
         live = live & (token < num_live_rows)
@@ -538,7 +538,7 @@ def _index_query_rope_quant(
     )
     tl.store(SCALES + rows, scale_words, rows < N)
     tl.store(WEIGHTS + rows, scaled, rows < N)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -602,7 +602,7 @@ def triton_dsv41_index_query_rope_quant(
             head_weights.stride() == (query.shape[1], 1),
             positions.stride(0) == 1,
             cos_sin_cache.stride(0) == 64,
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
@@ -631,9 +631,9 @@ def _global_rope_scatter(
     S0,
     MAX_POS: tl.constexpr,
     CONTIGUOUS_ROW: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     position = tl.maximum(tl.load(POS + token * POS0).to(tl.int64), 0)
@@ -678,7 +678,7 @@ def _global_rope_scatter(
             else (scales // 288) * C1 + (scales % 288) * C2
         )
         tl.store(base + scales_offset, scale_bytes)
-    if ENABLE_PDL:
+    if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -752,7 +752,7 @@ def triton_dsv41_global_rope_scatter(
             slots.stride(0),
             cos_sin_cache.shape[0],
             cache.stride(1) == 288 * cache.stride(2),
-            ENABLE_PDL=enable_pdl,
+            enable_pdl=enable_pdl,
             num_warps=4 if values.shape[0] <= 512 else 1,
             enable_fp_fusion=False,
             debug=True,

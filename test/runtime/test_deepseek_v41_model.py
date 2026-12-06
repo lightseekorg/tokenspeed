@@ -577,6 +577,7 @@ def test_generation_token_blacklist_uses_global_ids_on_vocab_shards(rank, monkey
 def test_generation_token_blacklist_scatter_matches_index_fill_across_batches(
     batch_sizes, monkeypatch
 ):
+    """Verify scatter blacklist masking matches index_fill across batches."""
     monkeypatch.setitem(
         global_server_args_dict, "disable_deepseek_v41_token_blacklist", False
     )
