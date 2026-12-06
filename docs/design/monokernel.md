@@ -57,8 +57,15 @@ pending state crosses a part. The model's kernel README names the parts.
 A model may launch one part of every layer, when the other part's regular
 code computes the launched part's input and the launch returns the regular
 layer's boundary: DeepSeek V4.1 launches each layer's FFN half from its
-attention sublayer's unreduced output, and its attention sublayer keeps the
-regular code. Every layer launches its part or none does, as above.
+attention sublayer's unreduced output. A DeepSeek V4.1 layer entered from
+the previous launch's boundary that scores no index and writes no
+compressed KV runs as two launches instead: the attention front (the
+projections, norms and RoPE, and the step's SWA rows into the shared SWA
+cache), then the FFN launch from the rotated query, which runs the
+attention core and the output projections first. The attention backend
+hands the core the regular path's window slots and top-k selection. The
+other layers keep the regular attention code. Every layer launches its
+parts or none does, as above.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
