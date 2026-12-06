@@ -880,7 +880,7 @@ def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, re
 
 
 def _recording_junction():
-    """An AttnResJunction with the real ``serves`` that records its launches and sums one rank."""
+    """A one-rank AttnResJunction with the real ``serves`` that records its launches."""
     from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
     from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
         PLAIN_ALL_REDUCE_MIN_BYTES,
@@ -955,7 +955,7 @@ def test_the_attnres_junction_mixes_at_most_its_sources(monkeypatch, sources, se
 
 
 def test_the_attnres_junction_keeps_the_sum_in_the_snapshot_slot(monkeypatch):
-    """Before a block-write layer the junction writes the sum into the snapshot it appends."""
+    """Before a block-write layer the junction leaves the sum in the new snapshot."""
     _, _, blocks, mixed = _junction_mix(monkeypatch, 128, 2, block_write_idx=2)
     residual, hidden = mixed
     assert hidden == "hidden"
@@ -964,7 +964,7 @@ def test_the_attnres_junction_keeps_the_sum_in_the_snapshot_slot(monkeypatch):
 
 
 def test_the_attnres_junction_refuses_a_prefix_before_a_block_write_layer(monkeypatch):
-    """The sum itself is the residual before a block-write layer, so a prefix contradicts it."""
+    """A prefix contradicts a block-write layer, whose residual is the sum itself."""
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     junction = _recording_junction()
