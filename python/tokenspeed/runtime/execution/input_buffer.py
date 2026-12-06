@@ -28,6 +28,7 @@ import torch
 from tokenspeed_kernel.ops.copy.triton import gather_rows
 from tokenspeed_kernel.ops.metadata import PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
@@ -478,15 +479,27 @@ class InputBuffers:
             req_pool_indices,
         )
         input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
-        self.state_write_req_pool_indices_buf[:batch_size].copy_(
-            req_pool_indices_cpu,
-            non_blocking=True,
+        # On AMD a uniform decode round's prep launch below writes the
+        # state-write slots and the input lengths, which would otherwise take
+        # an upload each; the request-token history reads the lengths first.
+        decode_rows_in_prep = (
+            num_extends == 0
+            and batch_size > 0
+            and current_platform().is_amd
+            and torch.device(self.device).type == "cuda"
+            and not runtime_states.has_request_token_history
+            and all(n == input_lengths[0] for n in input_lengths)
         )
+        if not decode_rows_in_prep:
+            self.state_write_req_pool_indices_buf[:batch_size].copy_(
+                req_pool_indices_cpu,
+                non_blocking=True,
+            )
 
-        self.input_lengths_buf[:batch_size].copy_(
-            input_lengths_cpu,
-            non_blocking=True,
-        )
+            self.input_lengths_buf[:batch_size].copy_(
+                input_lengths_cpu,
+                non_blocking=True,
+            )
         if runtime_states.has_request_token_history:
             self.prepare_request_token_history_inputs(
                 batch_size=batch_size,
@@ -548,12 +561,19 @@ class InputBuffers:
         # directly, so the indexSelect + compute_position + seq_lens add are
         # all gone.
         if num_extends == 0 and batch_size > 0:
+            rows = {}
+            if decode_rows_in_prep:
+                rows = dict(
+                    state_write_out=self.state_write_req_pool_indices_buf[:batch_size],
+                    input_lengths_out=input_lengths_device,
+                )
             fused_decode_input_prep(
                 positions_ptr=self.positions_buf[:total_tokens],
                 seq_lens_out_ptr=self.seq_lens_buf[:batch_size],
                 req_pool_indices=req_pool_indices_device,
                 valid_cache_lengths=runtime_states.valid_cache_lengths,
                 uniform_input_length=total_tokens // batch_size,
+                **rows,
             )
             # Decode path's seq_lens / positions are done.
             valid_cache_lengths = None
