@@ -37,7 +37,11 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyBytes};
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+    types::PyBytes,
+};
 use ts_control::output::Role;
 use ts_pd::{
     epd::receiver::{PoolRegion, ReceiverConfig},
@@ -170,7 +174,7 @@ fn parse_fence_device(
     match (device_type, device_index) {
         (Some(kind), Some(index)) => Ok(Some((kind, index))),
         (None, None) => Ok(None),
-        _ => Err(PyRuntimeError::new_err(
+        _ => Err(PyValueError::new_err(
             "device_type and device_index must be supplied together",
         )),
     }
@@ -307,10 +311,15 @@ impl Outbox {
     ///
     /// Returns a `ValueError` if only one of `device_type` / `device_index` is
     /// provided. Returns a `RuntimeError` if the outbox is not attached to a PD
-    /// peer, if non-empty `fences` are supplied on a Prefill rank, if taking or
-    /// handing over the staged stream fails (for example no staged work or a
-    /// mixed/invalid batch), if spawning the `ts-pd-handoff` worker thread
-    /// fails, or if the worker queue has already stopped.
+    /// peer, if non-empty `fences` are supplied on a Prefill rank, if taking
+    /// the staged batch fails (for example no staged work or a mixed batch), if
+    /// an immediate no-fence handover fails, if spawning the `ts-pd-handoff`
+    /// worker thread fails, or if sending to a stopped worker queue fails.
+    ///
+    /// On the deferred Decode path (non-empty `fences`), `remote_stream_ready`
+    /// returns once the job is queued; subsequent fence-wait or manifest
+    /// handover errors occur asynchronously on `ts-pd-handoff`, failing every
+    /// tracked room in the batch and logging the failure.
     #[pyo3(signature = (fences, device_type=None, device_index=None))]
     fn remote_stream_ready(
         &self,

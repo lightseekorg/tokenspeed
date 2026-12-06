@@ -2786,7 +2786,7 @@ class TransferPeer(Protocol):
 
     def execute(
         self,
-        op,
+        op: Any,
         *,
         landing_fences: Sequence[Any],
         fence_device: tuple[str, int] | None = None,

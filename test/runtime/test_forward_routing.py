@@ -65,7 +65,9 @@ class _DecodePeer:
         self._trace = trace
 
     def execute(self, op, *, landing_fences, fence_device=None) -> None:
-        del landing_fences, fence_device
+        del op, fence_device
+        for fence in landing_fences:
+            fence.synchronize()
         self._trace.append("rdma")
 
 
