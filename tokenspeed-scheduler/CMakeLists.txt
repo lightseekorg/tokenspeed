@@ -46,7 +46,6 @@ add_library(tokenspeed_scheduler_core STATIC
 
     csrc/fsm/forward_events.cpp
     csrc/fsm/pd_events.cpp
-    csrc/fsm/peer_events.cpp
 
     csrc/scheduler/operations/admission.cpp
     csrc/scheduler/operations/forward.cpp

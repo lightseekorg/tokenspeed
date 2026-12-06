@@ -62,7 +62,7 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
 - Rows in one batch hold distinct execution slots; a slot is released only once
   no forward is in flight for its holder.
 - `execution_slot_fresh` is true only on a request's first forward under its
-  current `ForwardResources` (after admission, peer landing, or restore),
+  current `ForwardResources` (after admission or restore),
   telling the runtime to clear that slot's workspace before the forward.
 - **Fold, then clear.** Retraction captures the victim's execution slot in
   `state_folds` (column 1 of `state_folds_arrays()`) before releasing it, so a
@@ -98,6 +98,16 @@ and reclaims inside the same `Admit` (`AdvanceRequestProgress` in
 `scheduler/operations/progress.h` is the one place that hashes those pages
 and builds it; see [cache-concepts](cache-concepts.md#the-coordinator-layer-csrccachecoordinator)
 for why publication rides with admission).
+
+**Only scheduler admission may grant Device cache pages to a request.**
+When the scheduling policy selects a request for a step, its admission path
+submits the per-group demands to the cache coordinator (`CacheCoordinator::Admit`).
+For a first prefill chunk, one grant covers both the Device destinations for
+loading a cached prefix and the new pages for computing that chunk. Transfer
+code must use the destinations in that grant. It must never allocate pages
+directly from the Device pool or make a separate admission call ahead of the
+policy to reserve them. A resident prompt receives capacity one chunk at a time.
+An early reservation can take the pages it needs to reach its next chunk.
 
 Pages are published only for later admissions to match
 (`SchedulerConfig::PublishesCompletedPages`). With prefix caching disabled, no
@@ -382,10 +392,9 @@ These are the two production policies. Their Schedule methods
 run one shared serial template, and PrefillSchedulingContext reuses the
 scheduler's existing admission operations. Policies carry the request pointer
 and its position in the round's stable candidate span together. The context
-checks both in constant time before peer landing or admission, rejecting
+checks both in constant time at prefill admission, rejecting
 out-of-range positions and mismatched requests without rescanning the queue.
-Peer selection and the prefill
-gate run before carry probes, preserving the bounded probe window. Head-of-line stopping,
+The prefill gate runs before carry probes, preserving the bounded probe window. Head-of-line stopping,
 oldest-request protection and P-role carry/fill retain the rules below.
 
 The serial policy stops selecting candidates after scheduling a chunk of a
@@ -1705,6 +1714,19 @@ that cannot finish fills the budget it leaves with whole prompts and, with
 they complete in its forward, ahead of its row (§1.1). Each carried
 prompt's pages are then pinned until its own transfer is acknowledged, like
 any completed prompt's.
+
+Peer prefix reads land into Host before admission. The reader starts a lookup
+when its maximum possible gain meets `min_fetch_tokens`. A timely, valid offer
+that extends the prefix observed at lookup proceeds to Host reservation. The
+scheduler checks the current local hit and available Host capacity at reservation.
+Lookup and transfer can overlap another prompt's non-final chunk. The reader
+reserves only Host destinations for the fetch, subject to its per-rank byte
+limit. A completed fetch makes the prefix available in Host memory. When the
+prefill policy selects the request, ordinary first-chunk admission rechecks
+the local Device and Host hits and grants the pages for load-back and suffix
+computation together.
+A full landing quota alone does not advance either GDS watermark. Actual cache
+evictions follow the ordinary tier policy.
 
 **Reserve: the decode slot, nothing else.** The completing chunk reserves
 `decode_input_tokens` like every role, because the drafter writes the first

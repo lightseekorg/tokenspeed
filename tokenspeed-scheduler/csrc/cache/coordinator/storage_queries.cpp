@@ -216,23 +216,36 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks) {
-    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, nullptr);
+    return reserveStoragePrefix(prompt, hits, max_blocks, nullptr, nullptr);
+}
+
+bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, bool destination) {
+    const auto bytes = block_bytes[group];
+    for (std::size_t rank = bucket; rank < held.size(); rank += shards) {
+        if (bytes > limit - requested[rank]) {
+            retry = false;  // This boundary cannot fit even after all other leases retire.
+            return false;
+        }
+        requested[rank] += bytes;
+        retry |= requested[rank] > limit - held[rank];
+        if (destination) destinations[rank] += bytes;
+    }
+    return true;
 }
 
 StorageReservation StorageQueries::ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                                             std::size_t available, std::size_t limit, bool& retry) {
-    retry = false;
-    return reserveStoragePrefix(prompt, hits, available, limit, &retry, nullptr);
+                                                             HostLandingBudget& budget) {
+    return reserveStoragePrefix(prompt, hits, std::numeric_limits<std::size_t>::max(), &budget, nullptr);
 }
 
 StorageReservation StorageQueries::ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                      std::size_t max_blocks) {
     FatalCheck(store_.DiskPool() != nullptr, "Disk prefix reservation requires a Disk pool");
-    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, store_.DiskPool());
+    return reserveStoragePrefix(prompt, hits, max_blocks, nullptr, store_.DiskPool());
 }
 
 StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                                        std::size_t max_blocks, std::size_t limit, bool* exact_retry,
+                                                        std::size_t max_blocks, HostLandingBudget* budget,
                                                         const BlockPool* source_pool) {
     const std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
     // The Device-only probe: the reservation matches the Host suffix (Host and
@@ -262,20 +275,27 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
                                                     device_only.num_common_tokens, &remote, device_only);
         const PrefixProbe::Tier& probe = suffix.host;
         if (probe.num_common_tokens <= device_only.num_common_tokens ||
-            (exact_retry && probe.num_common_tokens != prompt.max_tokens))
+            (budget && probe.num_common_tokens != prompt.max_tokens))
             return {};
-        bool missing_source = false;
+        bool unavailable = false;
         const auto pin = [&](const CacheKey& key, std::int32_t logical_block) {
-            if (missing_source) return;
+            if (unavailable) return;
             auto ref = store_.AcquireHostCachedBlock(key);
+            const auto& cache_group = store_.Groups()[key.group_id];
+            const auto shards = cache_group.Spec().shard_count;
+            auto bucket = logical_block % shards;
+            if (budget && ref) bucket = cache_group.Allocator().BucketOf(ref->Location());
+            if (budget && !budget->Charge(key.group_id, bucket, shards, !ref)) {
+                unavailable = true;
+                return;
+            }
             if (ref) {
                 warm_blocks.push_back(std::move(ref));
             } else {
-                std::int32_t bucket = logical_block % store_.Groups()[key.group_id].Spec().shard_count;
                 if (source_pool != nullptr) {
                     auto source = store_.Groups()[key.group_id].Index().Find(*source_pool, key);
                     if (!source) {
-                        missing_source = true;
+                        unavailable = true;
                         return;
                     }
                     bucket = store_.Groups()[key.group_id].Allocator().BucketOf(source->Location());
@@ -290,7 +310,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         // Protect warm dependencies only while allocating destinations. They
         // stay evictable during I/O; ordinary admission matches the cache again.
         forEachStorageDependency(probe, group_keys, suffix.device.full_page_tokens, pin);
-        if (missing_source) return {};
+        if (unavailable) return {};
         if (probe.tail) {
             result.tail_prior =
                 probe.full_page_tokens == 0
@@ -300,7 +320,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         }
         if (result.keys.empty()) return {};
         const auto needed = result.keys.size() + warm_blocks.size();
-        if (exact_retry && needed > limit) return {};
+        if (budget && budget->retry) return {};
         if (needed <= max_blocks) {
             auto allocation = host_.AcquireHostLanding(groups, buckets);
             if (allocation.stats.allocated == groups.size()) {
@@ -309,8 +329,8 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
                 return result;
             }
         }
-        if (exact_retry) {
-            *exact_retry = true;
+        if (budget) {
+            budget->retry = true;
             return {};
         }
         // Re-run the matcher; a window/state mask cannot be truncated safely.

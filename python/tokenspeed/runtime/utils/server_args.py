@@ -740,6 +740,7 @@ class ServerArgs:
     # pages) or "host" (Host blocks before its admission). Required with
     # peer sharing; no default.
     peer_prefix_landing_tier: str | None = None
+    peer_prefix_max_host_landing_size: float | None = None
     # The Disk tier: the node's local SSD below Host L2
     # (docs/rfcs/0006-disk-tier.md). One directory per drive; None turns it
     # off. The I/O backend and the write budget have no default.
@@ -3129,16 +3130,31 @@ class ServerArgs:
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
         if self.peer_prefix_port is None:
+            if self.peer_prefix_max_host_landing_size is not None:
+                raise ValueError(
+                    "--peer-prefix-max-host-landing-size requires --peer-prefix-port"
+                )
             if self.peer_prefix_landing_tier is not None:
                 raise ValueError(
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        _require_choice(
-            "--peer-prefix-landing-tier",
-            self.peer_prefix_landing_tier,
-            ("device", "host"),
-        )
+        decode_only = self.disaggregation_mode == "decode"
+        # Decode only exports cached prefixes. Accept tier values from older launchers.
+        if not decode_only or self.peer_prefix_landing_tier is not None:
+            _require_choice(
+                "--peer-prefix-landing-tier",
+                self.peer_prefix_landing_tier,
+                ("device", "host") if decode_only else ("host",),
+            )
+        if self.peer_prefix_max_host_landing_size is not None and (
+            not math.isfinite(self.peer_prefix_max_host_landing_size)
+            or self.peer_prefix_max_host_landing_size < 1e-9
+            or decode_only
+        ):
+            raise ValueError(
+                "--peer-prefix-max-host-landing-size requires a reader and a finite size of at least one byte (in decimal GB)"
+            )
         if self.enable_memory_saver:
             weight_version = self.weight_version.strip()
             missing = [
@@ -3152,10 +3168,6 @@ class ServerArgs:
                     (
                         self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
                         "one member per replica (attention TP1/KVP1)",
-                    ),
-                    (
-                        self.peer_prefix_landing_tier == "device",
-                        "--peer-prefix-landing-tier device",
                     ),
                     (
                         self.weight_memory_policy == "discard",
@@ -3185,12 +3197,11 @@ class ServerArgs:
             for setting, refused in (
                 (
                     "--disable-kvstore (device-only peer sharing requires decode "
-                    "TP1/KVP1 with --peer-prefix-landing-tier device)",
+                    "TP1/KVP1)",
                     not self.enable_kvstore
                     # Match the Decode transfer-contract topology in build_device_side.
                     and not (
-                        self.disaggregation_mode == "decode"
-                        and self.peer_prefix_landing_tier == "device"
+                        decode_only
                         and self.mapping.attn.tp_size == 1
                         and self.mapping.attn.kvp_size == 1
                     ),
@@ -4706,19 +4717,22 @@ class ServerArgs:
             "--peer-prefix-min-fetch-tokens",
             type=int,
             default=ServerArgs.peer_prefix_min_fetch_tokens,
-            help="The fewest tokens past the local prefix hit worth reading from "
-            "a peer holder; a shorter peer hit is computed instead.",
+            help="Minimum possible gain over the local prefix required to issue a peer lookup.",
         )
         parser.add_argument(
             "--peer-prefix-landing-tier",
             type=str,
             choices=["device", "host"],
             default=ServerArgs.peer_prefix_landing_tier,
-            help="Where a peer prefix lands: 'device' reads it into the Device "
-            "pages the request's admission allocates, which wait out the "
-            "transfer; 'host' reads it into Host blocks before the admission, "
-            "which then takes it as a Host hit at the cost of Host capacity and "
-            "one host-to-device copy. Required with --peer-prefix-port.",
+            help="Prefill and fused readers require 'host'. Omit this option on "
+            "decode-only holders, which export from their available cache tiers.",
+        )
+        parser.add_argument(
+            "--peer-prefix-max-host-landing-size",
+            type=float,
+            default=ServerArgs.peer_prefix_max_host_landing_size,
+            help="Maximum decimal GB per rank held by in-flight and ready peer landings. "
+            "Defaults to half the usable Host L2 size.",
         )
         parser.add_argument(
             "--disk-tier-paths",

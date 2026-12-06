@@ -778,7 +778,7 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     );
     engine.peer.increment("landed_tokens", 8);
     engine.peer.holder_event("read_released");
-    engine.peer.decision("adaptive_recompute");
+    engine.peer.decision("lookup_miss");
     let completed = engine.peer.queue_read("a".into(), 0, 64);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
@@ -810,7 +810,7 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
         ),
         (
             "tokenspeed:peer_decisions_total{",
-            r#"reason="adaptive_recompute""#,
+            r#"reason="lookup_miss""#,
         ),
     ] {
         assert!(text.lines().any(|line| line.starts_with(metric)
