@@ -137,6 +137,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
 )
 from tokenspeed.runtime.distributed.mapping import DenseLayerMapping, Mapping
 from tokenspeed.runtime.distributed.pp_stage import PPStageState, pp_layer_window
+from tokenspeed.runtime.execution.breakable_cuda_graph import capture_live_rows
 from tokenspeed.runtime.execution.forward_step import (
     DecodeLadderArgs,
     get_batch_sizes_to_capture,
@@ -992,6 +993,10 @@ def _apply_attn_res(
     ``block_residual`` is block-major ``[num_blocks, T, hidden]``. When
     ``out_norm`` is given, the following RMSNorm is fused into the kernel
     epilogue and the normed mix is returned.
+
+    In a prefill-graph capture the kernel also takes the replay's live row
+    count: padded rows enter as zero embeddings and every layer keeps them
+    zero, so their results are stored without reading their candidates.
     """
     if num_valid_blocks <= 0 and delta is None and block_write_idx < 0:
         return prefix_sum if out_norm is None else out_norm(prefix_sum)
@@ -1012,6 +1017,7 @@ def _apply_attn_res(
         delta=delta,
         num_valid_blocks=num_valid_blocks,
         block_write_idx=block_write_idx,
+        live_rows=capture_live_rows(),
     )
 
 

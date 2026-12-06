@@ -72,6 +72,7 @@ __all__ = [
     "active_forward",
     "break_here",
     "break_point",
+    "capture_live_rows",
     "current_forward_ctx",
     "current_valid_rows",
     "is_breakable_capture_active",
@@ -92,6 +93,8 @@ BreakOutput = torch.Tensor | tuple["BreakOutput", ...] | None
 _ambient_ctx: Any = None
 # Real leading rows of the replay in progress; see current_valid_rows.
 _replay_valid_rows: int | None = None
+# A capture's live-row count outside padded replays: every row is real.
+_ALL_ROWS = (1 << 31) - 1
 
 
 @contextmanager
@@ -216,10 +219,17 @@ class BreakableCapture:
             unaffected. The drafter's extend captures need it: their breaks
             index with the top-k rows the narrowing gathers and with positions
             a captured step advances.
+        live_rows: Whether the capture keeps a device count of a replay's
+            real leading rows for its segments' kernels (see
+            :func:`capture_live_rows`); once a kernel took it, every replay
+            writes it first.
     """
 
     _active: BreakableCapture | None = None
     _default_capture_stream: torch.cuda.Stream | None = None
+    # Without ``live_rows`` a capture keeps no count.
+    live_rows: torch.Tensor | None = None
+    _live_rows_taken = False
 
     def __init__(
         self,
@@ -228,9 +238,16 @@ class BreakableCapture:
         handoff_storage: dict[HandoffSlot, torch.Tensor] | None = None,
         *,
         run_segments_while_capturing: bool = False,
+        live_rows: bool = False,
     ) -> None:
         self.pool = pool
         self._run_segments_while_capturing = run_segments_while_capturing
+        if live_rows:
+            # One int32 outside the graph pool: the real row count of the
+            # replay in progress, or _ALL_ROWS (capture, unpadded replays).
+            self.live_rows = torch.full(
+                (1,), _ALL_ROWS, dtype=torch.int32, device="cuda"
+            )
         self.segments: list[Callable[[], Any]] = []
         # Per entry of ``segments``, the (wait, layer) calls a replay makes
         # before it: a captured segment's cache accesses hold no layerwise
@@ -373,6 +390,8 @@ class BreakableCapture:
                 everything the noted waits wait for (a prefill graph's wait
                 for the whole Host load), so the replay skips them.
         """
+        if self._live_rows_taken:
+            self.live_rows.fill_(_ALL_ROWS if valid_rows is None else valid_rows)
         previous_valid_rows = _replay_valid_rows
         _set_replay_valid_rows(valid_rows)
         try:
@@ -393,6 +412,22 @@ def is_breakable_capture_active() -> bool:
     """True while a :class:`BreakableCapture` is open AND currently capturing."""
     cap = BreakableCapture.current()
     return cap is not None and cap._capturing
+
+
+def capture_live_rows() -> torch.Tensor | None:
+    """The capturing segment's device count of real leading rows, or ``None``.
+
+    A capture made with ``live_rows`` keeps one int32; once taken here, every
+    replay sets it to the replay's real row count (past every row when
+    unpadded) before the first segment, so a captured kernel can store the
+    zero results of the filler rows past it without reading them. ``None``
+    off a capture and in captures without the count.
+    """
+    cap = BreakableCapture.current()
+    if cap is None or not cap._capturing or cap.live_rows is None:
+        return None
+    cap._live_rows_taken = True
+    return cap.live_rows
 
 
 def run_eager(fn: Callable[[], Any]) -> Any:

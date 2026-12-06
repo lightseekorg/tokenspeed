@@ -80,6 +80,7 @@ if _HAS_CUDA_KERNEL:
         delta=None,
         num_valid_blocks=None,
         block_write_idx=-1,
+        live_rows=None,
     ) -> torch.Tensor:
         if block_write_idx >= 0:
             raise ValueError("CUDA AttnRes does not write snapshots")

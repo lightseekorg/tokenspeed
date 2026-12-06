@@ -102,6 +102,7 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         delta: torch.Tensor | None,
         num_valid_blocks: int,
         block_write_idx: int,
+        live_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Adapt block-major runtime storage to the Gluon token-major kernel."""
         if out_norm_weight is None:
@@ -159,6 +160,7 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         delta: torch.Tensor | None,
         num_valid_blocks: int,
         block_write_idx: int,
+        live_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Adapt block-major runtime storage to the gfx1250 kernel."""
         if out_norm_weight is None:
@@ -174,6 +176,7 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
             delta=delta,
             num_valid_blocks=num_valid_blocks,
             block_write_idx=block_write_idx,
+            live_rows=live_rows,
         )
 
 else:

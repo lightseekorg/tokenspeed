@@ -82,7 +82,7 @@ def _reference(inputs, valid_blocks, write_block):
     return output, layer, blocks
 
 
-def _run(inputs, valid_blocks, write_block):
+def _run(inputs, valid_blocks, write_block, live_rows=None):
     blocks = inputs["blocks"] if write_block else inputs["blocks"][:valid_blocks]
     return attn_res_rmsnorm_gfx1250(
         layer_residual=inputs["layer"],
@@ -95,6 +95,7 @@ def _run(inputs, valid_blocks, write_block):
         delta=inputs["delta"],
         num_valid_blocks=valid_blocks,
         block_write_idx=valid_blocks if write_block else -1,
+        live_rows=live_rows,
     )
 
 
@@ -120,6 +121,58 @@ def test_attn_res_candidate_tiles(valid_blocks, tokens, delta, write_block):
     torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
     torch.testing.assert_close(inputs["layer"], expected_layer, rtol=0, atol=0)
     torch.testing.assert_close(inputs["blocks"], expected_blocks, rtol=0, atol=0)
+
+
+def _bits(tensor):
+    return tensor.view(torch.int16)
+
+
+# Register tiles (4 tokens, and 1-3 or 9-11 snapshots at 300) and the staged
+# tile (4-8 snapshots at 300), at a replay's live counts: every row, a ragged
+# tail, a single row and none.
+@pytest.mark.parametrize("valid_blocks", [0, 1, 3, 4, 6, 8, 11])
+@pytest.mark.parametrize("tokens", [4, 300])
+@pytest.mark.parametrize(
+    "delta,write_block", [(False, False), (True, False), (False, True)]
+)
+def test_attn_res_padding_rows_store_the_zero_mix(
+    valid_blocks, tokens, delta, write_block
+):
+    if valid_blocks == 11 and write_block:
+        pytest.skip("at most 11 snapshots exist")
+    inputs = _inputs(
+        tokens, valid_blocks, delta=delta, write_block=write_block, seed=valid_blocks
+    )
+    # Signed weights: a zero mix stores -0.0 under a negative weight.
+    inputs["output_weight"] = torch.randn(
+        HIDDEN, device="cuda", generator=torch.Generator(device="cuda").manual_seed(3)
+    ).to(torch.bfloat16)
+    for live in sorted({tokens, tokens - 1, tokens // 2 + 1, 1, 0}):
+        padded = {
+            name: value.clone() if isinstance(value, torch.Tensor) else value
+            for name, value in inputs.items()
+        }
+        # As a padded prefill replay hands them: zero residual, delta and
+        # snapshots past the live rows; the appended snapshot row is stale.
+        padded["layer"][live:] = 0
+        if delta:
+            padded["delta"][live:] = 0
+        padded["blocks"][:valid_blocks, live:] = 0
+        unmarked = {
+            name: value.clone() if isinstance(value, torch.Tensor) else value
+            for name, value in padded.items()
+        }
+        expected = _run(unmarked, valid_blocks, write_block)
+        actual = _run(
+            padded,
+            valid_blocks,
+            write_block,
+            live_rows=torch.tensor([live], device="cuda", dtype=torch.int32),
+        )
+        assert torch.equal(_bits(actual), _bits(expected)), live
+        assert torch.equal(_bits(padded["layer"]), _bits(unmarked["layer"])), live
+        assert torch.equal(_bits(padded["blocks"]), _bits(unmarked["blocks"])), live
+        assert not actual[live:].any()
 
 
 def test_attn_res_token_counts_reuse_compilation():
