@@ -2145,12 +2145,19 @@ def attnres_combine_partial_dual(
     eps_partial,
     scratch_a,
     scratch_b,
+    scores=None,
+    next_scores=None,
 ):
     """:func:`attnres_combine` and then :func:`attnres_partial_dual`.
 
     The combine reads ``scratch`` before the partials overwrite theirs, so
     ``scratch`` may be ``scratch_a`` or ``scratch_b``. CDNA5 runs both in one
     launch when there is an out-norm and at least one block.
+
+    Where :func:`attnres_column_partials_available` holds, ``next_scores``
+    (``(wp_a, wp_b, scores)`` of a later launch over the same ``blocks``)
+    also stores that launch's snapshot scores, which it then takes as
+    ``scores``; its partials keep their bits.
 
     Returns:
         ``out``.
@@ -2174,10 +2181,26 @@ def attnres_combine_partial_dual(
             eps_partial,
             scratch_a,
             scratch_b,
+            scores=scores,
+            next_scores=next_scores,
         )
+    if scores is not None or next_scores is not None:
+        raise ValueError("AttnRes snapshot scores need the CDNA5 combined launch")
     attnres_combine(prefix, wp, out_norm_w, eps, scratch, out)
     attnres_partial_dual(blocks, wp_a, wp_b, eps_partial, scratch_a, scratch_b)
     return out
+
+
+def attnres_column_partials_available(tokens, num_blocks):
+    """Whether :func:`attnres_combine_partial_dual` with an out-norm stores
+    and takes snapshot scores for ``tokens`` rows over ``num_blocks``."""
+    if not current_platform().is_cdna5:
+        return False
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
+        attn_res_column_partials_serve,
+    )
+
+    return attn_res_column_partials_serve(tokens, num_blocks)
 
 
 @triton.jit
