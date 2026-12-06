@@ -383,7 +383,8 @@ registers instead of direct-to-LDS copies.
   for a 2048-wide weight up to 128 rows (256 programs), 64 x 32 above, 128 x
   64 at 65-128 rows and 128 x 128 above 128 rows of a 12352-wide one. The
   four waves are 2 x 2; `BLOCK_K` is 128 while one stage (both operand tiles)
-  stays within 32 KB, else 64; `DEPTH` is the deepest prefetch that divides
+  stays within 32 KB and `K` holds two such tiles, else 64 (a program
+  needs at least two K tiles); `DEPTH` is the deepest prefetch that divides
   the K tiles within 64 KB of operands in registers ahead of the LDS tile
   (more measured no faster, less exposes the load latency); accumulators move
   to AGPRs from a 128 x 128 tile. Program `pid` (after the XCD remap) takes
@@ -399,7 +400,11 @@ registers instead of direct-to-LDS copies.
 - Iteration for K tile `t`: the `16x16x32` MFMAs of tile `t` run from
   registers while tile `t + 1` moves from registers into the other LDS buffer
   and tile `t + 1 + DEPTH` is requested into the freed registers; one barrier,
-  then tile `t + 1` is read back. The last iterations reload the last K tile
+  then tile `t + 1` is read back. K tile `t` is always staged in buffer
+  `t % 2`, whose last readers (of tile `t - 2`) passed the previous barrier:
+  the loop body unrolls an even number of K tiles (`DEPTH`, or twice an odd
+  `DEPTH`) and the K tiles an odd count leaves over follow the loop. The last
+  iterations reload the last K tile
   into a buffer nothing reads. The MFMA scheduler (`schedule_hint`) interleaves.
 - Why registers: it was built when a whole-GPU direct-to-LDS weight stream
   measured near 4.2 TB/s at any pipeline depth (the pipelined GEMM's 128 x 128

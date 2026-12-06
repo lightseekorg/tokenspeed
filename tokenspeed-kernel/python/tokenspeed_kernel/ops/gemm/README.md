@@ -131,7 +131,7 @@ unless it runs a row count that selects them. The AMD ops README records the ker
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
 
-#### hipBLASLt-free Qwen4 serving (gfx950)
+### hipBLASLt-free Qwen4 serving (gfx950)
 
 hipBLASLt is the performance bar and the oracle of the gfx950 Gluon GEMMs,
 not a serving path: on the Qwen4-35B-A3B projections the registry's

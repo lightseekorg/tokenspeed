@@ -845,7 +845,8 @@ if platform.is_amd:
     ) -> torch.Tensor:
         """``x @ weight.T`` with direct-to-LDS whole-K tiles on measured shapes.
 
-        A row's bits depend only on that row and the weight.
+        Within one measured row range (one ``ROTATE_K``), a row's bits depend
+        only on that row and the weight.
 
         Args:
             x: ``[M, K]`` contiguous bf16 activation, 16-byte aligned.

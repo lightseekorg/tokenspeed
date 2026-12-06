@@ -379,6 +379,24 @@ def test_matches_fp64_reference(name: str, n: int, k: int, m: int):
         _close(actual[:, cols], a.double() @ weight[cols].double().T)
 
 
+@pytest.mark.parametrize("k", [128, 320, 576])
+@pytest.mark.parametrize("n,m", [(2048, 33), (2048, 128), (12352, 256)])
+def test_regtile_alternates_lds_buffers_at_any_k_tile_count(k: int, n: int, m: int):
+    """K tile t is staged in LDS buffer t % 2 whatever the tile count and
+    prefetch depth: two K tiles (K = 128), an odd count with a prefetch
+    depth of 1 (K = 320: 5 tiles) and of 3 (K = 576: 9 tiles on the 32 x 32
+    tile)."""
+    launch = _GEMMS["regtile"].launch
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a = torch.randint(-8, 9, (m, k), device="cuda", generator=generator)
+    weight = torch.randint(-8, 9, (n, k), device="cuda", generator=generator)
+    exact = (a.double() @ weight.double().T).to(torch.bfloat16)
+    actual = launch(a.to(torch.bfloat16), weight.to(torch.bfloat16))
+    assert torch.equal(_bits(actual), _bits(exact))
+    a, weight = _problem(n, k, m)
+    _close(launch(a, weight), a.double() @ weight.double().T)
+
+
 @pytest.mark.parametrize("m", [5, 64])
 def test_stream_matches_fp64_reference_on_the_lm_head(m: int):
     """Column blocks across the slab ranges of different programs."""
