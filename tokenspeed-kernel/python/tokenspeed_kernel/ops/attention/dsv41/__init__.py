@@ -2437,12 +2437,44 @@ def select_verify_budget(
 ) -> None:
     """Select the optimal verify query budget directly on device.
 
-    Reads slot-indexed FP32 confidence logits ``latest_scores`` [slots, D] and
-    live context lengths ``seq_lens`` [bs] for active requests ``request_slots``
-    [bs], matches ``max(seq_lens) + context_advance`` against calibration buckets
-    ``profile_ranges`` [P, 2], and writes int32 ``[selected_q, min_ctx, max_ctx]``
-    to ``selected_out``. Missing profiles, non-finite slots, zero context lengths,
-    or small batches keep ``padded_bs * (D + 1)``.
+    Matches ``max(seq_lens) + context_advance`` against the calibration
+    profiles, evaluates expected accepted tokens per millisecond across
+    candidate budgets, and writes int32 ``[selected_q, min_ctx, max_ctx]`` to
+    ``selected_out``. Missing profiles, non-finite slots, non-positive context
+    lengths, invalid latencies, or batches smaller than ``min_batch_size`` fall
+    back to the full budget ``padded_bs * (D + 1)``.
+
+    Args:
+        latest_scores: FP32 device tensor of shape ``[slots, D]`` (unit column
+            stride) holding per-slot confidence logits for each draft position.
+        request_slots: Contiguous ``int32`` or ``int64`` device tensor of shape
+            ``[bs]`` (``bs <= padded_bs``) mapping each live request to its row
+            in ``latest_scores``.
+        seq_lens: Contiguous ``int32`` or ``int64`` device tensor of shape
+            ``[bs]`` giving each live request's context length in tokens.
+        profile_ranges: Contiguous ``int32`` device tensor of shape ``[P, 2]``
+            with inclusive ``[min_ctx, max_ctx]`` token bounds per profile; the
+            first matching profile is selected.
+        profile_native_ms: Contiguous FP32 device tensor of shape ``[P]``
+            holding the full-budget step latency in milliseconds per profile.
+        profile_capacities: Contiguous ``int32`` device tensor of shape ``[C]``
+            of candidate total verification query budgets in tokens, ordered
+            descending so ties favor the larger budget. Only budgets in
+            ``[padded_bs, padded_bs * (D + 1))`` are eligible.
+        profile_step_ms: Contiguous FP32 device tensor of shape ``[P, C]``
+            giving each candidate budget's calibrated step latency in
+            milliseconds (including policy overhead) for each profile.
+        selected_out: Contiguous ``int32`` device tensor of shape ``[3]``
+            mutated in place with ``[selected_q, min_ctx, max_ctx]`` in tokens.
+        padded_bs: Positive padded graph batch size used to compute the full
+            budget ``padded_bs * (D + 1)``.
+        context_advance: Non-negative token offset added to ``max(seq_lens)``
+            when matching ``profile_ranges``.
+        min_batch_size: Minimum live request count ``bs`` (>= 1) required
+            before packed budget reduction is considered.
+        min_gain: Relative throughput-rate improvement threshold in ``[0, 1)``
+            that the winning candidate must strictly exceed over the native
+            rate ``full_reward / native_ms``.
     """
     if latest_scores.ndim != 2 or latest_scores.dtype != torch.float32:
         raise ValueError("latest verification scores must be FP32 [slots, draft width]")

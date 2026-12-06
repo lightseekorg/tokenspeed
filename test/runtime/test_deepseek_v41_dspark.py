@@ -806,6 +806,7 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
                 max_req_pool_size=8,
                 vocab_size=adapter.model.config.vocab_size,
                 device="cuda:0",
+                enable_packed_verify=False,
             )
         )
         params = [

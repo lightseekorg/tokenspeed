@@ -92,6 +92,9 @@ class SamplingBackendConfig:
     # Selected-token logprob recipe (see
     # ServerArgs.logprob_order). Behaviour-selecting, so no default either.
     logprob_order: str
+    # Packed CSR vs fixed-width speculative verification. Behaviour-selecting,
+    # so every constructor names it explicitly.
+    enable_packed_verify: bool
 
     # Only ascend_full applies the optional top-p candidate truncation.
     npu_sampling_top_p_top_k_cap: bool = False
@@ -136,7 +139,6 @@ class SamplingBackendConfig:
     # Attention TP group for sampler-output broadcast (rank 0 wins).
     tp_group: tuple[int, ...] | None = None
     enable_tp_sync: bool = True
-    enable_packed_verify: bool = False
 
     @classmethod
     def from_server_args(

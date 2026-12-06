@@ -870,6 +870,7 @@ def _check_prefill_count_weights_on_cuda():
         enable_speculative_sampling=False,
         sampling_stream="per-request",
         logprob_order="torch",
+        enable_packed_verify=False,
     )
     params = [SamplingParams(seed=3), SamplingParams(seed=4)]
     for backend_type in (

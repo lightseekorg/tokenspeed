@@ -90,7 +90,7 @@ per-request windows and reserve one packed index history; their internal query
 tiling remains responsible for bounding score memory. Cache planning uses the
 same capability check as window merging.
 
-# Device verification budget selector (`select_verify_budget`)
+## Device verification budget selector (`select_verify_budget`)
 
 `dsv41.select_verify_budget` evaluates `VerifyBudgetPolicy` directly on GPU for a
 decode batch (`request_slots`, `seq_lens`, `latest_scores`) against the bucket's
