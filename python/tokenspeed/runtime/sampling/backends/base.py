@@ -675,14 +675,24 @@ class SamplingBackend(ABC):
         predict: torch.Tensor,
         accept_index: torch.Tensor,
         accept_length: torch.Tensor,
+        *,
+        count_bonus: bool = False,
     ) -> None:
         """Commit a draft prefix followed by its target correction/bonus token.
 
         ``targets`` is each row's token, or its ``[bs, n]`` target row whose
         token at the cutoff is taken; ``lengths`` past ``n`` count as ``n``.
+        ``accept_length`` gets the accepted drafts, plus the target token
+        with ``count_bonus``.
         """
         write_synthetic_verify_outputs(
-            candidates, targets, lengths, predict, accept_index, accept_length
+            candidates,
+            targets,
+            lengths,
+            predict,
+            accept_index,
+            accept_length,
+            count_bonus=count_bonus,
         )
 
     def cuda_graph_capture_variants(self, num_tokens_per_req: int) -> tuple[str, ...]:

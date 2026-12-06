@@ -35,6 +35,7 @@ def _write_synthetic_outputs(
     targets_stride,
     WIDTH: tl.constexpr,
     TARGET_ROWS: tl.constexpr,
+    BONUS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -53,11 +54,13 @@ def _write_synthetic_outputs(
     tl.store(
         accept_index + row * WIDTH + col, index.to(accept_index.dtype.element_ty), live
     )
-    tl.store(accept_length + row, (length - 1).to(accept_length.dtype.element_ty))
+    tl.store(
+        accept_length + row, (length - 1 + BONUS).to(accept_length.dtype.element_ty)
+    )
 
 
 def write_synthetic_outputs(
-    candidates, targets, lengths, predict, accept_index, accept_length
+    candidates, targets, lengths, predict, accept_index, accept_length, *, bonus=0
 ):
     rows, width = candidates.shape
     _write_synthetic_outputs[(rows,)](
@@ -71,5 +74,6 @@ def write_synthetic_outputs(
         targets.stride(0),
         WIDTH=width,
         TARGET_ROWS=targets.ndim == 2,
+        BONUS=bonus,
         BLOCK=triton.next_power_of_2(width),
     )

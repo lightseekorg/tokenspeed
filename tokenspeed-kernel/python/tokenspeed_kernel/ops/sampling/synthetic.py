@@ -30,6 +30,8 @@ def write_synthetic_verify_outputs(
     predict: torch.Tensor,
     accept_index: torch.Tensor,
     accept_length: torch.Tensor,
+    *,
+    count_bonus: bool = False,
 ) -> None:
     """Commit each row's draft prefix followed by its target token.
 
@@ -45,7 +47,9 @@ def write_synthetic_verify_outputs(
         predict: Contiguous ``[rows * width]`` committed tokens.
         accept_index: Contiguous ``[rows, width]`` flat candidate index of each
             accepted token, ``-1`` past ``L``.
-        accept_length: Contiguous ``[rows]``, written ``L - 1``.
+        accept_length: Contiguous ``[rows]``, written ``L - 1``, or ``L``
+            with ``count_bonus``.
+        count_bonus: Count the target token in ``accept_length`` too.
 
     Raises:
         ValueError: A tensor is not the shape, layout, or device described.
@@ -81,7 +85,13 @@ def write_synthetic_verify_outputs(
         )
 
         write_synthetic_outputs(
-            candidates, targets, lengths, predict, accept_index, accept_length
+            candidates,
+            targets,
+            lengths,
+            predict,
+            accept_index,
+            accept_length,
+            bonus=int(count_bonus),
         )
         return
     # CPU reference for the output contract; CUDA always uses the fused kernel.
@@ -103,4 +113,4 @@ def write_synthetic_verify_outputs(
             -1,
         )
     )
-    accept_length.copy_(length - 1)
+    accept_length.copy_(length - 1 + int(count_bonus))
