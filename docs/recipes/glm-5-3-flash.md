@@ -1,9 +1,10 @@
 # GLM 5.3 Flash
 
-TokenSpeed automatically configures the GLM-5.3-Flash KDA/DSA backends and
-supports MTP from the base checkpoint. On platforms without DeepGEMM,
-four-stream mHC uses a portable Triton path and switches to its tiled prefill
-projection above 256 tokens.
+TokenSpeed automatically configures the GLM-5.3-Flash Kimi Delta Attention
+(KDA) and DeepSeek Sparse Attention (DSA) backends and supports multi-token
+prediction (MTP) from the base checkpoint. On platforms without DeepGEMM, the
+four-stream hyper-connections (mHC) use a portable Triton path and switch to a
+tiled prefill projection above 256 tokens.
 
 ## Prerequisites
 

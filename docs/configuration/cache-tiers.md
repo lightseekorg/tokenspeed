@@ -134,6 +134,7 @@ TP 4 and 39% at TP 8, where the recurrent state keeps splitting across the
 ranks but the two KV heads stop at TP 2. Sizes that count parents (the
 ratios and the derived retraction snapshot pool) pin that much more Host
 memory; the gigabyte sizes keep their byte budget.
+
 Every rank of a node pins its Host buffers at the same point of startup, so
 each rank checks the Host L2 and the retraction snapshot pool against an
 equal share of the Host memory its node has available, less
@@ -144,15 +145,17 @@ what the process's memory cgroup still allows (its limit, `memory.max` or
 the tightest limit over its cgroup and the ones above it, found through
 `/proc/self/mountinfo`), so a container or a Slurm step is sized against its
 own limit; the sizing warning and the refusal name which one was used.
+
 Each buffer counts at the size its configured pinned
 allocator reserves. When the CUDA/ROCm allocator supports it, the launcher sets
 `pinned_max_round_threshold_mb:1024` as the default before starting the ranks.
 Allocations up to 1 GiB round to a power of two; larger buffers use their
 requested size.
 This avoids reserving 274.88 GB for a 140 GB L2 buffer. Allocators without this
-option keep their native defaults. The capability probe has a 60-second timeout.
-Probe failures stop startup. Explicit thresholds and other allocator options
-are preserved. To override the default, set
+option keep their native defaults.
+
+The capability probe has a 60-second timeout. Probe failures stop startup.
+Explicit thresholds and other allocator options are preserved. To override the default, set
 `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:<MiB>` before launch;
 the legacy `PYTORCH_CUDA_ALLOC_CONF` and `PYTORCH_HIP_ALLOC_CONF` variables
 take precedence, in that order. The check reads the effective allocator
