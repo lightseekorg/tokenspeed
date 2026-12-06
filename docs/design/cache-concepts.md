@@ -3535,10 +3535,14 @@ including those used by Index-K. The model passes its canonical Top-K and
 positions to `prepare_sparse_kv_access`, which returns projection destinations:
 hot rows for decode, or ordinary history rows
 for a field on device. The router substitutes the prepared hot read indices
-and write locations at leaf dispatch. An offloaded compute access requires a
-prepare for the same step and forward family. Index-K and shared-selection
-consumers keep canonical history IDs; models use the returned destinations
-without accessing the engine's tags or constructing physical field IDs.
+and write locations at leaf dispatch; custom sparse attention paths that invoke
+their own kernel directly can query `offloads_sparse_kv(layer)` and
+`sparse_kv_read_indices(layer, selection)` to obtain the same prepared hot-row
+mapping without reaching into private adapter state. An offloaded compute access
+requires a prepare for the same step and forward family. Index-K and
+shared-selection consumers keep canonical history IDs; models use the returned
+destinations without accessing the engine's tags or constructing physical field
+IDs.
 
 **Lookup and replacement.** Each field has a request-private LRU permutation
 over ordinary hot slots. A resolve processes the multi-query selection union
