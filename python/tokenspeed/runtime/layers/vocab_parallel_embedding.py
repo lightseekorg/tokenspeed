@@ -491,6 +491,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         reduce_results: bool = True,
         *,
         query_shard: QueryShardPlan | None = None,
+        block_fill: tuple[torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
         """Forward pass for the vocabulary parallel embedding.
 
@@ -508,12 +509,23 @@ class VocabParallelEmbedding(torch.nn.Module):
                 share the shard's gather order, so no permutation is
                 needed): the same bytes as the replicated all-reduce, the
                 rows this rank holds.
+            block_fill: Optional ``(row, width)``: of every ``width``
+                consecutive rows of ``input_`` (whose count it divides), all
+                but the first take ``row`` as this rank's contribution, before
+                any reduction (a draft block's mask rows); not under a shard.
 
         Returns:
             The output tensor.
 
         """
         sharded = query_shard is not None and query_shard.size > 1
+        if block_fill is not None and (
+            query_shard is not None or input_.numel() % block_fill[1]
+        ):
+            raise ValueError(
+                "block_fill takes whole blocks of unsharded rows, got "
+                f"{input_.numel()} rows in blocks of {block_fill[1]}"
+            )
         if sharded and self.tp_size > 1:
             if not reduce_results:
                 raise ValueError("a query-sharded embedding lookup reduces its rows")
@@ -534,16 +546,20 @@ class VocabParallelEmbedding(torch.nn.Module):
             return token_reduce_scatter(
                 self._partial_lookup(ids), self.tp_group, counts
             )
-        output_parallel = self._partial_lookup(input_)
+        output_parallel = self._partial_lookup(input_, block_fill)
         if self.tp_size > 1 and reduce_results:
             return all_reduce(output_parallel, self.tp_group)
         return output_parallel
 
-    def _partial_lookup(self, input_: torch.Tensor) -> torch.Tensor:
+    def _partial_lookup(
+        self,
+        input_: torch.Tensor,
+        block_fill: tuple[torch.Tensor, int] | None = None,
+    ) -> torch.Tensor:
         """This rank's vocab shard's contribution to every row of ``input_``:
         the embedding of ids inside the shard, zero rows for the others. The
         sum over the TP group is the full embedding; a single rank's shard is
-        the whole table."""
+        the whole table. ``block_fill`` as :meth:`forward` takes it."""
         if self._fused_shard_gather(input_):
             # One gather resolves the shard mask, the local index and the
             # zeroing of other ranks' rows.
@@ -561,7 +577,15 @@ class VocabParallelEmbedding(torch.nn.Module):
                     self.shard_indices.added_vocab_start_index,
                     self.shard_indices.added_vocab_end_index,
                 ),
+                block_fill=block_fill,
             )
+        output = self._unfused_lookup(input_)
+        if block_fill is not None:
+            fill, width = block_fill
+            output.view(-1, width, output.shape[-1])[:, 1:].copy_(fill)
+        return output
+
+    def _unfused_lookup(self, input_: torch.Tensor) -> torch.Tensor:
         if self.tp_size == 1:
             # No shard mask here: clamp the out-of-range ids CUDA-graph capture warmup can feed.
             masked_input = input_.clamp(min=0, max=self.num_embeddings_padded - 1)

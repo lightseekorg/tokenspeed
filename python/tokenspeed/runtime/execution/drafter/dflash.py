@@ -501,6 +501,35 @@ class DFlash(BaseDrafter):
             input_embeds.zero_()
         return input_embeds
 
+    def _block_embeds(self, flat_ids: torch.Tensor) -> torch.Tensor:
+        """The draft blocks' first-layer input: :meth:`_first_layer_embeds`
+        of each block's anchor, then ``mask_embedding_partial`` in every later
+        row when the draft has its own mask row.
+
+        A partial lookup is this rank's contribution as the mask row's
+        partial is, so the lookup writes those rows in its own launch.
+        """
+        mask = self.mask_embedding_partial
+        if mask is None:
+            return self._first_layer_embeds(flat_ids)
+        if (
+            self._first_layer_input == "partial"
+            and type(self)._first_layer_embeds is DFlash._first_layer_embeds
+            and isinstance(self.embed_tokens, VocabParallelEmbedding)
+            and mask.dtype == self.embed_tokens.weight.dtype
+            and mask.is_contiguous()
+        ):
+            return self.embed_tokens(
+                flat_ids,
+                reduce_results=False,
+                block_fill=(mask, self.draft_query_width),
+            )
+        input_embeds = self._first_layer_embeds(flat_ids)
+        input_embeds.view(-1, self.draft_query_width, input_embeds.shape[-1])[
+            :, 1:
+        ].copy_(mask)
+        return input_embeds
+
     def _first_layer_input_mode(self) -> str:
         """How the drafter hands the embedding to the draft's first layer.
 
@@ -1575,12 +1604,7 @@ class DFlash(BaseDrafter):
         ctx = self._block_context(bs, metadata_num_extends)
 
         flat_ids = block_ids.reshape(-1)
-        input_embeds = self._first_layer_embeds(flat_ids)
-        if self.mask_embedding_partial is not None:
-            # Row 0 is the anchor; every later row is the mask token.
-            input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
-                self.mask_embedding_partial
-            )
+        input_embeds = self._block_embeds(flat_ids)
 
         with torch.inference_mode():
             logits_output = self.draft_model_runner.forward(

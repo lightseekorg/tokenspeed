@@ -203,6 +203,37 @@ def test_a_replicated_draft_takes_the_whole_embedding() -> None:
     assert torch.equal(drafter._first_layer_embeds(ids), TABLE[ids])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused lookup is CUDA")
+@pytest.mark.parametrize(
+    ("rank", "sharded"), [(0, True), (3, True), (1, False)], ids=str
+)
+def test_block_embeds_take_the_mask_row_after_each_anchor(rank, sharded) -> None:
+    """Every block row after its anchor takes the draft's mask row partial:
+    the partial lookup writes it in its launch, other lookups after it."""
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    if sharded:
+        mapping = Mapping(rank=rank, world_size=8, attn_tp_size=8)
+        embed = _embedding(VOCAB, 16, TABLE, rank, 8)
+    else:
+        mapping = Mapping(rank=rank, world_size=4, attn_tp_size=1, attn_dp_size=4)
+        embed = _embedding(VOCAB, 16, TABLE, 0, None)
+    drafter = DFlash.__new__(DFlash)
+    drafter.model = _draft(mapping, 16)
+    drafter.embed_tokens = embed.to("cuda")
+    drafter._first_layer_input = drafter._first_layer_input_mode()
+    assert drafter._first_layer_input == ("partial" if sharded else "full")
+    drafter.draft_query_width = 4
+    row = torch.arange(16, device="cuda").bfloat16() - 7.5
+    drafter.mask_embedding_partial = row if rank == 0 or not sharded else row * 0
+    ids = torch.tensor([3, 200, 17, 9, 255, 1, 0, 64], device="cuda")
+    expected = drafter._first_layer_embeds(ids).view(2, 4, 16)
+    expected[:, 1:] = drafter.mask_embedding_partial
+    assert torch.equal(drafter._block_embeds(ids), expected.view(8, 16))
+    drafter.mask_embedding_partial = None
+    assert torch.equal(drafter._block_embeds(ids), drafter._first_layer_embeds(ids))
+
+
 def test_an_embedding_sharded_over_another_group_is_refused() -> None:
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
 

@@ -657,6 +657,36 @@ def test_vocab_shard_embedding_masks_other_shards(
         )
 
 
+@pytest.mark.parametrize("width", [1, 4, 8])
+def test_vocab_shard_embedding_fills_every_row_after_a_block_anchor(
+    width: int, device: str
+) -> None:
+    """``block_fill`` writes its row, as given, over every row of a block but
+    the first, which keeps its ID's (or another shard's zero) row."""
+    from tokenspeed_kernel.ops.embedding import vocab_shard_embedding
+
+    torch.manual_seed(5)
+    weight = torch.randn(48, 96, device=device, dtype=torch.bfloat16)
+    ids = torch.randint(0, 80, (3, width), device=device, dtype=torch.int64)
+    fill = torch.randn(96, device=device, dtype=torch.bfloat16)
+    fill[::7] = -0.0
+    shard = ((16, 64), 0, (64, 64))
+    expected = vocab_shard_embedding(weight, ids, *shard).view(-1, width, 96)
+    expected[:, 1:] = fill
+    out = vocab_shard_embedding(weight, ids, *shard, block_fill=(fill, width))
+    assert torch.equal(
+        out.view(torch.int16), expected.view(out.shape).view(torch.int16)
+    )
+    for bad in (
+        (fill[:95], width),
+        (fill.float(), width),
+        (torch.randn(96, 2, device=device, dtype=torch.bfloat16)[:, 0], width),
+        (fill, 0),
+    ):
+        with pytest.raises(ValueError, match="block_fill"):
+            vocab_shard_embedding(weight, ids, *shard, block_fill=bad)
+
+
 def test_only_the_cuda_rope_stores_kv_in_its_launch(device: str) -> None:
     """The Triton rope declines a fused K/V write, and refuses one it is forced to take."""
     from tokenspeed_kernel.ops.embedding.triton import triton_embedding_rope
