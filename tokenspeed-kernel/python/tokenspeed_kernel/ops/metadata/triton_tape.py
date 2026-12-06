@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Portable Triton interpreter for the prep tape (one program per op).
+"""Portable Triton interpreter for the prep tape (a few programs per op).
 
 Descriptor fields and register semantics match ``prep_tape.py``; pointers
 travel as int64 immediates or register references and are dereferenced via
@@ -44,6 +44,9 @@ def _resolve(v, regs_ptr):
 @triton.jit
 def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
     d = descs_ptr + tl.program_id(0) * 8
+    # The programs along axis 1 share the op's range, one block apart.
+    first = tl.program_id(1).to(tl.int64) * BLOCK
+    step = tl.num_programs(1).to(tl.int64) * BLOCK
     opcode = tl.load(d)
     dst = tl.cast(_resolve(tl.load(d + 1), regs_ptr), tl.pointer_type(tl.int32))
     src = tl.cast(_resolve(tl.load(d + 2), regs_ptr), tl.pointer_type(tl.int32))
@@ -55,17 +58,17 @@ def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
 
     if opcode == 0:  # FILL: dst[0:n] = scalar
-        for base in range(0, n, BLOCK):
+        for base in range(first, n, step):
             o = base + offs
             tl.store(dst + o, tl.full([BLOCK], 0, tl.int32) + scalar, mask=o < n)
     elif opcode == 1:  # COPY: dst[0:n] = src[soff : soff + n]
         soff = _resolve(stride, regs_ptr)
-        for base in range(0, n, BLOCK):
+        for base in range(first, n, step):
             o = base + offs
             v = tl.load(src + soff + o, mask=o < n, other=0)
             tl.store(dst + o, v, mask=o < n)
     elif opcode == 2:  # GATHER: dst[i] = src[idx[i]], idx<0 -> scalar
-        for base in range(0, n, BLOCK):
+        for base in range(first, n, step):
             o = base + offs
             mask = o < n
             j = tl.load(idx + o, mask=mask, other=0)
@@ -73,7 +76,7 @@ def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
             tl.store(dst + o, tl.where(j >= 0, v, scalar.to(tl.int32)), mask=mask)
     elif opcode == 3:  # COPY2D with column pad; stride = dst row stride
         total = n * stride
-        for base in range(0, total, BLOCK):
+        for base in range(first, total, step):
             o = base + offs
             mask = o < total
             r = o // stride
@@ -82,7 +85,7 @@ def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
             tl.store(dst + o, tl.where(c < m, v, scalar.to(tl.int32)), mask=mask)
     elif opcode == 4:  # FILLTAIL: dst[n:m] = scalar
         start = tl.maximum(n, 0) // BLOCK * BLOCK
-        for base in range(start, m, BLOCK):
+        for base in range(start + first, m, step):
             o = base + offs
             mask = (o >= n) & (o < m)
             if stride == 0:
@@ -93,7 +96,7 @@ def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
     elif opcode == 5:  # STATE_PAGES: two-slot table, row stride m
         rows = src  # [n, m] block table: slot 0 input checkpoint, slot 1 live
         state_out = idx  # second output rides the idx slot
-        for base in range(0, n, BLOCK):
+        for base in range(first, n, step):
             o = base + offs
             mask = o < n
             checkpoint = tl.load(rows + o * m, mask=mask, other=0)
@@ -102,15 +105,26 @@ def _prep_tape_kernel(descs_ptr, regs_ptr, BLOCK: tl.constexpr):
             tl.store(state_out + o, working, mask=mask)
 
 
-def run_tape(descs, regs) -> None:
-    """Execute ordered stages, with one parallel program per descriptor."""
+_BLOCK = 1024
+_BLOCKS_PER_PROGRAM = 1
+_MAX_PROGRAMS_PER_OP = 32
+
+
+def run_tape(descs, regs, extents) -> None:
+    """Execute ordered stages; each descriptor's range is split over programs.
+
+    ``extents`` holds each stage's largest destination size (a tuple when
+    ``descs`` is): a tail fill scrubs up to a buffer's capacity every step,
+    so wide ranges take several programs, each a few wide blocks.
+    """
     if isinstance(descs, tuple):
-        for stage in descs:
-            run_tape(stage, regs)
+        for stage, extent in zip(descs, extents, strict=True):
+            run_tape(stage, regs, extent)
         return
     n_ops = descs.shape[0]
     if n_ops == 0:
         return
-    # A tail fill scrubs up to a buffer's capacity (thousands of entries)
-    # every step, so each program takes wide blocks.
-    _prep_tape_kernel[(n_ops,)](descs, regs, BLOCK=1024, num_warps=4)
+    programs = min(
+        _MAX_PROGRAMS_PER_OP, max(1, -(-extents // (_BLOCK * _BLOCKS_PER_PROGRAM)))
+    )
+    _prep_tape_kernel[(n_ops, programs)](descs, regs, BLOCK=_BLOCK, num_warps=4)
