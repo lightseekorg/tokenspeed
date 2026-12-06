@@ -6033,9 +6033,21 @@ class KimiLinearModel(nn.Module):
 
         ``block_residual`` is block-major.
         """
-        captured = self._dspark_capture_stream(layer_idx, prefix_sum, block_residual)
         capture_idx = self._dflash_capture_idx_map[layer_idx]
         dspark_context = ctx.dspark_context_producer
+        sink = ctx.target_capture_sink if dspark_context is None else None
+        if self.dflash_aux_stream != "attn_res" and (
+            dspark_context is not None or sink is not None
+        ):
+            # Both read the prefix stream in stream order and keep no
+            # reference to it, and a sink's forward stores no hidden
+            # capture, so the stream needs no copy before the next layer.
+            if dspark_context is not None:
+                dspark_context.add_capture(projected_context, capture_idx, prefix_sum)
+            else:
+                sink.on_target_capture(capture_idx, prefix_sum)
+            return
+        captured = self._dspark_capture_stream(layer_idx, prefix_sum, block_residual)
         if dspark_context is not None:
             dspark_context.add_capture(projected_context, capture_idx, captured)
         else:
