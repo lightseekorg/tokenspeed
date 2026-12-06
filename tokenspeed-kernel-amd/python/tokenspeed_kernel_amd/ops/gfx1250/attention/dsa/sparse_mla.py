@@ -89,11 +89,16 @@ _TOPK_COMPACT_MIN_COLS = 65536
 # 219.9 us); the selection and its order are unchanged.
 _TOPK_COMPACT_BLOCK_N = 8192
 _TOPK_COMPACT_NUM_WARPS = 32
-# Their first pass counts only the buckets that evenly spaced runs of a row's
-# keys place around its threshold, from rows this long.
-_SAMPLE_RUNS = gl.constexpr(4)
-_SAMPLE_N = gl.constexpr(2048)
+# From rows this long, their first pass counts only the buckets above the one
+# where a sample estimates _SAMPLE_REACH * topk keys: a causal row's first
+# _SAMPLE_HEAD and last _SAMPLE_TAIL keys (sinks, local context) whole, and
+# _SAMPLE_RUNS runs of _SAMPLE_RUN keys evenly spaced between them.
 _SAMPLE_MIN_LEN = gl.constexpr(65536)
+_SAMPLE_HEAD = gl.constexpr(1024)
+_SAMPLE_TAIL = gl.constexpr(4096)
+_SAMPLE_RUNS = gl.constexpr(32)
+_SAMPLE_RUN = gl.constexpr(256)
+_SAMPLE_REACH = gl.constexpr(4)
 _DECODE_TOPK_BLOCK_N = 8192
 _DECODE_TOPK_NUM_WARPS = 32
 _DECODE_TOPK_WAVES_PER_EU = 1
@@ -617,7 +622,7 @@ def _replica_counts(
 
 
 @gluon.jit
-def _sample_bucket_range(
+def _sample_threshold_bucket(
     candidate_logits,
     candidate_len,
     histogram,
@@ -627,78 +632,106 @@ def _sample_bucket_range(
     first_layout: gl.constexpr,
     HIST_REPLICAS: gl.constexpr,
 ):
-    """Return first-pass buckets ``[low, high]`` that hold the row's threshold
-    key with high probability, from evenly spaced runs of the row's keys: the
-    runs' count above the threshold is about ``expected``, and the bounds sit
-    four and five deviations out."""
-    elems: gl.constexpr = _SAMPLE_N // (32 * gl.num_warps())
-    sample_layout: gl.constexpr = _vector_layout(gl.num_warps(), elems)
-    stride = ((candidate_len - _SAMPLE_N) // (_SAMPLE_RUNS - 1)) & -4
-    lanes = gl.arange(0, _SAMPLE_N, layout=sample_layout) // elems
-    for run in gl.static_range(_SAMPLE_RUNS):
-        offsets = run * stride + gl.arange(0, _SAMPLE_N, layout=sample_layout)
-        offsets = gl.max_contiguous(gl.multiple_of(offsets.to(gl.int32), 4), 4)
-        keys = _fp32_to_topk_key(gl.load(candidate_logits + offsets))
-        histogram.atomic_scatter_add(
-            gl.full([_SAMPLE_N], 1, gl.int32, layout=sample_layout),
-            (keys >> (32 - _RADIX0_BITS)).to(gl.int32) * HIST_REPLICAS
-            + (lanes & (HIST_REPLICAS - 1)),
-            axis=0,
-        )
-    counts = _replica_counts(histogram, slot_layout, first_layout, HIST_REPLICAS)
-    cumulative = gl.cumsum(counts, 0).to(gl.float32)
-    expected = (topk * _SAMPLE_RUNS * _SAMPLE_N) / candidate_len.to(gl.float32)
-    spread = gl.sqrt(expected)
-    low = gl.sum((cumulative < expected - 4.0 * spread).to(gl.int32), axis=0)
-    high = gl.sum((cumulative < expected + 5.0 * spread + 8.0).to(gl.int32), axis=0)
+    """Return the first-pass bucket down to which the row likely holds
+    ``_SAMPLE_REACH * topk`` keys.
+
+    A causal row's first and last keys (sinks, local context) count whole,
+    in two replicas; short runs evenly spaced between them stand for the
+    rest, in the other two, each key for the share of the row it covers.
+    """
+    gl.static_assert(HIST_REPLICAS == 4, "the sample keeps two pairs of replicas")
+    head_elems: gl.constexpr = _SAMPLE_HEAD // (32 * gl.num_warps())
+    head_layout: gl.constexpr = _vector_layout(gl.num_warps(), head_elems)
+    tail_elems: gl.constexpr = _SAMPLE_TAIL // (32 * gl.num_warps())
+    tail_layout: gl.constexpr = _vector_layout(gl.num_warps(), tail_elems)
+    sample_elems: gl.constexpr = (_SAMPLE_RUNS * _SAMPLE_RUN) // (32 * gl.num_warps())
+    sample_layout: gl.constexpr = _vector_layout(gl.num_warps(), sample_elems)
+    digits: gl.constexpr = 32 - _RADIX0_BITS
+
+    head = gl.arange(0, _SAMPLE_HEAD, layout=head_layout)
+    head_keys = _fp32_to_topk_key(gl.load(candidate_logits + head))
+    histogram.atomic_scatter_add(
+        gl.full([_SAMPLE_HEAD], 1, gl.int32, layout=head_layout),
+        (head_keys >> digits).to(gl.int32) * HIST_REPLICAS
+        + 2
+        + ((head // head_elems) & 1),
+        axis=0,
+    )
+    tail = gl.arange(0, _SAMPLE_TAIL, layout=tail_layout)
+    tail_keys = _fp32_to_topk_key(
+        gl.load(candidate_logits + (candidate_len - _SAMPLE_TAIL) + tail)
+    )
+    histogram.atomic_scatter_add(
+        gl.full([_SAMPLE_TAIL], 1, gl.int32, layout=tail_layout),
+        (tail_keys >> digits).to(gl.int32) * HIST_REPLICAS
+        + 2
+        + ((tail // tail_elems) & 1),
+        axis=0,
+    )
+    interior = candidate_len - _SAMPLE_HEAD - _SAMPLE_TAIL
+    spacing = interior // _SAMPLE_RUNS
+    index = gl.arange(0, _SAMPLE_RUNS * _SAMPLE_RUN, layout=sample_layout)
+    run_start = (
+        _SAMPLE_HEAD + (index // _SAMPLE_RUN) * spacing + (spacing - _SAMPLE_RUN) // 2
+    ) & -4
+    run_keys = _fp32_to_topk_key(
+        gl.load(candidate_logits + run_start + index % _SAMPLE_RUN)
+    )
+    histogram.atomic_scatter_add(
+        gl.full([_SAMPLE_RUNS * _SAMPLE_RUN], 1, gl.int32, layout=sample_layout),
+        (run_keys >> digits).to(gl.int32) * HIST_REPLICAS
+        + ((index // sample_elems) & 1),
+        axis=0,
+    )
+    counts = histogram.load(slot_layout).reshape([1 << _RADIX0_BITS, 2, 2])
+    sampled, whole = gl.split(gl.sum(counts, axis=2))
+    scale = interior.to(gl.float32) / (_SAMPLE_RUNS * _SAMPLE_RUN)
+    estimate = gl.convert_layout(
+        whole.to(gl.float32) + sampled.to(gl.float32) * scale, first_layout
+    )
+    cumulative = gl.cumsum(estimate, 0)
+    high = gl.sum((cumulative < _SAMPLE_REACH * topk).to(gl.int32), axis=0)
     gl.barrier()
     histogram.store(slot_zeros)
     gl.barrier()
-    return low, gl.minimum(high, (1 << _RADIX0_BITS) - 1)
+    return gl.minimum(high, (1 << _RADIX0_BITS) - 1)
 
 
 @gluon.jit
-def _add_ranged_tile(
+def _add_bounded_tile(
     values,
     valid,
     histogram,
-    low,
     high,
-    above,
     value_layout: gl.constexpr,
     BLOCK_N: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
     HIST_REPLICAS: gl.constexpr,
 ):
-    """Count a tile's keys in first-pass buckets ``[low, high]`` and add its
-    keys above them to the per-lane ``above``."""
+    """Count a tile's keys in first-pass buckets ``[0, high]``."""
     digits = (_fp32_to_topk_key(values) >> (32 - _RADIX0_BITS)).to(gl.int32)
-    above += (valid & (digits < low)).to(gl.int32)
     lanes = gl.arange(0, BLOCK_N, layout=value_layout) // LOAD_ELEMS
     histogram.atomic_scatter_add(
         gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
         digits * HIST_REPLICAS + (lanes & (HIST_REPLICAS - 1)),
         axis=0,
-        mask=valid & (digits >= low) & (digits <= high),
+        mask=valid & (digits <= high),
     )
-    return above
 
 
 @gluon.jit
-def _ranged_first_pass(
+def _bounded_first_pass(
     candidate_logits,
     candidate_len,
     histogram,
-    low,
     high,
     value_layout: gl.constexpr,
     BLOCK_N: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
     HIST_REPLICAS: gl.constexpr,
 ):
-    """Count the row's keys in first-pass buckets ``[low, high]`` and return
-    how many lie above them; two full tiles load before their atomics."""
-    above = gl.zeros([BLOCK_N], gl.int32, layout=value_layout)
+    """Count the row's keys in first-pass buckets ``[0, high]``; two full
+    tiles load before their atomics."""
     full_end = candidate_len & -BLOCK_N
     paired_end = candidate_len & -(2 * BLOCK_N)
     for tile_start in range(0, paired_end, 2 * BLOCK_N):
@@ -713,25 +746,21 @@ def _ranged_first_pass(
             BLOCK_N,
             False,
         )
-        above = _add_ranged_tile(
+        _add_bounded_tile(
             first,
             first_valid,
             histogram,
-            low,
             high,
-            above,
             value_layout,
             BLOCK_N,
             LOAD_ELEMS,
             HIST_REPLICAS,
         )
-        above = _add_ranged_tile(
+        _add_bounded_tile(
             second,
             second_valid,
             histogram,
-            low,
             high,
-            above,
             value_layout,
             BLOCK_N,
             LOAD_ELEMS,
@@ -741,13 +770,11 @@ def _ranged_first_pass(
         _, values, valid = _load_topk_tile(
             candidate_logits, tile_start, candidate_len, value_layout, BLOCK_N, False
         )
-        above = _add_ranged_tile(
+        _add_bounded_tile(
             values,
             valid,
             histogram,
-            low,
             high,
-            above,
             value_layout,
             BLOCK_N,
             LOAD_ELEMS,
@@ -757,19 +784,16 @@ def _ranged_first_pass(
         _, values, valid = _load_topk_tile(
             candidate_logits, full_end, candidate_len, value_layout, BLOCK_N, True
         )
-        above = _add_ranged_tile(
+        _add_bounded_tile(
             values,
             valid,
             histogram,
-            low,
             high,
-            above,
             value_layout,
             BLOCK_N,
             LOAD_ELEMS,
             HIST_REPLICAS,
         )
-    return gl.sum(above, axis=0)
 
 
 @gluon.jit
@@ -791,14 +815,13 @@ def _sampled_first_pass(
     over the full histogram.
 
     Exponent buckets crowd, so the full pass's LDS atomics serialize. Long
-    rows count only the buckets a sample of their keys places around the
-    threshold, and the keys above those buckets in registers; a row whose
-    threshold falls outside them counts every bucket after all.
+    rows count only the buckets above the one a sample of their keys places
+    a few times topk keys down, a small share of the row; a row whose count
+    there falls short of topk counts every bucket after all.
     """
-    low = gl.full([], 0, gl.int32)
     high = gl.full([], (1 << _RADIX0_BITS) - 1, gl.int32)
     if candidate_len >= _SAMPLE_MIN_LEN:
-        low, high = _sample_bucket_range(
+        high = _sample_threshold_bucket(
             candidate_logits,
             candidate_len,
             histogram,
@@ -808,11 +831,10 @@ def _sampled_first_pass(
             first_layout,
             HIST_REPLICAS,
         )
-    above = _ranged_first_pass(
+    _bounded_first_pass(
         candidate_logits,
         candidate_len,
         histogram,
-        low,
         high,
         value_layout,
         BLOCK_N,
@@ -820,15 +842,14 @@ def _sampled_first_pass(
         HIST_REPLICAS,
     )
     counts = _replica_counts(histogram, slot_layout, first_layout, HIST_REPLICAS)
-    if (above >= topk) | (above + gl.sum(counts, axis=0) < topk):
+    if gl.sum(counts, axis=0) < topk:
         gl.barrier()
         histogram.store(slot_zeros)
         gl.barrier()
-        above = _ranged_first_pass(
+        _bounded_first_pass(
             candidate_logits,
             candidate_len,
             histogram,
-            gl.full([], 0, gl.int32),
             gl.full([], (1 << _RADIX0_BITS) - 1, gl.int32),
             value_layout,
             BLOCK_N,
@@ -836,13 +857,12 @@ def _sampled_first_pass(
             HIST_REPLICAS,
         )
         counts = _replica_counts(histogram, slot_layout, first_layout, HIST_REPLICAS)
-    bucket, greater, bucket_count = _select_bucket(
+    return _select_bucket(
         counts,
-        topk - above,
+        gl.full([], topk, gl.int32),
         gl.arange(0, 1 << _RADIX0_BITS, layout=first_layout),
         first_group_layout,
     )
-    return bucket, greater + above, bucket_count
 
 
 @gluon.jit
