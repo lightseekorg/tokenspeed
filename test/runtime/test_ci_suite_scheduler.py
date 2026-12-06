@@ -44,6 +44,13 @@ register_cuda_ci(est_time=60, suite="runtime-1gpu")
 _DEVICE_MIB = 1000
 
 
+@pytest.fixture(autouse=True)
+def _isolated_from_the_ci_job(monkeypatch):
+    # These runs happen inside a CI job; keep them out of its summary and dumps.
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("TOKENSPEED_CUDA_COREDUMP", "0")
+
+
 def _file(
     tmp_path: Path,
     name: str,
@@ -211,6 +218,62 @@ def test_a_retriable_failure_reruns_the_file(tmp_path):
         )
         == 0
     )
+
+
+def _counted(tmp_path: Path, name: str, seconds: float, error: str) -> CIRegistry:
+    """A file that counts its runs in ``<name>.runs``, then fails with ``error``."""
+    path = tmp_path / f"test_{name}.py"
+    path.write_text(
+        "import time\n"
+        "def test_it():\n"
+        f"    with open({str(tmp_path / f'{name}.runs')!r}, 'a') as runs:\n"
+        "        runs.write('run\\n')\n"
+        f"    time.sleep({seconds})\n"
+        f"    {error}\n"
+    )
+    return CIRegistry(
+        backend=DeviceBackend.CUDA,
+        filename=str(path),
+        est_time=seconds,
+        suite="runtime-1gpu",
+    )
+
+
+def _runs(tmp_path: Path, name: str) -> int:
+    path = tmp_path / f"{name}.runs"
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+_RETRIABLE = "assert 0.5 > 0.9, 'accuracy too low'"
+_HARD = "raise RuntimeError('broken')"
+
+
+def test_a_failure_drops_a_queued_retry_and_reports_it(tmp_path, caplog):
+    flaky = _counted(tmp_path, "flaky", 0.2, _RETRIABLE)
+    broken = _counted(tmp_path, "broken", 3, _HARD)
+
+    with caplog.at_level(logging.INFO, logger="ci_system.ci_utils"):
+        result = _run(
+            [flaky, broken],
+            max_parallel_files=2,
+            enable_retry=True,
+            retry_wait_seconds=30,
+        )
+    assert result == -1
+    assert _runs(tmp_path, "flaky") == 1
+    log = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"{flaky.filename} (retry not run after another failure)" in log
+
+
+def test_no_retry_starts_after_a_failure(tmp_path):
+    broken = _counted(tmp_path, "broken", 0.2, _HARD)
+    flaky = _counted(tmp_path, "flaky", 3, _RETRIABLE)
+
+    result = _run(
+        [broken, flaky], max_parallel_files=2, enable_retry=True, retry_wait_seconds=0
+    )
+    assert result == -1
+    assert _runs(tmp_path, "flaky") == 1
 
 
 def test_each_file_output_is_printed_as_one_block(tmp_path, caplog):

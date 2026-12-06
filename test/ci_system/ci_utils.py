@@ -179,6 +179,8 @@ def run_unittest_files(
     pending = [(i, test, 1, 0.0) for i, test in enumerate(ordered)]
     running: List[_Attempt] = []
     attempts = max_attempts if enable_retry else 1
+    # Set by a failure without continue_on_error; no file or retry starts after it.
+    stopped = False
 
     def start(index: int, test: CIRegistry, attempt: int) -> _Attempt:
         command = [
@@ -229,7 +231,7 @@ def run_unittest_files(
                 retried_tests.append((filename, run.attempt, "passed"))
             passed_tests.append(filename)
             return True
-        if enable_retry and ret_code == 1 and run.attempt < attempts:
+        if enable_retry and ret_code == 1 and run.attempt < attempts and not stopped:
             is_retriable, reason = is_retriable_failure(output)
             if is_retriable:
                 logger.info(f"\n[CI Retry] {filename} failed with {reason}")
@@ -269,6 +271,12 @@ def run_unittest_files(
                 running.remove(run)
                 if not finish(run, timed_out) and not continue_on_error:
                     # Let the running files finish; start no new one.
+                    stopped = True
+                    for _, test, attempt, _ in pending:
+                        if attempt > 1:
+                            failed_tests.append(
+                                (test.filename, "retry not run after another failure")
+                            )
                     pending.clear()
             # Start the next files in order; a retry waits out its delay.
             while pending:
