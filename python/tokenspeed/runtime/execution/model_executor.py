@@ -2354,12 +2354,16 @@ class ModelExecutor:
         num_extends: int,
         *,
         output_layout: ForwardOutputLayout,
-    ):
+        clamp_output_tokens: bool = False,
+    ) -> bool:
         """Advance accepted inputs and cache lengths together on execution_stream.
 
         Serving calls this after eager execution or graph replay. All writes
         are tensor-only, including padding masks, so recording this update has
         the same semantics. Callers must pass the state-write pool indices.
+        With ``clamp_output_tokens`` the cache-length launch also clamps
+        ``output_tokens`` into the vocabulary, after every read above; returns
+        whether it did (a model with n-gram history does not).
         """
         if self.drafter is None:
             prefill = output_layout.prefill_slice
@@ -2395,7 +2399,12 @@ class ModelExecutor:
                 num_extends,
                 ib.state_write_padding_pool_index,
             )
-            return
+            return False
+        clamp_output_tokens = (
+            clamp_output_tokens
+            and output_tokens.is_contiguous()
+            and output_tokens.dtype in (torch.int32, torch.int64)
+        )
         advance_accepted_frontier(
             req_pool_indices,
             input_lengths,
@@ -2403,7 +2412,13 @@ class ModelExecutor:
             self.runtime_states.valid_cache_lengths,
             num_extends,
             ib.state_write_padding_pool_index,
+            clamp_tokens=(
+                (output_tokens, self.runtime_states.vocab_size - 1)
+                if clamp_output_tokens
+                else None
+            ),
         )
+        return clamp_output_tokens
 
     def _init_sampled_drafting(
         self, config: ModelExecutorConfig, spec_num_tokens: int
@@ -3075,6 +3090,7 @@ class ModelExecutor:
             grammar_completion = None
 
             forward_logprobs = None
+            tokens_clamped = False
             if total_tokens == 0:
                 settle()
                 # Fully prefix-cached prefill: no tokens to process.
@@ -3259,7 +3275,7 @@ class ModelExecutor:
                         ) * 1000.0
 
                 # Update runtime state on execution_stream (NOT in the CUDA graph).
-                self._update_runtime_state(
+                tokens_clamped = self._update_runtime_state(
                     req_pool_indices=self.input_buffers.state_write_req_pool_indices_buf[
                         :bs
                     ],
@@ -3268,6 +3284,7 @@ class ModelExecutor:
                     input_lengths=self.input_buffers.input_lengths_buf[:bs],
                     num_extends=num_extends,
                     output_layout=ctx.output_layout,
+                    clamp_output_tokens=True,
                 )
             with nvtx_range("output_d2h", color="green"):
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
@@ -3298,9 +3315,11 @@ class ModelExecutor:
                 # inference mode, so re-enter it (maybe_inference_mode mirrors the
                 # forward and reduces to no_grad when inference mode is disabled,
                 # where output_tokens isn't an inference tensor anyway).
+                # _update_runtime_state's cache-length launch makes it where it can.
                 vocab_size = self.runtime_states.vocab_size
-                with maybe_inference_mode():
-                    output_tokens.clamp_(0, vocab_size - 1)
+                if not tokens_clamped:
+                    with maybe_inference_mode():
+                        output_tokens.clamp_(0, vocab_size - 1)
 
                 packed = self.sampling_backend.get_packed_output_d2h(
                     output_tokens, output_lengths
