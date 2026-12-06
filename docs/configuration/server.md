@@ -39,7 +39,7 @@ For a compact compatibility table, see
 - <a id="npu-top-p-sampling"></a>[NPU top-p sampling](api.md#npu-top-p-sampling)
 - <a id="logprobs"></a>[Logprobs](api.md#logprobs)
 - <a id="rl-weight-updates"></a>[RL weight updates](weight-updates.md#rl-weight-updates)
-- <a id="releasing-gpu-memory---enable-memory-saver"></a>[Release GPU memory](weight-updates.md#releasing-gpu-memory---enable-memory-saver)
+- <a id="releasing-gpu-memory---enable-memory-saver"></a><a id="releasing-gpu-memory-enable-memory-saver"></a>[Release GPU memory](weight-updates.md#releasing-gpu-memory---enable-memory-saver)
 - <a id="weight-updates-under-attention-dp"></a>[Weight updates under attention DP](weight-updates.md#weight-updates-under-attention-dp)
 - <a id="mooncake-weight-updates"></a>[Mooncake weight updates](weight-updates.md#mooncake-weight-updates)
 
@@ -75,7 +75,7 @@ For a compact compatibility table, see
 
 - [PD transport](pd-transport.md)
 - <a id="decode-receive-capacity"></a>[Decode receive capacity](pd-transport.md#decode-receive-capacity)
-- <a id="pd-admission"></a>[P/D admission](pd-transport.md#pd-admission)
+- <a id="pd-admission"></a><a id="p-d-admission"></a>[P/D admission](pd-transport.md#pd-admission)
 - <a id="failed-decode-receive-retirement"></a>[Failed decode receive retirement](pd-transport.md#failed-decode-receive-retirement)
 
 ## Observability

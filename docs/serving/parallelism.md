@@ -41,6 +41,7 @@ the resulting server with the following pages.
 - [Static expert placement with redundant experts](parallelism/expert-placement.md#static-expert-placement-with-redundant-experts)
 
 <a id="deepseek-v41-with-dspark"></a>
+<a id="deepseek-v4-1-with-dspark"></a>
 - [DeepSeek V4.1 with DSpark](parallelism/expert-placement.md#deepseek-v41-with-dspark)
 
 <a id="dynamic-expert-rebalancing"></a>
