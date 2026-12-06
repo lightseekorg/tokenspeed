@@ -41,8 +41,6 @@ from ci_system.ci_utils import run_unittest_files  # noqa: E402
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
-_DEVICE_MIB = 1000
-
 
 @pytest.fixture(autouse=True)
 def _isolated_from_the_ci_job(monkeypatch):
@@ -59,7 +57,6 @@ def _file(
     fail: bool = False,
     est_time: float = 10,
     exclusive_gpu: str | None = None,
-    gpu_memory_gb: float | None = None,
 ) -> CIRegistry:
     """A test file that logs its run interval to ``runs.log`` after sleeping."""
     path = tmp_path / f"test_{name}.py"
@@ -79,7 +76,6 @@ def _file(
         est_time=est_time,
         suite="runtime-1gpu",
         exclusive_gpu=exclusive_gpu,
-        gpu_memory_gb=gpu_memory_gb,
     )
 
 
@@ -115,7 +111,6 @@ def _run(files: list[CIRegistry], max_parallel_files: int, **kwargs) -> int:
         files,
         timeout_per_file=kwargs.pop("timeout_per_file", 120),
         max_parallel_files=max_parallel_files,
-        device_memory_mib=_DEVICE_MIB,
         **kwargs,
     )
 
@@ -147,23 +142,6 @@ def test_exclusive_file_runs_alone_and_first(tmp_path):
     assert not any(_overlap(runs["x"], runs[f"s{i}"]) for i in range(3))
     assert all(runs["x"][1] <= runs[f"s{i}"][0] for i in range(3))
     assert _max_concurrency(runs) == 3
-
-
-def test_memory_shares_keep_large_files_apart_in_order(tmp_path):
-    # 600 MiB each: two large files exceed the 1000 MiB device together, while
-    # one large file and a default 250 MiB share fit. Files start in order, so
-    # the small file waits behind the second large one instead of passing it.
-    large = [
-        _file(tmp_path, f"l{i}", 2, est_time=100, gpu_memory_gb=600 / 1024)
-        for i in range(2)
-    ]
-    small = _file(tmp_path, "s", 2, est_time=50)
-
-    assert _run([*large, small], max_parallel_files=4) == 0
-    runs = _intervals(tmp_path)
-    assert not _overlap(runs["l0"], runs["l1"])
-    assert not _overlap(runs["l0"], runs["s"])
-    assert _overlap(runs["l1"], runs["s"])
 
 
 def test_a_failure_starts_no_new_file(tmp_path):
@@ -296,16 +274,14 @@ def _registration(tmp_path: Path, arguments: str) -> Path:
     return path
 
 
-def test_registration_reads_gpu_sharing_fields(tmp_path):
+def test_registration_reads_exclusive_gpu(tmp_path):
     (exclusive,) = ut_parse_one_file(
         str(_registration(tmp_path, 'exclusive_gpu="reads device memory"'))
     )
-    (large,) = ut_parse_one_file(str(_registration(tmp_path, "gpu_memory_gb=64")))
+    (shared,) = ut_parse_one_file(str(_registration(tmp_path, "nightly=False")))
 
     assert exclusive.exclusive_gpu == "reads device memory"
-    assert exclusive.gpu_memory_gb is None
-    assert large.exclusive_gpu is None
-    assert large.gpu_memory_gb == 64.0
+    assert shared.exclusive_gpu is None
 
 
 @pytest.mark.parametrize(
@@ -313,12 +289,9 @@ def test_registration_reads_gpu_sharing_fields(tmp_path):
     [
         'exclusive_gpu=""',
         "exclusive_gpu=True",
-        "gpu_memory_gb=0",
-        "gpu_memory_gb=True",
-        'gpu_memory_gb="64"',
-        'exclusive_gpu="reads device memory", gpu_memory_gb=64',
+        "exclusive_gpu=1",
     ],
 )
-def test_registration_rejects_invalid_gpu_sharing_fields(tmp_path, arguments):
+def test_registration_rejects_an_invalid_exclusive_gpu(tmp_path, arguments):
     with pytest.raises(ValueError):
         ut_parse_one_file(str(_registration(tmp_path, arguments)))

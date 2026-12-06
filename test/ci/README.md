@@ -81,12 +81,11 @@ process per file, so per-file startup is a large share of its time, and
 running it in one job takes longer than the kernel unit tests.
 
 `run_ci_suite.py --max-parallel-files N` runs up to `N` of those processes at
-once on the task's GPUs. A file starts only while the memory shares of the
-running files fit the smallest GPU; each file's share is the device memory
-divided by `N` unless its registration declares `gpu_memory_gb`. A file that
-reads device-wide memory or asserts on timing registers
-`exclusive_gpu="<reason>"` and runs alone, before the shared files; a
-pre-commit check requires it for runtime tests that call `mem_get_info(`.
+once on the task's GPUs. A file that reads device-wide free memory, starts an
+engine (which sizes its cache from that memory and binds default ports) or
+asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
+the shared files. A pre-commit check requires it for runtime tests that call
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
 
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its

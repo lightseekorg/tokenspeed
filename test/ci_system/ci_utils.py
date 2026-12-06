@@ -97,45 +97,23 @@ class _Attempt:
     started: float
 
 
-def _memory_share_mib(
-    test: CIRegistry, max_parallel_files: int, device_memory_mib: int
-) -> int:
-    """GPU memory the scheduler reserves for ``test`` while it runs."""
-    if test.exclusive_gpu is not None:
-        return device_memory_mib
-    if test.gpu_memory_gb is not None:
-        return int(test.gpu_memory_gb * 1024)
-    return device_memory_mib // max_parallel_files
-
-
 def _can_start(
-    test: CIRegistry,
-    running: List[_Attempt],
-    max_parallel_files: int,
-    device_memory_mib: int,
+    test: CIRegistry, running: List[_Attempt], max_parallel_files: int
 ) -> bool:
-    """Whether ``test`` fits next to the files already running.
-
-    An exclusive file reserves all device memory, so it runs alone.
-    """
+    """Whether ``test`` may start next to the files already running."""
     if not running:
         return True
-    reserved = sum(
-        _memory_share_mib(r.test, max_parallel_files, device_memory_mib)
-        for r in running
-    )
-    return (
-        len(running) < max_parallel_files
-        and reserved + _memory_share_mib(test, max_parallel_files, device_memory_mib)
-        <= device_memory_mib
-    )
+    if test.exclusive_gpu is not None or any(
+        r.test.exclusive_gpu is not None for r in running
+    ):
+        return False
+    return len(running) < max_parallel_files
 
 
 def run_unittest_files(
     files: List[CIRegistry],
     timeout_per_file: float,
     max_parallel_files: int,
-    device_memory_mib: int,
     continue_on_error: bool = False,
     enable_retry: bool = False,
     max_attempts: int = 2,
@@ -145,15 +123,14 @@ def run_unittest_files(
     Run test files, each in its own pytest process, up to
     ``max_parallel_files`` at once on the runner's GPUs.
 
-    Files declaring ``exclusive_gpu`` run first, one at a time and alone. The
-    rest start longest first while their memory shares fit the device. Each
-    file's output is printed as one block when it finishes.
+    Files declaring ``exclusive_gpu`` run first, one at a time and alone; the
+    rest start longest first. Each file's output is printed as one block when
+    it finishes.
 
     Args:
         files: Registered test files to run.
         timeout_per_file: Timeout in seconds for each test file
         max_parallel_files: Most files running at once; 1 runs them serially.
-        device_memory_mib: Memory of the smallest GPU a file runs on.
         continue_on_error: If True, continue running remaining tests even if one fails.
                           If False, start no new file after the first failure.
         enable_retry: If True, retry failed tests that appear to be accuracy/performance
@@ -284,7 +261,7 @@ def run_unittest_files(
                 if not due:
                     break
                 index, test, attempt, _ = due[0]
-                if not _can_start(test, running, max_parallel_files, device_memory_mib):
+                if not _can_start(test, running, max_parallel_files):
                     break
                 pending.remove(due[0])
                 running.append(start(index, test, attempt))

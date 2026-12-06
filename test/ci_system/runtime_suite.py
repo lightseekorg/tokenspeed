@@ -92,7 +92,7 @@ def suite_argument_parser() -> argparse.ArgumentParser:
         "--max-parallel-files",
         type=int,
         required=True,
-        help="Most test files running at once on the runner's GPUs; 1 runs "
+        help="Most test files running at once on the task's GPUs; 1 runs "
         "them serially. Files registered with exclusive_gpu always run alone.",
     )
     parser.add_argument(

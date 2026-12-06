@@ -14,7 +14,6 @@ Usage:
 """
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import List
@@ -71,19 +70,6 @@ def pretty_print_tests(
     print(msg, flush=True)
 
 
-def device_memory_mib() -> int:
-    """Memory of the smallest visible GPU, read in a child process so the
-    runner holds no device context while tests run."""
-    probe = (
-        "import torch; print(min(torch.cuda.get_device_properties(i).total_memory "
-        "for i in range(torch.cuda.device_count())))"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
-    )
-    return int(result.stdout) >> 20
-
-
 def run_a_suite(args):
     """Collect, filter, partition, and run a test suite."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -118,7 +104,6 @@ def run_a_suite(args):
         ci_tests,
         timeout_per_file=timeout,
         max_parallel_files=args.max_parallel_files,
-        device_memory_mib=device_memory_mib(),
         continue_on_error=args.continue_on_error,
         enable_retry=args.enable_retry,
         max_attempts=args.max_attempts,
