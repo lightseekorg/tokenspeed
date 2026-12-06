@@ -456,13 +456,13 @@ def mla_kv_num_warps() -> int:
     """Warps per program of the fused MLA write.
 
     A program stores one query head's or latent row's few hundred channels.
-    On AMD one 64-lane wavefront covers a 512-channel row in 16-byte vectors;
-    four (256 lanes) split it into 4-byte pieces and leave most lanes of the
-    64-channel RoPE part idle. One wave measured faster on the GLM-5.3 TP4
-    prefill write (8192 tokens, 16 heads) and no slower at any token count
-    down to one.
+    On gfx950 one 64-lane wavefront covers a 512-channel row in 16-byte
+    vectors; four (256 lanes) split it into 4-byte pieces and leave most lanes
+    of the 64-channel RoPE part idle. One wave measured faster there on the
+    GLM-5.3 TP4 prefill write (8192 tokens, 16 heads) and no slower at any
+    token count down to one. Other targets, unmeasured, keep four warps.
     """
-    return 1 if current_platform().is_amd else 4
+    return 1 if current_platform().is_cdna4 else 4
 
 
 class MLARopeSetKVBufferLaunch(NamedTuple):

@@ -32,8 +32,24 @@ from tokenspeed_kernel.ops.embedding import (
     mxfp8_embedding,
 )
 from tokenspeed_kernel.ops.embedding.triton import _mxfp8_embedding_kernel
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import Platform, current_platform
 from utils import assert_no_triton_compile
+
+
+@pytest.mark.parametrize(
+    "platform_fixture,warps",
+    # One warp was measured on gfx950 only; other targets keep four.
+    [("mi350_platform", 1), ("mi450_platform", 4), ("h100_platform", 4)],
+)
+def test_fused_mla_write_takes_one_warp_on_gfx950_only(
+    platform_fixture: str, warps: int, request: pytest.FixtureRequest
+) -> None:
+    host_platform = Platform.get()
+    try:
+        Platform.override(request.getfixturevalue(platform_fixture))
+        assert embedding_triton.mla_kv_num_warps() == warps
+    finally:
+        Platform.override(host_platform)
 
 
 @pytest.mark.parametrize("solution", ["triton", "cuda"])
