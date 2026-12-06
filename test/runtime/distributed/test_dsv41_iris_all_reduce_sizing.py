@@ -121,10 +121,14 @@ def test_reservation_covers_every_new_group(v41, backend, monkeypatch):
 
     reserved = []
     monkeypatch.setattr(
-        iris.IrisAllReduce, "heap_bytes", staticmethod(lambda s, p, w, d: s + p)
+        iris.IrisAllReduce,
+        "heap_bytes",
+        staticmethod(lambda staged, producer, world_size, dtype: staged + producer),
     )
     monkeypatch.setattr(
-        iris.IrisAllReduce, "lamport_heap_bytes", staticmethod(lambda s, p, w, d: 0)
+        iris.IrisAllReduce,
+        "lamport_heap_bytes",
+        staticmethod(lambda staged, producer, world_size, dtype: 0),
     )
     monkeypatch.setattr(
         iris, "reserve_iris_heap", lambda owner, nbytes: reserved.append(nbytes)

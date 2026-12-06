@@ -222,10 +222,22 @@ class IrisBackend(CommBackend):
         return self._gathers.get((group, dtype))
 
     def _pull_word_max(self, words: torch.Tensor, group: Group) -> bool:
-        """MAX of int64 words through the group's pull exchange, for groups the
-        Lamport word MAX does not serve (two ranks): every rank's words are
-        gathered and reduced locally, exactly. The exchange moves 16-byte
-        shares, so an odd count gains a pad word holding the MAX identity."""
+        """Reduce int64 words with MAX through the pull exchange.
+
+        Serves groups the Lamport word MAX does not (two ranks): every rank's
+        words are gathered and reduced locally, exactly. The exchange moves
+        16-byte shares, so an odd count gains a pad word holding the MAX
+        identity.
+
+        Args:
+            words: One-dimensional int64 words; overwritten in place with the
+                group's elementwise MAX when the call succeeds.
+            group: Global ranks of the reduction.
+
+        Returns:
+            True when the MAX completed in place; False when it did not run,
+            and the caller must reduce the words another way (RCCL).
+        """
         exchange = self._pull_exchanges.get(group)
         if exchange is None or words.dtype != torch.int64 or words.dim() != 1:
             return False

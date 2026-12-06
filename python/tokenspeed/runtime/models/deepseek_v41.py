@@ -1056,13 +1056,20 @@ def _v41_all_reduce_capacities(
 def reserve_v41_all_reduce_heap(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> None:
-    """Reserve the Iris heap for the all-reduce states that
-    ``prepare_v41_all_reduce_buffers`` creates with the same arguments.
+    """Reserve the Iris heap for V4.1's all-reduce states.
 
-    The heap does not grow once created, and its creator sizes it for one
-    state only, so every group's staged buffers are reserved up front, before
-    anything (the decode monokernel) creates it. Groups with a state already,
-    as at the DSpark draft's call, reserve nothing.
+    These are the states that prepare_v41_all_reduce_buffers creates with the
+    same arguments. The heap does not grow once created, and its creator
+    sizes it for one state only, so every group's staged buffers are reserved
+    up front, before anything (the decode monokernel) creates it. Groups with
+    a state already, as at the DSpark draft's call, reserve nothing.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Hidden width of the attention and MoE reductions.
+        engram_width: Columns of the Engram embedding reduce, or 0 when no
+            Engram layer reduces across attention TP.
+        max_num_tokens: Most rows (tokens) one forward carries.
     """
     capacities = _v41_all_reduce_capacities(
         mapping, hidden_size, engram_width, max_num_tokens
@@ -1091,12 +1098,19 @@ def reserve_v41_all_reduce_heap(
 def prepare_v41_all_reduce_buffers(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> bool:
-    """Size the gfx950 Iris all-reduces for V4.1's largest forward
-    (``_v41_all_reduce_capacities``).
+    """Size the gfx950 Iris all-reduces for V4.1's largest forward.
 
-    Call ``reserve_v41_all_reduce_heap`` first. Collective: every rank decides
-    alike, before cache sizing and graph capture. The target and the DSpark
-    draft share the groups; the second call finds the states large enough.
+    The capacities come from _v41_all_reduce_capacities. Call
+    reserve_v41_all_reduce_heap first. Collective: every rank decides alike,
+    before cache sizing and graph capture. The target and the DSpark draft
+    share the groups; the second call finds the states large enough.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Hidden width of the attention and MoE reductions.
+        engram_width: Columns of the Engram embedding reduce, or 0 when no
+            Engram layer reduces across attention TP.
+        max_num_tokens: Most rows (tokens) one forward carries.
 
     Returns:
         Whether a group was prepared.
