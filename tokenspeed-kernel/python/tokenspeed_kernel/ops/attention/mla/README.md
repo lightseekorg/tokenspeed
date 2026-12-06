@@ -87,10 +87,38 @@ all-to-all and `combine_dcp_attention_partials`: the runtime's head-sharded
 `combine_attention_partials` takes it for BF16 partials without a sink where
 the group prepared a tail, so a decode whose model projects after the merge
 still exchanges and merges in one launch. Merges and projecting calls share
-the mailbox and its call count.
+the mailbox and its call count. A merge of more rows than the mailbox holds,
+such as a prefill's, runs them in rounds of its capacity in the same launch,
+so a prefill takes the same path without a larger mailbox:
 
-On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
-back-to-back calls, microseconds per call:
+- Each round is a use of the next parity. Half the SMs merge round after
+  round; the other CTAs push the next round while the current one merges.
+- A round refills the parity used two rounds earlier, so a rank sends that
+  round to an owner only after that owner's credit reaches the earlier round.
+  The credit records the last round that the owner merged and re-armed, and
+  the owner raises it in every peer's symmetric memory.
+- Such a call raises its credit when it starts and ends only after every peer
+  has merged all of its rounds but the last, so the next call's first round, like
+  every single-round call, waits for no credit.
+
+Table 1 compares the merge with dispatch, all-to-all and combine,
+in microseconds per call, on a 212-SM GPU with eight ranks over two nodes, 12
+heads per rank, the decode-sized 512-row mailbox, and CUDA graphs of
+back-to-back calls.
+
+**Table 1.** Streamed merge, 212-SM GPU
+
+| rows | merge | dispatch, all-to-all, combine |
+|-----:|-----:|-----:|
+| 2,048 | 189 | 408 |
+| 4,096 | 363 | 780 |
+| 8,192 | 716 | 1,463 |
+| 16,384 | 1,420 | 2,823 |
+
+Table 2 gives decode-sized calls on GB300, eight ranks over two nodes, 12 heads
+per rank, CUDA graphs of back-to-back calls, in microseconds per call.
+
+**Table 2.** Decode-sized tail, GB300
 
 | rows | tail | dispatch, LL all-to-all, combine, projection | with NCCL |
 |-----:|-----:|-----:|-----:|
