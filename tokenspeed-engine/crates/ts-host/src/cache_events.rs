@@ -436,11 +436,15 @@ fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Err(PyValueError::new_err("invalid cache observation kind"));
     }
     let kind = kind.to_str()?;
-    let event = match kind {
-        "snapshot_restore" => "restore_completed",
-        "prefix_load" => "prefix_load_completed",
+    let (event, expected_fields) = match kind {
+        "snapshot_restore" => ("restore_completed", 21),
+        "prefix_load" => ("prefix_load_completed", 14),
         _ => return Err(PyValueError::new_err("invalid cache observation kind")),
     };
+    // Identity/context fields supplied by Python must not shadow host labels.
+    if record.len() != expected_fields {
+        return Err(PyValueError::new_err("unexpected cache observation fields"));
+    }
     let rid = required(record, "request_id")?;
     let rid = rid.cast::<PyString>()?;
     if rid.len()? > MAX_CACHE_EVENT_REQUEST_BYTES {
@@ -499,20 +503,12 @@ fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
             result.insert(key.into(), value.into());
         }
     }
-    let mut expected_fields = if kind == "snapshot_restore" { 19 } else { 12 };
-    if let Some(batch) = record.get_item("copy_batch_id")? {
-        let id: Option<u64> = batch.extract()?;
-        result.insert("copy_batch_id".into(), json!(id));
-        result.insert(
-            "h2d_batch_timing".into(),
-            copy_batch_timing(&required(record, "h2d_batch_timing")?, id)?,
-        );
-        expected_fields += 2;
-    }
-    // Identity/context fields supplied by Python must not shadow host labels.
-    if record.len() != expected_fields {
-        return Err(PyValueError::new_err("unexpected cache observation fields"));
-    }
+    let batch_id: Option<u64> = required(record, "copy_batch_id")?.extract()?;
+    result.insert("copy_batch_id".into(), batch_id.into());
+    result.insert(
+        "h2d_batch_timing".into(),
+        copy_batch_timing(&required(record, "h2d_batch_timing")?, batch_id)?,
+    );
     Ok(result.into())
 }
 
