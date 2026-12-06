@@ -1475,6 +1475,13 @@ _PREFILL_ROWS = 16
 _PREFILL_WARPS = 4
 _PREFILL_BLOCK_N = 64
 _PREFILL_PROGRAMS_PER_CU = 8
+# Up to this many row groups, where the grid above leaves each program fewer
+# than _PREFILL_SHORT_RUN_TILES key tiles, one round of two programs per CU
+# over longer runs beats four rounds of short ones: every program loads its
+# group's queries and fills its two-tile pipeline again.
+_PREFILL_FEW_GROUPS = 8
+_PREFILL_SHORT_RUN_TILES = 24
+_PREFILL_FEW_GROUPS_PROGRAMS_PER_CU = 2
 
 
 def prefill_rows_logits_supported(
@@ -1537,10 +1544,15 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
     device_index = q.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    programs = _PREFILL_PROGRAMS_PER_CU * _device_compute_units(device_index)
-    splits = max(
-        1, min(triton.cdiv(programs, groups), triton.cdiv(width, _PREFILL_BLOCK_N))
-    )
+    tiles = triton.cdiv(width, _PREFILL_BLOCK_N)
+    cus = _device_compute_units(device_index)
+    splits = max(1, min(triton.cdiv(_PREFILL_PROGRAMS_PER_CU * cus, groups), tiles))
+    if (
+        groups <= _PREFILL_FEW_GROUPS
+        and triton.cdiv(tiles, splits) < _PREFILL_SHORT_RUN_TILES
+    ):
+        # Floor: a split past the round would wait for a whole second one.
+        splits = max(1, min(_PREFILL_FEW_GROUPS_PROGRAMS_PER_CU * cus // groups, tiles))
     operands, q_scale_strides, row_bytes, mxfp4 = _plane_inputs(
         q, q_scales, index_k_cache
     )
