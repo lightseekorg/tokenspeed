@@ -435,7 +435,53 @@ def launch_gluon_causal_conv1d_update_gfx950(
     num_warps: int,
     vec: int,
 ) -> None:
-    """Launch for x/out ``[batch, dim, seqlen]`` views with unit channel stride."""
+    """Launch the width-4 chain conv1d update over ``batch`` requests.
+
+    For each request and token ``t`` it convolves the request's state window
+    and tokens ``0..t``, writes the BF16 result, and stores the window after
+    token ``t`` to its own state row. The launcher does not validate its
+    arguments (the registered shim does).
+
+    Args:
+        x: BF16 ``[batch, dim, seqlen]`` input with unit channel stride and
+            even batch and token strides; ``dim`` is a multiple of ``vec``.
+        conv_state: BF16 ``[rows, dim, 3]`` state pool whose ``[dim, 3]``
+            rows are contiguous; row offsets are computed in int64.
+        weight: Contiguous BF16 ``[dim, 4]`` filter taps.
+        bias: Contiguous BF16 ``[dim]`` bias, or None for no bias.
+        silu: Whether to apply SiLU to each output.
+        conv_state_indices: Integer ``[batch]`` state rows to read, any
+            stride; a row equal to ``pad_slot_id`` skips the request (no
+            output, state, or payload channel writes).
+        output_state_indices: Integer ``[batch, seqlen]`` state rows that
+            receive the window after each token, any strides; a negative
+            entry skips that token's window store.
+        out: BF16 ``[batch, dim, seqlen]`` output with unit channel stride
+            and even batch and token strides; may alias ``x``.
+        payload: Optional BF16 ``[batch * seqlen, width]`` replay rows with
+            unit inner stride, row ``n * seqlen + t`` for request ``n``'s
+            token ``t``: the outputs of channels ``replay_first_channel``
+            onward, then ``gate_a``'s and ``gate_b``'s heads. Given with
+            ``gate_a`` and ``gate_b``; None for no replay copy.
+        gate_a: BF16 ``[batch * seqlen, heads]`` gates with unit inner
+            stride, copied into ``payload``; None without ``payload``.
+        gate_b: As ``gate_a``, stored after it in each payload row.
+        replay_bank: Optional device int32 ``[1]`` bank index; the payload
+            base advances by ``replay_bank * replay_bank_stride`` elements.
+            None uses ``payload`` as given. Needs ``payload``.
+        replay_bank_stride: Elements between payload banks; 0 without
+            ``replay_bank``.
+        replay_first_channel: First channel saved in ``payload``, in
+            ``[0, dim)``; 0 without ``payload``.
+        pad_slot_id: Padding sentinel of ``conv_state_indices``.
+        num_warps: Waves per program, each owning ``64 * vec`` channels: 1,
+            2, 4, or 8.
+        vec: Consecutive channels a lane owns: 2, 4, or 8.
+
+    Writes ``out`` for every request that is not padding, the state rows that
+    ``output_state_indices`` names, and, with ``payload``, the saved channels
+    and both gates of every token (the gates also for padding requests).
+    """
     batch, dim, seqlen = x.shape
     gate_heads = 0 if gate_a is None else gate_a.shape[-1]
     payload_args = (payload, gate_a, gate_b) if payload is not None else (out, out, out)

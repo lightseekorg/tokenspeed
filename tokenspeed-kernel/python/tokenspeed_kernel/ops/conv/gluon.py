@@ -88,7 +88,7 @@ if current_platform().is_amd:
             | BankedConvReplayPayload
             | None
         ),
-    ):
+    ) -> torch.Tensor:
         """Chain update writing each token's state window to its own pool row.
 
         Same contract as ``triton_causal_conv1d_update`` for a width-4 BF16

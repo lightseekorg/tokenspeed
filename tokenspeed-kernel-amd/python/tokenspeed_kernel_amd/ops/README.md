@@ -2621,8 +2621,9 @@ state row in place soon after the verify forward read it; with fewer programs
 in flight each tile's store follows its load sooner, and two programs still
 keep the memory pipes busy. Eager Proton profiles of steady Qwen4-35B-A3B
 decode (MI350X, 30 GDN layers, HV = 32, 4.12 GB of BF16 state and payload per
-commit) measured, at 64 requests: Triton 892-899 us; this kernel 1139, 806,
-849 and 919 us with one, two, three and four programs per CU (two: 5.1 TB/s).
+commit) measured, at 64 requests: Triton 892 us to 899 us; this kernel 1139,
+806, 849, and 919 us with one, two, three, and four programs per CU (two: 5.1
+TB per second).
 The programs count, not the waves: two-wave programs of 8 rows per lane,
 which registers alone limit to two waves per SIMD but four programs per CU,
 measured 919 us. Hardware counters on an in-place standalone replay agree:
@@ -4263,10 +4264,10 @@ Measured at the Qwen4 verify shape (dim 8192, 4 tokens, replay payload, warm):
 8 / 32 / 64 requests 3.95 / 6.81 / 10.58 us in the portable kernel, 3.37 /
 5.30 / 7.73 us here. The traffic is 25.7 MB at 64 requests (4 MB `x`, 4 MB
 output, 2.1 MB payload, 3 MB state in, 12.6 MB state windows out): 4.5 us at
-the 5.8 TB/s streaming ceiling plus the 1.4 us launch. Lane widths of 4 and 8
-channels (`vec`) are bit-identical and tested, and were slower at 8 requests
-(3.9 and 5.1 us): fewer, longer waves lengthen the load, compute and store
-chain that a small batch cannot hide.
+the 5.8 TB per second streaming ceiling plus the 1.4 us launch. Lane widths
+of 4 and 8 channels (`vec`) are bit-identical and tested, and were slower at 8
+requests (3.9 and 5.1 us): fewer, longer waves lengthen the load, compute,
+and store chain that a small batch cannot hide.
 
 ## Layernorm
 

@@ -348,9 +348,9 @@ current one replays. It keeps the per-tile arithmetic, so results match the
 per-tile kernel bitwise.
 
 On gfx950, `gluon_gdn_replay_commit_gfx950` takes over for K = 128, V a
-multiple of 16 up to 256 and at most 8 tokens per window (BF16, FP16 or FP32
+multiple of 16 up to 256 and at most 8 tokens per window (BF16, FP16, or FP32
 pools); the family op passes these as `head_dim`, `value_head_dim`,
-`state_dtype` and `verify_tokens` traits, so other shapes stay on the Triton
+`state_dtype`, and `verify_tokens` traits, so other shapes stay on the Triton
 kernel; see the AMD ops README ("gfx950 GDN decode and MTP verify",
 ReplaySSM commit).
 

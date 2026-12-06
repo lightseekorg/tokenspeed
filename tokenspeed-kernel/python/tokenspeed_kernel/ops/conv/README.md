@@ -56,6 +56,6 @@ Only that kernel's trait admits the option; `causal_conv1d_qkv_l2norm_supported`
 
 ## Decode and verify update
 
-`causal_conv1d_update` selects between the portable Triton leaf and, on gfx950, `gluon_causal_conv1d_update_gfx950`, for a width-4 BF16 update that reads one pool row per request and writes each token's state window to its own row (`conv_state_indices` and `output_state_indices`, no circular buffer, tree or accepted-token window) over dense `[rows, dim, 3]` pool rows and channel-contiguous `x` and `out`.
+`causal_conv1d_update` selects between the portable Triton leaf and, on gfx950, `gluon_causal_conv1d_update_gfx950`, for a width-4 BF16 update that reads one pool row per request and writes each token's state window to its own row (`conv_state_indices` and `output_state_indices`, no circular buffer, tree, or accepted-token window) over dense `[rows, dim, 3]` pool rows and channel-contiguous `x` and `out`.
 The traits `window_states` and `dense_rows` describe exactly that; any other call, and any call with `validate_data`, runs the portable leaf.
 The two leaves return the same bits.

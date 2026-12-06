@@ -209,6 +209,11 @@ def _gdn_replay_commit_block(payload, parameters, state_addresses, state_row_str
         # The state conversion must not be hoisted into the key setup, where
         # it would wait on the state.
         gl.amd.hint.sched_barrier()
+        # Orders the normalized-key LDS stores above before every token's
+        # key_rows reads below, once, ahead of the token branches. Without
+        # it the membar pass places one barrier inside each `t < steps`
+        # branch, one per unrolled token, which measured up to 3% slower on
+        # BF16 pools at 8 tokens (same results).
         gl.barrier()
         state = state.to(gl.float32)
         neg_a = -gl.exp(gl.load(parameters + layer * 2 * HV + head_v).to(gl.float32))
