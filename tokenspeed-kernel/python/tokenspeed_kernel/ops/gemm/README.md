@@ -117,7 +117,26 @@ the row counts it takes need not run before serving; outside warmup the
 hooks cost `mm` one `is_warming_up()` check. The gfx950 pipelined GEMM,
 `gluon_mm_a16w16_pipelined_gfx950`, is an `mv` kernel of the same kind (row
 ranges per weight shape, alignment traits, `warm_gluon_mm_a16w16_pipelined`);
-it ranks ahead of the decode GEMM and behind the GEMVs.
+it ranks ahead of the decode GEMM and behind the GEMVs. The gfx950
+register-staged GEMM (`gluon_mm_a16w16_regtile_gfx950`, measured rows of the
+Qwen4 projections, its tile derived from the rows, the weight and the CU
+count, `warm_gluon_mm_a16w16_regtile`) and the direct-to-LDS GEMM
+(`gluon_mm_a16w16_direct_gfx950`, the same kind of derived tile in the
+schedule of the tuned hipBLASLt kernels, disjoint measured rows,
+`warm_gluon_mm_a16w16_direct`) rank with the pipelined GEMM; the
+weight-streaming GEMM (`gluon_mm_a16w16_stream_gfx950`, the measured rows of
+the LM head, MTP fc, QSA indexer and MTP shared expert,
+`warm_gluon_mm_a16w16_stream`) ranks ahead of the GEMVs, since its rows of
+the weight are where it beat them. The 4-wave quadrant GEMM
+(`gluon_mm_a16w16_quad_gfx950`: the measured LM head in one row tile more
+than 9/16 full, and measured wide projections whose half tiles fill one
+round of the CUs; `warm_gluon_mm_a16w16_quad`) ranks with the direct-to-LDS
+GEMM. All are `mv` kernels of the same kind, and each warm hook compiles
+every binary (tile config, row tile or row-tile count) the weight's measured
+rows use. On the `mm` side, the narrow split-K GEMM
+(`gluon_mm_a16w16_narrow_gfx950`, the hyper-connection projection's
+6144-8192 rows; `warm_gluon_mm_a16w16_narrow`) is selected like the large-M
+prefill GEMM.
 `warm_gluon_mm_a16w16_decode`
 does the same for the gfx950 decode GEMM: it compiles every config the weight
 has, measured or derived from its shape, whose row buckets a startup may not
@@ -128,6 +147,22 @@ a GEMM outside `mm` compiles the missed binaries at their first launch,
 unless it runs a row count that selects them. The AMD ops README records the kernel's contract.
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
+
+#### hipBLASLt-free Qwen4 serving (gfx950)
+
+hipBLASLt is the performance bar and the oracle of the gfx950 Gluon GEMMs,
+not a serving path: on the Qwen4-35B-A3B projections the registry's
+`torch_mm` solution (`F.linear`, hence hipBLASLt Tensile kernels, or Torch's
+`wvSpltK` skinny kernels below five rows) is the last resort, and the goal is
+that no serving row count reaches it.
+`test/amd/gfx950/ops/gemm/test_qwen4_no_hipblaslt_gfx950.py` lists the BF16
+weights of the target, the MTP draft and the vision tower with the row counts
+each sees (decode rows, prefill chunks, four times that for the draft fc) and
+fails when a row range selects `torch_mm`. Ranges that still do are
+`xfail(strict=True)` with the reason; closing one makes the test pass
+unexpectedly, which fails until the mark is removed.
+`TOKENSPEED_KERNEL_OVERRIDE_GEMM_MM=<kernel>` forces a kernel but cannot
+forbid one.
 
 `mv_fp8_weight` projects 16-bit rows through a weight-only FP8 weight: E4M3
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at
