@@ -150,6 +150,11 @@ _SPLIT_TOPK_CHUNK = 2048
 # Per row: the first-pass histogram, then the packed output counter and the
 # tile arrival counter.
 _SPLIT_TOPK_WORKSPACE_STRIDE = (1 << max(_RADIX_BITS)) + 32
+# The histogram launch counts into this many LDS copies: two take 0.8 us off
+# 629k-key rows, whose programs count two or three tiles (8 rows, 19.1 ->
+# 18.3 us for the split top-k), and leave 131k-217k-key rows as they were;
+# four and eight are slower.
+_SPLIT_TOPK_HIST_REPLICAS = 2
 _STANDARD_DECODE_BLOCK_N = 32
 _STANDARD_DECODE_CHUNK_N = 64
 _STANDARD_DECODE_NUM_WARPS = 1
@@ -1500,11 +1505,14 @@ def _dsa_split_topk_histogram_kernel(
     IS_DECODE: gl.constexpr,
     BLOCK_N: gl.constexpr,
     WORKSPACE_STRIDE: gl.constexpr,
+    HIST_REPLICAS: gl.constexpr = 1,
 ):
     """Add a program's tiles' first-pass digit counts to its row's histogram.
 
     A row's programs take its tiles in turn, so the launch spans the widest
-    row its buffer holds without a program per tile of that width.
+    row its buffer holds without a program per tile of that width. Lanes
+    count into HIST_REPLICAS copies of the histogram in turn, so the lanes of
+    a wave that meet on a crowded bucket spread over that many LDS words.
     """
     row = gl.program_id(0)
     tile_start = gl.program_id(1) * BLOCK_N
@@ -1514,20 +1522,25 @@ def _dsa_split_topk_histogram_kernel(
     )
     if (length <= topk) | (tile_start >= length):
         return
-    value_layout: gl.constexpr = _vector_layout(
-        gl.num_warps(), BLOCK_N // (32 * gl.num_warps())
-    )
+    LOAD_ELEMS: gl.constexpr = BLOCK_N // (32 * gl.num_warps())
+    value_layout: gl.constexpr = _vector_layout(gl.num_warps(), LOAD_ELEMS)
     histogram_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), _MAX_BUCKETS // (32 * gl.num_warps())
     )
+    slot_layout: gl.constexpr = _vector_layout(
+        gl.num_warps(), _MAX_BUCKETS * HIST_REPLICAS // (32 * gl.num_warps())
+    )
     shared_histogram = gl.allocate_shared_memory(
         gl.int32,
-        [_MAX_BUCKETS],
+        [_MAX_BUCKETS * HIST_REPLICAS],
         gl.PaddedSharedLayout.with_identity_for(
-            [[_MAX_BUCKETS, 1]], [_MAX_BUCKETS], [0]
+            [[_MAX_BUCKETS * HIST_REPLICAS, 1]], [_MAX_BUCKETS * HIST_REPLICAS], [0]
         ),
     )
-    shared_histogram.store(gl.zeros([_MAX_BUCKETS], gl.int32, layout=histogram_layout))
+    shared_histogram.store(
+        gl.zeros([_MAX_BUCKETS * HIST_REPLICAS], gl.int32, layout=slot_layout)
+    )
+    lanes = gl.arange(0, BLOCK_N, layout=value_layout) // LOAD_ELEMS
     row_logits = logits + row * logits_stride + start
     for tile in range(tile_start, length, tile_stride):
         _offsets, values, valid = _load_split_tile(
@@ -1536,11 +1549,17 @@ def _dsa_split_topk_histogram_kernel(
         keys = _fp32_to_topk_key(values)
         shared_histogram.atomic_scatter_add(
             gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
-            (keys >> (32 - _RADIX0_BITS)).to(gl.int32),
+            (keys >> (32 - _RADIX0_BITS)).to(gl.int32) * HIST_REPLICAS
+            + (lanes & (HIST_REPLICAS - 1)),
             axis=0,
             mask=valid,
         )
-    counts = shared_histogram.load(histogram_layout)
+    if HIST_REPLICAS > 1:
+        counts = _replica_counts(
+            shared_histogram, slot_layout, histogram_layout, HIST_REPLICAS
+        )
+    else:
+        counts = shared_histogram.load(histogram_layout)
     gl.atomic_add(
         workspace
         + row * WORKSPACE_STRIDE
@@ -3099,7 +3118,13 @@ def _dsa_split_topk(
         ),
     )
     _dsa_split_topk_histogram_kernel[grid](
-        logits, row_starts, row_ends, workspace, logits.stride(0), **common
+        logits,
+        row_starts,
+        row_ends,
+        workspace,
+        logits.stride(0),
+        HIST_REPLICAS=_SPLIT_TOPK_HIST_REPLICAS,
+        **common,
     )
     _dsa_split_topk_select_kernel[grid](
         logits,
