@@ -458,8 +458,10 @@ def _wmma_tdm_dense_kernel(
         if SIGMOID_COLUMNS:
             first = pid_n * BLOCK_N
             if (first + BLOCK_N > sigmoid_start) & (first < sigmoid_end):
+                # exp2 skips exp's range scaling; with BF16 inputs every
+                # sigmoid keeps its bits (checked over all 65536 of them).
                 gl.amd.cdna5.buffer_store(
-                    1 / (1 + gl.exp(-result.to(gl.float32))),
+                    1 / (1 + gl.exp2(result.to(gl.float32) * -1.4426950408889634)),
                     sigmoid_ptr,
                     (
                         tile_m[:, None] * stride_sigmoid_m
