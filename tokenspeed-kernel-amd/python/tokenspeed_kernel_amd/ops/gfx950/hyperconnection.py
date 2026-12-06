@@ -21,7 +21,7 @@
 """GFX950 Qwen4 gated hyper-connection mix kernels.
 
 Decode batches run the mix as two launches instead of two GEMMs and two
-epilogues: a split-K down projection whose last split applies the projection
+epilogues: a pipelined split-K down projection whose last split applies the projection
 scale and SiLU (and emits the inject logits), and an up projection whose
 epilogue gates and sums the normalized branches. Prefill batches keep the
 down projection a GEMM and run the gated up projection as one pipelined
@@ -31,13 +31,14 @@ launch, so the ``[rows, 4 * H]`` gate tensor never reaches memory.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
+from tokenspeed_kernel_amd._extern import extern_compile_options, hw_rcp, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon
 
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
 
 __all__ = [
+    "launch_gluon_hyperconnection_mix_down_gfx950",
     "launch_gluon_hyperconnection_mix_gfx950",
     "launch_gluon_hyperconnection_mix_up_prefill_gfx950",
     "supports_gluon_hyperconnection_mix_gfx950",
@@ -45,9 +46,8 @@ __all__ = [
 ]
 
 # Above this many rows the split-K pair loses to a GEMM down projection plus
-# the pipelined up projection: past 192 rows the pair needs a fourth 64-row
-# tile.
-MAX_ROWS = 192
+# the pipelined up projection.
+MAX_ROWS = 512
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _workspaces: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -99,144 +99,6 @@ def _coalesced_layout(rows, cols, num_warps, k_dim):
         )
     lanes_k = min(64, rows // 8)
     return gl.BlockedLayout([8, 1], [lanes_k, 64 // lanes_k], [1, num_warps], [0, 1])
-
-
-@gluon.jit(
-    launch_metadata=_mix_down_launch_metadata,
-    do_not_specialize=("M",),
-)
-def gluon_hyperconnection_mix_gfx950(
-    a_ptr,
-    w_ptr,
-    act_ptr,
-    inject_ptr,
-    partial_ptr,
-    counter_ptr,
-    M,
-    stride_am,
-    stride_actm,
-    stride_injm,
-    projection_scale,
-    K: gl.constexpr,
-    NP: gl.constexpr,
-    LOWRANK: gl.constexpr,
-    N_TILES: gl.constexpr,
-    BLOCK_M: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    BLOCK_K: gl.constexpr,
-    SPLIT_K: gl.constexpr,
-    WARPS_M: gl.constexpr,
-    WARPS_N: gl.constexpr,
-):
-    """Down projection ``a @ w.T`` with a scale-SiLU epilogue.
-
-    Programs are ``(m_tile, n_tile, split)``. Each split stores its FP32
-    partial and bumps the tile counter; the last split sums the partials in
-    split order (deterministic), rounds the projection to the input dtype as
-    a standalone GEMM would, applies ``projection_scale``, writes
-    ``silu(.)`` for the first ``LOWRANK`` columns and the scaled inject logits
-    for the rest, and resets the counter.
-    """
-    pid = gl.program_id(0)
-    split = pid % SPLIT_K
-    tile = pid // SPLIT_K
-    m_tile = tile // N_TILES
-    n_tile = tile % N_TILES
-
-    mfma: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4,
-        instr_shape=[16, 16, 32],
-        transposed=True,
-        warps_per_cta=[WARPS_M, WARPS_N],
-    )
-    dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
-    dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
-
-    # One K tile per program, so every load is issued before the first MFMA.
-    gl.static_assert(K == SPLIT_K * BLOCK_K, "each split must be one K tile")
-    k_base = split * BLOCK_K
-    a_layout: gl.constexpr = _coalesced_layout(BLOCK_M, BLOCK_K, gl.num_warps(), 1)
-    b_layout: gl.constexpr = _coalesced_layout(BLOCK_K, BLOCK_N, gl.num_warps(), 0)
-    # Rows past M and weight rows past NP are clamped instead of masked; the
-    # epilogue masks drop them.
-    a_rows = gl.minimum(
-        m_tile * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, a_layout)), M - 1
-    )
-    b_rows = gl.minimum(
-        n_tile * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, b_layout)), NP - 1
-    )
-    a = cdna4.buffer_load(
-        a_ptr,
-        gl.expand_dims(a_rows * stride_am + k_base, 1)
-        + gl.expand_dims(gl.arange(0, BLOCK_K, gl.SliceLayout(0, a_layout)), 0),
-    )
-    b = cdna4.buffer_load(
-        w_ptr,
-        gl.expand_dims(gl.arange(0, BLOCK_K, gl.SliceLayout(1, b_layout)) + k_base, 1)
-        + gl.expand_dims(b_rows * K, 0),
-    )
-    acc = cdna4.mfma(
-        gl.convert_layout(a, dot_a),
-        gl.convert_layout(b, dot_b),
-        gl.zeros([BLOCK_M, BLOCK_N], gl.float32, mfma),
-    )
-
-    offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
-    offs_cn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, mfma))
-    if SPLIT_K > 1:
-        tile_elems: gl.constexpr = BLOCK_M * BLOCK_N
-        partial_offsets = gl.expand_dims(offs_cm * BLOCK_N, 1) + gl.expand_dims(
-            offs_cn, 0
-        )
-        cdna4.buffer_store(
-            acc,
-            partial_ptr + (tile * SPLIT_K + split) * tile_elems,
-            partial_offsets,
-            cache=".wt",
-        )
-        # Publish the partial without an acq_rel atomic: ".wt" writes
-        # through, each wave waits for its stores (vmcnt), and the barrier
-        # orders every wave's stores before the counter bump.
-        wait_vmem()
-        gl.barrier()
-        arrived = gl.atomic_add(counter_ptr + tile, 1, sem="relaxed", scope="gpu")
-        if arrived != SPLIT_K - 1:
-            return
-        # Sum in split order; ".cv" bypasses caches holding stale lines from
-        # other XCDs.
-        acc = cdna4.buffer_load(
-            partial_ptr + tile * SPLIT_K * tile_elems, partial_offsets, cache=".cv"
-        )
-        for s in gl.static_range(1, SPLIT_K):
-            acc += cdna4.buffer_load(
-                partial_ptr + (tile * SPLIT_K + s) * tile_elems,
-                partial_offsets,
-                cache=".cv",
-            )
-        gl.store(counter_ptr + tile, 0)
-
-    cm = m_tile * BLOCK_M + offs_cm
-    cn = n_tile * BLOCK_N + offs_cn
-    row_ok = gl.expand_dims(cm < M, 1)
-    value = acc.to(act_ptr.dtype.element_ty).to(gl.float32) * projection_scale
-    is_down = gl.expand_dims(cn < LOWRANK, 0)
-    activated = value / (1.0 + gl.exp(-value))
-    act_offs = gl.expand_dims(cm * stride_actm, 1) + gl.expand_dims(cn, 0)
-    cdna4.buffer_store(
-        activated.to(act_ptr.dtype.element_ty),
-        act_ptr,
-        act_offs,
-        mask=row_ok & is_down,
-    )
-    if NP > LOWRANK:
-        is_inject = gl.expand_dims((cn >= LOWRANK) & (cn < NP), 0)
-        inj_offs = gl.expand_dims(cm * stride_injm, 1) + gl.expand_dims(cn - LOWRANK, 0)
-        cdna4.buffer_store(
-            value.to(inject_ptr.dtype.element_ty),
-            inject_ptr,
-            inj_offs,
-            mask=row_ok & is_inject,
-        )
 
 
 @gluon.jit(
@@ -404,6 +266,192 @@ def _branch_layout(hc, block_h, num_warps):
 
 
 @gluon.jit(
+    launch_metadata=_mix_down_launch_metadata,
+    do_not_specialize=("M",),
+)
+def gluon_hyperconnection_mix_down_gfx950(
+    a_ptr,
+    w_ptr,
+    act_ptr,
+    inject_ptr,
+    partial_ptr,
+    counter_ptr,
+    M,
+    stride_am,
+    stride_actm,
+    stride_injm,
+    projection_scale,
+    K: gl.constexpr,
+    NP: gl.constexpr,
+    LOWRANK: gl.constexpr,
+    N_TILES: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    STAGES: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    WARPS_N: gl.constexpr,
+    COUNTER_STRIDE: gl.constexpr,
+):
+    """Down projection ``a @ w.T`` with a scale-SiLU epilogue.
+
+    Programs are ``(m_tile, n_tile, split)``. Each split streams its
+    ``K // SPLIT_K`` slice of both operands through ``STAGES`` LDS buffers,
+    stores its FP32 partial and bumps the tile counter (one cache line per
+    counter). The last split loads every partial at once, sums them in split
+    order (deterministic), rounds the projection to the input dtype as a
+    standalone GEMM would, applies ``projection_scale``, writes ``silu(.)`` for
+    the first ``LOWRANK`` columns and the scaled inject logits for the rest, and
+    resets the counter. Row offsets are int32: callers pass at most
+    ``MAX_ROWS`` rows.
+    """
+    pid = gl.program_id(0)
+    split = pid % SPLIT_K
+    tile = pid // SPLIT_K
+    m_tile = tile // N_TILES
+    n_tile = tile % N_TILES
+    NUM_WARPS: gl.constexpr = WARPS_M * WARPS_N
+    KS: gl.constexpr = K // SPLIT_K
+    K_ITERS: gl.constexpr = KS // BLOCK_K
+    gl.static_assert(K_ITERS * BLOCK_K * SPLIT_K == K, "K must tile")
+    gl.static_assert(K_ITERS >= STAGES, "every LDS stage must be filled")
+    gl.static_assert(
+        SPLIT_K & (SPLIT_K - 1) == 0, "the partial reduction loads a power of two"
+    )
+
+    mfma: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[WARPS_M, WARPS_N],
+    )
+    dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
+    dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
+    a_layout: gl.constexpr = _prefill_a_layout(BLOCK_M, BLOCK_K, NUM_WARPS)
+    b_layout: gl.constexpr = _prefill_b_layout(BLOCK_K, BLOCK_N, NUM_WARPS)
+    smem_a = gl.allocate_shared_memory(
+        a_ptr.dtype.element_ty,
+        [STAGES, BLOCK_M, BLOCK_K],
+        _prefill_shared_a(BLOCK_M, BLOCK_K),
+    )
+    smem_b = gl.allocate_shared_memory(
+        w_ptr.dtype.element_ty,
+        [STAGES, BLOCK_K, BLOCK_N],
+        _prefill_shared_b(BLOCK_K, BLOCK_N),
+    )
+    # Rows past M and weight rows past NP are clamped instead of masked; the
+    # epilogue masks drop them.
+    k_base = split * KS
+    a_rows = gl.minimum(
+        m_tile * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, a_layout)), M - 1
+    )
+    a_offs = gl.expand_dims(a_rows * stride_am + k_base, 1) + gl.expand_dims(
+        gl.arange(0, BLOCK_K, gl.SliceLayout(0, a_layout)), 0
+    )
+    b_rows = gl.minimum(
+        n_tile * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, b_layout)), NP - 1
+    )
+    b_offs = gl.expand_dims(
+        gl.arange(0, BLOCK_K, gl.SliceLayout(1, b_layout)) + k_base, 1
+    ) + gl.expand_dims(b_rows * K, 0)
+    for t in gl.static_range(STAGES):
+        async_copy.buffer_load_to_shared(smem_a.index(t), a_ptr, a_offs + t * BLOCK_K)
+        async_copy.buffer_load_to_shared(smem_b.index(t), w_ptr, b_offs + t * BLOCK_K)
+        async_copy.commit_group()
+
+    acc = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, mfma)
+    for t in gl.static_range(K_ITERS):
+        if K_ITERS - 1 - t < STAGES - 1:
+            async_copy.wait_group(K_ITERS - 1 - t)
+        else:
+            async_copy.wait_group(STAGES - 1)
+        a = smem_a.index(t % STAGES).load(dot_a)
+        b = smem_b.index(t % STAGES).load(dot_b)
+        if t + STAGES < K_ITERS:
+            async_copy.buffer_load_to_shared(
+                smem_a.index(t % STAGES), a_ptr, a_offs + (t + STAGES) * BLOCK_K
+            )
+            async_copy.buffer_load_to_shared(
+                smem_b.index(t % STAGES), w_ptr, b_offs + (t + STAGES) * BLOCK_K
+            )
+            async_copy.commit_group()
+        acc = cdna4.mfma(a, b, acc)
+
+    offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
+    offs_cn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, mfma))
+    if SPLIT_K > 1:
+        tile_elems: gl.constexpr = BLOCK_M * BLOCK_N
+        partial_offsets = gl.expand_dims(offs_cm * BLOCK_N, 1) + gl.expand_dims(
+            offs_cn, 0
+        )
+        cdna4.buffer_store(
+            acc,
+            partial_ptr + (tile * SPLIT_K + split) * tile_elems,
+            partial_offsets,
+            cache=".wt",
+        )
+        # Publish the partial without an acq_rel atomic: ".wt" writes
+        # through, each wave waits for its stores (vmcnt), and the barrier
+        # orders every wave's stores before the counter bump.
+        wait_vmem()
+        gl.barrier()
+        arrived = gl.atomic_add(
+            counter_ptr + tile * COUNTER_STRIDE, 1, sem="relaxed", scope="gpu"
+        )
+        if arrived != SPLIT_K - 1:
+            return
+        # Load every split in one wide access (the loads are in flight
+        # together instead of one memory round trip per split) and sum them in
+        # split order; ".cv" bypasses caches holding stale lines from other
+        # XCDs.
+        lanes_n: gl.constexpr = BLOCK_N // 4 if BLOCK_N // 4 < 64 else 64
+        lanes_m: gl.constexpr = 64 // lanes_n
+        wide: gl.constexpr = gl.BlockedLayout(
+            [SPLIT_K, 1, 4], [1, lanes_m, lanes_n], [1, NUM_WARPS, 1], [2, 1, 0]
+        )
+        reduced: gl.constexpr = gl.SliceLayout(0, wide)
+        offs_s = gl.arange(0, SPLIT_K, gl.SliceLayout(1, gl.SliceLayout(2, wide)))
+        offs_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, wide)))
+        offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gl.SliceLayout(1, wide)))
+        partials = cdna4.buffer_load(
+            partial_ptr + tile * SPLIT_K * tile_elems,
+            gl.expand_dims(gl.expand_dims(offs_s * tile_elems, 1), 2)
+            + gl.expand_dims(gl.expand_dims(offs_m * BLOCK_N, 0), 2)
+            + gl.expand_dims(gl.expand_dims(offs_n, 0), 1),
+            cache=".cv",
+        )
+        acc = gl.sum(partials, axis=0)
+        offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, reduced))
+        offs_cn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, reduced))
+        gl.store(counter_ptr + tile * COUNTER_STRIDE, 0)
+
+    cm = m_tile * BLOCK_M + offs_cm
+    cn = n_tile * BLOCK_N + offs_cn
+    row_ok = gl.expand_dims(cm < M, 1)
+    value = acc.to(act_ptr.dtype.element_ty).to(gl.float32) * projection_scale
+    is_down = gl.expand_dims(cn < LOWRANK, 0)
+    # silu(v) = v * rcp(1 + 2^(-v log2 e)) with the hardware reciprocal.
+    activated = value * hw_rcp(1.0 + gl.exp2(value * -1.4426950408889634))
+    act_offs = gl.expand_dims(cm * stride_actm, 1) + gl.expand_dims(cn, 0)
+    cdna4.buffer_store(
+        activated.to(act_ptr.dtype.element_ty),
+        act_ptr,
+        act_offs,
+        mask=row_ok & is_down,
+    )
+    if NP > LOWRANK:
+        is_inject = gl.expand_dims((cn >= LOWRANK) & (cn < NP), 0)
+        inj_offs = gl.expand_dims(cm * stride_injm, 1) + gl.expand_dims(cn - LOWRANK, 0)
+        cdna4.buffer_store(
+            value.to(inject_ptr.dtype.element_ty),
+            inject_ptr,
+            inj_offs,
+            mask=row_ok & is_inject,
+        )
+
+
+@gluon.jit(
     launch_metadata=_mix_up_launch_metadata,
     do_not_specialize=("M",),
 )
@@ -553,6 +601,14 @@ def gluon_hyperconnection_mix_up_prefill_gfx950(
     )
 
 
+# Arrival counters are padded to one 128-byte cache line each: counters sharing
+# a line serialize their atomics.
+_COUNTER_STRIDE = 32
+# Rows whose gated up projection uses the register-resident decode kernel; more
+# rows use the pipelined up kernel.
+_DECODE_UP_MAX_ROWS = 16
+
+
 def _workspace(
     device: torch.device, split_k: int, block_m: int, block_n: int, n_tiles: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -585,28 +641,32 @@ def _workspace(
                 dtype=torch.float32,
                 device=device,
             ),
-            torch.zeros((tiles,), dtype=torch.int32, device=device),
+            torch.zeros((tiles * _COUNTER_STRIDE,), dtype=torch.int32, device=device),
         )
         _workspaces[key] = workspace
     return workspace
 
 
-# Cold-cache rocprofv3 sweeps at the Qwen3.8 HC4/H2560/R320 shapes. Down:
-# (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N), one K tile per split; 16-wide
-# weight tiles and 1024-deep splits keep both the per-workgroup traffic and the last
-# split's partial reduction small. Up: (BLOCK_M, BLOCK_H, BLOCK_R, WARPS_M).
-def _down_config(rows: int) -> tuple[int, int, int, int, int]:
-    if rows <= 32:
-        return 16, 16, 1024, 1, 1
-    return 64, 16, 1024, 4, 1
+# Cold-cache rocprofv3 sweeps at the Qwen3.8 HC4/H2560/R320 shapes.
+# Down: (BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SPLIT_K, WARPS_M, WARPS_N). Few
+# rows use small tiles and eight 1280-deep splits so enough workgroups stream
+# the weight; the largest bucket uses four splits.
+def _down_config(rows: int) -> tuple[int, int, int, int, int, int, int]:
+    if rows <= 24:
+        return 16, 16, 64, 10, 8, 1, 1
+    if rows <= 48:
+        return 16, 16, 64, 6, 8, 1, 1
+    if rows <= 128:
+        return 32, 32, 64, 6, 8, 2, 2
+    if rows <= 192:
+        return 32, 32, 64, 6, 8, 2, 1
+    if rows <= 320:
+        return 32, 32, 64, 6, 4, 2, 2
+    return 64, 32, 64, 4, 4, 2, 2
 
 
-def _up_config(rows: int) -> tuple[int, int, int, int]:
-    if rows <= 16:
-        return 16, 16, 256, 1
-    if rows <= 32:
-        return 32, 16, 256, 1
-    return 64, 16, 256, 1
+# Register-resident up projection: (BLOCK_M, BLOCK_H, BLOCK_R, WARPS_M).
+_DECODE_UP_CONFIG = (16, 16, 256, 1)
 
 
 def supports_gluon_hyperconnection_mix_gfx950(
@@ -614,17 +674,110 @@ def supports_gluon_hyperconnection_mix_gfx950(
 ) -> bool:
     """Whether the two-launch mix supports (and was tuned for) this shape."""
     wide = hc_count * hidden_size
-    # The down projection splits K into 1024-deep tiles (_down_config). The up
-    # kernel splits the rank into a 256 head and an optional power-of-two tail
-    # that fills at least one 32-deep MFMA K step.
+    if not (1 <= rows <= MAX_ROWS and hc_count == 4 and hidden_size % 16 == 0):
+        return False
+    _, _, block_k, stages, split_k, _, _ = _down_config(rows)
+    if wide % (split_k * block_k) != 0 or wide // (split_k * block_k) < stages:
+        return False
+    if rows > _DECODE_UP_MAX_ROWS:
+        return supports_gluon_hyperconnection_mix_up_prefill_gfx950(
+            rows, hc_count, hidden_size, lowrank
+        )
+    # The decode up kernel splits the rank into a 256 head and an optional
+    # power-of-two tail that fills at least one 32-deep MFMA K step.
     tail = lowrank - 256
-    return (
-        1 <= rows <= MAX_ROWS
-        and hc_count == 4
-        and hidden_size % 16 == 0
-        and wide % 1024 == 0
-        and (tail == 0 or (tail >= 32 and tail & (tail - 1) == 0))
+    return wide % 1024 == 0 and (tail == 0 or (tail >= 32 and tail & (tail - 1) == 0))
+
+
+def launch_gluon_hyperconnection_mix_down_gfx950(
+    normalized: torch.Tensor,
+    projection_weight: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    lowrank: int,
+    projection_rows: int,
+    projection_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Down projection with a scale-SiLU epilogue as one split-K launch.
+
+    Args:
+        normalized: Contiguous ``[rows, hc_count * hidden_size]`` FP16/BF16
+            branches, ``1 <= rows <= MAX_ROWS``.
+        projection_weight: Contiguous ``[stored_rows, wide]`` fused mix-down /
+            inject weight; ``stored_rows`` is ``projection_rows`` or that
+            rounded up to eight rows by model-loading padding, which is never
+            read.
+        hc_count: Number of branches.
+        hidden_size: Width of one branch.
+        lowrank: Rank of the mix gate bottleneck.
+        projection_rows: Logical weight rows: ``lowrank``, or ``lowrank +
+            hc_count`` with inject logits.
+        projection_scale: Scale applied to the down and inject projections.
+
+    Returns:
+        ``silu(scale * round(normalized @ w[:lowrank].T))`` shaped
+        ``[rows, lowrank]`` and the ``[rows, hc_count]`` inject logits
+        (``None`` without inject rows), in the input dtype.
+    """
+    rows, wide = normalized.shape
+    padded_rows = -(-projection_rows // 8) * 8
+    if (
+        normalized.dtype not in _SUPPORTED_DTYPES
+        or projection_weight.dtype != normalized.dtype
+        or not all(t.is_contiguous() for t in (normalized, projection_weight))
+        or wide != hc_count * hidden_size
+        or projection_rows not in (lowrank, lowrank + hc_count)
+        or projection_weight.shape not in ((projection_rows, wide), (padded_rows, wide))
+        or not 1 <= rows <= MAX_ROWS
+    ):
+        raise ValueError(
+            "GFX950 hyper-connection down projection requires contiguous "
+            f"FP16/BF16 tensors and 1..{MAX_ROWS} rows"
+        )
+    block_m, block_n, block_k, stages, split_k, warps_m, warps_n = _down_config(rows)
+    if wide % (split_k * block_k) != 0 or wide // (split_k * block_k) < stages:
+        raise ValueError(
+            f"GFX950 hyper-connection down projection cannot split K = {wide} "
+            f"into {split_k} pipelined slices of {block_k}"
+        )
+    device = normalized.device
+    dtype = normalized.dtype
+    activated = torch.empty((rows, lowrank), dtype=dtype, device=device)
+    inject = (
+        torch.empty((rows, hc_count), dtype=dtype, device=device)
+        if projection_rows > lowrank
+        else None
     )
+    n_tiles = -(-projection_rows // block_n)
+    partial, counters = _workspace(device, split_k, block_m, block_n, n_tiles)
+    gluon_hyperconnection_mix_down_gfx950[(-(-rows // block_m) * n_tiles * split_k,)](
+        normalized,
+        projection_weight,
+        activated,
+        activated if inject is None else inject,
+        partial,
+        counters,
+        rows,
+        normalized.stride(0),
+        activated.stride(0),
+        0 if inject is None else inject.stride(0),
+        float(projection_scale),
+        K=wide,
+        NP=projection_rows,
+        LOWRANK=lowrank,
+        N_TILES=n_tiles,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        STAGES=stages,
+        SPLIT_K=split_k,
+        WARPS_M=warps_m,
+        WARPS_N=warps_n,
+        COUNTER_STRIDE=_COUNTER_STRIDE,
+        num_warps=warps_m * warps_n,
+        **extern_compile_options(),
+    )
+    return activated, inject
 
 
 def launch_gluon_hyperconnection_mix_gfx950(
@@ -659,18 +812,10 @@ def launch_gluon_hyperconnection_mix_gfx950(
         inject logits (``None`` without inject rows), in the input dtype.
     """
     rows, wide = normalized.shape
-    padded_rows = -(-projection_rows // 8) * 8
     if (
-        normalized.dtype not in _SUPPORTED_DTYPES
-        or projection_weight.dtype != normalized.dtype
-        or up_weight.dtype != normalized.dtype
-        or not all(
-            t.is_contiguous() for t in (normalized, projection_weight, up_weight)
-        )
-        or wide != hc_count * hidden_size
+        up_weight.dtype != normalized.dtype
+        or not up_weight.is_contiguous()
         or up_weight.shape != (wide, lowrank)
-        or projection_rows not in (lowrank, lowrank + hc_count)
-        or projection_weight.shape not in ((projection_rows, wide), (padded_rows, wide))
         or not supports_gluon_hyperconnection_mix_gfx950(
             rows, hc_count, hidden_size, lowrank
         )
@@ -678,49 +823,28 @@ def launch_gluon_hyperconnection_mix_gfx950(
         raise ValueError(
             "GFX950 hyper-connection mix requires contiguous FP16/BF16 tensors, "
             f"1..{MAX_ROWS} rows, four branches, a wide dimension divisible by "
-            "1024 and a rank of 256, or 256 plus a power of two of at least 32"
+            "1024 and a rank of 256, or 256 plus a power of two of at least 32 "
+            f"(up to {_DECODE_UP_MAX_ROWS} rows), or a multiple of the up tile "
+            "depth"
         )
-    device = normalized.device
-    dtype = normalized.dtype
-    activated = torch.empty((rows, lowrank), dtype=dtype, device=device)
-    inject = (
-        torch.empty((rows, hc_count), dtype=dtype, device=device)
-        if projection_rows > lowrank
-        else None
-    )
-    mixed = torch.empty((rows, hidden_size), dtype=dtype, device=device)
-
-    block_m, block_n, block_k, warps_m, warps_n = _down_config(rows)
-    split_k = wide // block_k
-    n_tiles = -(-projection_rows // block_n)
-    partial, counters = _workspace(device, split_k, block_m, block_n, n_tiles)
-    gluon_hyperconnection_mix_gfx950[(-(-rows // block_m) * n_tiles * split_k,)](
+    activated, inject = launch_gluon_hyperconnection_mix_down_gfx950(
         normalized,
         projection_weight,
-        activated,
-        activated if inject is None else inject,
-        partial,
-        counters,
-        rows,
-        normalized.stride(0),
-        activated.stride(0),
-        0 if inject is None else inject.stride(0),
-        float(projection_scale),
-        K=wide,
-        NP=projection_rows,
-        LOWRANK=lowrank,
-        N_TILES=n_tiles,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        SPLIT_K=split_k,
-        WARPS_M=warps_m,
-        WARPS_N=warps_n,
-        num_warps=warps_m * warps_n,
-        **extern_compile_options(),
+        hc_count,
+        hidden_size,
+        lowrank,
+        projection_rows,
+        projection_scale,
     )
-
-    block_m, block_h, block_r, warps_m = _up_config(rows)
+    if rows > _DECODE_UP_MAX_ROWS:
+        mixed = launch_gluon_hyperconnection_mix_up_prefill_gfx950(
+            activated, up_weight, normalized, hc_count, hidden_size, lowrank
+        )
+        return mixed, inject
+    mixed = torch.empty(
+        (rows, hidden_size), dtype=normalized.dtype, device=normalized.device
+    )
+    block_m, block_h, block_r, warps_m = _DECODE_UP_CONFIG
     gluon_hyperconnection_mix_up_gfx950[
         (-(-rows // block_m) * (hidden_size // block_h),)
     ](
@@ -744,19 +868,30 @@ def launch_gluon_hyperconnection_mix_gfx950(
     return mixed, inject
 
 
-# Cold-cache sweeps at the Qwen3.8 HC4/H2560/R320 shapes from 193 to 8192
-# rows: (BLOCK_M, BLOCK_H, BLOCK_K, STAGES, WARPS_M, WARPS_N). 128-row by
-# 4 x 32-column tiles keep three four-wave programs resident per CU, so one
-# program's epilogue overlaps the others' weight and activation slices.
-_PREFILL_UP_CONFIG = (128, 32, 32, 3, 2, 2)
+# Cold-cache sweeps at the Qwen3.8 HC4/H2560/R320 shapes.
+# (BLOCK_M, BLOCK_H, BLOCK_K, STAGES, WARPS_M, WARPS_N). Up to MAX_ROWS rows
+# (the decode mix) use small tiles that spread the weight over more
+# workgroups. From there on, 128-row by 4 x 32-column tiles keep three
+# four-wave programs resident per CU, so one program's epilogue overlaps the
+# others' weight and activation slices.
 _NUM_XCDS = 8
 
 
+def _up_prefill_config(rows: int) -> tuple[int, int, int, int, int, int]:
+    if rows <= 64:
+        return 32, 16, 64, 3, 1, 1
+    if rows <= 192:
+        return 64, 32, 64, 3, 1, 4
+    if rows <= MAX_ROWS:
+        return 64, 32, 64, 2, 1, 4
+    return 128, 32, 32, 3, 2, 2
+
+
 def supports_gluon_hyperconnection_mix_up_prefill_gfx950(
-    hc_count: int, hidden_size: int, lowrank: int
+    rows: int, hc_count: int, hidden_size: int, lowrank: int
 ) -> bool:
     """Whether the pipelined up projection supports this shape."""
-    _, block_h, block_k, stages, _, _ = _PREFILL_UP_CONFIG
+    _, block_h, block_k, stages, _, _ = _up_prefill_config(rows)
     return (
         hc_count == 4
         and hidden_size % (block_h * _NUM_XCDS) == 0
@@ -801,7 +936,7 @@ def launch_gluon_hyperconnection_mix_up_prefill_gfx950(
         or activated.stride(1) != 1
         or normalized.stride(1) != 1
         or not supports_gluon_hyperconnection_mix_up_prefill_gfx950(
-            hc_count, hidden_size, lowrank
+            rows, hc_count, hidden_size, lowrank
         )
     ):
         raise ValueError(
@@ -814,7 +949,7 @@ def launch_gluon_hyperconnection_mix_up_prefill_gfx950(
     )
     if rows == 0:
         return mixed
-    block_m, block_h, block_k, stages, warps_m, warps_n = _PREFILL_UP_CONFIG
+    block_m, block_h, block_k, stages, warps_m, warps_n = _up_prefill_config(rows)
     gluon_hyperconnection_mix_up_prefill_gfx950[
         (-(-rows // block_m) * (hidden_size // block_h),)
     ](
