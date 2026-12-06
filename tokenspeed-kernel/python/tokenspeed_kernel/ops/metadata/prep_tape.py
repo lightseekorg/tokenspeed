@@ -309,6 +309,11 @@ class PrepTape:
         registers -- the wrong row count, or a pointer to a freed table. The
         caching host allocator only hands a block back once the copy's stream
         event has completed, which is the fence this needs.
+
+        A run that skips the upload reads the device registers the last
+        upload wrote, so each run must be ordered after this tape's previous
+        run: a caller on another stream waits for it first, or the kernel may
+        read registers an earlier upload has not written yet.
         """
         from tokenspeed_kernel.ops.metadata.triton_tape import run_tape
 
