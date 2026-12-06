@@ -267,14 +267,12 @@ class DcpValueTail:
             ValueError: If a stride, an alignment, or a row span past int32
                 offsets is one the kernel cannot address.
         """
-        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import stream
-
         box = self.mailbox
         if not _addressable(partials, weight, gate, out, heads=box.size * box.heads):
             raise ValueError("the DCP value tail cannot address these tensors")
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_value
 
-        dcp_value(partials, lse, self.mailbox, weight, gate, out, stream(out.device))
+        dcp_value(partials, lse, self.mailbox, weight, gate, out)
         return out
 
     def serves_merge(self, partials: torch.Tensor, lse: torch.Tensor) -> bool:
@@ -285,8 +283,7 @@ class DcpValueTail:
 
         Args:
             partials: BF16 ``[rows, group_size * heads, 512]`` attention
-                partials for every rank's heads, with 0 < ``rows`` <= the
-                mailbox capacity.
+                partials for every rank's heads, with ``rows`` > 0.
             lse: FP32 ``[rows, group_size * heads]`` natural-log sums of the
                 partials, with unit inner stride.
 
@@ -298,7 +295,7 @@ class DcpValueTail:
             partials.dtype == torch.bfloat16
             and partials.dim() == 3
             and partials.shape[1:] == (box.size * box.heads, _LATENT)
-            and 0 < partials.shape[0] <= box.cap
+            and partials.shape[0] > 0
             and lse.dtype == torch.float32
             and lse.shape == partials.shape[:2]
             and lse.stride(-1) == 1
@@ -309,9 +306,10 @@ class DcpValueTail:
 
         ``partials`` and their natural-log ``lse`` merge into a new contiguous
         ``[rows, heads, 512]`` BF16 latent: the bits of the records all-to-all
-        and ``combine_dcp_attention_partials``. Calls share the mailbox with
-        :meth:`__call__`; every rank of the group makes the same calls; see
-        :meth:`serves_merge`.
+        and ``combine_dcp_attention_partials``. More rows than the mailbox
+        holds (a prefill's) stream through it in rounds of its capacity, in one
+        launch. Calls share the mailbox with :meth:`__call__`; every rank of the
+        group makes the same calls; see :meth:`serves_merge`.
 
         Args:
             partials: BF16 ``[rows, group_size * heads, 512]`` partials that
@@ -327,14 +325,14 @@ class DcpValueTail:
             ValueError: If a stride, an alignment, or a row span past int32
                 offsets is one the kernel cannot address.
         """
-        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import stream
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import dcp_merge
 
         box = self.mailbox
         out = partials.new_empty((partials.shape[0], box.heads, _LATENT))
-        if not _rows_addressable(partials, 8, 16):
+        # Every round addresses at most cap rows from its own 64-bit base.
+        if not _rows_addressable(partials[: box.cap], 8, 16):
             raise ValueError("the DCP merge cannot address these partials")
-        dcp_merge(partials, lse, box, out, stream(out.device))
+        dcp_merge(partials, lse, box, out)
         return out
 
 
@@ -381,6 +379,8 @@ def create_dcp_value_tail(
         and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
         and degree in (2, 4, 8)
         and 0 < heads
+        # A merge past the mailbox splits the SMs between merging and pushing CTAs.
+        and 2 * heads <= torch.cuda.get_device_properties(device).multi_processor_count
         and 0 < rows
         # The merge reads the local mailbox through int32 element offsets.
         and 2 * degree * rows * heads * _LATENT < 2**31
