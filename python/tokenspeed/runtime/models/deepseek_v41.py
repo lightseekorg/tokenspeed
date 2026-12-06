@@ -199,6 +199,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     resolve_engram_host_alloc,
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
+from tokenspeed.runtime.models.deepseek_v41_monokernel import DeepseekV41Monokernel
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
 from tokenspeed.runtime.moe.expert_location import (
     ModelConfigForExpertLocation,
@@ -2168,16 +2169,6 @@ class DeepseekV41Attention(nn.Module):
             else:
                 q = qr.new_empty((0, self.n_local_heads * self.head_dim))
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
-            if (
-                not fused_decode
-                and q.is_cuda
-                and mode.is_decode()
-                and self.head_dim == 512
-                and self.n_local_heads != self.n_kernel_heads
-            ):
-                q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
-            elif not fused_decode and q.shape[0]:
-                q = self.rotary_emb.apply_owned(q, positions, False)
             swa_rope_cache = None
             swa_norm_weight = None
             if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
@@ -2194,11 +2185,56 @@ class DeepseekV41Attention(nn.Module):
             elif swa.shape[0]:
                 swa = _attention_norm(swa, self.kv_norm)
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
+            swa_written = False
+            if (
+                not fused_decode
+                and q.is_cuda
+                and mode.is_decode()
+                and self.head_dim == 512
+                and self.n_local_heads != self.n_kernel_heads
+            ):
+                padded = None
+                # The query's RoPE and this step's SWA rows in one launch, on
+                # a backend that offers it.
+                write_with_query = getattr(backend, "write_decode_swa_with_query", None)
+                if (
+                    write_with_query is not None
+                    and swa_norm_weight is not None
+                    and rows.keep_rows is None
+                    and query_gather is None
+                ):
+                    padded = write_with_query(
+                        self.layer_id,
+                        swa,
+                        q,
+                        positions,
+                        requests,
+                        mode,
+                        swa_rope_cache=swa_rope_cache,
+                        swa_norm_weight=swa_norm_weight,
+                        swa_norm_eps=self.kv_norm.variance_epsilon,
+                        # The gfx950 attention takes the real heads: padding
+                        # would only add heads of zeros to its work.
+                        heads_out=(
+                            self.n_local_heads if current_platform().is_cdna4 else None
+                        ),
+                    )
+                swa_written = padded is not None
+                q = (
+                    padded
+                    if swa_written
+                    else rope_pad_query(
+                        q, positions, self.rotary_emb.cos_sin_cache, None
+                    )
+                )
+            elif not fused_decode and q.shape[0]:
+                q = self.rotary_emb.apply_owned(q, positions, False)
             if (
                 mode.is_decode()
                 and self.is_index_source
                 and rows.keep_rows is None
                 and query_gather is None
+                and not swa_written
             ):
                 # Publish this step's SWA rows on the main stream while the
                 # index branch still runs; forward_v41 then skips its write.
@@ -2466,6 +2502,25 @@ class V41HCPost:
         return v41_hc_post(self.x, residual, self.post, self.comb)
 
 
+@dataclass(frozen=True)
+class V41HCJoined:
+    """The next attention sublayer's boundary, computed by the producer
+    (a decode monokernel launch that ended with it): the residual it travels
+    with is complete, ``x`` is the attention input (normed), ``codes`` and
+    ``scales`` its group-32 E4M3 codes and UE8M0 scales, and ``pre``,
+    ``post``, ``comb`` are the attention sublayer's mixes."""
+
+    x: torch.Tensor
+    codes: torch.Tensor
+    scales: torch.Tensor
+    pre: torch.Tensor
+    post: torch.Tensor
+    comb: torch.Tensor
+
+    def finish(self, residual: torch.Tensor) -> torch.Tensor:
+        return residual
+
+
 _MHC_ATTN_MAX_ROWS = 16
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
@@ -2495,6 +2550,8 @@ def _v41_hc_post_pre(
     """
     if pending is None:
         return residual, None, None, None
+    if isinstance(pending, V41HCJoined):
+        return residual, pending.x, (pending.pre, pending.post, pending.comb), None
     if pending.reduce_group is not None:
         residual, x = all_reduce_mhc_norm(
             pending.x,
@@ -2637,6 +2694,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.register_parameter(f"hc_{name}_{suffix}", param)
         self.register_buffer("hc_attn_packed_weight", None, persistent=False)
         self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
+        # Set when --decode-monokernel launches this layer's FFN half.
+        self.monokernel: DeepseekV41Monokernel | None = None
 
     def prepare_decode_mhc_weights(self) -> None:
         # The packed join reads BF16 and changes the mixer's reduction order.
@@ -2718,95 +2777,41 @@ class DeepseekV41DecoderLayer(nn.Module):
                     defer_reduce=False,
                 )
             return residual[:0], pre_mix[:0], None, captured
+        if self.monokernel is not None and self.monokernel.serves(
+            ctx, hidden_states.shape[0], image_mask
+        ):
+            return self._forward_monokernel(
+                hidden_states,
+                pre_mix,
+                positions,
+                ctx,
+                rows,
+                pending_post,
+                capture_input,
+                # The next layer consumes its boundary fused (no Engram write
+                # or stage end before it): the launch ends with it.
+                allow_ffn_reduce_fusion,
+            )
         decode_hc = ctx.forward_mode.is_decode()
         can_overlap = (
             hidden_states.is_cuda
             and self.hc_stream_fork.aux_stream is not None
             and self.hc_stream_fork.aux_stream.device == hidden_states.device
         )
-        # Restrict attention HC overlap to decode so prefill and mixed batches
-        # never fork across an attention graph break, including during warmup.
-        # The FFN fork stays within its segment and is available in every phase.
-        attn_overlap = decode_hc and can_overlap
-        attn_method = self.attn.wq_a_wkv.quant_method
-        residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
-            hidden_states,
-            pre_mix,
-            pending_post,
-            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
-            packed_weight=(
-                self.hc_attn_packed_weight
-                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
-                else None
-            ),
-            norm=self.attn_norm,
-            hc_norm_eps=self.norm_eps,
-            hc_eps=self.hc_eps,
-            sinkhorn_iters=self.hc_sinkhorn_iters,
-            prefer_overlap=attn_overlap,
-            # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
-            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
-            and attn_method.projection_weight_scales is not None,
-        )
-        # The model applies Engram before entry. Taps read the completed stream
-        # even when MegaMHC also prepared this attention's input and coefficients.
-        captured = residual.mean(dim=1) if capture_input else None
-        overlap = attn_overlap and attn_mixes is None
         consumer = torch.cuda.current_stream() if can_overlap else None
-        if overlap:
-            residual.record_stream(self.hc_stream_fork.aux_stream)
-        with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
-            # Submit independent coefficients before the sublayer, also in eager.
-            with fork.branch():
-                if attn_mixes is None:
-                    attn_mixes = v41_hc_mixes(
-                        residual,
-                        self.hc_attn_fn,
-                        self.hc_attn_scale,
-                        self.hc_attn_base,
-                        self.norm_eps,
-                        self.hc_eps,
-                        self.hc_sinkhorn_iters,
-                    )
-            codes, scales = attn_quantized or (None, None)
-            if x is None:
-                if isinstance(
-                    self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
-                ):
-                    x, codes, scales = _v41_hc_input_fp8(
-                        residual, pre_mix, self.attn_norm
-                    )
-                else:
-                    x = _v41_hc_input(residual, pre_mix, self.attn_norm)
-            # wo_b returns contiguous BF16 with these rows and hidden width;
-            # CED narrows, while graph handoffs keep padding. HC mixes have
-            # fixed contiguous FP32 layouts, sliced with residual below.
-            # Unsupported fusion must not move all-reduce past the HC join.
-            attn_rows = (
-                rows.keep_rows.numel() if rows.keep_rows is not None else x.shape[0]
-            )
-            defer_attn = (
-                decode_hc
-                and self.attn.mapping.attn.head_tp_size > 1
-                and supports_all_reduce_mhc_norm(
-                    x if x.shape[0] == attn_rows else x[:attn_rows],
-                    self.ffn_norm.weight,
-                    self.attn.mapping.attn.head_tp_group,
-                )
-            )
-            x = self.attn(
+        residual, x, (attn_pre, post, comb), defer_attn, captured = (
+            self._attention_sublayer(
+                hidden_states,
+                pre_mix,
                 positions,
-                x,
                 ctx,
-                reduce_output=not defer_attn,
-                hidden_codes=codes,
-                hidden_scales=scales,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
                 decoder_view=decoder_view,
+                partial_output=False,
             )
-            attn_pre, post, comb = attn_mixes
-            if overlap:
-                for tensor in (attn_pre, post, comb):
-                    tensor.record_stream(consumer)
+        )
         if rows.keep_rows is not None:
             # Keep mHC's original split-K shape before selecting the tail.
             residual, post, comb, attn_pre = (
@@ -2889,6 +2894,160 @@ class DeepseekV41DecoderLayer(nn.Module):
             ),
             captured,
         )
+
+    def _forward_monokernel(
+        self,
+        hidden_states,
+        pre_mix,
+        positions,
+        ctx,
+        rows: V41RowPlan,
+        pending_post: V41HCPost | V41HCJoined | None,
+        capture_input: bool,
+        join_next: bool,
+    ):
+        """The attention sublayer, then the FFN half as one monokernel launch
+        from the attention's unreduced output. With ``join_next`` and a
+        launch packed with the next layer's boundary, the launch also
+        computes that boundary (``V41HCJoined``)."""
+        residual, partial, (attn_pre, post, comb), _, captured = (
+            self._attention_sublayer(
+                hidden_states,
+                pre_mix,
+                positions,
+                ctx,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
+                decoder_view=None,
+                partial_output=True,
+            )
+        )
+        join = join_next and self.monokernel.joins(self.layer_id)
+        residual, ffn_pre, ffn_post, ffn_comb, out, *joined = self.monokernel.run(
+            self.layer_id, residual, partial, post, comb, attn_pre, join
+        )
+        if join:
+            residual2, pre2, post2, comb2, x2, codes, scales = joined
+            joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2)
+            return residual2, ffn_pre, joined, captured
+        return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
+
+    def _attention_sublayer(
+        self,
+        hidden_states,
+        pre_mix,
+        positions,
+        ctx,
+        rows: V41RowPlan,
+        *,
+        pending_post: V41HCPost | None,
+        capture_input: bool,
+        decoder_view: V41DecoderView | None,
+        partial_output: bool,
+    ):
+        """Complete the pending post, then run the attention sublayer.
+
+        Returns the completed residual, the attention output, its sublayer's
+        (pre, post, comb) mixes, whether the output is still a TP partial, and
+        the input tap. With ``partial_output`` the output always stays the
+        rank's partial: the caller reduces it (a decode monokernel launch).
+        """
+        decode_hc = ctx.forward_mode.is_decode()
+        can_overlap = (
+            hidden_states.is_cuda
+            and self.hc_stream_fork.aux_stream is not None
+            and self.hc_stream_fork.aux_stream.device == hidden_states.device
+        )
+        # Restrict attention HC overlap to decode so prefill and mixed batches
+        # never fork across an attention graph break, including during warmup.
+        # The FFN fork stays within its segment and is available in every phase.
+        attn_overlap = decode_hc and can_overlap
+        attn_method = self.attn.wq_a_wkv.quant_method
+        residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
+            hidden_states,
+            pre_mix,
+            pending_post,
+            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            packed_weight=(
+                self.hc_attn_packed_weight
+                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+                else None
+            ),
+            norm=self.attn_norm,
+            hc_norm_eps=self.norm_eps,
+            hc_eps=self.hc_eps,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            prefer_overlap=attn_overlap,
+            # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
+            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
+            and attn_method.projection_weight_scales is not None,
+        )
+        # The model applies Engram before entry. Taps read the completed stream
+        # even when MegaMHC also prepared this attention's input and coefficients.
+        captured = residual.mean(dim=1) if capture_input else None
+        overlap = attn_overlap and attn_mixes is None
+        consumer = torch.cuda.current_stream() if can_overlap else None
+        if overlap:
+            residual.record_stream(self.hc_stream_fork.aux_stream)
+        with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
+            # Submit independent coefficients before the sublayer, also in eager.
+            with fork.branch():
+                if attn_mixes is None:
+                    attn_mixes = v41_hc_mixes(
+                        residual,
+                        self.hc_attn_fn,
+                        self.hc_attn_scale,
+                        self.hc_attn_base,
+                        self.norm_eps,
+                        self.hc_eps,
+                        self.hc_sinkhorn_iters,
+                    )
+            codes, scales = attn_quantized or (None, None)
+            if isinstance(pending_post, V41HCJoined) and isinstance(
+                attn_method, _ReferenceFp8LinearMethod
+            ):
+                # As _v41_hc_input_fp8 below: the launch quantized the input.
+                codes, scales = pending_post.codes, pending_post.scales
+            if x is None:
+                if isinstance(
+                    self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
+                ):
+                    x, codes, scales = _v41_hc_input_fp8(
+                        residual, pre_mix, self.attn_norm
+                    )
+                else:
+                    x = _v41_hc_input(residual, pre_mix, self.attn_norm)
+            # wo_b returns contiguous BF16 with these rows and hidden width;
+            # CED narrows, while graph handoffs keep padding. HC mixes have
+            # fixed contiguous FP32 layouts, sliced with residual below.
+            # Unsupported fusion must not move all-reduce past the HC join.
+            attn_rows = (
+                rows.keep_rows.numel() if rows.keep_rows is not None else x.shape[0]
+            )
+            defer_attn = partial_output or (
+                decode_hc
+                and self.attn.mapping.attn.head_tp_size > 1
+                and supports_all_reduce_mhc_norm(
+                    x if x.shape[0] == attn_rows else x[:attn_rows],
+                    self.ffn_norm.weight,
+                    self.attn.mapping.attn.head_tp_group,
+                )
+            )
+            x = self.attn(
+                positions,
+                x,
+                ctx,
+                reduce_output=not defer_attn,
+                hidden_codes=codes,
+                hidden_scales=scales,
+                decoder_view=decoder_view,
+            )
+            attn_pre, post, comb = attn_mixes
+            if overlap:
+                for tensor in (attn_pre, post, comb):
+                    tensor.record_stream(consumer)
+        return residual, x, (attn_pre, post, comb), defer_attn, captured
 
     def _ffn_context(self, ctx: ForwardContext) -> ForwardContext:
         if ctx.query_shard is None:
@@ -3225,6 +3384,8 @@ class DeepseekV41Model(nn.Module):
         self.decoder_uses_engram = any(
             layer_id > self.ced_decoder_start for layer_id in config.engram_layer_ids
         )
+        # Set when --decode-monokernel launches the layers' FFN halves.
+        self.monokernel: DeepseekV41Monokernel | None = None
 
     def initialize_engram(self, tokenizer) -> None:
         """Initialize the hash constants and publish shared tables after weight loading."""
@@ -3294,6 +3455,8 @@ class DeepseekV41Model(nn.Module):
                 None,
             )
         backend = ctx.attn_backend
+        if self.monokernel is not None:
+            self.monokernel.start_step()
         backend.begin_indexer_forward()
         # Decode builds the index sources' geometry on the auxiliary stream,
         # off the index layers' chains, and joins the builds at the end.
@@ -3328,6 +3491,8 @@ class DeepseekV41Model(nn.Module):
                 )
             )
         hidden, captured = self.decoder_forward(state, ctx)
+        if self.monokernel is not None:
+            self.monokernel.finish_step()
         output = self.finish_forward(hidden, captured, ctx)
         if geometry_builds is not None:
             for done in geometry_builds:
@@ -3665,7 +3830,7 @@ class DeepseekV41Model(nn.Module):
                     h = pending_post.finish(h)
         if h.shape[0] == 0:
             return h[:, 0, :], captured
-        return _norm(v41_hc_pre(h, pre_mix), self.norm), captured
+        return _v41_hc_input(h, pre_mix, self.norm), captured
 
     def finish_forward(
         self,
@@ -3866,7 +4031,10 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
             )
         indices = self._blocked_token_indices[key]
         if indices is not None:
-            logits.index_fill_(-1, indices, float("-inf"))
+            blocked = indices.view(*([1] * (logits.ndim - 1)), -1).expand(
+                *logits.shape[:-1], -1
+            )
+            logits.scatter_(-1, blocked, float("-inf"))
         return logits
 
 
@@ -4007,6 +4175,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         self.vision = None
         self.vision_embedder = None
         self.image_encoder = None
+        self.monokernel: DeepseekV41Monokernel | None = None
         if is_multimodal_active:
             dtype = (
                 self.get_input_embeddings().weight.dtype
@@ -4033,13 +4202,21 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare the model's communication before cache sizing and capture.
 
-        Sizes the decode all-reduce buffers first: the greedy exchanges then
-        create the LM head group's Iris state, which cannot grow afterwards.
+        The decode monokernel goes first: it reserves its share of the Iris
+        heap, which must happen before the heap exists. Then the decode
+        all-reduce buffers are sized before the greedy exchanges create the LM
+        head group's Iris state, which cannot grow afterwards.
         """
         prepared = False
+        if self.monokernel is not None:
+            self.monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
+            prepared = True
         if self.model is not None:
-            prepared = prepare_v41_all_reduce_buffers(
-                self.mapping, int(self.model.config.hidden_size), max_num_tokens
+            prepared = (
+                prepare_v41_all_reduce_buffers(
+                    self.mapping, int(self.model.config.hidden_size), max_num_tokens
+                )
+                or prepared
             )
         return self._prepare_v41_greedy_exchanges() or prepared
 
@@ -4606,6 +4783,15 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         # state loader post-processes modules before copying the saved state
         # in, so scales prepared during post-processing are stale there.
         self.post_load_weights()
+        for module in self.modules():
+            if isinstance(module, DeepseekV41Model) and module.config.decode_monokernel:
+                if self.monokernel is None:
+                    self.monokernel = DeepseekV41Monokernel(
+                        module,
+                        self.mapping,
+                        global_server_args_dict["speculative_num_draft_tokens"] or 1,
+                    )
+                self.monokernel.pack()
         warmed = set()
         for module in self.modules():
             if (

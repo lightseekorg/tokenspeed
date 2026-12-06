@@ -1440,7 +1440,9 @@ def test_scan_full_tests_request_skips_every_narrowing(tmp_path, capsys, monkeyp
     ] == [("kernel", None), ("other", None)]
 
 
-_RUN_SUITE = "python3 test/runtime/run_ci_suite.py --device cuda --suite"
+_RUN_SUITE = (
+    "python3 test/runtime/run_ci_suite.py --device cuda --max-parallel-files 1 --suite"
+)
 _RUNTIME_FILES = {
     "test/runtime/test_long.py": 'register_cuda_ci(est_time=100, suite="runtime-1gpu")\n',
     "test/runtime/test_short.py": 'register_cuda_ci(est_time=10, suite="runtime-1gpu")\n',

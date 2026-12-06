@@ -232,14 +232,14 @@ def test_a_state_group_hits_where_its_checkpoint_was_published() -> None:
     live slot, and the live block at finish. A prompt sharing the prompt end
     claims the state block into slot 0 (shared, never copied) beside the KV
     page copy; a prompt diverging inside the page finds no state below its
-    boundary and starts from the zero state, a fresh zeroed block in slot 0."""
+    boundary and starts from the zero state with slot 0 null."""
     scheduler = _scheduler(with_state=True)
     _submit(scheduler, "a", PROMPT)
     plan = scheduler.next_execution_plan()
     (prefill,) = _forwards(plan)
     cold_row = _state_row(prefill)
-    assert cold_row[0] > 0 and cold_row[1] > 0 and cold_row[0] != cold_row[1]
-    assert all(block in plan.pages_to_zero["state"] for block in cold_row)
+    assert cold_row[0] == 0 and cold_row[1] > 0
+    assert plan.pages_to_zero["state"] == [cold_row[1]]
     _land(scheduler, prefill, 1000)
     plan = scheduler.next_execution_plan()
     (decode,) = _forwards(plan)
@@ -290,7 +290,7 @@ def test_a_state_group_hits_where_its_checkpoint_was_published() -> None:
     assert list(prefill.extend_prefix_lens) == [0]
     assert list(prefill.input_lengths) == [32]
     row = _state_row(prefill)
-    assert row[0] > 0 and row[0] in plan.pages_to_zero["state"] and row[1] > 0
+    assert row[0] == 0 and row[1] > 0 and plan.pages_to_zero["state"] == [row[1]]
     assert plan.pages_to_copy_arrays()["history"].shape == (0, 2)
     junction_block = row[1]
     advance_scheduler(scheduler, [make_extend_result_event("d", [])])

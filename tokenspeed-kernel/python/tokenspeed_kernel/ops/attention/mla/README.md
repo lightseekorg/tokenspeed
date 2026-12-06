@@ -1,5 +1,21 @@
 # MLA kernels
 
+## Absorbing prologue (`mla_absorb_prologue`)
+
+`mla_absorb_prologue` writes the query absorption (`q_nope @ w_kc`) straight
+into the attention query alongside the MLA prologue's write, whose RoPE part
+and latent rows stay the `triton` `mla_prologue` solution's bytes
+(`docs/design/attention-prologue.md`). `mla_absorb_prologue_folds` tells the
+caller whether a kernel takes the rows. On gfx950:
+
+- `triton_mla_absorb_prologue` runs the absorption tiles and the write's
+  per-token programs in one launch, for up to 1024 rows.
+- `gluon_mla_absorb_prologue_gfx950` absorbs in the per-head GEMM
+  (`gluon_bmm_a16w16_heads_gfx950`) past 8192 token-heads, where the two tie,
+  for GLM-5.3's K-major `w_kc`. Its epilogue also makes a NoPE layer's write;
+  a rotary layer's write stays the `triton` solution's own launch, whose FMA
+  rounding the GEMM does not reproduce.
+
 ## Value projection (`mla_project_value`)
 
 After absorbed MLA attention, each head's `[512]` latent output is projected
@@ -41,6 +57,13 @@ take the unfused path. On AMD its batched GEMM is the `gemm.bmm`
 operator over strided views: it reads the token-major `[tokens, heads, 512]`
 latents and writes the token-major output in place, where Torch's `bmm` would
 copy both.
+
+`mla_project_value_fp8` (ungated) writes the projection as the block-FP8
+output projection's input instead: E4M3 codes and FP32 scales per 128
+columns, in the reciprocal form `o_proj`'s own quantization of a prefill
+chunk uses. On gfx950 `gluon_mla_project_value_fp8_gfx950` quantizes in the
+per-head GEMM's epilogue (GLM-5.3's K-major 512 -> 256 `w_vc`); other shapes
+project, then quantize (AMD only).
 
 ## KVP decode value tail (`DcpValueTail`)
 
@@ -87,10 +110,38 @@ all-to-all and `combine_dcp_attention_partials`: the runtime's head-sharded
 `combine_attention_partials` takes it for BF16 partials without a sink where
 the group prepared a tail, so a decode whose model projects after the merge
 still exchanges and merges in one launch. Merges and projecting calls share
-the mailbox and its call count.
+the mailbox and its call count. A merge of more rows than the mailbox holds,
+such as a prefill's, runs them in rounds of its capacity in the same launch,
+so a prefill takes the same path without a larger mailbox:
 
-On GB300, eight ranks over two nodes, 12 heads per rank, CUDA graphs of
-back-to-back calls, microseconds per call:
+- Each round is a use of the next parity. Half the SMs merge round after
+  round; the other CTAs push the next round while the current one merges.
+- A round refills the parity used two rounds earlier, so a rank sends that
+  round to an owner only after that owner's credit reaches the earlier round.
+  The credit records the last round that the owner merged and re-armed, and
+  the owner raises it in every peer's symmetric memory.
+- Such a call raises its credit when it starts. It ends only after every peer
+  has merged all of the call's rounds but the last, so the next call's first
+  round, like every single-round call, waits for no credit.
+
+Table 1 compares the merge with dispatch, all-to-all and combine,
+in microseconds per call, on a 212-SM GPU with eight ranks over two nodes, 12
+heads per rank, the decode-sized 512-row mailbox, and CUDA graphs of
+back-to-back calls.
+
+**Table 1.** Streamed merge, 212-SM GPU
+
+| rows | merge | dispatch, all-to-all, combine |
+|-----:|-----:|-----:|
+| 2,048 | 189 | 408 |
+| 4,096 | 363 | 780 |
+| 8,192 | 716 | 1,463 |
+| 16,384 | 1,420 | 2,823 |
+
+Table 2 gives decode-sized calls on GB300, eight ranks over two nodes, 12 heads
+per rank, CUDA graphs of back-to-back calls, in microseconds per call.
+
+**Table 2.** Decode-sized tail, GB300
 
 | rows | tail | dispatch, LL all-to-all, combine, projection | with NCCL |
 |-----:|-----:|-----:|-----:|

@@ -55,6 +55,7 @@ def test_finite_top_k_cap_and_disabled_survive_graph_replay(top_p, implicit_cap)
             vocab_size=vocab,
             device="npu",
             enable_tp_sync=False,
+            enable_packed_verify=False,
         )
     )
     indices = torch.arange(1, rows + 1, device="npu")
@@ -136,6 +137,7 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
             enable_nan_detection=True,
             enable_output_logprobs=True,
             enable_tp_sync=False,
+            enable_packed_verify=False,
         )
     )
     backend.prepare_step(
@@ -203,6 +205,7 @@ def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify)
             device="npu",
             enable_output_logprobs=False,
             enable_tp_sync=False,
+            enable_packed_verify=False,
         )
     )
     backend.prepare_step(
@@ -250,6 +253,7 @@ def test_graph_logprobs_use_original_logits(width):
             device="npu",
             enable_output_logprobs=True,
             enable_tp_sync=False,
+            enable_packed_verify=False,
         )
     )
     backend.prepare_step(

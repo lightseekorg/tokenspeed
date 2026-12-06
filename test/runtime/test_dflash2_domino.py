@@ -740,6 +740,7 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     num_slots, request_slots = 4, 3
     window = _CORRECTOR["context_window"]
     drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter._fused_kv_enabled = False
     drafter.corrector = corrector
     draft = DFlash2DominoDraftModel.__new__(DFlash2DominoDraftModel)
     torch.nn.Module.__init__(draft)
@@ -873,6 +874,7 @@ def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:
             max_req_pool_size=request_slots,
             vocab_size=_VOCAB,
             device=device,
+            enable_packed_verify=False,
         )
     )
     states = RuntimeStates(

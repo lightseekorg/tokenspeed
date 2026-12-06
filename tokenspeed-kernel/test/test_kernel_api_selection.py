@@ -98,6 +98,7 @@ import tokenspeed_kernel.ops.quantization.flashinfer as _quantization_flashinfer
 import tokenspeed_kernel.ops.quantization.triton as _quantization_triton
 import tokenspeed_kernel.ops.quantization.trtllm as _quantization_trtllm
 import tokenspeed_kernel.ops.residual as _residual_pkg
+import tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill as _residual_gated_prefill
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
 import tokenspeed_kernel.ops.residual.deep_gemm as _residual_deep_gemm
@@ -107,6 +108,7 @@ import tokenspeed_kernel.ops.residual.triton as _residual_triton
 import tokenspeed_kernel.ops.sampling as _sampling_pkg
 import tokenspeed_kernel.ops.sampling.cute_dsl as _sampling_cute_dsl
 import tokenspeed_kernel.ops.sampling.gluon as _sampling_gluon
+import tokenspeed_kernel.ops.sampling.triton.dspark_markov as _sampling_triton_dspark_markov
 import tokenspeed_kernel.ops.transform as _transform_pkg
 import tokenspeed_kernel.ops.transform.gluon as _transform_gluon
 import tokenspeed_kernel.ops.transform.triton as _transform_triton
@@ -119,6 +121,8 @@ from tokenspeed_kernel.ops.attention.gdn import GdnChunkPrefillResult
 from tokenspeed_kernel.ops.attention.gdn import triton as _attention_triton_gdn
 from tokenspeed_kernel.ops.attention.kda import KdaPrefillResult
 from tokenspeed_kernel.ops.attention.rmha import triton as _attention_triton_rel_mha
+from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
+from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
 from tokenspeed_kernel.ops.gemm import bmm as kernel_bmm
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32 as kernel_dsv4_linear_fp32
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
@@ -203,6 +207,7 @@ _RELOAD_MODULES = [
     _gemm_trtllm,
     _gemm_pkg,
     # Residual registration modules.
+    _residual_gated_prefill,
     _residual_cuda,
     _residual_cute_fused,
     _residual_deep_gemm,
@@ -229,6 +234,7 @@ _RELOAD_MODULES = [
     # Sampling registration modules.
     _sampling_cute_dsl,
     _sampling_gluon,
+    _sampling_triton_dspark_markov,
     _sampling_pkg,
     # Transform registration modules.
     _transform_gluon,
@@ -313,6 +319,7 @@ def test_residual_family_exports_and_modes():
         "boundary_gathers_mailbox",
         "gated_residual_combine",
         "gated_residual_mix",
+        "gated_residual_prefill_packed_rows",
         "mhc_apply_pre",
         "mhc_apply_pre_quantize_fp8",
         "mhc_fused_hc",
@@ -327,6 +334,7 @@ def test_residual_family_exports_and_modes():
         "prepare_mhc_decode_weight",
         "residual_gate_coefficients",
         "set_gated_residual_workspace_region",
+        "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
@@ -339,6 +347,7 @@ def test_residual_family_exports_and_modes():
     }
     assert residual_modes == {
         "attn_res_fwd",
+        "gated_residual_prefill",
         "hyperconnection_combine",
         "hyperconnection_mix",
         "mhc_apply_pre",
@@ -1854,6 +1863,55 @@ def _attention_mla_project_value_amd(
         weight,
         gate=gate,
         out=out,
+    )
+
+
+def _mla_absorb_prologue_rows(
+    tokens: int,
+    heads: int,
+    *,
+    nope: int = 192,
+    k_major: bool = True,
+    row_width: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """GLM-5.3's absorbing prologue operands: ``q_nope`` and ``q_pe`` inside
+    ``q_b_proj``'s rows (``row_width`` channels a head) and ``w_kc``."""
+    row_width = nope + 64 if row_width is None else row_width
+    q = torch.empty((tokens, heads, row_width), dtype=torch.bfloat16, device="meta")
+    weight = torch.empty((heads, 512, nope), dtype=torch.bfloat16, device="meta")
+    w_kc = weight.transpose(1, 2) if k_major else weight.transpose(1, 2).contiguous()
+    return q[..., :nope], q[..., nope : nope + 64], w_kc
+
+
+def _attention_mla_absorb_prologue(
+    tokens: int, *, heads: int = 16, rotary: bool = False, k_major: bool = True
+) -> None:
+    q_nope, q_pe, w_kc = _mla_absorb_prologue_rows(tokens, heads, k_major=k_major)
+    latent = torch.empty((tokens, 1, 576), dtype=torch.bfloat16, device="meta")
+    query = torch.empty((tokens, heads, 576), dtype=torch.bfloat16, device="meta")
+    slots = torch.empty((tokens,), dtype=torch.int64, device="meta")
+    launch = mla_rope_set_kv_buffer_args(
+        positions=slots,
+        q_rope=q_pe,
+        k_rope=latent[..., 512:],
+        cos_sin_cache=(
+            torch.empty((4096, 64), dtype=torch.float32, device="meta")
+            if rotary
+            else None
+        ),
+        is_neox=False,
+        fused_mla_set_kv_buffer_arg=FusedMLASetKVBufferArg(
+            k_nope=latent[..., :512],
+            kv_buffer=torch.empty((64, 64, 576), dtype=torch.bfloat16, device="meta"),
+            cache_loc=slots,
+            q_nope=None,
+            sanitize=False,
+            write_mask=None,
+        ),
+        q_rope_out=query[..., 512:],
+    )
+    _attention_mla_pkg.mla_absorb_prologue(
+        launch, q_nope, w_kc, query[..., :512], solution=None, override=None
     )
 
 
@@ -6442,6 +6500,52 @@ _CASES = [
             ("bf16xbf16", torch.bfloat16, torch.bfloat16),
         )
     ),
+    # GLM-5.3's absorbing MLA prologue: decode-sized rows in one Triton
+    # launch, past 8192 token-heads the per-head GEMM (K-major w_kc only),
+    # which for a rotary write runs the prologue's own launch beside it.
+    *(
+        _case(
+            _is_cdna4,
+            "cdna4",
+            "attention",
+            "mla_absorb_prologue",
+            kernel,
+            invoke,
+            id_suffix=name,
+        )
+        for name, kernel, invoke in (
+            (
+                "decode",
+                "triton_mla_absorb_prologue",
+                partial(_attention_mla_absorb_prologue, 4),
+            ),
+            (
+                "8192-token-heads",
+                "triton_mla_absorb_prologue",
+                partial(_attention_mla_absorb_prologue, 512),
+            ),
+            (
+                "n-major-w_kc-1024-rows",
+                "triton_mla_absorb_prologue",
+                partial(_attention_mla_absorb_prologue, 1024, k_major=False),
+            ),
+            (
+                "8208-token-heads",
+                "gluon_mla_absorb_prologue_gfx950",
+                partial(_attention_mla_absorb_prologue, 513),
+            ),
+            (
+                "prefill",
+                "gluon_mla_absorb_prologue_gfx950",
+                partial(_attention_mla_absorb_prologue, 8192),
+            ),
+            (
+                "rotary-prefill",
+                "gluon_mla_absorb_prologue_gfx950",
+                partial(_attention_mla_absorb_prologue, 8192, heads=8, rotary=True),
+            ),
+        )
+    ),
     _case(
         _is_cdna4,
         "cdna4",
@@ -6735,7 +6839,7 @@ _CASES = [
         "cdna4",
         "attention",
         "dsa_prefill_fp8_dense_rank512",
-        "gluon_dsa_prefill_fp8_dense_gfx950",
+        "gluon_dsa_prefill_union_gfx950",
         _attention_dsa_prefill_fp8_dense,
     ),
     _case(
@@ -6743,7 +6847,7 @@ _CASES = [
         "cdna4",
         "attention",
         "dsa_prefill_fp8_e5m2_dense_rank512",
-        "gluon_dsa_prefill_fp8_dense_gfx950",
+        "gluon_dsa_prefill_union_gfx950",
         _attention_dsa_prefill_fp8_e5m2_dense,
     ),
     _case(
@@ -6795,9 +6899,13 @@ _CASES = [
             "cdna4",
             "attention",
             operation,
-            # FP8 queries take the multi-row scorers; BF16 queries the standard ones.
-            f"gluon_{operation}_{'fp8_rows' if dtype == torch.float8_e4m3fn else 'standard'}"
-            "_gfx950",
+            # Decode queries take the standard scorer; FP8 prefill queries the
+            # multi-row one, BF16 prefill queries the standard one.
+            (
+                "gluon_dsa_prefill_topk_fp8_rows_gfx950"
+                if operation == "dsa_prefill_topk" and dtype == torch.float8_e4m3fn
+                else f"gluon_{operation}_standard_gfx950"
+            ),
             lambda heads=heads, dtype=dtype, layout=layout, invoke=invoke: invoke(
                 heads, dtype, layout
             ),
@@ -7667,6 +7775,8 @@ def selected_kernel_spy(monkeypatch):
                 )
             if case.mode == "dsa_plan":
                 return torch.empty((1, 4), dtype=torch.int32)
+            if case.mode == "dsv41_select_verify_budget":
+                return None
             if case.mode == "dsv41_index_topk":
                 index_q = args[0]
                 topk = args[6]
@@ -7685,6 +7795,7 @@ def selected_kernel_spy(monkeypatch):
                     torch.empty((tokens,), dtype=torch.int32, device=index_q.device),
                 )
             if case.mode in {
+                "mla_absorb_prologue",
                 "mla_decode_projected_value",
                 "mla_normalize_project_query",
                 "mla_project_value",
@@ -8179,6 +8290,7 @@ def test_attn_merge_state_routes_to_triton_on_cdna4(
     [
         ("gluon_dsa_prefill_gfx950", "_dsa_prefill_impl", True, True),
         ("gluon_dsa_prefill_fp8_dense_gfx950", "_dsa_prefill_impl", True, True),
+        ("gluon_dsa_prefill_union_gfx950", "_dsa_prefill_union_impl", False, True),
         ("gluon_dsa_prefill_gfx1250", "_dsa_prefill_gfx1250_impl", False, False),
         (
             "gluon_dsa_prefill_fp8_dense_gfx1250",
@@ -8443,6 +8555,44 @@ def test_gluon_mla_fixed_regime_auto_selection(
     assert calls == [expected]
 
 
+@pytest.mark.parametrize(
+    "platform_fixture,tokens,heads,layout",
+    [
+        # Prefill-sized rows the per-head GEMM cannot take: an N-major w_kc,
+        # q_b rows whose heads start off 16 bytes, an unmeasured (N, K).
+        ("mi350_platform", 1025, 8, {"k_major": False}),
+        ("mi350_platform", 4096, 16, {"row_width": 260}),
+        ("mi350_platform", 2048, 16, {"nope": 128}),
+        # A K the one-launch write's MFMA chain does not split.
+        ("mi350_platform", 4, 8, {"nope": 160}),
+        # Only gfx950 has an absorbing prologue.
+        ("h100_platform", 4, 16, {}),
+        ("mi450_platform", 4, 16, {}),
+    ],
+)
+def test_mla_absorb_prologue_declines_rows_no_kernel_takes(
+    platform_fixture: str,
+    tokens: int,
+    heads: int,
+    layout: dict,
+    request: pytest.FixtureRequest,
+) -> None:
+    platform = request.getfixturevalue(platform_fixture)
+    q_nope, _, w_kc = _mla_absorb_prologue_rows(tokens, heads, **layout)
+    host_platform = Platform.get()
+    registry = KernelRegistry.get()
+    try:
+        Platform.override(platform)
+        registry.clear_cache()
+        for rotary in (False, True):
+            assert not _attention_mla_pkg.mla_absorb_prologue_folds(
+                q_nope, w_kc, rotary=rotary, solution=None, override=None
+            )
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
 @pytest.mark.parametrize("platform_fixture", ["mi350_platform", "mi450_platform"])
 @pytest.mark.parametrize(("heads", "shards"), [(64, 1), (16, 4), (8, 4)])
 def test_dsv41_index_topk_unsupported_gluon_geometry_selects_triton(
@@ -8495,6 +8645,47 @@ def test_dsv41_index_topk_fp8_rows_select_triton(
         registry.clear_cache()
         case.invoke()
         assert calls == [case.expected]
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
+def test_dsv41_select_verify_budget_selects_triton(
+    b300_platform, mi350_platform, selected_kernel_spy
+):
+    """Verify dsv41.select_verify_budget resolves to the Triton kernel."""
+    case = _case(
+        lambda _platform: True,
+        "portable",
+        "attention",
+        "dsv41_select_verify_budget",
+        "triton_dsv41_select_verify_budget",
+        lambda: _attention_dsv41_pkg.select_verify_budget(
+            torch.zeros((8, 5), dtype=torch.float32),
+            request_slots=torch.arange(4, dtype=torch.int32),
+            seq_lens=torch.full((4,), 128, dtype=torch.int32),
+            profile_ranges=torch.tensor([[1, 8192]], dtype=torch.int32),
+            profile_native_ms=torch.tensor([10.0], dtype=torch.float32),
+            profile_capacities=torch.tensor([12], dtype=torch.int32),
+            profile_step_ms=torch.tensor([[2.0]], dtype=torch.float32),
+            selected_out=torch.empty((3,), dtype=torch.int32),
+            padded_bs=4,
+            context_advance=12,
+            min_batch_size=1,
+            min_gain=0.02,
+        ),
+    )
+    active_case, calls = selected_kernel_spy
+    host_platform = Platform.get()
+    registry = KernelRegistry.get()
+    try:
+        for platform in (b300_platform, mi350_platform):
+            calls.clear()
+            active_case["case"] = case
+            Platform.override(platform)
+            registry.clear_cache()
+            case.invoke()
+            assert calls == [case.expected]
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

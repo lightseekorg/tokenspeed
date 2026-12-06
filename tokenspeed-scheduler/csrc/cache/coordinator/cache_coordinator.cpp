@@ -914,6 +914,21 @@ CacheBlockRef CacheCoordinator::AcquireDeviceCachedBlock(const CacheKey& key) co
     return store_.Groups()[key.group_id].Index().Find(store_.DevicePool(), key);
 }
 
+std::optional<CacheKey> CacheCoordinator::DeviceCacheKeyOf(const CacheBlockRef& block) const {
+    if (!IsDeviceBlock(block)) {
+        return std::nullopt;
+    }
+    const std::optional<std::uint32_t> group_id = store_.DevicePool().BoundGroup(block->Location().lcm_block_id);
+    if (!group_id || *group_id >= store_.Groups().size()) {
+        return std::nullopt;
+    }
+    return store_.Groups()[*group_id].Index().KeyOf(store_.DevicePool(), block);
+}
+
+bool CacheCoordinator::IsDeviceBlock(const CacheBlockRef& block) const {
+    return block && block->IsOwnedBy(store_.DevicePool());
+}
+
 void CacheCoordinator::CollectDeadEntries() {
     ProfileSpan profile_span{"CacheCoordinator::CollectDeadEntries"};
     // A node's entries, the Device's before the Host's before the Disk's.
