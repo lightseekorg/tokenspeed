@@ -7,8 +7,8 @@ multimodal), quantization, and the KV cache write. Models describe which steps a
 `PagedAttention` layer. They never apply its per-head norm, rotate, quantize, or
 write its new K/V rows themselves. An MLA model still normalizes its latent
 and projects its absorbed query before the prologue; a GLM DSA decode round
-may fold that absorption into the Triton solution's launch
-(`mla_absorb_rope_set_kv_buffer`, see [Solutions](#solutions)). DeepSeek V4.1
+or prefill chunk may fold that absorption into the Triton solution's write
+(`attention.mla_absorb_prologue`, see [Solutions](#solutions)). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
@@ -447,18 +447,27 @@ returns per-head keys and values.
 | `triton` | one launch that also assembles the query | absorbed, dense cache, full write; on NVIDIA up to 32768 token-heads (past that the composite is faster), on AMD any size (faster at every size measured) |
 | `composite` | `embedding.rope` or `embedding.rope_mla`, then the latent store | everything on AMD and NVIDIA; Ascend BF16 native absorbed and expanded writes; its latent store needs `kv_lora_rank` a multiple of 256 below 512 written rows and a power of two above (every in-tree MLA model uses 512); the only solution of the store-less form (`cache=None`, trait `store=False`), whose returned latent `latent_store(latent, kv_lora_rank=, cache=)` writes into a native cache |
 
-A GLM DSA decode round (`GlmDsaSparseAttentionMixin._absorbing_decode_prologue`)
-runs the `triton` MLA solution's write with the query absorption in the same
-launch, `mla_absorb_rope_set_kv_buffer`: absorption tiles first, then the
-solution's per-token programs, compiled with its options, so the RoPE part
-and the latent rows are its bytes. The absorbed part sums each output as one
-MFMA chain over K, which a GEMM library need not do, so a row may differ from
-the standalone `bmm`'s by one BF16 step before the FP8 store; bitwise
-numerics (an `absorption_kernel_plan`) keep the two launches. It serves the
-rows `mla_absorb_prologue_folds` admits (BF16 decode rounds of up to 1024
-rows on gfx950, MTP verify rounds included) wherever the `triton` solution
-is selected, and otherwise hands the rows to the ordinary absorption and
-prologue.
+A GLM DSA decode round or prefill chunk
+(`GlmDsaSparseAttentionMixin._absorbing_prologue`) runs the `triton` MLA
+solution's write with the query absorption written straight into the
+attention query, through its own operator, `("attention",
+"mla_absorb_prologue")` (`mla_absorb_prologue` in the MLA family):
+
+| Solution | Kernel | Covers |
+| --- | --- | --- |
+| `triton` | `triton_mla_absorb_prologue`: absorption tiles first, then the `triton` MLA solution's per-token programs, compiled with its options, in one launch | gfx950, 1 to 1024 rows, K of 64, 128, 192 or 256, N in 64-column tiles, any `w_kc` strides |
+| `gluon` | `gluon_mla_absorb_prologue_gfx950`: the per-head GEMM (`gluon_bmm_a16w16_heads_gfx950`) absorbing into the query's leading channels, which for a NoPE layer (GLM-5.3) also writes the RoPE part and the latent rows with the `triton` solution's store conversions and clamp; a rotary layer's are written by that solution's own launch, whose FMA rounding the GEMM does not reproduce | gfx950, past 8192 token-heads (a prefill chunk, or 512 rows of 16 heads, where the two tie), GLM-5.3's measured K-major `w_kc` (K 192, N 512), 16-byte aligned rows; ahead of `triton` where both apply |
+
+Either way the RoPE part and the latent rows are the `triton` solution's
+bytes and no BF16 absorbed query is written and read back. The absorbed part
+sums each output in K order, which a GEMM library need not do, so a row may
+differ from the standalone `bmm`'s by one BF16 step before the FP8 store;
+bitwise numerics (an `absorption_kernel_plan`) keep the two launches. The
+model takes the operator wherever the `triton` MLA prologue solution is
+selected and `mla_absorb_prologue_folds` finds a kernel for the rows, and
+otherwise hands the rows to the ordinary absorption and prologue. A prefill
+chunk that writes fewer latent rows than it runs (`cache_num_tokens`) keeps
+the ordinary path.
 
 ## Adding a fused kernel
 

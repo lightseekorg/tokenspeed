@@ -38,10 +38,10 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
     workspace_topk_to_global_slots,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import (
+from tokenspeed_kernel.ops.attention.dsv41.triton import mla_query_absorb_folds
+from tokenspeed_kernel.ops.attention.mla import (
+    mla_absorb_prologue,
     mla_absorb_prologue_folds,
-    mla_absorb_rope_set_kv_buffer,
-    mla_query_absorb_folds,
 )
 from tokenspeed_kernel.ops.attention.prologue import mla_prologue_kernel
 from tokenspeed_kernel.ops.attention.prologue.checks import check_mla_request
@@ -68,6 +68,7 @@ from tokenspeed.runtime.distributed.comm_ops import all_gather_single
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
     current_valid_rows,
+    scrub_padding_tail,
     slice_to_real_tokens,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -1637,7 +1638,7 @@ class GlmDsaSparseAttentionMixin:
         write = {"mla_rope": launch, "mla_absorb": mla_absorb}
         return query, write, fp8 or mla_absorb is not None
 
-    def _absorbing_decode_prologue(
+    def _absorbing_prologue(
         self,
         q: torch.Tensor,
         latent_cache: torch.Tensor,
@@ -1645,9 +1646,10 @@ class GlmDsaSparseAttentionMixin:
         ctx: ForwardContext,
         out_cache_loc: torch.Tensor,
     ) -> torch.Tensor | None:
-        """``forward_absorb_qkv_proj`` of a decode round's own rows in one
-        launch (``mla_absorb_rope_set_kv_buffer``): the query absorption,
-        then ``triton_mla_prologue``'s RoPE and latent write, whose bytes it
+        """``forward_absorb_qkv_proj`` of a decode round's or prefill
+        chunk's own rows through ``mla_absorb_prologue``: the query
+        absorption, written straight into the attention query, then
+        ``triton_mla_prologue``'s RoPE and latent write, whose bytes it
         keeps. None where the rows take the separate launches: an exchange or
         a query shard, bitwise numerics (an ``absorption_kernel_plan``),
         another prologue solution, or rows ``mla_absorb_prologue_folds``
@@ -1685,7 +1687,11 @@ class GlmDsaSparseAttentionMixin:
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
         if kernel != "triton_mla_prologue" or not mla_absorb_prologue_folds(
-            q_nope, self.w_kc
+            q_nope,
+            self.w_kc,
+            rotary=rotary is not None,
+            solution=None,
+            override=None,
         ):
             return None
         rank = self.kv_lora_rank
@@ -1722,7 +1728,14 @@ class GlmDsaSparseAttentionMixin:
             ),
             q_rope_out=query[..., rank:],
         )
-        mla_absorb_rope_set_kv_buffer(launch, q_nope, self.w_kc, query[..., :rank])
+        mla_absorb_prologue(
+            launch,
+            q_nope,
+            self.w_kc,
+            query[..., :rank],
+            solution=None,
+            override=None,
+        )
         return query
 
     def forward_dsa_core(
@@ -1781,15 +1794,15 @@ class GlmDsaSparseAttentionMixin:
                 (``takes_group_fp8_rows`` of ``q_b_proj``), or None; ``q_b_proj``
                 and the indexer's ``wq_b`` then skip their quantization.
             output_fp8: Buffers for the returned rows quantized per 128
-                columns (``GroupFp8Rows``), for ``o_proj``; decode rounds only
-                (no extend rows). None leaves them to ``o_proj``.
+                columns (``GroupFp8Rows``), for ``o_proj``: the prefill rows'
+                value projection and a decode round's write them, and a
+                padded replay zeroes their padding rows. None leaves them to
+                ``o_proj``.
 
         Returns:
             ``[T, num_local_heads * v_head_dim]`` attention output before
             ``o_proj`` (gated when ``output_gate`` is given).
         """
-        if output_fp8 is not None and ctx.num_extends > 0:
-            raise ValueError("the DSA value projection quantizes decode rounds only")
         if written_index_query is not None and (
             ctx.num_extends > 0
             or not self.index_k_write_quantizes_query
@@ -1834,6 +1847,10 @@ class GlmDsaSparseAttentionMixin:
             if q_norm_fp8 is not None:
                 q_norm_fp8 = q_norm_fp8.head(valid_rows)
             if output_fp8 is not None:
+                # o_proj reads every bucket row of these after the break, whose
+                # tail scrub covers only the returned BF16 rows: zero the
+                # padding rows' codes and scales, which nothing writes here.
+                scrub_padding_tail(valid_rows, output_fp8.codes, output_fp8.scales)
                 output_fp8 = output_fp8.head(valid_rows)
             num_attn_tokens = valid_rows
         decode_window = self._resolve_decode_window(
@@ -2150,6 +2167,9 @@ class GlmDsaSparseAttentionMixin:
                 output_gate=(
                     None if output_gate is None else output_gate[:num_prefill_tokens]
                 ),
+                output_fp8=(
+                    None if output_fp8 is None else output_fp8.head(num_prefill_tokens)
+                ),
             )
 
         if num_decode_tokens > 0:
@@ -2168,7 +2188,7 @@ class GlmDsaSparseAttentionMixin:
                         decode_query,
                     )
             elif decode_query is None:
-                decode_query = self._absorbing_decode_prologue(
+                decode_query = self._absorbing_prologue(
                     q[decode_start:decode_end],
                     latent_cache[decode_start:decode_end],
                     positions[decode_start:decode_end],
@@ -2231,15 +2251,29 @@ class GlmDsaSparseAttentionMixin:
         prefill_topk: GlmDsaPrefillTopK,
         cache_num_tokens: int | None = None,
         output_gate: torch.Tensor | None = None,
+        output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
-        Q = self.forward_absorb_qkv_proj(
-            q,
-            latent_cache,
-            positions,
-            ctx,
-            out_cache_loc,
-            cache_num_tokens=cache_num_tokens,
+        """The sparse prefill of an extend's rows into ``output``: the
+        absorbing prologue (or the separate absorption and prologue), the
+        sparse core and the value projection, which writes ``output_fp8``
+        (``o_proj``'s E4M3 rows and scales) instead of ``output`` when given.
+        """
+        # A chunk that commits every row it runs takes the decode rounds'
+        # absorbing prologue; a partial write keeps the separate launches.
+        Q = (
+            self._absorbing_prologue(q, latent_cache, positions, ctx, out_cache_loc)
+            if cache_num_tokens in (None, q.shape[0])
+            else None
         )
+        if Q is None:
+            Q = self.forward_absorb_qkv_proj(
+                q,
+                latent_cache,
+                positions,
+                ctx,
+                out_cache_loc,
+                cache_num_tokens=cache_num_tokens,
+            )
         # The host's sparse core + value projection (``mla_project_value``
         # is this bmm on NVIDIA; the gluon kernel elsewhere).
         return self.sparse_prefill_attn_v_proj(
@@ -2251,6 +2285,7 @@ class GlmDsaSparseAttentionMixin:
             topk_lens=prefill_topk.topk_lens,
             max_seq_len=prefill_topk.max_seq_len,
             output_gate=output_gate,
+            output_fp8=output_fp8,
         )
 
     def forward_absorb(
@@ -2595,12 +2630,12 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
 
         # Token-shaped, so it may run before the eager break.
         projected_q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
-        # A decode round's value projection also quantizes o_proj's input.
+        # The value projection also quantizes o_proj's input.
         output_fp8 = (
             GroupFp8Rows.empty(
                 q_a.shape[0], self.num_local_heads * self.v_head_dim, q_a.device
             )
-            if ctx.num_extends == 0 and takes_group_fp8_rows(self.o_proj, q_a.shape[0])
+            if takes_group_fp8_rows(self.o_proj, q_a.shape[0])
             else None
         )
         attn_output = self._sparse_attention(
@@ -2649,8 +2684,8 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         so every DSA operation stays here, and ``forward_dsa_core`` narrows a
         padded prefill-graph replay to its live rows. Anything moved out of
         the break must be token-shaped and read no backend metadata.
-        ``output_fp8`` serves decode rounds only, which no prefill graph
-        records.
+        ``output_fp8`` is token-shaped: the prefill rows' value projection
+        and a decode round's fill it.
         """
         return self.forward_dsa_core(
             positions,
