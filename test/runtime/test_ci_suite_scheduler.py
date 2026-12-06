@@ -38,6 +38,10 @@ from ci_system.ci_register import (  # noqa: E402
     ut_parse_one_file,
 )
 from ci_system.ci_utils import run_unittest_files  # noqa: E402
+from ci_system.runtime_suite import (  # noqa: E402
+    max_parallel_files,
+    parse_suite_arguments,
+)
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -295,3 +299,25 @@ def test_registration_reads_exclusive_gpu(tmp_path):
 def test_registration_rejects_an_invalid_exclusive_gpu(tmp_path, arguments):
     with pytest.raises(ValueError):
         ut_parse_one_file(str(_registration(tmp_path, arguments)))
+
+
+def _suite_args(*extra: str):
+    return parse_suite_arguments(
+        ["--device", "cuda", "--suite", "runtime-1gpu", "--max-parallel-files", "4"]
+        + list(extra)
+    )
+
+
+def test_runner_limits_replace_the_file_limit_on_matching_runners():
+    args = _suite_args("--runner-max-parallel-files", "b200-1gpu=16,gb*-1gpu=8")
+
+    assert max_parallel_files(args, "b200-1gpu") == 16
+    assert max_parallel_files(args, "gb300-1gpu") == 8
+    assert max_parallel_files(args, "amd-mi355-1gpu") == 4
+    assert max_parallel_files(_suite_args(), "b200-1gpu") == 4
+
+
+@pytest.mark.parametrize("limits", ["b200-1gpu", "b200-1gpu=0", "=16", "b200=x"])
+def test_runner_limits_reject_malformed_items(limits):
+    with pytest.raises(SystemExit):
+        _suite_args("--runner-max-parallel-files", limits)

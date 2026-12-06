@@ -96,6 +96,13 @@ def suite_argument_parser() -> argparse.ArgumentParser:
         "them serially. Files registered with exclusive_gpu always run alone.",
     )
     parser.add_argument(
+        "--runner-max-parallel-files",
+        type=str,
+        help="Comma-separated PATTERN=N limits replacing --max-parallel-files "
+        "where the fnmatch PATTERN matches CI_RUNNER_LABEL; the first match "
+        "applies. For runners whose CPUs and host memory carry more files.",
+    )
+    parser.add_argument(
         "--continue-on-error",
         action="store_true",
         default=False,
@@ -144,6 +151,18 @@ def parse_suite_arguments(argv: List[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.max_parallel_files < 1:
         parser.error("--max-parallel-files must be positive.")
+    runner_limits = []
+    for item in (args.runner_max_parallel_files or "").split(","):
+        if not item:
+            continue
+        pattern, _, count = item.partition("=")
+        if not pattern or not count.isdigit() or int(count) < 1:
+            parser.error(
+                "--runner-max-parallel-files takes PATTERN=N items with a "
+                f"positive N, got {item!r}"
+            )
+        runner_limits.append((pattern, int(count)))
+    args.runner_max_parallel_files = runner_limits
     if (args.auto_partition_id is not None) != (args.auto_partition_size is not None):
         parser.error(
             "--auto-partition-id and --auto-partition-size must be specified together."
@@ -157,6 +176,14 @@ def parse_suite_arguments(argv: List[str]) -> argparse.Namespace:
                 f"but got {args.auto_partition_id}"
             )
     return args
+
+
+def max_parallel_files(args: argparse.Namespace, runner_label: str) -> int:
+    """The file limit for ``runner_label`` (``CI_RUNNER_LABEL``)."""
+    for pattern, count in args.runner_max_parallel_files:
+        if fnmatch.fnmatchcase(runner_label, pattern):
+            return count
+    return args.max_parallel_files
 
 
 def suite_invocation(command: str) -> Optional[argparse.Namespace]:
