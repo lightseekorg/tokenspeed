@@ -5731,7 +5731,8 @@ class KimiLinearModel(nn.Module):
             num_blocks,
             out_norm=self.norm,
         )
-        return hidden_states, aux_hidden_states
+        # A sink that took every tap leaves no capture to store.
+        return hidden_states, aux_hidden_states or None
 
     def _capture_tap(
         self,
@@ -5872,7 +5873,7 @@ class KimiLinearModel(nn.Module):
         capture(self.pp_end_layer - 1)
         if dspark_context is not None:
             self._write_dspark_context(ctx, positions, projected_context)
-        return out, aux_hidden_states
+        return out, aux_hidden_states or None
 
 
 def _check_indexer_load(
