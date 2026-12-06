@@ -64,7 +64,7 @@ their launchers (`launch_gluon_deepseek_v41_ffn_gfx950`,
 
 `python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` is the runtime
 seam. With `--decode-monokernel`, every decoder layer of a decode step of
-`k * tokens_per_request <= 12` rows runs its attention sublayer with the
+`k * tokens_per_request <= 24` rows runs its attention sublayer with the
 regular code (its output left unreduced) and its FFN half as the launch. A
 layer entered from the previous launch's boundary that scores no index,
 writes no compressed KV, has a BF16 `wo_a` and runs without KV parallelism
@@ -72,10 +72,10 @@ writes no compressed KV, has a BF16 `wo_a` and runs without KV parallelism
 launch from the rotated query. The attention backend hands the core its
 operands (`decode_core_inputs`: the window's slots, the global cache and the
 layer's top-k selection, which a Reuse layer takes from its index source).
-Other forwards run the regular layers: past 12 rows (2 requests' DSpark
+Other forwards run the regular layers: past 24 rows (4 requests' DSpark
 verify blocks) the regular path's sorted MoE streams each expert once, and
-the launch's routed experts, which stream a weight copy for each row's pick,
-fall behind. Startup packs every layer and fails
+the launch's down projection, which streams a weight copy for each row's
+pick, falls behind. Startup packs every layer and fails
 naming each layer it cannot pack.
 
 ## Stages
@@ -106,7 +106,7 @@ output projections in place of `aput`:
 | `att` | `core.py` | rows x 10 | One 64-key tile of a row's keys (the window's 2, then the top-k's 8), every head: the tile's softmax from an empty state (max, sum, unnormalized `P V`). |
 | `atc` | `core.py` | rows x heads / 16 x 8 | 16 heads and 64 dims of a row: the tiles' states merged with the sink, normalized and, in dims 448.., rotated back. |
 | `woa` | `head.py` | groups x 32 (64 at TP4) | 32 of a group's `wo_a` columns: the grouped GEMM's 4 K splits on four warp groups, added in split order, rounded to BF16, group-32 E4M3 in its epilogue. |
-| `wob` | `head.py` | 160 | 32 `wo_b` columns, rounded to BF16, to every rank's `apart` as `aput` puts the partial. |
+| `wob` | `head.py` | 80 | 64 `wo_b` columns, rounded to BF16, to every rank's `apart` as `aput` puts the partial (a flag a 32 columns). |
 
 A launch with the next layer's boundary runs `mix` after `topk` (it also
 publishes the mixes) and replaces `red` with:
@@ -144,7 +144,7 @@ The plan order and the bases follow the stage timeline (`layer.BASES`):
   `seam` task's CTA, which wrote the `res'` it reads.
 - From the rotated query, `att` starts at CTA 0, `atc` at 128 and `woa` at
   192, so the `woa` tasks' weights load while the core runs; `wob` starts at
-  96.
+  32, off the `woa` CTAs.
 - In the front, `qkv` runs on CTAs 0 .. 139 and the norms past them, so
   they and the `wqb` weights (issued past a CTA's `qkv` task) start at
   once.
@@ -154,10 +154,10 @@ The plan order and the bases follow the stage timeline (`layer.BASES`):
 The attention fold, the post, the collapse, the router partials, the top-k,
 the routed experts and the MoE fold equal the regular kernels bit for bit.
 The MXFP8 projections (`shu`, `shd`, `wob`, the front's `qkv` and `wqb`)
-run a 32-column task's scale groups on four warp-group chains (every fourth
-group, the rank-3 split-K MFMA layout) and add the chains in order at the
-end, so their sums match the regular GEMM's within its rounding, not bit for
-bit; a rare E4M3 code downstream (the shared expert's SiLU output) sits one
+run one scaled E4M3 MFMA a 128-value K step (the group exponents applied by
+the MFMA) on a rank-3 split-K layout (each wave 16 columns of one K split)
+and add the splits in order at the end, so their sums match the regular
+GEMM's within its rounding, not bit for bit; a rare E4M3 code downstream (the shared expert's SiLU output) sits one
 step off. The shared expert's SiLU is the same math as
 `silu_and_mul_quantize_fp8_group32`, not its libdevice call. `woa`'s codes
 equal the regular grouped GEMM's. The attention core equals the regular
