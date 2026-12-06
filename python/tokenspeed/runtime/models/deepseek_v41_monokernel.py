@@ -22,7 +22,7 @@
 (``docs/design/monokernel.md``).
 
 With ``--decode-monokernel``, every decoder layer of a decode step of at most
-12 token rows runs its FFN half as one persistent launch a TP rank
+24 token rows runs its FFN half as one persistent launch a TP rank
 (``tokenspeed_kernel.ops.model.deepseek_v41.monokernel``). The attention
 sublayer keeps the regular code and hands the launch its unreduced ``wo_b``
 output. The launch returns the regular layer boundary (the residual after the
@@ -99,13 +99,13 @@ class DeepseekV41Monokernel:
         self.world = mapping.attn.tp_size
         # The top-k global rows a decode query attends (the attention core's).
         self.index_topk = int(model.config.index_topk)
-        # Up to 2 requests' DSpark verify blocks: past 12 rows the launch's
-        # routed experts (a weight stream a row's pick) fall behind the
+        # Up to 4 requests' DSpark verify blocks: past 24 rows the launch's
+        # down projection (a weight stream a row's pick) falls behind the
         # regular path's sorted MoE, which streams each expert once.
-        self.rows = tuple(range(tokens_per_request, 13, tokens_per_request))
+        self.rows = tuple(range(tokens_per_request, 25, tokens_per_request))
         if not self.rows:
             raise RuntimeError(
-                "--decode-monokernel serves at most 12 rows a step; a request's "
+                "--decode-monokernel serves at most 24 rows a step; a request's "
                 f"{tokens_per_request} tokens a step exceed it"
             )
         self.layers: list[FusedFfnLayer] = []
