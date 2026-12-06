@@ -28,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel.ops.gemm import mm
 
 # Bypasses the registry: the fused step uses the CuTe DSL distributed-argmax slots.
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
@@ -40,6 +41,7 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
 
 # Bypasses the registry: tokenspeed-kernel has no family-level Markov logits op.
 from tokenspeed_kernel.ops.sampling.triton import dspark_markov_shard_logits
+from tokenspeed_kernel.platform import current_platform
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
@@ -55,6 +57,10 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbe
 from tokenspeed.runtime.models.dspark import VanillaMarkov
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+
+# Rows the CDNA5 block projection takes on the decode GEMV (MI455X, 20480 x
+# 7168 shard, cold: 8 rows 25.3 -> 18.4 us vs hipBLASLt).
+_GEMV_LOGITS_MAX_ROWS = 16
 
 
 class DSpark(DFlash):
@@ -285,8 +291,19 @@ class DSpark(DFlash):
             )
             return logits.view(rows, positions, logits.shape[-1]).transpose(0, 1)
         num_org = int(head.shard_indices.num_org_elements)
-        weight = head.weight
-        logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
+        weight = head.weight[:num_org]
+        flat = flat.to(weight.dtype)
+        if (
+            flat.is_cuda
+            and current_platform().is_cdna5
+            and 0 < flat.shape[0] <= _GEMV_LOGITS_MAX_ROWS
+            and num_org > 0
+        ):
+            # The decode GEMV the target's head takes at these rows; it sums K
+            # in another order than hipBLASLt, so the logits differ in rounding.
+            logits = mm(flat, weight)
+        else:
+            logits = torch.matmul(flat, weight.T)
         # The shared-head walk reads strided rows; the compact-row argmax
         # used by other head layouts still needs the position-major copy.
         logits = logits.view(rows, positions, num_org).transpose(0, 1)

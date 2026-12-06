@@ -351,6 +351,37 @@ def test_the_block_projection_matches_projecting_each_position() -> None:
         assert torch.allclose(block[k], expected, atol=1e-5), f"position {k}"
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not dspark_module.current_platform().is_cdna5,
+    reason="the decode GEMV block projection is CDNA5's",
+)
+@pytest.mark.parametrize("rows, positions", [(1, 8), (2, 8), (1, 7)])
+def test_cdna5_projects_decode_blocks_on_the_decode_gemv(rows, positions) -> None:
+    """Up to 16 rows the block projection is the decode GEMV's, close to the
+    FP32 product; every position still takes its own rows."""
+    hidden, vocab = 7168, 2048
+    drafter = _drafter(spec_num_tokens=positions, vocab=vocab)
+    torch.manual_seed(3)
+    weight = (torch.randn(vocab + 16, hidden, device="cuda") * 0.02).to(torch.bfloat16)
+    drafter.lm_head = _ShardedHead(weight[:vocab], org_vocab_size=vocab)
+    draft_hidden = torch.randn(
+        rows, positions, hidden, device="cuda", dtype=torch.bfloat16
+    )
+
+    block = drafter._block_base_logits(draft_hidden, full_vocab=False)
+
+    flat = draft_hidden.reshape(rows * positions, hidden)
+    gemv = dspark_module.mm(flat, weight[:vocab])
+    assert torch.equal(block, gemv.view(rows, positions, vocab).transpose(0, 1))
+    reference = flat.float() @ weight[:vocab].float().T
+    torch.testing.assert_close(
+        block.transpose(0, 1).reshape(rows * positions, vocab).float(),
+        reference,
+        atol=0.05,
+        rtol=0.02,
+    )
+
+
 def test_the_block_projection_keeps_an_empty_vocab_shard() -> None:
     drafter = _drafter(spec_num_tokens=4)
     drafter.lm_head = _ShardedHead(torch.randn(0, HIDDEN))
