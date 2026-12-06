@@ -37,7 +37,7 @@ from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3ForCausalLM
-from tokenspeed.runtime.models.moonvit import ModelSlimConfig, MoonViTVisionPath
+from tokenspeed.runtime.models.moonvit import MoonViTVisionPath
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
@@ -46,13 +46,6 @@ from tokenspeed.runtime.multimodal.embedder import (
 from tokenspeed.runtime.multimodal.inputs import (
     Modality,
 )
-
-try:
-    from tokenspeed.runtime.layers.quantization.quark.quark import QuarkConfig
-except ImportError:
-
-    class QuarkConfig:
-        pass
 
 
 class KimiK25ForConditionalGeneration(torch.nn.Module):
@@ -80,18 +73,13 @@ class KimiK25ForConditionalGeneration(torch.nn.Module):
                 config.text_config,
                 mapping=mapping,
                 quant_config=quant_config,
-                prefix=(
-                    "language_model"
-                    if isinstance(quant_config, (ModelSlimConfig, QuarkConfig))
-                    else ""
-                ),
+                prefix="",
             )
 
         if is_multimodal_active:
             self.vision = MoonViTVisionPath(
                 config.vision_config,
                 mapping=mapping,
-                quant_config=quant_config,
                 mm_attention_backend=mm_attention_backend,
             )
             if self.language_model is not None and hasattr(

@@ -214,11 +214,11 @@ class DeepEPBuffer:
             )
 
         # Calculate num_qps_per_rank consistently with DeepEP examples:
-        # refer: https://github.com/deepseek-ai/DeepEP/blob/main/tests/test_internode.py#L235
+        # refer: https://github.com/deepseek-ai/DeepEP/blob/567632dd59810d77b3cc05553df953cc0f779799/tests/test_internode.py#L323
         if deepep_mode == DeepEPMode.normal:
             num_qps_per_rank = Buffer.num_sms
         elif deepep_mode == DeepEPMode.low_latency:
-            # refer: https://github.com/deepseek-ai/DeepEP/blob/main/tests/test_low_latency.py#L176
+            # refer: https://github.com/deepseek-ai/DeepEP/blob/567632dd59810d77b3cc05553df953cc0f779799/tests/test_low_latency.py#L264
             num_qps_per_rank = num_experts // group.size()
         elif deepep_mode == DeepEPMode.auto:
             # low-latency and normal mode all need run

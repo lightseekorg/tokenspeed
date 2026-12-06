@@ -50,17 +50,6 @@ except ImportError:
 
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
-
-try:
-    from tokenspeed.runtime.layers.quantization.modelslim.modelslim import (
-        ModelSlimConfig,
-    )
-except ImportError:
-
-    class ModelSlimConfig:
-        pass
-
-
 from tokenspeed.runtime.multimodal.encoder_cudagraph import (
     EncoderForwardStepRunner,
     VisionEncoderCudaGraphAdapter,
@@ -175,50 +164,23 @@ class MLP2(nn.Module):
         dims: list[int],
         activation,
         bias: bool = True,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
     ):
         super().__init__()
         if len(dims) != 3:
             raise ValueError(f"dims must have length 3, got {len(dims)}.")
 
-        self.quant_config = quant_config
-        if isinstance(self.quant_config, ModelSlimConfig):
-            self.fc0 = ReplicatedLinear(
-                dims[0],
-                dims[1],
-                bias=bias,
-                quant_config=quant_config,
-                prefix=add_prefix("fc0", prefix),
-            )
-            self.fc1 = ReplicatedLinear(
-                dims[1],
-                dims[2],
-                bias=bias,
-                quant_config=quant_config,
-                prefix=add_prefix("fc1", prefix),
-            )
-        else:
-            self.fc0 = nn.Linear(dims[0], dims[1], bias=bias)
-            self.fc1 = nn.Linear(dims[1], dims[2], bias=bias)
-            for module in (self.fc0, self.fc1):
-                nn.init.trunc_normal_(
-                    module.weight, std=math.sqrt(2 / module.in_features)
-                )
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
+        self.fc0 = nn.Linear(dims[0], dims[1], bias=bias)
+        self.fc1 = nn.Linear(dims[1], dims[2], bias=bias)
+        for module in (self.fc0, self.fc1):
+            nn.init.trunc_normal_(module.weight, std=math.sqrt(2 / module.in_features))
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
         self.activation = activation
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if isinstance(self.quant_config, ModelSlimConfig):
-            x = x.flatten(0, 1)
-            x, _ = self.fc0(x)
-            x = self.activation(x)
-            x, _ = self.fc1(x)
-        else:
-            x = self.fc0(x)
-            x = self.activation(x)
-            x = self.fc1(x)
+        x = self.fc0(x)
+        x = self.activation(x)
+        x = self.fc1(x)
         return x
 
 
@@ -330,8 +292,6 @@ class MoonViTEncoderLayer(nn.Module):
             [hidden_dim, mlp_dim, hidden_dim],
             activation,
             bias=linear_bias,
-            quant_config=quant_config,
-            prefix=add_prefix("mlp", prefix),
         )
 
         self.attn = VisionAttention(
@@ -904,7 +864,6 @@ class MoonViTVisionPath(nn.Module):
         self,
         vision_config,
         mapping: Mapping,
-        quant_config: QuantizationConfig | None = None,
         mm_attention_backend: str | None = None,
         *,
         enabled: bool = True,
@@ -920,9 +879,7 @@ class MoonViTVisionPath(nn.Module):
         self.vision_tower = MoonViT3dPretrainedModel(
             self.vision_spec,
             mapping=mapping,
-            quant_config=(
-                quant_config if isinstance(quant_config, ModelSlimConfig) else None
-            ),
+            quant_config=None,
             prefix="vision_tower",
             mm_attention_backend=mm_attention_backend,
         )

@@ -53,7 +53,7 @@ from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
-    from tokenspeed.runtime.execution.forward_context import ForwardContext
+    from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 
 # Replacement for NaN / +-inf logits (fp32). +-1e30 leaves headroom so a

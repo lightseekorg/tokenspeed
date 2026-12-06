@@ -52,10 +52,6 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     the API-input normalization the old ``__init__`` performed; the
     ``is_normalized`` guard keeps a decode from re-deriving fields that
     ``normalize()`` already resolved on the sending process.
-
-    See docs/backend/sampling_params.md or
-    https://docs.tokenspeed.ai/backend/sampling_params.html
-    for the documentation.
     """
 
     # --- API parameters (set by callers) ---

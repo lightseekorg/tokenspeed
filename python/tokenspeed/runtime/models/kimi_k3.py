@@ -6856,7 +6856,6 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.vision = KimiK3Vision(
                 config.vision_config,
                 mapping=mapping,
-                quant_config=quant_config,
                 mm_attention_backend=mm_attention_backend,
             )
             # Normal serving follows the text embedding dtype. Encoder-only
