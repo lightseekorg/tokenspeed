@@ -1489,6 +1489,110 @@ softmax, and split reduction are shared across these inputs. Ordinary
 shared-memory stores and loads use compiler-inferred synchronization, including
 the selected-index and single-buffer KV handoffs.
 
+### gfx950 union-tile sparse MLA prefill
+
+`gluon_dsa_prefill_union_gfx950` (`dsa/union_prefill.py`) serves
+`dsa_prefill` for native FP8 (query and latent cache of one FP8 dtype) with
+512 latent and 64 RoPE dims, under `--dsa-slot-order selection`. It is
+GLM-5.3's long-context prefill core.
+
+#### Contract
+
+- `q` is `[tokens, heads, 576]` (or `[batch, q_len, heads, 576]`), the
+  cache dense `[slots, 576]` (or paged), `topk_slots` int32 `[tokens, topk]`
+  with -1 holes, `topk_lens` int32 `[tokens]`. A row's live slots (its first
+  `topk_lens` columns, not -1) must be distinct, as a top-k's are. Output is
+  BF16 `[tokens, heads, 512]`; with `return_lse` also the natural-log LSE of
+  the scaled scores. A row without live keys gets zeros and an LSE of -inf.
+- A row's result depends on its neighbours' selections at FP8-probability
+  rounding level (the tiles, and so the online-softmax steps, hold their
+  keys too), so the core declares `slot_order` `selection` only and no
+  `batch_invariant` feature. It is deterministic: equal inputs give equal
+  bits.
+- Numerics: FP8 score and value MFMAs, FP32 softmax, probabilities scaled by
+  2^8 (`FP8_PROBABILITY_LOG2_SCALE`) before their FP8 conversion; the row
+  sums are FP32. The one-row-a-program core scales them by 448 instead.
+- The pool must hold under 2^27 slots (a slot and four membership bits pack
+  into a positive int32); query, selection, union and output offsets are
+  32-bit (the launcher checks each stays under 2 GiB). Pools under 2^32
+  bytes gather with unsigned 32-bit buffer offsets, larger ones with 64-bit
+  global copies.
+
+#### Algorithm
+
+Adjacent prefill rows select mostly the same keys (GLM-5.3's layer-0
+indexer: the union of two consecutive rows' top-2048 is 1.09 times one row,
+of four 1.18 times). A program takes
+`ROWS` consecutive rows, as many as fill the 32 rows of a 32x32 MFMA block
+(two rows of 16 heads, four of 8; more than 32 heads take head groups of one
+row), and walks the union of their selections in 128-key tiles:
+
+1. `gluon_dsa_prefill_union_build_gfx950` builds each group's union once per
+   launch. First the entries whose slot falls in a one-in-eight hash sample
+   set the slot's bit in an 8 KB LDS sketch; those that find it set count
+   the group's repeated slots (false repeats stay under 1/64), and one
+   reduction chooses:
+   - More than one sampled entry in 16 repeats a slot: every live entry
+     joins an LDS hash table (`slot << 4 | bits` words, at most a quarter
+     full where 64 KB allows), claiming an empty word by compare-and-swap
+     or ORing its bit into its slot's word, through the extern library's
+     masked LDS atomics (three probes unconditionally, then a loop until
+     none is pending); then each entry whose slot no lower row selected
+     writes `slot << ROWS | bits` in row-major entry order (first
+     selection order), positions from one scan.
+   - Otherwise the union is the rows' live entries in row order, one row
+     bit each, at their own positions when every entry is live (one
+     coalesced store) or compacted by a scan. A slot two rows share
+     appears twice, one gather more in the core (about 80 ps an entry);
+     deduplicating costs the build 3-8 ps an entry, so below about 1/16
+     repeated entries it costs more than it saves.
+
+   The count does not depend on the order of the atomic updates, and the
+   union's order not on the slot values or the build's timing, so pools of
+   any size reproduce the same bits. An entry's first probe is its slot's
+   Fibonacci hash, which spreads a run of consecutive slots evenly over the
+   table; each later probe is a fresh word, murmur3's finalizer of the slot
+   plus the probe number in golden-ratio steps. Double hashing (a fixed odd
+   stride on from the first word) took hundreds of probes on strided slot
+   sets (arithmetic progressions, every 64th slot): their first words fall
+   on a lattice that the strides keep landing on. Sixteen waves of a
+   program at 8 waves a SIMD (`waves_per_eu`) let two programs share a CU;
+   the 4-row build otherwise took registers for one.
+2. The attention gathers each tile's 128 rows from the pool into LDS once
+   for all `ROWS` rows (asynchronous buffer copies; the tile's entries reach
+   the gather and mask layouts through LDS, prefetched a tile ahead). The
+   four waves split the keys for the score product (one 32x32x64 FP8 MFMA
+   chain of nine steps a wave) and the value columns for the value product
+   (32 of each 128-column phase), so each staged byte is read once per
+   product; row `m` masks the keys without its row's membership bit.
+3. Bank-conflict-free LDS: latent rows of 512 bytes with a 16-byte pad
+   after every two, keys `c` and `c + 16` of each 32 paired in one 1 KB
+   gather chunk, so the score product's 16-byte reads of 16 consecutive keys
+   and the value product's transposed 8-byte reads fall in distinct banks;
+   the RoPE rows (64 bytes, gathered 16 bytes a lane) and the probabilities
+   (8-byte pad a row) likewise.
+4. Each wave's row maxima meet through LDS behind one barrier; the row sums
+   stay per wave until the end; operands load a step ahead of their MFMA
+   (scheduling barriers pin the interleave). Two programs share a CU (about
+   78 KB of LDS and 236 VGPRs each); groups map to XCDs in contiguous ranges
+   so neighbouring groups' shared keys hit in L2.
+
+At GLM-5.3's prefill shape (8192 rows, top-2048, union of two rows 1.09
+times one row) the core with its build is faster than the one-row core at 16
+and at 8 heads over every prefix length measured. Rows that share almost no
+keys (the kernel benchmark's extend selections over a 131K-token prefix,
+whose adjacent rows share 1-2% of their slots by chance) gain nothing from
+the union: there the build keeps the rows' entries (about 24 us at 16 heads,
+39 at 8, for 8192 rows) and the pair runs 2.4% and 4.0% slower than the
+one-row core (1459 against 1424 us, 1465 against 1408). The core has one
+program per group and no split of the keys, so launches of a few hundred
+rows leave most CUs idle: at drift-model selections (unions of 1.09 and
+1.27 times one row) 64 rows take 52 against 30 us at 16 heads and 64
+against 22 at 8, and the union core catches up near 256 rows at 16 heads
+and between 256 and 512 at 8. The build depends only on the selection,
+which GLM-5.3 shares across about 3.6 layers: building it once per
+selection would save most of its cost.
+
 ### gfx950 128-key-tile sparse MLA decode
 
 `_dsa_sparse_decode_fp8_kernel` (`dsa/attention.py`) is the core the gfx950
