@@ -404,6 +404,7 @@ def _block_runtime():
     drafter.embed_tokens = _stop_before_weights
     # wire_target's choice for a one-rank layout: the lookup is the input.
     drafter._first_layer_input = "full"
+    drafter.mask_embedding_partial = None
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
     runner.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"

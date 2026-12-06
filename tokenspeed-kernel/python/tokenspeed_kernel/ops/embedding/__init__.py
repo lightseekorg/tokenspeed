@@ -479,6 +479,8 @@ def vocab_shard_embedding(
     org_range: tuple[int, int],
     num_org_padding: int,
     added_range: tuple[int, int],
+    *,
+    block_fill: tuple[torch.Tensor, int] | None = None,
 ) -> torch.Tensor:
     """Gather one vocabulary shard's embeddings, zeroing IDs of other shards.
 
@@ -494,6 +496,10 @@ def vocab_shard_embedding(
         org_range: Global ``(start, end)`` of the shard's original rows.
         num_org_padding: Padding rows between the original and added rows.
         added_range: Global ``(start, end)`` of the shard's added rows.
+        block_fill: Optional ``(row, width)``: of every ``width`` consecutive
+            output rows, all but the first are ``row`` (a contiguous ``[D]``
+            row in the weight's dtype, written as given) instead of their
+            IDs' embeddings, as a draft block's mask rows are.
 
     Returns:
         ``[*indices.shape, D]`` embeddings in the weight's dtype.
@@ -519,6 +525,19 @@ def vocab_shard_embedding(
         raise ValueError(
             "vocabulary shard gather requires colocated GPU tensors and contiguous IDs"
         )
+    if block_fill is not None:
+        fill, width = block_fill
+        if (
+            fill.shape != (weight.shape[1],)
+            or fill.dtype != weight.dtype
+            or fill.device != weight.device
+            or not fill.is_contiguous()
+            or width < 1
+        ):
+            raise ValueError(
+                "block_fill takes a contiguous [D] row in the weight's dtype "
+                "and device and a positive width"
+            )
     kernel = select_kernel(
         "embedding",
         "vocab_shard_embedding",
@@ -527,4 +546,8 @@ def vocab_shard_embedding(
         override=None,
         solution=None,
     )
-    return kernel(weight, indices, org_range, num_org_padding, added_range)
+    if block_fill is None:
+        return kernel(weight, indices, org_range, num_org_padding, added_range)
+    return kernel(
+        weight, indices, org_range, num_org_padding, added_range, block_fill=block_fill
+    )

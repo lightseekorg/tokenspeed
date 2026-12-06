@@ -1342,6 +1342,7 @@ def _vocab_shard_embedding_kernel(
     W,
     I,
     O,
+    F,
     WS,
     ORG_START,
     ORG_END,
@@ -1350,14 +1351,18 @@ def _vocab_shard_embedding_kernel(
     ADDED_OFFSET,
     D: tl.constexpr,
     B: tl.constexpr,
+    FILL_WIDTH: tl.constexpr = 0,
 ):
     row = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, B)
-    index = tl.load(I + row).to(tl.int64)
-    original = (index >= ORG_START) & (index < ORG_END)
-    added = (index >= ADDED_START) & (index < ADDED_END)
-    local = tl.where(original, index - ORG_START, index - ADDED_OFFSET)
-    value = tl.load(W + local * WS + d, (original | added) & (d < D), 0.0)
+    if FILL_WIDTH > 1 and row % FILL_WIDTH != 0:
+        value = tl.load(F + d, d < D)
+    else:
+        index = tl.load(I + row).to(tl.int64)
+        original = (index >= ORG_START) & (index < ORG_END)
+        added = (index >= ADDED_START) & (index < ADDED_END)
+        local = tl.where(original, index - ORG_START, index - ADDED_OFFSET)
+        value = tl.load(W + local * WS + d, (original | added) & (d < D), 0.0)
     tl.store(O + row * D + d, value, d < D)
 
 
@@ -1373,18 +1378,24 @@ def _vocab_shard_embedding_kernel(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     priority=Priority.PORTABLE,
 )
-def vocab_shard_embedding(weight, indices, org_range, num_org_padding, added_range):
-    """Gather this shard's rows for global IDs and zero every other row."""
+def vocab_shard_embedding(
+    weight, indices, org_range, num_org_padding, added_range, block_fill=None
+):
+    """Gather this shard's rows for global IDs and zero every other row;
+    ``block_fill`` rows as :func:`tokenspeed_kernel.ops.embedding.vocab_shard_embedding`
+    describes."""
     out = torch.empty(
         (*indices.shape, weight.shape[1]), dtype=weight.dtype, device=indices.device
     )
     org_start, org_end = org_range
     added_start, added_end = added_range
+    fill, fill_width = (weight, 0) if block_fill is None else block_fill
     if indices.numel():
         _vocab_shard_embedding_kernel[(indices.numel(),)](
             weight,
             indices,
             out,
+            fill,
             weight.stride(0),
             org_start,
             org_end,
@@ -1393,6 +1404,7 @@ def vocab_shard_embedding(weight, indices, org_range, num_org_padding, added_ran
             added_start - (org_end - org_start) - num_org_padding,
             weight.shape[1],
             triton.next_power_of_2(weight.shape[1]),
+            FILL_WIDTH=fill_width,
             num_warps=4,
         )
     return out
