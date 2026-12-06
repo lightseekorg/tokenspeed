@@ -3057,6 +3057,52 @@ def test_dsa_gfx1250_decode_block_h(
     )
 
 
+# TP8's 12 FP8 heads over up to 16 rows take one 16-head tile with splits for
+# a wave of CTAs, up to 32; more rows, BF16 caches and other head counts keep
+# the 8/16/32-head rule and its split cap.
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense decode schedule")
+@pytest.mark.parametrize(
+    ("tokens", "num_heads", "block_k", "expected_block_h", "expected_splits"),
+    (
+        (1, 12, 64, 16, 32),
+        (8, 12, 64, 16, 32),
+        (16, 12, 64, 16, 16),
+        (32, 12, 64, 8, 8),
+        (8, 12, 32, 8, 16),
+        (8, 16, 64, 8, 16),
+        (288, 96, 64, 32, 1),
+    ),
+)
+def test_dsa_gfx1250_decode_schedule(
+    tokens: int,
+    num_heads: int,
+    block_k: int,
+    expected_block_h: int,
+    expected_splits: int,
+) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
+        _select_decode_schedule,
+    )
+
+    shape = dict(
+        num_tokens=tokens,
+        num_heads=num_heads,
+        topk_width=2048,
+        max_seqlen_k=217344,
+        block_k=block_k,
+        kv_lora_rank=512,
+    )
+    schedule = _select_decode_schedule(**shape)
+    assert schedule["block_h"] == expected_block_h
+    splits = gfx1250_dsa_backend._select_num_kv_splits(
+        **shape,
+        block_h=schedule["block_h"],
+        target_waves=schedule["split_waves"],
+        max_splits=schedule["max_splits"],
+    )
+    assert splits == expected_splits
+
+
 # K3.1 under KVP8: a rank attends all 96 gathered query heads over the slots it
 # owns of a 2048-slot selection and hands the partials combine an output and
 # its natural-log LSE. 16 rows split, and the reduce writes both; 48 rows fill
@@ -3469,7 +3515,8 @@ def test_dsa_decode_projected_value_matches_decode_then_projection(
 
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250's projected DSA decode routes")
 @pytest.mark.parametrize(
-    ("num_kv_splits", "k_major"), ((1, True), (2, False), (4, True), (16, False))
+    ("num_kv_splits", "k_major"),
+    ((1, True), (2, False), (4, True), (16, False), (32, True)),
 )
 def test_gfx1250_dsa_decode_projected_value_split_routes_match_decode_then_projection(
     monkeypatch: pytest.MonkeyPatch, num_kv_splits: int, k_major: bool
@@ -3552,7 +3599,15 @@ def _check_projected_value(tokens: int, *, gated: bool, k_major: bool = True) ->
     }
 
     latent = dsa_decode(sparse_kv_cache=None, **common_kwargs)
-    expected = mla_project_value(latent, value_weight, gate=gate)
+    if is_cdna5():
+        # gfx1250's projecting reduction repeats this projection's lanes and
+        # sums; the facade picks the grouped WMMA projection, which rounds
+        # its sums otherwise.
+        expected = gfx1250_dsa_backend.launch_gluon_mla_project_value_gfx1250(
+            latent, value_weight, gate=gate
+        )
+    else:
+        expected = mla_project_value(latent, value_weight, gate=gate)
     out = torch.full_like(expected, float("nan"))
     dsa_decode_projected_value(
         value_weight=value_weight, gate=gate, out=out, **common_kwargs
