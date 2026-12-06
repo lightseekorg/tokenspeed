@@ -799,7 +799,7 @@ class DeviceHandle:
             # KV goes too. The scheduler emits this only after the final
             # chunk's result landed, so the forwards that wrote the KV were
             # launched before it.
-            peer.execute(remote_decode)
+            peer.execute(remote_decode, landing_fences=())
         if remote_prefill is not None:
             # D role: the prompt prefills on the peer; pull its KV into the
             # pages this plan admitted (and may be zeroing). The slots are
@@ -2788,7 +2788,7 @@ class TransferPeer(Protocol):
         self,
         op,
         *,
-        landing_fences: Sequence[Any] = (),
+        landing_fences: Sequence[Any],
         fence_device: tuple[str, int] | None = None,
     ) -> None:
         """Hand off a plan's remote stream to the transfer peer.

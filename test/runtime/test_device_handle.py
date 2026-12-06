@@ -344,7 +344,7 @@ def _peer(trace=None):
     class _Peer:
         mode = "prefill"
 
-        def execute(self, op, *, landing_fences=(), fence_device=None) -> None:
+        def execute(self, op, *, landing_fences, fence_device=None) -> None:
             del landing_fences, fence_device
             if trace is not None:
                 trace.append(("send", op))
@@ -1206,7 +1206,7 @@ def _decode_peer(trace, *, captured_fences=None, captured_devices=None):
     class _Peer:
         mode = "decode"
 
-        def execute(self, op, *, landing_fences=(), fence_device=None) -> None:
+        def execute(self, op, *, landing_fences, fence_device=None) -> None:
             if captured_fences is not None:
                 captured_fences.extend(landing_fences)
             if captured_devices is not None:
@@ -1433,7 +1433,7 @@ class _LandingFenceDevice:
     def reset_remote_prefill_cache_lengths(self, op):
         self.execution_stream.wait_stream(self.default_stream)
 
-    def execute(self, op, *, landing_fences=(), fence_device=None):
+    def execute(self, op, *, landing_fences, fence_device=None):
         del op, fence_device
         for fence in landing_fences:
             fence.synchronize()
@@ -2077,7 +2077,7 @@ class _RegisteringDecodePeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op, *, landing_fences=(), fence_device=None) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
         del landing_fences, fence_device
         self._trace.append(("receive", op))
 

@@ -300,15 +300,14 @@ impl Outbox {
     /// complete. When `fences` is non-empty on a Decode rank, the forward thread
     /// queues fence synchronization and manifest handover to an ordered worker
     /// thread so it never stalls `ts-forward`.
-    #[pyo3(signature = (fences=None, device_type=None, device_index=None))]
+    #[pyo3(signature = (fences, device_type=None, device_index=None))]
     fn remote_stream_ready(
         &self,
         py: Python<'_>,
-        fences: Option<Vec<Py<PyAny>>>,
+        fences: Vec<Py<PyAny>>,
         device_type: Option<String>,
         device_index: Option<usize>,
     ) -> PyResult<()> {
-        let fences = fences.unwrap_or_default();
         let device = parse_fence_device(device_type, device_index)?;
         match self.streams()? {
             Streams::Prefill(outbox) => {

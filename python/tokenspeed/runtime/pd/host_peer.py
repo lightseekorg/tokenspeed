@@ -215,7 +215,7 @@ class _HostPeer:
         self,
         op,
         *,
-        landing_fences: Sequence[Any] = (),
+        landing_fences: Sequence[Any],
         fence_device: tuple[str, int] | None = None,
     ) -> None:
         """Hand off the plan's remote stream, deferring fence sync off-thread.
@@ -238,7 +238,7 @@ class _HostPeer:
         del op  # The host reads the stream off the plan itself.
         fences = list(landing_fences)
         if not fences:
-            self._outbox.remote_stream_ready()
+            self._outbox.remote_stream_ready([])
             return
         device_type, device_index = (
             fence_device if fence_device is not None else (None, None)

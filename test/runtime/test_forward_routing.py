@@ -51,7 +51,8 @@ class _PrefillPeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del landing_fences, fence_device
         self._trace.append(("send-kv", op))
 
 
@@ -63,7 +64,8 @@ class _DecodePeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del landing_fences, fence_device
         self._trace.append("rdma")
 
 
@@ -245,7 +247,8 @@ def test_a_failed_transfer_submission_fails_the_plan():
     trace = []
     peer = _PrefillPeer(trace)
 
-    def _boom(op):
+    def _boom(op, *, landing_fences, fence_device=None):
+        del op, landing_fences, fence_device
         raise RuntimeError("no bootstrap sender")
 
     peer.execute = _boom
