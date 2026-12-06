@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The DeepSeek V4.1 attention output projections (woa, woq, wob) on a slice
+"""The DeepSeek V4.1 attention output projections (woa, wob) on a slice
 of the FFN plan, against grouped_bf16_projection_quantize_fp8 and the regular
 MXFP8 decode GEMM."""
 
@@ -42,24 +42,34 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: 
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     FLASH_TP4,
+    Dims,
 )
 
 STEP = 13
 LAYER = 5
 H = FLASH_TP4.hidden
-G = head.groups(FLASH_TP4.world)
-WIDTH = G * 1024
 
 
-@pytest.mark.parametrize("rows", [1, 6, 12, 24])
-def test_output_projections_match_regular_kernels(rows):
+@pytest.mark.parametrize(
+    "rows,dims",
+    [
+        (1, FLASH_TP4),
+        (6, FLASH_TP4),
+        (12, FLASH_TP4),
+        (24, FLASH_TP4),
+        (6, Dims(hidden=H, inter=1152, world=2)),
+    ],
+)
+def test_output_projections_match_regular_kernels(rows, dims):
     g = torch.Generator().manual_seed(500 + rows)
-    attn = (torch.randn(rows, 8 * G, 512, generator=g) / 4).bfloat16().cuda()
-    woa = (torch.randn(G, 1024, 4096, generator=g) / 64).bfloat16().cuda()
-    wob, wob_s = _e4m3((H, WIDTH), g)
-    plan = layer.ffn_plan(
-        FLASH_TP4, rows, 1 if rows == 1 else 6, False, True, None
-    ).only(("woa", "woq", "wob"))
+    groups = head.groups(dims.world)
+    width = groups * 1024
+    attn = (torch.randn(rows, 8 * groups, 512, generator=g) / 4).bfloat16().cuda()
+    woa = (torch.randn(groups, 1024, 4096, generator=g) / 64).bfloat16().cuda()
+    wob, wob_s = _e4m3((H, width), g)
+    plan = layer.ffn_plan(dims, rows, 1 if rows == 1 else 6, False, True, None).only(
+        ("woa", "wob")
+    )
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     dummy = torch.zeros(1, device="cuda")
     # Every peer base at 0: the peer stores land in this rank's mailbox.
@@ -68,7 +78,7 @@ def test_output_projections_match_regular_kernels(rows):
         scratch=scratch,
         step=torch.full((1,), STEP, dtype=torch.int32, device="cuda"),
         layer=LAYER,
-        bases=torch.zeros(FLASH_TP4.world, dtype=torch.int64, device="cuda"),
+        bases=torch.zeros(dims.world, dtype=torch.int64, device="cuda"),
         parity=0,
         rank=0,
         seam_ops=(dummy,) * 12,
@@ -80,21 +90,30 @@ def test_output_projections_match_regular_kernels(rows):
         head_ops=(attn, attn.stride(0), woa, wob, wob_s),
     )
     torch.cuda.synchronize()
-    codes, scales = grouped_bf16_projection_quantize_fp8(attn.view(rows, G, 4096), woa)
+    codes, scales = grouped_bf16_projection_quantize_fp8(
+        attn.view(rows, groups, 4096), woa
+    )
     wow = torch.stack(
         [
-            words(scratch, plan, "wow", head.wow_words(FLASH_TP4.world), row=r)
+            words(scratch, plan, "wow", head.wow_words(dims.world), row=r)
             for r in range(rows)
         ]
     )
-    got_codes = torch.empty(rows, WIDTH // 4, dtype=torch.int32, device="cuda")
-    got_codes.copy_(wow[:, : WIDTH // 4])
+    got_codes = torch.empty(rows, width // 4, dtype=torch.int32, device="cuda")
+    got_codes.copy_(wow[:, : width // 4])
     assert torch.equal(
         got_codes.view(torch.uint8), codes.view(torch.uint8).view(rows, -1)
     )
-    assert torch.equal(wow[:, WIDTH // 4 :].to(torch.uint8), scales)
+    assert torch.equal(wow[:, width // 4 :].to(torch.uint8), scales)
     want = _regular_mm(codes.view(rows, -1), scales, wob, wob_s)
     apart = torch.stack(
         [words(scratch, plan, "apart", H // 2, row=r) for r in range(rows)]
     ).view(torch.bfloat16)
-    assert torch.equal(apart, want)
+    # wo_b's four warp-group chains add in another order than the regular
+    # GEMM's single chain.
+    torch.testing.assert_close(
+        apart.float(),
+        want.float(),
+        rtol=2**-6,
+        atol=2**-7 * want.float().abs().max().item(),
+    )

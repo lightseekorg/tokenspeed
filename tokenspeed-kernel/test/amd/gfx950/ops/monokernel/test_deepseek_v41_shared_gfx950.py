@@ -144,11 +144,17 @@ def test_shared_expert_matches_regular_kernels(rows):
     mismatch = (got_codes != h_codes.view(torch.uint8)).float().mean().item()
     assert mismatch < 1e-3, mismatch
     assert (got_scales != h_scales.view(torch.uint8)).float().mean().item() < 1e-2
-    # The down projection of the kernel's own intermediate, bit for bit.
+    # The down projection of the kernel's own intermediate (its four
+    # warp-group chains add in another order than the regular GEMM's).
     want = _regular_mm(
         got_codes.view(torch.float8_e4m3fn), got_scales.contiguous(), w2, w2_s
     )
     sd = torch.stack(
         [payloads(scratch, plan, "sd", H // 2, tag, row=r) for r in range(rows)]
     ).view(torch.bfloat16)
-    assert torch.equal(sd, want)
+    torch.testing.assert_close(
+        sd.float(),
+        want.float(),
+        rtol=2**-6,
+        atol=2**-7 * want.float().abs().max().item(),
+    )

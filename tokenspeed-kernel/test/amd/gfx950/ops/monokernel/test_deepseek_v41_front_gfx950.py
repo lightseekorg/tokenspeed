@@ -127,7 +127,7 @@ def test_front_matches_regular_path(rows, dims):
     # The norm sums in another order: a code may sit one step off.
     assert (qc.view(torch.uint8) != want_qc.view(torch.uint8)).float().mean() < 1e-3
     assert (qs != want_qs).float().mean() < 1e-2
-    # wq_b and the query's RoPE of the launch's own codes, bit for bit.
+    # wq_b and the query's RoPE of the launch's own codes.
     q = _regular_mm(qc, qs, wqb, wqb_s).unflatten(-1, (heads, 512))
     want_swa = _swa_cache()
     want_q = dsv41.rope_pad_query_swa_scatter(
@@ -145,7 +145,14 @@ def test_front_matches_regular_path(rows, dims):
         heads,
         None,
     )
-    assert torch.equal(q_out, want_q)
+    # wq_b's four warp-group chains add in another order than the regular
+    # GEMM's single chain.
+    torch.testing.assert_close(
+        q_out.float(),
+        want_q.float(),
+        rtol=2**-6,
+        atol=2**-7 * want_q.float().abs().max().item(),
+    )
     # The SWA rows (a page: 64 rows of codes, then their exponents), up to
     # the kv norm's order.
     got, want = swa.view(PAGES, -1), want_swa.view(PAGES, -1)
