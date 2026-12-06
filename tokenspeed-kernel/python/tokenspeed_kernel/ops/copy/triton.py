@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Row copies into strided destinations."""
+"""Row copies into strided destinations and scattered slots."""
 
 from __future__ import annotations
 
@@ -80,4 +80,98 @@ def copy_rows(dst: torch.Tensor, src: torch.Tensor) -> None:
         COLS=cols,
         BLOCK=_COPY_ROWS_BLOCK,
         num_warps=4,
+    )
+
+
+_SCATTER_ROWS_BLOCK = 1024
+
+
+@triton.jit
+def _scatter_rows_kernel(
+    src,
+    dst,
+    index,
+    flags,
+    src_stride,
+    dst_stride,
+    COLS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_FLAGS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    slot = tl.load(index + row).to(tl.int64)
+    columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = columns < COLS
+    values = tl.load(src + row.to(tl.int64) * src_stride + columns, mask=mask)
+    tl.store(
+        dst + slot * dst_stride + columns,
+        values.to(dst.dtype.element_ty),
+        mask=mask,
+    )
+    if HAS_FLAGS:
+        if tl.program_id(1) == 0:
+            tl.store(flags + slot, tl.full([], 1, tl.int1))
+
+
+def scatter_rows(
+    dst: torch.Tensor,
+    index: torch.Tensor,
+    src: torch.Tensor,
+    flags: torch.Tensor | None = None,
+) -> None:
+    """``dst[index] = src.to(dst.dtype)``, then ``flags.index_fill_(0, index,
+    True)``.
+
+    On AMD both take one launch; other shapes and platforms take the two
+    indexing ops. Rows of a repeated index land in one unspecified order, as
+    with ``index_put_``.
+
+    Args:
+        dst: ``[slots, cols]`` destination with a unit column stride.
+        index: ``[rows]`` int32/int64 slots of ``dst``, each in range.
+        src: ``[rows, cols]`` rows with a unit column stride.
+        flags: Optional ``[slots]`` bool flags set at ``index``.
+    """
+    rows = int(index.shape[0]) if index.ndim == 1 else -1
+    if (
+        not current_platform().is_amd
+        or not dst.is_cuda
+        or dst.ndim != 2
+        or src.ndim != 2
+        or tuple(src.shape) != (rows, dst.shape[1])
+        or index.dtype not in (torch.int32, torch.int64)
+        or not index.is_contiguous()
+        or dst.stride(1) != 1
+        or src.stride(1) != 1
+        or src.device != dst.device
+        or index.device != dst.device
+        or (
+            flags is not None
+            and (
+                flags.dtype != torch.bool
+                or flags.shape != (dst.shape[0],)
+                or not flags.is_contiguous()
+                or flags.device != dst.device
+            )
+        )
+    ):
+        dst[index] = src.to(dst.dtype)
+        if flags is not None:
+            flags.index_fill_(0, index, True)
+        return
+    cols = int(dst.shape[1])
+    if rows == 0:
+        return
+    block = min(_SCATTER_ROWS_BLOCK, triton.next_power_of_2(max(cols, 1)))
+    _scatter_rows_kernel[(rows, max(1, triton.cdiv(cols, block)))](
+        src,
+        dst,
+        index,
+        dst if flags is None else flags,
+        src.stride(0),
+        dst.stride(0),
+        COLS=cols,
+        BLOCK=block,
+        HAS_FLAGS=flags is not None,
+        num_warps=1 if block <= 64 else 4,
     )

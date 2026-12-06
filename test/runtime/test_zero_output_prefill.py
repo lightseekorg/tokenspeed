@@ -566,6 +566,11 @@ def test_drafter_future_inputs_keep_original_request_rows():
     tokens = torch.tensor([11, 21, 22, 23, 31, 32, 33])
     lengths = torch.tensor([1, 0, 2, 1])
     drafted: list[int] = []
+
+    def publish_drafted_rows(rows, ids):
+        future_inputs[rows] = ids.to(torch.int32)
+        drafted.extend(rows.tolist())
+
     executor = SimpleNamespace(
         tree_spec=None,
         capturable_grammar=None,
@@ -587,7 +592,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         runtime_states=SimpleNamespace(
             future_input_map=future_inputs,
             valid_cache_lengths=torch.zeros(6, dtype=torch.int32),
-            mark_spec_candidates_drafted=lambda rows: drafted.extend(rows.tolist()),
+            publish_drafted_rows=publish_drafted_rows,
             input_vocab_size=64,
             vocab_size=64,
         ),
