@@ -1286,6 +1286,10 @@ TokenSpeed build that supports Qwen4 MoE and NVFP4 KV cache. Use a checkpoint
 with QSA in both the target model and its MTP head. Host KVStore is enabled
 by default.
 
+This family has no parser auto-selection, so set `--reasoning-parser` and
+`--tool-call-parser` explicitly. Without them, the reply carries no
+`reasoning_content` and tool calls are not parsed.
+
 #### FP8 weights
 
 The following command uses `flashinfer_trtllm` on Blackwell. On Hopper, set
@@ -1300,7 +1304,9 @@ ts serve \
     --moe-backend flashinfer_trtllm \
     --kv-cache-dtype nvfp4 \
     --speculative-algorithm MTP \
-    --speculative-num-steps 3
+    --speculative-num-steps 3 \
+    --reasoning-parser qwen3_thinking \
+    --tool-call-parser qwen_coder
 ```
 
 #### BF16 weights
@@ -1313,7 +1319,9 @@ ts serve \
     --moe-backend flashinfer_cutlass \
     --kv-cache-dtype nvfp4 \
     --speculative-algorithm MTP \
-    --speculative-num-steps 3
+    --speculative-num-steps 3 \
+    --reasoning-parser qwen3_thinking \
+    --tool-call-parser qwen_coder
 ```
 
 In both commands, replace `/path/to/Qwen4-35B-A3B...` with the local
@@ -1341,7 +1349,9 @@ ts serve \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
     --speculative-draft-lm-head-quantization fp8_weight_only \
-    --speculative-draft-moe-quantization mxfp4
+    --speculative-draft-moe-quantization mxfp4 \
+    --reasoning-parser qwen3_thinking \
+    --tool-call-parser qwen_coder
 ```
 
 The draft quantization flags change only the draft steps (the FP8 LM head
