@@ -2774,11 +2774,12 @@ def build_device_side(
 
 @runtime_checkable
 class TransferPeer(Protocol):
-    """What ``DeviceHandle`` asks of a PD transfer peer.
+    """Protocol for a PD transfer peer driven by ``DeviceHandle``.
 
     ``mode`` is the peer's role, a ``DeviceRole`` value (``"prefill"`` or
-    ``"decode"``); ``execute`` takes the plan's remote stream of that role
-    once the stream's device prerequisites are met, and sends it.
+    ``"decode"``). ``execute`` hands off the plan's remote stream of that role
+    either after device prerequisites finish or together with deferred
+    ``landing_fences`` synchronized before CPU-issued RDMA work.
     """
 
     mode: str
@@ -2789,7 +2790,25 @@ class TransferPeer(Protocol):
         *,
         landing_fences: Sequence[Any] = (),
         fence_device: tuple[str, int] | None = None,
-    ) -> None: ...
+    ) -> None:
+        """Hand off a plan's remote stream to the transfer peer.
+
+        When ``landing_fences`` is empty, device prerequisites are already met
+        and the peer may send immediately. Otherwise the call may precede fence
+        completion, and the peer synchronizes every fence before issuing
+        CPU-side transfer work.
+
+        Args:
+            op: Remote stream op from the current plan.
+            landing_fences: Device events that must complete before transfer
+                writes touch the admitted pages; empty when prerequisites are
+                already satisfied.
+            fence_device: ``(device_type, device_index)`` identifying the device
+                context for off-thread fence synchronization, or ``None`` when
+                the executor device has no explicit index (for example CPU test
+                devices).
+        """
+        ...
 
 
 def _only_aliases_inputs(func) -> bool:

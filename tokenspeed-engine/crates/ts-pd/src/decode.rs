@@ -32,6 +32,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex, MutexGuard,
@@ -1155,6 +1156,14 @@ impl DecodeOutbox {
     /// Returning the guard marks the staged batch as handed over on the plan
     /// immediately while letting the caller wait for device fences off the
     /// forward thread before sending manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if taking the staged batch from the plan fails (for
+    /// example when no remote prefill is currently staged) or if the staged
+    /// batch mixes extend and non-extend rows (`num_extends !=
+    /// request_ids.len()`). In the mixed-batch case, every tracked room in the
+    /// batch is failed before returning the error.
     pub fn take_staged_remote_prefill(&self) -> Result<PendingRemotePrefill, String> {
         let rows = self.staged.take()?;
         if rows.num_extends != rows.request_ids.len() {
@@ -1193,6 +1202,12 @@ pub struct PendingRemotePrefill {
 
 impl PendingRemotePrefill {
     /// Plan every row's manifest and send them to their Prefill ranks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if building, validating, or serializing any row's
+    /// destination manifest fails. On error, no manifests are sent and every
+    /// tracked room in the batch is failed before returning the error.
     pub fn hand_over(mut self) -> Result<(), String> {
         let Some(rows) = self.rows.take() else {
             return Ok(());
@@ -1241,6 +1256,18 @@ impl PendingRemotePrefill {
         if let Some(rows) = self.rows.take() {
             fail_rooms(&self.shared, &rows.request_ids, reason);
         }
+    }
+}
+
+impl fmt::Debug for PendingRemotePrefill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRemotePrefill")
+            .field("pending", &self.rows.is_some())
+            .field(
+                "num_requests",
+                &self.rows.as_ref().map_or(0, |rows| rows.request_ids.len()),
+            )
+            .finish_non_exhaustive()
     }
 }
 

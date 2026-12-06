@@ -1492,8 +1492,12 @@ def test_a_failed_slot_preparation_never_triggers_the_pull():
 
 
 def test_remote_prefill_handoff_passes_device_tuple_without_forward_thread_sync():
-    """Real HostDecodePeer.execute receives (fences, (type, index)) without blocking
-    the forward thread inside fence.synchronize()."""
+    """Verify DeviceHandle forwards fences and device tuple without syncing.
+
+    Uses a recording decode peer to verify that ``DeviceHandle`` forwards
+    ``landing_fences`` and the ``(device_type, device_index)`` tuple while never
+    calling ``fence.synchronize()`` on the forward thread.
+    """
     trace: list = []
     fences: list = []
     devices: list = []
