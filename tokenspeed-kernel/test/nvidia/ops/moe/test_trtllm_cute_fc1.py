@@ -252,6 +252,61 @@ def test_auto_selects_native_and_explicit_cute_requires_aligned_width(routing_mo
         )
 
 
+@pytest.mark.parametrize("pdl", [False, True], indirect=True)
+def test_hybrid_graph_selects_fc1_from_physical_rows(raw_weights, pdl):
+    from flashinfer import fp4_quantize
+
+    hybrid = make_case(raw_weights, "flashinfer_hybrid", "kernel_routing", 10)
+    weights = hybrid[1]
+    native = (plan("flashinfer_trtllm", "kernel_routing", 10, 1), weights)
+    cute = (plan("flashinfer_cutedsl", "kernel_routing", 10, 1), weights)
+    for tokens, expected in ((1023, native), (1024, cute)):
+        x, logits = inputs(tokens, 442)
+        packed = fp4_quantize(
+            x,
+            weights.w13_input_scale_quant,
+            is_sf_swizzled_layout=False,
+            enable_pdl=pdl,
+        )
+        # A zero BF16 input makes dropped prequantized data observable in the output.
+        deferred = {
+            "x": torch.zeros_like(x),
+            "w": weights,
+            "router_logits": logits,
+            "x_quantized": packed,
+            "do_finalize": False,
+        }
+        moe_apply(hybrid[0], **deferred)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = moe_apply(hybrid[0], **deferred)
+
+        graph.replay()
+        reference = apply(expected, x, logits, finalize=True)
+        assert_output(combine(out), reference)
+        assert_output(apply(hybrid, x, logits, finalize=True), reference)
+
+        # Both providers normally produce the same answer. Zero only the CuTe
+        # FC1 scale to distinguish the captured launch by its numerical result.
+        alpha = weights.cutedsl_fc1_alpha
+        saved = alpha.clone()
+        alpha.zero_()
+        native_output = apply(native, x, logits, finalize=True)
+        cute_output = apply(cute, x, logits, finalize=True)
+        assert native_output.abs().max().item() > 0.002
+        assert cute_output.count_nonzero().item() == 0
+        graph.replay()
+        assert_output(
+            combine(out), native_output if expected is native else cute_output
+        )
+        alpha.copy_(saved)
+
+
+def test_hybrid_requires_logits():
+    with pytest.raises((LookupError, ValueError, RuntimeError)):
+        plan("flashinfer_hybrid", "precomputed_topk", 10, 1)
+
+
 def test_padded_native_hidden_width_requires_backend_quantization():
     # A 384-wide native layer pads its expert GEMMs to 512. The router's
     # unpadded linear NVFP4 activation cannot be passed to this plan.

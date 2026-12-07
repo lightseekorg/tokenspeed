@@ -44,6 +44,7 @@ if platform.is_nvidia:
     )
     from tokenspeed_kernel.ops.moe.flashinfer import (
         TRTLLM_NVFP4_HIDDEN_ALIGNMENT,
+        flashinfer_trtllm_nvfp4_moe_apply,
         flashinfer_trtllm_nvfp4_moe_weights,
     )
     from tokenspeed_kernel.ops.moe.routed_norm import moe_finalize_add_shared
@@ -496,6 +497,12 @@ if platform.is_nvidia:
         prepare_flashinfer_cutedsl_trtllm_nvfp4_routing
     )
 
+    CUTE_FC1_LOGITS_TRAITS = {
+        **CUTE_FC1_TRAITS,
+        "routing_mode": frozenset({"kernel_routing"}),
+        "topk_weights_dtype": frozenset({torch.bfloat16}),
+    }
+
     @register_kernel(
         "moe",
         "apply",
@@ -504,11 +511,7 @@ if platform.is_nvidia:
         weight_preprocessor=flashinfer_cutedsl_trtllm_nvfp4_moe_weights,
         capability=CUTE_FC1_CAPABILITY,
         signatures=format_signatures("x", "dense", {torch.bfloat16}),
-        traits={
-            **CUTE_FC1_TRAITS,
-            "routing_mode": frozenset({"kernel_routing"}),
-            "topk_weights_dtype": frozenset({torch.bfloat16}),
-        },
+        traits=CUTE_FC1_LOGITS_TRAITS,
         priority=Priority.PERFORMANT + 3,
     )
     def flashinfer_cutedsl_trtllm_nvfp4_moe_apply(
@@ -560,4 +563,59 @@ if platform.is_nvidia:
         quantized = quantize_cute_fc1_input(w, x, x_quantized, enable_pdl)
         return apply_cute_fc1_routes(
             w, quantized, routing, enable_pdl=enable_pdl, do_finalize=do_finalize
+        )
+
+    # At low token counts the native runner can choose smaller expert tiles.
+    # On SM107 with 512 experts and top-10 routing, CuTe first won at 1,024 rows.
+    _CUTE_FC1_MIN_ROWS = 1024
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="flashinfer_hybrid_nvfp4_moe_apply",
+        solution="flashinfer_hybrid",
+        weight_preprocessor=flashinfer_cutedsl_trtllm_nvfp4_moe_weights,
+        capability=CUTE_FC1_CAPABILITY,
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits=CUTE_FC1_LOGITS_TRAITS,
+        priority=Priority.PERFORMANT,
+    )
+    def flashinfer_hybrid_nvfp4_moe_apply(
+        plan: dict,
+        x: torch.Tensor,
+        w: torch.nn.Module,
+        router_logits: torch.Tensor,
+        topk_weights: torch.Tensor | None,
+        topk_ids: torch.Tensor | None,
+        num_tokens_global: int | None,
+        max_num_tokens_per_gpu: int | None,
+        do_finalize: bool,
+        enable_pdl: bool,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply native TRT-LLM or CuTe FC1 to BF16 rows with shared packed weights.
+
+        The row count is the physical input shape during eager execution or graph
+        capture. Both paths return finalized token rows or deferred expert rows,
+        route weights and the row map, according to do_finalize.
+        """
+        if topk_weights is not None or topk_ids is not None:
+            raise ValueError("The logits-based hybrid MoE takes no precomputed routes")
+        apply = (
+            flashinfer_cutedsl_trtllm_nvfp4_moe_apply
+            if x.shape[0] >= _CUTE_FC1_MIN_ROWS
+            else flashinfer_trtllm_nvfp4_moe_apply
+        )
+        return apply(
+            plan,
+            x,
+            w,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            num_tokens_global=num_tokens_global,
+            max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            do_finalize=do_finalize,
+            enable_pdl=enable_pdl,
+            x_quantized=x_quantized,
         )
