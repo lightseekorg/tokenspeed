@@ -61,6 +61,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SamplingBackendConfig,
     SpeculativeSamplingPools,
+    padded_sampling_rows,
 )
 from tokenspeed.runtime.sampling.backends.dspark_renorm import (
     _FUSED_TOPK_TOPP_MIN_VOCAB,
@@ -257,9 +258,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             self._dp_max_reqs_per_rank = config.max_bs
             return
 
-        self._dp_max_pad_bs = (
-            (config.max_bs + self._dp_tp_size - 1) // self._dp_tp_size
-        ) * self._dp_tp_size
+        self._dp_max_pad_bs = padded_sampling_rows(config.max_bs, self._dp_tp_size)
         self._dp_max_reqs_per_rank = self._dp_max_pad_bs // self._dp_tp_size
 
     def configure_dp_sampling(self, runtime: DpSamplingRuntimeConfig) -> None:

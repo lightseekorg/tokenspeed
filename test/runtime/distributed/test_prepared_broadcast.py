@@ -22,10 +22,11 @@
 
 ``broadcast_from_first_rank`` calls of whole 32-bit words that fit the prepared
 capacity run the backend's LL broadcast, a rank's unaligned or strided tensor
-staged locally; larger calls and partial words keep the generic broadcast. The
-sampler's verify outputs take it, eager and under CUDA graph replay with new
-inputs, landing the first rank's pack on every rank; the NCCL-only switch keeps
-NCCL.
+staged locally; larger calls and partial words keep the generic broadcast. Under
+``build_device_side``'s sizing, the verify outputs of samplers that pad their
+rows to the group and of those that do not take it, eager and under CUDA graph
+replay with new inputs, landing the first rank's pack on every rank; the
+NCCL-only switch keeps NCCL.
 """
 
 import gc
@@ -49,7 +50,8 @@ register_cuda_ci(
 )
 
 _TIMEOUT_NS = 60_000_000_000
-MAX_BS, MAX_N = 4, 6
+# MAX_BS is a multiple of neither group size, so the FlashInfer sampler pads it.
+MAX_BS, MAX_N = 3, 6
 
 
 def _bits(count: int, seed: int, device) -> torch.Tensor:
@@ -69,7 +71,11 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
     )
     from tokenspeed.runtime.sampling.backends.base import (
         SamplingBackendConfig,
+        padded_sampling_rows,
         verify_outputs_words,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
     )
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
     from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -92,7 +98,9 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         )
         backend = AutoBackend()
         set_global_backend(backend)
-        pack_bytes = 4 * verify_outputs_words(MAX_BS, MAX_N)
+        # Sized as build_device_side sizes it, for the rows a sampler pads to.
+        rows = padded_sampling_rows(MAX_BS, degree)
+        pack_bytes = 4 * verify_outputs_words(rows, MAX_N)
         cap = -(-pack_bytes // 16) * 16
         global_server_args_dict["force_deterministic_rsag"] = True
         assert not prepare_broadcast(group, cap, _TIMEOUT_NS, backend=backend)
@@ -134,40 +142,41 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         broadcast(_bits(cap // 4 + 1, 60 + rank, device), one_hop=False)
         broadcast(torch.zeros(6, dtype=torch.uint8, device=device), one_hop=False)
 
-        # The sampler's verify outputs: every rank ends with the first rank's pack.
-        sampler = GreedySamplingBackend(
-            SamplingBackendConfig(
-                synthetic_acceptance_length=None,
-                enable_speculative_sampling=False,
-                sampling_stream="batch",
-                logprob_order="torch",
-                max_bs=MAX_BS,
-                max_draft_tokens_per_req=MAX_N,
-                max_req_pool_size=8,
-                vocab_size=64,
-                device=device,
-                tp_group=group,
-                enable_packed_verify=False,
-            )
+        # The samplers' verify outputs: every rank ends with the first rank's pack.
+        config = SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=False,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=MAX_BS,
+            max_draft_tokens_per_req=MAX_N,
+            max_req_pool_size=8,
+            vocab_size=64,
+            device=device,
+            tp_group=group,
+            enable_packed_verify=False,
         )
-        pack = sampler._output_pack_buf
-        assert pack.numel() * 4 == pack_bytes
-        expected = _bits(pack.numel(), 70, device)
-        pack.copy_(expected if rank == 0 else ~expected)
-        before = calls()
-        sampler.broadcast_verify_outputs()
-        assert calls() == before + 1 and torch.equal(pack, expected)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            sampler.broadcast_verify_outputs()
-        for seed in (80, 90, 100):
-            expected = _bits(pack.numel(), seed, device)
+        greedy = GreedySamplingBackend(config)
+        flashinfer = FlashInferSamplingBackend(config)
+        assert flashinfer._output_pack_buf.numel() * 4 == pack_bytes
+        for sampler in (greedy, flashinfer):
+            pack = sampler._output_pack_buf
+            expected = _bits(pack.numel(), 70, device)
             pack.copy_(expected if rank == 0 else ~expected)
             before = calls()
-            graph.replay()
+            sampler.broadcast_verify_outputs()
             assert calls() == before + 1 and torch.equal(pack, expected)
-        dist.barrier()
-        graph.reset()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                sampler.broadcast_verify_outputs()
+            for seed in (80, 90, 100):
+                expected = _bits(pack.numel(), seed, device)
+                pack.copy_(expected if rank == 0 else ~expected)
+                before = calls()
+                graph.replay()
+                assert calls() == before + 1 and torch.equal(pack, expected)
+            dist.barrier()
+            graph.reset()
         set_global_backend(backend.nccl)
         del backend
         gc.collect()

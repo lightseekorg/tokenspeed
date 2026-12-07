@@ -2072,7 +2072,10 @@ def build_device_side(
     )
     from tokenspeed.runtime.models.deepseek_v41_engram import RowShardedEngramEmbedding
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
-    from tokenspeed.runtime.sampling.backends.base import verify_outputs_words
+    from tokenspeed.runtime.sampling.backends.base import (
+        padded_sampling_rows,
+        verify_outputs_words,
+    )
 
     target, draft = create_model_runner(
         server_args, model_config, draft_model_config, gpu_id, global_rank
@@ -2183,7 +2186,12 @@ def build_device_side(
         )
         # The sampler's packed verify outputs leave attention-TP rank 0 in one hop.
         if not server_args.disable_sampling_tp_sync:
-            words = verify_outputs_words(max_batch_size, decode_input_tokens)
+            words = verify_outputs_words(
+                padded_sampling_rows(
+                    max_batch_size, len(server_args.mapping.attn.tp_group)
+                ),
+                decode_input_tokens,
+            )
             timeout_s = (
                 server_args.distributed_timeout_seconds
                 if server_args.distributed_timeout_seconds is not None

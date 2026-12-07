@@ -66,6 +66,11 @@ def verify_outputs_words(max_rows: int, max_n: int) -> int:
     return 2 * max_rows * max_n + max_rows
 
 
+def padded_sampling_rows(max_bs: int, tp_size: int) -> int:
+    """Rows a sampler pads ``max_bs`` to on a TP group of ``tp_size`` ranks."""
+    return -(-max_bs // tp_size) * tp_size
+
+
 @dataclass(frozen=True)
 class SpeculativeSamplingPools:
     """The verifier's pool-indexed per-request scalars a drafter reads
