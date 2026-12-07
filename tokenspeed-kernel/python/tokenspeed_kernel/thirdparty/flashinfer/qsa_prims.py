@@ -36,7 +36,11 @@ from flashinfer.attention.prims_ts.q_token_kv_block_sparse_metadata import (
     get_q_token_kv_block_sparse_workspace_size,
 )
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
-from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_autotuning
+from tokenspeed_kernel.ops.tuning import (
+    get_autotune_max_num_tokens,
+    is_autotuning,
+    is_warming_up,
+)
 from tokenspeed_kernel.workspace import retain_for_capture
 
 
@@ -54,7 +58,9 @@ def _group_offsets(offsets: tuple[int, ...], group_size: int) -> tuple[int, ...]
 
 
 @cache
-def _warmup_group_sizes(q_heads: int, kv_heads: int, max_rows: int) -> tuple[int, ...]:
+def _warmup_group_sizes(
+    q_heads: int, kv_heads: int, max_rows: int, *, group_size_limit: int
+) -> tuple[int, ...]:
     """Cache native-legal groups for one head geometry and startup row budget."""
     # Keep the private policy dependency inside startup group enumeration.
     from flashinfer.attention.prims_ts._q_token_kv_block_sparse_policy import (
@@ -74,7 +80,7 @@ def _warmup_group_sizes(q_heads: int, kv_heads: int, max_rows: int) -> tuple[int
     # The public validator owns the membership and head-tile limits; do not
     # copy them into the adapter.
     for group in SUPPORTED_GROUP_SIZES:
-        if group > max_rows:
+        if group > min(max_rows, group_size_limit):
             continue
         try:
             validate_q_token_kv_block_sparse_group_size(
@@ -96,10 +102,10 @@ class _PrimTSQSARunner:
     """Per-pool plans sharing a growable workspace on one device.
 
     Plans retain cache views and route offsets, but no request-owned history.
-    Packed queries supply their offsets separately. With split_kv=False,
-    every live route is rewritten before attention reads it; split scratch
-    and attention sinks are unused. Runs do not depend on previous workspace
-    contents.
+    Each launch rewrites its live routing data. FlashInfer's sparse split-KV
+    plans use a separate reduction that reads the active partials from the
+    preceding kernel and does not consume completion counters. Ordered runs
+    can share scratch across layouts without depending on its previous contents.
     """
 
     def __init__(self, device: torch.device) -> None:
@@ -120,17 +126,26 @@ class _PrimTSQSARunner:
         metadata: QSASparseMetadata,
         *,
         max_rows: int,
+        kv_scale_factors: tuple[torch.Tensor, torch.Tensor] | None,
+        split_kv: bool,
     ) -> None:
-        """Prepare native group and scheduler variants without binding model KV."""
+        """Prepare native group, scheduler and split variants using scratch KV."""
         q_heads, head_dim = q.shape[1:]
         kv_heads = k_cache.shape[1]
         topk = metadata.selected_blocks.shape[1]
+        fp4_kv = k_cache.dtype == torch.uint8
+        decode_warmup_shape = metadata.decode_warmup_shape
+        if split_kv and decode_warmup_shape is None:
+            # A standalone uniform decode may supply only its current width.
+            decode_width = metadata.query_start_loc[1]
+            decode_warmup_shape = (max_rows // decode_width, decode_width)
         key = (
             q_heads,
             kv_heads,
             head_dim,
             q.dtype,
             k_cache.dtype,
+            k_cache.shape[-1],
             v_cache.dtype,
             metadata.page_size,
             metadata.block_size,
@@ -138,6 +153,7 @@ class _PrimTSQSARunner:
             metadata.block_table.shape[1],
             metadata.query_positions.dtype,
             max_rows,
+            decode_warmup_shape,
         )
         if key in self._warmed:
             return
@@ -145,17 +161,58 @@ class _PrimTSQSARunner:
         # Packed batch sizes are dynamic. One route and more than one SM wave
         # cover the native static/persistent scheduler choices. Every request
         # has one query so short groups also cover ragged batches at every G.
-        route_counts = sorted({1, min(max_rows, self._sm_count + 1)})
-        rows = route_counts[-1]
+        route_counts = {1, min(max_rows, self._sm_count + 1)}
+        # The native FP4 packed-query policy can also choose G16 or G32
+        # for small sparse blocks. BF16 and larger blocks use up to G8.
+        group_size_limit = 32 if fp4_kv and metadata.block_size <= 16 else 8
+        warmup_shapes = {
+            (group_size, routes, False)
+            for group_size in _warmup_group_sizes(
+                q_heads, kv_heads, max_rows, group_size_limit=group_size_limit
+            )
+            for routes in route_counts
+        }
+        if fp4_kv and decode_warmup_shape is not None:
+            from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+                get_max_active_clusters_for_cluster_size,
+            )
+
+            max_requests, verify_width = decode_warmup_shape
+            with torch.cuda.device(self._device):
+                one_wave = get_max_active_clusters_for_cluster_size(1) // kv_heads
+            # Split fanout specializes below one wave. Beyond it, the planner
+            # uses the persistent one-partition variants warmed above.
+            for width in {1, verify_width}:
+                for batch in range(1, min(max_requests, one_wave) + 1):
+                    group_size = self._suggest_group_size(
+                        q,
+                        k_cache,
+                        metadata,
+                        num_requests=batch,
+                        query_width=width,
+                        split_kv=True,
+                        nvfp4_kv=True,
+                    )
+                    routes = batch * ((width + group_size - 1) // group_size)
+                    if routes <= one_wave:
+                        warmup_shapes.add((group_size, routes, True))
+
+        rows = max(routes for _, routes, _ in warmup_shapes)
         scratch_q = torch.zeros(
             (rows, q_heads, head_dim), dtype=q.dtype, device=self._device
         )
         scratch_k = torch.zeros(
-            (metadata.page_size, kv_heads, head_dim),
+            (metadata.page_size, kv_heads, k_cache.shape[-1]),
             dtype=k_cache.dtype,
             device=self._device,
         )
         scratch_v = torch.zeros_like(scratch_k, dtype=v_cache.dtype)
+        scratch_scales = None
+        if kv_scale_factors is not None:
+            scratch_scales = tuple(
+                scale.new_zeros((metadata.page_size, kv_heads, scale.shape[-1]))
+                for scale in kv_scale_factors
+            )
         table = torch.zeros(
             (rows, metadata.block_table.shape[1]),
             dtype=torch.int32,
@@ -170,29 +227,58 @@ class _PrimTSQSARunner:
         # Keep scratch plans and their workspace out of serving/graph state.
         scratch_workspace = QSAWorkspace()
         scratch_runner = _get_runner(scratch_workspace, self._device)
-        for group_size in _warmup_group_sizes(q_heads, kv_heads, max_rows):
-            for routes in route_counts:
-                scratch_metadata = QSASparseMetadata(
-                    blocks[:routes],
-                    table[:routes],
-                    requests[:routes],
-                    positions[:routes],
-                    tuple(range(routes + 1)),
-                    metadata.page_size,
-                    metadata.block_size,
-                    scratch_workspace,
-                    seq_lens=seq_lens[:routes],
-                )
-                scratch_runner._run(
-                    scratch_q[:routes],
-                    scratch_k,
-                    scratch_v,
-                    scratch_metadata,
-                    group_size=group_size,
-                    scale=1.0,
-                    v_scale=1.0,
-                )
+        for group_size, routes, warm_split in sorted(warmup_shapes):
+            scratch_metadata = QSASparseMetadata(
+                blocks[:routes],
+                table[:routes],
+                requests[:routes],
+                positions[:routes],
+                tuple(range(routes + 1)),
+                metadata.page_size,
+                metadata.block_size,
+                scratch_workspace,
+                seq_lens=seq_lens[:routes],
+            )
+            scratch_runner._run(
+                scratch_q[:routes],
+                scratch_k,
+                scratch_v,
+                scratch_metadata,
+                group_size=group_size,
+                scale=1.0,
+                v_scale=1.0,
+                kv_scale_factors=scratch_scales,
+                split_kv=warm_split,
+            )
         self._warmed.add(key)
+
+    def _suggest_group_size(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        metadata: QSASparseMetadata,
+        *,
+        num_requests: int,
+        query_width: int,
+        split_kv: bool,
+        nvfp4_kv: bool,
+    ) -> int:
+        return suggest_q_token_kv_block_sparse_group_size(
+            num_requests,
+            query_width,
+            metadata.selected_blocks.shape[1] * metadata.block_size
+            + metadata.block_size
+            - 1,
+            q.shape[1],
+            k_cache.shape[1],
+            self._sm_count,
+            head_dim=q.shape[2],
+            q_dtype=q.dtype,
+            split_kv=split_kv,
+            kv_block_size=metadata.block_size,
+            nvfp4_kv=nvfp4_kv,
+            packed_query=True,
+        )
 
     def run(
         self,
@@ -203,6 +289,8 @@ class _PrimTSQSARunner:
         *,
         scale: float,
         v_scale: float,
+        kv_scale_factors: tuple[torch.Tensor, torch.Tensor] | None,
+        split_kv: bool,
     ) -> torch.Tensor:
         lengths = tuple(
             end - begin
@@ -210,18 +298,14 @@ class _PrimTSQSARunner:
                 metadata.query_start_loc, metadata.query_start_loc[1:]
             )
         )
-        topk = metadata.selected_blocks.shape[1]
-        group_size = suggest_q_token_kv_block_sparse_group_size(
-            len(lengths),
-            max(lengths),
-            topk * metadata.block_size + metadata.block_size - 1,
-            q.shape[1],
-            k_cache.shape[1],
-            self._sm_count,
-            head_dim=q.shape[2],
-            q_dtype=q.dtype,
-            split_kv=False,
-            kv_block_size=metadata.block_size,
+        group_size = self._suggest_group_size(
+            q,
+            k_cache,
+            metadata,
+            num_requests=len(lengths),
+            query_width=max(lengths),
+            split_kv=split_kv,
+            nvfp4_kv=k_cache.dtype == torch.uint8,
         )
         return self._run(
             q,
@@ -231,6 +315,8 @@ class _PrimTSQSARunner:
             group_size=group_size,
             scale=scale,
             v_scale=v_scale,
+            kv_scale_factors=kv_scale_factors,
+            split_kv=split_kv,
         )
 
     def _run(
@@ -243,13 +329,24 @@ class _PrimTSQSARunner:
         group_size: int,
         scale: float,
         v_scale: float,
+        kv_scale_factors: tuple[torch.Tensor, torch.Tensor] | None,
+        split_kv: bool,
     ) -> torch.Tensor:
         q = q.contiguous()
+        out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
         page_size = metadata.page_size
+
         # HND is the logical ABI; PrimTS accepts the underlying NHD strides.
-        cache_shape = (-1, page_size, k_cache.shape[1], k_cache.shape[2])
-        k = k_cache.view(cache_shape).permute(0, 2, 1, 3)
-        v = v_cache.view(cache_shape).permute(0, 2, 1, 3)
+        def paged_hnd(tensor: torch.Tensor) -> torch.Tensor:
+            return tensor.view(-1, page_size, *tensor.shape[1:]).transpose(1, 2)
+
+        k, v = paged_hnd(k_cache), paged_hnd(v_cache)
+        if kv_scale_factors is not None:
+            k_sf, v_sf = kv_scale_factors
+            kv_scale_factors = (
+                paged_hnd(k_sf).view(torch.float8_e4m3fn),
+                paged_hnd(v_sf).view(torch.float8_e4m3fn),
+            )
         topk = metadata.selected_blocks.shape[1]
         key = (
             _tensor_layout(q),
@@ -259,6 +356,7 @@ class _PrimTSQSARunner:
             # warmed wrappers let each layer capture without rebinding inputs.
             k.data_ptr(),
             v.data_ptr(),
+            *((_tensor_layout(sf), sf.data_ptr()) for sf in kv_scale_factors or ()),
             _tensor_layout(metadata.block_table),
             _tensor_layout(metadata.selected_blocks),
             _tensor_layout(metadata.query_positions),
@@ -266,6 +364,7 @@ class _PrimTSQSARunner:
             metadata.query_start_loc,
             metadata.block_size,
             group_size,
+            split_kv,
         )
         binding = (k.data_ptr(), v.data_ptr())
         plans = self._plans.setdefault(binding, OrderedDict())
@@ -284,36 +383,35 @@ class _PrimTSQSARunner:
             )
             with metadata.workspace.allocation_region():
                 qo_indptr = host_indptr.to(self._device, non_blocking=True)
-                max_kv = metadata.block_table.shape[1] * page_size
-                # Completed current blocks compete for top-k. Only a partial tail is appended.
-                size = get_q_token_kv_block_sparse_workspace_size(
-                    q,
-                    k,
-                    metadata.block_table,
-                    block_topk=topk,
-                    max_seq_len_kv=max_kv,
-                    out_dtype=q.dtype,
-                    qo_indptr=qo_indptr,
-                    group_size=group_size,
-                    kv_block_size=metadata.block_size,
-                    split_kv=False,
-                    share_pattern_across_kv_heads=True,
-                    count_current_block_in_topk=True,
-                )
-                grow_workspace = (
-                    self._workspace is None or size > self._workspace.numel()
-                )
-                if grow_workspace:
-                    # Older plans keep their scratch, including graph-owned plans.
+            max_kv = metadata.block_table.shape[1] * page_size
+            # Completed current blocks compete for top-k; only a partial tail is appended.
+            size = get_q_token_kv_block_sparse_workspace_size(
+                q,
+                k,
+                metadata.block_table,
+                block_topk=topk,
+                max_seq_len_kv=max_kv,
+                out_dtype=out_dtype,
+                qo_indptr=qo_indptr,
+                group_size=group_size,
+                kv_block_size=metadata.block_size,
+                split_kv=split_kv,
+                share_pattern_across_kv_heads=True,
+                count_current_block_in_topk=True,
+            )
+            if self._workspace is None or size > self._workspace.numel():
+                # Older plans retain their allocation, including plans owned
+                # by graphs. Growing eager scratch never changes their addresses.
+                with metadata.workspace.allocation_region():
                     self._workspace = torch.zeros(
                         1 << (size - 1).bit_length(),
                         dtype=torch.uint8,
                         device=self._device,
                     )
-            if not grow_workspace:
-                # Initialize the new geometry. Every run rewrites what it reads,
-                # so cached plans can share scratch. Reload warmup may reuse an
-                # inference tensor outside its original inference-mode scope.
+            else:
+                # Initialize the new geometry's sections. Every launch rewrites
+                # the live data consumed by its attention and split reduction.
+                # Reload warmup can reuse workspace allocated in inference mode.
                 with torch.inference_mode():
                     self._workspace.zero_()
             wrapper = QTokenKvBlockSparsePagedTSWrapper()
@@ -330,13 +428,13 @@ class _PrimTSQSARunner:
                 workspace_buffer=self._workspace,
                 group_size=group_size,
                 packed_query=True,
-                split_kv=False,
+                split_kv=split_kv,
                 share_pattern_across_kv_heads=True,
                 count_current_block_in_topk=True,
                 mask_type="causal",
                 q_dtype=q.dtype,
                 kv_dtype=k.dtype,
-                out_dtype=q.dtype,
+                out_dtype=out_dtype,
             )
             plan = _PrimTSQSAPlan(wrapper, qo_indptr)
         elif key in plans:
@@ -357,7 +455,8 @@ class _PrimTSQSARunner:
             qo_indptr=plan.qo_indptr,
             sm_scale=scale,
             v_scale=v_scale,
-            out=torch.empty_like(q),
+            out=torch.empty_like(q, dtype=out_dtype),
+            kv_scale_factors=kv_scale_factors,
         )
         if new_plan:
             if group_size == 1:
@@ -395,23 +494,43 @@ def qsa_attention(
     *,
     scale: float,
     v_scale: float,
+    kv_scale_factors: tuple[torch.Tensor, torch.Tensor] | None,
+    split_kv: bool,
 ) -> torch.Tensor:
     """Run grouped causal QSA attention with paged K/V and logical IDs.
 
     Args:
-        q: Packed BF16 query tensor [tokens, heads, head_dim].
-        k_cache: Flattened BF16 key cache [slots, kv_heads, head_dim].
-        v_cache: Flattened BF16 value cache matching the keys.
+        q: Packed BF16 or E4M3 FP8 queries [tokens, heads, head_dim].
+        k_cache: Flattened BF16, E4M3 FP8, or packed FP4 keys [slots, kv_heads, width].
+        v_cache: Flattened values matching the keys.
         metadata: Logical block selection and request geometry.
-        scale: Softmax scale, including any key descale.
+        scale: Softmax scale, including any query and key descales.
         v_scale: Scalar value descale applied to the output.
+        kv_scale_factors: FP4 scale planes, with token-major K and interleaved V.
+            Pass ``None`` for BF16 or inline FP4 scales.
+        split_kv: Allow FlashInfer to split KV work for uniform FP4 decode.
 
     Returns:
         A new BF16 output tensor with the query shape.
     """
     runner = _get_runner(metadata.workspace, q.device)
-    if is_autotuning():
+    if is_autotuning() or (k_cache.dtype == torch.uint8 and is_warming_up()):
         runner.warmup(
-            q, k_cache, v_cache, metadata, max_rows=get_autotune_max_num_tokens()
+            q,
+            k_cache,
+            v_cache,
+            metadata,
+            max_rows=get_autotune_max_num_tokens(),
+            kv_scale_factors=kv_scale_factors,
+            split_kv=split_kv,
         )
-    return runner.run(q, k_cache, v_cache, metadata, scale=scale, v_scale=v_scale)
+    return runner.run(
+        q,
+        k_cache,
+        v_cache,
+        metadata,
+        scale=scale,
+        v_scale=v_scale,
+        kv_scale_factors=kv_scale_factors,
+        split_kv=split_kv,
+    )

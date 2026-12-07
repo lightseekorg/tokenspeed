@@ -5,6 +5,7 @@ import importlib
 import importlib.metadata
 import re
 import sys
+from pathlib import Path
 
 
 def _installed_version(distribution: str) -> str | None:
@@ -80,17 +81,32 @@ def _verify_torch(
     return errors
 
 
-def _verify_mooncake(mooncake_version: str) -> list[str]:
-    # PyPI carries the CUDA build of each tokenspeed-mooncake post-release
-    # under the same public version, so only the local tag (+rocm7.2) of the
-    # lightseek ROCm nightly index's wheel identifies the ROCm build.
-    if "+" not in mooncake_version:
-        return [
-            f"tokenspeed-mooncake: pin {mooncake_version} must include the "
-            "local build tag, such as +rocm7.2"
-        ]
+def _pinned_version(requirements_path: Path, distribution: str) -> str | None:
+    # The version of a plain `name==version` line. The checker uses only the
+    # standard library, so it does not parse other requirement forms.
+    for line in requirements_path.read_text(encoding="utf-8").splitlines():
+        requirement = line.split("#", 1)[0].strip()
+        match = re.fullmatch(r"([A-Za-z0-9._-]+)\s*==\s*(\S+)", requirement)
+        if match and re.sub(r"[-_.]+", "-", match[1]).lower() == distribution:
+            return match[2]
+    return None
+
+
+def _verify_mooncake(requirements_path: str) -> list[str]:
+    # Both Mooncake builds install the same mooncake package, so check
+    # distributions: the module cannot tell them apart.
+    expected = _pinned_version(Path(requirements_path), "tokenspeed-mooncake-rocm")
+    if expected is None:
+        return [f"{requirements_path} must pin tokenspeed-mooncake-rocm==<version>"]
     errors: list[str] = []
-    _require_exact(errors, "tokenspeed-mooncake", mooncake_version)
+    _require_exact(errors, "tokenspeed-mooncake-rocm", expected)
+    twin_version = _installed_version("tokenspeed-mooncake")
+    if twin_version is not None:
+        errors.append(
+            f"tokenspeed-mooncake {twin_version} must not be installed: it "
+            "provides the same mooncake package as tokenspeed-mooncake-rocm; "
+            "uninstall both, then reinstall only tokenspeed-mooncake-rocm"
+        )
     return errors
 
 
@@ -106,7 +122,7 @@ def main(argv: list[str]) -> int:
             "usage: verify_rocm_stack.py mi450-sdk <uv-version> <rocm-version>\n"
             "   or: verify_rocm_stack.py torch <torch-version> "
             "<torchvision-version> <device-requirement>\n"
-            "   or: verify_rocm_stack.py mooncake <tokenspeed-mooncake-version>",
+            "   or: verify_rocm_stack.py mooncake <rocm-thirdparty.txt>",
             file=sys.stderr,
         )
         return 2

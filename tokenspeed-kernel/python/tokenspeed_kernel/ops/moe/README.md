@@ -118,7 +118,8 @@ stale, so `gather_moe_routes` still zeros them.
 rounding, then an optional shared-expert row added and rounded again. Every
 provider computes the same bits. The portable Triton kernel takes a row map or
 token order; on gfx950 token-order routes up to 8192 columns and top-8 take
-`gluon_moe_finalize_add_shared_gfx950`.
+`gluon_moe_finalize_add_shared_gfx950` (`DeferredMoECombine.finalize`, which
+runs when the fused all-reduce after the block does not serve the group).
 
 The solution modules register these operations. Shared Triton helpers live in
 `_triton/`, and the CuTe DSL routed reduction lives in `_cute_dsl/`. They use
@@ -196,6 +197,25 @@ The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
 through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
 SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+
+With precomputed routes, the SiTU kernel plans the routes in the launch that
+quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
+runs only the expert GEMMs from that routing slot
+(`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
+what FlashInfer's routing kernel would write, with each expert's routes in
+token order; the expert outputs and their combination do not depend on that
+order. A row that picks one expert several times, as the argmax top-k does for
+a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
+routing. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+autotuning, larger batches, and calls FlashInfer serves with no routing tile
+keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
+512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
+for its predecessor first and releases the expert GEMMs only once every
+program's stores are visible, since they read the tile metadata before their
+own wait. On SM107, a Kimi K3 TP8
+expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
+128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
+launch replaces 8.0 or 9.6 us of quantize and routing kernels.
 
 ### Opt-in SM90 block-FP8 grouped MoE
 
@@ -440,6 +460,23 @@ on a single expert, and tile 32 takes 157.4 us at 256 rows (tile 16: 164.7 us, t
 8: 205.0 us) and 209.0 us at 512 rows (tile 16: 235.9 us). The 128-token bucket
 measured no faster with tile 32 in serving, and tile 64 leads from 768 rows, so
 other buckets keep the full tuner.
+
+On SM107 the 128- and 256-token buckets (65-256 decode rows) keep tile 16
+instead; the 512-token bucket keeps tile 32. The following table compares
+decode-step latency for Kimi-K3.1 Pro at TP8 on two nodes of four SM107 GPUs.
+The runs used DSpark with an 8-token verify window, synthetic acceptance 2.32,
+greedy sampling, and a 6k-token context. The baseline is tile 8 at 128 tokens
+(the tuner's pick) and tile 32 at 256 tokens. Each policy ran two server
+sessions that share every other tuned tactic:
+
+| Requests | Decode rows | Baseline (milliseconds per step) | Tile 16 (milliseconds per step) | Change |
+|---|---|---|---|---|
+| 16 | 128 | 25.15 | 24.78 | &minus;1.45% |
+| 24 | 192 | 29.81 | 29.59 | &minus;0.75% |
+| 32 | 256 | 35.95 | 35.63 | &minus;0.89% |
+
+Other architectures keep the preceding policy, since the GB300 routings favored
+tile 32 at 256 rows.
 
 ### NVFP4 squared ReLU
 
@@ -979,6 +1016,39 @@ also writes the activation scales the shared expert reads: MN-major, with rows
 grouped by the BLOCK_M MegaMoE picks for the token count. The shared expert's
 SwiGLU uses the routed experts' clamp.
 
+## gfx950 A4W4 shared expert (`gluon.py`)
+
+`gluon_mxfp4_a4w4_moe_apply_gfx950` exposes `fuse_shared_expert` too:
+`MoEBlock` (with `MoEBlockFusion.SHARED_EXPERT_IN_ROUTED`) hands over an MXFP4
+shared expert of the routed experts' intermediate size (a multiple of 128)
+before the dense projections process their weights. The packed weights are
+re-laid out in place into the dense MXFP4 GEMMs' MFMA-tile order, which the
+routed kernels read directly, and the scales get single-expert N16 banks on
+the layer's backend state. Every token then routes to it as one more expert,
+and the combine adds its BF16 output to the BF16 routed sum, so the shared
+expert's three dense kernels, its second stream and the residual addition
+leave the decode step.
+
+The shared expert takes part in the deferred finalize too: with
+`do_finalize=False` the per-route outputs gain one row per token after the
+`tokens * top_k` routed rows, holding the shared expert's output, and the
+finalize adds it to the rounded routed sum (`moe_finalize_add_shared`'s
+arithmetic). With `MoEBlockFusion.COMBINE_IN_ALLREDUCE`, a DeepSeek-V3
+decoder layer whose MoE output is all-reduced inside the next layer's input
+norm (or the final norm) returns those deferred outputs instead
+(`MoEBlock.forward_deferred_combine`, which needs a kernel declaring
+`deferred_finalize_is_slot_sum` with token-order rows), and
+`communication.moe_combine_allreduce_residual_rmsnorm` finalizes them as it
+reads the partial, bitwise the kernel's own combine. Where no such fused
+kernel serves the group, the communication manager runs
+`moe_finalize_add_shared` first.
+
+The A4W4 kernel can also take its routing from a fused router launch
+(`MoEBlockFusion.ROUTER_TOPK`): the plan's `prepare_routing` hands the
+router (`moe_topk(prepared_routing=...)`) the buffers the kernel's prep
+launch would fill, MXFP4 tokens and the expert grouping, and the experts then
+skip that launch (`routing_prepared`).
+
 ## DeepSeek V4 MegaMoE filler rows (`deep_gemm.py`)
 
 Every MegaMoE launch, warmup included, passes the staging kernel the shared
@@ -1084,13 +1154,16 @@ input, and an output gate on MLA; `attention_supports()` in
    output once to BF16; only the order in which they sum the K partials
    differs, so their outputs can differ by one BF16 rounding step. Both
    compile when the layer is bound, before graph capture.
+   The cluster split-K's tactic follows from the shape and the SM count
+   (`split_tactic`): 64-row weight tiles, one token tile, the deepest K split
+   in {4, 2, 1} whose grid fits the SMs (2 for every K3 shard on 212 SMs,
+   about 200 CTAs for KDA) and the deepest pipeline.
    A Kimi-K3.1 DSA layer's projection also carries its indexer's `wk` and
    `weights_proj` rows, which read the same attention input:
    `[q_a | kv_a | gate | wk | weights_proj]`, 3808 rows per rank. The model
    packs that weight once when it binds the chain (`pack_decode_projection`);
    the parameters become views of its rows, so no weight is duplicated and
-   every other path reads the same values. The cluster split-K takes the MLA
-   tactics at 3808 rows (not yet swept).
+   every other path reads the same values.
 3. Run the attention core as usual, through the attention's `o_proj_input`
    (Kimi-K3.1's DSA layers select their indexer's top-k there, as in their
    `forward`, with the index keys and head weights read from the packed

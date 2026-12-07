@@ -1,5 +1,12 @@
 # Sampling kernels
 
+## Packed grammar masks on Ascend
+
+The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation
+tests each bit on the vector cores and fills disallowed logits with negative
+infinity. It uses only device operations during graph capture, so replay reads
+the current mask even when the preceding batch allowed every token.
+
 ## CUDA fused Top-K / Top-P
 
 The multi-block Top-K radix pass publishes each CTA's histogram updates before
@@ -147,6 +154,29 @@ path the only difference is the FP32 summation order of the bias, which can
 flip a BF16 rounding and so a near-tie. In-shard exact ties go to the lowest
 id; `distributed_argmax`'s per-thread scan does not guarantee that.
 
+## Sampled DSpark Markov step (`dspark_markov_softmax`, `dspark_probs_scatter_and_sample`)
+
+When `--enable-speculative-sampling` is active on V4.1 DSpark, each draft step
+draws stochastically (or takes the canonical one-hot `top_k == 1` argmax) and
+records normalized FP32 probabilities in `RuntimeStates.draft_probs`.
+
+* `dspark_markov_softmax` folds the Markov bigram lookup (`embedding[anchor]`),
+  matrix product with `projection.T`, addition to `base_logits[:, step]`,
+  per-row temperature scaling (`exp2`), and normalization into a single
+  preallocated `workspace.probs` buffer (writing `1.0` at the lowest-index
+  argmax for `top_k == 1`), optionally prefetched from pool scalars on step 0.
+* Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
+  with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
+  `workspace.probs` using static scratch, leaving greedy and uncut rows
+  untouched.
+* `dspark_probs_scatter_and_sample` scatters normalized probabilities directly
+  into `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for
+  tables above `2**31` elements), scans per-block masses, draws tokens using
+  the same `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
+  `CDF > u * mass` rule as `packed_verify.py` (with lowest-index argmax
+  fallback), writes `next_tokens_out[:, step]`, and prefetches the next step's
+  bigram embedding into `workspace.markov_embed`.
+
 ## Synthetic verify outputs (`write_synthetic_verify_outputs`)
 
 A benchmark run with a synthetic acceptance length `L` replaces each verify
@@ -156,7 +186,6 @@ and `L - 1` accepted drafts. The target token is either given per row or read
 from the row's target predictions at column `L - 1`, and `L` past the verify
 width counts as the width. One Triton program writes one row, so a captured
 step pays one launch for the override; the CPU path is the torch reference.
-
 
 ## Full-vocabulary binary scores
 
@@ -204,3 +233,25 @@ See `docs/design/full-vocabulary-output.md` for the build command and bounds.
 selected scores in the packing kernel. `FullVocabScores.logprobs` materializes
 a head for inspection; normal packing avoids that launch and allocation.
 Explicitly supplied head values still retain their original bits.
+
+
+## Packed chain verification (`sonic`)
+
+`sonic.verify` accepts an optional CSR `query_start_loc` (`[B + 1]`, int32/int64)
+alongside packed target logits `[rows, V]` and fixed-width `[B, g + 1]` /
+`[B, 1]` control tensors (`drafted`, `accepted`; exposed by
+`SonicSamplingBackend.verify` as `(predict, accept_lengths)`). Reduction,
+multistep bitpack/unpack, TP candidate sharding, and verification resolve
+`(batch_id, step_id)` from `query_start_loc` without host compaction:
+
+* Target logit rows `r >= query_start_loc[batch_size]` (graph padding tail) and
+  requests with `query_start_loc[b + 1] <= query_start_loc[b]` skip target reads;
+  empty requests write `accepted = -1` and zeroed `drafted` (which
+  `SonicSamplingBackend.verify` exposes as `accept_lengths = 0` and zeroed
+  `predict`).
+* Shortened request windows `1 <= c_b < g + 1` evaluate steps `0..c_b - 1`, keep
+  step `c_b - 1` as the bonus target step without drafting past
+  `candidates[b, c_b - 1]`, and zero unused trailing columns `drafted[b, c_b:]`.
+* Sampling metadata (`vocab_mask`, `draft_probs`, `top_p`, `min_p`, `top_k`,
+  `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
+  paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.

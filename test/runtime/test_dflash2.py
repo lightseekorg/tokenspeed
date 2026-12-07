@@ -166,19 +166,15 @@ def test_dflash2_mla_model_mode_and_yarn_config() -> None:
     }
 
 
-@_CUDA_ONLY
-def test_mla_draft_layers_build_windowed_mla_attention() -> None:
+def _mla_dflash2_config(*, num_attention_heads: int):
     from transformers import PretrainedConfig
 
-    from tokenspeed.runtime.distributed.mapping import Mapping
-    from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkAttention
-
-    config = PretrainedConfig(
+    return PretrainedConfig(
         vocab_size=64,
         hidden_size=256,
         intermediate_size=128,
         num_hidden_layers=2,
-        num_attention_heads=2,
+        num_attention_heads=num_attention_heads,
         q_lora_rank=64,
         kv_lora_rank=64,
         qk_nope_head_dim=32,
@@ -200,6 +196,14 @@ def test_mla_draft_layers_build_windowed_mla_attention() -> None:
             "target_layer_ids": [0],
         },
     )
+
+
+@_CUDA_ONLY
+def test_mla_draft_layers_build_windowed_mla_attention() -> None:
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkAttention
+
+    config = _mla_dflash2_config(num_attention_heads=2)
     with torch.device("cuda"):
         model = DFlash2DraftModel(config, Mapping(rank=0, world_size=1))
 
@@ -214,37 +218,9 @@ def test_mla_draft_layers_build_windowed_mla_attention() -> None:
 def test_an_mla_draft_load_returns_every_parameter_it_loaded() -> None:
     """The MLA draft's load_weights returns the names it loaded, as the GQA
     draft's does, so the base loader records them."""
-    from transformers import PretrainedConfig
-
     from tokenspeed.runtime.distributed.mapping import Mapping
 
-    config = PretrainedConfig(
-        vocab_size=64,
-        hidden_size=256,
-        intermediate_size=128,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        q_lora_rank=64,
-        kv_lora_rank=64,
-        qk_nope_head_dim=32,
-        qk_rope_head_dim=16,
-        v_head_dim=32,
-        rms_norm_eps=1e-6,
-        max_position_embeddings=4096,
-        rope_theta=10000.0,
-        layer_types=["sliding_attention", "full_attention"],
-        sliding_window=1024,
-        decode_monokernel=False,
-        dflash_config={
-            "attention_mode": "mla",
-            "block_size": 16,
-            "conv_group_size": 16,
-            "conv_kernel_size": 2,
-            "selector_rank": 8,
-            "selector_top_k": 4,
-            "target_layer_ids": [0],
-        },
-    )
+    config = _mla_dflash2_config(num_attention_heads=2)
     with torch.device("cuda"):
         model = DFlash2DraftModel(config, Mapping(rank=0, world_size=1))
     params = dict(model.named_parameters())
@@ -272,6 +248,42 @@ def test_an_mla_draft_load_returns_every_parameter_it_loaded() -> None:
             weights.append((name, value))
 
     assert model.load_weights(weights) == set(params)
+
+
+def test_mla_draft_layers_skip_pre_attn_all_gather_under_dep() -> None:
+    """DFlash2 layers reduce attention over ``attn`` and run replicated MLPs,
+    so every rank holds full rows at every layer boundary even when
+    ``mapping.replicated_for_draft()`` sets ``dense.tp_size == 1``."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.context import ForwardContext
+
+    dep_mapping = Mapping(
+        rank=0,
+        world_size=16,
+        attn_tp_size=8,
+        attn_dp_size=2,
+        moe_ep_size=16,
+        attn_kvp_size=8,
+    )
+    model = DFlash2DraftModel(_mla_dflash2_config(num_attention_heads=8), dep_mapping)
+    assert model.mapping.attn.tp_size == 8
+    assert model.mapping.dense.tp_size == 1
+
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=4,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        global_num_tokens=[4] * 16,
+    )
+    rows = torch.randn(4, 256)
+    for layer in model.layers:
+        assert layer.comm_manager is not None
+        assert not layer.comm_manager.needs_pre_attn_all_gather()
+        assert layer.comm_manager.pre_attn_comm(rows, ctx) is rows
 
 
 @pytest.mark.parametrize(
@@ -533,6 +545,58 @@ def test_grouped_conv_matches_a_block_local_reference(
                     row - tap, sl
                 ]
     torch.testing.assert_close(actual, expected)
+
+
+def _draft_with_convs(block_size: int):
+    model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    model.block_size = block_size
+    model.layers = [
+        SimpleNamespace(
+            attention_conv=DFlashGroupedConv(
+                16, taps=2, group_size=4, block_size=block_size
+            ),
+            mlp_conv=DFlashGroupedConv(16, taps=2, group_size=4, block_size=block_size),
+        )
+        for _ in range(2)
+    ]
+    return model
+
+
+def _conv_block_sizes(model) -> list[int]:
+    return [
+        conv.block_size
+        for layer in model.layers
+        for conv in (layer.attention_conv, layer.mlp_conv)
+    ]
+
+
+def test_every_conv_takes_the_launch_verify_width() -> None:
+    """Each conv mixes the rows of one request's block, so a launch wider
+    than the checkpoint's block (a block-5 checkpoint drafting 7 tokens)
+    lays them out at its own verify width."""
+    model = _draft_with_convs(5)
+    model.set_block_size(8)
+    assert model.block_size == 8
+    assert _conv_block_sizes(model) == [8] * 4
+
+    with pytest.raises(ValueError, match=r"conv_kernel_size=2"):
+        model.set_block_size(1)
+    assert _conv_block_sizes(model) == [8] * 4
+
+
+def test_the_drafter_hands_its_verify_width_to_the_draft() -> None:
+    model = mock.Mock()
+    model.config = SimpleNamespace(dflash_config={"selector_top_k": 4}, vocab_size=32)
+
+    def base_init(self, *args, **kwargs) -> None:
+        self.model = model
+        self.spec_num_tokens = self.verify_width = self.draft_query_width = 8
+        self.device = torch.device("cpu")
+        self.input_buffers = SimpleNamespace(max_bs=2)
+
+    with mock.patch.object(DFlash, "__init__", base_init):
+        DFlash2()
+    model.set_block_size.assert_called_once_with(8)
 
 
 def test_candidate_selector_edges_match_the_official_equation() -> None:
@@ -1140,3 +1204,122 @@ def test_draft_capture_does_not_replace_persistent_residual(monkeypatch, initial
     assert not residual.any()
     if buffer is not None:
         assert torch.all(buffer == 3)
+
+
+def test_copy_target_head_fp8_rewrites_the_copy_in_place() -> None:
+    """A live target update re-copies the head into the FP8 tensors the
+    candidate top-k and captured graphs hold."""
+    from tokenspeed.runtime.layers.dense.fp8_weight_only import (
+        quantize_fp8_weight_rows,
+    )
+    from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
+        Fp8WeightOnlyConfig,
+    )
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    head = ParallelLMHead(
+        320, 64, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    )
+    torch.manual_seed(16)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn_like(head.weight) * 0.05)
+    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    torch.nn.Module.__init__(draft)
+    draft.quant_config = Fp8WeightOnlyConfig()
+    draft.fp8_head = None
+    target = torch.nn.Module()
+    target.lm_head = head
+    draft.copy_target_head_fp8(target)
+    q, scale = draft.fp8_head
+    with torch.no_grad():
+        head.weight.mul_(-2.0)
+
+    draft.copy_target_head_fp8(target)
+
+    expected_q, expected_scale = quantize_fp8_weight_rows(
+        head.weight[: int(head.shard_indices.num_org_elements)]
+    )
+    assert draft.fp8_head[0] is q and draft.fp8_head[1] is scale
+    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)
+
+
+class _GqaAttention(torch.nn.Module):
+    """A GQA draft attention's weights the stacked context write reads."""
+
+    def __init__(self, hidden: int, q_size: int, kv_size: int, seed: int) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.q_size, self.kv_size = q_size, kv_size
+        self.qkv_proj = torch.nn.Linear(hidden, q_size + 2 * kv_size, bias=False)
+        self.k_norm = torch.nn.RMSNorm(kv_size)
+        self.k_norm.weight.data.uniform_(0.5, 1.5)
+
+
+class _MlaAttention(torch.nn.Module):
+    """An MLA draft attention's weights the stacked context write reads."""
+
+    def __init__(self, hidden: int, q_lora: int, kv_width: int, seed: int) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.q_lora_rank = q_lora
+        self.fused_qkv_a_proj_with_mqa = torch.nn.Linear(
+            hidden, q_lora + kv_width, bias=False
+        )
+        self.kv_a_layernorm = torch.nn.RMSNorm(kv_width)
+        self.kv_a_layernorm.weight.data.uniform_(0.5, 1.5)
+
+
+@pytest.mark.parametrize("mla", [False, True])
+def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> None:
+    """A draft weight refresh rewrites the per-layer K|V weights; the update
+    hook copies them into the stacked tensors the fused write and its
+    captured graphs read."""
+    from tokenspeed.runtime.execution.drafter.dflash import (
+        _gqa_fused_kv_rows,
+        _mla_fused_kv_rows,
+    )
+
+    width = 12
+    layers = torch.nn.ModuleList()
+    for seed in range(3):
+        layer = torch.nn.Module()
+        layer.self_attn = (
+            _MlaAttention(16, 8, width, seed) if mla else _GqaAttention(16, 8, 6, seed)
+        )
+        layers.append(layer)
+
+    class _Runner:
+        model = torch.nn.Module()
+
+    _Runner.model.layers = layers
+    drafter = DFlash.__new__(DFlash)
+    drafter.draft_model_runner = _Runner()
+    drafter._fused_kv_enabled = True
+    drafter._fused_kv_is_mla = mla
+    drafter._fused_kv_layer_out_dim = width
+
+    def stacked_rows():
+        if mla:
+            weights, norms = _mla_fused_kv_rows(layers, width)
+            return torch.cat(weights).t().contiguous(), torch.stack(norms)
+        weights, norms = _gqa_fused_kv_rows(layers)
+        return torch.cat(weights).contiguous(), torch.stack(norms)
+
+    weight, norm = stacked_rows()
+    if mla:
+        drafter._fused_kv_flat_weight_t = weight
+    else:
+        drafter._fused_kv_flat_weight = weight
+    drafter._fused_kv_k_norm_weight = norm
+    with torch.no_grad():
+        for param in layers.parameters():
+            param.mul_(-2.0)
+
+    drafter.on_target_weights_updated()
+
+    expected_weight, expected_norm = stacked_rows()
+    kept = drafter._fused_kv_flat_weight_t if mla else drafter._fused_kv_flat_weight
+    assert kept is weight and drafter._fused_kv_k_norm_weight is norm
+    assert torch.equal(weight, expected_weight)
+    assert torch.equal(norm, expected_norm)

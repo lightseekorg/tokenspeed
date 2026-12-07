@@ -30,7 +30,7 @@ model_sources:
   - python/tokenspeed/runtime/models/muse_spark_monokernel.py
 runner:
   labels:
-    - amd-mi35x-8gpu-test
+    - amd-mi350-8gpu-bench
 env:
   CI: "true"
   # Set this to error once a run of this recipe shows no compile while serving.

@@ -1106,7 +1106,9 @@ def failure_excerpt(log: Path) -> str:
                 tail.append(line)
             if line.startswith(("FAILED ", "ERROR ")) and len(failures) < 10:
                 failures.append(line)
-            elif re.match(r"^E\s{3,}", line) and len(errors) < 20:
+            elif (line.startswith("error: ") or re.match(r"^E\s{3,}", line)) and len(
+                errors
+            ) < 20:
                 errors.append(line)
     return "\n".join(dict.fromkeys(failures + errors) if failures or errors else tail)
 

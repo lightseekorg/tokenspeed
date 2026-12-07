@@ -31,7 +31,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
 )
 from tokenspeed_kernel.ops.attention.dsa._triton import index_candidates
 from tokenspeed_kernel.ops.attention.dsa.cuda import has_ragged_decode_topk
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     combine_dcp_attention_partials,
     dispatch_dcp_attention_partials,
 )
@@ -668,8 +668,10 @@ def test_deep_gemm_leaf_fills_a_send_buffer_from_strided_queries(monkeypatch):
 
 
 def _record_ragged_calls(monkeypatch):
-    # Disable DeepSelect so Hopper also exercises the ragged selector.
+    # Disable DeepSelect and GVR so Hopper and Blackwell also exercise the
+    # ragged selector.
     monkeypatch.setattr(deep_gemm, "_dcp_deep_select", None)
+    monkeypatch.setattr(deep_gemm, "has_gvr_topk", lambda: False)
     select = deep_gemm.ragged_decode_topk
     calls = []
 
@@ -755,6 +757,7 @@ def test_dcp_mask_and_gather_rows_past_int32_offsets(monkeypatch):
     # This layout falls back to torch.topk, whose gather also reads past 2**31.
     monkeypatch.setattr(deep_gemm, "_dcp_deep_select", None)
     assert deep_gemm._dcp_ragged_rows(scores, topk) is None
+    assert deep_gemm._dcp_gvr_rows(scores) is None
     scores.copy_(raw)
     logical, values = _select_candidates(scores, positions, lengths, causal, topk)
     _check_candidates(raw, positions, lengths, causal, topk, logical, values)
@@ -808,6 +811,9 @@ def test_dcp_ragged_selector_fallbacks(unsupported, monkeypatch):
 
     monkeypatch.setattr(deep_gemm, "ragged_decode_topk", unexpected)
     assert deep_gemm._dcp_ragged_rows(scores, topk) is None
+    if unsupported in ("column_stride", "base_alignment"):
+        # GVR reads neither layout in place, so these also skip it.
+        assert deep_gemm._dcp_gvr_rows(scores) is None
     raw = scores.clone()
     positions, lengths, causal = _metadata(
         scores.shape[1], [scores.shape[1]] * scores.shape[0]

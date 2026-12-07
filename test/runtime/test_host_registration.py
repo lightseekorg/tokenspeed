@@ -52,10 +52,15 @@ requires_cuda = pytest.mark.skipif(
 )
 @pytest.mark.parametrize("serialize", [False, True])
 @requires_cuda
-def test_chunked_copy_and_view_lifetime(chunk_bytes, serialize):
+def test_chunked_copy_and_view_lifetime(chunk_bytes, serialize, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     size = 3 * chunk_bytes + 17
     buffer = allocate_host_buffer(
-        size, align=True, register_chunk_bytes=chunk_bytes, serialize=serialize
+        size,
+        align=True,
+        register_chunk_bytes=chunk_bytes,
+        serialize=serialize,
+        numa_node=None,
     )
     assert buffer.numel() == size
     assert buffer.data_ptr() % mmap.PAGESIZE == 0
@@ -165,6 +170,7 @@ def test_storage_registration_boundaries_preserve_cache_transfers(backend):
         align_host_buffer=True,
         register_chunk_bytes=8 * mmap.PAGESIZE,
         register_serialize=False,
+        numa_node=None,
     )
     assert storage.register_chunk_bytes == 6 * mmap.PAGESIZE
     # A single transfer submission crosses several registrations, but its

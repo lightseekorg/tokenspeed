@@ -91,6 +91,7 @@ use crate::{
     peer::{Peer, PeerError},
     relay::{self, RelayError},
     request::RequestGrammar,
+    request_stats::PdTimings,
     shared_l2::{Pool, PoolClient, PoolError},
 };
 
@@ -340,6 +341,16 @@ pub trait DataPlane {
 
     /// Restore these memory regions, in order.
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError>;
+
+    /// Describe the synchronized KV mapping after memory-saver resume.
+    fn describe_resumed_peer_cache(
+        &mut self,
+        _weight_version: &str,
+    ) -> Result<crate::peer::RegistrationGeometry, DataPlaneError> {
+        Err(DataPlaneError(
+            "data plane does not support remappable peer cache".into(),
+        ))
+    }
 
     /// Restore resources that require every rank's memory to be resident.
     fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError>;
@@ -659,6 +670,10 @@ pub struct Subsystems {
     /// on the executors' reports every round, and flushes delete the tier's
     /// namespace. `None` without the tier.
     pub l3: Option<ts_l3::Executor>,
+    /// With peer prefix sharing, this rank's part of it: started over the
+    /// loop's scheduler, which its endpoint serves between rounds. `None`
+    /// without. Declared before `disk` to match [`EventLoop`] drop order.
+    pub peer: Option<Peer>,
     /// With the Disk tier (`docs/rfcs/0006-disk-tier.md`), this rank's
     /// executor and file: the replica agrees on what the executors finished
     /// every round. `None` without the tier, which excludes L3.
@@ -668,10 +683,6 @@ pub struct Subsystems {
     /// With a shared L2 pool as the Host tier, this rank's client of the
     /// pool's owner. `None` without one.
     pub shared_l2: Option<Box<dyn PoolClient + Send>>,
-    /// With peer prefix sharing, this rank's part of it: started over the
-    /// loop's scheduler, which its endpoint serves between rounds. `None`
-    /// without.
-    pub peer: Option<Peer>,
 }
 
 /// Fences issued through the forward queue, and the prefix every replica
@@ -705,12 +716,14 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The L3 tier: this rank's executor and the replica's agreement.
     l3: Option<Tier>,
     l3_metrics: Option<L3Metrics>,
+    /// Peer sharing drops before `disk` so its push workers release their
+    /// executor and staging-ring references before `DiskTier` closes.
+    peer: Option<Peer>,
     /// The Disk tier: this rank's executor and the replica's agreement.
     disk: Option<DiskTier>,
     disk_metrics: Option<DiskMetrics>,
     /// The shared L2 pool: this rank's client and the writes in flight there.
     shared_l2: Option<Pool>,
-    peer: Option<Peer>,
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
     /// Admissions waiting for their grammars to compile, in arrival order.
@@ -736,6 +749,9 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     memory_calls: VecDeque<MemoryCall>,
     /// A scheduler resume cancels memory calls at the next common gate.
     cancel_memory: bool,
+    peer_release_deadline: Option<Instant>,
+    /// The first round checks that every rank takes the same Peer memory path.
+    mixed_peer_memory: Option<bool>,
     /// Accepted cache clear waiting for native completions between rounds.
     cache_clear_started: Option<Instant>,
     /// Warm-up drives its clear directly between serving rounds, without a
@@ -789,6 +805,8 @@ struct MemoryCall {
 
 /// Bound the wait for independently delivered control calls, before any drain.
 const MEMORY_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MIXED_PEER_MEMORY: &str =
+    "remappable Peer KV must be enabled on every rank in the memory domain or on none";
 
 /// What a round starts from, the same on every replica member.
 struct Relayed {
@@ -869,6 +887,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             cache_ops: CacheOps::new(),
             memory_calls: VecDeque::new(),
             cancel_memory: false,
+            peer_release_deadline: None,
+            mixed_peer_memory: None,
             cache_clear_started: None,
             startup_cache_clear: false,
             deferred_flushes: 0,
@@ -1089,6 +1109,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         stop_requested: bool,
         submitted: Vec<EngineRequest>,
     ) -> Result<bool, LoopError> {
+        if self.mixed_peer_memory.is_none() {
+            self.check_memory_participation()?;
+        }
         // Hand off to a waiting peer servicer even in rounds with no device,
         // transfer, collective, or frontend wait. With no waiter this costs
         // one atomic read.
@@ -1376,12 +1399,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .scheduler
             .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
         let has_device_copies = plan.has_pages_to_copy();
-        let sample_ttft = self.outputs.ttft_sampling_enabled();
+        let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
         // Reading the batch crosses FFI and copies its arrays.
-        if sample_ttft || debug {
+        if collect_pd_timings || debug {
             if let Some(batch) = plan.remote_prefill() {
-                if sample_ttft {
+                if collect_pd_timings {
                     self.outputs.mark_planned(&batch.request_ids, true);
                 }
                 if debug {
@@ -1430,7 +1453,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .into_iter()
             .next()
             .filter(|batch| !batch.request_ids.is_empty());
-        if sample_ttft {
+        if collect_pd_timings {
             if let Some(batch) = &forward {
                 self.outputs.mark_planned(&batch.request_ids, false);
             }
@@ -1624,6 +1647,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let (prompt_tokens, cache_hit_tokens) = self.outputs.take_request_tokens();
             metrics.record_request_tokens(prompt_tokens, cache_hit_tokens);
             let request = self.outputs.take_request_metrics();
+            for (phase, seconds) in request.pd_phase_seconds {
+                metrics.observe_pd_phase(phase, seconds);
+            }
             for (_, lookup, admission, aborted) in request.peer_stops {
                 let outcome = if aborted { "cancelled" } else { "no_gain" };
                 if let Some(start) = admission {
@@ -2632,6 +2658,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // active drain and the entire observed queue on every rank first.
             let reason = "memory operation cancelled before device execution";
             self.controls.cancel_memory_release(reason);
+            self.cancel_peer_memory_drain();
             self.refuse_queued_memory(self.memory_calls.len(), reason);
         }
         let flushed = if want_flush {
@@ -2697,6 +2724,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(result[0] != 0)
     }
 
+    fn check_memory_participation(&mut self) -> Result<(), LoopError> {
+        let coordinated = self.config.controls.replica_memory_transitions;
+        let remappable = self.peer.as_ref().is_some_and(Peer::follows_memory);
+        let (mesh, domain) = self.ranks.memory_domain();
+        let counts = mesh.all_reduce(
+            domain,
+            &[i64::from(coordinated), i64::from(remappable)],
+            Reduce::Sum,
+        )?;
+        let ranks = domain.size() as i64;
+        if (counts[0] != 0 && counts[0] != ranks) || (counts[0] == 0 && counts[1] != 0) {
+            return Err(LoopError::Control(
+                "all ranks in the memory domain must use the same memory transition protocol. Remappable Peer KV requires coordinated transitions".into(),
+            ));
+        }
+        self.mixed_peer_memory = Some(counts[1] != 0 && counts[1] != ranks);
+        Ok(())
+    }
+
     /// Match at the common gate before any participant pauses or touches its allocator.
     fn prepare_memory_call(&mut self) -> Result<bool, LoopError> {
         let call = self
@@ -2743,15 +2789,92 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .refuse_memory_transition(call.release, &reason);
             return Ok(false);
         }
+        let peer_kv = tags.iter().any(|tag| tag == "kv_cache")
+            && self.peer.as_ref().is_some_and(Peer::follows_memory);
         if call.release {
+            if peer_kv {
+                self.peer.as_mut().expect("memory peer").pause_for_memory();
+                self.peer_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
+            }
             self.controls.begin_release(tags);
             return Ok(true);
         }
         if !tags.is_empty() {
             self.apply_memory_transition(&tags, false)?;
         }
+        if peer_kv {
+            self.restore_peer_registration()?;
+        }
         self.controls.finish_resume(&tags);
         Ok(false)
+    }
+
+    fn cancel_peer_memory_drain(&mut self) {
+        if self.peer_release_deadline.take().is_some() {
+            self.peer
+                .as_mut()
+                .expect("memory peer")
+                .cancel_memory_drain();
+        }
+    }
+
+    fn restore_peer_registration(&mut self) -> Result<(), LoopError> {
+        let version = self
+            .controls
+            .shared_weight_version()
+            .expect("remappable peer has a committed version")
+            .to_owned();
+        let (mesh, domain) = self.ranks.memory_domain();
+        let versions = mesh.all_gather(domain, version.as_bytes())?;
+        if versions.iter().any(|other| other != version.as_bytes()) {
+            return Err(LoopError::Control(
+                "peer resume has inconsistent weight versions".into(),
+            ));
+        }
+        let prepared = self
+            .data_plane
+            .describe_resumed_peer_cache(&version)
+            .map_err(|error| error.to_string())
+            .and_then(|geometry| {
+                self.peer
+                    .as_mut()
+                    .expect("memory peer")
+                    .prepare_registration(geometry)
+            });
+        if !self.memory_all(prepared.is_ok())? {
+            let cleanup = self
+                .peer
+                .as_mut()
+                .expect("memory peer")
+                .release_registration();
+            let cleaned = self.memory_all(cleanup.is_ok())?;
+            let message = prepared
+                .err()
+                .unwrap_or_else(|| "registration failed on another rank".into());
+            // The allocator already resumed; do not report a retryable memory
+            // refusal that would remap twice. Keep dispatch closed and fail
+            // the rank group through the existing memory error path.
+            if !cleaned {
+                tracing::error!(?cleanup, "failed to roll back restored peer registration");
+            }
+            return Err(LoopError::Control(format!(
+                "peer cache remains paused: {message}"
+            )));
+        }
+        self.peer
+            .as_mut()
+            .expect("memory peer")
+            .install_registration(prepared.expect("all ranks registered their peer cache"));
+        self.memory_all(true)?;
+        self.peer
+            .as_mut()
+            .expect("memory peer")
+            .publish_registration();
+        tracing::info!(
+            weight_version = version,
+            "peer cache registered after KV resume"
+        );
+        Ok(())
     }
 
     /// Whether any member of this rank's replica says yes.
@@ -3063,7 +3186,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .commit_prepared_shared_weight_version(controls);
         if peer_version.is_some() {
             if let Some(peer) = &mut self.peer {
-                peer.invalidate();
+                if !peer.follows_memory() {
+                    peer.invalidate();
+                }
             }
         }
         Ok((true, message))
@@ -3101,6 +3226,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// weights and caches untouched, so serving goes on and the load may be
     /// retried. Returns the refusal, or `None` when every rank is ready.
     fn refuse_weight_load(&mut self, op: &ControlRequest) -> Result<Option<String>, LoopError> {
+        if self.peer.as_ref().is_some_and(Peer::follows_memory) {
+            let version = match op {
+                ControlRequest::UpdateWeightsFromMooncake(update)
+                    if self.controls.region_released("kv_cache")
+                        && update.flush_cache
+                        && update.version >= 0
+                        && update.weight_version.as_deref()
+                            == Some(update.version.to_string().as_str()) =>
+                {
+                    update.version.to_string()
+                }
+                _ => String::new(),
+            };
+            let (mesh, domain) = self.ranks.memory_domain();
+            let versions = mesh.all_gather(domain, version.as_bytes())?;
+            if version.is_empty() || versions.iter().any(|other| other != version.as_bytes()) {
+                return Ok(Some("remappable peer cache requires released KV and a WeightStore load with the same explicit version and flush_cache=true on every rank".into()));
+            }
+        }
         let (ready, message) = self.data_plane.check_weight_update(op)?;
         if self.converge(ready)? {
             return Ok(None);
@@ -3300,7 +3444,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Every rank joins, even without a local drain. An idle but unpaused
         // peer may admit work next round and still needs our idle forwards.
         let all_paused = if release_pending {
-            let ready = nccl_ready
+            let peer_drained = if self.peer_release_deadline.is_some() {
+                self.peer
+                    .as_ref()
+                    .expect("memory peer")
+                    .memory_drained(&self.scheduler)
+            } else {
+                true
+            };
+            let ready = peer_drained
+                && nccl_ready
                 && drained
                 && !self.controls.weights_busy()
                 && self.transfers_idle()
@@ -3313,6 +3466,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             false
         };
+        if let Some(deadline) = self.peer_release_deadline {
+            if !self.memory_all(Instant::now() < deadline)? {
+                self.cancel_peer_memory_drain();
+                self.controls.cancel_memory_release(
+                    "KV and peer cache did not drain before the timeout; KV remains mapped",
+                );
+                return Ok(());
+            }
+        }
         // Keep a replica-wide drain decision before a weight reload. Pins are
         // installed under the scheduler mutex before the holder can grant DMA.
         if self.controls.reload_pending() && self.peer.is_some() {
@@ -3348,6 +3510,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 // Weight and cache prerequisites may have changed while draining.
                 let tags = tags.clone();
                 if let Some(reason) = self.memory_transition_refusal(&tags, true)? {
+                    self.cancel_peer_memory_drain();
                     self.controls.cancel_memory_release(&reason);
                     return Ok(());
                 }
@@ -3356,6 +3519,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     if !self.memory_all(ready)? {
                         return Ok(());
                     }
+                }
+                if self.peer_release_deadline.take().is_some() {
+                    let result = self
+                        .peer
+                        .as_mut()
+                        .expect("memory peer")
+                        .release_registration();
+                    if !self.memory_all(result.is_ok())? {
+                        let message = result
+                            .err()
+                            .unwrap_or_else(|| "peer unregister failed on another rank".into());
+                        self.controls.cancel_memory_release(&message);
+                        return Ok(());
+                    }
+                    self.controls.hold_dispatch_after_memory_resume();
+                }
+                if clears_kv {
                     let cleared = self.scheduler.clear_l1_cache();
                     if !self.memory_all(cleared)? {
                         return Err(LoopError::Control(
@@ -3457,6 +3637,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Act on a control operation as it arrives.
     fn control(&mut self, request: ControlRequest) -> Result<(), LoopError> {
+        if self.mixed_peer_memory == Some(true) {
+            match &request {
+                ControlRequest::ReleaseMemoryOccupation(_) => {
+                    self.controls
+                        .refuse_memory_transition(true, MIXED_PEER_MEMORY);
+                    return Ok(());
+                }
+                ControlRequest::ResumeMemoryOccupation(_) => {
+                    self.controls
+                        .refuse_memory_transition(false, MIXED_PEER_MEMORY);
+                    return Ok(());
+                }
+                op if control::is_weight_load(op) => {
+                    self.controls.reply(control::gated_reply(
+                        op,
+                        false,
+                        MIXED_PEER_MEMORY.to_owned(),
+                    ));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         // A shared L2 pool has no weight version: its pages would be read
         // back under weights or a forward that did not compute them. Such an
         // operation is refused here, before it drains or flushes anything.
@@ -4323,12 +4526,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             } else {
                                 match self.reserve_bootstrap_room(admission.bootstrap.as_ref()) {
                                     Ok(room_lease) => {
-                                        if self.owns_frontend() {
-                                            self.outputs.sample_ttft(
-                                                &mut admission.state,
-                                                admission.bootstrap.as_ref(),
-                                            );
-                                        }
+                                        admission.state.pd_timings =
+                                            PdTimings::new(self.outputs.role(), Instant::now());
                                         if let Some(metadata_bytes) =
                                             staged_bytes.filter(|_| admission.bootstrap.is_some())
                                         {

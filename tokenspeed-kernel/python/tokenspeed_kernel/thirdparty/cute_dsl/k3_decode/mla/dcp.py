@@ -15,6 +15,10 @@
 #   calls alternates parities, graph replays included.
 # - NaN LSEs are sent canonical, so no sent LSE is the sentinel.
 # - Every poll is bounded by a timeout: a peer that never sends traps the kernel.
+# - Without projection (dcp_merge) a call stores the merged BF16 latent: the bits of
+#   the all-to-all and that combine.
+# - A merge past the capacity runs its rounds in one launch, gated by peers' credits.
+# - Compiled with TVM-FFI: calls pass torch tensors and ints on the current stream.
 
 """The DCP tail of a sparse MLA decode: partials to their head owners, merged and projected.
 
@@ -28,13 +32,24 @@ Head ``gh`` belongs to rank ``gh // H``. One launch per rank:
   merge  CTA (h, tile) polls the D sources of 16 rows of local head h, re-arms what
          it read, merges them in FP32 as combine_dcp_attention_partials does, rounds
          to BF16, and projects them through W_UV with the optional sigmoid gate as
-         MlaValue does
+         MlaValue does (or, unprojected, stores the BF16 latent ``[B, H, 512]``)
 
 The mailbox's data marks its own arrival, so no rank waits on a barrier. A rank
 publishes into parity ``p`` again only after the use between, which every peer
 starts after its merge of this use: no slot is overwritten while it is read. A
 poll still unanswered past the call's timeout traps, as a hung NCCL kernel would
 end the group.
+
+A call of more rows than the capacity ``cap`` runs ``ceil(B / cap)`` rounds, each
+a use of the next parity, in one launch: CTAs of pusher 0 only merge, round after
+round, and the other pushers only push, so round ``i + 1`` is in flight while
+round ``i`` merges. Round ``i`` refills the parity of round ``i - 2``, so a rank
+sends it to an owner only once that owner's credit, the last use it has merged
+and re-armed (published to every peer with ``red.max``), reaches that use. Such a
+call publishes its rank's credit when it starts and after each round, and ends
+only once every peer has merged all of its rounds but the last: a following
+call's first round, which waits for no credit, refills a parity no peer still
+reads.
 """
 
 import math
@@ -48,7 +63,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream
 
-from ..common.host import architecture, dynamic_view, fake, to_cute
+from ..common.host import architecture, fake
 from ..common.primitives import (
     add_rn,
     alloc,
@@ -145,6 +160,38 @@ def finish(ctrl, grid, count):
     return code, "l,r,l", (ctrl, Uint32(grid), Uint64(count))
 
 
+def parity(use):
+    return Int32(use & Uint64(1))
+
+
+def rows_from(tensor, start):
+    """``tensor`` from row ``start`` on, its base advanced in 64 bits."""
+    offset = Int64(start) * Int64(tensor.stride[0])
+    return cute.make_tensor(tensor.iterator + offset, tensor.layout)
+
+
+@asm(Uint32)
+def arrive(counter):
+    """Count this CTA in at ``counter``: the count before it."""
+    return "atom.add.acq_rel.gpu.global.u32 $0, [$1], 1;", "=r,l", (counter,)
+
+
+@asm(Uint64)
+def load_credit(address):
+    return "ld.acquire.sys.global.u64 $0, [$1];", "=l,l", (address,)
+
+
+@asm()
+def publish_credit(address, use):
+    """Raise a peer's credit of this rank to ``use``, after this rank's prior writes.
+
+    The re-arms it covers are stores to this GPU's own memory: once they reach its
+    L2 (GPU scope), a peer's refill, issued after it reads the credit, lands after
+    them."""
+    code = "fence.acq_rel.gpu; red.relaxed.sys.global.max.u64 [$0], $1;"
+    return code, "l,l", (address, Uint64(use))
+
+
 class DcpValue:
     """One 512-thread CTA per (local head, merge tile, pusher): grid ``(H, tiles,
     pushers)``. Every CTA pushes its share first; CTAs of pusher 0 then merge the
@@ -152,10 +199,13 @@ class DcpValue:
     ``t0 + r`` over the D sources; warp ``w`` then owns outputs ``32 (w // 4) + 8
     (w % 4) .. + 7`` of the head, as CTA ``w // 4``'s warp ``w % 4`` of MlaValue.
     The grid holds at most one CTA per SM, so every CTA's pushes land while the
-    merging CTAs poll."""
+    merging CTAs poll. Unprojected, ``w_uv`` and ``gate`` are never read and the
+    merged rows go straight to ``output``. A call past the capacity runs its rounds in
+    the same grid: CTAs of pusher 0 merge them, the others push them."""
 
-    def __init__(self, heads: int, size: int, cap: int, gated: bool):
+    def __init__(self, heads: int, size: int, cap: int, gated: bool, projected: bool):
         self.heads, self.size, self.cap, self.gated = heads, size, cap, gated
+        self.projected = projected
 
     @cute.jit
     def __call__(self, rows, lse, box, lbox, peers, lpeers, w_uv, gate, output, ctrl: Int64, batch: Int32, rank: Int32, tiles: Int32, pushers: Int32, timeout: Int64, stream):  # fmt: skip
@@ -177,35 +227,115 @@ class DcpValue:
         # B fragments: 8 latent values per 32-wide chunk; A uses the same permutation.
         # Only merging CTAs project.
         wb = []
-        for c in cutlass.range_constexpr(16):
+        for c in cutlass.range_constexpr(16 if self.projected else 0):
             words = (Uint32(0),) * 4
             if pusher == 0:
                 words = load_words(at(w_uv, head, 32 * c + 8 * quarter, v), count=4)
             wb.append(words)
         cute.arch.griddepcontrol_wait()
         deadline = global_timer() + Uint64(args[14])
-        count = load_count(ctrl) + Uint64(1)
-        parity = Int32(count & Uint64(1))
-        self.push(args, parity, head, tile, pusher, tid)
+        done = load_count(ctrl)  # uses so far; round i is use done + 1 + i
+        rounds = (args[10] + self.cap - 1) // self.cap
+        first = (*args[:10], min(args[10], self.cap), *args[11:])  # round 0
+        H = self.heads
+        lead = Int32(0)  # planes that only merge
+        if rounds > 1:
+            lead = Int32(1)
+            if head + tile + pusher == 0 and tid < self.size:
+                # Every earlier use is merged here: peers may refill round 1's parity.
+                publish_credit(self.credits(args, tid) + Int64(args[11]) * 8, done)
+        me = (((pusher - lead) * tiles + tile) * H + head) * THREADS + tid
+        threads = H * tiles * (pushers - lead) * THREADS
+        if pusher >= lead:
+            self.push(first, parity(done + Uint64(1)), me, threads)
         cute.arch.griddepcontrol_launch_dependents()
-        if pusher == 0:
-            batch = args[10]
-            for t in range(tile, (batch + ROWS - 1) // ROWS, tiles):
-                self.merge(args, latent, weights, wb, parity, deadline, t, tid)
+        if rounds > 1:
+            self.run_rounds(
+                args, latent, weights, wb, done, rounds, me, threads, deadline
+            )
+        elif pusher == 0:
+            for t in range(tile, (first[10] + ROWS - 1) // ROWS, tiles):
+                self.merge(first, latent, weights, wb, parity(done + Uint64(1)), deadline, t, tid)  # fmt: skip
         cute.arch.sync_threads()
         if tid == 0:
-            finish(ctrl, self.heads * tiles * pushers, count)
+            finish(ctrl, H * tiles * pushers, done + Uint64(rounds))
 
     @cute.jit
-    def push(self, args, parity, head, tile, pusher, tid):
-        """This CTA's share of every LSE, then of every row (16 B chunks), into
-        slot ``[parity][rank][row][gh % H]`` of head ``gh``'s owner's mailbox: the
-        owners weight the sources while the rows are in flight."""
+    def run_rounds(
+        self, args, latent, weights, wb, done, rounds, me, threads, deadline
+    ):
+        """A call past the capacity after round 0's push: pushing CTAs push rounds
+        ``1 ..``, merging CTAs merge every round and publish its credit; then every
+        CTA waits until a following call may refill this call's parities."""
+        rank, tiles = args[11], args[12]
+        tid, _, _ = cute.arch.thread_idx()
+        head, tile, pusher = cute.arch.block_idx()
+        if pusher > 0:
+            for i in range(1, rounds):
+                use = done + Uint64(i + 1)
+                # Round i refills the parity of use - 2, once every owner merged it.
+                self.wait_credits(self.credits(args, rank), use - Uint64(2), deadline, tid)  # fmt: skip
+                self.push(self.round(args, i), parity(use), me, threads)
+        else:
+            for i in range(rounds):
+                use = done + Uint64(i + 1)
+                part = self.round(args, i)
+                for t in range(tile, (part[10] + ROWS - 1) // ROWS, tiles):
+                    self.merge(part, latent, weights, wb, parity(use), deadline, t, tid)
+                cute.arch.sync_threads()
+                if tid < 32:
+                    self.credit(args, use, i, rounds, self.heads * tiles, tid)
+        # A following call's first round refills the parity of this call's last but one.
+        self.wait_credits(self.credits(args, rank), done + Uint64(rounds - 1), deadline, tid)  # fmt: skip
+
+    @cute.jit
+    def round(self, args, i):
+        """``args`` of round ``i``: its rows of ``rows``, ``lse``, ``gate`` and ``output``
+        from a 64-bit row offset, and its row count."""
+        start = i * self.cap
+        rows, lse, gate, output = (rows_from(args[k], start) for k in (0, 1, 7, 8))
+        batch = min(args[10] - start, self.cap)
+        return (rows, lse, *args[2:7], gate, output, args[9], batch, *args[11:])
+
+    @cute.jit
+    def wait_credits(self, credits, need, deadline, tid):
+        """Wait until every owner's credit in this rank's ``credits`` reaches ``need``."""
+        if tid < self.size:
+            while load_credit(credits + Int64(tid) * 8) < need:
+                trap_after(deadline)
+        cute.arch.sync_threads()
+
+    def credits(self, args, rank):
+        """Address of rank ``rank``'s credits, past its LSE mailbox."""
+        return args[5][rank] + Int64(2 * self.size * self.cap * self.heads * 4)
+
+    @cute.jit
+    def credit(self, args, use, i, rounds, merges, lane):
+        """Warp 0 counts this merging CTA's round ``i`` in; in the last, lane ``s``
+        raises peer ``s``'s credit of this rank to ``use``, and after the last round
+        lane 0 resets the counters. A CTA is at most one round ahead of the last,
+        so two counters alternate."""
+        rank = args[11]
+        arrivals = self.credits(args, rank) + Int64(8 * self.size)
+        seen = Uint32(0)
+        if lane == 0:
+            seen = arrive(arrivals + Int64(4 * (i % 2))) + Uint32(1)
+        seen = cute.arch.shuffle_sync(seen, 0)
+        if seen == Uint32(merges * (i // 2 + 1)):
+            if lane < self.size:
+                publish_credit(self.credits(args, lane) + Int64(rank) * 8, use)
+            if lane == 0 and i == rounds - 1:
+                store_words(arrivals, (Uint32(0), Uint32(0)), scope="gpu")
+
+    @cute.jit
+    def push(self, args, parity, me, threads):
+        """Pushing thread ``me``'s share (every ``threads``-th) of every LSE, then of
+        every row (16 B chunks), into slot ``[parity][rank][row][gh % H]`` of head
+        ``gh``'s owner's mailbox: the owners weight the sources while the rows are
+        in flight."""
         rows, lse, peers, lpeers = args[0], args[1], args[4], args[5]
-        batch, rank, tiles, pushers = args[10], args[11], args[12], args[13]
+        batch, rank = args[10], args[11]
         H, D, cap = self.heads, self.size, self.cap
-        threads = H * tiles * pushers * THREADS
-        me = ((pusher * tiles + tile) * H + head) * THREADS + tid
         for i in range(me, batch * D * H, threads):
             b, gh = i // (D * H), i % (D * H)
             value = lse[b, gh]
@@ -294,32 +424,36 @@ class DcpValue:
                 pack_pair(merged[2 * e], merged[2 * e + 1], policy=None)
                 for e in range(4)
             )
-            store_words(latent.iterator + r * (LATENT + 32) + 8 * chunk, pairs, shared=True)  # fmt: skip
+            if cutlass.const_expr(self.projected):
+                store_words(latent.iterator + r * (LATENT + 32) + 8 * chunk, pairs, shared=True)  # fmt: skip
+            elif t0 + r < batch:
+                store_words(at(output, t0 + r, head, 8 * chunk), pairs)
         cute.arch.sync_threads()
-        parts = zeros((2, 4), Float32)  # two accumulation chains
-        for c in cutlass.range_constexpr(16):
-            x, y = (
-                load_words(
-                    latent.iterator + r * (LATENT + 32) + 32 * c + 8 * quarter,
-                    count=4,
-                    shared=True,
+        if cutlass.const_expr(self.projected):
+            parts = zeros((2, 4), Float32)  # two accumulation chains
+            for c in cutlass.range_constexpr(16):
+                x, y = (
+                    load_words(
+                        latent.iterator + r * (LATENT + 32) + 32 * c + 8 * quarter,
+                        count=4,
+                        shared=True,
+                    )
+                    for r in (group, group + 8)
                 )
-                for r in (group, group + 8)
-            )
-            for s in cutlass.range_constexpr(2):
-                a = (x[2 * s], y[2 * s], x[2 * s + 1], y[2 * s + 1])
-                b = (wb[c][2 * s], wb[c][2 * s + 1])
-                mma_into(parts[s, None], a, b, bf16=True)
-        acc = [parts[0, k] + parts[1, k] for k in range(4)]
-        for r in cutlass.range_constexpr(2):
-            row = t0 + group + 8 * r
-            if row < batch:
-                lo, hi = (Float32(BFloat16(acc[2 * r + e])) for e in range(2))
-                if cutlass.const_expr(self.gated):
-                    lo = lo * triton_sigmoid(gates[r][0])
-                    hi = hi * triton_sigmoid(gates[r][1])
-                store_words(at(output, row, col), (bf16x2(lo, hi),))
-        cute.arch.sync_threads()  # the next tile rewrites the latent and weights
+                for s in cutlass.range_constexpr(2):
+                    a = (x[2 * s], y[2 * s], x[2 * s + 1], y[2 * s + 1])
+                    b = (wb[c][2 * s], wb[c][2 * s + 1])
+                    mma_into(parts[s, None], a, b, bf16=True)
+            acc = [parts[0, k] + parts[1, k] for k in range(4)]
+            for r in cutlass.range_constexpr(2):
+                row = t0 + group + 8 * r
+                if row < batch:
+                    lo, hi = (Float32(BFloat16(acc[2 * r + e])) for e in range(2))
+                    if cutlass.const_expr(self.gated):
+                        lo = lo * triton_sigmoid(gates[r][0])
+                        hi = hi * triton_sigmoid(gates[r][1])
+                    store_words(at(output, row, col), (bf16x2(lo, hi),))
+            cute.arch.sync_threads()  # the next tile rewrites the latent and weights
 
     @cute.jit
     def add_source(self, source, words, weight, merged, deadline):
@@ -345,9 +479,10 @@ class DcpValue:
 class DcpValueMailbox:
     """A KVP group's DcpValue state: two parities of BF16 partial rows ``[2, D, cap,
     H, 512]`` and FP32 LSEs ``[2, D, cap, H]`` in symmetric memory, sentinel-armed,
-    their peers' addresses, the call count and the bound of every in-kernel wait
-    (``timeout_ns``). Creation is collective over ``group`` (eagerly, outside
-    graph capture)."""
+    the LSEs followed by every peer's credit (the last use it merged) and this
+    rank's merging CTAs' arrivals at even and odd rounds, their peers' addresses,
+    the use count and the bound of every in-kernel wait (``timeout_ns``). Creation
+    is collective over ``group`` (eagerly, outside graph capture)."""
 
     def __init__(self, group: dist.ProcessGroup, device: torch.device, *, heads: int, cap: int, timeout_ns: int) -> None:  # fmt: skip
         self.size, self.rank = dist.get_world_size(group), dist.get_rank(group)
@@ -356,23 +491,37 @@ class DcpValueMailbox:
         shape = (2, self.size, cap, heads)
         with torch.cuda.device(device):
             self.partial = symm_mem.empty((*shape, LATENT), dtype=torch.bfloat16, device=device)  # fmt: skip
-            self.lse = symm_mem.empty(shape, dtype=torch.float32, device=device)
-            handles = [symm_mem.rendezvous(t, group=group) for t in (self.partial, self.lse)]  # fmt: skip
+            words = math.prod(shape)
+            # Past the LSEs: D credits (u64) and two round arrival counters (u32).
+            lse = symm_mem.empty(words + 2 * self.size + 2, dtype=torch.float32, device=device)  # fmt: skip
+            self.lse = lse[:words].view(shape)
+            handles = [symm_mem.rendezvous(t, group=group) for t in (self.partial, lse)]  # fmt: skip
             i64 = dict(dtype=torch.int64, device=device)
             self.peers = torch.tensor(list(handles[0].buffer_ptrs), **i64)
             self.lse_peers = torch.tensor(list(handles[1].buffer_ptrs), **i64)
             self.handles = handles
             self.partial.view(torch.int32).fill_(PAIR_SENT - (1 << 32))
             self.lse.view(torch.int32).fill_(-1)
+            lse[words:].zero_()
             # The call count, then the CTA ticket in the low half of word 1.
             self.ctrl = torch.zeros(2, dtype=torch.int64, device=device)
             self.sms = torch.cuda.get_device_properties(device).multi_processor_count
+            self.arch = architecture(device)
             torch.cuda.synchronize(device)
         # Every rank's mailbox is armed before any peer stores into it.
         dist.barrier(group=group)
 
     def grid(self, batch: int) -> tuple[int, int]:
-        """(merge tiles, pushers) of a ``batch``-row call: at most one CTA per SM."""
+        """(merge tiles, pushers) of a ``batch``-row call: at most one CTA per SM.
+        Past one round, merging CTAs take half the SMs and pushers the rest."""
+        if batch > self.cap:
+            tiles = min(-(-self.cap // ROWS), max(1, self.sms // 2 // self.heads))
+            pushers = self.sms // (self.heads * tiles)
+            if pushers < 2:
+                raise ValueError(
+                    f"A {batch}-row merge needs a push plane: {self.heads} heads on {self.sms} SMs"
+                )
+            return tiles, pushers
         tiles = min(-(-batch // ROWS), max(1, self.sms // self.heads))
         merge = self.heads * tiles
         chunks = batch * self.size * self.heads * CHUNKS
@@ -381,7 +530,9 @@ class DcpValueMailbox:
 
 
 @cache
-def compile_dcp_value(heads: int, size: int, cap: int, gated: bool, arch: str):
+def compile_dcp_value(
+    heads: int, size: int, cap: int, gated: bool, projected: bool, arch: str
+):
     """DcpValue over runtime row counts and row strides."""
 
     def rows(rank, align):
@@ -394,19 +545,25 @@ def compile_dcp_value(heads: int, size: int, cap: int, gated: bool, arch: str):
         shape = (cute.sym_int(), cute.sym_int())
         return fake(shape, (cute.sym_int(), 1), torch.float32, 4)
 
-    w_uv = fake((heads, LATENT, VALUE), (LATENT * VALUE, 1, LATENT))
     box = fake((2, size, cap, heads, LATENT))
     lbox = fake((2, size, cap, heads), None, torch.float32, 4)
     peers = fake((size,), None, torch.int64, 8)
-    args = (rows(3, 16), lses(), box, lbox, peers, peers, w_uv, rows(2, 4), rows(2, 4))
+    # Unprojected, the latent output also fills the W_UV and gate slots.
+    outputs = (rows(3, 16),) * 3
+    if projected:
+        w_uv = fake((heads, LATENT, VALUE), (LATENT * VALUE, 1, LATENT))
+        outputs = (w_uv, rows(2, 4), rows(2, 4))
+    args = (rows(3, 16), lses(), box, lbox, peers, peers, *outputs)
     args += (Int64(0), Int32(0), Int32(0), Int32(1), Int32(1), Int64(0))
-    args += (make_fake_stream(),)
+    args += (make_fake_stream(use_tvm_ffi_env_stream=True),)
     return cute.compile(
-        DcpValue(heads, size, cap, gated), *args, options=f"--gpu-arch={arch}"
+        DcpValue(heads, size, cap, gated, projected),
+        *args,
+        options=f"--gpu-arch={arch} --enable-tvm-ffi",
     )
 
 
-def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
+def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output):
     """Merge every rank's ``rows`` / ``lse`` partials of this rank's heads and
     project them: ``output = bf16(merge @ w_uv)``, times ``sigmoid(gate)`` when given.
 
@@ -415,7 +572,7 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
     stride, ``w_uv`` ``[H, 512, 128]`` with the latent axis contiguous, ``gate``
     ``[batch, H * 128]`` (or None) and ``output`` ``[batch, H * 128]`` BF16 with unit
     inner stride and 4-byte aligned rows. ``batch`` is at most the mailbox capacity.
-    Every rank of the group makes the same calls."""
+    Runs on the current stream. Every rank of the group makes the same calls."""
     batch = rows.shape[0]
     tiles, pushers = mailbox.grid(batch)
     code = compile_dcp_value(
@@ -423,24 +580,61 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output, stream):
         mailbox.size,
         mailbox.cap,
         gate is not None,
-        architecture(rows.device),
+        True,
+        mailbox.arch,
     )
     # An ungated launch passes the output for the gate, which it never reads.
     code(
-        dynamic_view(rows),
-        dynamic_view(lse, 4),
-        to_cute(mailbox.partial),
-        to_cute(mailbox.lse, 4),
-        to_cute(mailbox.peers, 8),
-        to_cute(mailbox.lse_peers, 8),
-        to_cute(w_uv),
-        dynamic_view(output if gate is None else gate, 4),
-        dynamic_view(output, 4),
-        Int64(mailbox.ctrl.data_ptr()),
-        Int32(batch),
-        Int32(mailbox.rank),
-        Int32(tiles),
-        Int32(pushers),
-        Int64(mailbox.timeout_ns),
-        stream,
+        rows,
+        lse,
+        mailbox.partial,
+        mailbox.lse,
+        mailbox.peers,
+        mailbox.lse_peers,
+        w_uv,
+        output if gate is None else gate,
+        output,
+        mailbox.ctrl.data_ptr(),
+        batch,
+        mailbox.rank,
+        tiles,
+        pushers,
+        mailbox.timeout_ns,
+    )
+
+
+def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output):
+    """Merge every rank's ``rows`` / ``lse`` partials of this rank's heads into
+    ``output``, the BF16 latent ``[batch, H, 512]`` with unit inner stride and
+    16-byte aligned rows; ``rows`` and ``lse`` are as :func:`dcp_value` takes them,
+    but ``batch`` is any row count: one launch merges them in rounds of the mailbox
+    capacity, each a use of the mailbox, and offsets rows past them in 64 bits.
+    Runs on the current stream. Every rank of the group makes the same calls;
+    merges and :func:`dcp_value` calls share the mailbox and its use count."""
+    batch = rows.shape[0]
+    tiles, pushers = mailbox.grid(batch)
+    code = compile_dcp_value(
+        mailbox.heads,
+        mailbox.size,
+        mailbox.cap,
+        False,
+        False,
+        mailbox.arch,
+    )
+    code(
+        rows,
+        lse,
+        mailbox.partial,
+        mailbox.lse,
+        mailbox.peers,
+        mailbox.lse_peers,
+        output,
+        output,
+        output,
+        mailbox.ctrl.data_ptr(),
+        batch,
+        mailbox.rank,
+        tiles,
+        pushers,
+        mailbox.timeout_ns,
     )

@@ -35,6 +35,7 @@
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/prefix_hasher.h"
+#include "cache/tier/peer_host_landings.h"
 #include "cache/tier/storage_manager.h"
 
 namespace tokenspeed::test {
@@ -134,6 +135,33 @@ public:
 
 bool Has(std::span<const CacheKey> keys, const CacheKey& key) {
     return std::ranges::find(keys, key) != keys.end();
+}
+
+TEST(PeerYieldHintTest, ReturnsTheAbsoluteEndOnlyWhileTheSuccessfulLandingIsHeld) {
+    QueryCache cache(4, FullAndStates(4, 4, 0), 32);
+    QueryPrompt prompt(20, 4);
+    PeerConfig config{};
+    config.max_host_landing_bytes = 16;
+    config.host_block_bytes = {1};
+    config.host_rank_count = 1;
+    PeerHostLandings landings(cache.coordinator, config);
+    const auto base = prompt.Prefix(4, false);
+    cache.Warm(cache.coordinator.Storage().SharedPrefixKeys(base, 32).keys);
+    const auto prefix = prompt.Prefix(16, false);
+    auto failed = landings.Start(prefix, "failed", {}, "holder", 4);
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(landings.PublishedPrefixTokens(failed->lease), 0);
+    EXPECT_EQ(landings.Finish("failed", 4), 0);
+    EXPECT_EQ(landings.PublishedPrefixTokens(failed->lease), 0);
+
+    auto ready = landings.Start(prefix, "ready", {}, "holder", 4);
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(landings.Finish("ready", 16), 12);
+    EXPECT_EQ(landings.PublishedPrefixTokens(ready->lease), 16);
+    PeerHostLandings other(cache.coordinator, config);
+    EXPECT_EQ(other.PublishedPrefixTokens(ready->lease), 0);
+    ready->lease.reset();
+    EXPECT_EQ(landings.PublishedPrefixTokens(ready->lease), 0);
 }
 
 class StorageQueryHighestTest : public ::testing::TestWithParam<std::size_t> {};

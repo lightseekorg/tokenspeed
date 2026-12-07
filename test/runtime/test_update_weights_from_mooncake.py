@@ -116,7 +116,7 @@ def test_device_dispatches_the_model_list_by_draft_policy(
     draft_policy, with_draft, expected, snapshot
 ):
     executor = _executor(draft_policy=draft_policy, with_draft=with_draft)
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     req = _mooncake_req(3)
     req.snapshot = snapshot
 
@@ -134,7 +134,7 @@ def test_device_dispatches_the_model_list_by_draft_policy(
 def test_device_does_not_notify_the_drafter_on_failure():
     executor = _executor(draft_policy="retain", with_draft=True)
     executor.model_runner.update_weights_from_mooncake.return_value = (False, "no")
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
 
     assert handle.update_weights(_mooncake_req(3)) == (False, "no")
     executor.drafter.on_target_weights_updated.assert_not_called()
@@ -143,7 +143,7 @@ def test_device_does_not_notify_the_drafter_on_failure():
 def test_device_still_notifies_after_a_distributed_update():
     executor = _executor(draft_policy="retain", with_draft=True)
     executor.model_runner.update_weights_from_distributed.return_value = (True, "ok")
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     req = UpdateWeightsFromDistributedReqInput(
         names=[], dtype_names=[], shapes=[], flush_cache=True, weight_version=None
     )
@@ -341,8 +341,9 @@ def test_runner_uses_the_global_rank_as_reader_rank_and_wraps_a_session(
     if backend == "npu":
         monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
 
-    class _Model:
+    class _Model(torch.nn.Module):
         def __init__(self):
+            super().__init__()
             self.calls: list = []
 
         def load_weights(self, weights):
@@ -536,7 +537,15 @@ def _discard_device(monkeypatch, *, backend):
         monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
     executor = _executor(draft_policy="retain", with_draft=False)
     executor.model_runner = runner
-    return DeviceHandle(executor, weight_memory=state), state, model
+    return (
+        DeviceHandle(
+            executor,
+            weight_memory=state,
+            fence_l2_transfers_before_forward=False,
+        ),
+        state,
+        model,
+    )
 
 
 def _lose_weight_pages(state, model):
@@ -561,7 +570,9 @@ def test_ascend_saver_requires_cache_flush_before_weight_update(policy, request_
     state = WeightMemoryState(policy=policy, models=[model])
     state.mark_kv_released()
     executor = _executor(draft_policy="retain", with_draft=False)
-    handle = AscendMemorySaverDeviceHandle(executor, weight_memory=state)
+    handle = AscendMemorySaverDeviceHandle(
+        executor, weight_memory=state, fence_l2_transfers_before_forward=False
+    )
     fields = {"model_path": "/checkpoint-b"}
     if request_type is UpdateWeightsFromMooncakeReqInput:
         fields = {"version": 2, "weight_version": None}
@@ -796,7 +807,9 @@ def test_ascend_mooncake_stream_reaches_npu_with_shared_draft(
     models = [target, draft] if policy == "refresh" else [target]
     state = WeightMemoryState(policy="discard", models=models)
     state.mark_kv_released()
-    handle = AscendMemorySaverDeviceHandle(executor, weight_memory=state)
+    handle = AscendMemorySaverDeviceHandle(
+        executor, weight_memory=state, fence_l2_transfers_before_forward=False
+    )
     if policy == "refresh":
         ok, reason = handle.check_weight_update(
             UpdateWeightFromDiskReqInput(model_path=".")
@@ -856,7 +869,9 @@ def test_ascend_backup_sdk_accepts_partial_updates_without_a_discard_contract(
     runner.model = model
     executor = _executor(draft_policy="retain", with_draft=False)
     executor.model_runner = runner
-    handle = AscendMemorySaverDeviceHandle(executor, weight_memory=state)
+    handle = AscendMemorySaverDeviceHandle(
+        executor, weight_memory=state, fence_l2_transfers_before_forward=False
+    )
     ok, message = handle.update_weights(_mooncake_req(12))
     assert ok, message
     handle.commit_weight_update(True)
@@ -867,7 +882,10 @@ def test_ascend_backup_sdk_accepts_partial_updates_without_a_discard_contract(
 
 
 def test_device_without_memory_saver_admits_every_weight_load():
-    handle = DeviceHandle(_executor(draft_policy="retain", with_draft=False))
+    handle = DeviceHandle(
+        _executor(draft_policy="retain", with_draft=False),
+        fence_l2_transfers_before_forward=False,
+    )
     assert handle.check_weight_update(_mooncake_req(3)) == (
         True,
         "ready for weight update",
@@ -978,7 +996,7 @@ def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
         model="x",
         device="cuda",
         peer_prefix_port=7100,
-        peer_prefix_landing_tier="device",
+        peer_prefix_landing_tier="host",
     )
     peer_outbox = object() if has_peer_outbox else None
     shared_l2_handle = object()

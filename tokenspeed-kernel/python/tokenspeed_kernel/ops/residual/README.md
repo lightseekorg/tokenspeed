@@ -35,3 +35,29 @@ Token counts are runtime scalars of the kernels.
 Source count, hidden width, query count, and normalization policy are model properties.
 CPU tests cover equations, boundary transitions, and rounding against an FP64 host reference.
 Shared GPU tests compare the kernels with the CPU equations.
+
+## Gated residual prefill
+
+On SM107, the BF16 gated residual prefill kernel fuses a sublayer's injection
+into the four residual branches with the following mixer. The first projection
+keeps branch sums and reciprocal RMS values in FP32. The up projection applies
+the gate and reduces across branches without writing a full normalized
+activation to global memory. A following fused site can consume the FP32 gate
+directly. Other consumers receive ordinary BF16 injection logits.
+
+Select it explicitly with the existing kernel override
+`TOKENSPEED_KERNEL_OVERRIDE_RESIDUAL_GATED_RESIDUAL_PREFILL=cute_dsl_gated_residual_prefill`
+at server startup. On SM107 the kernel supports four branches, ranks 256 and 320, and
+hidden widths of at least 128 in multiples of 64. Eager prefill and mixed
+prefill/decode use fusion from 3,072 local rows. Widths of at least 2,560
+that are divisible by 512 can split K four ways and use fusion from 1,536
+local rows. A prefill graph selects by padded bucket size at capture. Pure
+decode uses the standard mixer.
+
+With tensor parallelism, the MLP mixer consumes the rows returned by the
+attention all-reduce or reduce-scatter. An intervening all-gather or PLE
+keeps injection and the next attention mixer separate. Each rank packs weights
+only for eligible boundaries. Each uses about 4.5 MiB at hidden width 2,048 and
+rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
+The fused reduction changes BF16 rounding and
+can change greedy tokens. Exact-numerics execution retains the standard mixer.

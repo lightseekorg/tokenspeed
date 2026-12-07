@@ -5,8 +5,8 @@ entry points publish declarations before argument parsing. There is no separate
 headless registration stage, no requirement for an empty argument hook, and no
 undo/replay operation between argument parsing and rank startup.
 
-Registration covers names, profiles, argument schemas, factories and capabilities.
-It must not construct models, allocate execution resources or import optional
+Registration covers names, profiles, argument schemas, factories, and capabilities.
+It must not construct models, allocate execution resources, or import optional
 execution implementations merely to publish their declarations. Each consuming
 process resolves the implementations it needs during component construction and
 kernel planning. Existing concrete class/callable registrations remain supported.
@@ -14,10 +14,14 @@ kernel planning. Existing concrete class/callable registrations remain supported
 ## Model declarations
 
 A registered architecture owns both its lightweight profile factory and its
-execution reference. Profile lookup, numerical-policy resolution and composite
+execution reference. Profile lookup, numerical-policy resolution, and composite
 HF-config handling use the factory without loading the model class. The loader
 resolves the class for that same architecture. Architecture ordering and explicit
 replacement of an in-tree model retain their existing meaning.
+
+The following example declares a model without importing its execution module.
+Replace the `my_plugin` module paths, `ExampleForCausalLM` class and architecture
+names, and `model_profile` factory with your plugin's values:
 
 ```python
 from tokenspeed.runtime.plugins.registry import register_model
@@ -44,7 +48,7 @@ Built-in architecture names are indexed in `runtime/models/catalog.py`. Adding a
 model requires its declaration there; model discovery does not scan and import
 every implementation module. The model-registry integration test resolves each
 model's published `EntryClass` through the real loader to check catalog coverage.
-Attention, linear-attention, cache and sampling
+Attention, linear-attention, cache, and sampling
 registrations follow the same declaration/implementation boundary. Their native
 names remain known before optional implementations are imported, so duplicate
 names and permitted overrides do not depend on import order.
@@ -75,18 +79,18 @@ to the same registry-owned instance as execution, preserving shared state.
 Concurrent resolution of one kernel entry constructs one implementation. Imports
 and constructors run outside the registry condition lock; waiters observe either
 the completed entry or an error. Circular resolution fails explicitly. A result
-from a replaced declaration cannot overwrite its replacement. Registry snapshots,
-restore, unregister and implementation replacement invalidate the corresponding
-resolved state and selection caches. Selection repeats admission if registrations
-change during ranking or construction, so a plan retains the capabilities and
-callable from the same registry revision. Reloading an implementation keeps
-registrations made by explicit plugin activation. Re-executing a module removes
+from a replaced declaration cannot overwrite its replacement. Restoring registry
+snapshots, unregistering declarations, and replacing implementations invalidate
+the corresponding resolved state and selection caches. Selection repeats admission
+if registrations change during ranking or construction, so a plan retains the
+capabilities and callable from the same registry revision. Reloading an implementation
+keeps registrations made by explicit plugin activation. Re-executing a module removes
 any declarations its module body no longer makes.
 
 ## Kernel capabilities
 
 A kernel declaration retains `KernelSpec`'s identity, format signatures, platform
-requirements, features, traits, solution and priority. The existing selection
+requirements, features, traits, solution, and priority. The existing selection
 logic continues to choose the implementation, including initialization-time
 `KernelPlan` admission for batch invariance. Moving registration does not change
 arithmetic or establish a new numerical qualification.
@@ -149,8 +153,8 @@ that declarations are available; it does not certify that every optional device
 provider is installed.
 
 An implementation that is actually selected must resolve successfully. Its import,
-ABI or constructor error remains a startup/initialization failure. Do not retry an
-unqualified numerical implementation to conceal that failure.
+ABI, or constructor error remains a startup or initialization failure. Do not retry
+an unqualified numerical implementation to conceal that failure.
 
-Typed launch options and immutable per-launch ownership are described in
-[plugin server arguments](plugin-server-args.md).
+For more information about typed launch options and immutable per-launch ownership,
+see [plugin server arguments](plugin-server-args.md).
