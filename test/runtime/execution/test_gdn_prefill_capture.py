@@ -160,6 +160,7 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
     from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
 
     owner = object.__new__(PrefillGraph)
+    owner.memory_saver_adapter = backend.cache_pool.arena.memory_saver_adapter
     owner._narrowing = None
     owner.config = SimpleNamespace(
         global_rank=1,

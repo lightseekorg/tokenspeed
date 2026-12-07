@@ -661,6 +661,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
     cases.append(([1] * batch_size, [0] * batch_size))
     # Exercise the real outer startup loop and shared-pool ownership.
     owner = object.__new__(PrefillGraph)
+    owner.memory_saver_adapter = backend.cache_pool.arena.memory_saver_adapter
     # KDA has no CED narrowing; the split encoder/decoder capture stays off.
     owner._narrowing = None
     owner.config = SimpleNamespace(

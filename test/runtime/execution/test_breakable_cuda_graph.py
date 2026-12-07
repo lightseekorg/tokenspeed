@@ -1284,7 +1284,10 @@ class TestPoolReuseAcrossCaptures:
             torch.testing.assert_close(outbuf[:n], eager(xbuf[:n]))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
 @pytest.mark.parametrize(
     "case", ["breakable", "eagle", "split_eagle", "dflash", "narrowing", "capacity"]
 )
