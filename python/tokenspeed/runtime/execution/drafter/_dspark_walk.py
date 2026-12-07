@@ -41,6 +41,9 @@ _BLOCK_V = 64
 # programs, each reading the tile's 64 embedding rows (48 rows, five rank-512
 # rounds on MI455X: 64.4 -> 38.5 us). Each logit's K steps are unchanged.
 _WIDE_ROWS_BLOCK_V = 128
+# On CDNA5 16-row tiles (a few requests) run unpipelined at two waves per SIMD
+# (one request, seven rounds: 36.4 -> 31.6 us); launch settings only.
+_FEW_ROWS_LAUNCH = {"num_stages": 1, "waves_per_eu": 2}
 _BLOCK_K = 128
 # On CDNA5 each dot step takes 256 latent columns: K3's rank-256 bias is one
 # step, whose loads all issue at once, 0.6-0.8 us a round faster on MI455X
@@ -176,9 +179,12 @@ def dspark_walk_round(
     row_tile = min(64, max(16, triton.next_power_of_2(rows)))
     block_v = _BLOCK_V
     block_k = min(_BLOCK_K, rank)
+    launch = {}
     if current_platform().is_cdna5:
         if row_tile == 64:
             block_v = _WIDE_ROWS_BLOCK_V
+        elif row_tile == 16:
+            launch = _FEW_ROWS_LAUNCH
         if rank % _CDNA5_BLOCK_K == 0:
             block_k = _CDNA5_BLOCK_K
     _dspark_walk_round_kernel[
@@ -211,6 +217,7 @@ def dspark_walk_round(
         FINISH=False,
         CLEAR_SLOTS=0 if clear is None else int(clear.shape[0]),
         num_warps=4,
+        **launch,
     )
 
 
