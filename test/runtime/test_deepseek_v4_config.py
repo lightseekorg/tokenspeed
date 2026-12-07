@@ -314,6 +314,7 @@ class TestDeepseekV4Config:
 
         moe = SimpleNamespace(
             use_mega_moe=False,
+            use_gluon_petit=False,
             eplb_routing=None,
             static_dispatch=None,
             mapping=SimpleNamespace(attn=SimpleNamespace(has_dp=False)),
