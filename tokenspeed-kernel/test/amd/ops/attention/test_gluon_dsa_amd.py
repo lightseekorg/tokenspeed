@@ -1829,6 +1829,8 @@ def test_dsa_decode_topk_sorted_reuses_its_kernels_across_batches() -> None:
         run(3, 98304, 70001)
         run(9, 24576, 9000)
         run(16, 16384, 16000)
+
+
 def _split_topk_inputs(
     rows: int,
     cols: int,
@@ -1989,8 +1991,6 @@ def test_dsa_decode_topk_split_rows_rearm_across_calls_and_graph_replays() -> No
             graph.replay()
         torch.cuda.synchronize()
         _check_split_topk(replayed, 4)
-
-
 
 
 @pytest.mark.parametrize(("rows", "cols"), ((1, 8192), (4, 16384), (32, 16384)))
@@ -3530,7 +3530,15 @@ def test_gfx1250_dsa_decode_projected_value_split_routes_match_decode_then_proje
     _check_projected_value(8, gated=True, k_major=k_major)
 
 
-def _check_projected_value(tokens: int, *, gated: bool, k_major: bool = True) -> None:
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250's projected DSA decode routes")
+@pytest.mark.parametrize("tokens", (1, 8))
+def test_gfx1250_dsa_decode_projected_value_fills_fp8_groups(tokens: int) -> None:
+    _check_projected_value(tokens, gated=True, fp8=True)
+
+
+def _check_projected_value(
+    tokens: int, *, gated: bool, k_major: bool = True, fp8: bool = False
+) -> None:
     device = "cuda"
     num_heads = 12
     num_slots = 4096
@@ -3609,11 +3617,29 @@ def _check_projected_value(tokens: int, *, gated: bool, k_major: bool = True) ->
     else:
         expected = mla_project_value(latent, value_weight, gate=gate)
     out = torch.full_like(expected, float("nan"))
+    fp8_kwargs = {}
+    if fp8:
+        fp8_kwargs = {
+            "fp8_out": torch.empty_like(out, dtype=torch.float8_e4m3fn),
+            "fp8_scales_out": torch.empty(
+                tokens, out.shape[1] // 128, device=device, dtype=torch.float32
+            ),
+        }
     dsa_decode_projected_value(
-        value_weight=value_weight, gate=gate, out=out, **common_kwargs
+        value_weight=value_weight, gate=gate, out=out, **fp8_kwargs, **common_kwargs
     )
 
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    if fp8:
+        from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+
+        codes = torch.empty_like(fp8_kwargs["fp8_out"])
+        scales = torch.empty_like(fp8_kwargs["fp8_scales_out"])
+        fp8_group_quantize_into(expected, codes, scales)
+        assert torch.equal(
+            fp8_kwargs["fp8_out"].view(torch.uint8), codes.view(torch.uint8)
+        )
+        assert torch.equal(fp8_kwargs["fp8_scales_out"], scales)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="the projected DSA decode is gfx950's")

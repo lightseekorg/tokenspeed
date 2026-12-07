@@ -1100,10 +1100,26 @@ if current_platform().is_amd:
             ),
         },
     )
-    def gluon_dsa_decode_projected_value_gfx1250(**kwargs):
+    def gluon_dsa_decode_projected_value_gfx1250(
+        *,
+        fp8_out: torch.Tensor | None = None,
+        fp8_scales_out: torch.Tensor | None = None,
+        **kwargs,
+    ):
         """``gluon_dsa_decode_gfx1250``'s dense core, its split reduction
-        projecting the merged latents onto the gated values."""
-        return _dsa_decode_projected_value_gfx1250_impl(**kwargs)
+        projecting the merged latents onto the gated values. Given FP8
+        outputs, the token-group quantizer fills them from ``out`` after it."""
+        if fp8_out is None and fp8_scales_out is None:
+            return _dsa_decode_projected_value_gfx1250_impl(**kwargs)
+        from tokenspeed_kernel.ops.communication.iris import (
+            check_fp8_group_outputs,
+            fp8_group_quantize_into,
+        )
+
+        check_fp8_group_outputs(*kwargs["out"].shape, fp8_out, fp8_scales_out)
+        out = _dsa_decode_projected_value_gfx1250_impl(**kwargs)
+        fp8_group_quantize_into(out, fp8_out, fp8_scales_out)
+        return out
 
     @register_kernel(
         "attention",
