@@ -266,6 +266,7 @@ def _issue_w_loads(
     load_idx,
     pred,
     ksteps=None,
+    cache_modifier: gl.constexpr = "",
 ):
     buf = load_idx % cfg.NUM_BUFFERS
     # With ksteps, load_idx walks the K steps of consecutive N tiles.
@@ -309,13 +310,24 @@ def _issue_w_loads(
                     w_scale_buffer.index(buf),
                     W_SCALE_HINT,
                 ),
-            ]
+            ],
+            cache_modifier=cache_modifier,
         )
     else:
-        gl.amd.cdna5.tdm.async_load(w_desc, w_offsets, w_buffer.index(buf), pred=pred)
+        gl.amd.cdna5.tdm.async_load(
+            w_desc,
+            w_offsets,
+            w_buffer.index(buf),
+            pred=pred,
+            cache_modifier=cache_modifier,
+        )
         if cfg.WITH_W_MX_SCALE:
             gl.amd.cdna5.tdm.async_load(
-                w_scale_desc, w_scale_offsets, w_scale_buffer.index(buf), pred=pred
+                w_scale_desc,
+                w_scale_offsets,
+                w_scale_buffer.index(buf),
+                pred=pred,
+                cache_modifier=cache_modifier,
             )
 
 
@@ -370,7 +382,7 @@ def _issue_x_loads(
 
 
 @gluon.jit
-def _decode_pipeline(pgm: MoEPipelinedProgram, K):
+def _decode_pipeline(pgm: MoEPipelinedProgram, K, W_CACHE_MODIFIER: gl.constexpr = ""):
     """Run the K loop after the prologue issued every weight load first.
 
     The prologue issues W(0..NB-2) and then X(0..NB-2); each loop iteration
@@ -412,6 +424,7 @@ def _decode_pipeline(pgm: MoEPipelinedProgram, K):
                 pgm.w_scale_buffer,
                 i + NB - 1,
                 pred,
+                cache_modifier=W_CACHE_MODIFIER,
             )
             gl.amd.cdna5.tdm.async_wait((NB - 2 - i) * NX + (i + 1) * LOADS)
             x, w, scale_x, scale_w = pgm.issue_local_loads(i)
@@ -437,6 +450,7 @@ def _decode_pipeline(pgm: MoEPipelinedProgram, K):
             pgm.w_scale_buffer,
             i + NB - 1,
             pred,
+            cache_modifier=W_CACHE_MODIFIER,
         )
         gl.amd.cdna5.tdm.async_wait((NB - 1) * LOADS)
         x, w, scale_x, scale_w = pgm.issue_local_loads(i)
@@ -611,6 +625,7 @@ def _matmul_decode(
     PARTIAL_TDM: gl.constexpr = False,
     N_TILES: gl.constexpr = 1,
     W_KPLANE_ROWS: gl.constexpr = 0,
+    W_CACHE_MODIFIER: gl.constexpr = "",
 ):
     # Decode is a small-M, M-ragged MoE GEMM with a fixed baseline schedule.
     gl.static_assert(
@@ -735,9 +750,19 @@ def _matmul_decode(
                 i,
                 (i < num_loads).to(gl.int32),
                 ksteps,
+                cache_modifier=W_CACHE_MODIFIER,
             )
         else:
-            _issue_w_loads(cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, i, 1)
+            _issue_w_loads(
+                cfg,
+                w_desc,
+                w_scale_desc,
+                w_buffer,
+                w_scale_buffer,
+                i,
+                1,
+                cache_modifier=W_CACHE_MODIFIER,
+            )
 
     start_m = gl.load(XSliceOffs + expt_id).to(address_index_type)
     eM = gl.multiple_of(gl.load(XSliceSizes + expt_id), X_SLICE_SIZES_DIVISIBILITY)
@@ -852,6 +877,7 @@ def _matmul_decode(
                     i + NB - 1,
                     pred,
                     ksteps,
+                    cache_modifier=W_CACHE_MODIFIER,
                 )
                 gl.amd.cdna5.tdm.async_wait((NB - 2 - i) * NX + (i + 1) * LOADS)
                 x, w, scale_x, scale_w = pgm.issue_local_loads(i)
@@ -910,6 +936,7 @@ def _matmul_decode(
                 i + NB - 1,
                 pred,
                 ksteps,
+                cache_modifier=W_CACHE_MODIFIER,
             )
             gl.amd.cdna5.tdm.async_wait((NB - 1) * LOADS)
             x, w, scale_x, scale_w = pgm.issue_local_loads(i)
@@ -946,7 +973,7 @@ def _matmul_decode(
                     (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout
                 )
         return
-    acc = _decode_pipeline(pgm, K)
+    acc = _decode_pipeline(pgm, K, W_CACHE_MODIFIER)
     Y_ptr = Y
     if XGlobalScale is not None and not cfg.WITH_X_MX_SCALE:
         acc *= gl.load(XGlobalScale).to(gl.float32)
@@ -1088,6 +1115,7 @@ def _matmul_decode_routes(
     W_KPLANE_ROWS: gl.constexpr,
     INDEX_TYPE: gl.constexpr,
     NUM_WARPS: gl.constexpr = 4,
+    W_CACHE_MODIFIER: gl.constexpr = "",
 ):
     """``_matmul_decode`` for the down GEMM of up to 16 tokens, taking each
     expert's rows from the top-k ids instead of a routing launch.
@@ -1167,9 +1195,19 @@ def _matmul_decode_routes(
                 i,
                 (i < num_loads).to(gl.int32),
                 ksteps,
+                cache_modifier=W_CACHE_MODIFIER,
             )
         else:
-            _issue_w_loads(cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, i, 1)
+            _issue_w_loads(
+                cfg,
+                w_desc,
+                w_scale_desc,
+                w_buffer,
+                w_scale_buffer,
+                i,
+                1,
+                cache_modifier=W_CACHE_MODIFIER,
+            )
 
     # Row t of the tile is token t, read from its first route to the expert;
     # tokens that did not select it read one row past X (zeros).
@@ -1260,6 +1298,7 @@ def _matmul_decode_routes(
                     i + NB - 1,
                     pred,
                     ksteps,
+                    cache_modifier=W_CACHE_MODIFIER,
                 )
                 gl.amd.cdna5.tdm.async_wait((NB - 2 - i) * 1 + (i + 1) * LOADS)
                 x, w, scale_x, scale_w = pgm.issue_local_loads(i)
@@ -1306,6 +1345,7 @@ def _matmul_decode_routes(
                 i + NB - 1,
                 pred,
                 ksteps,
+                cache_modifier=W_CACHE_MODIFIER,
             )
             gl.amd.cdna5.tdm.async_wait((NB - 1) * LOADS)
             x, w, scale_x, scale_w = pgm.issue_local_loads(i)
@@ -1330,7 +1370,7 @@ def _matmul_decode_routes(
                     TOPK,
                 )
         return
-    acc = _decode_pipeline(pgm, K)
+    acc = _decode_pipeline(pgm, K, W_CACHE_MODIFIER)
     if XGlobalScale is not None:
         acc *= gl.load(XGlobalScale).to(gl.float32)
     BLOCKED_LAYOUT_BIAS: gl.constexpr = get_blocked_layout(

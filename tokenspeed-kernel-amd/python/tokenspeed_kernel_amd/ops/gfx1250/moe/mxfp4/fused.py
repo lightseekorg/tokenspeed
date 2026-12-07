@@ -1641,7 +1641,16 @@ def matmul(
         PINGPONG=pingpong,
         NUM_WARPS=num_warps,
         PARTIAL_TDM=partial_tdm,
-        **({"N_TILES": n_tiles} if decode else {}),
+        **(
+            {
+                "N_TILES": n_tiles,
+                "W_CACHE_MODIFIER": _decode_w_cache_modifier(
+                    int(b_torch.shape[0]) if b_torch.ndim == 3 else 1, K, N, M
+                ),
+            }
+            if decode
+            else {}
+        ),
         W_KPLANE_ROWS=kplane_rows,
         num_warps=num_warps,
     )
@@ -3266,6 +3275,21 @@ _DECODE_DOWN_N_TILES: dict[
     ),
 }
 
+# Decode GEMMs, as (experts, K, N) of their weights, that stream the weights
+# with non-temporal (".cs") loads from the given number of rows (routes) on:
+# each expert's weights are read once, and caching them evicts the activation
+# rows that every program rereads. Kimi K3 TP8 gate/up and down, measured on
+# the whole layer; below 7 tokens the down measured no faster streamed.
+_DECODE_STREAMED_WEIGHTS: dict[tuple[int, int, int], int] = {
+    (896, 3584, 768): 1,
+    (896, 384, 3584): 7 * 16,
+}
+
+
+def _decode_w_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str:
+    min_rows = _DECODE_STREAMED_WEIGHTS.get((num_experts, k, n))
+    return ".cs" if min_rows is not None and rows >= min_rows else ""
+
 
 def _decode_down_n_tiles(
     rows: int,
@@ -3348,6 +3372,7 @@ def _launch_decode_routes_down(
         W_KPLANE_ROWS=kplane_rows,
         INDEX_TYPE=gl.int16 if rows <= _UINT16_MAX else gl.int32,
         NUM_WARPS=tiles["num_warps"],
+        W_CACHE_MODIFIER=_decode_w_cache_modifier(int(w.shape[0]), k, n, rows),
         num_warps=tiles["num_warps"],
     )
     return y
