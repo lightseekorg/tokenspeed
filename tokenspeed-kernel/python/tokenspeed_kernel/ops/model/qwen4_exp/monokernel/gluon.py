@@ -189,15 +189,24 @@ if _qwen4_exp_layer is not None:
             ),
             **t,
         )
-        plan = _qwen4_exp_layer.qsa_plan(
+        experts = _qwen4_exp_layer.experts_format(weights)
+        final = final_mixer is not None
+        plan = _qwen4_exp_layer.qsa_plan(dims, final, max_rows, 1, experts, False)
+        # A prefix launch's rows hold its own stages' regions only: its
+        # widest launch fits one row of a decode launch's regions.
+        prefix = _qwen4_exp_layer.qsa_plan(
             dims,
-            final_mixer is not None,
-            max_rows,
-            1,
-            _qwen4_exp_layer.experts_format(weights),
-            False,
+            final,
+            _qwen4_exp_layer.PREFIX_MAX_ROWS,
+            _qwen4_exp_layer.PREFIX_MAX_ROWS,
+            experts,
+            True,
         )
-        return weights, plan.scratch_pairs, _qwen4_exp_layer.late_weights(weights)
+        return (
+            weights,
+            max(plan.scratch_pairs, prefix.scratch_pairs),
+            _qwen4_exp_layer.late_weights(weights),
+        )
 
     @register_kernel(
         "monokernel",

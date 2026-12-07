@@ -1680,6 +1680,193 @@ def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
         assert torch.equal(caught_up[name], accepted_steps[name]), name
 
 
+# The first step of several requests: the prefix launch takes up to
+# PREFIX_MAX_ROWS verified rows (4 requests of 4) in two passes of 8 rows,
+# with Q2 in two rounds past 11 rows of Qwen4-35B, and the live rows run as
+# one decode launch. Requests at different lengths and accepted counts; 12
+# rows are a second pass of 4 rows and a second round that is not full.
+# ``padded`` requests follow the live ones, as in a decode graph of a larger
+# batch (3 requests in the graph of 4).
+@pytest.mark.parametrize(
+    ("geo", "accepted", "padded", "experts", "final", "kv_dtype"),
+    _cases(
+        [
+            ((1, 4, 2, 3), 0, "bf16", True, torch.bfloat16),
+            ((3, 1, 4), 0, "bf16", False, torch.bfloat16),
+            ((2, 4, 1), 1, "bf16", True, torch.bfloat16),
+        ],
+        [
+            ((1, 4, 2, 3), 0, "bf16", True, torch.bfloat16),
+            ((4, 3, 1, 2), 0, "mxfp4", False, torch.bfloat16),
+            ((2, 2, 4, 1), 0, "bf16", True, torch.float8_e4m3fn),
+            ((3, 1, 4), 0, "bf16", True, torch.bfloat16),
+            ((2, 4, 1), 1, "bf16", True, torch.bfloat16),
+            ((4, 2), 2, "bf16", True, torch.float8_e4m3fn),
+            ((3,), 1, "bf16", True, torch.bfloat16),
+        ],
+    ),
+)
+def test_qsa_layer_draft_first_step_of_requests_equals_decode_steps(
+    geo, accepted, padded, experts, final, kv_dtype
+):
+    """The MTP draft's first step of several requests: one prefix launch over
+    every request's verified rows (chains of 4), then the requests' live rows
+    as one decode launch. Each request's cache writes are those of its own
+    decode steps (K / V of every row, index and compressed keys of the
+    accepted rows), and each live row's output is its one-row decode step's:
+    bit for bit.
+
+    A padded request is a decode graph's: length 1 and no pages (page 0),
+    so its verified rows lie before its first token. They change nothing
+    outside page 0 (the caches' unowned page), nothing before it, and no
+    live request's result."""
+    hidden, width = geo.hidden, geo.width
+    chain, page, max_pos = 4, 256, 4096
+    live_requests = len(accepted)
+    requests = live_requests + padded
+    rows = requests * chain
+    # Each request's first verified position: block starts, middles and ends.
+    starts = (997, 1502, 64, 2051)[:live_requests]
+    seed = 190 + sum(a << (2 * i) for i, a in enumerate(accepted)) + 1000 * padded
+    g = torch.Generator().manual_seed(seed)
+    dev = "cuda"
+    tensors = _qsa_tensors(g, final, experts, geo)
+    fused = prepare_qwen4_exp_qsa_layer(
+        max_rows=requests, tensors=tensors, dense_tiled=False
+    )
+    scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
+    h = (torch.randn(rows, width, generator=g) * 3).bfloat16().cuda()
+
+    def table(pages: int) -> torch.Tensor:
+        """Each live request's own pages; a padded request has page 0."""
+        owned = (torch.randperm(live_requests * pages, generator=g) + 1).view(
+            live_requests, pages
+        )
+        return (
+            torch.cat([owned, torch.zeros(padded, pages, dtype=owned.dtype)])
+            .int()
+            .cuda()
+        )
+
+    full_table, qsa_table, recent_table = (
+        table(max_pos // page),
+        table(max_pos // 256),
+        table(max_pos // 64),
+    )
+    slots = (live_requests * (max_pos // page) + 1) * page
+    ring_pages = live_requests * (max_pos // 64) + 1
+    # The raw keys and their positions are views past a guard page: a write
+    # before page 0 lands in it.
+    initial = {
+        "k_cache": torch.randn(slots, 2, 256, generator=g).to(kv_dtype).cuda(),
+        "v_cache": torch.randn(slots, 2, 256, generator=g).to(kv_dtype).cuda(),
+        "compressed": (
+            torch.randn(live_requests * (max_pos // 256) + 2, 64, 1, 128, generator=g)
+            * 0.1
+        )
+        .bfloat16()
+        .cuda(),
+        "raw_key": torch.randn(ring_pages + 1, 4, 1, 128, generator=g)
+        .bfloat16()
+        .cuda(),
+        "rope_position": torch.zeros(ring_pages + 1, 3, dtype=torch.int64, device=dev),
+    }
+    guarded = ("compressed", "raw_key", "rope_position")
+    for r, start in enumerate(starts):
+        ring = int(recent_table[r, start // 64])
+        initial["rope_position"][1 + ring] = (start // 4) * 4
+    cos_sin = _cos_sin(max_pos)
+
+    def launch(state, picked, n, step, limit):
+        """A launch of requests ``picked`` (``(request, first token)``),
+        ``n`` tokens each: a prefix launch with the accepted lengths
+        ``limit``, else decode steps. A padded request's length is 1 and
+        its positions are 0."""
+        ids = torch.tensor([r for r, _ in picked], device=dev)
+        token_rows = torch.tensor(
+            [r * chain + t + i for r, t in picked for i in range(n)], device=dev
+        )
+        L = torch.tensor(
+            [
+                starts[r] + t + i if r < live_requests else 0
+                for r, t in picked
+                for i in range(n)
+            ],
+            device=dev,
+        )
+        prefix = limit is not None
+        count = len(picked) * n
+        h_out = (
+            None
+            if prefix
+            else torch.empty(count, width, dtype=torch.bfloat16, device=dev)
+        )
+        mixed = (
+            torch.empty(count, hidden, dtype=torch.bfloat16, device=dev)
+            if final and not prefix
+            else None
+        )
+        qwen4_exp_qsa_layer_decode(
+            fused,
+            h[token_rows].contiguous(),
+            h_out,
+            chain=n,
+            cos_sin=cos_sin,
+            positions=L[None].expand(3, -1).contiguous(),
+            # Each request's last token's L + 1, and its tables.
+            seq_len=(L.view(-1, n)[:, -1] + 1).int(),
+            full_table=full_table[ids].contiguous(),
+            page_size=page,
+            k_cache=state["k_cache"],
+            v_cache=state["v_cache"],
+            qsa_table=qsa_table[ids].contiguous(),
+            recent_table=recent_table[ids].contiguous(),
+            compressed=state["compressed"][1:],
+            raw_key=state["raw_key"][1:],
+            rope_position=state["rope_position"][1:],
+            staging=None,
+            draft=None,
+            accepted=limit,
+            scratch=scratch,
+            step=torch.full((1,), step, dtype=torch.int32, device=dev),
+            layer_index=0,
+            mixed_out=mixed,
+            advance_step=False,
+        )
+        torch.cuda.synchronize()
+        return h_out, mixed
+
+    caught_up = {k: v.clone() for k, v in initial.items()}
+    # A padded request's published length is 1, as its length before.
+    limit = torch.tensor(
+        [start + a for start, a in zip(starts, accepted)] + [1] * padded,
+        dtype=torch.int32,
+        device=dev,
+    )
+    launch(caught_up, [(r, 0) for r in range(requests)], chain, 5, limit)
+    live = [(r, a - 1) for r, a in enumerate(accepted)]
+    live += [(r, 0) for r in range(live_requests, requests)]
+    out = launch(caught_up, live, 1, 6, None)
+    every_step = {k: v.clone() for k, v in initial.items()}
+    accepted_steps = {k: v.clone() for k, v in initial.items()}
+    for r, a in enumerate(accepted):
+        for t in range(chain):
+            decode = launch(every_step, [(r, t)], 1, 100 + r * chain + t, None)
+            if t == a - 1:
+                assert torch.equal(out[0][r], decode[0][0])
+                if final:
+                    assert torch.equal(out[1][r], decode[1][0])
+            if t < a:
+                launch(accepted_steps, [(r, t)], 1, 200 + r * chain + t, None)
+    # Page 0 (the K / V slots of it, and each guarded field's second page)
+    # is no request's.
+    for name in ("k_cache", "v_cache"):
+        assert _same(caught_up[name][page:], every_step[name][page:]), name
+    for name in guarded:
+        assert torch.equal(caught_up[name][0], initial[name][0]), name
+        assert torch.equal(caught_up[name][2:], accepted_steps[name][2:]), name
+
+
 # First verified positions whose launch has rows after a block's last row:
 # 997 (999 completes; 1000 is the next block's first, on the same ring page),
 # 1502 (two rows after 1503), 2051 (the first row completes, three rows
@@ -1946,4 +2133,124 @@ def test_layer_launches_compile_once_per_plan(geo):
             [((4100, 7), 5), ((63, 8000), 32), ((2051, 1203), 39), ((100, 101), 1)]
         ):
             launch(lengths, layer_index, 10 + step)
+        torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("geo", _cases([()], [()]))
+def test_prefix_plans_serve_their_rows_in_one_decode_row_of_scratch(geo):
+    """A prefix plan exists for every row count up to PREFIX_MAX_ROWS and
+    every chain that divides it (constructing a plan checks its deadlock
+    rule). It runs the stages up to the cache writes and holds their regions
+    only, so its widest launch fits the scratch of a one-row decode launch:
+    the prefix launches add no scratch."""
+    dims = geo.qsa_dims()
+    decode = layer_kernels.qsa_plan(dims, True, 1, 1, "bf16", False)
+    for rows in range(1, layer_kernels.PREFIX_MAX_ROWS + 1):
+        for chain in range(1, rows + 1):
+            if rows % chain:
+                continue
+            plan = layer_kernels.qsa_plan(dims, True, rows, chain, "bf16", True)
+            assert [stage.name for stage in plan.stages] == ["a1", "a2", "q1", "q2"]
+            assert set(plan.regions) <= set(decode.regions)
+            assert plan.scratch_pairs <= decode.scratch_pairs
+    with pytest.raises(ValueError, match="1 to 16 rows"):
+        layer_kernels._rows(torch.empty(17, geo.width), layer_kernels.PREFIX_MAX_ROWS)
+
+
+@pytest.mark.parametrize("geo", _cases([()], [()]))
+def test_prefix_launches_compile_once_per_plan(geo):
+    """A draft first step's prefix launch compiles once for each plan (rows,
+    chain), also past MAX_ROWS rows: the lengths, the accepted lengths, the
+    positions, the tables and the layer slot are runtime arguments. After
+    warming each class Triton keys an integer argument on (the layer slot:
+    1, divisible by 16, other), launches of other requests compile nothing."""
+    g = torch.Generator().manual_seed(11)
+    dev = "cuda"
+    page, max_pos, chain = 256, 8192, 4
+    fused = prepare_qwen4_exp_qsa_layer(
+        max_rows=1, tensors=_qsa_tensors(g, True, "bf16", geo), dense_tiled=False
+    )
+    scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
+    cos_sin = _cos_sin(max_pos)
+
+    def launch(requests, lengths, accepted, layer_index, step):
+        rows = requests * chain
+        tables = [
+            torch.stack(
+                [torch.randperm(pages) + 1 + r * pages for r in range(requests)]
+            )
+            .int()
+            .to(dev)
+            for pages in (max_pos // page, max_pos // 256, max_pos // 64)
+        ]
+        k_cache = torch.zeros(
+            (requests * (max_pos // page) + 1) * page,
+            2,
+            256,
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        ring_pages = requests * (max_pos // 64) + 1
+        last = torch.tensor(lengths, device=dev)
+        positions = (
+            last[:, None] - chain + 1 + torch.arange(chain, device=dev)[None, :]
+        ).reshape(-1)
+        qwen4_exp_qsa_layer_decode(
+            fused,
+            torch.randn(rows, geo.width, generator=g).bfloat16().to(dev),
+            None,
+            chain=chain,
+            cos_sin=cos_sin,
+            positions=positions[None].expand(3, -1).contiguous(),
+            seq_len=(last + 1).int(),
+            full_table=tables[0],
+            page_size=page,
+            k_cache=k_cache,
+            v_cache=torch.zeros_like(k_cache),
+            qsa_table=tables[1],
+            recent_table=tables[2],
+            compressed=torch.zeros(
+                requests * (max_pos // 256) + 1,
+                64,
+                1,
+                128,
+                dtype=torch.bfloat16,
+                device=dev,
+            ),
+            raw_key=torch.zeros(
+                ring_pages, 4, 1, 128, dtype=torch.bfloat16, device=dev
+            ),
+            rope_position=torch.zeros(ring_pages, 3, dtype=torch.int64, device=dev),
+            staging=None,
+            draft=None,
+            accepted=(last + 1 - chain + torch.tensor(accepted, device=dev)).int(),
+            scratch=scratch,
+            step=torch.full((1,), step, dtype=torch.int32, device=dev),
+            layer_index=layer_index,
+            mixed_out=None,
+            advance_step=False,
+        )
+
+    # 3 and 4 requests: 12 and 16 rows (a decode graph of 4 requests).
+    step = 1
+    for requests in (3, 4):
+        for layer_index in (1, 16, 3):
+            launch(
+                requests,
+                (999, 37, 2998, 64)[:requests],
+                (1,) * requests,
+                layer_index,
+                step,
+            )
+            step += 1
+    torch.cuda.synchronize()
+    with utils.assert_no_triton_compile(layer_kernels.gluon_qwen4_exp_qsa_layer_gfx950):
+        for requests, lengths, accepted, layer_index in (
+            (4, (4100, 7, 63, 8000), (4, 1, 2, 3), 1),
+            (4, (2051, 1203, 100, 101), (2, 2, 4, 1), 39),
+            (3, (511, 12, 6003), (3, 4, 1), 32),
+            (3, (5, 4099, 300), (1, 2, 4), 1),
+        ):
+            launch(requests, lengths, accepted, layer_index, step)
+            step += 1
         torch.cuda.synchronize()

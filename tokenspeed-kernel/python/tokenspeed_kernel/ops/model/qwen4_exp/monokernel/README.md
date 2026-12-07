@@ -42,6 +42,10 @@ decode metadata (`docs/design/unified_path.md`), so the decode graph
 captures the launch. A speculative verify uses the same op: `chain` is the
 number of tokens per request (`k + 1` for `k` draft tokens), and the state
 operands are the verify buffers that TokenSpeed's backends already own.
+A draft first step's prefix launch (`accepted` operand) is the same op too.
+It runs the layer up to its cache writes only, so its row limit is its own
+and larger than a whole layer's (see the vendor README's "Rows and verify").
+It needs no scratch of its own: `scratch_pairs` covers it.
 
 A model can also have small portable kernels around its layer monokernels
 (`triton.py`). `qwen4_exp_mtp_fuse_inputs` runs the Qwen4-Exp MTP draft
@@ -121,9 +125,9 @@ A model calls the ops from its runtime seam,
 | Geometries | Every stage and layer test at each served checkpoint's dimensions, and `prepare_*` returning `None` for dimensions that break a stage's precondition. |
 | One stage | Run a slice of the real plan (the vendor README says how). Compare with a torch reference of the regular path's math, with tight tolerances. Do not write separate test plans, because they drift from the real ones. |
 | One layer | The launcher against the regular path's ops, with looser tolerances. |
-| Rows | A launch of `R` rows equals `R` launches of one row, bit for bit. |
+| Rows | A launch of `R` rows equals `R` launches of one row, bit for bit. A prefix launch of its most rows equals its rows' decode steps in what it writes, with padded requests among them. |
 | Verify | A verify of `k + 1` tokens equals `k + 1` decode steps, bit for bit. |
-| Recompiles | `assert_no_triton_compile` across sequence lengths and table widths, after one warmup per row count. |
+| Recompiles | `assert_no_triton_compile` across sequence lengths and table widths, after one warmup per row count; the same for the prefix launches. |
 | The server | GSM8K at concurrency 1 and at the largest row count that the kernels serve, with the model's usual generation length and stop strings. |
 
 GSM8K at concurrency above 1 changes between runs because of the batching

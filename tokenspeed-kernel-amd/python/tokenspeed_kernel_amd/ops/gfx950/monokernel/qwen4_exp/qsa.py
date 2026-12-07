@@ -169,14 +169,20 @@ def merge_rows(dims: _dims.QsaDims, rows: int) -> int:
     )
 
 
-def regions(dims: _dims.QsaDims) -> tuple[tuple[str, int], ...]:
-    """The mailbox regions of Q1 to Q6."""
+def write_regions(dims: _dims.QsaDims) -> tuple[tuple[str, int], ...]:
+    """The mailbox regions of Q1 and Q2 (:func:`write_stages`)."""
     return (
         ("qp", dims.proj_n // 2),  # BF16 pairs of the projections
         ("qn", dims.heads * int(HEAD) // 2),  # normed, rotated q (BF16 pairs)
         ("kn", int(KV_HEADS * HEAD) // 2),  # normed, rotated k of the token
         ("iq", int(IDX_HEADS * IDX_DIM) // 2),  # normed, rotated index q
         ("ck", int(IDX_DIM) // 2),  # compressed key the token completes
+    )
+
+
+def regions(dims: _dims.QsaDims) -> tuple[tuple[str, int], ...]:
+    """The mailbox regions of Q1 to Q6."""
+    return write_regions(dims) + (
         ("isc", dims.max_blocks),  # FP32 block scores
         # The Q4 chunks' radix digit counts [pass, chunk, 128] (two bins a
         # word), and the selected block ids.
@@ -202,6 +208,26 @@ def score_groups(rows: int, chain: int) -> int:
     return rows // chain * -(-chain // int(SCORE_ROWS))
 
 
+def write_stages(
+    bases: dict[str, int], rows: int, X: str, dims: _dims.QsaDims
+) -> tuple[Stage, ...]:
+    """Q1 and Q2 for ``rows`` rows, placed by ``bases``: the stages up to the
+    cache writes. ``X`` is the region prefix of the mixed row (the row of the
+    attention mixer). Q2 reads Q1's region only, so its tasks past the grid
+    run in rounds."""
+    q1, q2 = placement(bases, ("q1", "q2"))
+    return (
+        Stage("q1", dims.proj_tasks, q1, reads=(X + "xbf",), writes=("qp",)),
+        Stage(
+            "q2",
+            prologue_tasks(dims) * rows,
+            q2,
+            reads=("qp",),
+            writes=("qn", "kn", "iq", "ck"),
+        ),
+    )
+
+
 def stages(
     bases: dict[str, int], rows: int, chain: int, X: str, dims: _dims.QsaDims
 ) -> tuple[Stage, ...]:
@@ -214,14 +240,7 @@ def stages(
     # (:func:`_shared_counts`).
     assert dims.select_chunks * rows <= _dims.GRID
     return (
-        Stage("q1", dims.proj_tasks, q1, reads=(X + "xbf",), writes=("qp",)),
-        Stage(
-            "q2",
-            prologue_tasks(dims) * rows,
-            q2,
-            reads=("qp",),
-            writes=("qn", "kn", "iq", "ck"),
-        ),
+        *write_stages({"q1": q1, "q2": q2}, rows, X, dims),
         Stage(
             "q3",
             int(SCORE_TASKS),
@@ -431,15 +450,39 @@ def _projection_issue(task, weights, PLAN: gl.constexpr):
 def _projection_finish(mb, task, loaded, X: gl.constexpr, STAGE: gl.constexpr):
     """Q1 task ``task`` after its weight loads: GEMV and publish, for every
     row."""
+    PASSES: gl.constexpr = bf16.row_passes(mb.plan)
+    # The rows in passes on the same weight tiles (bf16.PASS_ROWS): a pass
+    # publishes its rows before the next one polls.
+    for p in gl.static_range(PASSES):
+        _projection_rows(
+            bf16.pass_mailbox(mb, p), task, loaded, X, STAGE, p == 0, p == PASSES - 1
+        )
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _projection_rows(
+    mb,
+    task,
+    loaded,
+    X: gl.constexpr,
+    STAGE: gl.constexpr,
+    HEAD: gl.constexpr,
+    LAST: gl.constexpr,
+):
+    """The rows of one pass of :func:`_projection_finish` (``mb``: the
+    pass's mailbox). ``HEAD`` / ``LAST``: the launch's first / last pass,
+    which stamp the stage's trace points."""
     tiles, scales = loaded
     HIDDEN: gl.constexpr = schedule.dims(mb.plan).hidden
     R: gl.constexpr = schedule.rows(mb.plan)
     x_smem, _ = bf16.load_rows(mb, X + "xbf", 0, HIDDEN, R)
-    mb.stamp(STAGE, trace.READY)
+    if HEAD:
+        mb.stamp(STAGE, trace.READY)
     projs = bf16.scale_rows(bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R), scales)
-    mb.stamp(STAGE, trace.COMPUTED)
+    if LAST:
+        mb.stamp(STAGE, trace.COMPUTED)
     mx.put_bf16_rows(mb, "qp", task * (ROWS // 2), projs)
-    mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
@@ -505,19 +548,26 @@ def prologue_stage(mb, task, tok, weights, cache, STAGE: gl.constexpr):
     the module docstring). ``mb`` and ``cache`` are the views of the row."""
     mb.stamp(STAGE, trace.START)
     HEADS: gl.constexpr = schedule.dims(mb.plan).heads
+    # A row before its request's first token is no token: the verified rows
+    # of a padded request of a draft's first step (a decode graph pads a
+    # request to length 1 and page 0). It runs as position 0 and writes no
+    # request's cache entry.
     L = cache.length() - 1
+    live = L >= 0
+    L = gl.maximum(L, 0)
     if task < HEADS + KV_HEADS:
-        _qk_head(mb, task, L, weights, cache, STAGE)
+        _qk_head(mb, task, L, live, weights, cache, STAGE)
     elif task < HEADS + KV_HEADS + IDX_HEADS:
         _index_q_head(mb, task - HEADS - KV_HEADS, weights, cache, STAGE)
     else:
-        _index_key(mb, L, tok, weights, cache, STAGE)
+        _index_key(mb, L, live, tok, weights, cache, STAGE)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
-def _qk_head(mb, task, L, weights, cache, STAGE: gl.constexpr):
-    """A q head (``task < HEADS``) or a k head, with the KV cache write."""
+def _qk_head(mb, task, L, live, weights, cache, STAGE: gl.constexpr):
+    """A q head (``task < HEADS``) or a k head, with the KV cache write (to
+    slot 0, no request's, unless the row is ``live`` and has a page)."""
     D: gl.constexpr = schedule.dims(mb.plan)
     HEADS: gl.constexpr = D.heads
     K_OFF: gl.constexpr = D.q_gate
@@ -552,7 +602,9 @@ def _qk_head(mb, task, L, weights, cache, STAGE: gl.constexpr):
         page_size = cache.page_size
         page = gl.load(cache.full_table + L // page_size)
         # Page ids are int32; their token slots pass int32 on large pools.
-        loc = gl.where(page > 0, page.to(gl.int64) * page_size + L % page_size, 0)
+        loc = gl.where(
+            (page > 0) & live, page.to(gl.int64) * page_size + L % page_size, 0
+        )
         gl.store(cache.k_cache + loc * cache.kv_stride + kh * HEAD + d, k)
         v = mx.bf16_half(got_v, vbase + d)
         gl.store(cache.v_cache + loc * cache.kv_stride + kh * HEAD + d, v.to(kv_dtype))
@@ -582,9 +634,9 @@ def _index_q_head(mb, j, weights, cache, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
+def _index_key(mb, L, live, tok, weights, cache, STAGE: gl.constexpr):
     """The index key: compression, then the recent ring, the verify staging
-    or the draft scratch.
+    or the draft scratch. A row that is not ``live`` keeps no key.
 
     A block member (and the first position of the block) at or after the
     first token of the request in the launch, ``L - tok``, comes from the row
@@ -672,9 +724,9 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
     pooled = (((k0 + k1) + k2) + k3) / 4.0
     pooled_p = (((k0p + k1p) + k2p) + k3p) / 4.0
     ck = _index_norm_rotate(pooled, pooled_p, w, wp, cos, sin, d).to(gl.bfloat16)
-    keep = L >= 0
+    keep = live
     if cache.accepted is not None:
-        keep = L < gl.load(cache.accepted)
+        keep = live & (L < gl.load(cache.accepted))
     write = completes & qsa_ok & recent_ok & keep
     mb.stamp(STAGE, trace.COMPUTED)
     mx.put_bf16(mb, "ck", 0, gl.where(write, ck.to(gl.float32), 0.0))
@@ -719,7 +771,7 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
         header = cache.rope_position + ring * cache.rope_stride
         gl.store(header + a, pos, mask=(a < 3) & (L % COMPRESS == 0) & own)
         if schedule.chain(mb.plan) > 1:
-            _ring_ahead(mb, L, tok, completes & (L >= 0), cache)
+            _ring_ahead(mb, L, tok, completes & live, cache)
     else:
         # A verify writes no ring: TokenSpeed commits the accepted tokens'
         # staged keys after acceptance.
@@ -1830,4 +1882,6 @@ __all__ = [
     "score_stage",
     "topk_stage",
     "used_splits",
+    "write_regions",
+    "write_stages",
 ]

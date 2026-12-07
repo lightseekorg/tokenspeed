@@ -61,9 +61,46 @@ order, so a row's result does not depend on the launch's rows.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, mx, schedule
 
 cdna4 = gl.amd.cdna4
+
+
+# Rows of one pass of a GEMV over whole hidden rows: the rows' LDS tile
+# (:func:`load_rows`) holds 8 rows of 4096 BF16 values in the CTA's 64 KiB.
+# A launch of more rows runs such a stage's rows in passes (:func:`row_passes`)
+# on the same weight tiles, so a row's result does not depend on its pass.
+PASS_ROWS = gl.constexpr(8)
+
+
+@gluon.constexpr_function
+def row_passes(plan):
+    """Passes of :data:`PASS_ROWS` rows of a launch's plan."""
+    return -(-plan.plan.rows // PASS_ROWS.value)
+
+
+@gluon.constexpr_function
+def pass_plan(plan, p):
+    """The plan of row pass ``p``: ``plan`` itself for one pass, else the
+    plan of the pass's rows (``Plan.with_rows``)."""
+    if plan.plan.rows <= PASS_ROWS.value:
+        return plan
+    rows = min(PASS_ROWS.value, plan.plan.rows - p * PASS_ROWS.value)
+    return plan.plan.with_rows(rows).key
+
+
+@gluon.jit
+def pass_mailbox(mb, p: gl.constexpr):
+    """The mailbox of row pass ``p`` (:func:`pass_plan`), at the pass's
+    first row: its indices address the pass's rows."""
+    return mailbox.Mailbox(
+        mb.row(p * PASS_ROWS).scratch,
+        mb.tag,
+        pass_plan(mb.plan, p),
+        mb.trace,
+        mb.peers,
+        mb.stuck,
+    )
 
 
 @gluon.constexpr_function

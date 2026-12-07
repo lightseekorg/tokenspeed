@@ -23,7 +23,7 @@ Read these documents with this one:
 | `schedule.py` | Device side: the plan's sizes, and the tasks of each stage that this CTA runs. |
 | `mailbox.py` | The tagged-pair protocol: `Mailbox`, `put`, the polls, `pre_poll`. |
 | `mx.py` | The MXFP4-weight, MXFP4-activation GEMV, the MXFP4 quantizer, and the puts of MXFP4 and BF16 values. |
-| `bf16.py` | The BF16-weight, BF16-activation GEMV and the BF16 row loads. |
+| `bf16.py` | The BF16-weight, BF16-activation GEMV and the BF16 row loads, and the row passes of a GEMV stage whose launch has more rows than its LDS tile holds (`PASS_ROWS`, `pass_mailbox`). |
 | `weights.py` | Host side: the weight and scale layouts that `mx.py` and `bf16.py` read. |
 | `trace.py` | Timestamps for each wave and stage inside a launch. |
 | `warm.py` | A warm task: reads weights of the next launch into the memory-side cache, through LDS, with no registers. |

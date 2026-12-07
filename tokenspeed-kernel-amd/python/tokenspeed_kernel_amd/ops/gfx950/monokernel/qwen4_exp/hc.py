@@ -264,10 +264,7 @@ def _reduce_down(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr)
     HIDDEN: gl.constexpr = D.hidden
     WIDTH: gl.constexpr = D.width
     GROUPS: gl.constexpr = D.groups
-    LOWRANK: gl.constexpr = D.lowrank
-    DOWN_KP: gl.constexpr = D.group_slots  # a stream's k-iterations in LDS
     R: gl.constexpr = schedule.rows(mb.plan)
-    RP: gl.constexpr = triton.next_power_of_2(R)
     block = task // 4
     stream = task % 4
     first = stream * HIDDEN
@@ -290,13 +287,58 @@ def _reduce_down(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr)
         GROUP_STRIDE=0,
     )
     gl.amd.hint.sched_barrier()
+    # The rows in passes on the same weight tiles (bf16.PASS_ROWS).
+    for p in gl.static_range(bf16.row_passes(mb.plan)):
+        _reduce_down_rows(
+            bf16.pass_mailbox(mb, p),
+            h_raw,
+            p * bf16.PASS_ROWS,
+            w_raw,
+            tiles,
+            block,
+            stream,
+            streams.src,
+            P,
+            STAGE,
+            p == 0,
+            p == bf16.row_passes(mb.plan) - 1,
+        )
+
+
+@gluon.jit
+def _reduce_down_rows(
+    mb,
+    h_raw,
+    FIRST: gl.constexpr,
+    w_raw,
+    tiles,
+    block,
+    stream,
+    SRC: gl.constexpr,
+    P: gl.constexpr,
+    STAGE: gl.constexpr,
+    HEAD: gl.constexpr,
+    LAST: gl.constexpr,
+):
+    """The rows of one pass of :func:`_reduce_down`: ``mb`` is the pass's
+    mailbox, whose row 0 is the launch's row ``FIRST`` (``h_raw`` holds the
+    launch's rows). ``HEAD`` / ``LAST``: the launch's first / last pass,
+    which stamp the stage's trace points."""
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    LOWRANK: gl.constexpr = D.lowrank
+    DOWN_KP: gl.constexpr = D.group_slots  # a stream's k-iterations in LDS
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    first = stream * HIDDEN
     x_smem = gl.allocate_shared_memory(
         gl.bfloat16,
         [RP, DOWN_KP, 32],
         mx._padded_rows([RP, DOWN_KP, 32], DOWN_KP * 32, 16),
     )
-    xs = _stream_rows(mb, h_raw, streams.src, first, 1, R)
-    mb.stamp(STAGE, trace.READY)
+    xs = _stream_rows(mb, h_raw, FIRST, SRC, first, 1, R)
+    if HEAD:
+        mb.stamp(STAGE, trace.READY)
     invs = _inverse_rms_rows(xs, HIDDEN)
     for r in gl.static_range(R):
         inv = invs[r]
@@ -308,7 +350,8 @@ def _reduce_down(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexpr)
         x_smem.slice(r, 1, 0).store(y.to(gl.bfloat16))
     gl.barrier()
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)
-    mb.stamp(STAGE, trace.COMPUTED)
+    if LAST:
+        mb.stamp(STAGE, trace.COMPUTED)
     ro = gl.arange(0, out.shape[0], gl.SliceLayout(1, out.type.layout))
     c = gl.arange(0, 16, gl.SliceLayout(0, out.type.layout))
     mb.put(
@@ -338,7 +381,7 @@ def _reduce_inject(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexp
     w_raw = _load_streams(mixer.norm_w, first, 2, mb.plan)
     wi_raw = _load_streams(mixer.w_inj + row * WIDTH, first, 2, mb.plan)
     gl.amd.hint.sched_barrier()
-    xs = _stream_rows(mb.row(req), h_raw, streams.src, first, 2, 1)
+    xs = _stream_rows(mb.row(req), h_raw, 0, streams.src, first, 2, 1)
     mb.stamp(STAGE, trace.READY)
     y, _ = _normalize(xs[0], w_raw, HIDDEN)
     logit = gl.sum(gl.sum(gl.sum(y * wi_raw.to(gl.float32), axis=2), axis=1), axis=0)
@@ -348,11 +391,18 @@ def _reduce_inject(mb, task, streams, mixer, P: gl.constexpr, STAGE: gl.constexp
 
 @gluon.jit
 def _stream_rows(
-    mb, h_raw, SRC: gl.constexpr, first, NS: gl.constexpr, R: gl.constexpr
+    mb,
+    h_raw,
+    FIRST: gl.constexpr,
+    SRC: gl.constexpr,
+    first,
+    NS: gl.constexpr,
+    R: gl.constexpr,
 ):
-    """FP32 ``[NS, GP, 32]`` streams from element ``first`` of every row:
-    the global streams already loaded in ``h_raw``, or polled from mailbox
-    ``SRC`` (one poll per BF16 pair, the rows in shared round trips)."""
+    """FP32 ``[NS, GP, 32]`` streams from element ``first`` of each of the
+    ``R`` rows of ``mb``: the global streams already loaded in ``h_raw``
+    (from its entry ``FIRST``), or polled from mailbox ``SRC`` (one poll per
+    BF16 pair, the rows in shared round trips)."""
     D: gl.constexpr = schedule.dims(mb.plan)
     HIDDEN: gl.constexpr = D.hidden
     GROUPS: gl.constexpr = D.groups
@@ -360,7 +410,7 @@ def _stream_rows(
     xs = ()
     if SRC == "":
         for r in gl.static_range(R):
-            xs += (h_raw[r].to(gl.float32),)
+            xs += (h_raw[FIRST + r].to(gl.float32),)
     else:
         pl: gl.constexpr = _pair_layout(gl.num_warps(), GP)
         s = gl.arange(0, NS, gl.SliceLayout(1, gl.SliceLayout(2, pl)))
@@ -495,14 +545,11 @@ def mix_stage(
         MXFP4: Whether to publish ``mixed`` as MXFP4 too (the mixer's
             ``stages(mxfp4=True)``).
     """
-    SRC: gl.constexpr = streams.src
     D: gl.constexpr = schedule.dims(mb.plan)
     HIDDEN: gl.constexpr = D.hidden
-    LOWRANK: gl.constexpr = D.lowrank
     UP_KITS: gl.constexpr = D.up_kits
     gl.static_assert(UP_KITS <= UP_KP)
-    R: gl.constexpr = schedule.rows(mb.plan)
-    RP: gl.constexpr = triton.next_power_of_2(R)
+    PASSES: gl.constexpr = bf16.row_passes(mb.plan)
     mb.stamp(STAGE, trace.START)
     # Wave v = 2 b + half reads block b * HIDDEN / 16 + 2 task + half. Thus
     # result column n = 32 b + c is column 32 task + c of stream b. The
@@ -510,7 +557,7 @@ def mix_stage(
     tiles = bf16.load_weight_tiles(
         mixer.w_up,
         nb0=task * 2,
-        K=LOWRANK,
+        K=D.lowrank,
         kit0=0,
         KITS=UP_KITS,
         SPLIT=1,
@@ -518,6 +565,59 @@ def mix_stage(
         GROUP=2,
         GROUP_STRIDE=HIDDEN // 16,
     )
+    # The rows in passes on the same weight tiles (bf16.PASS_ROWS).
+    for p in gl.static_range(PASSES):
+        _mix_rows(
+            bf16.pass_mailbox(mb, p),
+            task,
+            streams.row(p * bf16.PASS_ROWS),
+            mixer,
+            tiles,
+            P,
+            _rows_from(out, p * bf16.PASS_ROWS * HIDDEN),
+            MXFP4,
+            STAGE,
+            p == 0,
+            p == PASSES - 1,
+        )
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _rows_from(out, offset: gl.constexpr):
+    """``out`` from element ``offset`` on (``None`` stays ``None``)."""
+    if out is None:
+        rows = out
+    else:
+        rows = out + offset
+    return rows
+
+
+@gluon.jit
+def _mix_rows(
+    mb,
+    task,
+    streams,
+    mixer,
+    tiles,
+    P: gl.constexpr,
+    out,
+    MXFP4: gl.constexpr,
+    STAGE: gl.constexpr,
+    HEAD: gl.constexpr,
+    LAST: gl.constexpr,
+):
+    """The rows of one pass of :func:`mix_stage` on its loaded ``tiles``:
+    ``mb``, ``streams`` and ``out`` are the pass's (its first row is their
+    row 0). ``HEAD`` / ``LAST``: the launch's first / last pass, which stamp
+    the stage's trace points."""
+    SRC: gl.constexpr = streams.src
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    LOWRANK: gl.constexpr = D.lowrank
+    UP_KITS: gl.constexpr = D.up_kits
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
     el: gl.constexpr = bf16.gemv_template(1, 8, RP).type.layout
     r = gl.arange(0, RP, gl.SliceLayout(1, el))
     n = gl.arange(0, 128, gl.SliceLayout(0, el))
@@ -596,10 +696,12 @@ def mix_stage(
     )
     x_smem.store(lr.to(gl.bfloat16))
     gl.barrier()
-    mb.stamp(STAGE, trace.READY)
+    if HEAD:
+        mb.stamp(STAGE, trace.READY)
     gates = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)
     gates = gates.to(gl.bfloat16).to(gl.float32)
-    mb.stamp(STAGE, trace.COMPUTED)
+    if LAST:
+        mb.stamp(STAGE, trace.COMPUTED)
 
     # One LDS round trip regroups the 4 streams of a column into one lane.
     # The stream mean is then in-thread and lands in the MX block layout.
@@ -623,7 +725,6 @@ def mix_stage(
             mixed.to(gl.bfloat16),
             mask=(ro < R)[:, None],
         )
-    mb.stamp(STAGE, trace.END)
 
 
 @gluon.constexpr_function

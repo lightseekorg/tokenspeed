@@ -46,7 +46,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import hc  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (  # noqa: E402
+    MAX_ROWS,
     delta_plan,
+    qsa_plan,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.weights import (  # noqa: E402
     pack_mixer,
@@ -99,17 +101,21 @@ def _bf16(x: torch.Tensor) -> torch.Tensor:
 
 # ``one_row``: the input is one row that stands for all four streams (the
 # first layer's embedding). The kernel reads it with stream stride 0.
+# Past MAX_ROWS rows the attention mixer is a prefix launch's (qsa_plan with
+# ``prefix``), whose rows run in passes of 8: 12 and 16 rows.
 @pytest.mark.parametrize(
     "geo, mlp, rows, one_row",
     [
         pytest.param(qref.FLASH_NEXT, *case, id=f"{qref.FLASH_NEXT.name}-{case}")
         for case in [(False, 1, False), (False, 1, True), (False, 3, False)]
         + [(True, 1, False), (True, 4, False), (True, 8, False), (False, 6, False)]
+        + [(False, 12, False), (False, 16, False)]
     ]
     + [
         pytest.param(qref.QWEN4_35B, *case, id=f"{qref.QWEN4_35B.name}-{case}")
         for case in [(False, 1, False), (False, 1, True), (True, 2, False)]
         + [(True, 5, False), (True, 8, False), (False, 8, False)]
+        + [(False, 12, True), (False, 12, False), (False, 16, False)]
     ],
 )
 def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):
@@ -127,7 +133,10 @@ def test_mixer_matches_tokenspeed_math(geo, mlp, rows, one_row):
     dims = geo.delta_dims()
     w = pack_mixer(norm_w, torch.cat([down, inject, pad]).cuda(), up, dims)
     names = ("m1", "m2") if mlp else ("a1", "a2")
-    plan = delta_plan(dims, False, rows, 1, "mxfp4").only(names)
+    if rows > MAX_ROWS:
+        plan = qsa_plan(geo.qsa_dims(), False, rows, 1, "bf16", True).only(names)
+    else:
+        plan = delta_plan(dims, False, rows, 1, "mxfp4").only(names)
     P = "m_" if mlp else "a_"
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     if mlp:

@@ -58,8 +58,9 @@ no kernel: the kernel boundary's `prepare_*` returns None.
   the first layer, the input is the embedding, `[rows, hidden]`: one row that
   stands for all four streams. The output is the new streams, with no pending
   residual.
-- `rows` is 1 to `MAX_ROWS` (8). `chain` is 1 for decode and `k + 1` for an
-  MTP verify of `k` draft tokens. The rows are request-major.
+- `rows` is 1 to `MAX_ROWS` (8), in a prefix launch 1 to `PREFIX_MAX_ROWS`
+  (16). `chain` is 1 for decode and `k + 1` for an MTP verify of `k` draft
+  tokens. The rows are request-major.
 - The kernels read and write the regular path's caches in place: the GDN
   conv and SSM pages, the PLE pages, the paged KV cache (BF16, or FP8 E4M3
   at unit scale as the regular QSA path keeps it: the KV write rounds each
@@ -78,7 +79,13 @@ no kernel: the kernel boundary's `prepare_*` returns None.
   writes its K / V, and its index key when the row is accepted. Each
   request's live row (its last accepted token, `ctx.gather_ids`) then runs
   as an ordinary one-row decode launch, which reads the other rows from
-  the caches. The prefix launch tags as layer slot `layers + layer`.
+  the caches. The prefix launch tags as layer slot `layers + layer`. Its
+  plan holds only its own stages' regions (8896 pairs a row at
+  Qwen4-35B-A3B, where a decode row holds 434912 with the block scores), so
+  16 rows of it fit the scratch of a one-row decode launch. A row before
+  its request's first token (a padded request of a decode graph: length 1,
+  page 0) runs as position 0, writes its K / V to slot 0 and keeps no index
+  key.
   A ring page holds one block's raw keys and rope position, and the rows
   after a block's last row replace them: that row, which reads them for its
   compressed key, makes those rows' ring writes itself after its reads
@@ -109,8 +116,10 @@ monokernel classes `Qwen4ExpMonokernelLinearDecoderLayer` and
   layer's code.
 - The MTP draft model's one QSA layer, with its final mixer, uses the same
   kernel for every draft step: the first step as the prefix launch over the
-  verified rows (up to 8) and the live rows' decode launch, the next steps
-  as one row each.
+  verified rows (up to 16: 4 requests of 4, or 3 in the decode graph of 4)
+  and the live rows' decode launch, the next steps as one row each. So at
+  3 and 4 requests every draft step launches, while the target's verify of
+  16 rows keeps the regular path.
 
 ## Stages
 
@@ -263,7 +272,7 @@ timeline:
 ## Rows and verify
 
 A launch serves at most 8 rows (`layer.MAX_ROWS`): the routing takes one
-wave per row, a GEMV's rows are its 16 MFMA rows, and `q2` runs in one
+wave per row, a GEMV's rows are its 16 MFMA rows, and `q4` runs in one
 round of the grid. Past 8 rows the per-row work of the MoE dominates: a
 routed `m4` task streams one expert per row and `m5` runs passes of 4 rows,
 while the regular path's grouped experts read each selected expert once.
@@ -272,6 +281,24 @@ Measured at Qwen4-35B-A3B (2048 tokens, cold): a GDN verify takes 65, 91 and
 against about 110 to 150 us for the regular path's layer at 4 to 32 rows:
 the crossover is near 12 rows.
 
+- A prefix launch (`a1`, `a2`, `q1`, `q2`) serves 16 rows
+  (`layer.PREFIX_MAX_ROWS`): it has none of the stages that bound a layer's
+  rows above (no routing, no experts, no top-k, no attention). The GEMV
+  stages (`a1`'s low-rank tasks, `a2`, `q1`) run the rows in passes of 8
+  (`bf16.PASS_ROWS`) on one load of their weight tiles: 8 whole hidden rows
+  are the most that the LDS holds (16 rows of 2048 values with their bank
+  padding are 66 KiB, and Qwen3.8-Flash-Next's 2560 values more). A pass
+  reads and publishes its rows through a mailbox of the pass's rows
+  (`bf16.pass_mailbox`), as `m5`'s passes do, so the next stage starts on a
+  pass's rows while the next pass computes, and a row has the bits of an
+  8-row launch. `q2` (23 tasks a row at Qwen4-35B-A3B) runs in two rounds
+  past 11 rows; it reads `q1`'s region only. Measured in graph at
+  Qwen4-35B-A3B: the prefix launch takes 19 / 22 / 30 us at 4 / 8 / 16
+  rows, the same at 400 and 131072 tokens. With the 4 live rows' decode
+  launch (85 us at 400 tokens, 105 at 8192, 113 at 131072), a first step
+  of 4 requests takes 33 / 17 / 29 us less than the regular layer's code
+  over the 16 rows (four GPUs; the extra row gather and second launch
+  take 8 us of glue back).
 - The weight stages (`p1`, the mixer mix stages, `b1`, `q1`, `c1`, `m3` to
   `m5`) keep the rows as the leading tensor dimension. Past 2 rows, `m3`
   splits the rows over two tasks per block of experts, so a
@@ -391,7 +418,10 @@ the crossover is near 12 rows.
   steps. Draft steps give bit for bit the results of decode steps; only the
   place of the index keys differs. A draft first step's output is its live
   row's decode step output; its prefix launch writes what the verified rows'
-  decode steps write, index keys for the accepted rows only.
+  decode steps write, index keys for the accepted rows only. The same holds
+  for 12 and 16 verified rows of 3 and 4 requests, with padded requests
+  among them: a padded request's rows change nothing outside page 0 and
+  nothing before it.
 
 ## Weights
 

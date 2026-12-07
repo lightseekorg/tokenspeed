@@ -298,7 +298,9 @@ def qwen4_exp_qsa_layer_decode(
             rows before the accepted length also their index keys. Rows at
             or past it are rejected tokens. ``h_out`` and ``mixed_out`` are
             ``None``; each request's live row (its last accepted token) then
-            runs as an ordinary one-row decode launch.
+            runs as an ordinary one-row decode launch. A prefix launch takes
+            more rows than the packed ``max_rows`` (gfx950: 16), since it
+            runs none of the stages that bound a whole layer's rows.
         mixed_out: When :func:`prepare_qwen4_exp_qsa_layer` packed the layer
             with the model's final mixer (``tensors["final_mixer"]``, the last
             layer) and the launch is no prefix launch, the BF16 mixer output

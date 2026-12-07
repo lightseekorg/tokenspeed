@@ -20,7 +20,8 @@
 
 """One Qwen4-Exp decoder layer (Qwen3.8-Flash-Next, Qwen4-35B-A3B, ...) as one
 launch, for 1 to ``MAX_ROWS`` token rows (decode, or the chained rows of a
-speculative verify: ``Plan.chain``). A plan carries the layer's dimensions
+speculative verify: ``Plan.chain``; a QSA layer's prefix launch, which ends
+after Q2, takes ``PREFIX_MAX_ROWS``). A plan carries the layer's dimensions
 (``Plan.dims``, ``dims.py``), so each geometry compiles its own launches.
 
 Both layer kinds share the hyper-connection mixers (hc.py), the output
@@ -242,7 +243,23 @@ def qsa_plan(
     With ``prefix`` (the prefix launch of an MTP draft's first step), the
     plan runs the stages up to Q2 only: every row writes its K / V and, when
     accepted, its index key (``launch_gluon_qwen4_exp_qsa_layer_gfx950``).
+    Such a plan serves ``PREFIX_MAX_ROWS`` rows: the mixer and Q1 run the
+    rows in passes of ``bf16.PASS_ROWS``, and Q2 its tasks in rounds.
     """
+    mixer = hc.stages("a_", {"a1": 0, "a2": _mix_base(dims)}, rows, (), False, dims)
+    if prefix:
+        # The prefix plan holds only its own stages' regions: a row of them
+        # is a few thousand pairs, where a decode row also holds the block
+        # scores of the longest context. So PREFIX_MAX_ROWS rows of a prefix
+        # launch fit the scratch of the decode launches.
+        return Plan(
+            grid=GRID,
+            stages=(*mixer, *qsa.write_stages({"q1": 28, "q2": 200}, rows, "a_", dims)),
+            regions=hc.regions("a_", False, dims) + qsa.write_regions(dims),
+            rows=rows,
+            chain=chain,
+            dims=dims,
+        )
     # Q6 takes the CTAs before C1's, and wraps to those after C1's when it
     # runs more rows of tasks at once than fit there (qsa.merge_rows): C1's
     # weights then stream while Q6 runs.
@@ -263,15 +280,10 @@ def qsa_plan(
         "a_",
         dims,
     )
-    mixer = hc.stages("a_", {"a1": 0, "a2": _mix_base(dims)}, rows, (), False, dims)
-    if prefix:
-        stages = (*mixer, *attention[:2])
-    else:
-        tail = _tail((), final, rows, experts, False, C1_BASE, dims)
-        stages = (*mixer, *attention, *tail)
+    tail = _tail((), final, rows, experts, False, C1_BASE, dims)
     return Plan(
         grid=GRID,
-        stages=stages,
+        stages=(*mixer, *attention, *tail),
         regions=_regions(qsa.regions(dims), final, experts, dims),
         rows=rows,
         chain=chain,
@@ -593,12 +605,20 @@ def gluon_qwen4_exp_delta_layer_gfx950(
 
 @gluon.jit
 def _prologue(mb, weights, cache, PLAN: gl.constexpr):
-    """This CTA's Q2 task, if any."""
+    """This CTA's Q2 tasks, if any."""
     CHAIN: gl.constexpr = schedule.chain(PLAN)
-    task, active = schedule.stage_task(PLAN, "q2")
-    if active:
-        row, task, tok = schedule.row_task(PLAN, task, _prologue_tasks(PLAN))
-        qsa.prologue_stage(mb.row(row), task, tok, weights, cache.row(row, CHAIN), "q2")
+    # A prefix launch of more rows than Q2's tasks fit the grid runs them in
+    # rounds (Q2 reads Q1's region only). The rounds unroll: one round is
+    # the code of a stage of one task a CTA.
+    first, rounds = schedule.stage_rounds(PLAN, "q2")
+    for i in gl.static_range(_max_rounds(PLAN, "q2")):
+        if i < rounds:
+            row, task, tok = schedule.row_task(
+                PLAN, first + i * schedule.grid(PLAN), _prologue_tasks(PLAN)
+            )
+            qsa.prologue_stage(
+                mb.row(row), task, tok, weights, cache.row(row, CHAIN), "q2"
+            )
 
 
 @gluon.jit
@@ -789,12 +809,16 @@ def late_weights(weights: DeltaLayerWeights | QsaLayerWeights) -> torch.Tensor |
 # MoE routing takes one wave per row (moe.routing), which bounds it at the
 # CTA's waves.
 MAX_ROWS = 8
+# Rows a prefix launch serves (qsa_plan with ``prefix``): its stages are the
+# mixer and Q1, whose GEMVs carry the rows in the 16 MFMA rows, and Q2,
+# whose tasks run in rounds. None of the stages that bound MAX_ROWS runs.
+PREFIX_MAX_ROWS = 16
 
 
-def _rows(h: torch.Tensor) -> int:
+def _rows(h: torch.Tensor, limit: int) -> int:
     rows = h.shape[0] if h.dim() == 2 else 0
-    if not 1 <= rows <= MAX_ROWS:
-        raise ValueError(f"a launch serves 1 to {MAX_ROWS} rows, got {rows}")
+    if not 1 <= rows <= limit:
+        raise ValueError(f"a launch serves 1 to {limit} rows, got {rows}")
     return rows
 
 
@@ -960,7 +984,11 @@ def launch_gluon_qwen4_exp_delta_layer_gfx950(
     _check_layer(layer)
     dims = weights.dims
     plan = delta_plan(
-        dims, weights.ple is not None, _rows(h), chain, experts_format(weights)
+        dims,
+        weights.ple is not None,
+        _rows(h, MAX_ROWS),
+        chain,
+        experts_format(weights),
     )
     _check_streams(h, h_out, scratch, plan, plan.rows)
     _check_rows(plan, conv_out_rows=conv_out_rows)
@@ -1057,9 +1085,10 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
     advance_step: bool,
     trace_buf: torch.Tensor | None,
 ) -> None:
-    """Run one QSA attention layer for ``rows`` (1 to ``MAX_ROWS``) token
-    rows, ``chain`` consecutive tokens per request (1 for decode, ``k + 1``
-    for a speculative verify). See the launcher of the delta layer.
+    """Run one QSA attention layer for ``rows`` (1 to ``MAX_ROWS``, a prefix
+    launch 1 to ``PREFIX_MAX_ROWS``) token rows, ``chain`` consecutive tokens
+    per request (1 for decode, ``k + 1`` for a speculative verify). See the
+    launcher of the delta layer.
 
     Args:
         h, h_out, scratch, step, layer, trace_buf: As in
@@ -1097,7 +1126,10 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
             then runs the layer up to Q2 only (:func:`qsa_plan`): every row
             writes its K / V, and a row before its request's accepted length
             also its index key and the compressed key it completes. A row at
-            or past it is a rejected token. The step then runs each
+            or past it is a rejected token. A row before its request's first
+            token (the rows of a padded request of length 1 and page 0, as a
+            decode graph of a larger batch has) writes slot 0 of the KV
+            cache only, no request's. The step then runs each
             request's live row (the last accepted token's) as an ordinary
             one-row decode launch, which reads the other rows' entries from
             the caches. ``h_out`` and ``mixed_out`` are then ``None``.
@@ -1114,8 +1146,8 @@ def launch_gluon_qwen4_exp_qsa_layer_gfx950(
         step.dtype != torch.int32 or step.numel() < 2 or not step.is_contiguous()
     ):
         raise ValueError("advance_step needs step as int32 [step, count]")
-    rows = _rows(h)
     prefix = accepted is not None
+    rows = _rows(h, PREFIX_MAX_ROWS if prefix else MAX_ROWS)
     if prefix and (h_out is not None or mixed_out is not None or advance_step):
         raise ValueError("a prefix launch has no output and moves no step")
     if (final and not prefix) != (mixed_out is not None):
@@ -1241,6 +1273,7 @@ __all__ = [
     "GRID",
     "MAX_ROWS",
     "NUM_WARPS",
+    "PREFIX_MAX_ROWS",
     "PleStep",
     "delta_plan",
     "experts_format",
