@@ -39,6 +39,11 @@ def tanh(x):
 # batch splits its keys further.
 _FOLDED_MAX_KV_SPLITS = 16
 _FOLDED_MAX_KV_SPLITS_CDNA5 = 64
+# On CDNA5, a stage-1 grid of the K3.1 DSpark draft's KV groups (six 64-dim
+# query heads per KV head) that passes ``programs_per_cu`` programs per compute
+# unit asks for four waves per SIMD, so its last partial round overlaps the
+# first (48 requests x 6 rows: 27.9 -> 24.2 us, 24 requests: 19.6 -> 16.1 us).
+_FOLDED_OVERFLOW_WAVES_PER_EU_CDNA5 = 4
 
 
 @triton.jit(do_not_specialize=["kv_splits"])
@@ -392,8 +397,17 @@ def decode_attention_fwd_folded(
     )
     extra_kargs = {}
     if current_platform().is_amd:
+        waves_per_eu = tiles["waves_per_eu"]
+        if (
+            current_platform().is_cdna5
+            and kv_group_num == 6
+            and block_dmodel == 64
+            and bs * kv_head_num * row_blocks * splits
+            > tiles["programs_per_cu"] * current_platform().sm_count
+        ):
+            waves_per_eu = _FOLDED_OVERFLOW_WAVES_PER_EU_CDNA5
         extra_kargs = {
-            "waves_per_eu": tiles["waves_per_eu"],
+            "waves_per_eu": waves_per_eu,
             "matrix_instr_nonkdim": 16,
         }
     if bs > 0:
