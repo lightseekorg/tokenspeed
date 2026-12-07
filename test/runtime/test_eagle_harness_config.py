@@ -40,6 +40,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     _routes_experts,
     chain_table_width,
     chain_width_table,
+    check_cost_tp_size,
     decode_graph_floors,
     first_rank_value,
 )
@@ -86,11 +87,13 @@ class TestEagleHarnessConfig:
             "EAGLE4", 1, 15, 16, **{**chain, "speculative_exec_mode": 1}
         )
         assert sa.eagle_harness
-        sa = self._resolve_tree("EAGLE4", 4, 12, 16, **harness, **sampled)
-        assert sa.eagle_harness and sa.enable_speculative_sampling
-        # A sampled chain draws each node's one child, as a tree its children.
-        sa = self._resolve_tree("EAGLE4", 1, 15, 16, **chain, **sampled)
-        assert sa.eagle_harness and sa.enable_speculative_sampling
+        for backend in ("flashinfer", "triton"):
+            backend_sampled = {**sampled, "sampling_backend": backend}
+            sa = self._resolve_tree("EAGLE4", 4, 12, 16, **harness, **backend_sampled)
+            assert sa.eagle_harness and sa.enable_speculative_sampling
+            # A sampled chain draws each node's one child, as a tree its children.
+            sa = self._resolve_tree("EAGLE4", 1, 15, 16, **chain, **backend_sampled)
+            assert sa.eagle_harness and sa.enable_speculative_sampling
         # A narrower chain serves from that data; its measurement is 15 steps / 16 tokens.
         sa = self._resolve_tree("EAGLE4", 1, 7, 8, **chain)
         assert sa.eagle_harness
@@ -117,10 +120,14 @@ class TestEagleHarnessConfig:
             ),
             (
                 ("EAGLE4", 1, 15, 16),
-                {**chain, **sampled, "sampling_backend": "triton"},
-                "flashinfer",
+                {**chain, **sampled, "sampling_backend": "triton_full"},
+                "flashinfer or triton",
             ),
-            (tree, {**harness, **sampled, "sampling_backend": "triton"}, "flashinfer"),
+            (
+                tree,
+                {**harness, **sampled, "sampling_backend": "greedy"},
+                "flashinfer or triton",
+            ),
             (("EAGLE3", 4, 5, 16), sampled, "only the topk=1 chain"),
         ]
         for (algorithm, topk, steps, nodes), overrides, message in cases:
@@ -252,6 +259,21 @@ def test_every_rank_takes_the_first_ranks_read(tmp_path):
     torch.multiprocessing.spawn(
         _first_rank_worker, args=(str(tmp_path / "init"),), nprocs=2
     )
+
+
+def test_cost_data_tp_size(tmp_path):
+    """The server refuses cost data measure_run stamped with another TP size,
+    and serves unstamped (older) data."""
+    check_cost_tp_size(str(tmp_path), 2)  # no config at all
+    config = tmp_path / "config"
+    config.mkdir()
+    stamp = config / "measure_config.json"
+    stamp.write_text('{"batch_size": 32}')
+    check_cost_tp_size(str(tmp_path), 2)
+    stamp.write_text('{"batch_size": 32, "tp_size": 2}')
+    check_cost_tp_size(str(tmp_path), 2)
+    with pytest.raises(ValueError, match="measured at TP 2, but this server runs TP 1"):
+        check_cost_tp_size(str(tmp_path), 1)
 
 
 if __name__ == "__main__":

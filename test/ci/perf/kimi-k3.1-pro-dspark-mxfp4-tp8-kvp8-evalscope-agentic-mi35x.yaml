@@ -15,8 +15,8 @@ env:
   GPU_MAX_HW_QUEUES: "2"
 install:
   - bash test/ci_system/install_deps_rocm.sh
-# The server flags are the Kimi-K3.1 AMD recipe in docs/recipes/models.md plus
-# the CI-only flags listed in test_eval_configs.py; that test checks the match.
+# The server flags are the Kimi-K3.1 AMD recipe in docs/.vitepress/theme/recipes.ts
+# plus the CI-only flags listed in test_eval_configs.py; that test checks the match.
 server:
   command: >-
     ts serve

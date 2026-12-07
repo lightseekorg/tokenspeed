@@ -96,18 +96,18 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv4_prefill/cold-swa-t8192-bfloat16",
+      "id": "dsv41_flash.attention.dsv41_dense_prefill/cold-swa-t8192-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
-        "mode": "dsv4_prefill",
+        "mode": "dsv41_dense_prefill",
         "parameters": {
           "prefix_tokens": 0,
           "tokens": 8192,
           "compress_ratio": 0
         },
-        "registration": "gluon_dsv4_prefill_gfx950",
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
         "cold_cache": true,
         "seed": 5101
       },
@@ -117,18 +117,18 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv4_prefill/cold-csa2-t8192-bfloat16",
+      "id": "dsv41_flash.attention.dsv41_dense_prefill/cold-csa2-t8192-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
-        "mode": "dsv4_prefill",
+        "mode": "dsv41_dense_prefill",
         "parameters": {
           "prefix_tokens": 0,
           "tokens": 8192,
           "compress_ratio": 2
         },
-        "registration": "gluon_dsv4_prefill_gfx950",
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
         "cold_cache": true,
         "seed": 5102
       },
@@ -138,18 +138,18 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv4_prefill/extend-csa1-p8192-t8192-bfloat16",
+      "id": "dsv41_flash.attention.dsv41_dense_prefill/extend-csa1-p8192-t8192-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
-        "mode": "dsv4_prefill",
+        "mode": "dsv41_dense_prefill",
         "parameters": {
           "prefix_tokens": 8192,
           "tokens": 8192,
           "compress_ratio": 1
         },
-        "registration": "gluon_dsv4_prefill_gfx950",
+        "registration": "gluon_dsv41_dense_prefill_gfx950",
         "cold_cache": true,
         "seed": 5103
       },

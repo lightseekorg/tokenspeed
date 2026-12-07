@@ -172,6 +172,14 @@ def _initialize_model(
             raise ValueError(
                 "This model does not implement peer expert-weight ownership"
             )
+    if (
+        mapping.dense_weight_sharing_size is not None
+        and not model_config.is_draft_worker
+    ):
+        from tokenspeed.runtime.layers.dense.peer_weights import DensePeerWeightOwner
+
+        if not issubclass(model_class, DensePeerWeightOwner):
+            raise ValueError("This model does not declare dense peer-weight bindings")
     # Profiles opt into runtime policy; VLM wrappers also receive encoder settings.
     extra_kwargs: dict = {}
     if model_config.runtime_config is not None:
@@ -719,12 +727,14 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
     such a module later land in the processed layout. A hook counts as a
     transform unless it is in ``no_op_post_load_hooks``; an MoE layer's hook
     transforms exactly when its planned kernel has a weight preprocessor, and a
-    DeepSeek V4 MoE block's exactly when it fused its shared expert.
+    DeepSeek V4 MoE block's or an ``MoEBlock``'s exactly when it fused its
+    shared expert.
 
     Returns:
         ``"<module name> (<hook owner>)"`` for each such module, in
         ``named_modules`` order; empty when every hook is a no-op.
     """
+    from tokenspeed.runtime.layers.moe.block import MoEBlock
     from tokenspeed.runtime.layers.moe.expert import MoELayer
     from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
     from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
@@ -749,7 +759,10 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
                 if preprocessor is None or preprocessor in no_op_hooks:
                     continue
                 owner_name = getattr(preprocessor, "__name__", repr(preprocessor))
-            elif hook is DeepseekV4MoE.process_weights_after_loading:
+            elif hook in (
+                DeepseekV4MoE.process_weights_after_loading,
+                MoEBlock.process_weights_after_loading,
+            ):
                 # Only fusing rewrites the shared expert's weights in place.
                 if not module.shared_expert_fused:
                     continue

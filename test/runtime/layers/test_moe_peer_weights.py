@@ -311,4 +311,22 @@ def test_peer_weight_update_and_sleep_wake_preserve_view_addresses():
             assert float(layer.weight[0, 0]) == 31.0 + index
             assert float(layer.weight[2, 0]) == 41.0 + index
     assert [layer.weight.data_ptr() for layer in layers] == addresses
+
+    # A wrapper that holds the model without delegating its controller still
+    # quiesces and refreshes the model's peer storage.
+    class _Wrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = model
+
+        def load_weights(self, weights):
+            self.language_model.load_weights(weights)
+
+    store.events.clear()
+    model.events.clear()
+    wrapper = _Wrapper()
+    with weight_update_session([wrapper], require_complete=False, cpu_group=None):
+        wrapper.load_weights([("0", torch.tensor(51.0)), ("1", torch.tensor(52.0))])
+    assert store.events == ["prepare", "refresh"]
+    assert model.events == ["load", "post_load"]
     manager.close()

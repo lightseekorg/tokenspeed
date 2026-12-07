@@ -24,6 +24,8 @@
 With P ranks, each source row packs P Q/K/V/gate bundles of widths
 8192/P, 1024/P, 1024/P, 8192/P. Exchange [ceil(M/P), 18432] BF16 inputs
 for this rank's head features over all M rows, masking the last owner's tail.
+Without the gate, only each bundle's leading Q/K/V columns move: the token
+owner keeps its gate and applies it after the heads come back.
 """
 
 from tokenspeed_kernel._triton import gl, gluon
@@ -43,6 +45,7 @@ def iris_a2a_transpose_qkvg(
     heaps,
     rows,
     RANK: gl.constexpr,
+    WIDTH: gl.constexpr,
     FLAG_ROWS: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
@@ -52,8 +55,10 @@ def iris_a2a_transpose_qkvg(
     """Exchange complete owned Q/K/V/gate rows for this rank's attention heads.
 
     source contains ceil(rows / WORLD_SIZE) BF16 rows, with one head bundle
-    per destination rank. Pull this rank's bundle from every row owner into
-    output [rows, 18432 / WORLD_SIZE], masking padding. ready_flags publish
+    per destination rank. Pull the leading WIDTH columns of this rank's bundle
+    from every row owner into output [rows, WIDTH], masking padding: the whole
+    bundle (18432 / WORLD_SIZE) or its Q/K/V without the gate
+    (10240 / WORLD_SIZE). ready_flags publish
     source writes and wait for peer reads before the next projection reuses source.
     INT8_BLOCK16: source holds the rows' INT8 codes and source_scales their
     block-16 scales (payload.py), decoded to BF16 on arrival; otherwise
@@ -73,18 +78,16 @@ def iris_a2a_transpose_qkvg(
     )
     # hipBLAS writes the symmetric source through ordinary write-back caches.
     _iris_rendezvous(ready_flags, heaps, program, epoch, RANK, NUM_WARPS, True)
-    local_elements = gl.cdiv(rows, WORLD_SIZE) * BUNDLE_WIDTH
+    local_elements = gl.cdiv(rows, WORLD_SIZE) * WIDTH
     lanes = gl.arange(0, BLOCK, layout=gl.BlockedLayout([8], [64], [NUM_WARPS], [0]))
     for tile in range(program, gl.cdiv(local_elements, BLOCK), gl.num_programs(0)):
         offsets = tile * BLOCK + lanes
         source_offsets = (
-            (offsets // BUNDLE_WIDTH) * 18432
-            + RANK * BUNDLE_WIDTH
-            + offsets % BUNDLE_WIDTH
+            (offsets // WIDTH) * 18432 + RANK * BUNDLE_WIDTH + offsets % WIDTH
         )
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
-            mask = (offsets < local_elements) & (destination < rows * BUNDLE_WIDTH)
+            mask = (offsets < local_elements) & (destination < rows * WIDTH)
             if INT8_BLOCK16:
                 values = load_int8_block16(
                     peers[(RANK + step) % WORLD_SIZE],
@@ -200,6 +203,7 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
     RANK: gl.constexpr,
     FLAG_ROWS: gl.constexpr,
     ROPE: gl.constexpr,
+    GATE: gl.constexpr,
     EPS: gl.constexpr,
     Q_SCALE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
@@ -210,8 +214,10 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
 
     Read this rank's heads from each source row. Apply head-width-64 RMSNorm,
     Q_SCALE to queries, and optional RoPE using positions and cos_sin_cache;
-    compute in FP32 and round once to BF16. Write query/key/value/gate outputs,
-    copying V and gate unchanged. ready_flags protect source reuse. The attention
+    compute in FP32 and round once to BF16. Write query/key/value outputs and,
+    with GATE, the gate output, copying V and gate unchanged. Without GATE the
+    gate columns are not read (the token owner applies its own gate) and gate
+    is unused. ready_flags protect source reuse. The attention
     prologue still owns the KV-cache write. INT8_BLOCK16: source holds INT8
     codes and source_scales their block-16 scales (payload.py), decoded to BF16
     on arrival; otherwise source_scales is unused.
@@ -296,7 +302,10 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
                 (heads[:, None] >= Q_HEADS) & (heads[:, None] < QK_HEADS),
             )
             tail_offsets = source_row + (Q_WIDTH + KV_WIDTH) + copy_lanes
-            tail_mask = copy_lanes < (Q_WIDTH + KV_WIDTH)
+            if GATE:
+                tail_mask = copy_lanes < (Q_WIDTH + KV_WIDTH)
+            else:
+                tail_mask = copy_lanes < KV_WIDTH
             if INT8_BLOCK16:
                 tail = load_int8_block16(peer, scale_peer, tail_offsets, tail_mask)
             else:
@@ -306,12 +315,13 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
             gl.amd.cdna4.buffer_store(
                 tail, value, row * KV_WIDTH + copy_lanes, copy_lanes < KV_WIDTH
             )
-            gl.amd.cdna4.buffer_store(
-                tail,
-                gate,
-                row * Q_WIDTH + copy_lanes - KV_WIDTH,
-                (copy_lanes >= KV_WIDTH) & (copy_lanes < (Q_WIDTH + KV_WIDTH)),
-            )
+            if GATE:
+                gl.amd.cdna4.buffer_store(
+                    tail,
+                    gate,
+                    row * Q_WIDTH + copy_lanes - KV_WIDTH,
+                    (copy_lanes >= KV_WIDTH) & (copy_lanes < (Q_WIDTH + KV_WIDTH)),
+                )
     # All QKVG reads finish before the output projection reuses the producer buffer.
     WAIT_VMEM()
     gl.barrier()

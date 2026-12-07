@@ -47,6 +47,7 @@ from tokenspeed.runtime.layers.attention.linear.layernorm_gated import rmsnorm_f
 from tokenspeed.runtime.layers.hyperconnection import (
     GatedResidualSimple,
     HyperConnectionConfig,
+    prepare_gated_residual_prefill_weights,
 )
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
@@ -85,6 +86,7 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +198,10 @@ class _Qwen4ExpDecoderMixin:
                 prefix=add_prefix("ple", layer_prefix),
             )
 
+    def can_combine_before_attention(self) -> bool:
+        """Whether injection and the attention mixer have no intervening gather or PLE."""
+        return self.ple is None and not self.comm_manager.needs_pre_attn_all_gather()
+
     def _prepare_attention(
         self,
         hidden_states: torch.Tensor,
@@ -204,12 +210,9 @@ class _Qwen4ExpDecoderMixin:
         ctx: ForwardContext,
     ):
         if residuals is not None:
-            if self.ple is None and not self.comm_manager.needs_pre_attn_all_gather():
-                hidden_states, normalized = self.attn_hyper_connection.combine_norm(
-                    hidden_states, residuals
-                )
-                return self.attn_hyper_connection.mix(
-                    hidden_states, normalized=normalized
+            if self.can_combine_before_attention():
+                return self.attn_hyper_connection.combine_mix(
+                    hidden_states, residuals, ctx
                 )
             hidden_states = self.attn_hyper_connection.combine(hidden_states, residuals)
         expected = self.hc_count * self.hidden_size
@@ -244,10 +247,7 @@ class _Qwen4ExpDecoderMixin:
             residuals = self.attn_hyper_connection.norm_for(residual, residuals)
         # The MLP consumes this updated residual immediately, so inject the
         # attention output in the MLP's grouped norm before its mix projection.
-        combined, normalized = self.mlp_hyper_connection.combine_norm(
-            attention_output, residuals
-        )
-        return self.mlp_hyper_connection.mix(combined, normalized=normalized)
+        return self.mlp_hyper_connection.combine_mix(attention_output, residuals, ctx)
 
     def _run_mlp(self, mixed: torch.Tensor, residuals, ctx: ForwardContext):
         num_global_tokens, max_tokens_per_gpu = self.comm_manager.get_num_tokens(ctx)
@@ -555,6 +555,20 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             for layer in self.layers
             if getattr(layer, "indexer", None) is not None
         )
+
+    def prepare_prefill_weights(self) -> None:
+        """Pack the HC sites that consume a combined residual on this rank."""
+        if (
+            global_server_args_dict["numerics"] != "auto"
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            return
+        sites = []
+        for layer_id, layer in enumerate(self.layers):
+            if layer_id and layer.can_combine_before_attention():
+                sites.append(layer.attn_hyper_connection)
+            sites.append(layer.mlp_hyper_connection)
+        prepare_gated_residual_prefill_weights(sites)
 
     def _start_ple_prefetch(
         self, ple: Qwen4ExpPLELayer, input_ids: torch.Tensor, ctx: ForwardContext
@@ -925,6 +939,7 @@ class Qwen4ExpForCausalLM(BaseCausalLM):
         )
 
     def post_quant_warmup(self) -> None:
+        self.model.prepare_prefill_weights()
         _warmup_qwen4_kernels(self.model)
         enable_decode_monokernels(self.model)
 
@@ -978,6 +993,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         )
 
     def post_quant_warmup(self) -> None:
+        self.model.prepare_prefill_weights()
         _warmup_qwen4_kernels(self.model)
         enable_decode_monokernels(self.model)
 
@@ -986,4 +1002,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         return Qwen4ExpForCausalLM.get_model_config_for_expert_location(config)
 
 
-EntryClass = [Qwen4ExpForConditionalGeneration, Qwen4ExpForCausalLM]
+class Qwen4MoeForCausalLM(Qwen4ExpForCausalLM):
+    """Text-only entry for Qwen4 MoE checkpoints."""
+
+
+class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    """Multimodal entry for Qwen4 MoE checkpoints."""
+
+
+EntryClass = [
+    Qwen4ExpForConditionalGeneration,
+    Qwen4ExpForCausalLM,
+    Qwen4MoeForConditionalGeneration,
+    Qwen4MoeForCausalLM,
+]

@@ -671,3 +671,124 @@ def test_lru_full_union_and_oldest_victim_after_hit_only_round():
     assert mapped[0, 0].item() == 10
     assert state.keys[9].item() == 400
     assert state.lru_slots.view(3, 8)[1].cpu().tolist() == [2, 3, 4, 5, 6, 7, 1, 0]
+
+
+def test_offload_adapter_same_layer_prefetch_skips_redundant_seed_and_exposes_read_indices():
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
+        HybridLinearAttnBackend,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.offload_adapter import (
+        KVOffloadAdapter,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+
+    name = "layer.7.latent_kv"
+    host = torch.arange(512 * 16, dtype=torch.int16).view(512, 1, 16).pin_memory()
+    config = KVOffloadConfig(
+        field_ids=(name,),
+        hot_tokens=16,
+        reserved_tokens=4,
+        request_slots=3,
+        topk=8,
+        queries=2,
+        host_budget_bytes=1 << 20,
+        overlap=True,
+        cyclic_tokens=0,
+        selection_consumers=((name, name),),
+        device_rows=128,
+    )
+    arena = SimpleNamespace(
+        device="cuda",
+        field=lambda _: host,
+        plan=SimpleNamespace(
+            fields=(SimpleNamespace(field_id=name, group_id="full_attention"),)
+        ),
+    )
+    engine = make_offload(arena, config)
+    arena.offload = engine
+
+    page_table = torch.arange(8, dtype=torch.int32, device="cuda").view(1, 8)
+    full_writes = torch.tensor([300, 301], dtype=torch.int32, device="cuda")
+
+    class _FakeRouter:
+        def __init__(self):
+            self.decode_write_locations = SimpleNamespace(
+                by_group={"full_attention": full_writes}
+            )
+            self._offload_adapter = None
+
+        def group_view(self, group, bs):
+            assert group == "full_attention" and bs == 1
+            return SimpleNamespace(page_table=page_table, kernel_page_size=8)
+
+        def write_locations(self, layer, mode):
+            return full_writes
+
+    router = _FakeRouter()
+    pool = SimpleNamespace(arena=arena, layer_fields={(7, "latent_kv"): name})
+    adapter = KVOffloadAdapter(router, pool)
+    router._offload_adapter = adapter
+
+    seed_calls = 0
+    real_seed = engine.seed
+
+    def counting_seed(field_name, *args):
+        nonlocal seed_calls
+        seed_calls += 1
+        return real_seed(field_name, *args)
+
+    engine.seed = counting_seed
+
+    layer7 = SimpleNamespace(layer_id=7)
+    layer0 = SimpleNamespace(layer_id=0)
+    requests = torch.tensor([1], dtype=torch.int32, device="cuda")
+    positions = torch.tensor([24, 25], dtype=torch.int32, device="cuda")
+    selection = torch.tensor(
+        [[10, 11, 300, -1, -1, -1, -1, -1], [10, 12, 300, 301, -1, -1, -1, -1]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    # Verify router and HybridLinearAttnBackend expose offloads_sparse_kv & sparse_kv_read_indices.
+    router.offloads_sparse_kv = CacheGroupRouter.offloads_sparse_kv.__get__(router)
+    router.sparse_kv_read_indices = CacheGroupRouter.sparse_kv_read_indices.__get__(
+        router
+    )
+    hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+    hybrid.full_attn_backend = router
+    hybrid.linear_attn_backend = SimpleNamespace(
+        offloads_sparse_kv=lambda layer: False,
+        sparse_kv_read_indices=lambda layer, sel: sel,
+    )
+    hybrid._backend_for_layer = lambda lid: (
+        router if lid == 7 else hybrid.linear_attn_backend
+    )
+
+    assert hybrid.offloads_sparse_kv(layer7) is True
+    assert hybrid.offloads_sparse_kv(layer0) is False
+
+    adapter.begin(requests, num_extends=0, stream=torch.cuda.current_stream())
+    with pytest.raises(RuntimeError, match="without a prepare_sparse_kv_access"):
+        hybrid.sparse_kv_read_indices(layer7, selection)
+    adapter.prefetch(layer7, selection, positions)
+    assert seed_calls == 1
+    assert engine.fields[name].prefetched is True
+
+    hot_writes = adapter.prepare(layer7, selection, positions, ForwardMode.DECODE)
+    # Prepare must not re-run _seed on the execution stream while prefetch ran.
+    assert seed_calls == 1
+    assert engine.fields[name].prefetched is False
+    assert hot_writes.shape == full_writes.shape
+
+    hot_reads = hybrid.sparse_kv_read_indices(layer7, selection)
+    assert torch.equal(hybrid.sparse_kv_read_indices(layer0, selection), selection)
+    state = engine.fields[name]
+    history_mask = (selection >= 0) & (selection < 300)
+    assert torch.equal(
+        state.device[hot_reads[history_mask].long()].cpu(),
+        host[selection[history_mask].cpu().long()],
+    )
+    assert torch.equal(hot_reads[selection < 0], selection[selection < 0])

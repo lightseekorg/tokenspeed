@@ -127,7 +127,7 @@ def _kv_producer_options(
 def mooncake_store_library() -> str:
     """The Mooncake store library the engine host loads:
     ``TOKENSPEED_MOONCAKE_STORE_LIBRARY``, else the store's C ABI the
-    tokenspeed-mooncake wheel installs."""
+    installed Mooncake wheel ships."""
     from tokenspeed.runtime.utils.env import envs
 
     override = envs.TOKENSPEED_MOONCAKE_STORE_LIBRARY.get()
@@ -136,14 +136,13 @@ def mooncake_store_library() -> str:
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
         raise ImportError(
-            "Please install tokenspeed-mooncake to use --kvstore-storage-backend "
-            "mooncake."
+            "Please install Mooncake to use --kvstore-storage-backend mooncake."
         )
     path = os.path.join(spec.submodule_search_locations[0], "libmooncake_store.so")
     if not os.path.exists(path):
         raise RuntimeError(
-            f"{path} is missing: the L3 store needs a tokenspeed-mooncake build "
-            "with the store's C ABI"
+            f"{path} is missing: the L3 store needs a Mooncake build with the "
+            "store's C ABI"
         )
     return path
 

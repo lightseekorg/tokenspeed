@@ -72,12 +72,15 @@ cfg.max_batch_size = 8
 cfg.max_resident_requests = 8
 cfg.num_device_pages = 64
 cfg.num_snapshot_pages = 1
-cfg.disable_l2_cache = True
+cfg.disable_l2_cache = False
+cfg.num_host_pages = 64
+cfg.host_group_packing = [8]
+cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity=4, total_pages=64, cache_blocks_per_lcm_block=8,
     attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count=8)]
 cfg.peer_config = ts.PeerConfig(name=name, incarnation=1, max_leases=8, soft_pin_us=1000000,
     hard_pin_us=1000000, lookup_timeout_us=timeout_us, min_fetch_tokens=4,
-    landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0, host_ready_timeout_us=0,
+    landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=128, host_block_bytes=[1], host_rank_count=8, host_ready_timeout_us=1000000,
     versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#;
@@ -115,7 +118,7 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
                     page_stride: 64,
                     bytes: 64,
                 }],
-                host: disk.then(|| HostPool {
+                host: Some(HostPool {
                     address: address + 0x100000,
                     groups: vec![HostGroup {
                         parent_bytes: 64,
@@ -130,11 +133,7 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
                 geometry,
                 bounds: vec![64],
                 disk_bounds: if disk { vec![64] } else { vec![] },
-                regions: if disk {
-                    vec![(address, 4096), (address + 0x100000, 4096)]
-                } else {
-                    vec![(address, 4096)]
-                },
+                regions: vec![(address, 4096), (address + 0x100000, 4096)],
             }
             .encode(rank)
         })
@@ -144,7 +143,6 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
 
 #[derive(Debug, Clone, Copy)]
 enum Delivery {
-    Recompute,
     DuringForward,
     DelayedAgreement,
     Late,
@@ -192,12 +190,14 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
     let origin = Instant::now();
     let _endpoint = start_endpoint(
         listener,
-        layout.clone(),
-        Generation {
-            name: name.clone(),
-            incarnation: 1,
-            epoch: 1,
-        },
+        Arc::new(Mutex::new(Some((
+            Generation {
+                name: name.clone(),
+                incarnation: 1,
+                epoch: 1,
+            },
+            layout.clone(),
+        )))),
     )
     .unwrap();
     let meshes = replica_meshes();
@@ -222,12 +222,6 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             5_000_000,
             Duration::from_secs(1),
         );
-        if i == 0 && matches!(delivery, Delivery::Recompute) {
-            // Only the leader saw an expensive last-shard completion.
-            for cost in &mut c.costs {
-                cost.observe(128, false, 500_000);
-            }
-        }
         c.known
             .insert(source.name.clone(), (source.clone(), layout.clone()));
         let control = Arc::new(Mutex::new(c));
@@ -243,7 +237,6 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         );
         controls.push(control);
         let mut scheduler = caches[i].lock();
-        assert!(scheduler.enable_async_device_peer(false));
         scheduler
             .submit_requests(&[RequestSpec {
                 admission_id: 0,
@@ -359,13 +352,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             .advance(Control::unpack(&reports).unwrap(), s, None, &mut round)
             .unwrap();
         assert_eq!(round.events.len(), 1);
-        if matches!(delivery, Delivery::Recompute) {
-            assert_eq!(
-                round.decisions,
-                vec![("follow".to_string(), "adaptive_recompute")]
-            );
-        }
-        let hit = !matches!(delivery, Delivery::Late | Delivery::Recompute);
+        let hit = !matches!(delivery, Delivery::Late);
         assert_eq!(round.events[0].num_tokens, if hit { 128 } else { 0 });
         eprintln!("case={delivery:?} rank={rank} timeout_ms={} holder_send_ms={:.2} scheduler_delivery_ms={:.2} tokens={}",budget.as_millis(), sent.as_secs_f64()*1000.0,issued.elapsed().as_secs_f64()*1000.0,round.events[0].num_tokens);
         s.advance_peer(now, &round.events).unwrap();
@@ -392,16 +379,6 @@ fn eight_schedulers_keep_timely_sharded_answers_across_a_long_forward() {
             || thread::sleep(Duration::from_millis(400)),
         );
     }
-}
-
-#[test]
-fn all_readers_follow_the_leader_group_cost_even_when_followers_would_read() {
-    exercise(
-        Delivery::Recompute,
-        Duration::from_millis(300),
-        || {},
-        || thread::sleep(Duration::from_millis(400)),
-    );
 }
 
 #[test]
@@ -462,7 +439,6 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             .collect();
         let sched = scheduler(&reader.name, Duration::from_millis(50));
         let mut sched = sched.lock();
-        assert!(sched.enable_async_device_peer(false));
         sched
             .submit_requests(&[spec("follow", &holder.name)])
             .unwrap();
@@ -494,7 +470,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             now_us: 2,
             ..Default::default()
         };
-        a.answer(&answer, 2, true, &mut round);
+        a.answer(&answer, 2, &mut round);
         assert!(round.events[0].num_tokens > 0);
         sched.advance_peer(2, &round.events).unwrap();
         let now = 2 + wait();
@@ -586,7 +562,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             assert_eq!(grant, Some(Message::Grant(key.clone(), new.clone(), ok)));
         }
         use super::super::read::Arena;
-        let arena = Arena::new(131072);
+        let arena = Arena::new(0x100000 + 131072);
         let addr = |base: u64, block: i32| {
             base + 4096 * ((block - 1) % 8) as u64 + 64 * (1 + (block - 1) / 8) as u64
         };
@@ -602,7 +578,6 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         let mut done = Vec::new();
         for a in &mut readers {
             a.grant(key, new, ok, now);
-            a.fence();
             let wait = Instant::now();
             loop {
                 if let (Some(v), _) = a.tick(
@@ -678,7 +653,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         for page in &f.destinations {
             let expected = if ok { 1 + page.slot as u8 } else { 0 };
             assert_eq!(
-                arena.read_bytes(addr(65536, page.block_id), 64),
+                arena.read_bytes(addr(0x100000 + 65536, page.block_id) - 64, 64),
                 vec![expected; 64]
             );
         }
@@ -742,9 +717,7 @@ fn a_worker_forwards_attribution_even_without_scheduler_events() {
         ..Default::default()
     };
     assert!(!round.has_feedback());
-    round
-        .decisions
-        .push(("follow".into(), "adaptive_recompute"));
+    round.decisions.push(("follow".into(), "lookup_miss"));
     assert!(round.has_feedback());
 }
 
@@ -799,41 +772,20 @@ fn tiered_offer(
 }
 
 #[test]
-fn slow_disk_reads_do_not_price_host_or_device_host_offers() {
-    let layout = layout_at(4096, true);
-    let mut costs = [ReadCost::default(); 32];
-    for slow in [
-        [PeerTier::Disk, PeerTier::Disk],
-        [PeerTier::Device, PeerTier::Disk],
-    ] {
-        let (a, k, _, pages, _) = tiered_offer(&layout, slow, 0);
-        let path = a.estimated_read_path(&k, &layout, 8, &pages).unwrap();
-        costs[path.bucket].observe(8, path.remote, 500_000);
-    }
-    for (tiers, recompute) in [
-        ([PeerTier::Disk, PeerTier::Disk], true),
-        ([PeerTier::Device, PeerTier::Disk], true),
-        ([PeerTier::Host, PeerTier::Host], false),
-        ([PeerTier::Device, PeerTier::Host], false),
-    ] {
-        let (mut a, k, _, pages, reply) = tiered_offer(&layout, tiers, 0);
-        let path = a.estimated_read_path(&k, &layout, 8, &pages).unwrap();
-        let economical = costs[path.bucket].economical(8, path.remote, 1000);
+fn an_offer_must_extend_the_local_prefix() {
+    let layout = layout();
+    for (local_tokens, expected) in [(7, 8), (8, 0), (9, 0)] {
+        let (mut attempt, _, _, _, reply) =
+            tiered_offer(&layout, [PeerTier::Device, PeerTier::Host], local_tokens);
         let mut round = PeerRound::default();
-        a.answer(&reply, 1000, economical, &mut round);
-        assert_eq!(round.events[0].num_tokens, if recompute { 0 } else { 8 });
-        assert_eq!(
-            round
-                .decisions
-                .iter()
-                .any(|(_, reason)| *reason == "adaptive_recompute"),
-            recompute
-        );
+        attempt.answer(&reply, 1000, &mut round);
+        assert_eq!(round.events[0].num_tokens, expected);
+        assert_eq!(round.events[0].checkpoint.is_empty(), expected == 0);
     }
 }
 
 #[test]
-fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
+fn a_reserved_suffix_publishes_once_after_closure_or_freeze() {
     let layout = layout();
     for (local_tokens, ack) in [
         (0, Some(Closure::Closed)),
@@ -842,11 +794,8 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
     ] {
         let (mut a, k, offer, pages, reply) =
             tiered_offer(&layout, [PeerTier::Host, PeerTier::Device], local_tokens);
-        let device = ReadPath::from_tiers(&k, 8, [PeerTier::Device].into_iter()).unwrap();
-        let estimated = a.estimated_read_path(&k, &layout, 8, &pages).unwrap();
-        assert_eq!(estimated == device, local_tokens == 4);
         let mut round = PeerRound::default();
-        a.answer(&reply, 2, true, &mut round);
+        a.answer(&reply, 2, &mut round);
         // Even when lookup saw no local hit, by reservation time slot zero is local.
         let vote = a
             .reserve(
@@ -858,6 +807,7 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
                     end_tokens: 8,
                     destinations: vec![PeerPageView {
                         block_id: 1,
+                        tier: PeerTier::Host,
                         ..pages[1]
                     }],
                     checkpoint: vec![],
@@ -874,7 +824,7 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
             a.vote(i, &vote, 5_000_000, 20, &mut round);
         }
         a.grant(&k, &offer, true, 25);
-        assert!(a.take_read_sample(26).is_none());
+        round.events.clear();
         let mut done = vote;
         done.stage = DONE;
         done.value = if ack.is_none() { 2 } else { 1 };
@@ -882,27 +832,34 @@ fn tier_feedback_follows_the_reserved_suffix_once_per_business_outcome() {
             a.vote(i, &done, 5_000_000, 50, &mut round);
         }
         if let Some(closure) = ack {
-            assert!(a.take_read_sample(60).is_none());
+            assert!(round.events.is_empty());
+            a.ack(&k, offer.id, Disposition::Complete, closure, &mut round);
             a.ack(&k, offer.id, Disposition::Complete, closure, &mut round);
         }
-        assert_eq!(
-            a.take_read_sample(70),
-            Some((
-                device,
-                4,
-                if ack.is_none() { 50 } else { 30 },
-                ack == Some(Closure::Closed)
-            ))
-        );
         a.tick(100, None, None, Duration::from_secs(1), 100, &mut round);
-        assert!(a.take_read_sample(100).is_none());
+        assert_eq!(round.events.len(), 1);
+        let event = &round.events[0];
+        assert_eq!(
+            event.kind,
+            if ack.is_some() {
+                PeerEventKind::FetchDone
+            } else {
+                PeerEventKind::FetchFrozen
+            }
+        );
+        assert_eq!(
+            event.num_tokens,
+            if ack == Some(Closure::Closed) { 8 } else { 0 }
+        );
     }
 }
 
 #[test]
 fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
     let disk = layout_at(4096, true);
-    let (a, k, offer, _, reply) = tiered_offer(&disk, [PeerTier::Device, PeerTier::Disk], 4);
+    let (mut a, k, offer, _, reply) = tiered_offer(&disk, [PeerTier::Device, PeerTier::Disk], 4);
+    let mut round = PeerRound::default();
+    a.answer(&reply, 1000, &mut round);
     let fetch = PeerFetchView {
         lease: a.lookup.lease.clone(),
         request_id: a.lookup.request_id.clone(),
@@ -912,7 +869,7 @@ fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
         tokens: a.lookup.tokens.clone(),
         destinations: vec![],
         prefix_hashes: vec![],
-        checkpoint: reply.encode(),
+        checkpoint: round.events.pop().unwrap().checkpoint,
     };
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), disk)).is_some());
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), layout())).is_none());

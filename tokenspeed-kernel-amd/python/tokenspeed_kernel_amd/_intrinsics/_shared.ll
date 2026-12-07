@@ -80,3 +80,38 @@ write:
 done:
   ret i32 0
 }
+
+; Masked atomics: only lanes with a nonzero %live update memory (a wave
+; without one skips the access); other lanes return 0.
+
+; Where the element equals %compare, replace it with %value; return the old
+; element.
+define i32 @__tokenspeed_shared_compare_swap_i32_masked(i32 %address, i32 %index, i32 %compare, i32 %value, i32 %live) alwaysinline {
+entry:
+  %enabled = icmp ne i32 %live, 0
+  br i1 %enabled, label %swap, label %done
+swap:
+  %base = inttoptr i32 %address to ptr addrspace(3)
+  %ptr = getelementptr i32, ptr addrspace(3) %base, i32 %index
+  %pair = cmpxchg ptr addrspace(3) %ptr, i32 %compare, i32 %value syncscope("workgroup") monotonic monotonic, align 4
+  %old = extractvalue { i32, i1 } %pair, 0
+  br label %done
+done:
+  %result = phi i32 [ %old, %swap ], [ 0, %entry ]
+  ret i32 %result
+}
+
+; OR %value into the element; return the old element.
+define i32 @__tokenspeed_shared_or_i32_masked(i32 %address, i32 %index, i32 %value, i32 %live) alwaysinline {
+entry:
+  %enabled = icmp ne i32 %live, 0
+  br i1 %enabled, label %update, label %done
+update:
+  %base = inttoptr i32 %address to ptr addrspace(3)
+  %ptr = getelementptr i32, ptr addrspace(3) %base, i32 %index
+  %old = atomicrmw or ptr addrspace(3) %ptr, i32 %value syncscope("workgroup") monotonic, align 4
+  br label %done
+done:
+  %result = phi i32 [ %old, %update ], [ 0, %entry ]
+  ret i32 %result
+}

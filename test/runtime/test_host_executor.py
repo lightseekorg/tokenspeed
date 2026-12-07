@@ -91,6 +91,14 @@ class _SyntheticPool:
 
 def _ratio_alignment_rank(rank, rendezvous):
     torch = import_module("torch")
+    # Import the executor before the group exists. Its imports reach
+    # torch.distributed.nn, whose functions take group.WORLD as a default
+    # argument: evaluated with the group up, those defaults keep the Gloo group
+    # alive past destroy_process_group to interpreter exit. There, a Gloo
+    # worker thread that frees a collective's tensor needs the GIL and aborts
+    # the process ("terminate called without an active exception").
+    tests = TestHostMemoryShareTest()
+    tests.setup_method()
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -99,8 +107,6 @@ def _ratio_alignment_rank(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
-        tests = TestHostMemoryShareTest()
-        tests.setup_method()
         executor, _ = tests._build(
             available_gb=956,
             nprocs_per_node=2,
@@ -118,6 +124,9 @@ def _registration_limit_rank(rank, rendezvous):
     import mmap
 
     torch = import_module("torch")
+    # Import the executor before the group exists (see _ratio_alignment_rank).
+    tests = TestHostMemoryShareTest()
+    tests.setup_method()
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -126,8 +135,6 @@ def _registration_limit_rank(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
-        tests = TestHostMemoryShareTest()
-        tests.setup_method()
         # Two pages fit rank 0's LCM block, but not rank 1's three-page block.
         # Both must reject the limit before allocating Host storage.
         with pytest.raises(ValueError, match="on every rank"):
@@ -332,6 +339,10 @@ class TestGroupAwareWireTest:
         executor._ready_load_acks = []
         executor._completions = _lanes_module().CompletionQueue()
         executor._load_poisoned = False
+        executor._unretired_write_event = None
+        executor._unretired_load_event = None
+        executor._l2_uses_kernel_transfers = device_rows is not None
+        executor._snapshot_uses_kernel_transfers = False
         executor.load_stream = object() if load_stream is None else load_stream
         executor.transfer_backend = backend
         executor._memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -549,6 +560,10 @@ class TestGroupAwareWireTest:
         )
         executor.host_storage = SimpleNamespace(host_buffer="host")
         executor.transfer_backend = "auto"
+        executor._unretired_write_event = None
+        executor._unretired_load_event = None
+        executor._l2_uses_kernel_transfers = True
+        executor._snapshot_uses_kernel_transfers = False
         executor._completions = lanes_module.CompletionQueue()
         executor.block_owners = _identity_owners()
         executor.write_stream = Mock(name="write_stream")
@@ -2401,10 +2416,21 @@ class TestCompactLayoutRoundTripTest:
         self.CacheTransferLayout = CacheTransferLayout
 
     def _make_executor(
-        self, layout, *, draft_layout=None, io_backend, kvp_rank, arena=None
+        self,
+        layout,
+        *,
+        draft_layout=None,
+        io_backend,
+        kvp_rank,
+        arena=None,
+        snapshot_pool=NO_POOL,
+        slot_state_exporters=None,
     ):
-        """One rank's executor over ``layout``: its arena replicated unless
-        ``arena`` is given, this rank ``kvp_rank`` of its group's owners."""
+        """Build one rank's HostCacheExecutor over ``layout``.
+
+        Uses a replicated arena unless ``arena`` is given, with this rank at
+        ``kvp_rank``.
+        """
         pool = _SyntheticPool(layout, arena)
         draft_pool = (
             _SyntheticPool(draft_layout, pool.arena)
@@ -2420,8 +2446,8 @@ class TestCompactLayoutRoundTripTest:
                 l2_tier=True,
                 host_ratio=1.0,
                 host_size_gb=0,
-                snapshot_pool=NO_POOL,
-                slot_state_exporters=None,
+                snapshot_pool=snapshot_pool,
+                slot_state_exporters=slot_state_exporters,
                 io_backend=io_backend,
                 attn_tp_rank=0,
                 kvp_rank=kvp_rank,
@@ -2942,6 +2968,351 @@ class TestCompactLayoutRoundTripTest:
             assert [int(e.op_id) for e in executor.poll_results()] == [2]
         assert device[40:44].tolist() == [0x31] * 4
         assert device[44:48].tolist() == [0x32] * 4
+
+    @pytest.mark.parametrize("io_backend", ["kernel", "direct"])
+    def test_fence_pending_transfers_orders_kernel_io_and_skips_dma(self, io_backend):
+        """Kernel-IO writes/loads fence on GPU while direct DMA stays async."""
+        from tokenspeed.runtime.cache.transfer.ops import (
+            CacheTransfer,
+            PrefixLoadOp,
+            PrefixLoadTelemetry,
+        )
+
+        torch = self.torch
+        hold_back_cycles = 200_000_000
+        device = torch.full((128,), 0xCC, dtype=torch.uint8, device="cuda")
+        layout = self.CacheTransferLayout(
+            num_lcm_blocks=4,
+            groups=(
+                self.CacheGroupLayout(
+                    group_id="full",
+                    cache_blocks_per_lcm_block=1,
+                    fields=(
+                        self.CacheField("layer.0.k", 0, 8, 16, 4),
+                        self.CacheField("layer.1.k", 0, 12, 16, 4),
+                    ),
+                ),
+            ),
+            buffers=(device,),
+            consumers=(("layer.0.k",), ("layer.1.k",)),
+        )
+        executor, _, _ = self._make_executor(layout, io_backend=io_backend, kvp_rank=0)
+        fence_stream = torch.cuda.Stream()
+        execution_stream = torch.cuda.Stream()
+        marker = torch.zeros(1, dtype=torch.int32, device="cuda")
+        observed = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+        class _WriteBackOp:
+            def __init__(self, op_id: int, src: int, dst: int, *, pinned: bool):
+                self.op_ids = [op_id]
+                self.group_ids = [[0]]
+                self.src_pages = [[src]]
+                self.dst_pages = [[dst]]
+                self.source_pinned = [pinned]
+
+        def _hold_and_mark(stream) -> None:
+            marker.zero_()
+            observed.zero_()
+            torch.cuda.synchronize()
+            with torch.cuda.stream(stream):
+                torch.cuda._sleep(hold_back_cycles)
+                marker.fill_(1)
+
+        def _sample_marker_on_fence_stream() -> int:
+            with torch.cuda.stream(fence_stream):
+                observed.copy_(marker)
+            fence_stream.synchronize()
+            return int(observed.item())
+
+        device[24:28].fill_(0x51)
+        device[28:32].fill_(0x52)
+        torch.cuda.synchronize()
+
+        with patch.object(
+            self.executor_module.Cache, "WriteBackOp", _WriteBackOp, create=True
+        ):
+            # Stream-ordered write-backs fence inside submit_write_backs under
+            # both backends and leave no second fence pending.
+            _hold_and_mark(executor.write_stream)
+            executor.submit_write_backs(
+                [_WriteBackOp(1, 1, 1, pinned=False)],
+                prerequisite_stream=execution_stream,
+                fence_stream=fence_stream,
+            )
+            assert _sample_marker_on_fence_stream() == 1
+            torch.cuda.synchronize()
+            assert [int(e.op_id) for e in executor.poll_results()] == [1]
+
+            _hold_and_mark(executor.write_stream)
+            executor.fence_pending_transfers(fence_stream)
+            assert _sample_marker_on_fence_stream() == 0
+            assert not executor.write_stream.query()
+            torch.cuda.synchronize()
+
+            # Pinned write-backs never fence inside submit_write_backs; only
+            # kernel IO fences during fence_pending_transfers.
+            _hold_and_mark(executor.write_stream)
+            executor.submit_write_backs(
+                [_WriteBackOp(2, 1, 2, pinned=True)],
+                prerequisite_stream=execution_stream,
+                fence_stream=fence_stream,
+            )
+            assert _sample_marker_on_fence_stream() == 0
+            assert not executor.write_stream.query()
+            executor.fence_pending_transfers(fence_stream)
+            if io_backend == "kernel":
+                assert _sample_marker_on_fence_stream() == 1
+            else:
+                assert _sample_marker_on_fence_stream() == 0
+                assert not executor.write_stream.query()
+            torch.cuda.synchronize()
+            assert [int(e.op_id) for e in executor.poll_results()] == [2]
+
+            # Once retired, a repeated fence call does not stall on later work.
+            _hold_and_mark(executor.write_stream)
+            executor.fence_pending_transfers(fence_stream)
+            assert _sample_marker_on_fence_stream() == 0
+            assert not executor.write_stream.query()
+            torch.cuda.synchronize()
+
+        # L2 prefix loads (_start_loading) fence only under kernel IO.
+        device[40:48].fill_(0xEE)
+        _hold_and_mark(executor.load_stream)
+        load_op = PrefixLoadOp(
+            op_id=3,
+            request_id="req-3",
+            telemetry=PrefixLoadTelemetry(
+                admission_id=1,
+                op_generation=1,
+                request_pool_index=1,
+                slot_generation=1,
+            ),
+            transfers=(CacheTransfer(0, 2, 2, "h0", 0),),
+        )
+        executor.submit_load_backs([load_op], prerequisite_stream=fence_stream)
+        executor.fence_pending_transfers(fence_stream)
+        if io_backend == "kernel":
+            assert _sample_marker_on_fence_stream() == 1
+        else:
+            assert _sample_marker_on_fence_stream() == 0
+            assert not executor.load_stream.query()
+        torch.cuda.synchronize()
+        assert [int(e.op_id) for e in executor.poll_results()] == [3]
+        assert device[40:44].tolist() == [0x51] * 4
+        assert device[44:48].tolist() == [0x52] * 4
+
+        # Once retired, a repeated fence call does not stall on later load work.
+        _hold_and_mark(executor.load_stream)
+        executor.fence_pending_transfers(fence_stream)
+        assert _sample_marker_on_fence_stream() == 0
+        assert not executor.load_stream.query()
+        torch.cuda.synchronize()
+
+    def test_fence_pending_transfers_orders_restore_and_failure_tails(self):
+        """Restores and partial-launch failures record stream tail fences."""
+        import tokenspeed.runtime.cache.transfer.lanes as lanes_module
+        from tokenspeed.runtime.cache.transfer.ops import (
+            CacheTransfer,
+            HostTier,
+            PrefixLoadOp,
+            PrefixLoadTelemetry,
+            RestoreOp,
+            SnapshotOp,
+        )
+        from tokenspeed.runtime.execution.slot_state import (
+            pack_slot_rows,
+            slot_state_image_bytes,
+            unpack_slot_rows,
+        )
+
+        torch = self.torch
+        hold_back_cycles = 200_000_000
+
+        class _CudaSlotState:
+            token_derived_slot_state: tuple[str, ...] = ()
+            constant_slot_state: tuple[str, ...] = ()
+
+            def __init__(self) -> None:
+                self.rows = torch.zeros((4, 4), dtype=torch.int32, device="cuda")
+
+            def slot_state_bytes(self) -> int:
+                return slot_state_image_bytes((self.rows[0],))
+
+            def export_slot_state(
+                self, slot: int, out: torch.Tensor, stream, *, admission_id: int
+            ) -> None:
+                del admission_id
+                pack_slot_rows((self.rows[slot],), out, stream)
+
+            def import_slot_state(
+                self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+            ) -> None:
+                del admission_id
+                unpack_slot_rows((self.rows[slot],), src, stream)
+
+        class _WriteBackOp:
+            def __init__(self, op_id: int, src: int, dst: int, *, pinned: bool):
+                self.op_ids = [op_id]
+                self.group_ids = [[0]]
+                self.src_pages = [[src]]
+                self.dst_pages = [[dst]]
+                self.source_pinned = [pinned]
+
+        snapshot_pool = RetractionPoolRequest(
+            host_gb=0.0,
+            ratio=1.0,
+            max_retracted_requests=2,
+            tail_lcm_blocks_per_request=2,
+        )
+        fence_stream = torch.cuda.Stream()
+        execution_stream = torch.cuda.Stream()
+        marker = torch.zeros(1, dtype=torch.int32, device="cuda")
+        observed = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+        def _hold_and_mark(stream) -> None:
+            marker.zero_()
+            observed.zero_()
+            torch.cuda.synchronize()
+            with torch.cuda.stream(stream):
+                torch.cuda._sleep(hold_back_cycles)
+                marker.fill_(1)
+
+        def _sample_marker() -> int:
+            with torch.cuda.stream(fence_stream):
+                observed.copy_(marker)
+            fence_stream.synchronize()
+            return int(observed.item())
+
+        # Restores with slot-state imports fence under both kernel and direct IO.
+        for io_backend in ("kernel", "direct"):
+            device = torch.full((128,), 0xCC, dtype=torch.uint8, device="cuda")
+            layout = self.CacheTransferLayout(
+                num_lcm_blocks=4,
+                groups=(
+                    self.CacheGroupLayout(
+                        group_id="full",
+                        cache_blocks_per_lcm_block=1,
+                        fields=(self.CacheField("layer.0.k", 0, 8, 16, 4),),
+                    ),
+                ),
+                buffers=(device,),
+                consumers=(("layer.0.k",),),
+            )
+            slot_state = _CudaSlotState()
+            slot_state.rows[1].copy_(torch.tensor([7, 8, 9, 10], dtype=torch.int32))
+            executor, _, _ = self._make_executor(
+                layout,
+                io_backend=io_backend,
+                kvp_rank=0,
+                snapshot_pool=snapshot_pool,
+                slot_state_exporters=(slot_state,),
+            )
+            device[24:28].fill_(0x6A)
+            torch.cuda.synchronize()
+            snap = SnapshotOp(
+                op_id=10,
+                request_id="r10",
+                admission_id=10,
+                request_pool_index=1,
+                snapshot_slot=1,
+                transfers=(CacheTransfer(0, 1, 1, "", 0),),
+            )
+            executor.submit_write_backs(
+                [snap],
+                prerequisite_stream=execution_stream,
+                fence_stream=fence_stream,
+            )
+            torch.cuda.synchronize()
+            assert [int(e.op_id) for e in executor.poll_results()] == [10]
+
+            device[40:44].fill_(0x00)
+            slot_state.rows[2].zero_()
+            _hold_and_mark(executor.load_stream)
+            restore = RestoreOp(
+                op_id=11,
+                request_id="r10",
+                admission_id=10,
+                request_pool_index=2,
+                snapshot_slot=1,
+                transfers=(CacheTransfer(0, 1, 2, "", 0),),
+                source_tier=(HostTier.SNAPSHOT_POOL,),
+            )
+            executor.submit_load_backs([restore], prerequisite_stream=fence_stream)
+            executor.fence_pending_transfers(fence_stream)
+            assert _sample_marker() == 1
+            torch.cuda.synchronize()
+            assert [int(e.op_id) for e in executor.poll_results()] == [11]
+            assert device[40:44].tolist() == [0x6A] * 4
+            assert slot_state.rows[2].tolist() == [7, 8, 9, 10]
+
+            if io_backend != "kernel":
+                continue
+
+            # Failure tails on kernel IO: pinned write, load-back, and restore.
+            with (
+                patch.object(
+                    self.executor_module.Cache,
+                    "WriteBackOp",
+                    _WriteBackOp,
+                    create=True,
+                ),
+                patch.object(
+                    lanes_module,
+                    "transfer_cache_blocks",
+                    side_effect=RuntimeError("pinned d2h failed"),
+                ),
+            ):
+                _hold_and_mark(executor.write_stream)
+                with pytest.raises(RuntimeError, match="pinned d2h failed"):
+                    executor.submit_write_backs(
+                        [_WriteBackOp(12, 1, 1, pinned=True)],
+                        prerequisite_stream=execution_stream,
+                        fence_stream=fence_stream,
+                    )
+                assert _sample_marker() == 0
+                assert not executor.write_stream.query()
+                executor.fence_pending_transfers(fence_stream)
+                assert _sample_marker() == 1
+                torch.cuda.synchronize()
+
+            load_op = PrefixLoadOp(
+                op_id=13,
+                request_id="r13",
+                telemetry=PrefixLoadTelemetry(
+                    admission_id=13,
+                    op_generation=1,
+                    request_pool_index=1,
+                    slot_generation=1,
+                ),
+                transfers=(CacheTransfer(0, 1, 2, "h13", 0),),
+            )
+            with patch.object(
+                self.executor_module,
+                "transfer_cache_blocks",
+                side_effect=RuntimeError("h2d kernel failed"),
+            ):
+                _hold_and_mark(executor.load_stream)
+                with pytest.raises(RuntimeError, match="h2d kernel failed"):
+                    executor.submit_load_backs(
+                        [load_op], prerequisite_stream=fence_stream
+                    )
+                executor.fence_pending_transfers(fence_stream)
+                assert _sample_marker() == 1
+                torch.cuda.synchronize()
+
+            with patch.object(
+                slot_state,
+                "import_slot_state",
+                side_effect=RuntimeError("slot import failed"),
+            ):
+                _hold_and_mark(executor.load_stream)
+                with pytest.raises(RuntimeError, match="slot import failed"):
+                    executor.submit_load_backs(
+                        [restore], prerequisite_stream=fence_stream
+                    )
+                executor.fence_pending_transfers(fence_stream)
+                assert _sample_marker() == 1
+                torch.cuda.synchronize()
 
 
 if __name__ == "__main__":

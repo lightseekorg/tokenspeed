@@ -10,7 +10,7 @@ from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_kernel_page_size,
 )
-from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHACacheFormat, MHAConfig
 from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -38,19 +38,19 @@ def create_cache_arena(
     )
 
 
-def _mha_pool_class(family: str, *, mxfp8: bool) -> type[CachePool]:
-    """The MHA-shaped pool for one family, in its plain or mxfp8 variant.
-
-    All supported families take the same arguments; only the recurrent-state
-    aliasing (and the scale planes) differ, which is the class's business, not
-    the caller's.
-    """
+def _mha_pool_class(
+    family: str,
+    *,
+    cache_format: MHACacheFormat,
+) -> type[CachePool]:
+    """Return the MHA pool class for a family and cache layout."""
     from tokenspeed.runtime.layers.attention.kv_cache.hybrid_inkling import (
         HybridInklingTokenToKVPool,
         HybridInklingTokenToKVPoolMXFP8,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
         HybridMHATokenToKVPool,
+        HybridMHATokenToKVPoolFP4,
         HybridMHATokenToKVPoolMXFP8,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.mha import (
@@ -58,6 +58,13 @@ def _mha_pool_class(family: str, *, mxfp8: bool) -> type[CachePool]:
         MHATokenToKVPoolMXFP8,
     )
 
+    if cache_format is MHACacheFormat.FP4:
+        if family != "qwen4_exp":
+            raise ValueError(
+                "FP4 KV cache requires Qwen4-Exp QSA attention, "
+                f"got family {family!r}"
+            )
+        return HybridMHATokenToKVPoolFP4
     by_family = {
         "mha": (MHATokenToKVPool, MHATokenToKVPoolMXFP8),
         "inkling": (HybridInklingTokenToKVPool, HybridInklingTokenToKVPoolMXFP8),
@@ -65,8 +72,8 @@ def _mha_pool_class(family: str, *, mxfp8: bool) -> type[CachePool]:
         "qwen4_exp": (HybridMHATokenToKVPool, HybridMHATokenToKVPoolMXFP8),
         "mamba2": (HybridMHATokenToKVPool, HybridMHATokenToKVPoolMXFP8),
     }
-    plain, scaled = by_family[family]
-    return scaled if mxfp8 else plain
+    dense_pool, mxfp8_pool = by_family[family]
+    return mxfp8_pool if cache_format is MHACacheFormat.MXFP8 else dense_pool
 
 
 def _softmax_config(config: AttnConfig, family: str, expected: type):
@@ -243,7 +250,9 @@ def _mha_shaped_pool(
     )
 
     softmax_attn = _softmax_config(config, spec.family, MHAConfig)
-    pool_cls = _mha_pool_class(spec.family, mxfp8=bool(config.kv_cache_mxfp8))
+    pool_cls = _mha_pool_class(
+        spec.family, cache_format=MHACacheFormat.from_config(config)
+    )
     # Only the hybrid pools route layers by label; a plain MHA pool has no
     # state layers to tell apart.
     hybrid_kwargs = (

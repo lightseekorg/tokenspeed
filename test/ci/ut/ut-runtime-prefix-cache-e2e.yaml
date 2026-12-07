@@ -15,6 +15,6 @@ install:
   - bash test/ci_system/install_deps.sh
 ut:
   commands:
-    - python3 test/runtime/run_ci_suite.py --device cuda --suite runtime-prefix-cache-e2e
+    - python3 test/runtime/run_ci_suite.py --device cuda --suite runtime-prefix-cache-e2e --max-parallel-files 1
 report:
   github_step_summary: true

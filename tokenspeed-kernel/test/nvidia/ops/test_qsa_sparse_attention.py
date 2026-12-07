@@ -29,6 +29,7 @@ import pytest
 import tokenspeed_kernel.ops.attention.qsa as qsa_module
 import torch
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
+    torch_qsa_fp8_single_tile,
     torch_qsa_selected_attention,
 )
 from tokenspeed_kernel.ops.attention.qsa import (
@@ -37,10 +38,15 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qsa_sparse_attention,
     select_qsa_sparse_attention_kernel,
 )
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import SelectedKernel, select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    NVFP4_BLOCK_SCALE,
+    dense_tensor_format,
+    format_signature,
+    tensor_format,
+)
 from tokenspeed_kernel.workspace import capture_session
 
 if current_platform().is_nvidia:
@@ -138,6 +144,56 @@ def _prims_case(*, lengths, prefixes, kv_heads, shared_candidates, block_size, d
     return q, k, v, selected, metadata
 
 
+def test_prims_qsa_fp8_queries_match_reference_and_replay(device):
+    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
+        pytest.skip("PrimTS QSA requires SM100 or SM103")
+    q, k, v, slots, metadata = _prims_case(
+        lengths=(4, 4),
+        prefixes=(65, 17),
+        kv_heads=2,
+        shared_candidates=False,
+        block_size=4,
+        device=device,
+    )
+    fp8 = torch.float8_e4m3fn
+    q, k, v = q.to(fp8), k.to(fp8), v.to(fp8)
+    kwargs = dict(
+        max_seqlen_q=4,
+        k_scale=0.5,
+        v_scale=0.75,
+        sparse_metadata=metadata,
+        override=None,
+        solution=None,
+    )
+    kernel = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
+    assert kernel.name == "flashinfer_prims_qsa_sparse_attention"
+
+    def run(q_scale):
+        return qsa_sparse_attention(
+            q,
+            k,
+            v,
+            slots,
+            scale=1 / 16,
+            metadata_capacity_rows=None,
+            q_scale=q_scale,
+            **kwargs,
+        )
+
+    k_ref, v_ref = k.bfloat16(), v.bfloat16()
+
+    expected = torch_qsa_fp8_single_tile(q, k_ref, v_ref, slots, 0.25 / 32, 0.75)
+    torch.testing.assert_close(run(0.25), expected, atol=5e-3, rtol=1e-2)
+    with pytest.raises(TypeError, match="Python scalar"):
+        run(torch.tensor(0.25, dtype=torch.float32, device=device))
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph):
+        output = run(0.25)
+    output.zero_()
+    graph.replay()
+    torch.testing.assert_close(output, expected, atol=5e-3, rtol=1e-2)
+
+
 @pytest.mark.parametrize("shared_candidates", [False, True])
 def test_prims_qsa_prefill_matches_causal_reference(shared_candidates, device):
     if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
@@ -185,6 +241,110 @@ def test_prims_qsa_prefill_matches_causal_reference(shared_candidates, device):
 
 
 @pytest.mark.parametrize(
+    ("lengths", "decode_width"), [((1, 1, 1), 1), ((4, 4, 4), 4), ((5, 3, 1), None)]
+)
+@pytest.mark.parametrize("inline_scales", [False, True], ids=["separate", "inline"])
+def test_prims_fp4_qsa_reads_cache_and_replays(
+    lengths, decode_width, inline_scales, device
+):
+    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
+        pytest.skip("PrimTS QSA requires SM100 or SM103")
+    from tokenspeed_kernel.numerics.torch.kvcache import (
+        torch_dequantize_fp4_kv,
+        torch_quantize_fp4_kv,
+    )
+    from tokenspeed_kernel.ops.kvcache.triton import quantize_store_kv_fp4
+
+    _, k, v, selected_slots, metadata = _prims_case(
+        lengths=lengths,
+        prefixes=(4096, 29, 0),
+        kv_heads=2,
+        shared_candidates=False,
+        block_size=4,
+        device=device,
+    )
+    q = torch.randn(sum(lengths), 24, 256, dtype=torch.bfloat16, device=device)
+    head_bytes = 144 if inline_scales else 128
+    k_cache = torch.zeros((*k.shape[:-1], head_bytes), dtype=torch.uint8, device=device)
+    v_cache = torch.zeros_like(k_cache)
+    k_scales = v_scales = None
+    if not inline_scales:
+        k_scales = torch.zeros((*k.shape[:-1], 16), dtype=torch.uint8, device=device)
+        v_scales = torch.zeros_like(k_scales)
+    k[: metadata.page_size].zero_()
+    v[: metadata.page_size].zero_()
+    k[0].fill_(float("nan"))
+    v[0].fill_(float("nan"))
+    locations = torch.arange(k.shape[0], dtype=torch.int32, device=device)
+    # A padded graph request refers to the null page. Its fake queries must
+    # see zero even if the prologue's slot-0 input was nonfinite.
+    metadata.block_table[-1].zero_()
+    metadata.selected_blocks[-lengths[-1] :].fill_(-1)
+    metadata.query_positions[-lengths[-1] :].zero_()
+    selected_slots[-lengths[-1] :].fill_(-1)
+
+    def store():
+        quantize_store_kv_fp4(k, v, k_cache, v_cache, k_scales, v_scales, locations)
+
+    def run(query_width):
+        return qsa_sparse_attention(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=1 / 16,
+            max_seqlen_q=query_width,
+            metadata_capacity_rows=None,
+            k_scale=k_scales,
+            v_scale=v_scales,
+            override=None,
+            solution=None,
+            sparse_metadata=metadata,
+        )
+
+    def expected():
+        keys = torch_dequantize_fp4_kv(*torch_quantize_fp4_kv(k[1:]))
+        values = torch_dequantize_fp4_kv(*torch_quantize_fp4_kv(v[1:]))
+        zero = torch.zeros_like(keys[:1])
+        return _reference(
+            q,
+            torch.cat((zero, keys)),
+            torch.cat((zero, values)),
+            selected_slots,
+            1 / 16,
+        )
+
+    store()
+    chosen = select_qsa_sparse_attention_kernel(
+        q,
+        k_cache,
+        v_cache,
+        selected_slots,
+        max_seqlen_q=decode_width,
+        k_scale=k_scales,
+        v_scale=v_scales,
+        sparse_metadata=metadata,
+        override=None,
+        solution=None,
+    )
+    assert chosen.name == "flashinfer_prims_qsa_sparse_attention"
+    reference = expected()
+    if decode_width is not None:
+        torch.testing.assert_close(run(None), reference, atol=4e-3, rtol=1e-2)
+    torch.testing.assert_close(run(decode_width), reference, atol=4e-3, rtol=1e-2)
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph):
+        output = run(decode_width)
+    # Replay reads the updated payload and scales through the captured views.
+    v.mul_(0.75)
+    store()
+    # Split reduction must consume only partials produced by this replay.
+    metadata.workspace.runners[q.device]._workspace.fill_(255)
+    graph.replay()
+    torch.testing.assert_close(output, expected(), atol=4e-3, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
     ("q_heads", "kv_heads", "max_rows"),
     [(24, 2, 1), (24, 2, 3), (24, 2, 16), (128, 2, 16), (256, 2, 16)],
 )
@@ -194,7 +354,7 @@ def test_prims_qsa_warmup_groups_follow_native_limits(q_heads, kv_heads, max_row
 
     offsets = torch.tensor([0, max_rows], dtype=torch.int32, device="cpu")
     expected = []
-    for group in range(1, max_rows + 1):
+    for group in range(1, min(max_rows, 8) + 1):
         try:
             decode.validate_q_token_kv_block_sparse_group_size(
                 offsets, max_rows, q_heads, kv_heads, group_size=group
@@ -202,7 +362,9 @@ def test_prims_qsa_warmup_groups_follow_native_limits(q_heads, kv_heads, max_row
         except ValueError:
             continue
         expected.append(group)
-    assert set(_warmup_group_sizes(q_heads, kv_heads, max_rows)) == set(expected)
+    assert set(
+        _warmup_group_sizes(q_heads, kv_heads, max_rows, group_size_limit=8)
+    ) == set(expected)
 
 
 @pytest.mark.parametrize(("q_heads", "kv_heads", "max_rows"), [(3, 2, 16), (24, 2, 0)])
@@ -211,7 +373,7 @@ def test_prims_qsa_warmup_rejects_invalid_group_geometry(q_heads, kv_heads, max_
     from tokenspeed_kernel.thirdparty.flashinfer.qsa_prims import _warmup_group_sizes
 
     with pytest.raises(ValueError):
-        _warmup_group_sizes(q_heads, kv_heads, max_rows)
+        _warmup_group_sizes(q_heads, kv_heads, max_rows, group_size_limit=8)
 
 
 def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
@@ -312,7 +474,7 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
     max_rows = get_autotune_max_num_tokens()
     boundaries = torch.tensor([0, max_rows], dtype=torch.int32, device="cpu")
     groups = []
-    for group in range(1, max_rows + 1):
+    for group in range(1, min(max_rows, 8) + 1):
         try:
             decode.validate_q_token_kv_block_sparse_group_size(
                 boundaries, max_rows, 24, 2, group_size=group
@@ -328,7 +490,15 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
         expected = _reference(q[row_ids], k, v, selected[row_ids], 1 / 16)
         for group in groups:
             output = runner._run(
-                q, k, v, metadata, group_size=group, scale=1 / 16, v_scale=1.0
+                q,
+                k,
+                v,
+                metadata,
+                group_size=group,
+                scale=1 / 16,
+                v_scale=1.0,
+                kv_scale_factors=None,
+                split_kv=False,
             )
             assert decode._get_compiled_decode.cache_info().misses == misses
             torch.testing.assert_close(output[row_ids], expected, atol=4e-3, rtol=1e-2)
@@ -400,16 +570,25 @@ def test_prims_qsa_kernel_warmup_does_not_enable_extra_compilation(device):
     )
 
 
-def test_prims_qsa_new_batch_plans_reuse_cluster_occupancy(device):
+@pytest.mark.parametrize(
+    ("cache_format", "query_width"),
+    [("bf16", 1), ("separate", 1), ("separate", 4), ("inline", 1), ("inline", 4)],
+)
+def test_prims_qsa_new_batch_plans_reuse_cluster_occupancy(
+    cache_format, query_width, device
+):
     if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
         pytest.skip("PrimTS QSA requires SM100 or SM103")
     from tokenspeed_kernel.compile_monitor import CompileMonitor
     from tokenspeed_kernel.compile_monitor.cute_dsl import CuteDslHooks
-    from tokenspeed_kernel.thirdparty.flashinfer.qsa_prims import _get_runner
+    from tokenspeed_kernel.ops.tuning import autotune, kernel_warmup
+    from utils import assert_no_cute_compile
 
+    fp4 = cache_format != "bf16"
+    max_batch = 8
     q, k, v, slots, prototype = _prims_case(
-        lengths=(1,) * 8,
-        prefixes=(17,) * 8,
+        lengths=(query_width,) * max_batch,
+        prefixes=(2176 if fp4 else 17,) + (17,) * (max_batch - 1),
         kv_heads=2,
         shared_candidates=True,
         block_size=4,
@@ -417,27 +596,48 @@ def test_prims_qsa_new_batch_plans_reuse_cluster_occupancy(device):
     )
     k.mul_(0.25)
     v.mul_(0.25)
+    key_reference, value_reference = k, v
+    k_sf = v_sf = None
+    if fp4:
+        from tokenspeed_kernel.numerics.torch.kvcache import (
+            torch_dequantize_fp4_kv,
+            torch_interleave_fp4_value_scales,
+            torch_quantize_fp4_kv,
+        )
 
-    def forward(routes):
+        k, k_sf = torch_quantize_fp4_kv(k)
+        v, token_major_v_sf = torch_quantize_fp4_kv(v)
+        key_reference = torch_dequantize_fp4_kv(k, k_sf)
+        value_reference = torch_dequantize_fp4_kv(v, token_major_v_sf)
+        if cache_format == "inline":
+            k = torch.cat((k, k_sf), dim=-1)
+            v = torch.cat((v, token_major_v_sf), dim=-1)
+            k_sf = None
+        else:
+            v_sf = torch_interleave_fp4_value_scales(token_major_v_sf)
+
+    def forward(batch, *, decode_width):
+        rows = batch * query_width
         metadata = replace(
             prototype,
-            selected_blocks=prototype.selected_blocks[:routes],
-            block_table=prototype.block_table[:routes],
-            token_to_request=prototype.token_to_request[:routes],
-            query_positions=prototype.query_positions[:routes],
-            query_start_loc=tuple(range(routes + 1)),
-            seq_lens=prototype.seq_lens[:routes],
+            selected_blocks=prototype.selected_blocks[:rows],
+            block_table=prototype.block_table[:batch],
+            token_to_request=prototype.token_to_request[:rows],
+            query_positions=prototype.query_positions[:rows],
+            query_start_loc=tuple(range(0, rows + 1, query_width)),
+            seq_lens=prototype.seq_lens[:batch],
+            decode_warmup_shape=(max_batch, query_width),
         )
         return qsa_sparse_attention(
-            q[:routes],
+            q[:rows],
             k,
             v,
-            slots[:routes],
+            slots[:rows],
             scale=1 / 16,
-            max_seqlen_q=None,
+            max_seqlen_q=decode_width,
             metadata_capacity_rows=None,
-            k_scale=None,
-            v_scale=None,
+            k_scale=k_sf,
+            v_scale=v_sf,
             override=None,
             solution="flashinfer_prims",
             sparse_metadata=metadata,
@@ -447,21 +647,28 @@ def test_prims_qsa_new_batch_plans_reuse_cluster_occupancy(device):
     hooks = CuteDslHooks(monitor)
     hooks.install()
     try:
-        runner = _get_runner(prototype.workspace, q.device)
-        runner.warmup(q, k, v, prototype, max_rows=8)
-        forward(1)
+        with (
+            torch.inference_mode(),
+            kernel_warmup(enabled=True),
+            autotune(tune_mode=not fp4, tuning_buckets=None, round_up=None),
+        ):
+            forward(1, decode_width=None)
         monitor.serving = True
-        # Each intermediate route count builds a new eager plan while the
-        # native attention kernels are already warmed for this geometry.
-        for routes in range(2, 8):
-            previous_sync_debug = torch.cuda.get_sync_debug_mode()
-            try:
-                torch.cuda.set_sync_debug_mode("error")
-                actual = forward(routes)
-            finally:
-                torch.cuda.set_sync_debug_mode(previous_sync_debug)
-            expected = _reference(q[:routes], k, v, slots[:routes], 1 / 16)
-            torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+        # New decode batches replan, including their split fanout, without a
+        # host wait or a new kernel trace after the startup prefill.
+        with assert_no_cute_compile():
+            for batch in range(1, max_batch + 1):
+                previous_sync_debug = torch.cuda.get_sync_debug_mode()
+                try:
+                    torch.cuda.set_sync_debug_mode("error")
+                    actual = forward(batch, decode_width=query_width if fp4 else None)
+                finally:
+                    torch.cuda.set_sync_debug_mode(previous_sync_debug)
+                rows = batch * query_width
+                expected = _reference(
+                    q[:rows], key_reference, value_reference, slots[:rows], 1 / 16
+                )
+                torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
         assert monitor.stats().serving_compiles == 0
     finally:
         hooks.uninstall()
@@ -690,19 +897,29 @@ def test_prims_qsa_prefill_fa2_fallback_matches_reference(
     )
     k, v = (k * 0.25).to(cache_dtype), (v * 0.25).to(cache_dtype)
     descale = 1.0 if cache_dtype == torch.float8_e4m3fn else None
+    kwargs = dict(
+        max_seqlen_q=None,
+        k_scale=descale,
+        v_scale=descale,
+        override=None,
+        solution="flashinfer",
+        sparse_metadata=metadata,
+    )
+    selected = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
+    expected_kernel = (
+        "flashinfer_fa2_fp8_qsa_sparse_attention"
+        if cache_dtype == torch.float8_e4m3fn
+        else "flashinfer_fa2_qsa_sparse_attention"
+    )
+    assert selected.name == expected_kernel
     actual = qsa_sparse_attention(
         q,
         k,
         v,
         slots,
         scale=1 / 16,
-        max_seqlen_q=None,
         metadata_capacity_rows=None,
-        k_scale=descale,
-        v_scale=descale,
-        override=None,
-        solution=None,
-        sparse_metadata=metadata,
+        **kwargs,
     )
     torch.testing.assert_close(
         actual, _reference(q, k, v, slots, 1 / 16), atol=2e-3, rtol=2e-3
@@ -789,12 +1006,30 @@ def test_prims_qsa_interleaves_workspace_geometries(capture, smaller_first, devi
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        runner.run(q, k, v, metadata, scale=1 / 16, v_scale=1.0)
+        runner.run(
+            q,
+            k,
+            v,
+            metadata,
+            scale=1 / 16,
+            v_scale=1.0,
+            kv_scale_factors=None,
+            split_kv=False,
+        )
     stream.synchronize()
     if capture:
         graph = torch.cuda.CUDAGraph()
         with capture_session(graph), torch.cuda.graph(graph, stream=stream):
-            actual = runner.run(q, k, v, metadata, scale=1 / 16, v_scale=1.0)
+            actual = runner.run(
+                q,
+                k,
+                v,
+                metadata,
+                scale=1 / 16,
+                v_scale=1.0,
+                kv_scale_factors=None,
+                split_kv=False,
+            )
 
     # Growing scratch must preserve allocations already used by a graph.
     # Poison the shared scratch too: nonsplit packed runs must regenerate all
@@ -802,12 +1037,30 @@ def test_prims_qsa_interleaves_workspace_geometries(capture, smaller_first, devi
     for _ in range(2):
         bq, bk, bv, bslots, bmetadata = second
         with torch.cuda.stream(stream):
-            other = runner.run(bq, bk, bv, bmetadata, scale=1 / 16, v_scale=1.0)
+            other = runner.run(
+                bq,
+                bk,
+                bv,
+                bmetadata,
+                scale=1 / 16,
+                v_scale=1.0,
+                kv_scale_factors=None,
+                split_kv=False,
+            )
             runner._workspace.fill_(255)
             if capture:
                 graph.replay()
             else:
-                actual = runner.run(q, k, v, metadata, scale=1 / 16, v_scale=1.0)
+                actual = runner.run(
+                    q,
+                    k,
+                    v,
+                    metadata,
+                    scale=1 / 16,
+                    v_scale=1.0,
+                    kv_scale_factors=None,
+                    split_kv=False,
+                )
         stream.synchronize()
         torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
         torch.testing.assert_close(
@@ -834,12 +1087,39 @@ def test_prims_qsa_keeps_warmed_layer_cache_bindings(device):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for keys, values in ((k, v), (other_k, other_v)):
-            runner.run(q, keys, values, metadata, scale=1 / 16, v_scale=1.0)
+            runner.run(
+                q,
+                keys,
+                values,
+                metadata,
+                scale=1 / 16,
+                v_scale=1.0,
+                kv_scale_factors=None,
+                split_kv=False,
+            )
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
     with capture_session(graph), torch.cuda.graph(graph, stream=stream):
-        first = runner.run(q, k, v, metadata, scale=1 / 16, v_scale=1.0)
-        second = runner.run(q, other_k, other_v, metadata, scale=1 / 16, v_scale=1.0)
+        first = runner.run(
+            q,
+            k,
+            v,
+            metadata,
+            scale=1 / 16,
+            v_scale=1.0,
+            kv_scale_factors=None,
+            split_kv=False,
+        )
+        second = runner.run(
+            q,
+            other_k,
+            other_v,
+            metadata,
+            scale=1 / 16,
+            v_scale=1.0,
+            kv_scale_factors=None,
+            split_kv=False,
+        )
     k.mul_(0.75)
     v.mul_(1.25)
     graph.replay()
@@ -2513,3 +2793,416 @@ def test_qsa_sparse_attention_flashinfer_fa2_supports_graph_replay(
         rtol=3.5e-2,
         atol=3.5e-2,
     )
+
+
+def test_qsa_sparse_attention_selects_flashinfer_sparse_only_on_sm90(
+    a100_platform,
+    h100_platform,
+    b200_platform,
+) -> None:
+    if not current_platform().is_nvidia:
+        pytest.skip("FlashInfer sparse QSA registration requires NVIDIA")
+    nvfp4_signature = format_signature(
+        q=dense_tensor_format(torch.bfloat16),
+        k_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
+        v_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
+    )
+    fp8_signature = format_signature(
+        q=dense_tensor_format(torch.bfloat16),
+        k_cache=dense_tensor_format(torch.float8_e4m3fn),
+        v_cache=dense_tensor_format(torch.float8_e4m3fn),
+    )
+    bf16_signature = format_signature(
+        q=dense_tensor_format(torch.bfloat16),
+        k_cache=dense_tensor_format(torch.bfloat16),
+        v_cache=dense_tensor_format(torch.bfloat16),
+    )
+    traits = {
+        "batch_size": 1,
+        "q_len": 1,
+        "is_decode": True,
+        "has_sparse_metadata": True,
+        "supported_flashinfer_sparse_layout": True,
+        "supported_primts_layout": True,
+        "head_dim": 256,
+        "value_head_dim": 256,
+        "equal_head_dims": True,
+        "num_q_heads": 12,
+        "num_kv_heads": 1,
+        "q_heads_per_kv": 12,
+        "block_size": 4,
+        "block_topk": 512,
+        "page_size": 64,
+        "selected_width": 2051,
+    }
+    sm89_platform = replace(h100_platform, arch_version=ArchVersion(8, 9))
+    for signature, sm89_fallback, sm90_fallback in (
+        (nvfp4_signature, "triton_qsa_sparse_attention", "triton_qsa_sparse_attention"),
+        (
+            fp8_signature,
+            "triton_qsa_sparse_attention",
+            "flashinfer_fa2_fp8_qsa_sparse_attention",
+        ),
+        (
+            bf16_signature,
+            "flashinfer_fa2_qsa_sparse_attention",
+            "flashinfer_fa2_qsa_sparse_attention",
+        ),
+    ):
+        kernel_sm90 = select_kernel(
+            "attention",
+            "qsa_sparse_attention",
+            signature,
+            platform=h100_platform,
+            traits=traits,
+        )
+        assert kernel_sm90.name == "flashinfer_sparse_qsa_sparse_attention"
+
+        fallback_sm89 = select_kernel(
+            "attention",
+            "qsa_sparse_attention",
+            signature,
+            platform=sm89_platform,
+            traits=traits,
+        )
+        assert fallback_sm89.name == sm89_fallback
+
+        fallback_sm90 = select_kernel(
+            "attention",
+            "qsa_sparse_attention",
+            signature,
+            platform=h100_platform,
+            traits={**traits, "supported_flashinfer_sparse_layout": False},
+        )
+        assert fallback_sm90.name == sm90_fallback
+
+    # SM100 keeps PrimTS; SM80 and SM120 stay on Triton (no CAKE backend).
+    sm100_kernel = select_kernel(
+        "attention",
+        "qsa_sparse_attention",
+        nvfp4_signature,
+        platform=b200_platform,
+        traits=traits,
+    )
+    assert sm100_kernel.name == "flashinfer_prims_qsa_sparse_attention"
+
+    for platform in (
+        a100_platform,
+        replace(b200_platform, arch_version=ArchVersion(12, 0)),
+    ):
+        kernel = select_kernel(
+            "attention",
+            "qsa_sparse_attention",
+            nvfp4_signature,
+            platform=platform,
+            traits=traits,
+        )
+        assert kernel.name == "triton_qsa_sparse_attention"
+
+
+def test_flashinfer_default_qsa_refuses_forced_sm89(
+    h100_platform, device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not current_platform().is_nvidia:
+        pytest.skip("FlashInfer sparse QSA registration requires NVIDIA")
+    q, k, v, slots, metadata = _prims_case(
+        lengths=(1,),
+        prefixes=(4,),
+        kv_heads=1,
+        shared_candidates=True,
+        block_size=4,
+        device=device,
+    )
+    monkeypatch.setattr(
+        Platform, "_instance", replace(h100_platform, arch_version=ArchVersion(8, 9))
+    )
+    with pytest.raises(ValueError, match="requires NVIDIA SM90"):
+        qsa_sparse_attention(
+            q,
+            k,
+            v,
+            slots,
+            scale=256**-0.5,
+            max_seqlen_q=1,
+            metadata_capacity_rows=None,
+            k_scale=None,
+            v_scale=None,
+            override="flashinfer_sparse",
+            solution=None,
+            sparse_metadata=metadata,
+        )
+
+
+@pytest.mark.parametrize(
+    ("lengths", "decode_width", "block_dtype"),
+    [
+        ((1, 1, 1), 1, torch.int32),
+        ((4, 4, 4), 4, torch.int32),
+        ((5, 3, 1), None, torch.int32),
+        ((1, 1, 1), 1, torch.int64),
+    ],
+)
+def test_flashinfer_sparse_fp4_qsa_matches_reference_and_replays(
+    lengths, decode_width, block_dtype: torch.dtype, device: str
+) -> None:
+    platform = current_platform()
+    if not platform.is_nvidia or platform.arch_version != ArchVersion(9, 0):
+        pytest.skip("FlashInfer default NVFP4 QSA requires SM90")
+    from tokenspeed_kernel.thirdparty.flashinfer.qsa_sparse_paged import (
+        is_available as flashinfer_sparse_available,
+    )
+
+    if not flashinfer_sparse_available():
+        pytest.skip("flashinfer.sparse.qsa_sparse_paged_attention unavailable")
+    from tokenspeed_kernel.numerics.torch.kvcache import (
+        torch_dequantize_fp4_kv,
+        torch_quantize_fp4_kv,
+    )
+    from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
+    from tokenspeed_kernel.ops.kvcache.triton import quantize_store_kv_fp4
+
+    _, k, v, selected_slots, metadata = _prims_case(
+        lengths=lengths,
+        prefixes=(4096, 29, 0),
+        kv_heads=2,
+        shared_candidates=False,
+        block_size=4,
+        device=device,
+    )
+    metadata = replace(
+        metadata, selected_blocks=metadata.selected_blocks.to(block_dtype)
+    )
+    q = torch.randn(sum(lengths), 24, 256, dtype=torch.bfloat16, device=device)
+    k_cache = torch.zeros((*k.shape[:-1], 144), dtype=torch.uint8, device=device)
+    v_cache = torch.zeros_like(k_cache)
+    k[: metadata.page_size].zero_()
+    v[: metadata.page_size].zero_()
+    k[0].fill_(float("nan"))
+    v[0].fill_(float("nan"))
+    locations = torch.arange(k.shape[0], dtype=torch.int32, device=device)
+    quantize_store_kv_fp4(k, v, k_cache, v_cache, None, None, locations)
+
+    # Separate scale planes stay on Triton because V scales are four-token-interleaved.
+    sep_k = torch.zeros((*k.shape[:-1], 128), dtype=torch.uint8, device=device)
+    sep_sf = torch.zeros((*k.shape[:-1], 16), dtype=torch.uint8, device=device)
+    sep_kernel = select_qsa_sparse_attention_kernel(
+        q,
+        sep_k,
+        sep_k,
+        selected_slots,
+        max_seqlen_q=decode_width,
+        k_scale=sep_sf,
+        v_scale=sep_sf,
+        sparse_metadata=metadata,
+        override=None,
+        solution=None,
+    )
+    assert sep_kernel.name == "triton_qsa_sparse_attention"
+
+    chosen = select_qsa_sparse_attention_kernel(
+        q,
+        k_cache,
+        v_cache,
+        selected_slots,
+        max_seqlen_q=decode_width,
+        k_scale=None,
+        v_scale=None,
+        sparse_metadata=metadata,
+        override=None,
+        solution=None,
+    )
+    assert chosen.name == "flashinfer_sparse_qsa_sparse_attention"
+
+    # Use a non-default softmax scale and strided queries matching qkv_proj.
+    scale = 0.05
+    q_and_gate = torch.randn(
+        sum(lengths), 24, 2, 256, dtype=torch.bfloat16, device=device
+    )
+    q, _ = q_and_gate.unbind(dim=2)
+    keys = torch_dequantize_fp4_kv(*torch_quantize_fp4_kv(k[1:]))
+    values = torch_dequantize_fp4_kv(*torch_quantize_fp4_kv(v[1:]))
+    zero = torch.zeros_like(keys[:1])
+    k_ref = torch.cat((zero, keys))
+    v_ref = torch.cat((zero, values))
+
+    def run():
+        return qsa_sparse_attention(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            max_seqlen_q=decode_width,
+            metadata_capacity_rows=None,
+            k_scale=None,
+            v_scale=None,
+            override=None,
+            solution=None,
+            sparse_metadata=metadata,
+        )
+
+    eager = run()
+    torch.testing.assert_close(
+        eager, _reference(q, k_ref, v_ref, selected_slots, scale), atol=1e-2, rtol=1e-2
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    q.mul_(0.75)
+    metadata.selected_blocks[0].copy_(
+        torch.arange(256, 768, device=device, dtype=block_dtype)
+    )
+    updated_slots = qwen4_exp_qsa_selected_slots(
+        metadata.selected_blocks,
+        ((metadata.query_positions + 1) // 4).to(torch.int32),
+        metadata.query_positions,
+        metadata.token_to_request,
+        metadata.block_table,
+        metadata.page_size,
+        4,
+        metadata.selected_blocks.shape[1] * 4,
+        enable_pdl=False,
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_replayed = _reference(q, k_ref, v_ref, updated_slots, scale)
+    torch.testing.assert_close(
+        captured,
+        expected_replayed,
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("lengths", "decode_width"), [((1, 1, 1), 1), ((4, 4, 4), 4), ((5, 3, 1), None)]
+)
+def test_flashinfer_sparse_fp8_and_bf16_qsa_matches_reference_and_replays(
+    cache_dtype: torch.dtype,
+    lengths,
+    decode_width,
+    device: str,
+) -> None:
+    platform = current_platform()
+    if not platform.is_nvidia or platform.arch_version != ArchVersion(9, 0):
+        pytest.skip("FlashInfer default QSA requires SM90")
+    from tokenspeed_kernel.thirdparty.flashinfer.qsa_sparse_paged import (
+        is_available as flashinfer_sparse_available,
+    )
+
+    if not flashinfer_sparse_available():
+        pytest.skip("flashinfer.sparse.qsa_sparse_paged_attention unavailable")
+    from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
+
+    _, k, v, selected_slots, metadata = _prims_case(
+        lengths=lengths,
+        prefixes=(4096, 29, 0),
+        kv_heads=2,
+        shared_candidates=False,
+        block_size=4,
+        device=device,
+    )
+    k[: metadata.page_size].zero_()
+    v[: metadata.page_size].zero_()
+    k_cache = (k * 0.25).to(cache_dtype)
+    v_cache = (v * 0.25).to(cache_dtype)
+    k_scale = 0.75 if cache_dtype == torch.float8_e4m3fn else None
+    v_scale = 0.5 if cache_dtype == torch.float8_e4m3fn else None
+    scale = 0.05 if cache_dtype == torch.float8_e4m3fn else 256**-0.5
+
+    # Keep the query head stride of the interleaved projection.
+    q = torch.randn(sum(lengths), 24, 2, 256, dtype=torch.bfloat16, device=device)[
+        :, :, 0, :
+    ]
+
+    chosen = select_qsa_sparse_attention_kernel(
+        q,
+        k_cache,
+        v_cache,
+        selected_slots,
+        max_seqlen_q=decode_width,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        sparse_metadata=metadata,
+        override=None,
+        solution=None,
+        scale=scale,
+    )
+    assert chosen.name == "flashinfer_sparse_qsa_sparse_attention"
+
+    if cache_dtype == torch.bfloat16:
+        non_default = select_qsa_sparse_attention_kernel(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            max_seqlen_q=decode_width,
+            k_scale=None,
+            v_scale=None,
+            sparse_metadata=metadata,
+            override=None,
+            solution=None,
+            scale=0.05,
+        )
+        assert non_default.name == "flashinfer_fa2_qsa_sparse_attention"
+
+    k_ref = k_cache.float() * (1.0 if k_scale is None else k_scale)
+    v_ref = v_cache.float() * (1.0 if v_scale is None else v_scale)
+
+    def run():
+        return qsa_sparse_attention(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            max_seqlen_q=decode_width,
+            metadata_capacity_rows=None,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            override=None,
+            solution=None,
+            sparse_metadata=metadata,
+        )
+
+    def reference(slots):
+        return _reference(q, k_ref.to(q.dtype), v_ref.to(q.dtype), slots, scale)
+
+    eager = run()
+    tol = 2e-2 if cache_dtype == torch.float8_e4m3fn else 4e-3
+    torch.testing.assert_close(eager, reference(selected_slots), atol=tol, rtol=tol)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    q.mul_(0.75)
+    metadata.selected_blocks[0].copy_(
+        torch.arange(256, 768, device=device, dtype=torch.int32)
+    )
+    updated_slots = qwen4_exp_qsa_selected_slots(
+        metadata.selected_blocks,
+        ((metadata.query_positions + 1) // 4).to(torch.int32),
+        metadata.query_positions,
+        metadata.token_to_request,
+        metadata.block_table,
+        metadata.page_size,
+        4,
+        metadata.selected_blocks.shape[1] * 4,
+        enable_pdl=False,
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(captured, reference(updated_slots), atol=tol, rtol=tol)
