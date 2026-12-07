@@ -27,13 +27,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+from tokenspeed_kernel.ops.attention.mla import mla_project_value
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     combine_dcp_attention_partials,
     dcp_apply_sink,
     dcp_weight_for_reduce_scatter,
     dispatch_dcp_attention_partials,
 )
-from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.attention.mla.cute_dsl import (
     DcpValueTail,
     create_dcp_value_tail,
@@ -81,7 +81,11 @@ class ValueProjection:
     """An MLA decode's value projection, which a KVP combine may apply as it merges.
 
     ``out = (latent @ weight) * sigmoid(gate)`` per local head, as
-    ``mla_project_value`` computes it.
+    ``mla_project_value`` computes it. With ``fp8_out`` and ``fp8_scales_out``
+    (given together; see ``dsa_decode_projected_value``) the projected BF16
+    rows are also quantized per 128-column group for an FP8 block-scale GEMM:
+    E4M3 codes of ``out``'s shape and FP32 scales ``[rows, out_cols / 128]``,
+    as the token-group quantizer's reciprocal form computes them.
     """
 
     weight: torch.Tensor
@@ -91,6 +95,8 @@ class ValueProjection:
     # (``gather_group_value_weight``), for a tail that projects before it
     # merges; None takes the merge-first path.
     group_weight: torch.Tensor | None
+    fp8_out: torch.Tensor | None = None
+    fp8_scales_out: torch.Tensor | None = None
 
 
 def prepare_decode_exchange(
@@ -460,6 +466,15 @@ def combine_attention_partials(
     heads = local_output.shape[1] // degree
     if sink is not None and sink.numel() < heads:
         raise ValueError("DCP sink must cover the TP-local heads")
+    tail = _VALUE_TAILS.get(group)
+    if (
+        not keep_all_heads
+        and sink is None
+        and isinstance(tail, DcpValueTail)
+        and tail.serves_merge(local_output, local_lse)
+    ):
+        # The prepared value tail's mailboxes exchange and merge in one launch.
+        return tail.merge(local_output, local_lse)
     if (
         not keep_all_heads
         and local_output.is_cuda

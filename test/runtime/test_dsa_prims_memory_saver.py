@@ -30,7 +30,9 @@ from test.ci_system.ci_register import register_cuda_ci
 import pytest
 import torch
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=30, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 @torch.inference_mode()

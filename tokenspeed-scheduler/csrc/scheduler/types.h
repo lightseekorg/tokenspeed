@@ -106,8 +106,8 @@ struct SchedulerConfig {
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
     bool HasSnapshotPool() const { return snapshot_allocator.total_pages > 1; }
     // The Host pool's blocks in its densest group: its usable parents times
-    // the largest host_group_packing. The bound on the Host credits of L3,
-    // the Disk tier and peer Host landings, which count blocks in any group:
+    // the largest host_group_packing. The bound on the Host credits of L3
+    // and the Disk tier, which count blocks in any group:
     // a hybrid model's read holds every KV page under the State checkpoint it
     // reaches.
     std::int64_t HostBlockCapacity() const {

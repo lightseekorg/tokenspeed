@@ -168,7 +168,9 @@ def _run_tail(comm, routed, shared, prefix, m, aux):
     main.wait_stream(aux)
     if m <= 32:
         return comm.up_proj_ag(routed_latent, shared_shard, prefix)
-    return comm.up_proj_inject_ar(routed_latent, shared_partial, prefix)
+    return comm.up_proj_inject_ar(
+        routed_latent, shared_partial, prefix, attention_mix=None, next_mix=None
+    )
 
 
 collective = pytest.mark.skipif(
@@ -373,3 +375,41 @@ def test_attention_sum_leaves_the_buffer_before_the_shared_partial(m: int, path:
         blocks.copy_(new_blocks)
         graph.replay()
         assert torch.equal(output, expected)
+
+
+@collective
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("m", [1, 32, 33, 1025, 8193])
+def test_shared_branch_overlap_matches_serial_outside_the_decode_graph(m, graph):
+    """Eager and prefill-graph forwards overlap the shared branch bit for bit."""
+    from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    rank, dev = _setup()
+    tail, _ = _build_comm(dev)
+    _, _, moe = _build_layer(rank, dev, tail)
+    g = torch.Generator(device=dev).manual_seed(m)
+    hidden = torch.randn(m, H, generator=g, device=dev, dtype=torch.bfloat16)
+    residual = torch.randn(m, H, generator=g, device=dev, dtype=torch.bfloat16)
+
+    def forward(fork):
+        moe.stream_fork = fork
+        # The eager run also warms the auxiliary stream before any capture.
+        eager = KimiLinearMoE.forward(
+            moe, hidden, residual, m, m, prefix_is_sharded=False
+        ).clone()
+        if not graph:
+            return eager
+        capture = torch.cuda.Stream()
+        capture.wait_stream(torch.cuda.current_stream())
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured, stream=capture):
+            output = KimiLinearMoE.forward(
+                moe, hidden, residual, m, m, prefix_is_sharded=False
+            )
+        captured.replay()
+        torch.cuda.synchronize()
+        return output.clone()
+
+    serial = forward(StreamFork(None))
+    assert torch.equal(forward(StreamFork(torch.cuda.Stream())), serial)

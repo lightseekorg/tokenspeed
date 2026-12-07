@@ -30,15 +30,14 @@ from __future__ import annotations
 
 import pytest
 from tokenspeed_kernel.ops.gemm import flashinfer as fi
-from tokenspeed_kernel.platform import ArchVersion
 
-SM90 = ArchVersion(9, 0)
-SM100 = ArchVersion(10, 0)
-SM103 = ArchVersion(10, 3)
-SM107 = ArchVersion(10, 7)
-TILE16, TILE32, TILE64 = fi.TGV_DECODE_TILES
-SM107_TILE16, SM107_TILE32, SM107_TILE64 = fi.TGV_DECODE_SM107_TILES
 MIB = 1 << 20
+L2 = 126 * MIB
+# Shared memory per CTA of FI's TGV kernel: SM100 and SM103, and SM107.
+SMEM_227K = 232448
+SMEM_327K = 334848
+TILE16, TILE32, TILE64, TILE128 = fi.tgv_decode_tiles(SMEM_227K)
+SM107_TILE16, SM107_TILE32, SM107_TILE64, SM107_TILE128 = fi.tgv_decode_tiles(SMEM_327K)
 
 # FlashInfer 0.7.3's TGV tactic table, the release requirements/cuda.txt pins:
 # (cta_m, cta_n, num_ab_stage, use_2cta) at position = tactic id. Ids 0 to 28
@@ -85,153 +84,157 @@ FLASHINFER_0_7_3_TACTICS = [
 ]
 
 
-def select(m, n, k=2560, *, arch=SM100, sm_count=148, pdl=True):
-    return fi.select_tgv_decode_tile(
-        m=m, n=n, k=k, weight_bytes=2 * n * k, arch=arch, sm_count=sm_count, pdl=pdl
-    )
-
-
-@pytest.mark.parametrize("arch", [SM100, SM103])
-def test_rows_above_the_joint_bound_up_to_512_are_routed(arch):
-    assert (fi.TGV_DECODE_MIN_M, fi.TGV_DECODE_MAX_M) == (32, 512)
-    # A 512-row router weight: 8 CTAs of 64 rows, so every row count fits.
-    assert select(fi.TGV_DECODE_MIN_M, 512, arch=arch) is None
-    assert select(fi.TGV_DECODE_MIN_M + 1, 512, arch=arch) == TILE16
-    assert select(fi.TGV_DECODE_MAX_M, 512, arch=arch) == TILE32
-    assert select(fi.TGV_DECODE_MAX_M + 1, 512, arch=arch) is None
-
-
-def test_weights_up_to_16_mib_are_routed():
-    def tile(weight_bytes):
-        return fi.select_tgv_decode_tile(
-            m=64,
-            n=4096,
-            k=2048,
-            weight_bytes=weight_bytes,
-            arch=SM100,
-            sm_count=148,
-            pdl=True,
-        )
-
-    assert fi.TGV_DECODE_MAX_WEIGHT_BYTES == 16 * MIB
-    # A 4096 x 2048 weight takes exactly 16 MiB.
-    assert tile(16 * MIB) == TILE32
-    assert tile(16 * MIB + 2) is None
-    # 3072 x 3072 takes 18 MiB, though its K is in the window and its grid
-    # fits in one wave at 48 rows.
-    assert select(48, 3072, 3072) is None
-
-
-@pytest.mark.parametrize("arch", [SM100, SM103])
-def test_k_from_2048_to_3072_is_routed(arch):
-    assert (fi.TGV_DECODE_MIN_K, fi.TGV_DECODE_MAX_K) == (2048, 3072)
-    assert select(64, 512, 2047, arch=arch) is None
-    assert select(64, 512, 2048, arch=arch) == TILE16
-    assert select(64, 512, 3072, arch=arch) == TILE16
-    assert select(64, 512, 3073, arch=arch) is None
-
-
-@pytest.mark.parametrize("m", [36, 64, 128])
-@pytest.mark.parametrize(
-    "n,k",
-    [
-        # cuBLASLt time over TGV time, measured on GB300:
-        (2560, 640),  # a shared expert's down projection, 0.90 to 0.96
-        (160, 7168),  # an indexer projection, 0.73 to 0.91
-        (3072, 512),  # a latent-attention KV up-projection shard, 0.87 to 0.95
-    ],
-)
-def test_k_outside_the_window_is_not_routed(m, n, k):
-    """Small weights that TGV ran slower than cuBLASLt. Only K keeps them
-    off the route: at K = 2560 the same rows and weight rows get a tile."""
-    assert select(m, n) is not None
-    assert select(m, n, k) is None
-
-
-@pytest.mark.parametrize(
-    "arch,routed", [(SM100, True), (SM103, True), (SM107, True), (SM90, False)]
-)
-def test_only_sm100_sm103_and_sm107_are_routed(arch, routed):
-    assert (select(48, 512, arch=arch) is not None) is routed
-
-
-def sm107(m, n, k=2560, *, weight_bytes=None):
+def select(m, n, k=2560, *, sm_count=148, smem_bytes=SMEM_227K, l2_bytes=L2, pdl=True):
     return fi.select_tgv_decode_tile(
         m=m,
         n=n,
         k=k,
-        weight_bytes=2 * n * k if weight_bytes is None else weight_bytes,
-        arch=SM107,
-        sm_count=212,
-        pdl=True,
+        weight_bytes=2 * n * k,
+        sm_count=sm_count,
+        smem_bytes=smem_bytes,
+        l2_bytes=l2_bytes,
+        pdl=pdl,
     )
 
 
-def test_sm107_routes_k_from_2048_to_6144_and_weights_up_to_32_mib():
-    assert sm107(64, 512, 2047) is None
-    assert sm107(64, 512, 2048) == SM107_TILE16
-    assert sm107(64, 512, 6144) == SM107_TILE16
-    assert sm107(64, 512, 6145) is None
-    # An attention output projection, 2560 x 6144, takes 30 MiB.
-    assert sm107(64, 2560, 6144) == SM107_TILE32
-    # 4096 x 4096 takes exactly 32 MiB; its grid fits only with 64-row tiles.
-    assert sm107(33, 4096, 4096) == SM107_TILE64
-    assert sm107(33, 4096, 4096, weight_bytes=32 * MIB + 2) is None
-    assert select(33, 4096, 4096) is None
+def sm107(m, n, k=2560, *, sm_count=212):
+    return select(m, n, k, sm_count=sm_count, smem_bytes=SMEM_327K)
 
 
-def test_sm107_routes_only_weights_of_at_least_512_rows():
-    assert sm107(64, 511) is None
-    assert sm107(64, 512) == SM107_TILE16
-    assert sm107(64, 128, 6144) is None
-    assert select(48, 128) is not None
+def test_tiles_take_the_stages_shared_memory_holds():
+    """A stage holds 128 K-columns of 64 weight rows and of half the
+    activation rows, so the stages are FI's tactic-table entries for 227 KiB
+    and 327 KiB, and one byte less drops one stage."""
+    assert [(t.cta_m, t.cta_n, t.use_2cta) for t in fi.tgv_decode_tiles(1)] == [
+        (64, rows, True) for rows in (16, 32, 64, 128)
+    ]
+    assert [t.num_ab_stage for t in fi.tgv_decode_tiles(SMEM_227K)] == [12, 11, 9, 7]
+    assert [t.num_ab_stage for t in fi.tgv_decode_tiles(SMEM_327K)] == [18, 16, 13, 10]
+    assert fi.tgv_decode_tiles(13 * 24576)[2].num_ab_stage == 13
+    assert fi.tgv_decode_tiles(13 * 24576 - 1)[2].num_ab_stage == 12
 
 
 @pytest.mark.parametrize(
-    "m,n,expected",
+    "smem,sm_count,last", [(SMEM_227K, 148, TILE32), (SMEM_327K, 212, SM107_TILE64)]
+)
+def test_rows_above_the_joint_bound_up_to_512_are_routed(smem, sm_count, last):
+    assert (fi.TGV_DECODE_MIN_M, fi.TGV_DECODE_MAX_M) == (32, 512)
+    # A 512-row router weight: 8 CTAs of 64 rows, so every row count fits.
+    first = fi.tgv_decode_tiles(smem)[0]
+    for m, expected in (
+        (fi.TGV_DECODE_MIN_M, None),
+        (fi.TGV_DECODE_MIN_M + 1, first),
+        (fi.TGV_DECODE_MAX_M, last),
+        (fi.TGV_DECODE_MAX_M + 1, None),
+    ):
+        assert select(m, 512, sm_count=sm_count, smem_bytes=smem) == expected
+
+
+@pytest.mark.parametrize("smem", [SMEM_227K, SMEM_327K])
+def test_k_from_2048_is_routed(smem):
+    assert fi.TGV_DECODE_MIN_K == 2048
+    assert select(64, 512, 2047, smem_bytes=smem) is None
+    assert select(64, 512, 2048, smem_bytes=smem) == fi.tgv_decode_tiles(smem)[0]
+
+
+def test_weights_up_to_the_l2_size_are_routed():
+    # 6288 x 7168 takes 86 MiB, which a 126 MiB L2 holds.
+    assert select(64, 6288, 7168) == TILE64
+    assert select(64, 6288, 7168, l2_bytes=2 * 6288 * 7168) == TILE64
+    assert select(64, 6288, 7168, l2_bytes=2 * 6288 * 7168 - 1) is None
+    assert select(64, 4096, 2048, l2_bytes=16 * MIB) == TILE32
+    assert select(64, 4096, 2048, l2_bytes=16 * MIB - 1) is None
+
+
+@pytest.mark.parametrize(
+    "smem,staged_k", [(SMEM_227K, 12 * 128 * 2), (SMEM_327K, 18 * 128 * 2)]
+)
+def test_any_weight_rows_while_the_deepest_tile_stages_half_of_k(smem, staged_k):
+    """Up to twice the K the 16-row tile stages, a weight of one 2-CTA
+    cluster is routed; beyond it, only weights of at least
+    TGV_DECODE_MIN_ROWS_PER_SM rows per SM are."""
+    assert staged_k in (3072, 4608)
+    assert select(48, 160, staged_k, smem_bytes=smem) == fi.tgv_decode_tiles(smem)[0]
+    assert select(48, 160, staged_k + 128, smem_bytes=smem) is None
+    assert select(48, 2048, staged_k + 128, smem_bytes=smem) is not None
+
+
+@pytest.mark.parametrize("sm_count", [148, 160, 212])
+@pytest.mark.parametrize(
+    "smem,k",
+    [(SMEM_227K, 3200), (SMEM_227K, 7168), (SMEM_327K, 4736), (SMEM_327K, 7168)],
+)
+def test_streaming_k_needs_ten_weight_rows_per_sm(sm_count, smem, k):
+    assert fi.TGV_DECODE_MIN_ROWS_PER_SM == 10
+    rows = fi.TGV_DECODE_MIN_ROWS_PER_SM * sm_count
+    assert select(33, rows - 1, k, sm_count=sm_count, smem_bytes=smem) is None
+    assert select(33, rows, k, sm_count=sm_count, smem_bytes=smem) is not None
+
+
+@pytest.mark.parametrize(
+    "m,n,k,expected",
     [
-        # 2560 weight rows: 40 CTAs per activation-row tile; half of 212 SMs is 106.
-        (33, 2560, SM107_TILE32),
-        (64, 2560, SM107_TILE32),
-        (65, 2560, SM107_TILE64),
-        (128, 2560, SM107_TILE64),
-        (129, 2560, None),
-        # 512 weight rows: 8 CTAs per activation-row tile.
-        (208, 512, SM107_TILE16),
-        (209, 512, SM107_TILE32),
-        (416, 512, SM107_TILE32),
-        (417, 512, SM107_TILE64),
-        (512, 512, SM107_TILE64),
+        # (2560, 6144): 40 CTAs per activation-row tile; 112 fit the budget.
+        (64, 2560, 6144, SM107_TILE32),
+        (65, 2560, 6144, SM107_TILE64),
+        (128, 2560, 6144, SM107_TILE64),
+        (129, 2560, 6144, SM107_TILE128),
+        (256, 2560, 6144, SM107_TILE128),
+        # Below twice the row floor, nothing past the budget: 66 CTAs.
+        (192, 4224, 7168, None),
+        # At least twice the row floor: the one-wave grid of fewest CTAs, 136.
+        (192, 4288, 7168, SM107_TILE128),
+        # Equal grids of 128 CTAs: the smaller tile.
+        (48, 8192, 7168, SM107_TILE64),
+        # The K3.1 KDA input projection shard at TP8, 6288 x 7168.
+        (33, 6288, 7168, SM107_TILE64),
+        (64, 6288, 7168, SM107_TILE64),
+        (65, 6288, 7168, SM107_TILE128),
+        (128, 6288, 7168, SM107_TILE128),
+        (192, 6288, 7168, SM107_TILE128),
+        (256, 6288, 7168, SM107_TILE128),
+        (257, 6288, 7168, None),
+        (512, 6288, 7168, None),
     ],
 )
-def test_sm107_takes_the_first_tile_whose_grid_fills_half_the_sms(m, n, expected):
-    assert sm107(m, n) == expected
+def test_streaming_k_takes_the_budget_then_one_wave(m, n, k, expected):
+    assert sm107(m, n, k) == expected
 
 
-@pytest.mark.parametrize("sm_count,routed", [(211, False), (212, True), (213, True)])
-def test_sm107_grid_bound_rounds_half_the_sms_down(sm_count, routed):
-    # 6784 weight rows launch 106 CTAs for one 64-row activation tile.
-    tile = fi.select_tgv_decode_tile(
-        m=64,
-        n=6784,
-        k=2048,
-        weight_bytes=2 * 6784 * 2048,
-        arch=SM107,
-        sm_count=sm_count,
-        pdl=True,
-    )
-    assert tile == (SM107_TILE64 if routed else None)
-
-
-@pytest.mark.parametrize("arch", [SM100, SM103])
 @pytest.mark.parametrize(
-    "m,n,k", [(33, 512, 2560), (64, 4096, 2048), (192, 2560, 2560), (512, 640, 2560)]
+    "smem,sm_count,budget",
+    [(SMEM_327K, 212, 112), (SMEM_227K, 148, 148), (SMEM_227K, 160, 160)],
 )
-def test_without_pdl_no_tile_is_chosen(arch, m, n, k):
+def test_staged_grids_fit_the_pipeline_budget(smem, sm_count, budget):
+    """At most TGV_DECODE_STAGED_BYTES of pipelines, and one wave: 112 CTAs
+    of 327 KiB on 212 SMs, every SM at 227 KiB."""
+    assert fi.TGV_DECODE_STAGED_BYTES == 36 * MIB
+    assert min(sm_count, fi.TGV_DECODE_STAGED_BYTES // smem) == budget
+    # One 64-row activation tile over budget / 2 two-CTA clusters of weight.
+    rows = 64 * budget
+    tile64 = fi.tgv_decode_tiles(smem)[2]
+    assert select(64, rows, sm_count=sm_count, smem_bytes=smem) == tile64
+    assert select(64, rows + 64, sm_count=sm_count, smem_bytes=smem) is None
+
+
+@pytest.mark.parametrize("sm_count", [148, 212])
+def test_the_128_row_tile_is_never_chosen_while_k_is_half_staged(sm_count):
+    # 2560 weight rows at 200 rows: the 64-row tile needs 160 CTAs.
+    smem = SMEM_327K if sm_count == 212 else SMEM_227K
+    assert select(200, 2560, 2560, sm_count=sm_count, smem_bytes=smem) is None
+    assert select(200, 2560, 2560 * 3, sm_count=sm_count, smem_bytes=smem) is not None
+
+
+@pytest.mark.parametrize("smem", [SMEM_227K, SMEM_327K])
+@pytest.mark.parametrize(
+    "m,n,k", [(33, 512, 2560), (64, 4096, 2048), (128, 2560, 2560), (128, 6288, 7168)]
+)
+def test_without_pdl_no_tile_is_chosen(smem, m, n, k):
     """The tiles are pinned for the overlap PDL gives them; without it every
     GEMM, including ones routed under PDL, keeps cuBLASLt."""
-    assert select(m, n, k, arch=arch) is not None
-    assert select(m, n, k, arch=arch, pdl=False) is None
+    sm_count = 212 if smem == SMEM_327K else 148
+    assert select(m, n, k, sm_count=sm_count, smem_bytes=smem) is not None
+    assert select(m, n, k, sm_count=sm_count, smem_bytes=smem, pdl=False) is None
 
 
 @pytest.mark.parametrize(
@@ -263,29 +266,57 @@ def test_first_tile_whose_grid_fits_in_one_wave(m, n, sm_count, expected):
     assert select(m, n, sm_count=sm_count) == expected
 
 
-@pytest.mark.parametrize("arch", [SM100, SM107])
+def _measured_sm100_window(m, n, k, sm_count):
+    """The SM100/SM103 window this rule replaces."""
+    if not (32 < m <= 512 and 2048 <= k <= 3072 and 2 * n * k <= 16 * MIB):
+        return None
+    return next(
+        (
+            tile
+            for tile in (TILE16, TILE32, TILE64)
+            if -(-n // 128) * 2 * -(-m // tile.cta_n) <= sm_count
+        ),
+        None,
+    )
+
+
+@pytest.mark.parametrize("sm_count", [148, 160])
+def test_sm100_keeps_every_decision_of_its_measured_window(sm_count):
+    """GB300 measured K from 2048 to 3072 on weights up to 16 MiB; there the
+    rule routes the same GEMMs to the same tiles."""
+    for k in (2048, 2080, 2560, 3072):
+        for n in (64, 160, 512, 640, 1000, 1344, 2560, 4096):
+            for m in range(fi.TGV_DECODE_MIN_M, fi.TGV_DECODE_MAX_M + 2):
+                if 2 * n * k <= 16 * MIB:
+                    expected = _measured_sm100_window(m, n, k, sm_count)
+                    assert select(m, n, k, sm_count=sm_count) == expected
+
+
+@pytest.mark.parametrize("smem", [SMEM_227K, SMEM_327K])
 @pytest.mark.parametrize("sm_count", [148, 160, 212])
-@pytest.mark.parametrize("n", [128, 512, 640, 960, 1344, 2560, 4096, 9600])
-def test_tile_only_grows_with_rows(n, sm_count, arch):
-    """The choice is a step function of M over the three tiles, then None."""
-    order = [*fi.TGV_DECODE_WINDOWS[arch].tiles, None]
+@pytest.mark.parametrize("n", [128, 512, 640, 960, 1344, 2560, 4096, 6288, 9600])
+@pytest.mark.parametrize("k", [2560, 7168])
+def test_tile_only_grows_with_rows(k, n, sm_count, smem):
+    """The choice is a step function of M over the tiles, then None."""
+    order = [*fi.tgv_decode_tiles(smem), None]
     steps = [
-        order.index(select(m, n, arch=arch, sm_count=sm_count))
+        order.index(select(m, n, k, sm_count=sm_count, smem_bytes=smem))
         for m in range(fi.TGV_DECODE_MIN_M + 1, fi.TGV_DECODE_MAX_M + 1)
     ]
     assert steps == sorted(steps)
 
 
 def test_tactics_are_found_by_shape():
-    tiles = fi.TGV_DECODE_TILES
+    tiles = fi.tgv_decode_tiles(SMEM_227K)
     assert fi.resolve_tgv_tactics(FLASHINFER_0_7_3_TACTICS, tiles) == {
         TILE16: 18,
         TILE32: 21,
         TILE64: 23,
+        TILE128: 24,
     }
     assert fi.resolve_tgv_tactics(
-        FLASHINFER_0_7_3_TACTICS, fi.TGV_DECODE_SM107_TILES
-    ) == {SM107_TILE16: 39, SM107_TILE32: 40, SM107_TILE64: 41}
+        FLASHINFER_0_7_3_TACTICS, fi.tgv_decode_tiles(SMEM_327K)
+    ) == {SM107_TILE16: 39, SM107_TILE32: 40, SM107_TILE64: 41, SM107_TILE128: 42}
     # A release that reorders or extends the table moves the ids. Reversed,
     # the SM107 tiles of the pinned shapes, with more stages, come first.
     reordered = FLASHINFER_0_7_3_TACTICS[::-1]
@@ -293,12 +324,14 @@ def test_tactics_are_found_by_shape():
         TILE16: 46 - 18,
         TILE32: 46 - 21,
         TILE64: 46 - 23,
+        TILE128: 46 - 24,
     }
     extended = [(64, 16, 4, True), (64, 256, 2, True), *FLASHINFER_0_7_3_TACTICS]
     assert fi.resolve_tgv_tactics(extended, tiles) == {
         TILE16: 20,
         TILE32: 23,
         TILE64: 25,
+        TILE128: 26,
     }
 
 
@@ -316,6 +349,6 @@ def test_table_without_a_pinned_tile_resolves_to_nothing(missing, replacement):
     table = [
         replacement if entry == missing else entry for entry in FLASHINFER_0_7_3_TACTICS
     ]
-    tiles = fi.TGV_DECODE_TILES
+    tiles = fi.tgv_decode_tiles(SMEM_227K)
     assert fi.resolve_tgv_tactics([entry for entry in table if entry], tiles) is None
     assert fi.resolve_tgv_tactics([], tiles) is None

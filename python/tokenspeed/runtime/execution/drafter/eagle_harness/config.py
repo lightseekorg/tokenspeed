@@ -140,6 +140,29 @@ def check_chain_cost_domain(
         )
 
 
+def check_cost_tp_size(data_path: str, tp_size: int) -> None:
+    """Refuse cost data measured at another tensor-parallel size: a round's
+    draft and verify times depend on it (the TP2 tables of a dense 27B target
+    run 5-40% below its TP1 ones), so a server would price its rounds with
+    another topology's costs without notice. ``measure_run`` stamps
+    ``tp_size`` into ``<data path>/config/measure_config.json``; data without
+    the stamp predates it and passes.
+
+    Raises:
+        ValueError: The cost data was measured at another TP size.
+    """
+    path = os.path.join(data_path, "config", "measure_config.json")
+    if not os.path.exists(path):
+        return
+    measured = load_run_config(path).get("tp_size")
+    if measured is not None and int(measured) != tp_size:
+        raise ValueError(
+            f"EAGLE-Harness cost data {data_path} was measured at TP {measured}, "
+            f"but this server runs TP {tp_size}: re-run measure_run with "
+            f"--tp-size {tp_size}"
+        )
+
+
 @dataclasses.dataclass(frozen=True)
 class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
@@ -244,6 +267,10 @@ def _routes_experts(hf_config) -> bool:
 
 _T = TypeVar("_T")
 
+# The sampling backends that verify a sampled draft tree by tree rejection
+# sampling (TreeRejectionSampler) against their own target p'.
+TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
+
 
 def first_rank_value(load: Callable[[], _T], group: dist.ProcessGroup | None) -> _T:
     """``load()`` run by the first rank of ``group`` alone, its value (or the
@@ -330,12 +357,12 @@ def validate_server_args(server_args: ServerArgs) -> None:
             "drop --enable-speculative-sampling"
         )
     if server_args.enable_speculative_sampling and (
-        server_args.sampling_backend != "flashinfer"
+        server_args.sampling_backend not in TREE_REJECTION_SAMPLING_BACKENDS
     ):
         raise ValueError(
             "EAGLE-Harness verifies sampled drafts by tree rejection sampling, "
-            "which only --sampling-backend flashinfer has; got "
-            f"{server_args.sampling_backend}"
+            f"which only --sampling-backend {' or '.join(TREE_REJECTION_SAMPLING_BACKENDS)} "
+            f"has; got {server_args.sampling_backend}"
         )
     topk = server_args.speculative_eagle_topk
     if topk not in (1, 2, 4, 8):

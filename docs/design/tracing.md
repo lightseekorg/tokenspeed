@@ -1,18 +1,20 @@
 # OTLP trace export
 
-One span per request, assembled when the request leaves the processor. The
-trace is what the request stats already measure: when it was received,
-scheduled, prefilled, first-tokened and finished, its tokens, its cache hit
-and how it ended. Nothing new is measured and the serving loop gains no work
-it did not already have — `--enable-log-request-stats` and tracing read the
-same `RequestTimings`, and either one switches the stamps on.
+TokenSpeed exports one OpenTelemetry Protocol (OTLP) span per request,
+assembled when the request leaves the processor. The trace is what the
+request stats already measure: when it was received, scheduled, prefilled,
+first-tokened, and finished. It also records the request's tokens, cache hit,
+and outcome. Nothing new is measured, and the serving loop gains no work it
+did not already have — `--enable-log-request-stats` and tracing read the same
+`RequestTimings`, and either one switches the stamps on.
 
-## The rules it obeys
+<a id="the-rules-it-obeys"></a>
+## Request lifecycle and export rules
 
 - **Emission anchors to the request lifecycle, never the round.** The span
-  is built at the same release points the finish log line is
-  (`OutputProcessor`'s release paths, including `stream`'s in-place
-  release), from the state the processor already holds. There is no
+  is built at the same release points the finish log line is (the
+  `OutputProcessor` release paths, including the in-place release in
+  `stream`), from the state the processor already holds. There is no
   per-round trace work.
 - **The loop never blocks.** The span crosses to the export thread over a
   bounded channel (`try_send`); a full channel drops the span and counts
@@ -20,19 +22,21 @@ same `RequestTimings`, and either one switches the stamps on.
   POST that fails logs and drops its batch; traces never queue behind an
   unreachable collector.
 - **Sampling happens before the record is built.** `--trace-sample-ratio`
-  keeps that share of requests; 0 (the default) keeps none and the
-  publisher is not even constructed without an endpoint.
-- **Ids derive from the request id.** The trace id is a 128-bit mix of the
-  rid, so the same request resolves to the same trace id across ranks,
-  logs and re-derivations; span ids mix the rid with a process counter so
+  keeps that share of requests. The default value `0` keeps none, and
+  TokenSpeed does not construct the publisher without an endpoint.
+- **IDs derive from the request ID.** The trace ID is a 128-bit mix of the
+  `rid`, so the same request resolves to the same trace ID across ranks,
+  logs, and re-derivations. Span IDs mix the `rid` with a process counter so
   every span differs. There is no global tracing context to maintain.
 
-## The export
+<a id="the-export"></a>
+## OTLP export format and attributes
 
-OTLP/HTTP with a JSON body — every OTLP/HTTP receiver takes JSON, and the
-body encodes with `serde_json` and ships with `ureq`, so the engine carries
-no opentelemetry dependency stack. Integers are strings and ids hex, as
-protobuf's JSON mapping writes 64-bit and bytes fields.
+TokenSpeed exports OTLP/HTTP with a JSON body — every OTLP/HTTP receiver
+takes JSON, and the body encodes with `serde_json` and ships with `ureq`, so
+the engine carries no opentelemetry dependency stack. Integers are strings,
+and IDs are hexadecimal, as protobuf's JSON mapping writes 64-bit and bytes
+fields.
 
 A request that names a continual-prompting session
 (`session_params.id` on the wire) carries it as the GenAI `session.id`
@@ -44,47 +48,52 @@ refinement.
 
 Attributes follow the GenAI semantic conventions exactly
 (`gen_ai.system` and `gen_ai.request.model` on the resource;
-`gen_ai.response.id`, `gen_ai.usage.input_tokens` and
+`gen_ai.response.id`, `gen_ai.usage.input_tokens`, and
 `gen_ai.usage.output_tokens`, and `gen_ai.response.finish_reasons` as an
-array, on the span), so Langfuse, Datadog and the Jaeger UIs read them
+array, on the span), so Langfuse, Datadog, and the Jaeger UIs read them
 natively; TokenSpeed-specific facts (cached prompt tokens, preemption
-count and seconds) carry `tokenspeed.` prefixes. The span is a SERVER
+count, and seconds) carry `tokenspeed.` prefixes. The span is a `SERVER`
 span; an aborted or transfer-failed request carries the error status. The
 lifecycle points ride as time-stamped events
-(`tokenspeed.request.scheduled`, `…prefill_done`, `…first_token`)
-between the span's start (received) and end (finished). On a decode role
-`prefill_done` is the remote KV landing and `first_token` is the first local
-decode output; the span's TTFT therefore includes the wait for a decode
-execution permit, and `decode_process` / `tpot` start after it.
+(`tokenspeed.request.scheduled`, `tokenspeed.request.prefill_done`, and
+`tokenspeed.request.first_token`) between the span's start (received) and
+end (finished). On a decode role, `prefill_done` is the remote key-value
+(KV) cache landing, and `first_token` is the first local decode output. The
+span's time to first token (TTFT) therefore includes the wait for a decode
+execution permit. The decode processing (`decode_process`) and time per
+output token (TPOT, `tpot`) measurements start after it.
 
 ## What stays out
 
-- **Context propagation.** The engine derives its own trace ids; a request
+- **Context propagation.** The engine derives its own trace IDs; a request
   joining an upstream trace (W3C `traceparent` from the agent framework
   through the gateway) needs a metadata field on the wire request and is a
   separate change.
-- **Stage spans.** One span per request, not per round or per stage; PD
-  roles each trace their own request lifetimes, as they each measure their
-  own queue wait.
+- **Stage spans.** One span per request, not per round or per stage; prefill
+  and decode roles each trace their own request lifetimes, as they each
+  measure their own queue wait.
 
 ## Response timing metadata
 
 The native output wire returns a typed `request_timing` record once, on a
-request's terminal output. Each record covers one local engine request; PD
-prefill and decode report separate lifetimes. It is independent of trace
-sampling, metrics and request logging and adds no log records. Intermediate
-outputs carry no timing record. Older wire producers decode with no timing.
+request's terminal output. Each record covers one local engine request.
+Prefill and decode roles report separate lifetimes. The record is independent
+of trace sampling, metrics, and request logging and adds no log records.
+Intermediate outputs carry no timing record. Older wire producers decode with
+no timing.
 
 `RequestTiming` is a map on the wire and in native Python chunk dictionaries.
 The Rust client exposes the typed record; the Python wire schema and
 `WireDriver.Completion` use the corresponding `msgspec` types. The existing
-output fields remain the source of the request id, completion token count and
+output fields remain the source of the request ID, completion token count, and
 finish reason.
+
+The following table describes the fields in each `RequestTiming` record:
 
 | Field | Meaning |
 | --- | --- |
-| `role`, `dp_rank`, `tp_rank` | Local engine role and host-configured DP/attention-TP ranks; unknown ranks are null. |
-| `clock` | Shared `host_id`, `process_instance_id`, `clock_sync` and `clock_uncertainty_ns` for every boundary in this record. |
+| `role`, `dp_rank`, `tp_rank` | Local engine role and host-configured data-parallel and attention tensor-parallel ranks; unknown ranks are null. |
+| `clock` | Shared `host_id`, `process_instance_id`, `clock_sync`, and `clock_uncertainty_ns` for every boundary in this record. |
 | `events.accepted` | Output-processor registration; null for requests rejected before registration. |
 | `events.kv_ready` | First completed plain prefill output, or decode's agreed KV/bootstrap readiness; null on the prefill role or if readiness was never observed. |
 | `events.finished` | Local output-processor completion, before transport and physical resource retirement. |
@@ -102,14 +111,14 @@ The transfer peer captures decode readiness after KV and the bootstrap token
 have arrived and replica agreement completes, before publishing its completion
 event. Retraction and later prefill commits preserve the first readiness
 boundary and its token count. `complete_response` samples completion once,
-constructs the terminal timing record and passes that same completion time to
+constructs the terminal timing record, and passes that same completion time to
 the finish logger. Logging never constructs or mutates the response.
 Cancellation paths without a terminal response return no timing record.
 
 Consumers can derive backend proxy TTFT as readiness minus registration and
-decode-path duration as completion minus readiness. Proxy TPOT divides that
-duration by the containing output's `completion_tokens - kv_output_tokens`,
-only when the denominator is positive and the required clocks/boundaries are
-available. Missing measurements remain unavailable. These are backend proxies;
-client receipt, GPU execution time and the existing native first-local-output
-TTFT/TPOT use different boundaries.
+decode-path duration as completion minus readiness. When the denominator is
+positive and the required clocks and boundaries are available, consumers can
+calculate proxy TPOT by dividing that duration by the containing output's
+`completion_tokens - kv_output_tokens`. Missing measurements remain
+unavailable. These are backend proxies; client receipt, GPU execution time,
+and the existing native first-local-output TTFT/TPOT use different boundaries.

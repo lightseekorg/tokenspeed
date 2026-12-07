@@ -142,7 +142,7 @@ class HybridKDATokenToKVPool(MLATokenToKVPool):
             self.arena.zero_blocks(new_page_ids)
 
     def get_kv_size_bytes(self):
-        return self.arena.buffer.nbytes
+        return self.arena.allocated_device_bytes
 
 
 class HybridKDADSATokenToKVPool(HybridKDATokenToKVPool, DSATokenToKVPool):

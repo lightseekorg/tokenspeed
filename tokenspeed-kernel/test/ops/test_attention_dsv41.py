@@ -1036,6 +1036,40 @@ def test_fused_swa_matches_rope_quantization_and_page_bytes(device, fmt, normali
         torch.testing.assert_close(cache, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("heads_out", [None, 16])
+def test_rope_pad_query_swa_scatter_matches_the_separate_operations(device, heads_out):
+    """The decode query's RoPE and the SWA rows' write in one launch equal
+    rope_pad_query and swa_rope_scatter on the same rows, bit for bit."""
+    generator = torch.Generator(device=device).manual_seed(11)
+    tokens, heads = 6, 16
+    query = torch.randn(
+        tokens, heads, 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    swa = torch.randn(
+        tokens, 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    weight = torch.randn(512, device=device, dtype=torch.bfloat16, generator=generator)
+    positions = torch.tensor([3, 70, 129, 200, 511, 4000], device=device)
+    rope = _rope_table(device)
+    # A slot on page 0 (the pad page) writes nothing.
+    slots = torch.tensor([64, 65, 130, 0, 191, 255], device=device)
+    cache = torch.zeros((4, 64, 528), device=device, dtype=torch.uint8)
+    expected = cache.clone()
+    want = dsv41.rope_pad_query(query, positions, rope, None)
+    if heads_out is not None:
+        want = want[:, :heads_out].contiguous()
+    dsv41.swa_rope_scatter(
+        swa, positions, rope, expected, slots, "swa", None, weight, 1e-6
+    )
+    got = dsv41.rope_pad_query_swa_scatter(
+        query, positions, rope, swa, positions, rope, cache, slots, "swa",
+        weight, 1e-6, heads_out, None,
+    )  # fmt: skip
+    assert torch.equal(got, want)
+    assert torch.equal(cache, expected)
+    assert cache.any()
+
+
 def test_swa_graph_snapshots_old_prefix_before_publishing_live_rows(device):
     values = torch.randn(8, 640, device=device, dtype=torch.bfloat16)[:, 128:]
     positions = torch.arange(8, device=device)

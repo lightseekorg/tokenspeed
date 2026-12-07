@@ -68,6 +68,7 @@ def _backend(bs: int, n: int, vocab: int) -> FlashInferSamplingBackend:
             enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
         )
     )
 

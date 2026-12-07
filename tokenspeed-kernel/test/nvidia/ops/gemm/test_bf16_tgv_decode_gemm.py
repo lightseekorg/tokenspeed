@@ -29,23 +29,24 @@ import pytest
 import torch
 from tokenspeed_kernel import compile_monitor
 from tokenspeed_kernel.ops.gemm import flashinfer as fi
-from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.gemm import kimi3_qkvfab_projection, mm
 from tokenspeed_kernel.ops.layernorm import rmsnorm
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture
 from utils import assert_no_cute_compile
 
-WINDOW = fi.TGV_DECODE_WINDOWS.get(fi.platform.arch_version)
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or WINDOW is None
-    or not fi.has_flashinfer_cute_dsl_bf16(),
+    not torch.cuda.is_available() or not fi.has_flashinfer_cute_dsl_bf16(),
     reason="pinned TGV tiles need FlashInfer's BF16 GEMMs on SM100/SM103/SM107",
 )
 
-TILE16, TILE32, TILE64 = fi.TGV_DECODE_TILES if WINDOW is None else WINDOW.tiles
 TGV = "flashinfer_tgv_decode_gemm"
+
+
+def pinned_tiles():
+    """This GPU's pinned tiles, 16, 32, 64 and 128 activation rows."""
+    return fi.tgv_decode_tiles(fi._flashinfer_tgv().smem_bytes)
 
 
 @pytest.fixture(autouse=True)
@@ -116,13 +117,17 @@ def test_installed_flashinfer_lists_the_pinned_tiles():
     # lookup by shape), which a FlashInfer change can also break.
     tgv = fi._flashinfer_tgv()
     assert tgv is not None
-    assert set(tgv.tactics) == {TILE16, TILE32, TILE64}
+    assert set(tgv.tactics) == set(pinned_tiles())
+    # The shared memory FI's TGV kernel launches with on this architecture.
+    assert tgv.smem_bytes == (334848 if fi.platform.arch_version.minor == 7 else 232448)
+    assert tgv.l2_bytes == torch.cuda.get_device_properties().L2_cache_size
     x, w = inputs(48, 512, 2560, 1)
     unpinned = next(i for i in range(64) if i not in tgv.tactics.values())
     with pytest.raises(ValueError, match="Unsupported input"):
         fi.flashinfer_tgv_decode_gemm(x, w, None, unpinned)
+    tile16 = pinned_tiles()[0]
     with pytest.raises(ValueError, match="Unsupported input"):
-        fi.flashinfer_tgv_decode_gemm(x[:, ::2], w[:, ::2], None, tgv.tactics[TILE16])
+        fi.flashinfer_tgv_decode_gemm(x[:, ::2], w[:, ::2], None, tgv.tactics[tile16])
 
 
 def test_pinned_tiles_start_where_the_joint_path_ends():
@@ -140,7 +145,7 @@ def test_pinned_tiles_start_where_the_joint_path_ends():
         (512, 512, 2560, True),
         (513, 512, 2560, False),
         (64, 4096, 2048, True),  # exactly 16 MiB of weight
-        (64, 4096, 2056, False),
+        (64, 4096, 2056, True),  # weights above 16 MiB too
         (48, 2560, 2080, True),  # a partial last K tile
         # Weight rows ending inside a 64-row tile; for 160 rows, the second
         # CTA of the last 2-CTA cluster lies wholly past the weight.
@@ -148,16 +153,12 @@ def test_pinned_tiles_start_where_the_joint_path_ends():
         (400, 1000, 2560, True),
         (192, 2560, 2560, True),
         (288, 2560, 2560, False),  # no tile's grid fits in one wave
-        (
-            160,
-            2560,
-            6144,
-            False,
-        ),  # a 30 MiB attention output projection (also outside the K window)
-        # Small weights whose grid fits in one wave, with K outside
-        # TGV_DECODE_MIN_K..TGV_DECODE_MAX_K: they keep the existing GEMM.
-        (64, 2560, 640, False),
+        # K beyond twice the staged K routes weights of 10 or more rows per SM.
+        (160, 2560, 6144, True),
+        (64, 6288, 7168, True),
         (64, 160, 7168, False),
+        # Small weights with K below TGV_DECODE_MIN_K keep the existing GEMM.
+        (64, 2560, 640, False),
         (64, 3072, 512, False),
     ],
 )
@@ -214,22 +215,30 @@ def test_pinned_tiles_match_fp64(pdl, n, k):
 
 
 @pytest.mark.parametrize(
-    "m,tile",
-    [(33, TILE16), (96, TILE32), (192, TILE64), (64, TILE32), (128, TILE64)],
+    "m,n,k,rows",
+    [
+        (33, 2560, 2560, 16),
+        (96, 2560, 2560, 32),
+        (192, 2560, 2560, 64),
+        (64, 2560, 2560, 32),
+        (128, 2560, 2560, 64),
+        (192, 6288, 7168, 128),
+    ],
 )
-def test_captured_graph_replays_the_tile_bit_for_bit(m, tile):
-    n, k = 2560, 2560
+def test_captured_graph_replays_the_tile_bit_for_bit(m, n, k, rows):
     x, w = inputs(m, n, k, seed=m)
+    tgv = fi._flashinfer_tgv()
     chosen = fi.select_tgv_decode_tile(
         m=m,
         n=n,
         k=k,
         weight_bytes=2 * n * k,
-        arch=fi.platform.arch_version,
         sm_count=fi.platform.sm_count,
+        smem_bytes=tgv.smem_bytes,
+        l2_bytes=tgv.l2_bytes,
         pdl=pdl_enabled(),
     )
-    if chosen != tile:
+    if chosen is None or chosen.cta_n != rows:
         pytest.skip(f"{fi.platform.sm_count} SMs give {m} rows another tile")
     storage, out = guarded_out(m, n)
     stream = torch.cuda.Stream()
@@ -310,6 +319,29 @@ def test_pdl_chain_replays_bit_for_bit(m):
         assert torch.all(storage[m * out_features :] == 42)
 
 
+def test_kimi3_qkvfab_projection_takes_the_tile_mm_takes(monkeypatch):
+    """K3.1's KDA input projection shard at TP8 (6288 x 7168, 86 MiB) runs
+    the tile mm() runs for its decode rows, and cuBLASLt once serving."""
+    x, w = inputs(fi.TGV_DECODE_MAX_M, 6288, 7168, seed=23)
+    routed = 0
+    for m in (33, 128, 192, 256, 384, fi.TGV_DECODE_MAX_M):
+        tactic = fi.flashinfer_tgv_decode_tactic(x[:m], w, None)
+        got = kimi3_qkvfab_projection(x[:m], w)
+        if tactic is None:
+            assert torch.equal(got, x[:m] @ w.T)
+        else:
+            routed += 1
+            assert torch.equal(
+                got, fi.flashinfer_tgv_decode_gemm(x[:m], w, None, tactic)
+            )
+        assert torch.equal(got, routed_kernel(x[:m], w)[1])
+        check_result(got, x[:m], w)
+    # 33 and 128 rows route on SM100/SM103, up to 256 on a 212-SM GPU.
+    assert routed >= 2
+    monkeypatch.setattr(compile_monitor, "_serving", True)
+    assert torch.equal(kimi3_qkvfab_projection(x[:128], w), x[:128] @ w.T)
+
+
 def test_serving_and_bias_keep_cublaslt(monkeypatch):
     x, w = inputs(fi.TGV_DECODE_MAX_M, 512, 2560, 7)
     bias = torch.randn(512, device="cuda", dtype=torch.bfloat16)
@@ -342,19 +374,20 @@ def test_without_pdl_mm_keeps_cublaslt_and_warms_no_tile(tgv_compiles):
 
 def test_warmup_compiles_the_tiles_for_every_row_and_weight(tgv_compiles):
     """TGV compiles per tile, PDL setting and operand layout, so warmup on one
-    weight compiles the three tiles, and no row count of that weight or of
+    weight compiles the four tiles, and no row count of that weight or of
     another routed weight compiles again."""
     module, compiled = tgv_compiles
     pairs = [
         inputs(fi.TGV_DECODE_MAX_M, 512, 2560, 11),
         inputs(fi.TGV_DECODE_MAX_M, 2560, 2080, 13),
+        inputs(fi.TGV_DECODE_MAX_M, 6288, 7168, 17),
     ]
     rows = range(fi.BF16_GEMM_MAX_M + 1, fi.TGV_DECODE_MAX_M + 1)
     warmed_x, warmed_w = pairs[0]
     with kernel_warmup(enabled=True):
         mm(warmed_x[:64], warmed_w)
-    # 64 rows of this weight need one tile; warmup compiled all three.
-    assert len(compiled) == len(WINDOW.tiles)
+    # 64 rows of this weight need one tile; warmup compiled all four.
+    assert len(compiled) == len(pinned_tiles())
     warmed = set(compiled)
     capture = ShapeCapture.get()
     capture.clear()
@@ -384,7 +417,8 @@ def test_warmup_compiles_the_tiles_for_every_row_and_weight(tgv_compiles):
 def test_flashinfer_without_a_pinned_tile_keeps_cublaslt(monkeypatch, caplog):
     module = pytest.importorskip("flashinfer.gemm.kernels.tgv_gemm_cute_ext")
     x, w = inputs(48, 512, 2560, 17)
-    table = [entry for entry in module._TGV_CUTE_EXT_TACTIC_CONFIGS if entry != TILE32]
+    tile32 = pinned_tiles()[1]
+    table = [entry for entry in module._TGV_CUTE_EXT_TACTIC_CONFIGS if entry != tile32]
     monkeypatch.setattr(module, "_TGV_CUTE_EXT_TACTIC_CONFIGS", table)
     fi._flashinfer_tgv.cache_clear()
     try:

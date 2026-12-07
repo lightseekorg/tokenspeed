@@ -10,6 +10,9 @@ while earlier stages still compute.
 
 ## Where the pieces live
 
+The following table summarizes each monokernel component's location and
+contents:
+
 | Layer | Path | Holds |
 |---|---|---|
 | Kernel boundary | `tokenspeed-kernel/python/tokenspeed_kernel/ops/model/<model>/monokernel/` (see its `README.md`) | The ops that a model calls: `prepare_*` and `*_decode`, through `select_kernel`. `prepare_*` packs a layer once after loading and returns `None` when no kernel serves the layer. The README gives the API, the steps to add a model, and links to each vendor's README. |
@@ -35,13 +38,13 @@ tensors.
 A model's boundary layers may keep the regular code in every forward, when
 their hand-over to the embedding or the LM head differs from the other
 layers'. The model's kernel README names them and why.
-Every other layer launches or none does, as above. The first launch after a
+Every other layer follows the same all-or-none rule. The first launch after a
 boundary layer takes that layer's complete output, and the last launch before
 one returns the regular layer's boundary, so no pending state crosses
 between a launch and a regular layer. A draft model that takes the switch
-(see **One switch** below) is a backbone of its own and follows the same
-rule as the target: its layers, and its other launches (a context write, a
-draft head), are all packed at startup or startup fails.
+(see the following **One switch** rule) is a backbone of its own and follows
+the same rule as the target: its layers, and its other launches (a context
+write, a draft head), are all packed at startup or startup fails.
 
 A model that runs some layers several times in a forward (a looped core:
 each run is a visit with its own caches) launches every visit or none, and
@@ -53,6 +56,12 @@ Inkling2 core's later passes gate the previous pass's message into the MoE
 input, which mixes the attention output). A part's boundary is the
 residual state and the part's output, as between two layers, so no
 pending state crosses a part. The model's kernel README names the parts.
+
+A model may launch one part of every layer, when the other part's regular
+code computes the launched part's input and the launch returns the regular
+layer's boundary: DeepSeek V4.1 launches each layer's FFN half from its
+attention sublayer's unreduced output, and its attention sublayer keeps the
+regular code. Every layer follows the same all-or-none rule for its part.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
@@ -259,7 +268,8 @@ input before it polls. So put a stage that streams weights on CTAs that are
 idle while other stages produce its inputs. Each vendor README gives its
 tuning workflow.
 
-## Adding a model
+<a id="adding-a-model"></a>
+## Add a model
 
 The README of an existing model's kernel boundary
 (`tokenspeed-kernel/python/tokenspeed_kernel/ops/model/<model>/monokernel/README.md`)

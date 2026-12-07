@@ -61,6 +61,7 @@ from tokenspeed.runtime.layers.attention.registry import (
     _resolve_full_attn_backend_name,
     _validate_mla_dcp_backend,
 )
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -1590,7 +1591,9 @@ def test_decode_topk_selects_every_visible_key_below_topk(
     page_table[:, : kernel_pages.shape[1]] = kernel_pages
     metadata = SimpleNamespace(
         _dsa_seq_lens_2d=seq_lens_2d,
-        _dsa_plan=dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64),
+        _dsa_plan=dsa_plan(
+            seq_lens_2d=seq_lens_2d.view(-1, q_len_per_req), page_size=64
+        ),
     )
     # Only the leaf surface the selection reads; a real leaf needs the serving stack.
     ctx = SimpleNamespace(
@@ -1729,7 +1732,9 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
     seq_lens_2d = seq_lens.repeat_interleave(q_len_per_req).unsqueeze(1).contiguous()
     metadata = SimpleNamespace(
         _dsa_seq_lens_2d=seq_lens_2d,
-        _dsa_plan=dsa.dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64),
+        _dsa_plan=dsa.dsa_plan(
+            seq_lens_2d=seq_lens_2d.view(-1, q_len_per_req), page_size=64
+        ),
     )
     ctx = SimpleNamespace(
         attn_backend=SimpleNamespace(
@@ -2748,7 +2753,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
     if fused_query:
         attention.fuse_query_projections()
         assert attention.q_b_wq_b_weight is not None
-    prompt = 40
+    prompt = 256
     hidden = torch.randn(
         prompt + 2 * spec_width, 256, device="cuda", dtype=torch.bfloat16
     )
@@ -2761,7 +2766,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
         hidden,
         prompt=prompt,
         spec_width=spec_width,
-        blocks=[5],
+        blocks=[5, 6, 7],
     )
     _assert_close_to_reference(prefill, reference[:prompt], fraction)
     _assert_close_to_reference(eager, reference[prompt : prompt + spec_width], fraction)
@@ -3539,9 +3544,11 @@ def _recording_dsa_core(calls: list, *, write_rows: int, gather: bool):
 
     Its collaborators record every call into ``calls``: the indexer (projecting,
     or over keys and head weights projected ahead), the index-K write, the
-    prefill top-k, ``q_b_proj`` and the sparse prefill core. The router hands
-    out ``write_rows`` live extend slots and no KVP placement; the
-    pre-attention comm is the identity unless ``gather``.
+    prefill top-k, ``q_b_proj`` and the sparse prefill core, which writes its
+    rows to ``output_fp8`` (``o_proj``'s E4M3 codes and scales) instead of
+    ``output`` when given one, as the quantizing value projection does. The
+    router hands out ``write_rows`` live extend slots and no KVP placement;
+    the pre-attention comm is the identity unless ``gather``.
     """
     from tokenspeed.runtime.models.glm5 import (
         GlmDsaIndexerOutput,
@@ -3560,8 +3567,9 @@ def _recording_dsa_core(calls: list, *, write_rows: int, gather: bool):
         )
 
     class Indexer:
-        def __call__(self, hidden_states, q_norm, positions):
-            record("indexer", hidden_states, q_norm, positions)
+        def __call__(self, hidden_states, q_norm, positions, q_norm_fp8):
+            # q_norm_fp8: q_norm as its producer quantized it, narrowed with it.
+            record("indexer", hidden_states, q_norm, positions, q_norm_fp8)
             return GlmDsaIndexerOutput(
                 query=q_norm * 2,
                 key=hidden_states[:, :8],
@@ -3592,10 +3600,27 @@ def _recording_dsa_core(calls: list, *, write_rows: int, gather: bool):
         record("q_b_proj", q_norm)
         return q_norm @ weight, None
 
-    def sparse_prefill(positions, q, latent, ctx, locs, output, *, prefill_topk):
+    def sparse_prefill(
+        positions,
+        q,
+        latent,
+        ctx,
+        locs,
+        output,
+        *,
+        prefill_topk,
+        output_gate=None,
+        output_fp8=None,
+    ):
+        assert output_gate is None
         assert prefill_topk is selection
         record("sparse_prefill", positions, q, latent, ctx.input_num_tokens, locs)
-        output.copy_(q + latent[:, :8])
+        attended = q + latent[:, :8]
+        if output_fp8 is None:
+            output.copy_(attended)
+        else:
+            output_fp8.codes.copy_(attended.to(torch.float8_e4m3fn))
+            output_fp8.scales.copy_(attended.abs().amax(dim=1, keepdim=True))
 
     def set_index_k_buffer(layer_id, slots, key, *, write_mask, key_norm):
         record("index_k_write", layer_id, slots, key, write_mask, key_norm)
@@ -3632,12 +3657,13 @@ def _run_dsa_core(
     gather: bool,
     valid_rows: int | None,
     ahead: bool,
+    output_fp8: GroupFp8Rows | None = None,
 ) -> torch.Tensor:
     """One pure-extend forward of ``_LIVE_ROWS`` live rows through the DSA break.
 
     It is handed ``rows`` rows (filler past the live ones) with ``valid_rows``
     set as a padded replay sets it, and, when ``ahead``, the index keys and head
-    weights projected ahead.
+    weights projected ahead; ``output_fp8`` is ``forward_dsa_core``'s.
     """
     from tokenspeed.runtime.execution.breakable_cuda_graph import (
         _set_replay_valid_rows,
@@ -3678,27 +3704,43 @@ def _run_dsa_core(
             ctx,
             comm,
             index_key_weights=index_key_weights,
+            output_fp8=output_fp8,
         )
     finally:
         _set_replay_valid_rows(None)
 
 
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "fp8_rows"])
 @pytest.mark.parametrize("ahead", [False, True], ids=["indexer", "projected_ahead"])
-def test_dsa_core_narrows_a_padded_replay_to_the_eager_inputs(ahead) -> None:
+def test_dsa_core_narrows_a_padded_replay_to_the_eager_inputs(ahead, quantized) -> None:
     """Under a padded prefill-graph replay the DSA break receives the bucket's rows.
 
     It hands the indexer (or, with index keys and head weights projected ahead,
     the indexer's ``from_key_weights``), the index-K write, the top-k,
     ``q_b_proj`` and the sparse core exactly what the eager forward of the live
     rows hands them, and returns the live rows only (the replay lands them in
-    the bucket-shaped handoff and zeroes its tail).
+    the bucket-shaped handoff and zeroes its tail). With ``o_proj``'s FP8 rows
+    (``output_fp8``, which ``o_proj`` reads over the whole bucket after the
+    break) the live rows are the eager forward's and the break zeroes the
+    padding rows' codes and scales.
     """
+
+    def fp8_rows(rows: int) -> GroupFp8Rows | None:
+        if not quantized:
+            return None
+        # The NaN an earlier tenant of a graph-pool block can leave behind.
+        return GroupFp8Rows(
+            torch.full((rows, 8), 0x7F, dtype=torch.uint8).view(torch.float8_e4m3fn),
+            torch.full((rows, 1), float("nan")),
+        )
+
     positions = torch.arange(40, 40 + _LIVE_ROWS)
     # A replay resets the positions of the padded rows to 0.
     padded_positions = torch.cat(
         (positions, torch.zeros(_BUCKET_ROWS - _LIVE_ROWS, dtype=torch.int64))
     )
     eager_calls, replay_calls = [], []
+    eager_fp8, replay_fp8 = fp8_rows(_LIVE_ROWS), fp8_rows(_BUCKET_ROWS)
     eager = _run_dsa_core(
         eager_calls,
         _LIVE_ROWS,
@@ -3707,6 +3749,7 @@ def test_dsa_core_narrows_a_padded_replay_to_the_eager_inputs(ahead) -> None:
         gather=False,
         valid_rows=None,
         ahead=ahead,
+        output_fp8=eager_fp8,
     )
     replay = _run_dsa_core(
         replay_calls,
@@ -3716,6 +3759,7 @@ def test_dsa_core_narrows_a_padded_replay_to_the_eager_inputs(ahead) -> None:
         gather=False,
         valid_rows=_LIVE_ROWS,
         ahead=ahead,
+        output_fp8=replay_fp8,
     )
 
     assert [name for name, _ in eager_calls] == [
@@ -3734,7 +3778,15 @@ def test_dsa_core_narrows_a_padded_replay_to_the_eager_inputs(ahead) -> None:
             else:
                 assert eager_arg == replay_arg, name
     assert eager.shape == replay.shape == (_LIVE_ROWS, 8)
-    assert torch.equal(eager, replay)
+    if not quantized:
+        assert torch.equal(eager, replay)
+        return
+    # The BF16 rows are left unwritten; o_proj reads the FP8 ones.
+    codes = replay_fp8.codes.view(torch.uint8)
+    assert torch.equal(codes[:_LIVE_ROWS], eager_fp8.codes.view(torch.uint8))
+    assert torch.equal(replay_fp8.scales[:_LIVE_ROWS], eager_fp8.scales)
+    assert not codes[_LIVE_ROWS:].any()
+    assert not replay_fp8.scales[_LIVE_ROWS:].any()
 
 
 @pytest.mark.parametrize(

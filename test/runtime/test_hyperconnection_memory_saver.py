@@ -28,7 +28,9 @@ from test.ci_system.ci_register import register_cuda_ci
 import pytest
 import torch
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=30, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 def _ordinary_bytes() -> int:
@@ -169,6 +171,124 @@ def _check_mix_workspaces_survive_release(
                 )
 
 
+@torch.inference_mode()
+def _check_packed_prefill_weights_survive_release(hidden: int, rank: int) -> None:
+    from tokenspeed_kernel.selection import kernel_override
+
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.hyperconnection import (
+        GatedResidualSimple,
+        HyperConnectionConfig,
+        prepare_gated_residual_prefill_weights,
+        register_workspace_region,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    global_server_args_dict["enable_memory_saver"] = True
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(saver)
+    rows, branches = 16000, 4
+    width = branches * hidden
+    config = HyperConnectionConfig(
+        hc_count=branches, hidden_size=hidden, hc_lowrank=rank
+    )
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+    )
+    with kernel_override(
+        "residual", "gated_residual_prefill", "cute_dsl_gated_residual_prefill"
+    ):
+        with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
+            first, second = (GatedResidualSimple(config).bfloat16() for _ in range(2))
+            for site in (first, second):
+                site.process_weights_after_loading(site)
+            prepare_gated_residual_prefill_weights([first, second])
+        packed = (
+            first.prefill_projection,
+            second.prefill_projection,
+            first.hc_norm.prefill_gemma_weight,
+            second.hc_norm.prefill_gemma_weight,
+        )
+        for left, right in (packed[:2], packed[2:]):
+            assert (
+                left.untyped_storage().data_ptr() == right.untyped_storage().data_ptr()
+            )
+            assert right.data_ptr() == left.data_ptr() + left.nbytes
+        pointers = [tensor.data_ptr() for tensor in packed]
+        # A live partial reload refreshes the affected rows and leaves other
+        # sites, native rounded weights and the captured addresses intact.
+        original = second.prefill_projection.cpu()
+        projection = first.mix_inject_proj.weight
+        for shard, begin, end in (("inject", rank, rank + branches), ("mix", 0, rank)):
+            update = torch.randn(end - begin, width, dtype=torch.bfloat16) * 0.01
+            projection.weight_loader(projection, update, shard)
+            torch.testing.assert_close(
+                first.prefill_projection[begin:end].cpu(), update, rtol=0, atol=0
+            )
+        assert first.prefill_projection[rank + branches :].count_nonzero().item() == 0
+        torch.testing.assert_close(
+            second.prefill_projection.cpu(), original, rtol=0, atol=0
+        )
+        norm = first.hc_norm.weight
+        update = torch.full((width,), 2**-9, dtype=torch.bfloat16)
+        norm.weight_loader(norm, update)
+        torch.testing.assert_close(
+            first.hc_norm.gemma_weight.cpu(), update + 1, rtol=0, atol=0
+        )
+        torch.testing.assert_close(packed[2].cpu(), update.float() + 1, rtol=0, atol=0)
+        with saver.named_region("executor_inputs"):
+            residual = torch.randn(rows, width, dtype=torch.bfloat16, device="cuda")
+            block = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+            logits = torch.randn(rows, branches, dtype=torch.bfloat16, device="cuda")
+
+        def forward():
+            mixed, state = first.combine_mix(block, (residual, residual, logits), ctx)
+            state = first.norm_for(state[0], state)
+            sliced = first.norm_for(state[0][3:8], state)
+            torch.testing.assert_close(sliced.gate, state.gate[3:8], rtol=0, atol=0)
+            torch.testing.assert_close(
+                sliced.inject_logits, state.inject_logits[3:8], rtol=0, atol=0
+            )
+            # Successive fused sites consume the actual FP32 gate. If the
+            # state loses it, rounding the logits first changes these bytes.
+            chained, next_state = second.combine_mix(mixed, state, ctx)
+            expected = torch.addcmul(
+                state.hyper_input[:8].view(8, branches, hidden).float(),
+                mixed[:8, None, :].float(),
+                state.gate[:8, :, None],
+            )
+            torch.testing.assert_close(
+                next_state[0][:8], expected.flatten(1).bfloat16(), rtol=0, atol=0
+            )
+            return chained[:8].cpu(), next_state[2][:8].cpu()
+
+        expected = forward()
+        values = [tensor.cpu() for tensor in packed]
+        for _ in range(2):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause(tag="weights")
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            assert _ordinary_bytes() == 0
+            saver.resume(tag="weights")
+            assert [tensor.data_ptr() for tensor in packed] == pointers
+            for tensor, reference in zip(packed, values, strict=True):
+                torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+            torch.testing.assert_close(forward(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
@@ -198,6 +318,30 @@ def test_mix_workspaces_survive_release_and_later_growth(case: str) -> None:
                 "from test.runtime.test_hyperconnection_memory_saver import "
                 "_check_mix_workspaces_survive_release; "
                 f"_check_mix_workspaces_survive_release({case})",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=600,
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() != (10, 7),
+    reason="requires SM107 and native CUDA memory-saver hooks",
+)
+@pytest.mark.parametrize(("hidden", "rank"), [(2560, 320), (2048, 256)])
+def test_packed_prefill_weights_survive_release(hidden, rank) -> None:
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_hyperconnection_memory_saver import "
+                "_check_packed_prefill_weights_survive_release; "
+                f"_check_packed_prefill_weights_survive_release({hidden}, {rank})",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,

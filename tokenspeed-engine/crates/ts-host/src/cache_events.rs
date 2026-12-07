@@ -34,7 +34,7 @@ use std::{
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList, PyString},
+    types::{PyDict, PyList, PySequence, PyString, PyTuple},
 };
 use serde_json::{json, Map, Value};
 use tracing_appender::non_blocking::NonBlocking;
@@ -368,7 +368,66 @@ fn required<'py>(record: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, 
         .ok_or_else(|| PyValueError::new_err("missing cache observation field"))
 }
 
-/// Copy only known scalar fields, never an arbitrary Python JSON object.
+fn timing_label(value: &Bound<'_, PyAny>, remaining: &mut usize) -> PyResult<String> {
+    let text = value.cast::<PyString>()?;
+    if text.len()? > *remaining {
+        return Err(PyValueError::new_err("oversized cache batch label"));
+    }
+    let text = text.to_str()?;
+    *remaining = remaining
+        .checked_sub(text.len())
+        .ok_or_else(|| PyValueError::new_err("oversized cache batch label"))?;
+    Ok(text.to_owned())
+}
+
+/// A copy-stream timer belongs to a batch; only its first observation carries the sample.
+fn copy_batch_timing(value: &Bound<'_, PyAny>, batch_id: Option<u64>) -> PyResult<Value> {
+    if value.is_none() {
+        return Ok(Value::Null);
+    }
+    let timing = value.cast::<PyDict>()?;
+    let id: u64 = required(timing, "batch_id")?.extract()?;
+    if timing.len() != 7 || Some(id) != batch_id {
+        return Err(PyValueError::new_err(
+            "invalid cache batch timing fields or identity",
+        ));
+    }
+    let ids = required(timing, "group_ids")?;
+    let counts = required(timing, "rows_by_group")?;
+    for seq in [&ids, &counts] {
+        if !(seq.is_instance_of::<PyTuple>() || seq.is_instance_of::<PyList>()) {
+            return Err(PyValueError::new_err("invalid cache batch group sequence"));
+        }
+    }
+    let ids = ids.cast::<PySequence>()?;
+    let counts = counts.cast::<PySequence>()?;
+    let size = ids.len()?;
+    // Even an empty JSON string plus its row count needs more than three bytes.
+    if size != counts.len()? || size > MAX_RECORD_BYTES / 3 {
+        return Err(PyValueError::new_err("invalid cache batch group counts"));
+    }
+    let mut remaining = MAX_RECORD_BYTES;
+    let backend = timing_label(&required(timing, "backend")?, &mut remaining)?;
+    let status = timing_label(&required(timing, "status")?, &mut remaining)?;
+    let elapsed: Option<f64> = required(timing, "elapsed_ms")?.extract()?;
+    match (status.as_str(), elapsed) {
+        ("measured", Some(ms)) if ms.is_finite() && ms >= 0.0 => (),
+        ("unsupported", None) => (),
+        _ => return Err(PyValueError::new_err("invalid cache batch timing sample")),
+    }
+    let mut groups = Vec::with_capacity(size);
+    let mut rows = Vec::with_capacity(size);
+    for i in 0..size {
+        groups.push(timing_label(&ids.get_item(i)?, &mut remaining)?);
+        rows.push(counts.get_item(i)?.extract::<u64>()?);
+    }
+    Ok(
+        json!({"batch_id": id, "backend": backend, "group_ids": groups, "rows_by_group": rows,
+        "bytes": required(timing, "bytes")?.extract::<u64>()?, "elapsed_ms": elapsed, "status": status}),
+    )
+}
+
+/// Export the observation schema, including its optional typed copy-batch sample.
 fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
     let record = record.cast::<PyDict>()?;
     let kind = required(record, "kind")?;
@@ -377,11 +436,15 @@ fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Err(PyValueError::new_err("invalid cache observation kind"));
     }
     let kind = kind.to_str()?;
-    let event = match kind {
-        "snapshot_restore" => "restore_completed",
-        "prefix_load" => "prefix_load_completed",
+    let (event, expected_fields) = match kind {
+        "snapshot_restore" => ("restore_completed", 21),
+        "prefix_load" => ("prefix_load_completed", 14),
         _ => return Err(PyValueError::new_err("invalid cache observation kind")),
     };
+    // Identity/context fields supplied by Python must not shadow host labels.
+    if record.len() != expected_fields {
+        return Err(PyValueError::new_err("unexpected cache observation fields"));
+    }
     let rid = required(record, "request_id")?;
     let rid = rid.cast::<PyString>()?;
     if rid.len()? > MAX_CACHE_EVENT_REQUEST_BYTES {
@@ -440,11 +503,12 @@ fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
             result.insert(key.into(), value.into());
         }
     }
-    // Identity/context fields supplied by Python must not shadow host labels.
-    let expected_fields = if kind == "snapshot_restore" { 19 } else { 12 };
-    if record.len() != expected_fields {
-        return Err(PyValueError::new_err("unexpected cache observation fields"));
-    }
+    let batch_id: Option<u64> = required(record, "copy_batch_id")?.extract()?;
+    result.insert("copy_batch_id".into(), batch_id.into());
+    result.insert(
+        "h2d_batch_timing".into(),
+        copy_batch_timing(&required(record, "h2d_batch_timing")?, batch_id)?,
+    );
     Ok(result.into())
 }
 

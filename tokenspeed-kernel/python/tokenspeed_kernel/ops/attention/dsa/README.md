@@ -8,6 +8,12 @@ The DSA operators separate sparse-history selection from attention:
   latent KV cache.
 - `dsa_plan` owns optional decode planning state.
 
+The DeepGEMM prefill fallback sizes query chunks from the longest visible
+history, rather than the concatenated KV workspace. Its logits budget
+is per scoring tile; DeepGEMM additionally pads its row and column dimensions.
+The fused scoring/top-k selector uses that same query-tile capacity when
+comparing the two implementations.
+
 AMD CDNA4/gfx950 and CDNA5/gfx1250 provide Gluon implementations for full
 selected attention. The gfx1250 implementation supports BF16, E4M3, and E5M2
 queries; dense or packed KV rows; page size 64; latent ranks 128 and 512; and
@@ -376,6 +382,11 @@ initial or local tokens) and breaks ties at the k-th score in launch order, so
 scoring and top-k. The selection is exact up to ties at the k-th score to the
 24 bits of score the kernel ranks.
 
+DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
+On SM100 it flattens these lengths for the vendor API but repeats each
+request ID across its query rows in both planning and scoring, allowing KV
+reuse across a speculative window. Top-k still applies each row's causal bound.
+
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row
 window) selects over the first `seq_lens[req] - (q_len_per_req - 1) + j`
@@ -426,6 +437,12 @@ by batch size, so `sorted` fixes their order without making them
 batch-invariant. With ascending positions, a request's verify rows gather the
 keys they share at about the same time, which the 64-key-tile decode core
 turns into L2 hits.
+
+The top-k leaves establish the order: besides the CuTe DSL decode leaf, the
+gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
+`gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
+and order a row's selection by position in one extra launch (see the
+tokenspeed-kernel-amd ops README).
 
 ## Hopper BF16 paged scoring
 
@@ -490,6 +507,27 @@ same order) and of `quantize_index_query_weights`, so the plane's bytes and
 the query and weights are bit-identical to the two separate launches. Mixed
 rounds and prefill keep the separate write; decode rounds of the K3 decode
 chain, KV-parallel or not, run the fused decode front below instead.
+
+A GLM-DSA indexer layer (`GlmDsaIndexer.forward_unrotated`) leaves its key
+LayerNorm and its key and query RoPE to the write:
+`index_k_layernorm_rope_fp8_scatter` (`kvcache/triton.py`) runs, per row,
+`index_k_layernorm_fp8_scatter`'s LayerNorm (one warp), then `apply_rope`'s
+rotation of the leading `rotary_dim` lanes of the key (rounded to the key
+dtype) and of every query head, then the same quantization and scatter. One
+launch replaces the LayerNorm, the dtype casts, the RoPE launch and the
+quantize and scatter launches, in decode and prefill rounds alike. A token's
+key runs in one program and its query heads in others beside it (blocks of
+four heads), so the query adds no latency to the key's chain.
+
+Where the platform registers both paged top-k scorers for E4M3 queries (AMD),
+GLM-DSA hands them FP8 index queries (`index_query_fp8`), as DeepSeek-V3.2's
+indexer quantizes its query: one FP32 scale `max(amax, 1e-10) / 448` per
+(token, head), codes `RNE(x / scale)`. A decode round quantizes them in the
+same launch, `index_k_layernorm_rope_fp8_scatter_and_quantize_query`, from the
+rotated BF16 values (bit-identical to `quantize_fp8`'s token-group-128
+division path); prefill and mixed rounds quantize the rotated query with
+`quantize_fp8`. On NVIDIA the BF16 query goes to the top-k leaf, which
+quantizes it itself.
 
 ## KVP decode candidates (`cute_dsl_dsa_decode_index_candidates`)
 
@@ -825,7 +863,7 @@ The head-sharded KVP prefill gathers every rank's query heads, attends the
 rank's pages with all of them, and sends each head's output and LSE to the
 rank owning the head. Through `dsa_prefill` that takes a relayout of the
 gathered heads to `[tokens, ranks * heads]` and a repack of the partials by
-`dispatch_dcp_attention_partials` (`dsv4/_triton/dcp.py`).
+`dispatch_dcp_attention_partials` (`mla/_triton/dcp.py`).
 `dsa_prefill_dcp_records` skips both. It reads the query rank-major,
 `[ranks, tokens, heads, dim]`, as an all-gather lands it, and returns the
 int32 records `[ranks, tokens, heads, kv_lora_rank / 2 + 1]` that the

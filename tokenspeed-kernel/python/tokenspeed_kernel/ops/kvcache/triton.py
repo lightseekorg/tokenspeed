@@ -61,6 +61,7 @@ STAGED_TRANSFER_BYTE_CHUNK_BYTES = 4096
 logger = logging.getLogger(__name__)
 
 _is_nvidia = current_platform().is_nvidia
+_is_npu = current_platform().is_npu
 
 
 def _use_pdl(enable_pdl: bool | None) -> bool:
@@ -2619,6 +2620,15 @@ def store_kv_cache(
     n_tokens = k_src.shape[0]
     if n_tokens == 0:
         return
+    # Ascend flattens the K and V grids and caps the launch at 65,535 tasks.
+    max_npu_tokens = 65_535 // 2
+    if _is_npu and n_tokens > max_npu_tokens:
+        for start in range(0, n_tokens, max_npu_tokens):
+            rows = slice(start, start + max_npu_tokens)
+            store_kv_cache(
+                k_src[rows], v_src[rows], k_dst, v_dst, loc[rows], enable_pdl
+            )
+        return
     n_kv_k = k_src.numel() // n_tokens
     n_kv_v = v_src.numel() // n_tokens
     assert (
@@ -4760,6 +4770,477 @@ def index_k_layernorm_fp8_scatter(
         return
     _index_k_layernorm_fp8_scatter_kernel[(index_k.shape[0],)](
         *args, **constexprs, num_warps=1
+    )
+
+
+@triton.jit
+def _layernorm_rope_values(
+    x_row,  # pointer to one pre-norm key row
+    weight_ptr,
+    bias_ptr,
+    d,  # element indices, any shape
+    mask,
+    mean,
+    rstd,
+):
+    """The LayerNorm of a row's elements ``d``, rounded to the row's dtype."""
+    x = tl.load(x_row + d, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + d, mask=mask, other=0.0).to(tl.float32)
+    bias = tl.load(bias_ptr + d, mask=mask, other=0.0).to(tl.float32)
+    return ((x - mean) * rstd * weight + bias).to(x_row.dtype.element_ty).to(tl.float32)
+
+
+@triton.jit
+def _rope_partners(d, ROT: tl.constexpr, IS_NEOX: tl.constexpr):
+    """For lane ``d`` of a ``ROT``-wide rotation: its partner lane, the sign
+    of the partner's term, and its cos/sin column, as ``_rope_apply_kernel``
+    pairs them."""
+    HALF: tl.constexpr = ROT // 2
+    if IS_NEOX:
+        first = d < HALF
+        partner = tl.where(first, d + HALF, d - HALF)
+        column = tl.where(first, d, d - HALF)
+    else:
+        first = (d % 2) == 0
+        partner = tl.where(first, d + 1, d - 1)
+        column = d // 2
+    return partner, tl.where(first, -1.0, 1.0), column
+
+
+# Query heads per program of the rotating write: one key program and the
+# query's head blocks per token run side by side (4 heads measured faster than
+# 2, 8 and 16 with the query quantized, and tied unquantized).
+_ROTATING_WRITE_QUERY_HEAD_BLOCK = 4
+
+
+@triton.jit
+def _rotate_index_query_heads(
+    q_ptr,
+    q_out_ptr,
+    q_scale_ptr,
+    cos_sin,
+    t,
+    first_head,
+    q_stride_t,
+    q_stride_h,
+    q_out_stride_t,
+    q_out_stride_h,
+    HD: tl.constexpr,
+    ROT: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    Q_HEAD_BLOCK: tl.constexpr,
+    QUANTIZE_QUERY: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """Query row ``t``'s heads from ``first_head``, exactly as
+    _rope_apply_kernel rotates them; quantized with ``QUANTIZE_QUERY``."""
+    HALF: tl.constexpr = ROT // 2
+    heads = first_head + tl.arange(0, Q_HEAD_BLOCK)[:, None]
+    q_row = q_ptr + t * q_stride_t + heads * q_stride_h
+    q_out_row = q_out_ptr + t * q_out_stride_t + heads * q_out_stride_h
+    if QUANTIZE_QUERY:
+        # Every lane: the rotated ones, then quantize_fp8's token-group
+        # quantization of each head (max(amax, 1e-10) / 448, divided).
+        lanes = tl.arange(0, HD)[None, :]
+        rotary_lanes = lanes < ROT
+        partner, sign, column = _rope_partners(lanes, ROT, IS_NEOX)
+        cos = tl.load(cos_sin + column, mask=rotary_lanes, other=0.0).to(tl.float32)
+        sin = tl.load(cos_sin + HALF + column, mask=rotary_lanes, other=0.0).to(
+            tl.float32
+        )
+        q = tl.load(q_row + lanes)
+        q_partner = tl.load(q_row + partner, mask=rotary_lanes, other=0.0)
+        rotated = tl.fma(q.to(tl.float32), cos, sign * (q_partner.to(tl.float32) * sin))
+        q_values = tl.where(
+            rotary_lanes, rotated.to(q.dtype).to(tl.float32), q.to(tl.float32)
+        )
+        q_scale = tl.maximum(tl.max(tl.abs(q_values), axis=1), 1e-10) / FP8_MAX
+        q_codes = tl.clamp(q_values / q_scale[:, None], -FP8_MAX, FP8_MAX)
+        tl.store(q_out_row + lanes, q_codes.to(q_out_ptr.dtype.element_ty))
+        tl.store(q_scale_ptr + t * Q_HEADS + heads, q_scale[:, None])
+    else:
+        lanes = tl.arange(0, ROT)[None, :]
+        partner, sign, column = _rope_partners(lanes, ROT, IS_NEOX)
+        cos = tl.load(cos_sin + column).to(tl.float32)
+        sin = tl.load(cos_sin + HALF + column).to(tl.float32)
+        q = tl.load(q_row + lanes)
+        rotated = tl.fma(
+            q.to(tl.float32),
+            cos,
+            sign * (tl.load(q_row + partner).to(tl.float32) * sin),
+        )
+        tl.store(q_out_row + lanes, rotated.to(q.dtype))
+
+
+@triton.jit
+def _index_k_layernorm_rope_fp8_scatter_kernel(
+    fp8_buf_ptr,
+    scale_buf_ptr,
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    loc_ptr,
+    write_mask_ptr,
+    positions_ptr,
+    cos_sin_ptr,
+    q_ptr,
+    q_out_ptr,
+    q_scale_ptr,
+    x_row_stride,
+    q_stride_t,
+    q_stride_h,
+    q_out_stride_t,
+    q_out_stride_h,
+    cos_sin_stride,
+    page_bytes,
+    scale_base_off,
+    eps,
+    HAS_WRITE_MASK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HD: tl.constexpr,
+    GROUP: tl.constexpr,
+    NG: tl.constexpr,
+    BLOCK_NG: tl.constexpr,
+    ROT: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    Q_HEAD_BLOCK: tl.constexpr,
+    QUANTIZE_QUERY: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    UE8M0: tl.constexpr,
+):
+    """Program ``(t, 0)``: key row ``t`` through LayerNorm, RoPE of its first
+    ``ROT`` lanes, FP8 quantization and the scatter into its slot. Program
+    ``(t, b)``, ``b >= 1``: query row ``t``'s heads ``[(b - 1) *
+    Q_HEAD_BLOCK, b * Q_HEAD_BLOCK)`` with their first ``ROT`` lanes rotated,
+    or, with ``QUANTIZE_QUERY``, rotated and quantized to E4M3 with one FP32
+    scale each (``q_scale_ptr``, ``[tokens, Q_HEADS]``)."""
+    t = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    pos = tl.load(positions_ptr + t).to(tl.int64)
+    cos_sin = cos_sin_ptr + pos * cos_sin_stride
+    HALF: tl.constexpr = ROT // 2
+    if part > 0:
+        _rotate_index_query_heads(
+            q_ptr,
+            q_out_ptr,
+            q_scale_ptr,
+            cos_sin,
+            t,
+            (part - 1) * Q_HEAD_BLOCK,
+            q_stride_t,
+            q_stride_h,
+            q_out_stride_t,
+            q_out_stride_h,
+            HD,
+            ROT,
+            IS_NEOX,
+            Q_HEADS,
+            Q_HEAD_BLOCK,
+            QUANTIZE_QUERY,
+            FP8_MAX,
+        )
+        return
+    # The key: index_k_layernorm_fp8_scatter's LayerNorm, then the rotation.
+    g = tl.arange(0, BLOCK_NG)[:, None]
+    c = tl.arange(0, GROUP)[None, :]
+    d = g * GROUP + c
+    mask = g < NG
+    x_row = x_ptr + t * x_row_stride
+    x = tl.load(x_row + d, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(tl.sum(x, axis=1), axis=0) / HD
+    centered = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(tl.sum(centered * centered, axis=1), axis=0) / HD
+    rstd = 1.0 / tl.sqrt(var + eps)
+    y = _layernorm_rope_values(x_row, weight_ptr, bias_ptr, d, mask, mean, rstd)
+    rotary = mask & (d < ROT)
+    key_partner, key_sign, key_column = _rope_partners(d, ROT, IS_NEOX)
+    key_cos = tl.load(cos_sin + key_column, mask=rotary, other=0.0).to(tl.float32)
+    key_sin = tl.load(cos_sin + HALF + key_column, mask=rotary, other=0.0).to(
+        tl.float32
+    )
+    y_partner = _layernorm_rope_values(
+        x_row, weight_ptr, bias_ptr, key_partner, rotary, mean, rstd
+    )
+    # The rotated keys are model-dtype rows before they are quantized.
+    y_rotated = (
+        tl.fma(y, key_cos, key_sign * (y_partner * key_sin))
+        .to(x_ptr.dtype.element_ty)
+        .to(tl.float32)
+    )
+    y = tl.where(rotary, y_rotated, y)
+
+    write = True
+    if HAS_WRITE_MASK:
+        write = tl.load(write_mask_ptr + t).to(tl.int1)
+    loc = tl.load(loc_ptr + t).to(tl.int64)
+    page = loc // PAGE_SIZE
+    slot = loc % PAGE_SIZE
+    scale = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-10) / FP8_MAX
+    # The plane's scale-word encoding (kvcache/index_k_scale.py).
+    scale, word = index_k_scale_word(scale, UE8M0)
+    codes = tl.clamp(y / scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+    store_mask = mask & write
+    tl.store(
+        fp8_buf_ptr + page * page_bytes + slot * HD + d,
+        codes.to(tl.uint8, bitcast=True),
+        mask=store_mask,
+    )
+    tl.store(
+        scale_buf_ptr + page * (page_bytes // 4) + scale_base_off + slot * NG + g,
+        word[:, None],
+        mask=store_mask,
+    )
+
+
+def index_k_layernorm_rope_fp8_scatter(
+    buf: torch.Tensor,
+    index_k: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    loc: torch.Tensor,
+    *,
+    eps: float,
+    page_size: int,
+    group_size: int,
+    write_mask: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    query: torch.Tensor,
+    query_out: torch.Tensor,
+) -> torch.Tensor:
+    """LayerNorm and rotate pre-norm index keys, write them as fp8_scaled
+    rows, and rotate the same rows' index queries, in one launch.
+
+    The plane receives the bytes ``index_k_layernorm_fp8_scatter`` writes for
+    the keys after the LayerNorm (FP32, rounded to ``index_k``'s dtype) and
+    then the rotation ``apply_rope`` applies to their first ``rotary_dim``
+    lanes (FP32, rounded again); ``query_out`` receives ``query`` with the
+    first ``rotary_dim`` lanes of every head rotated as ``apply_rope`` rotates
+    them (the remaining lanes are not written, so ``query_out`` may be
+    ``query``).
+
+    Args:
+        buf, index_k, weight, bias, loc, eps, page_size, group_size,
+            write_mask: As for :func:`index_k_layernorm_fp8_scatter` with an
+            ``fp8_scaled`` plane; ``write_mask`` gates the key write only.
+        positions: ``[tokens]`` int32 or int64 token positions.
+        cos_sin_cache: ``[max_position, rotary_dim]`` concat(cos, sin) rows,
+            ``rotary_dim`` even, a power of two and at most ``head_dim``.
+        is_neox: Half-split pairs when True, interleaved pairs when False.
+        query: ``[tokens, heads, head_dim]`` index queries in ``index_k``'s
+            dtype, ``heads`` a power of two, unit inner stride.
+        query_out: Same shape and dtype as ``query``; may alias it.
+
+    Returns:
+        ``query_out``.
+    """
+    if (
+        query_out.shape != query.shape
+        or query_out.dtype != query.dtype
+        or query_out.stride(-1) != 1
+    ):
+        raise ValueError("query_out must match query's shape and dtype")
+    _launch_index_k_layernorm_rope_fp8_scatter(
+        buf,
+        index_k,
+        weight,
+        bias,
+        loc,
+        eps=eps,
+        page_size=page_size,
+        group_size=group_size,
+        write_mask=write_mask,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        is_neox=is_neox,
+        query=query,
+        query_out=query_out,
+        query_scales_out=None,
+    )
+    return query_out
+
+
+def index_k_layernorm_rope_fp8_scatter_and_quantize_query(
+    buf: torch.Tensor,
+    index_k: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    loc: torch.Tensor,
+    *,
+    eps: float,
+    page_size: int,
+    group_size: int,
+    write_mask: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    query: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`index_k_layernorm_rope_fp8_scatter` that hands back the rotated
+    index queries quantized to FP8 E4M3 instead, in the same launch.
+
+    Each head of the rotated query (the BF16 values
+    :func:`index_k_layernorm_rope_fp8_scatter` writes) is quantized as the
+    Triton ``quantize_fp8(..., granularity="token_group",
+    group_size=head_dim)`` quantizes it on its division path: scale
+    ``max(amax, 1e-10) / 448`` in FP32, codes ``RNE(clamp(x / scale))``, with
+    Triton's FP32 division (correctly rounded on AMD, approximate on NVIDIA).
+    Every row's codes and scale depend on that row alone.
+
+    Args:
+        As for :func:`index_k_layernorm_rope_fp8_scatter`, without
+        ``query_out``.
+
+    Returns:
+        ``[tokens, heads, head_dim]`` E4M3 queries and contiguous FP32
+        ``[tokens, heads]`` scales.
+    """
+    tokens, heads = query.shape[:2] if query.ndim == 3 else (0, 0)
+    query_out = torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
+    query_scales = torch.empty(
+        (tokens, heads), dtype=torch.float32, device=query.device
+    )
+    _launch_index_k_layernorm_rope_fp8_scatter(
+        buf,
+        index_k,
+        weight,
+        bias,
+        loc,
+        eps=eps,
+        page_size=page_size,
+        group_size=group_size,
+        write_mask=write_mask,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        is_neox=is_neox,
+        query=query,
+        query_out=query_out,
+        query_scales_out=query_scales,
+    )
+    return query_out, query_scales
+
+
+def _launch_index_k_layernorm_rope_fp8_scatter(
+    buf: torch.Tensor,
+    index_k: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    loc: torch.Tensor,
+    *,
+    eps: float,
+    page_size: int,
+    group_size: int,
+    write_mask: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    query: torch.Tensor,
+    query_out: torch.Tensor,
+    query_scales_out: torch.Tensor | None,
+) -> None:
+    # query_scales_out selects the quantizing form: query_out then holds E4M3.
+    args, constexprs = _index_k_layernorm_fp8_scatter_args(
+        buf,
+        index_k,
+        weight,
+        bias,
+        loc,
+        eps=eps,
+        page_size=page_size,
+        group_size=group_size,
+        write_mask=write_mask,
+    )
+    tokens, head_dim = index_k.shape
+    rotary_dim = cos_sin_cache.shape[-1]
+    if (
+        cos_sin_cache.ndim != 2
+        or cos_sin_cache.stride(-1) != 1
+        or rotary_dim % 2
+        or rotary_dim & (rotary_dim - 1)
+        or rotary_dim > head_dim
+    ):
+        raise ValueError(
+            "cos_sin_cache must be [positions, rotary_dim] with a unit inner "
+            f"stride and an even power-of-two rotary_dim <= {head_dim}, got "
+            f"{tuple(cos_sin_cache.shape)}"
+        )
+    if positions.shape != (tokens,) or positions.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(f"positions must be int32 or int64 [{tokens}]")
+    heads = query.shape[1] if query.ndim == 3 else -1
+    if (
+        query.ndim != 3
+        or query.shape[0] != tokens
+        or query.shape[2] != head_dim
+        or heads & (heads - 1)
+        or query.stride(-1) != 1
+        or query.dtype != index_k.dtype
+    ):
+        raise ValueError(
+            f"query must be [{tokens}, power-of-two heads, {head_dim}] "
+            f"{index_k.dtype} with unit inner stride, got {query.dtype} "
+            f"{tuple(query.shape)} strides {tuple(query.stride())}"
+        )
+    if constexprs["MXFP4"]:
+        raise ValueError("the rotated index-K write takes an fp8_scaled plane")
+    if tokens == 0:
+        return
+    (
+        buf_u8,
+        buf_words,
+        keys,
+        weight,
+        bias,
+        loc,
+        write_mask,
+        key_stride,
+        page_bytes,
+        scale_base_off,
+        eps,
+    ) = args
+    head_block = min(heads, _ROTATING_WRITE_QUERY_HEAD_BLOCK)
+    _index_k_layernorm_rope_fp8_scatter_kernel[(tokens, 1 + heads // head_block)](
+        buf_u8,
+        buf_words,
+        keys,
+        weight,
+        bias,
+        loc,
+        write_mask,
+        positions,
+        cos_sin_cache,
+        query,
+        query_out,
+        query_out if query_scales_out is None else query_scales_out,
+        key_stride,
+        query.stride(0),
+        query.stride(1),
+        query_out.stride(0),
+        query_out.stride(1),
+        cos_sin_cache.stride(0),
+        page_bytes,
+        scale_base_off,
+        eps,
+        HAS_WRITE_MASK=constexprs["HAS_WRITE_MASK"],
+        PAGE_SIZE=constexprs["PAGE_SIZE"],
+        HD=constexprs["HD"],
+        GROUP=constexprs["GROUP"],
+        NG=constexprs["NG"],
+        BLOCK_NG=constexprs["BLOCK_NG"],
+        ROT=rotary_dim,
+        IS_NEOX=bool(is_neox),
+        Q_HEADS=heads,
+        Q_HEAD_BLOCK=head_block,
+        QUANTIZE_QUERY=query_scales_out is not None,
+        FP8_MAX=constexprs["FP8_MAX"],
+        UE8M0=constexprs["UE8M0"],
+        # One warp, so the LayerNorm sums as index_k_layernorm_fp8_scatter's does.
+        num_warps=1,
     )
 
 

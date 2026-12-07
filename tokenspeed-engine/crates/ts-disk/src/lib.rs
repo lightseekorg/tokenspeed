@@ -24,7 +24,7 @@
 //! A job moves aligned ranges between the file and the memory the executor
 //! was started with: the Host cache pool, which reads land in and writes
 //! come from, and a peer push ring. Two backends run the same jobs and are
-//! chosen explicitly: io_uring with the memory registered as fixed buffers,
+//! chosen explicitly: io_uring with per-piece fixed buffers where supported,
 //! or a pool of threads calling `pread` and `pwrite`. Both open the file
 //! with `O_DIRECT`, so every offset, address and length is a multiple of
 //! [`ALIGNMENT`].
@@ -35,6 +35,13 @@
 //! every I/O it issued retired; memory an unfinished job names must not be
 //! reused before then. Neither backend can stop an I/O the kernel already
 //! has.
+//!
+//! The registered memory must stay mapped until [`Executor::close`] returns
+//! `Ok(())` or a drained fault where [`CloseError::is_memory_safe_to_unmap`]
+//! is true. After a caller wait timeout returns [`CloseError::TimedOut`], call
+//! close again to confirm shutdown. If the executor is dropped or shut down
+//! with unretired I/O or reaper start failure, keep the memory mapped for the
+//! life of the process.
 
 // The crate is the boundary to the kernel's I/O interfaces: it reads and
 // writes memory by address.
@@ -48,8 +55,8 @@ mod psync;
 mod uring;
 
 pub use executor::{
-    Backend, Direction, Executor, ExecutorConfig, Io, IoError, Job, JobId, JobReport, Pressure,
-    StartError, Stats, SubmitError,
+    Backend, CloseError, Direction, Executor, ExecutorConfig, Io, IoError, Job, JobId, JobReport,
+    Pressure, StartError, Stats, SubmitError,
 };
 pub use file::{DiskFile, FileError, ALIGNMENT};
 pub use memory::Memory;

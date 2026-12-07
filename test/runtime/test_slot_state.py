@@ -257,6 +257,7 @@ def _sampling_backend(cls) -> SamplingBackend:
         # sonic's top-k reduction needs at least 512 columns.
         vocab_size=512 if sonic else VOCAB,
         device="cpu",
+        enable_packed_verify=False,
     )
     # The Triton backends size a scratch buffer by the SM count.
     with patch.object(
@@ -986,6 +987,38 @@ def _v41_confidence_drafter(monkeypatch):
 
 def test_v41_confidence_slot_state_is_complete(monkeypatch):
     drafter = _v41_confidence_drafter(monkeypatch)
+    _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
+
+
+def _dflash2_domino_drafter(monkeypatch):
+    """A Domino drafter built by its own constructor over a stand-in for the
+    DFlash base it extends."""
+    from test.runtime.test_dflash2_domino import _build_draft, _v2_config
+
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+
+    draft = _build_draft(_v2_config())
+    draft.mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=1))
+    draft.set_block_size = lambda block_size: None
+
+    def base_init(self, *, spec_num_tokens, runtime_states, input_buffers, **_):
+        self.spec_num_tokens = self.verify_width = spec_num_tokens
+        self.draft_query_width = spec_num_tokens
+        self.model, self.device = draft, torch.device("cpu")
+        self.runtime_states, self.input_buffers = runtime_states, input_buffers
+
+    monkeypatch.setattr(DFlash, "__init__", base_init)
+    return DFlash2Domino(
+        spec_num_tokens=SPEC_TOKENS,
+        spec_num_steps=SPEC_TOKENS - 1,
+        runtime_states=_runtime_states(draft_probs=False, trees=False, history=False),
+        input_buffers=_input_buffers(),
+    )
+
+
+def test_dflash2_domino_slot_state_is_complete(monkeypatch):
+    drafter = _dflash2_domino_drafter(monkeypatch)
     _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
 
 

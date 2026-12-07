@@ -77,7 +77,11 @@ from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
     NULL_MEMORY_DELTA_OBSERVER,
 )
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=60,
+    suite="runtime-1gpu",
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"

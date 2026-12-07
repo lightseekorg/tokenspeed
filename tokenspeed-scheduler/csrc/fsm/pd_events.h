@@ -35,7 +35,6 @@ class CacheCoordinator;
 namespace fsm {
 
 struct Bootstrapping;
-struct PeerLanding;
 struct RemotePrefilling;
 struct Prefetching;
 struct PrefillAwaitingDestination;
@@ -82,9 +81,7 @@ struct StopPdTransferEvent : InvalidTransitionHandler<StopPdTransferEvent> {
         requires HoldsForwardResources<std::remove_cvref_t<State>> &&
                  (!std::same_as<std::remove_cvref_t<State>, Finishing>)
     PdTransferring operator()(State&& state) {
-        constexpr auto owner = std::same_as<std::remove_cvref_t<State>, PeerLanding> ? PdTransferring::Owner::PeerFetch
-                                                                                     : PdTransferring::Owner::Pd;
-        return PdTransferring{std::move(state.resources), owner};
+        return PdTransferring{std::move(state.resources)};
     }
     PdTransferring operator()(PdTransferring&& state) { return std::move(state); }
 };
