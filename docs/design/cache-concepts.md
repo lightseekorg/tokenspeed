@@ -90,11 +90,12 @@ A transport write arms a reuse deadline, and a failed call fences the slot.
 After expiry the allocator can hand it to a new owner, and stale callbacks or
 destructors cannot release that owner's slot. A Disk read holds its staging
 slot until the executor confirms retirement. If the holder stops waiting
-before that confirmation, it quarantines the slot and retains the ring.
-At shutdown the holder waits for transport fences that expire within its
-budget. It retains the mapped ring immediately if the latest fence exceeds
-the deadline, a worker misses the join deadline, or a slot is permanently
-quarantined.
+before that confirmation, it quarantines the slot and retains the ring until
+the callback confirms retirement (reclaiming both on retirement, or retaining
+the ring permanently if the callback is dropped unretired). At shutdown the
+holder waits for transport fences that expire within its budget and retains
+the mapped ring immediately if the latest fence exceeds the deadline or a
+worker misses the join deadline.
 Underlying registrations and backing allocations must remain valid until the
 last access. Process death and address reuse across runtime instances require
 a device/registration isolation guarantee.

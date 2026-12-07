@@ -2405,6 +2405,75 @@ TEST(DiskTierTest, BoundaryRoutesAndKvEventsScaleWithNewDecodePages) {
     RecordProperty("incremental_route_and_kv_event_ms", std::to_string(elapsed_ms));
 }
 
+TEST(DiskTierTest, BatchPrefillBoundaryRoutesScaleLinearlyWithPublishedPages) {
+    constexpr std::int32_t kPageTokens = 64;
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+    const std::vector<std::int32_t> packing{1};
+    for (const std::int32_t pages_count : {512, 2048}) {
+        SCOPED_TRACE(pages_count);
+        constexpr std::int32_t kExtension = 256;
+        const std::int32_t total_pages = pages_count + kExtension;
+        BlockPool device(total_pages + 1, packing), host(2, packing), disk(2, packing);
+        auto coordinator = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host, &disk,
+                                           /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                           /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        auto& tree = CacheCoordinatorTestAccess::Store(coordinator).Boundaries();
+        std::vector<std::int32_t> tokens(total_pages * kPageTokens, 11);
+        std::vector<std::span<const std::int32_t>> pages;
+        pages.reserve(total_pages);
+        for (std::int32_t i = 0; i < total_pages; ++i) {
+            pages.push_back(std::span{tokens}.subspan(i * kPageTokens, kPageTokens));
+        }
+        const auto hashes = ComputePrefixHashes(pages, "");
+        coordinator.RefreshBoundaryRoutes(/*disk_enabled=*/true);
+
+        // Publish the whole prefill batch before refreshing routes once.
+        {
+            auto publication =
+                tree.LinkPublication(CompletedPages{.tokens = std::span{tokens}.first(pages_count * kPageTokens),
+                                                    .prefix_hashes = std::span{hashes}.first(pages_count)});
+            const std::array<std::int32_t, 1> bucket{0};
+            for (std::int32_t i = 0; i < pages_count; ++i) {
+                auto blocks = device.AcquireBlocksInBuckets(0, bucket);
+                ASSERT_EQ(blocks.size(), 1u);
+                coordinator.CacheDeviceBlock(
+                    blocks.front(), CacheKey{.group_id = 0, .content_hash = ContentHash{hashes[i]}}, i,
+                    CacheBoundaryKind::kChunk, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
+            }
+        }
+        CacheCoordinatorTestAccess::BoundaryRouteRefreshStats batch_stats;
+        const auto batch_changed =
+            CacheCoordinatorTestAccess::RefreshBoundaryRoutesWithStats(coordinator, /*disk_enabled=*/true, batch_stats);
+        EXPECT_EQ(batch_changed.size(), static_cast<std::size_t>(pages_count));
+        EXPECT_EQ(batch_stats.visited_nodes, static_cast<std::size_t>(pages_count));
+        // Deduplicating while climbing uninitialized ancestors keeps work O(N)
+        // instead of O(N^2) (at most N - 1 steps for an N-page chain).
+        EXPECT_LT(batch_stats.ancestor_steps, static_cast<std::size_t>(pages_count));
+
+        // Extending the already-initialized chain in a second batch must also
+        // stay linear in the newly published suffix.
+        {
+            auto publication = tree.LinkPublication(
+                CompletedPages{.tokens = tokens, .prefix_hashes = hashes, .first_new_prefix_page = pages_count});
+            const std::array<std::int32_t, 1> bucket{0};
+            for (std::int32_t i = pages_count; i < total_pages; ++i) {
+                auto blocks = device.AcquireBlocksInBuckets(0, bucket);
+                ASSERT_EQ(blocks.size(), 1u);
+                coordinator.CacheDeviceBlock(
+                    blocks.front(), CacheKey{.group_id = 0, .content_hash = ContentHash{hashes[i]}}, i,
+                    CacheBoundaryKind::kChunk, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
+            }
+        }
+        CacheCoordinatorTestAccess::BoundaryRouteRefreshStats ext_stats;
+        const auto ext_changed =
+            CacheCoordinatorTestAccess::RefreshBoundaryRoutesWithStats(coordinator, /*disk_enabled=*/true, ext_stats);
+        EXPECT_EQ(ext_changed.size(), static_cast<std::size_t>(kExtension));
+        EXPECT_EQ(ext_stats.visited_nodes, static_cast<std::size_t>(kExtension + 1));
+        EXPECT_LE(ext_stats.ancestor_steps, static_cast<std::size_t>(kExtension));
+    }
+}
+
 std::vector<CacheBlockRef> HoldFreeHost(DiskTierCache& cache) {
     std::vector<CacheBlockRef> held;
     const std::array<std::int32_t, 1> bucket{0};

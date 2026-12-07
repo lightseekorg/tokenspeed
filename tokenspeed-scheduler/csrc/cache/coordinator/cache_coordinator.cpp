@@ -545,13 +545,20 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
         return node;
     };
     std::vector<Node*> roots;
+    std::unordered_set<const Node*> climbed;
     for (const auto& hash : changes.subtrees) {
         if (auto* node = find_changed(hash); node && !rebuild) {
+            if (!climbed.insert(node).second) continue;
+            bool covered = false;
             while (node->parent && node->parent->routes.groups.empty()) {
                 if constexpr (TrackStats) ++stats->ancestor_steps;
                 node = node->parent;
+                if (!climbed.insert(node).second) {
+                    covered = true;
+                    break;
+                }
             }
-            roots.push_back(node);
+            if (!covered) roots.push_back(node);
         }
     }
     std::vector<Node*> endpoints;

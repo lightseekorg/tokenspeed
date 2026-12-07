@@ -581,6 +581,8 @@ pub(crate) struct Ring {
     injected_completion: Option<(u64, i32)>,
     #[cfg(test)]
     unregister: Option<Box<TestUnregister>>,
+    #[cfg(test)]
+    short_io_probe: Option<Box<TestShortIoProbe>>,
 }
 
 #[cfg(test)]
@@ -594,6 +596,9 @@ type TestWait = dyn FnMut(&IoUring, &mut usize) -> io::Result<usize> + Send;
 
 #[cfg(test)]
 type TestUnregister = dyn FnMut(&IoUring) -> io::Result<()> + Send;
+
+#[cfg(test)]
+type TestShortIoProbe = dyn FnMut(Chunk, usize) -> Result<(), IoError> + Send;
 
 struct RingTeardown<'a> {
     ring: Option<Ring>,
@@ -869,6 +874,8 @@ impl Ring {
             injected_completion: None,
             #[cfg(test)]
             unregister: None,
+            #[cfg(test)]
+            short_io_probe: None,
         })
     }
 
@@ -1288,6 +1295,14 @@ impl Ring {
         }
     }
 
+    fn probe_short_io(&mut self, chunk: Chunk, done: usize) -> Result<(), IoError> {
+        #[cfg(test)]
+        if let Some(probe) = &mut self.short_io_probe {
+            return probe(chunk, done);
+        }
+        short_io(self.fd, chunk, done)
+    }
+
     fn data_outcome(
         &mut self,
         slot: usize,
@@ -1323,18 +1338,13 @@ impl Ring {
                 Ok(())
             };
         if n != remaining {
-            let aligned_progress = n > 0 && n % ALIGNMENT == 0;
-            let short = match short_io(self.fd, inflight.chunk, inflight.done + n) {
-                Err(IoError::Os(_)) if aligned_progress => Err(IoError::Short {
-                    expected: inflight.chunk.len,
-                    done: inflight.done + n,
-                    eof: false,
-                }),
-                other => other,
-            };
-            // Preserve confirmed backing-file EOF over a destination EFAULT
-            // while still delivering any valid prefix bytes to accessible memory.
-            if matches!(short, Err(IoError::Short { eof: true, .. })) {
+            let short = self.probe_short_io(inflight.chunk, inflight.done + n);
+            // Preserve confirmed backing-file EOF or fstat OS faults over a
+            // destination EFAULT while still delivering any valid prefix bytes.
+            if matches!(
+                short,
+                Err(IoError::Short { eof: true, .. } | IoError::Os(_))
+            ) {
                 return short;
             }
             copy_result?;
@@ -4153,6 +4163,81 @@ mod tests {
             report.rows,
             [crate::RowOutcome::Failed, crate::RowOutcome::Failed]
         );
+        executor.close(timeout).unwrap();
+    }
+
+    #[test]
+    fn aligned_short_read_fstat_eio_with_sibling_soft_error_fails_row_and_trips_breaker() {
+        let scratch = ScratchFile::new("aligned-short-fstat-eio");
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let rw_len = (2 * ALIGNMENT).max(page_size);
+        let file = DiskFile::create(&scratch.0, (rw_len + page_size) as u64).unwrap();
+        let memory = Memory::map(page_size + rw_len).unwrap();
+        // Make row 0's destination page read-only so reading into it produces a
+        // real soft EFAULT (RowOutcome::Skipped, cancels sibling retries, does
+        // not trip the breaker) on every filesystem.
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    memory.address() as *mut libc::c_void,
+                    page_size,
+                    libc::PROT_READ,
+                )
+            },
+            0
+        );
+        let pieces = Pieces::new(&[
+            (memory.address(), page_size),
+            (memory.address() + page_size, rw_len),
+        ])
+        .unwrap();
+        let mut ring = Ring::new(&file, &pieces, DEPTH, rw_len).unwrap();
+        // Truncate to 1 block so row 1 (2 blocks at offset 0) gets a real
+        // aligned short read from io_uring while row 0 fails with soft EFAULT.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.0)
+            .unwrap()
+            .set_len(ALIGNMENT as u64)
+            .unwrap();
+        ring.short_io_probe = Some(Box::new(|chunk, done| {
+            assert_eq!(chunk.io_index, 1);
+            assert_eq!(done, ALIGNMENT);
+            Err(IoError::Os(libc::EIO))
+        }));
+        let (executor, _) = ring_executor(&file, &pieces);
+        let _file_lifetime = spawn_ring(&executor, file, ring);
+        let timeout = Duration::from_secs(10);
+        for attempt in 0..4 {
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![
+                            Io {
+                                file_offset: 0,
+                                address: memory.address(),
+                                len: ALIGNMENT,
+                            },
+                            Io {
+                                file_offset: 0,
+                                address: memory.address() + page_size,
+                                len: 2 * ALIGNMENT,
+                            },
+                        ],
+                    },
+                    move |report| tx.send(report).unwrap(),
+                )
+                .unwrap();
+            let report = rx.recv_timeout(timeout).unwrap();
+            assert_eq!(
+                report.rows,
+                [crate::RowOutcome::Skipped, crate::RowOutcome::Failed],
+                "attempt {attempt} must preserve fstat EIO as row failure instead of cancelled retry"
+            );
+            assert_eq!(executor.degraded(), attempt == 3);
+        }
         executor.close(timeout).unwrap();
     }
 }
