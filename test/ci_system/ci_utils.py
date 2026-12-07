@@ -71,8 +71,9 @@ def host_resources(root: Path = Path("/")) -> tuple[int, int]:
     group = top / entry.group(1).lstrip("/")
     for level in (group, *[p for p in group.parents if p.is_relative_to(top)]):
         memory_max = level / "memory.max"
-        if memory_max.exists() and memory_max.read_text().strip() != "max":
-            memory = min(memory, int(memory_max.read_text()))
+        limit = memory_max.read_text().strip() if memory_max.exists() else "max"
+        if limit != "max":
+            memory = min(memory, int(limit))
         cpu_max = level / "cpu.max"
         if cpu_max.exists():
             quota, period = cpu_max.read_text().split()
