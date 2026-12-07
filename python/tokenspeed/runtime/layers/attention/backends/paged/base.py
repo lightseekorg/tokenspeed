@@ -209,16 +209,27 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         self, bs: int, q_len: int, page_table: torch.Tensor, seq_lens: torch.Tensor
     ) -> TreeCascadeRows | None:
         """The verify cascade when a tree is bound and this forward verifies
-        (``q_len > 1``), else None; ``seq_lens`` include the window."""
+        (``q_len > 1``), else None; ``seq_lens`` include the window.
+
+        A narrower verify of one request (``q_len`` below the window,
+        ``EagleHarness.decode_graph_query_capacities``) forwards the window's
+        first ``q_len`` nodes, which see no later node; the window keys past
+        them, never written this round, are masked out.
+        """
         if self.tree_verify is None or q_len <= 1:
             return None
         nodes = self.tree_verify.num_nodes
+        if q_len != nodes and bs != 1:
+            raise ValueError(
+                f"a {q_len}-row verify of a {nodes}-node window takes one request, "
+                f"not {bs}"
+            )
         return TreeCascadeRows(
             page_table=page_table,
             seq_lens=seq_lens,
             prefix_lens=self.tree_prefix_lens_buf[:bs],
-            mask=self.tree_verify.mask[: bs * nodes],
-            rows=nodes,
+            mask=self.tree_verify.mask[: bs * q_len],
+            rows=q_len,
             window=nodes,
         )
 

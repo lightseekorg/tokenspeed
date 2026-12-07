@@ -1160,7 +1160,7 @@ class TestGDNStatePagingGPUTest:
             },
         )
 
-        backend._seed_verify_scratch_batched(2, 4)
+        backend._seed_verify_scratch_batched(2, 4, reads_committed=False)
         conv_scratch, ssm_scratch = backend._verify_scratch[0]
         torch.cuda.synchronize()
 
