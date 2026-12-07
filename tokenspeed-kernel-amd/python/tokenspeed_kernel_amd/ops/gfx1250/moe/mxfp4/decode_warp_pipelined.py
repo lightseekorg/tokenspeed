@@ -41,6 +41,8 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, tl
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import (
+    _situ_gfx1250,
+    _swiglu_gfx1250,
     compute_offsets,
     compute_pids,
     get_scaled_dot_format_string,
@@ -52,6 +54,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._warp_pipeline_common import (
     create_descriptors,
     epilogue_math,
     get_blocked_layout,
+    get_tdm_gather_scatter_idx_layout,
     load_bias,
     load_scale,
     load_w_scale_slice,
@@ -467,6 +470,53 @@ def _tile_setup(
 
 
 @gluon.jit
+def _epilogue_math(
+    acc,
+    bias,
+    x_scale,
+    y_scale_inv,
+    out_dtype: gl.constexpr,
+    DO_SWIGLU: gl.constexpr,
+    SWIGLU_ALPHA: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
+    SWIGLU_BETA: gl.constexpr,
+    DO_SITU: gl.constexpr,
+    SITU_BETA: gl.constexpr,
+    SITU_LINEAR_BETA: gl.constexpr,
+    EXACT_ACTIVATION: gl.constexpr,
+):
+    """``epilogue_math``, or with ``EXACT_ACTIVATION`` the A8W4 decode GEMM's
+    epilogue: the scale and the bias applied by two roundings and the exactly
+    divided gate activation, which gives that kernel's output bits."""
+    if not EXACT_ACTIVATION:
+        return epilogue_math(
+            acc,
+            bias,
+            x_scale,
+            y_scale_inv,
+            out_dtype,
+            DO_SWIGLU,
+            SWIGLU_ALPHA,
+            SWIGLU_LIMIT,
+            SWIGLU_BETA,
+            DO_SITU,
+            SITU_BETA,
+            SITU_LINEAR_BETA,
+        )
+    gl.static_assert(not (DO_SWIGLU and DO_SITU))
+    acc = acc * x_scale
+    acc = acc + bias[None, :]
+    if DO_SITU:
+        out = _situ_gfx1250(acc, SITU_BETA, SITU_LINEAR_BETA)
+    elif DO_SWIGLU:
+        out = _swiglu_gfx1250(acc, SWIGLU_ALPHA, SWIGLU_LIMIT, SWIGLU_BETA)
+    else:
+        out = acc
+    out *= y_scale_inv
+    return out.to(out_dtype)
+
+
+@gluon.jit
 def _load_dst_rows(
     WriteBackIndx,
     start_m,
@@ -556,6 +606,7 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
     W_CACHE_MODIFIER: gl.constexpr,
     INDEX_TYPE: gl.constexpr,
     UPCAST_INDICES: gl.constexpr,
+    EXACT_ACTIVATION: gl.constexpr = False,
 ):
     """Persistent decode kernel for the gate/up (gather) or down GEMM."""
     NUM_WARPS: gl.constexpr = 8
@@ -760,7 +811,7 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
             # TDM ops past it and the loads no longer overlap the epilogue.
             gl.amd.hint.sched_barrier()
 
-            out = epilogue_math(
+            out = _epilogue_math(
                 acc,
                 bias,
                 x_scale,
@@ -773,6 +824,7 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
                 DO_SITU,
                 SITU_BETA,
                 SITU_LINEAR_BETA,
+                EXACT_ACTIVATION,
             )
             if ASYNC_STORE:
                 row_mask = dst_rows != -1
@@ -864,3 +916,370 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
     x_buffer._keep_alive()
     w_buffer._keep_alive()
     w_scale_buffer._keep_alive()
+
+
+@gluon.jit
+def _route_issue_w(
+    cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, k_tile, slot, pred
+):
+    """Issue K tile ``k_tile`` of W and its scales into ``slot`` as one fused op."""
+    w_desc_k = tdm.update_tensor_descriptor(
+        w_desc,
+        add_offsets=[0, k_tile * (cfg.BLOCK_K // cfg.DIV_FACTOR_W)],
+        pred=pred,
+        clamp_bounds=True,
+    )
+    w_scale_desc_k = tdm.update_tensor_descriptor(
+        w_scale_desc,
+        add_offsets=[0, k_tile * cfg.BLOCK_K_SCALE_PRESHUFFLED],
+        pred=pred,
+        clamp_bounds=True,
+    )
+    tdm.async_load_fused(
+        [
+            (w_desc_k, w_buffer.index(slot), 0b00001111),
+            (w_scale_desc_k, w_scale_buffer.index(slot), 0b11110000),
+        ],
+        cache_modifier=cfg.W_CACHE_MODIFIER,
+    )
+
+
+@gluon.jit
+def _route_issue_x(cfg, x_desc, x_buffer, gathered_m, k_tile, slot, pred):
+    """Gather K tile ``k_tile`` of the token rows into ``slot``."""
+    x_desc_k = tdm.update_tensor_descriptor(
+        x_desc, add_offsets=[0, k_tile * cfg.BLOCK_K], pred=pred, clamp_bounds=True
+    )
+    tdm.async_gather(x_desc_k, gathered_m, x_buffer.index(slot))
+
+
+@gluon.jit
+def _route_step(
+    cfg,
+    x_desc,
+    w_desc,
+    w_scale_desc,
+    x_buffer,
+    x_fp8,
+    w_buffer,
+    w_scale_buffer,
+    gathered_m,
+    k_tile,
+    k_tiles: gl.constexpr,
+    inv_x_scale,
+    acc,
+):
+    """Refill the slot the previous step read with K tile ``k_tile +
+    NUM_BUFFERS - 1``, cast this K tile's token rows to E4M3 once, as the
+    routing launch would have (``x / x_global_scale``), and accumulate it."""
+    refill = k_tile + cfg.NUM_BUFFERS - 1
+    pred = (refill < k_tiles).to(gl.int32)
+    _route_issue_w(
+        cfg,
+        w_desc,
+        w_scale_desc,
+        w_buffer,
+        w_scale_buffer,
+        refill,
+        refill % cfg.NUM_BUFFERS,
+        pred,
+    )
+    _route_issue_x(
+        cfg, x_desc, x_buffer, gathered_m, refill, refill % cfg.NUM_BUFFERS, pred
+    )
+    slot = k_tile % cfg.NUM_BUFFERS
+    CAST_LAYOUT: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [1, 32], [cfg.NUM_WARPS, 1], [1, 0]
+    )
+    rows = x_buffer.index(slot).load(CAST_LAYOUT)
+    x_fp8.slice(0, x_buffer.shape[1], 0).store(
+        (rows.to(gl.float32) * inv_x_scale).to(gl.float8e4nv)
+    )
+    sub_k: gl.constexpr = cfg.BLOCK_K // cfg.NUM_SUBTILES_K
+    for k_idx in gl.static_range(cfg.NUM_SUBTILES_K):
+        x = x_fp8.slice(k_idx * sub_k, sub_k, 1).load(layout=cfg.dot_layout_x)
+        w_scale = load_w_scale_slice(
+            cfg, w_scale_buffer.index(slot), k_idx * sub_k, sub_k, 0, cfg.BLOCK_N
+        )
+        w = (
+            w_buffer.index(slot)
+            .slice(k_idx * sub_k // cfg.DIV_FACTOR_W, sub_k // cfg.DIV_FACTOR_W, 1)
+            .permute([1, 0])
+            .load(layout=cfg.dot_layout_w)
+        )
+        acc = wmma_scaled(cfg, x, w, w_scale, acc)
+    return acc
+
+
+@gluon.jit(do_not_specialize=["T"])
+def gluon_moe_decode_routes_gate_up_gfx1250(
+    Y,
+    stride_y_m,
+    YGlobalScale,
+    X,
+    stride_x_m,
+    XGlobalScale,
+    W,
+    stride_w_e,
+    stride_w_k,
+    stride_w_n,
+    WMxScale,
+    stride_w_mx_e,
+    stride_w_mx_k,
+    stride_w_mx_n,
+    B,
+    stride_b_e,
+    TopkIds,
+    T,
+    N: gl.constexpr,
+    K: gl.constexpr,
+    TOPK: gl.constexpr,
+    N_EXPTS_TOT: gl.constexpr,
+    DO_SWIGLU: gl.constexpr,
+    SWIGLU_ALPHA: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
+    SWIGLU_BETA: gl.constexpr,
+    DO_SITU: gl.constexpr,
+    SITU_BETA: gl.constexpr,
+    SITU_LINEAR_BETA: gl.constexpr,
+    EXACT_ACTIVATION: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    W_CACHE_MODIFIER: gl.constexpr,
+    X_ROWS: gl.constexpr = 16,
+):
+    """Gate/up GEMM of up to X_ROWS (8 or 16) tokens straight from their
+    top-k ids.
+
+    Program (route r, N tile) takes the expert of route r and exits unless r
+    is that expert's first route. Row t of its tile is token t, gathered
+    (BF16 or FP16, cast to E4M3 on the way into the WMMA) when token t
+    selected the expert and zero otherwise, and is stored to every route of
+    token t to the expert: the output is in route order, ``[T * TOPK, N //
+    2]``. Rows, weights and numerics are those of the routed launch, so each
+    route row has the bits of the expert-sorted row it would write. With
+    X_ROWS 8 the ring holds 8 token rows; WMMA rows 8-15 are never stored.
+    """
+    NUM_WARPS: gl.constexpr = 8
+    BLOCK_M: gl.constexpr = 16
+    BLOCK_N: gl.constexpr = 128
+    OUT_BLOCK_N: gl.constexpr = BLOCK_N // 2
+    NB: gl.constexpr = NUM_BUFFERS
+    gl.static_assert(gl.num_ctas() == 1)
+    gl.static_assert(K % BLOCK_K == 0 and BLOCK_K % 128 == 0)
+    gl.static_assert(K // BLOCK_K >= NB - 1 and NB >= 2)
+    gl.static_assert(TOPK <= 32 and (X_ROWS == 8 or X_ROWS == 16))
+    cfg = WarpPipelineConfig(
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+        "e4m3",
+        get_scaled_dot_format_string(W.dtype.element_ty),
+        NUM_BUFFERS=NB,
+        index_type=gl.int16,
+        NUM_SUBTILES=(1, 1, BLOCK_K // 128),
+        USE_GATHER=True,
+        NUM_WARPS=NUM_WARPS,
+        RESOLVE_PARTITION_CONFLICTS=False,
+        W_CACHE_MODIFIER=W_CACHE_MODIFIER,
+    )
+    grid_n: gl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
+    pid = gl.program_id(0)
+    route = pid // grid_n
+    pid_n = pid - route * grid_n
+
+    ROUTE_LAYOUT: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+    routes = gl.arange(0, BLOCK_M * TOPK, ROUTE_LAYOUT)
+    ids = gl.load(TopkIds + routes, mask=routes < T * TOPK, other=-1)
+    expt_id = gl.load(TopkIds + route)
+    # Only an expert's first route computes it, for every token at once.
+    earlier = gl.max(((routes < route) & (ids == expt_id)).to(gl.int32), axis=0)
+    if (earlier != 0) | (expt_id < 0) | (expt_id >= N_EXPTS_TOT):
+        return
+
+    w_desc = tdm.make_tensor_descriptor(
+        base=W + expt_id.to(gl.int64) * stride_w_e + pid_n * BLOCK_N * stride_w_n,
+        shape=(N - pid_n * BLOCK_N, K // cfg.DIV_FACTOR_W),
+        strides=(stride_w_n, stride_w_k),
+        block_shape=(BLOCK_N, BLOCK_K // cfg.DIV_FACTOR_W),
+        layout=cfg.shared_layout_w,
+    )
+    # The preshuffled scales are padded to whole 128-row groups and to a
+    # multiple of four K scales; the descriptor covers that padding.
+    k_scale_padded: gl.constexpr = (
+        (K // cfg.SCALE_BLOCK + cfg.SCALE_KWIDTH - 1)
+        // cfg.SCALE_KWIDTH
+        * cfg.SCALE_KWIDTH
+    )
+    w_scale_desc = tdm.make_tensor_descriptor(
+        base=WMxScale
+        + expt_id.to(gl.int64) * stride_w_mx_e
+        + pid_n * cfg.BLOCK_N_PRESHUFFLED * stride_w_mx_n,
+        shape=(
+            gl.cdiv(N - pid_n * BLOCK_N, cfg.PRESHUFFLE_FACTOR),
+            k_scale_padded * cfg.PRESHUFFLE_FACTOR,
+        ),
+        strides=(stride_w_mx_n, stride_w_mx_k),
+        block_shape=(cfg.BLOCK_N_PRESHUFFLED, cfg.BLOCK_K_SCALE_PRESHUFFLED),
+        layout=cfg.shared_layout_w_scale,
+    )
+    w_buffer = gl.allocate_shared_memory(
+        W.dtype.element_ty,
+        [NB, BLOCK_N, BLOCK_K // cfg.DIV_FACTOR_W],
+        cfg.shared_layout_w,
+    )
+    w_scale_buffer = gl.allocate_shared_memory(
+        gl.uint8,
+        [NB, cfg.BLOCK_N_PRESHUFFLED, cfg.BLOCK_K_SCALE_PRESHUFFLED],
+        cfg.shared_layout_w_scale,
+    )
+    # The weights depend only on the expert: start streaming them first.
+    for slot in gl.static_range(NB - 1):
+        _route_issue_w(
+            cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, slot, slot, 1
+        )
+
+    # Route slot of each token to this expert.
+    MATCH_LAYOUT: gl.constexpr = gl.BlockedLayout(
+        [1, 1], [32 // TOPK, TOPK], [NUM_WARPS, 1], [1, 0]
+    )
+    tokens = gl.arange(0, BLOCK_M, gl.SliceLayout(1, MATCH_LAYOUT))
+    slots = gl.arange(0, TOPK, gl.SliceLayout(0, MATCH_LAYOUT))
+    token_ids = gl.load(
+        TopkIds + tokens[:, None] * TOPK + slots[None, :],
+        mask=(tokens < T)[:, None],
+        other=-1,
+    )
+    match = token_ids == expt_id
+    first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
+    repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
+    # Tokens that did not select the expert gather one row past X (zeros).
+    IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
+        0, get_tdm_gather_scatter_idx_layout(X_ROWS, NUM_WARPS)
+    )
+    if X_ROWS == BLOCK_M:
+        gathered = gl.where(first_slot < TOPK, tokens, T)
+    else:
+        x_tokens = gl.arange(0, X_ROWS, gl.SliceLayout(1, MATCH_LAYOUT))
+        x_match = (
+            gl.load(
+                TopkIds + x_tokens[:, None] * TOPK + slots[None, :],
+                mask=(x_tokens < T)[:, None],
+                other=-1,
+            )
+            == expt_id
+        )
+        gathered = gl.where(gl.max(x_match.to(gl.int32), axis=1) != 0, x_tokens, T)
+    gathered_m = gl.convert_layout(gathered, IDX_LAYOUT).to(cfg.index_type)
+    X_LAYOUT: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[BLOCK_K, 8]], [X_ROWS, BLOCK_K], [1, 0]
+    )
+    x_desc = tdm.make_tensor_descriptor(
+        base=X,
+        shape=(T, K),
+        strides=(stride_x_m, 1),
+        block_shape=(X_ROWS, BLOCK_K),
+        layout=X_LAYOUT,
+    )
+    x_buffer = gl.allocate_shared_memory(
+        X.dtype.element_ty, [NB, X_ROWS, BLOCK_K], X_LAYOUT
+    )
+    for slot in gl.static_range(NB - 1):
+        _route_issue_x(cfg, x_desc, x_buffer, gathered_m, slot, slot, 1)
+    # The E4M3 rows of the K tile being multiplied, in the routed launch's X
+    # layout.
+    x_fp8 = gl.allocate_shared_memory(
+        gl.float8e4nv, [BLOCK_M, BLOCK_K], cfg.shared_layout_x
+    )
+
+    x_scale = load_scale(XGlobalScale)
+    if XGlobalScale is None:
+        inv_x_scale = gl.to_tensor(1.0)
+    else:
+        inv_x_scale = 1.0 / gl.load(XGlobalScale).to(gl.float32)
+    acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout)
+    k_tiles: gl.constexpr = K // BLOCK_K
+    # The prologue issued every W tile before the rows, so until the refills
+    # take over, K tile t waits on NB - 2 - t row gathers and t refill pairs.
+    for k_tile in gl.static_range(NB - 2):
+        tdm.async_wait(NB - 2 + k_tile)
+        acc = _route_step(
+            cfg,
+            x_desc,
+            w_desc,
+            w_scale_desc,
+            x_buffer,
+            x_fp8,
+            w_buffer,
+            w_scale_buffer,
+            gathered_m,
+            k_tile,
+            k_tiles,
+            inv_x_scale,
+            acc,
+        )
+    for k_tile in range(NB - 2, k_tiles):
+        # Two TDM ops per later K tile, predicated-off refills included.
+        tdm.async_wait(2 * (NB - 2))
+        acc = _route_step(
+            cfg,
+            x_desc,
+            w_desc,
+            w_scale_desc,
+            x_buffer,
+            x_fp8,
+            w_buffer,
+            w_scale_buffer,
+            gathered_m,
+            k_tile,
+            k_tiles,
+            inv_x_scale,
+            acc,
+        )
+    tdm.async_wait(0)
+
+    bias = load_bias(cfg, B, stride_b_e, expt_id, pid_n, N, 0, BLOCK_N)
+    out = _epilogue_math(
+        acc,
+        bias,
+        x_scale,
+        1.0 / load_scale(YGlobalScale),
+        Y.dtype.element_ty,
+        DO_SWIGLU,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SWIGLU_BETA,
+        DO_SITU,
+        SITU_BETA,
+        SITU_LINEAR_BETA,
+        EXACT_ACTIVATION,
+    )
+    BLOCKED_LAYOUT_Y: gl.constexpr = get_blocked_layout(
+        [BLOCK_M, OUT_BLOCK_N], Y.dtype, NUM_WARPS, max_vector_bytes=16
+    )
+    out = gl.convert_layout(out, BLOCKED_LAYOUT_Y)
+    rows = gl.arange(0, BLOCK_M, gl.SliceLayout(1, BLOCKED_LAYOUT_Y))
+    cols = OUT_BLOCK_N * pid_n + gl.arange(
+        0, OUT_BLOCK_N, gl.SliceLayout(0, BLOCKED_LAYOUT_Y)
+    )
+    col_mask = (cols < N // 2)[None, :]
+    first = gl.convert_layout(first_slot, gl.SliceLayout(1, BLOCKED_LAYOUT_Y))
+    gl.store(
+        Y + (rows * TOPK + first).to(gl.int64)[:, None] * stride_y_m + cols[None, :],
+        out,
+        mask=(first < TOPK)[:, None] & col_mask,
+    )
+    if repeats > 1:
+        # A token that selected the expert in more than one slot.
+        for other in range(TOPK):
+            again = gl.max(
+                gl.where(slots[None, :] == other, match.to(gl.int32), 0), axis=1
+            )
+            again = gl.convert_layout(again, gl.SliceLayout(1, BLOCKED_LAYOUT_Y))
+            gl.store(
+                Y
+                + (rows * TOPK + other).to(gl.int64)[:, None] * stride_y_m
+                + cols[None, :],
+                out,
+                mask=((again != 0) & (first != other))[:, None] & col_mask,
+            )
