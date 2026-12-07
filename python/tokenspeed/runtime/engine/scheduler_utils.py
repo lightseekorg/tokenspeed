@@ -125,6 +125,7 @@ def make_config(
     role: str,
     *,
     prefix_cache_evict_policy: str,
+    evict_host_tail_checkpoints_first: bool,
     prefix_cache_gds_prefill_cost: Sequence[float] | None,
     prefix_cache_gds_disk_block_costs: Sequence[float],
     max_resident_requests: int,
@@ -208,6 +209,8 @@ def make_config(
             refuses it where it cannot run). Required on every role; without a
             Host tier write_through has no effect, and the decode role's Host
             tier holds retraction images only.
+        evict_host_tail_checkpoints_first: With local LRU write-back, evict
+            dirty Host-only partial-page State checkpoints before other dirty entries.
         prefill_decode_interval: ``--prefill-decode-interval``: decode rounds
             owed to the running decodes after each round that schedules a
             prefill chunk, unless no decode can run, and the most rounds it
@@ -367,6 +370,8 @@ def make_config(
         cfg.drop_short_prompt_end_checkpoints = True
     if prefix_cache_evict_policy != "lru":
         cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
+    if evict_host_tail_checkpoints_first:
+        cfg.evict_host_tail_checkpoints_first = True
     if prefix_cache_gds_prefill_cost is not None:
         cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost
     if prefix_cache_gds_disk_block_costs:

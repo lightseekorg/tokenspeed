@@ -721,6 +721,7 @@ class ServerArgs:
     kvstore_io_backend: str = "kernel"
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
+    kvstore_evict_tail_checkpoints_first: bool = False
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
     kvstore_storage_backend_extra_config: str | None = None
@@ -1126,6 +1127,14 @@ class ServerArgs:
     def validate_prefix_cache_eviction(self) -> None:
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
+        if self.kvstore_evict_tail_checkpoints_first and (
+            self.kvstore_write_policy != "write_back"
+            or self.prefix_cache_evict_policy != "lru"
+            or not self.enable_prefix_caching
+        ):
+            raise ValueError(
+                "--kvstore-evict-tail-checkpoints-first requires write_back, lru and prefix caching"
+            )
         cost = self.prefix_cache_gds_prefill_cost
         disk_cost = self.prefix_cache_gds_disk_read_cost
         if disk_cost is not None:
@@ -4655,6 +4664,12 @@ class ServerArgs:
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
             "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--kvstore-evict-tail-checkpoints-first",
+            action="store_true",
+            help="Under local Host write-back pressure, evict dirty Host-only partial-page "
+            "State checkpoints before other dirty Host-only entries. Requires LRU and prefix caching.",
         )
         parser.add_argument(
             "--shared-l2-config",
