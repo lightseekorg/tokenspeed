@@ -183,11 +183,48 @@ before producer-owned reads and signals after output stores.
 
 ## PrimTS plan preparation
 
+On SM100 and SM103, PrimTS QSA supports E4M3 FP8 Q and KV with BF16 output.
+The kernel API takes the FP8 query descale as `q_scale`. Set
+`TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY=1` with `--kv-cache-dtype fp8_e4m3`
+to cast the prepared target Q to E4M3 at unit scale before sparse attention.
+
+FlashInfer 0.7.6rc1 PrimTS supports D256 FP4 KV with BF16 Q on SM100/SM103.
+It consumes the logical candidate metadata shared with BF16 QSA and reads the
+packed cache through HND views. For D256 FlatKV, every K and V head holds
+128 E2M1 payload bytes followed by its 16 token-major E4M3 scale bytes. With
+separate scale planes the writer stores K scales in token-major order and
+interleaves V scales over four consecutive tokens per head. The portable
+Triton reader accepts both layouts for physical-slot calls. Slot 0 stays
+zero for reads from the reserved page.
+
+Uniform FP4 decode and verify allow FlashInfer to choose the KV split count.
+The split kernels write partials for a standalone reduction, so ordered plans
+can share one growable workspace. Ragged prefill keeps a single KV partition,
+and the plan cache keys on the split policy.
+
 FlashInfer PrimTS caches cluster occupancy by CUDA device and cluster size.
 New eager layouts retain their own workspace plans and route offsets while
 sharing the hardware capacity query. This keeps CuTe's
 occupancy-query kernel compilation in startup and preserves the serving JIT
 checks when batch geometry changes.
+
+## SM90 FlashInfer default (NVFP4 / FP8 / BF16)
+
+On SM90, `flashinfer_sparse_qsa_sparse_attention` dispatches D256 QSA (up
+to 16 query heads per KV head) to FlashInfer's
+`flashinfer.sparse.qsa_sparse_paged_attention` (`backend="default"`) across
+inline-scale NVFP4 (`k_scale is None and v_scale is None`), scalar-scaled FP8
+(`float8_e4m3fn`), and unscaled BF16 (with default `1 / sqrt(256)` softmax
+scale). Inline FlatKV rows hold 128 E2M1 payload bytes followed by 16
+token-major E4M3 scale bytes for both K and V, matching FlashInfer's token-major
+scale contract; separate NVFP4 scale planes (which four-token-interleave V
+scales) stay on the portable Triton fallback, and non-default BF16 scales or
+tensor-scaled FP8 fall back to FlashInfer FA2 / Triton.
+
+`qwen4_exp_qsa_logical_indices` expands `selected_blocks` and `query_positions`
+into packed logical token positions with the open-group causal tail placed
+immediately after the expanded block tokens and the row's valid token count
+written into the trailing column.
 
 ## TMA gather sparse attention
 
@@ -511,7 +548,8 @@ the page size, slot width and PDL are compile-time.
 
 On SM107 with twelve query heads per KV head over two KV heads,
 `qsa_prefill_reads_fp8_cache` holds and the runtime skips the scratch: its
-large prefill calls run the direct-slot kernel on the FP8 cache through the
+large target prefills with logical selections use the six-query kernel
+described below. The physical-slot route on the same FP8 cache uses the
 unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
 (`prefill=True`). That prefill tactic keeps three FP8 copies in flight and
 computes the 0-3 token private tail on the otherwise idle MMA warp as a
@@ -536,3 +574,41 @@ would otherwise read. The softmax masks padded entries by their ids, so the
 output is unchanged; rows near request starts have many of them.
 `cute_dsl_blackwell_qsa_sparse_attention` also accepts a caller-owned `out`,
 so the runtime's scratch path allocates nothing while serving.
+
+### Six-query FP8 prefill on SM107
+
+The registered SM107 kernel `cute_dsl_qsa_byte_union_prefill` groups six
+consecutive queries per request. One CuTe DSL launch packs their BF16 query
+heads and builds their physical slot union. Each token's membership byte
+identifies the queries that may attend to it, including private causal tails.
+The builder retains a block when its page ID is positive and all four physical
+slots fit in int32.
+
+The target's FP8 prefill plan selects this kernel for pure eager extends within
+its row budget. The builder supports up to 512 four-token blocks per query and
+page sizes divisible by four tokens. The longest visible KV sequence bounds
+the page bitmap. When logical metadata or the page layout cannot support
+the builder, 24 query heads use the physical-slot tactic and 16 use ordinary
+sparse attention.
+
+Each CTA serves up to six query rows and one KV head. It reads the union in
+tiles of 128 tokens and converts the E4M3FN keys and values once per tile.
+The MMA spans 48 columns for 16 query heads and 72 columns for 24 query
+heads. The kernel writes BF16 results to the original rows in the reserved
+output. An empty group executes one zero-masked tile and writes zeros.
+The temporary union and packed queries are released after the call. The
+grouped reduction order can change rounding relative to the physical-slot
+tactic.
+
+Each of the three softmax warpgroups handles two queries in eight-column
+TMEM stripes. Each four-head slice shares one query membership bit. A
+warpgroup uses a zero pivot while its absolute base-2 logits stay within
+64. When a tile crosses the bound, the group switches to online maxima for
+that tile and the rest of the union. Heads with prior mass start this
+transition at zero. Empty heads adopt their first valid maximum.
+
+With a single P buffer and four conversion stages, retiring the last half of
+K makes the scores available, and retiring the last half of V makes P reusable.
+A group that changes its pivot corrects O before publishing P. The final PV
+signals that the numerator is ready to read. Each output warp normalizes one
+head using a shared denominator across its feature dimensions.

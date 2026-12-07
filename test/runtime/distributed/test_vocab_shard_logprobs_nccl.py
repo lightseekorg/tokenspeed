@@ -124,6 +124,7 @@ def _backend(world_size: int, vocab: int, device):
             device=device,
             tp_group=tuple(range(world_size)),
             enable_tp_sync=False,
+            enable_packed_verify=False,
         )
     )
 

@@ -572,7 +572,6 @@ class HostConfig:
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
         finish_log: This rank logs each request's finish line: the
             attention-TP group's first rank.
-        ttft_trace_sampling_percentage: Percentage of PD rooms to log at bootstrap and first output.
         log_request_stats: ``--enable-log-request-stats``: the finish line is
             the request's timing summary.
         kv_events: The scheduler records KV cache events
@@ -659,7 +658,6 @@ class HostConfig:
     log_spec_accept_lengths: bool
     finish_log: bool
     log_request_stats: bool
-    ttft_trace_sampling_percentage: int
     kv_events: bool
     kv_events_publisher: KVEventsConfig | None
     otlp_traces_endpoint: str | None
@@ -1213,6 +1211,9 @@ class HostDataPlane:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
 
+    def describe_resumed_peer_cache(self, weight_version: str):
+        return self._device.describe_resumed_peer_cache(weight_version)
+
     def finish_memory_resume(self) -> None:
         """Rebuild resources after the scheduler's all-rank wake gate."""
         self._device.finish_memory_resume()
@@ -1680,16 +1681,16 @@ class HostBootstrap:
                     incarnation=self.peer_sharing.incarnation,
                     answer_timeout_ms=server_args.peer_prefix_answer_timeout_ms,
                     min_fetch_tokens=server_args.peer_prefix_min_fetch_tokens,
-                    landing_tier=server_args.peer_prefix_landing_tier,
+                    is_reader=server_args.disaggregation_mode != "decode",
+                    max_host_landing_size=server_args.peer_prefix_max_host_landing_size,
                     versioned_shards=bool(self.peer_sharing.semantic_id),
-                    num_host_blocks=(
-                        host_block_capacity(
-                            device.host_cache.storage,
-                            device.host_cache.ownership.shard_counts,
-                        )
+                    host_pool_bytes=(
+                        device.host_cache.storage.host_buffer_bytes
                         if device.host_cache is not None
                         else 0
                     ),
+                    host_block_bytes=device.specs.host_cache_block_bytes,
+                    host_rank_count=server_args.mapping.attn.tp_size,
                 )
             specs = device.specs
             geometry = specs.cache_geometry
@@ -1892,7 +1893,6 @@ class HostBootstrap:
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
                 finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
-                ttft_trace_sampling_percentage=server_args.ttft_trace_sampling_percentage,
                 kv_events=kv_events,
                 kv_events_publisher=(
                     kv_events_config
@@ -2160,6 +2160,12 @@ def _build_rank(
             "--peer-prefix-port requires a ts-host binary with peer prefix "
             "sharing; rebuild tokenspeed-engine together with this runtime"
         )
+    if (
+        server_args.peer_prefix_port is not None
+        and server_args.enable_memory_saver
+        and not replica_memory_transitions
+    ):
+        raise RuntimeError("Peer memory saver requires coordinated memory transitions")
     if server_args.shared_l2_config is not None and shared_l2_handle is None:
         raise RuntimeError(
             "--shared-l2-config requires a ts-host binary with the shared L2 "

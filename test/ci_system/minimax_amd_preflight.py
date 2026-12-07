@@ -53,6 +53,11 @@ def checkpoint_inventory(snapshot: Path) -> dict:
     config_path = snapshot / "config.json"
     result = {"path": str(snapshot), "config_present": config_path.is_file()}
     if not config_path.is_file():
+        result["snapshot_entries"] = sorted(p.name for p in snapshot.iterdir())[:40]
+        result["config_symlink"] = config_path.is_symlink()
+        if config_path.is_symlink():
+            result["config_link_target"] = os.readlink(config_path)
+            result["config_resolved_path"] = str(config_path.resolve(strict=False))
         return result
     raw = config_path.read_bytes()
     config = json.loads(raw)
@@ -112,7 +117,14 @@ def model_inventory(cache: Path) -> list[dict]:
     if not cache.is_dir():
         return []
     for entry in cache.iterdir():
-        if "minimax" not in entry.name.lower() or not entry.is_dir():
+        if (
+            entry.name
+            not in {
+                "models--MiniMaxAI--MiniMax-M3.1-Flash",
+                "MiniMax-M3.1-Flash",
+            }
+            or not entry.is_dir()
+        ):
             continue
         if entry.name.startswith("models--"):
             snapshot_root = entry / "snapshots"
@@ -142,7 +154,11 @@ def main() -> None:
         "cache_dir": str(cache),
         "cache_exists": cache.is_dir(),
         "cache_writable": os.access(cache, os.W_OK) if cache.is_dir() else False,
-        "cache_entries": cache_entry_names(cache),
+        "cache_entries": [
+            name
+            for name in cache_entry_names(cache)
+            if name in {"models--MiniMaxAI--MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash"}
+        ],
         "models": model_inventory(cache),
         "containers": container_process_inventory(),
         "checks": [

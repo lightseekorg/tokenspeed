@@ -49,9 +49,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
-from tokenspeed_kernel.ops.attention.dsa import (
-    MXFP4_INDEX_QUERY_FORMAT,
-)
 from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl
 from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_workspace_bytes,
@@ -82,12 +79,14 @@ from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
 from tokenspeed.runtime.layers.attention.dcp.comm import gather_group_value_weight
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.layernorm import LayerNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.models.glm5 import (
     GlmDsaIndexerOutput,
     GlmDsaSparseAttentionMixin,
+    scorers_take_quantized_index_queries,
 )
 from tokenspeed.runtime.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
@@ -180,6 +179,7 @@ class KimiK31Indexer(nn.Module):
         hidden_states: torch.Tensor,
         q_lora: torch.Tensor,
         positions: torch.Tensor,
+        q_lora_fp8: GroupFp8Rows | None = None,
     ) -> GlmDsaIndexerOutput:
         """Project the index query, key and head weights.
 
@@ -187,6 +187,10 @@ class KimiK31Indexer(nn.Module):
             hidden_states: ``[T, hidden]`` attention input.
             q_lora: ``[T, q_lora_rank]`` normalized MLA q latent.
             positions: Unused: the indexer has no positional part.
+            q_lora_fp8: ``q_lora`` as its producer quantized it; the shared
+                DSA attention passes it to every indexer. K3.1 projects the
+                BF16 latent, and no K3.1 producer quantizes it, so it must be
+                None.
 
         Returns:
             The index query (``q_lora`` with ``query_proj`` to project it on
@@ -195,6 +199,8 @@ class KimiK31Indexer(nn.Module):
             apply, and raw ``weights`` ``[T, index_n_heads]``.
         """
         del positions
+        if q_lora_fp8 is not None:
+            raise ValueError("the K3.1 indexer takes its q latent in BF16 only")
         if self.wk_weights_proj_weight is not None:
             return self.from_key_weights(
                 q_lora, mm(hidden_states, self.wk_weights_proj_weight)
@@ -259,31 +265,13 @@ def _scorers_take_quantized_index_queries(
     """Whether both paged top-k scorers (prefill and decode) of an
     ``index_k_format`` plane are registered for this indexer's quantized
     queries on this platform: mxfp4 over an mxfp4 plane, else FP8 E4M3."""
-    if index_k_format == "mxfp4":
-        q_format = MXFP4_INDEX_QUERY_FORMAT
-    else:
-        q_format = dense_tensor_format(torch.float8_e4m3fn)
-    signature = format_signature(
-        q=q_format, weights=dense_tensor_format(torch.bfloat16)
+    return scorers_take_quantized_index_queries(
+        index_heads=indexer.index_n_heads,
+        head_dim=indexer.index_head_dim,
+        topk=indexer.index_topk,
+        index_k_format=index_k_format,
+        logits_dtype=logits_dtype,
     )
-    traits = {
-        "logits_dtype": logits_dtype,
-        "index_heads": indexer.index_n_heads,
-        "head_dim": indexer.index_head_dim,
-        "topk": indexer.index_topk,
-        "index_k_format": index_k_format,
-    }
-    try:
-        for mode in ("dsa_prefill_topk", "dsa_decode_topk"):
-            select_kernel(
-                "attention",
-                mode,
-                signature,
-                traits=traits,
-            )
-    except NoKernelFoundError:
-        return False
-    return True
 
 
 def _fused_decode_topk_solution(
@@ -783,10 +771,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             when the value projection applied it).
         """
         kv_a = latent_cache[..., : self.kv_lora_rank]
-        # Decode gates in the value projection; an FP8 o_proj gates in its input quant.
+        # An FP8 o_proj gates in its input quant; BF16 gates in the value projection.
         fuse_value_gate = (
             gate is not None
-            and ctx.num_extends == 0
             and self.absorbed_weights_k_major
             and not self.o_proj.supports_fp8_group128_input
         )

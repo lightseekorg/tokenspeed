@@ -3,9 +3,6 @@ FROM lightseekorg/tokenspeed-runner-amd:rocm7.2.4-pytorch-2.13.0-gfx950
 USER root
 
 ARG MAX_JOBS=16
-# PyPI's tokenspeed-mooncake wheels are CUDA builds. The ROCm build of the
-# same post-release is published only to the lightseek ROCm nightly index.
-ARG TOKENSPEED_MOONCAKE_VERSION=0.3.13.post20261119+rocm7.2
 
 ENV PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/rocm7.2
@@ -33,8 +30,6 @@ COPY . /workspace
 
 # Install every TokenSpeed package from this checkout. tokenspeed-kernel-amd
 # must be present before tokenspeed-kernel resolves its ROCm requirements.
-# The ROCm tokenspeed-mooncake satisfies TokenSpeed's requirement, so the
-# TokenSpeed install keeps it; the check fails the build if it did not.
 RUN MAX_JOBS=${MAX_JOBS} \
     python3 -m pip install --force-reinstall --no-deps \
         ./tokenspeed-kernel-amd --no-build-isolation && \
@@ -42,11 +37,8 @@ RUN MAX_JOBS=${MAX_JOBS} \
     TOKENSPEED_KERNEL_BACKEND=rocm \
     python3 -m pip install tokenspeed-kernel/python/ --no-build-isolation && \
     WORKSPACE=/workspace bash test/ci_system/install_tokenspeed_engine.sh && \
-    python3 -m pip install \
-        "tokenspeed-mooncake==${TOKENSPEED_MOONCAKE_VERSION}" \
-        --extra-index-url https://lightseek.org/whl/nightly/rocm7.2 && \
     python3 -m pip install ./python --no-build-isolation && \
     python3 test/ci_system/verify_rocm_stack.py mooncake \
-        "${TOKENSPEED_MOONCAKE_VERSION}"
+        tokenspeed-kernel/python/requirements/rocm-thirdparty.txt
 
 CMD ["/bin/bash"]

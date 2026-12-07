@@ -20,6 +20,9 @@
 
 """DeepSeek V4.1 attention kernels for AMD GFX950."""
 
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill import (
+    launch_gluon_dsv41_dense_prefill_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
     dsv41_index_logits_gfx950,
     launch_gluon_dsv41_index_block_select_gfx950,
@@ -30,6 +33,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
 )
 
 __all__ = [
+    "launch_gluon_dsv41_dense_prefill_gfx950",
     "dsv41_index_logits_gfx950",
     "launch_gluon_dsv41_index_block_select_gfx950",
     "launch_gluon_dsv41_index_topk_select_gfx950",

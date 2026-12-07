@@ -34,7 +34,12 @@ from tokenspeed_kernel.platform import (
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import (
+    dense_tensor_format,
+    format_signature,
+    format_signatures,
+)
 
 platform = current_platform()
 
@@ -1981,12 +1986,21 @@ if platform.is_nvidia:
     )
     from flashinfer.cute_dsl import is_cute_dsl_available
     from flashinfer.fused_moe.core import (
+        TrtllmMoERoutingMetadataSlot,
+    )
+    from flashinfer.fused_moe.core import (
         _maybe_get_cached_w3_w1_permute_indices as maybe_get_cached_w3_w1_permute_indices,
     )
     from flashinfer.fused_moe.core import (
         get_w2_permute_indices_with_cache,
     )
     from flashinfer.tllm_enums import ActivationType
+    from tokenspeed_kernel.ops.moe._triton.mxfp8_routing import (
+        MAX_ROUTES as MXFP8_ROUTING_MAX_ROUTES,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+        trtllm_fp4_block_scale_moe_routing_tile_n,
+    )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
         trtllm_fp4_block_scale_routed_moe as tokenspeed_trtllm_fp4_block_scale_routed_moe,
     )
@@ -2333,6 +2347,7 @@ if platform.is_nvidia:
         hidden_states_scale: torch.Tensor | None,
         do_finalize: bool,
         activation_type: int,
+        routing_metadata: TrtllmMoERoutingMetadataSlot | None,
     ):
         num_experts, local_experts, local_expert_offset = _local_expert_range(w)
         # FlashInfer's precomputed route is an unpacked (ids, weights) tuple.
@@ -2372,6 +2387,7 @@ if platform.is_nvidia:
             activation_type=activation_type,
             tune_max_num_tokens=get_autotune_max_num_tokens(),
             output=output if do_finalize else None,
+            routing_metadata=routing_metadata,
         )
         return output if do_finalize else result
 
@@ -2519,6 +2535,7 @@ if platform.is_nvidia:
                 x_scale,
                 do_finalize,
                 ActivationType.Swiglu,
+                None,
             )
         else:
             result = _call_mxfp4_moe(
@@ -2552,6 +2569,7 @@ if platform.is_nvidia:
         output: torch.Tensor | None,
         enable_pdl: bool,
         do_finalize: bool,
+        routing_metadata: TrtllmMoERoutingMetadataSlot | None,
     ):
         if topk_weights is not None:
             return _call_mxfp4_routed_moe(
@@ -2564,6 +2582,7 @@ if platform.is_nvidia:
                 hidden_states_scale=hidden_states_scale,
                 do_finalize=do_finalize,
                 activation_type=ActivationType.Situ,
+                routing_metadata=routing_metadata,
             )
         num_experts, local_experts, local_expert_offset = _local_expert_range(w)
 
@@ -2604,6 +2623,62 @@ if platform.is_nvidia:
         if not do_finalize:
             return _normalize_kernel_routing_deferred_result(result)
         return output
+
+    def _mxfp4_situ_routing_slot(
+        w: torch.nn.Module,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        output: torch.Tensor | None,
+        do_finalize: bool,
+    ) -> TrtllmMoERoutingMetadataSlot | None:
+        """A routing slot the MXFP8 quantize can fill for these routes.
+
+        None, so the expert call routes them itself, past the plan's route
+        capacity or when FlashInfer serves the call with no routing tile.
+        """
+        rows, top_k = topk_ids.shape
+        routes = rows * top_k
+        if routes > MXFP8_ROUTING_MAX_ROUTES:
+            return None
+        num_experts, local_experts, _ = _local_expert_range(w)
+        hidden = x.shape[1]
+        tile = trtllm_fp4_block_scale_moe_routing_tile_n(
+            (topk_ids, topk_weights),
+            torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device="meta"),
+            torch.empty((rows, hidden // 32), dtype=torch.float8_e4m3fn, device="meta"),
+            w.w13_weight,
+            w.w13_weight_scale.view(torch.float8_e4m3fn),
+            num_experts,
+            top_k,
+            getattr(w, "intermediate_size_per_partition"),
+            local_experts,
+            do_finalize=do_finalize,
+            activation_type=ActivationType.Situ,
+            tune_max_num_tokens=get_autotune_max_num_tokens(),
+            output=output,
+        )
+        if tile is None:
+            return None
+        # TRT-LLM's getMaxNumCtasInBatchDim: a tile per reachable expert, then whole tiles.
+        reached = min(num_experts, routes)
+        max_ctas = reached + (routes - reached) // tile
+
+        def ints(size: int) -> torch.Tensor:
+            return torch.empty(size, dtype=torch.int32, device=topk_ids.device)
+
+        return TrtllmMoERoutingMetadataSlot(
+            tile_n=tile,
+            total_num_padded_tokens=ints(1),
+            expanded_idx_to_permuted_idx=ints(routes),
+            permuted_idx_to_token_idx=ints(max_ctas * tile + 1),
+            expert_weights=topk_weights,
+            expert_count_histogram=ints(max(2 * num_experts, 512)),
+            num_tokens_per_expert=ints(num_experts),
+            cta_idx_xy_to_batch_idx=ints(max_ctas),
+            cta_idx_xy_to_mn_limit=ints(max_ctas),
+            num_non_exiting_ctas=ints(1),
+        )
 
     def _autotune_mxfp4_situ_moe(
         *,
@@ -2663,6 +2738,7 @@ if platform.is_nvidia:
                 output=output if finalize else None,
                 enable_pdl=enable_pdl,
                 do_finalize=finalize,
+                routing_metadata=None,
             )
 
     @register_kernel(
@@ -2741,28 +2817,6 @@ if platform.is_nvidia:
                 value=0.0,
             )
 
-        # cute-dsl wins under CUDA-graph replay.
-        x, x_scale = mxfp8_quantize(
-            x,
-            False,
-            enable_pdl=enable_pdl,
-            alignment=hidden_padded,
-            backend="cute-dsl",
-        )
-        hidden_states_scale = x_scale.view(torch.float8_e4m3fn).reshape(x.shape[0], -1)
-
-        if is_autotuning():
-            _autotune_mxfp4_situ_moe(
-                x=x,
-                hidden_states_scale=hidden_states_scale,
-                w=w,
-                router_logits=router_logits,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                do_finalize=do_finalize,
-                enable_pdl=enable_pdl,
-            )
-
         # Deferred finalize returns the raw triple and needs no destination.
         output = None
         if do_finalize:
@@ -2777,6 +2831,53 @@ if platform.is_nvidia:
                     x.shape[0], hidden_padded, dtype=torch.bfloat16, device=x.device
                 )
 
+        # Precomputed routes are planned beside the quantize; the expert call runs only its GEMMs.
+        routing = None
+        if use_precomputed_topk and not is_autotuning():
+            topk_ids = topk_ids.to(torch.int32).contiguous()
+            topk_weights = topk_weights.to(torch.bfloat16).contiguous()
+            routing = _mxfp4_situ_routing_slot(
+                w, x, topk_ids, topk_weights, output, do_finalize
+            )
+        if routing is None:
+            # cute-dsl wins under CUDA-graph replay.
+            x, x_scale = mxfp8_quantize(
+                x,
+                False,
+                enable_pdl=enable_pdl,
+                alignment=hidden_padded,
+                backend="cute-dsl",
+            )
+        else:
+            num_experts, local_experts, local_expert_offset = _local_expert_range(w)
+            quantize_routing = select_kernel(
+                "moe",
+                "mxfp8_quantize_routing",
+                format_signature(x=dense_tensor_format(x.dtype)),
+            )
+            x, x_scale = quantize_routing(
+                x,
+                topk_ids,
+                num_experts=num_experts,
+                local_expert_offset=local_expert_offset,
+                num_local_experts=local_experts,
+                routing=routing,
+                enable_pdl=enable_pdl,
+            )
+        hidden_states_scale = x_scale.view(torch.float8_e4m3fn).reshape(x.shape[0], -1)
+
+        if is_autotuning():
+            _autotune_mxfp4_situ_moe(
+                x=x,
+                hidden_states_scale=hidden_states_scale,
+                w=w,
+                router_logits=router_logits,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                do_finalize=do_finalize,
+                enable_pdl=enable_pdl,
+            )
+
         result = _call_mxfp4_situ_moe(
             w=w,
             router_logits=router_logits,
@@ -2787,6 +2888,7 @@ if platform.is_nvidia:
             output=output,
             enable_pdl=enable_pdl,
             do_finalize=do_finalize,
+            routing_metadata=routing,
         )
         if not do_finalize:
             return result

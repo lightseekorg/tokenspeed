@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 
 import torch
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
@@ -541,6 +542,12 @@ def kpool_prefill_topk(
         signature,
         traits=traits,
     )
+    if is_warming_up():
+        from tokenspeed_kernel.ops.attention.kpool.triton import (
+            warmup_dense_kpool_decode_fallback,
+        )
+
+        warmup_dense_kpool_decode_fallback(topk_pools, q.device)
     shape_params = {
         "tokens": int(tokens),
         "requests": int(query_start_loc.numel() - 1),

@@ -285,31 +285,46 @@ def test_an_eviction_store_is_stream_ordered_and_published_at_its_ack():
 
 
 def test_device_evictions_count_a_requests_own_reclaim_apart():
-    """K3 shape on twelve Device parents, a block each, a page per chunk. a
+    """K3 shape on eleven Device parents, a block each, a page per chunk. a
     publishes two pages and its checkpoint at 4 (five parents); b resumes
-    there, its first chunk takes four parents more. b's second chunk, its
-    prompt's last token, rotates a's checkpoint out of slot 0 and needs five
-    parents -- its page, a State slot per group and the copy-in block of its
-    prompt end at 7 -- with three free: its own released checkpoint funds the
-    rest, counted as the request's reclaim, not as an admission's victim."""
+    there with one new prompt token and max_new_tokens=2, taking the six
+    remaining parents (two prepaid KV pages, one prompt-end copy-in block,
+    and three live State slots) to fill all eleven parents. b's first decode
+    publishes its prompt end at 5 by rotating a's checkpoint out of slot 0
+    and needs three fresh State slots with zero parents free: its own
+    released checkpoint funds them, counted as the request's reclaim, not as
+    an admission's victim."""
     cfg = _make_k3_config()
-    cfg.num_device_pages = 13  # page 0 = null sentinel, 12 usable parents
+    cfg.num_device_pages = 12  # page 0 = null sentinel, 11 usable parents
     cfg.max_scheduled_tokens = PAGE
     for group in cfg.cache_groups:
         group.total_pages = cfg.num_device_pages
     scheduler = ts.Scheduler(cfg)
     a = list(range(1, 2 * PAGE + 1))
-    for rid, tokens in (("a", a), ("b", a + list(range(50, 50 + 2 * PAGE - 1)))):
-        spec = _spec(rid, tokens)
-        spec.max_new_tokens = 1
-        scheduler.submit_requests([spec])
-        computed = 0
-        while computed < len(tokens):
-            batch = _find_forward_op(scheduler.next_execution_plan())
-            assert list(batch.request_ids) == [rid]
-            computed = batch.extend_prefix_lens[0] + batch.input_lengths[0]
-            _advance(scheduler, rid, [101] if computed == len(tokens) else [])
-        _finish(scheduler, rid)
+
+    spec_a = _spec("a", a)
+    spec_a.max_new_tokens = 1
+    scheduler.submit_requests([spec_a])
+    computed = 0
+    while computed < len(a):
+        batch = _find_forward_op(scheduler.next_execution_plan())
+        assert list(batch.request_ids) == ["a"]
+        computed = batch.extend_prefix_lens[0] + batch.input_lengths[0]
+        _advance(scheduler, "a", [101] if computed == len(a) else [])
+    _finish(scheduler, "a")
+
+    b = a + [50]
+    spec_b = _spec("b", b)
+    spec_b.max_new_tokens = 2
+    scheduler.submit_requests([spec_b])
+    prefill = _find_forward_op(scheduler.next_execution_plan())
+    assert list(prefill.request_ids) == ["b"]
+    assert prefill.extend_prefix_lens[0] == 2 * PAGE
+    _advance(scheduler, "b", [102])
+    first_decode = _find_forward_op(scheduler.next_execution_plan())
+    assert list(first_decode.request_ids) == ["b"]
+    _advance(scheduler, "b", [103])
+    _finish(scheduler, "b")
 
     stats = scheduler.host_cache_stats()
     assert stats.prefix_hits.device_hit_tokens == 2 * PAGE  # b's, at a's checkpoint

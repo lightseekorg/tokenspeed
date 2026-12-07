@@ -30,8 +30,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.16.0.post20261203"
-DIGEST = "fba3a5fb821aa9a357d5c9061750eeafd445f9f587b7cff1500c5d78778aec0d"
+VERSION = "1.16.0.post20261204"
+DIGEST = "62699cca55b81570d6248c6450ab0bc4c7308d4d37efc5bde0dea3e9869b32a6"
 
 
 def download(root: Path) -> Path:

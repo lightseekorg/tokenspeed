@@ -201,6 +201,7 @@ def _host_storage(monkeypatch) -> HostCacheStorage:
         layout,
         register_chunk_bytes=0,
         register_serialize=False,
+        numa_node=None,
         group_specs=specs,
         num_host_lcm_blocks=8,
         block_alignment=DIRECT_IO_ALIGNMENT,
@@ -272,7 +273,12 @@ def test_settings_lay_the_file_out_as_the_host_pool(monkeypatch):
         )
 
 
-def _disk_scheduler():
+def _disk_scheduler(
+    *,
+    num_host_pages: int = 65,
+    host_blocks_fraction: float = 0.25,
+    write_host_blocks_fraction: float = 0.5,
+):
     """A real scheduler with eight usable Device blocks over a write-back
     Host tier and a Disk tier."""
     scheduler = ts.Scheduler(
@@ -285,7 +291,7 @@ def _disk_scheduler():
             max_batch_size=8,
             max_resident_requests=8,
             prefix_granularity=4,
-            num_host_pages=65,
+            num_host_pages=num_host_pages,
             disable_l2_cache=False,
             enable_l3_storage=False,
             role="fused",
@@ -295,7 +301,12 @@ def _disk_scheduler():
             storage_config=None,
             num_disk_pages=33,
             disk_config=disk_scheduler_config(
-                DiskTierTuning(min_prefetch_tokens=1), num_host_blocks=64
+                DiskTierTuning(
+                    min_prefetch_tokens=1,
+                    host_blocks_fraction=host_blocks_fraction,
+                    write_host_blocks_fraction=write_host_blocks_fraction,
+                ),
+                num_host_blocks=num_host_pages - 1,
             ),
             host_write_policy="write_back",
             prefill_decode_interval=0,
@@ -337,7 +348,34 @@ def _run(scheduler, request_id: str, tokens: list[int]):
 
 
 def test_a_written_back_page_is_cleaned_to_disk_by_the_host_executors():
-    scheduler = _disk_scheduler()
+    # With default watermark (12.5% = 8 of 64 Host pages), a single dirty Host
+    # page stays above the reserve threshold and triggers no Disk write yet.
+    watermark_scheduler = _disk_scheduler()
+    _run(watermark_scheduler, "seed", list(range(1, 9)))
+    pressure = _run(watermark_scheduler, "pressure", list(range(101, 124)))
+    (write_back,) = [
+        op for op in pressure.cache if isinstance(op, ts.Cache.WriteBackOp)
+    ]
+    acks = []
+    for op_id in write_back.op_ids:
+        ack = ts.Cache.WriteBackDoneEvent()
+        ack.op_id = op_id
+        acks.append(ack)
+    advance_scheduler(watermark_scheduler, acks)
+    assert watermark_scheduler.disk_stats().queued_cleanings == 0
+    assert (
+        cache_ops_from_plan(
+            watermark_scheduler.next_execution_plan(),
+            request_admission={}.__getitem__,
+        ).storage
+        == ()
+    )
+
+    # Once Host free+clean reserve drops below the watermark (here 100% reserve),
+    # cleaning writes the dirty Host page to Disk on the next plan.
+    scheduler = _disk_scheduler(
+        host_blocks_fraction=1.0, write_host_blocks_fraction=1.0
+    )
     _run(scheduler, "seed", list(range(1, 9)))
     # The 23-token prompt evicts seed's second page, which goes to Host.
     pressure = _run(scheduler, "pressure", list(range(101, 124)))
@@ -350,7 +388,7 @@ def test_a_written_back_page_is_cleaned_to_disk_by_the_host_executors():
         ack.op_id = op_id
         acks.append(ack)
     advance_scheduler(scheduler, acks)
-    assert scheduler.disk_stats().queued_cleanings == 1
+    assert scheduler.disk_stats().queued_cleanings == 0
 
     operations = cache_ops_from_plan(
         scheduler.next_execution_plan(), request_admission={}.__getitem__

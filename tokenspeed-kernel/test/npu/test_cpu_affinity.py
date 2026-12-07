@@ -1,0 +1,329 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""NPU affinity planning with simulated driver topology and real Linux spawn tests."""
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("tokenspeed_kernel_npu")
+
+from tokenspeed_kernel_npu import cpu_affinity as _npu_affinity
+from tokenspeed_kernel_npu.cpu_affinity import (
+    CpuCore,
+    affinity_for_spawn,
+    plan_cpu_affinity,
+    read_cpu_topology,
+)
+
+
+class _Driver:
+    """Small native ABI stand-in; no NPU is required to check ID translation."""
+
+    def __init__(self, physical_ids, cpu_lists, *, legacy=False, failed_id=-1):
+        int_ptr = ctypes.POINTER(ctypes.c_int)
+
+        def physical(user_id, output):
+            if user_id == failed_id:
+                return 7
+            output[0] = physical_ids[user_id]
+            return 0
+
+        def card_chip(card, chip, physical_id):
+            # Deliberately unlike physical_id // 2: callers must use DCMI.
+            card[0], chip[0] = 10 + physical_id, physical_id % 2
+            return 0
+
+        def affinity(card, chip, output, length):
+            value = cpu_lists.get((card, chip))
+            if isinstance(value, int):
+                return value
+            if value is None:
+                return -1
+            ctypes.memmove(output, value, len(value) + 1)
+            length[0] = len(value)
+            return 0
+
+        self.aclInit = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)(lambda _: 0)
+        self.aclFinalize = ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 0)
+        self.dcmi_init = ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 0)
+        lookup = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int32, int_ptr)(physical)
+        if legacy:
+            self.aclrtGetPhyDevIdByLogicDevId = lookup
+        else:
+            self.aclrtGetPhyDevIdByUserDevId = lookup
+        self.dcmi_get_card_id_device_id_from_phyid = ctypes.CFUNCTYPE(
+            ctypes.c_int, int_ptr, int_ptr, ctypes.c_uint
+        )(card_chip)
+        self.dcmi_get_affinity_cpu_info_by_device_id = ctypes.CFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char),
+            int_ptr,
+        )(affinity)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "cpu_list,expected",
+    [
+        (b"0-13,28-41", tuple(range(14)) + tuple(range(28, 42))),  # x86 SMT
+        (b"144-191", tuple(range(144, 192))),  # 910B ARM
+        (b"128-255,384-511", tuple(range(128, 256)) + tuple(range(384, 512))),
+    ],
+)
+def test_visible_device_order_and_cpu_topology(monkeypatch, legacy, cpu_list, expected):
+    driver = _Driver([7, 2], {(17, 1): cpu_list, (12, 0): b"0-3"}, legacy=legacy)
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
+    # The runtime API, not an environment parser, owns visibility remapping.
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "1,0")
+    assert _npu_affinity.detect_npu_cpu_affinity((0, 1)) == (expected, (0, 1, 2, 3))
+
+
+@pytest.mark.parametrize("bad_list", [None, b"", b"NA", b"3-1", b"1,,2", b"-1"])
+def test_unavailable_topology_preserves_other_device_ordinals(monkeypatch, bad_list):
+    driver = _Driver([7, 2], {(17, 1): bad_list, (12, 0): b"4-5"})
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
+    with pytest.raises(RuntimeError):
+        _npu_affinity.detect_npu_cpu_affinity((0, 1))
+
+
+def test_failed_mapping_is_not_treated_as_physical_device_zero(monkeypatch):
+    driver = _Driver([7, 2], {(17, 1): b"0-3", (12, 0): b"4-5"}, failed_id=0)
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
+    with pytest.raises(RuntimeError):
+        _npu_affinity.detect_npu_cpu_affinity((0, 1))
+
+
+@pytest.mark.parametrize(
+    "failure", [OSError("driver unavailable"), AttributeError("old HDK")]
+)
+def test_optional_driver_unavailable(monkeypatch, failure):
+    def unavailable(_):
+        raise failure
+
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", unavailable)
+    with pytest.raises(RuntimeError, match="Cannot discover"):
+        _npu_affinity.detect_npu_cpu_affinity((0, 1))
+
+
+def test_only_explicitly_unsupported_dcmi_uses_host_numa(monkeypatch):
+    driver = _Driver([0], {(10, 0): -8255})
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
+    assert _npu_affinity.detect_npu_cpu_affinity((0,)) == ((),)
+
+
+def test_probe_skips_unused_devices_and_preserves_worker_order(monkeypatch):
+    driver = _Driver([0, 1, 2, 3, 4], {(14, 0): b"8-9", (12, 0): b"2-3"}, failed_id=0)
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
+    assert _npu_affinity._discover_npu_affinity((4, 2)) == ((8, 9), (2, 3))
+
+
+def _cores(node_sizes, smt=2):
+    result = []
+    cpu = 0
+    for node, size in enumerate(node_sizes):
+        for _ in range(size):
+            result.append(CpuCore(node, tuple(range(cpu, cpu + smt))))
+            cpu += smt
+    return tuple(result)
+
+
+def _check_plan(cores, affinities, reserve, expected_cores):
+    plan = plan_cpu_affinity(cores, affinities, reserve)
+    assert plan.cores_per_worker == expected_cores
+    assigned = set()
+    node_by_cpu = {cpu: core.node for core in cores for cpu in core.cpus}
+    for cpus, node, local in zip(
+        plan.worker_cpus, plan.worker_nodes, affinities, strict=True
+    ):
+        assert cpus and not assigned.intersection(cpus)
+        assert {node_by_cpu[cpu] for cpu in cpus} == {node}
+        assert not local or set(cpus).issubset(local)
+        assigned.update(cpus)
+        # Every allowed sibling is either allocated together or left outside the mask.
+        for core in cores:
+            assert not set(core.cpus).intersection(cpus) or set(core.cpus).issubset(
+                cpus
+            )
+    assert len(set(map(len, plan.worker_cpus))) == 1
+    assert len(plan.reserved_cores) * 100 >= len(cores) * reserve
+    assert assigned.isdisjoint(cpu for core in plan.reserved_cores for cpu in core.cpus)
+    return plan
+
+
+def test_supernode_uneven_container_numa_uses_all_siblings_and_global_reserve():
+    cores = _cores([72, 80, 80, 68])
+    plan = _check_plan(cores, ((),) * 16, 20, 15)
+    assert [len(cpus) for cpus in plan.worker_cpus] == [30] * 16
+    assert len(plan.reserved_cores) == 60
+
+
+@pytest.mark.parametrize("smt", [1, 2])
+def test_device_local_binding_is_not_based_on_host_architecture(smt):
+    cores = _cores([48] * 4, smt)
+    masks = [
+        tuple(c for core in cores if core.node == node for c in core.cpus)
+        for node in [3, 3, 2, 2, 0, 0, 1, 1]
+    ]
+    _check_plan(cores, tuple(masks), 20, 19)
+
+
+def test_unreachable_node_does_not_inflate_placement_capacity():
+    start = time.process_time()
+    _check_plan(_cores([32] * 4, 1), (tuple(range(96)),) * 16, 20, 5)
+    # The impossible six-core placement must be pruned before backtracking.
+    assert time.process_time() - start < 5
+
+
+def test_shared_numa_does_not_share_cores_between_workers():
+    _check_plan(_cores([40]), ((),) * 8, 20, 4)
+
+
+def test_matching_preserves_cores_for_worker_with_narrower_locality():
+    cores = _cores([8], 1)
+    plan = _check_plan(cores, (tuple(range(8)), tuple(range(4))), 0, 4)
+    assert plan.worker_cpus[1] == (0, 1, 2, 3)
+
+
+def test_independent_launchers_respect_disjoint_container_cpusets():
+    cores = _cores([72, 80, 80, 68])
+    first = tuple(c for i, c in enumerate(cores) if i % 2 == 0)
+    second = tuple(c for i, c in enumerate(cores) if i % 2 == 1)
+    plans = [_check_plan(cs, ((),) * 8, 20, 15) for cs in (first, second)]
+    assert set(sum(plans[0].worker_cpus, ())).isdisjoint(sum(plans[1].worker_cpus, ()))
+
+
+@pytest.mark.parametrize("reserve", [-1, 100])
+def test_invalid_reserve_is_rejected(reserve):
+    with pytest.raises(ValueError, match="reserve"):
+        plan_cpu_affinity(_cores([10]), ((),), reserve)
+
+
+def test_no_valid_single_numa_placement_is_an_error():
+    with pytest.raises(RuntimeError, match="Cannot give"):
+        plan_cpu_affinity(_cores([1, 1]), ((),) * 3, 20)
+
+
+def test_npu_local_cpus_outside_container_is_an_error():
+    with pytest.raises(RuntimeError, match="cpuset"):
+        plan_cpu_affinity(_cores([8]), ((100, 101),), 20)
+
+
+def test_uneven_smt_visibility_reports_container_requirement():
+    with pytest.raises(RuntimeError, match="different SMT widths"):
+        plan_cpu_affinity((CpuCore(0, (0, 1)), CpuCore(0, (2,))), ((),), 20)
+
+
+def _sysfs(tmp_path):
+    for node, mask in [(0, "16-19"), (1, "600-603")]:
+        p = tmp_path / f"node/node{node}/cpulist"
+        p.parent.mkdir(parents=True)
+        p.write_text(mask)
+    for cpu in (16, 17, 18, 19, 600, 601, 602, 603):
+        p = tmp_path / f"cpu/cpu{cpu}/topology/thread_siblings_list"
+        p.parent.mkdir(parents=True)
+        p.write_text(f"{cpu // 2 * 2}-{cpu // 2 * 2 + 1}")
+    (tmp_path / "cpu/online").write_text("0-599")
+    return tmp_path
+
+
+def test_spawn_mask_is_selected_by_visible_device_id(tmp_path, monkeypatch):
+    root = _sysfs(tmp_path)
+    allowed = {16, 17, 602, 603}
+    current = allowed.copy()
+
+    def set_affinity(pid, cpus):
+        current.clear()
+        current.update(cpus)
+
+    def probe(args, **kwargs):
+        # Model the device-local CPU lists in the requested order (4, 2).
+        Path(args[-1]).write_text(json.dumps([[602, 603], [16, 17]]))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.delenv("CPU_AFFINITY_CONF", raising=False)
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: current.copy(), raising=False
+    )
+    monkeypatch.setattr(os, "sched_setaffinity", set_affinity, raising=False)
+    monkeypatch.setattr(
+        _npu_affinity,
+        "read_cpu_topology",
+        lambda cpus, sysfs_root: read_cpu_topology(cpus, root),
+    )
+    monkeypatch.setattr(subprocess, "run", probe)
+
+    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), reserve_percent=0)
+    for device_id, expected in [(2, {16, 17}), (4, {602, 603}), (2, {16, 17})]:
+        with bind(device_id):
+            assert current == expected
+        assert current == allowed
+
+
+def test_noncontiguous_allowed_ids_override_virtualized_online_count(tmp_path):
+    root = _sysfs(tmp_path)
+    assert read_cpu_topology((16, 17, 602, 603), root) == (
+        CpuCore(0, (16, 17)),
+        CpuCore(1, (602, 603)),
+    )
+    assert read_cpu_topology((16, 602), root) == (CpuCore(0, (16,)), CpuCore(1, (602,)))
+
+
+def test_missing_and_inconsistent_topology_is_diagnosed(tmp_path):
+    root = _sysfs(tmp_path)
+    with pytest.raises(RuntimeError, match="Missing NUMA placement"):
+        read_cpu_topology((16, 100), root)
+    path = root / "cpu/cpu16/topology/thread_siblings_list"
+    path.write_text("16")
+    with pytest.raises(RuntimeError, match="Asymmetric SMT"):
+        read_cpu_topology((16, 17), root)
+    path.unlink()
+    with pytest.raises(RuntimeError, match="Expose the host"):
+        read_cpu_topology((16, 17), root)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux scheduler affinity")
+def test_spawn_and_new_threads_inherit_mask_and_parent_restores():
+    previous = os.sched_getaffinity(0)
+    selected = tuple(sorted(previous)[:2])
+    code = "import os,json,threading; t=threading.Thread(target=lambda: print(json.dumps(sorted(os.sched_getaffinity(0))))); t.start(); t.join()"
+    with affinity_for_spawn(selected):
+        child = subprocess.check_output([sys.executable, "-c", code], text=True)
+    assert json.loads(child) == list(selected)
+    assert os.sched_getaffinity(0) == previous
+    with pytest.raises(FileNotFoundError):
+        with affinity_for_spawn(selected):
+            subprocess.run(["/nonexistent-affinity-test-program"], check=True)
+    assert os.sched_getaffinity(0) == previous
+
+
+def test_discovery_owns_an_acl_session_without_pta(monkeypatch):
+    driver = _Driver([7], {(17, 1): b"4-5"})
+    monkeypatch.setattr(_npu_affinity.ctypes, "CDLL", lambda _: driver)
+    assert _npu_affinity._discover_npu_affinity((0,)) == ((4, 5),)

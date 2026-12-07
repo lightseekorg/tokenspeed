@@ -368,9 +368,16 @@ if platform.is_nvidia:
         del router_logits, num_tokens_global, enable_pdl
         if not do_finalize:
             raise ValueError("MXFP4 MegaMoE requires complete finalization")
+        from tokenspeed_kernel.ops.moe.deep_gemm import current_mega_moe_live_requests
+
         runner = get_kimi_mega_moe_runner(plan, w)
         return runner.run(
-            x, topk_ids, topk_weights, w._moe_backend_state, max_num_tokens_per_gpu
+            x,
+            topk_ids,
+            topk_weights,
+            w._moe_backend_state,
+            max_num_tokens_per_gpu,
+            live_requests=current_mega_moe_live_requests(),
         )
 
     def _prepare_kimi_mega_moe_input_buffers(plan: dict, w: torch.nn.Module):

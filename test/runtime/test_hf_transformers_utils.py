@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -26,7 +27,9 @@ import pytest
 from tokenizers import Tokenizer, models
 from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
+from tokenspeed.runtime.configs.qwen4_exp_config import qwen4_moe_runtime_config
 from tokenspeed.runtime.utils.hf_transformers_utils import (
+    get_config,
     get_hf_text_config,
     reconcile_special_tokens,
 )
@@ -68,6 +71,186 @@ def test_outer_quantization_only_fills_missing_text_policy(text_quant):
     assert resolved.quantization_config == (
         {"quant_method": "fp8"} if text_quant is None else text_quant
     )
+
+
+def test_qwen4_moe_text_config_defaults_and_layer_override(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe_text",
+                "architectures": ["Qwen4MoeForCausalLM"],
+                "num_hidden_layers": 4,
+            }
+        )
+    )
+    config = get_config(str(tmp_path), trust_remote_code=False)
+
+    assert config.model_type == "qwen4_moe_text"
+    assert config.architectures == ["Qwen4MoeForCausalLM"]
+    assert config.num_experts == 512
+    assert config.num_experts_per_tok == 10
+    assert config.rope_parameters["partial_rotary_factor"] == 1.0
+    assert config.seed == 1234
+    assert config.split_ngram_parts == 512
+    assert config.indexer_n_heads is None
+    assert config.full_attention_layer_ids == [3]
+    assert config.linear_layer_ids == [0, 1, 2]
+
+    override = get_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        model_override_args={
+            "layer_types": ["indexed_attention", "linear_attention"] * 2
+        },
+    )
+    assert override.layer_types == ["full_attention", "linear_attention"] * 2
+    assert override.full_attention_layer_ids == [0, 2]
+
+
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
+def test_qwen4_moe_loads_config_by_architecture(tmp_path, multimodal):
+    text = {
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+        "ple_layer_ids": [3, 1, 3],
+        "seed": 42,
+        "eos_token_id": 2,
+        "partial_rotary_factor": 0.25,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 1_000_000.0,
+            "partial_rotary_factor": 0.5,
+        },
+    }
+    if multimodal:
+        architecture = "Qwen4MoeForConditionalGeneration"
+        raw = {
+            "text_config": text,
+            "vision_config": {"model_type": "qwen4_moe", "depth": 2, "num_heads": 4},
+            "split_ngram_parts": 8,
+        }
+    else:
+        architecture = "Qwen4MoeForCausalLM"
+        raw = text
+    raw["architectures"] = [architecture]
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    config = get_config(str(tmp_path), trust_remote_code=False)
+
+    assert config.architectures == [architecture]
+    text_config = get_hf_text_config(config)
+    assert text_config.model_type == "qwen4_moe_text"
+    assert text_config.rope_parameters == text["rope_parameters"]
+    assert text_config.ple_layer_ids == [1, 3]
+    assert text_config.short_conv_layer_ids == [0, 2]
+    assert text_config.seed == 42
+    assert text_config.full_attention_layer_ids == [3]
+    if multimodal:
+        assert config.model_type == "qwen4_moe"
+        assert config.image_token_id == 248056
+        assert config.vision_config.model_type == "qwen4_moe_vision"
+        assert config.vision_config.num_hidden_layers == 2
+        assert config.vision_config.num_attention_heads == 4
+        assert config.vision_config.rope_parameters["rope_type"] == "axial"
+        assert text_config.split_ngram_parts == 8
+    else:
+        assert config is text_config
+
+    draft = get_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        is_draft_worker=True,
+        speculative_algorithm="MTP",
+    )
+    assert draft.architectures == ["Qwen4ExpForCausalLMNextN"]
+    draft_text = get_hf_text_config(draft)
+    assert draft_text.num_hidden_layers == 1
+    assert draft_text.layer_types == ["full_attention"]
+    assert draft_text.ple_layer_ids == []
+
+
+def test_qwen4_moe_loads_legacy_rope_scaling(tmp_path):
+    raw = {
+        "model_type": "qwen4_moe_text",
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "rope_scaling": {"type": "linear", "factor": 4.0},
+        "rope_theta": 1_000_000.0,
+        "partial_rotary_factor": 0.5,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    config = get_config(str(tmp_path), trust_remote_code=False)
+
+    assert config.rope_parameters["rope_type"] == "linear"
+    assert config.rope_parameters["factor"] == 4.0
+    assert config.rope_parameters["rope_theta"] == 1_000_000.0
+    assert config.rope_parameters["partial_rotary_factor"] == 0.5
+
+
+def test_qwen4_moe_respects_trusted_auto_config(tmp_path):
+    raw = {
+        "model_type": "qwen4_moe_text",
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "auto_map": {"AutoConfig": "configuration_fixture.CustomConfig"},
+        "num_hidden_layers": 4,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    (tmp_path / "configuration_fixture.py").write_text(
+        "from transformers import PretrainedConfig\n"
+        "\n"
+        "class CustomConfig(PretrainedConfig):\n"
+        "    model_type = 'qwen4_moe_text'\n"
+        "\n"
+        "    def __init__(self, num_hidden_layers=4, **kwargs):\n"
+        "        super().__init__(**kwargs)\n"
+        "        self.num_hidden_layers = num_hidden_layers * 2\n",
+        encoding="utf-8",
+    )
+
+    local = get_config(str(tmp_path), trust_remote_code=False)
+    trusted = get_config(str(tmp_path), trust_remote_code=True)
+
+    assert local.full_attention_layer_ids == [3]
+    assert trusted.full_attention_layer_ids == [3, 7]
+
+
+@pytest.mark.parametrize("nested_split", [None, 4])
+def test_qwen4_moe_runtime_config_preserves_hf_values(nested_split):
+    class ParsedQwen4MoeConfig(PretrainedConfig):
+        model_type = "qwen4_moe"
+
+    parsed = ParsedQwen4MoeConfig(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config={
+            "model_type": "qwen4_exp_text",
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "num_experts": 32,
+            "num_experts_per_tok": 4,
+            "ple_layer_ids": [1],
+            "split_ngram_parts": 512 if nested_split is None else nested_split,
+        },
+        vision_config={"model_type": "qwen4_exp", "out_hidden_size": 2048},
+        quantization_config={"quant_method": "fp8"},
+    )
+    raw = {"split_ngram_parts": 2, "text_config": {"ple_offload_embedding": False}}
+    if nested_split is not None:
+        raw["text_config"]["split_ngram_parts"] = nested_split
+    config = qwen4_moe_runtime_config(parsed, raw)
+
+    assert config.model_type == "qwen4_moe"
+    assert config.architectures == ["Qwen4MoeForConditionalGeneration"]
+    assert config.text_config.model_type == "qwen4_moe_text"
+    assert config.text_config.num_experts == 32
+    assert config.text_config.num_experts_per_tok == 4
+    assert config.text_config.full_attention_layer_ids == [1]
+    assert config.text_config.short_conv_layer_ids == [0]
+    assert config.text_config.ple_offload_embedding is False
+    assert config.text_config.split_ngram_parts == (nested_split or 2)
+    assert config.vision_config.out_hidden_size == 2048
+    assert config.vision_config.model_type == "qwen4_moe_vision"
+    assert config.vision_config.deepstack_visual_indexes == []
+    assert config.quantization_config == {"quant_method": "fp8"}
 
 
 def test_reconcile_registers_missing_specials_without_replacing_tokens():

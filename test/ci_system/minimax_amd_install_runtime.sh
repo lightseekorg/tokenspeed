@@ -57,7 +57,7 @@ WORKSPACE=/runtime-src bash test/ci_system/install_tokenspeed_engine.sh
 # Save the slow gateway download on the persistent volume before pip resolves
 # runtime dependencies. Its digest is verified before installation.
 python -m test.ci_system.minimax_amd_wheel
-python -m pip install --no-deps /runner-env/wheelhouse/tokenspeed_smg-1.16.0.post20261203-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+python -m pip install --no-deps /runner-env/wheelhouse/tokenspeed_smg-1.16.0.post20261204-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 python -m pip install --no-build-isolation ./python
 python -m pip freeze > /results/runtime-packages.txt
 ts serve --help > /results/serve-help.txt

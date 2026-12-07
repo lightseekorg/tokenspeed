@@ -71,12 +71,9 @@ void Scheduler::handleEvent(const pd::FailedEvent& event) {
 }
 
 void Scheduler::handleEvent(const pd::TransferStoppedEvent& event) {
-    retireStoppedTransfer(findRequest(event.request_id), fsm::PdTransferring::Owner::Pd);
-}
-
-void Scheduler::retireStoppedTransfer(Request* request, fsm::PdTransferring::Owner owner) {
+    Request* request = findRequest(event.request_id);
     fsm::PdTransferring* transferring = request == nullptr ? nullptr : request->GetIf<fsm::PdTransferring>();
-    if (transferring == nullptr || transferring->owner != owner) {
+    if (transferring == nullptr) {
         return;
     }
     // Transport retirement does not fence this engine's queued forwards.
@@ -211,14 +208,42 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     if (!config_.StreamsDeviceCacheToHost()) {
         return std::nullopt;
     }
-    // Every published entry of the request streams: its pages, its tail and
-    // the state checkpoint published with the frontier; a demoted entry
-    // under its pages is not stored.
-    std::vector<std::string> store_hashes = progress.prefix_hashes;
+    std::size_t first_store_page = 0;
+    if (shared_l2_proxy_) {
+        // The Host tier is only a short-lived proxy of active lookups: skip
+        // prefix pages already confirmed in the pool (from the lookup hit at
+        // admission) or freshly queued for it by earlier streaming
+        // publications, so finish does not pin their Device pages for
+        // duplicate writes.
+        _assert(progress.shared_l2_covered_prefix_pages >= 0 &&
+                    static_cast<std::size_t>(progress.shared_l2_covered_prefix_pages) <= progress.prefix_hashes.size(),
+                "shared L2 covered prefix pages out of range for published prefix hashes");
+        first_store_page = static_cast<std::size_t>(progress.shared_l2_covered_prefix_pages);
+    }
+    // Every published entry of the request streams (from first_store_page on
+    // under a shared L2 pool): its pages, its tail and the state checkpoint
+    // published with the frontier; a demoted entry under its pages is not
+    // stored.
+    std::vector<std::string> store_hashes(
+        progress.prefix_hashes.begin() + static_cast<std::ptrdiff_t>(first_store_page), progress.prefix_hashes.end());
     if (completed.completed_pages && completed.completed_pages->tail) {
         store_hashes.push_back(completed.completed_pages->tail->hash.ToString());
     }
     coordinator_.Host().QueueCachedBlocksForStore(store_hashes);
+    // A page-aligned natural State checkpoint published at finish may sit on a
+    // page whose KV was already covered earlier (e.g. a prefill-only rank's
+    // final prompt page): queue only its State blocks, not the KV. Skip when
+    // an overlap first-decode step already rotated and streamed the prompt-end
+    // State checkpoint.
+    if (first_store_page > 0 && completed.completed_pages && completed.completed_pages->publish_state &&
+        !completed.completed_pages->tail && !progress.prefix_hashes.empty() &&
+        !(progress.prompt_end_rotated && num_computed_tokens == request.PrefillSize())) {
+        const std::size_t page = progress.prefix_hashes.size() - 1;
+        if (page < first_store_page) {
+            coordinator_.Host().QueueCachedStateBlocksForStore(
+                std::span<const std::string>{&progress.prefix_hashes[page], 1});
+        }
+    }
     if (shared_l2_proxy_) {
         // The request's pages are released right after this: the pool writes
         // start here to pin them, and the next plan carries them.
@@ -471,13 +496,11 @@ void Scheduler::handleEvent(const cache::WriteBackDone& event) {
             retracted->image.FollowPublished(published);
         }
     }
-    if ((storage_transfers_ || disk_transfers_) && storage_allowed_) {
+    if (storage_transfers_ && storage_allowed_) {
         std::vector<CacheKey> keys;
         keys.reserve(published.size());
         for (const auto& entry : published) keys.push_back(entry.key);
-        if (storage_transfers_) storage_transfers_->QueueBackups(keys);
-        // What the write-back brought to Host is dirty there until cleaned.
-        if (disk_transfers_) disk_transfers_->QueueCleaning(keys);
+        storage_transfers_->QueueBackups(keys);
     }
 }
 

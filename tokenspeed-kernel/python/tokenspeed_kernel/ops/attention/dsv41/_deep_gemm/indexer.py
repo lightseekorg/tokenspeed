@@ -27,8 +27,32 @@ from functools import lru_cache
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexGeometry, IndexMetadata
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+
+def _cache_row_bytes(cache_2d: torch.Tensor, page_size: int) -> int:
+    if cache_2d.ndim != 2 or cache_2d.dtype != torch.uint8:
+        raise ValueError(
+            "index_k_cache must be a 2-D uint8 page matrix, got "
+            f"{tuple(cache_2d.shape)} {cache_2d.dtype}"
+        )
+    if page_size <= 0 or cache_2d.shape[1] % page_size != 0:
+        raise ValueError(
+            "index-K cache row size must be divisible by page_size, got "
+            f"shape={tuple(cache_2d.shape)}, page_size={page_size}"
+        )
+    return cache_2d.shape[1] // page_size
+
+
+def _mxfp4_cache_view(cache_2d: torch.Tensor, page_size: int) -> torch.Tensor:
+    row_bytes = _cache_row_bytes(cache_2d, page_size)
+    return torch.as_strided(
+        cache_2d,
+        (cache_2d.shape[0], page_size, 1, row_bytes),
+        (cache_2d.stride(0), row_bytes, row_bytes, 1),
+    )
 
 
 @triton.jit(
@@ -52,7 +76,10 @@ def _clean_logits_block_max(
     PAGE: tl.constexpr,
     PAGED: tl.constexpr,
     BLOCKS: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), CAP)
@@ -77,6 +104,8 @@ def _clean_logits_block_max(
     tl.store(S + row * STRIDE + block, maxima, block < STRIDE)
     if tile == 0:
         tl.store(E + row, tl.cdiv(end, 8))
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def clean_logits_and_block_max(
@@ -115,6 +144,7 @@ def clean_logits_and_block_max(
         # Alignment can extend block scores beyond the final logits tile.
         # Those programs initialize the entire native-prefetch padding to -inf.
         tiles = max(triton.cdiv(capacity, 1024), triton.cdiv(stride, 128))
+        enable_pdl = pdl_enabled()
         _clean_logits_block_max[(values.shape[0], tiles)](
             values,
             lengths,
@@ -133,7 +163,9 @@ def clean_logits_and_block_max(
             page_size,
             table is not None,
             128,
+            enable_pdl=enable_pdl,
             num_warps=4,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     elif values.shape[0]:
         ends.zero_()
