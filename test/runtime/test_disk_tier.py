@@ -180,8 +180,10 @@ def test_integer_tuning_rejects_nonintegers(value):
 
 
 @pytest.mark.parametrize("key", ["host_blocks_fraction", "write_host_blocks_fraction"])
-@pytest.mark.parametrize("value", [True, False, "0.5", None])
-def test_fraction_tuning_rejects_non_numbers(key, value):
+@pytest.mark.parametrize(
+    "value", [True, False, "0.5", None, 0, -0.1, 1.5, float("nan")]
+)
+def test_fraction_tuning_rejects_invalid_values(key, value):
     with pytest.raises(ValueError, match=key):
         DiskTierTuning(**{key: value})
 

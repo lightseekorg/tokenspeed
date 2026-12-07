@@ -681,10 +681,10 @@ TEST(DiskTierTest, RetainingStorageClearDropsOnlyUnpinnedDiskEntries) {
     {
         const CacheBlockRef pin = cache.coordinator.Disk().AcquireDiskCachedBlock(keys.front());
         ASSERT_TRUE(pin);
-        EXPECT_FALSE(cache.coordinator.CacheIsClearableAfterStorageDrain({}));
+        EXPECT_FALSE(cache.coordinator.CacheIsClearableAfterStorageDrain({}, {}));
         EXPECT_FALSE(cache.coordinator.CacheIsClearableRetainingStorage({}));
     }
-    EXPECT_TRUE(cache.coordinator.CacheIsClearableAfterStorageDrain({}));
+    EXPECT_TRUE(cache.coordinator.CacheIsClearableAfterStorageDrain({}, {}));
     {
         const auto unindexed = cache.disk.AcquireBlocks(/*group_id=*/0, /*num=*/1);
         ASSERT_EQ(unindexed.size(), 1u);
@@ -1675,7 +1675,7 @@ TEST(DiskTierTest, DeviceOnlyAuxiliaryRowsCannotCompleteAHostSuffix) {
         auto tables = cache.OnDevice(prompt);
         cache.coordinator.Free(tables);
         const CacheKey tip{.content_hash = ContentHash{prompt.hashes.back()}};
-        EXPECT_TRUE(cache.coordinator.GetBoundaryEventStatus(tip, 0).host_publishable);
+        EXPECT_TRUE(cache.coordinator.GetBoundaryEventStatus(tip, 0, /*disk_enabled=*/true).host_publishable);
 
         const CacheKey device_root{.content_hash = ContentHash{prompt.hashes.front()}};
         const auto root_location = cache.coordinator.Store().LocationOf(cache.device, 0, device_root);
@@ -1687,7 +1687,7 @@ TEST(DiskTierTest, DeviceOnlyAuxiliaryRowsCannotCompleteAHostSuffix) {
         cache.EvictFromHost(std::span{&auxiliary, 1});
         ASSERT_TRUE(cache.coordinator.Store().Groups()[1].Index().Contains(cache.device, auxiliary));
         const bool recovers = kind == AttnKind::kState;
-        EXPECT_EQ(cache.coordinator.GetBoundaryEventStatus(tip, 0).host_publishable, recovers);
+        EXPECT_EQ(cache.coordinator.GetBoundaryEventStatus(tip, 0, /*disk_enabled=*/true).host_publishable, recovers);
         EXPECT_EQ(cache.HostHitTokens(prompt) == static_cast<std::int32_t>(prompt.tokens.size()), recovers);
     }
 }
@@ -1707,8 +1707,10 @@ TEST(DiskTierTest, HybridStateDiskOnlyResidencyAndHotDescendantVisibility) {
     const ContentHash p1{turn1.hashes[1]}, p3{turn2.hashes[3]};
     cache.EvictFromHost(std::vector<CacheKey>{CacheKey{.group_id = 1, .content_hash = p1}});
     for (const auto& h : turn2.hashes) {
-        EXPECT_TRUE(
-            cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = ContentHash{h}}, 0).host_publishable);
+        EXPECT_TRUE(cache.coordinator
+                        .GetBoundaryEventStatus(CacheKey{.content_hash = ContentHash{h}}, 0,
+                                                /*disk_enabled=*/true)
+                        .host_publishable);
     }
 
     // Evicting P3 State too makes all pages Disk-only and notifies every ancestor with kLowerTierResidency.
@@ -1717,7 +1719,8 @@ TEST(DiskTierTest, HybridStateDiskOnlyResidencyAndHotDescendantVisibility) {
     for (const auto& h : turn2.hashes) {
         const ContentHash ch{h};
         EXPECT_NE(std::ranges::find(observed, ch), observed.end());
-        const auto st = cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = ch}, 0);
+        const auto st =
+            cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = ch}, 0, /*disk_enabled=*/true);
         EXPECT_FALSE(st.host_publishable);
         EXPECT_TRUE(st.disk_publishable);
     }
@@ -1730,8 +1733,10 @@ TEST(DiskTierTest, HybridStateDiskOnlyResidencyAndHotDescendantVisibility) {
     cache.disks.Complete(cache::DiskDone{.op_id = read.OperationId(), .success = true});
     EXPECT_NE(std::ranges::find(observed, p1), observed.end());
     for (const auto& h : turn2.hashes) {
-        EXPECT_TRUE(
-            cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = ContentHash{h}}, 0).host_publishable);
+        EXPECT_TRUE(cache.coordinator
+                        .GetBoundaryEventStatus(CacheKey{.content_hash = ContentHash{h}}, 0,
+                                                /*disk_enabled=*/true)
+                        .host_publishable);
     }
     EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache.coordinator).empty());
 }
@@ -2003,7 +2008,7 @@ void ExpectDiskBoundaryWithdrawal(DiskTierCache& cache, const Prompt& prompt, co
         KvEventDescriptor{.block_hash = hash, .token_ids = prompt.tokens, .block_size = kGrain});
     KvEventPrefixView view;
     const auto project = [&] {
-        const auto status = cache.coordinator.GetBoundaryEventStatus(boundary, 0);
+        const auto status = cache.coordinator.GetBoundaryEventStatus(boundary, 0, !cache.disks.Disabled());
         const std::array media{status.device_publishable, status.host_publishable, status.disk_publishable};
         const KvEventMutation mutation{.block_hash = hash,
                                        .stored = std::ranges::any_of(media, std::identity{}) ? descriptor : nullptr,
@@ -2110,7 +2115,8 @@ TEST(DiskTierTest, SwaPartialHostEvictionAtMultiBlockBoundaryReportsDiskPublisha
 
     const ContentHash tip_hash{prompt.hashes.back()};
     // Before eviction, all SWA blocks at the tip are in Host RAM -> Host publishable.
-    const auto before = cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = tip_hash}, 0);
+    const auto before =
+        cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = tip_hash}, 0, /*disk_enabled=*/true);
     EXPECT_FALSE(before.device_publishable);
     EXPECT_TRUE(before.host_publishable);
     EXPECT_TRUE(before.disk_publishable);
@@ -2134,7 +2140,8 @@ TEST(DiskTierTest, SwaPartialHostEvictionAtMultiBlockBoundaryReportsDiskPublisha
     cache.EvictFromHost(std::vector<CacheKey>{tip_swa_keys.front()});
 
     EXPECT_TRUE(notified_tip);
-    const auto after = cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = tip_hash}, 0);
+    const auto after =
+        cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = tip_hash}, 0, /*disk_enabled=*/true);
     EXPECT_FALSE(after.device_publishable);
     EXPECT_FALSE(after.host_publishable);
     EXPECT_TRUE(after.disk_publishable);
@@ -2166,15 +2173,15 @@ TEST(DiskTierTest, SwaDiskOnlyBoundaryWithStateChecksDescendantWindow) {
     cache.EvictFromHost(swa_keys);
 
     // At the tip (page 2), no deeper child holds a RAM checkpoint -> Disk publishable.
-    const auto tip_status =
-        cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = ContentHash{prompt.hashes[2]}}, 0);
+    const auto tip_status = cache.coordinator.GetBoundaryEventStatus(
+        CacheKey{.content_hash = ContentHash{prompt.hashes[2]}}, 0, /*disk_enabled=*/true);
     EXPECT_FALSE(tip_status.device_publishable);
     EXPECT_FALSE(tip_status.host_publishable);
     EXPECT_TRUE(tip_status.disk_publishable);
 
     // The middle boundary is a structural ancestor of the Disk route.
-    const auto mid_status =
-        cache.coordinator.GetBoundaryEventStatus(CacheKey{.content_hash = ContentHash{prompt.hashes[1]}}, 0);
+    const auto mid_status = cache.coordinator.GetBoundaryEventStatus(
+        CacheKey{.content_hash = ContentHash{prompt.hashes[1]}}, 0, /*disk_enabled=*/true);
     EXPECT_FALSE(mid_status.device_publishable);
     EXPECT_FALSE(mid_status.host_publishable);
     EXPECT_TRUE(mid_status.disk_publishable);
@@ -2885,7 +2892,7 @@ TEST(DiskGdsTest, StorageClearPreparationDiscountsCleaningDependencies) {
     ASSERT_EQ(commands.front().group_ids, std::vector<std::uint32_t>{1});
     ASSERT_EQ(cache.coordinator.Disk().NumPinnedDiskCachedBlocks(), 1u);
     const auto host_refs = cache.disks.HeldHostBlockRefs();
-    EXPECT_FALSE(cache.coordinator.CacheIsClearableAfterStorageDrain(host_refs));
+    EXPECT_FALSE(cache.coordinator.CacheIsClearableAfterStorageDrain(host_refs, {}));
     EXPECT_TRUE(cache.coordinator.CacheIsClearableAfterStorageDrain(host_refs, cache.disks.HeldDiskBlockRefs()));
     cache.disks.Complete(cache::DiskDone{commands.front().op_id, true});
 }

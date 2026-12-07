@@ -119,7 +119,11 @@ class DiskTierTuning:
             ("host_blocks_fraction", self.host_blocks_fraction),
             ("write_host_blocks_fraction", self.write_host_blocks_fraction),
         ):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value <= 1
+            ):
                 raise ValueError(f"{name} must be a number in (0, 1]")
         if not isinstance(self.require_reuse_for_cleaning, bool):
             raise ValueError("require_reuse_for_cleaning must be a boolean")
@@ -142,10 +146,6 @@ class DiskTierTuning:
             raise ValueError(
                 f"max_io_bytes must be a positive multiple of {DIRECT_IO_ALIGNMENT}"
             )
-        if not 0 < tuning.host_blocks_fraction <= 1:
-            raise ValueError("host_blocks_fraction must be in (0, 1]")
-        if not 0 < tuning.write_host_blocks_fraction <= 1:
-            raise ValueError("write_host_blocks_fraction must be in (0, 1]")
         if tuning.push_ring_mb <= 0:
             raise ValueError("push_ring_mb must be positive")
         if tuning.min_clean_tokens < 0:

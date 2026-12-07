@@ -116,6 +116,8 @@ private:
     std::vector<std::int32_t> tokens_;
 };
 
+struct KvEventPrefixViewTestAccess;
+
 // Projects per-boundary residency onto prefix-closed routing views, one per
 // medium. A Device boundary is out when its parent is out on the Device, as
 // before Host events existed. A Host or Disk boundary is out when its parent
@@ -123,8 +125,6 @@ private:
 // of a prefix, and a router continues a match into a lower tier from wherever
 // the parent is. This owns only event metadata, never cache blocks or
 // eviction decisions.
-struct KvEventPrefixViewTestAccess;
-
 class KvEventPrefixView {
 public:
     // One ordering point: removals leaf-first, stores parent-first. Mutations

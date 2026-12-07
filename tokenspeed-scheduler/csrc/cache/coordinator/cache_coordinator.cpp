@@ -331,8 +331,9 @@ bool CoversTier(std::uint8_t residency, std::size_t tier) {
 }  // namespace
 
 CacheCoordinator::BoundaryEventStatus CacheCoordinator::GetBoundaryEventStatus(const CacheKey& boundary,
-                                                                               std::int32_t tail_tokens) {
-    RefreshBoundaryRoutes(/*disk_enabled=*/true);
+                                                                               std::int32_t tail_tokens,
+                                                                               bool disk_enabled) {
+    RefreshBoundaryRoutes(disk_enabled);
     return BoundaryEventStatusFor(boundary, tail_tokens);
 }
 

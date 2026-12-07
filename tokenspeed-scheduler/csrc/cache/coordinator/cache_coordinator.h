@@ -445,7 +445,7 @@ public:
     // supplied storage references retire. Unindexed owners keep their blocks
     // and do not participate in an index-only clear, as in CacheIsClearable.
     bool CacheIsClearableAfterStorageDrain(std::span<const CacheBlockRef* const> storage_refs,
-                                           std::span<const CacheBlockRef* const> disk_storage_refs = {}) const;
+                                           std::span<const CacheBlockRef* const> disk_storage_refs) const;
     // Recovery preflight: all remaining Host owners must be exactly these
     // borrowed storage refs. No inspection may acquire an extra owning ref.
     bool CacheIsClearableRetainingStorage(std::span<const CacheBlockRef* const> storage_refs) const;
@@ -570,7 +570,7 @@ public:
     std::vector<ContentHash> RefreshBoundaryRoutes(bool disk_enabled);
     BoundaryEventStatus BoundaryEventStatusFor(const CacheKey& boundary, std::int32_t tail_tokens) const;
     // Drains pending route changes for standalone queries. Do not interleave with DrainKvEventBatch.
-    BoundaryEventStatus GetBoundaryEventStatus(const CacheKey& boundary, std::int32_t tail_tokens);
+    BoundaryEventStatus GetBoundaryEventStatus(const CacheKey& boundary, std::int32_t tail_tokens, bool disk_enabled);
     // Whether every State group caches its checkpoint published under the
     // chain hash content_hash, on the Device or the Host, as the probe takes
     // each from whichever tier holds it (false for a model without State

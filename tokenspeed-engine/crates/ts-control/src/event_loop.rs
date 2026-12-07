@@ -856,6 +856,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         ranks: Ranks,
         subsystems: Subsystems,
     ) -> Self {
+        assert!(
+            !(subsystems.l3.is_some() && subsystems.disk.is_some()),
+            "L3 storage and local Disk tier are mutually exclusive"
+        );
         if let Some(delay) = &config.prefill_delay {
             tracing::info!(?delay, "prefill delay gate on");
         }

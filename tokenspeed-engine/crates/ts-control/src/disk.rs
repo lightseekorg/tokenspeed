@@ -236,6 +236,10 @@ impl Agreement {
         Ok(())
     }
 
+    fn unregister(&mut self, op_id: u64) {
+        self.operations.remove(&op_id);
+    }
+
     fn record(
         &mut self,
         op_id: u64,
@@ -569,7 +573,10 @@ impl DiskTier {
                 self.executor.degrade();
                 self.finish_without_io(op_id, row_count, false);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                self.agreement.unregister(op_id);
+                return Err(error.into());
+            }
         }
         Ok(())
     }
