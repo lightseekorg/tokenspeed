@@ -25,7 +25,6 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
-from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
@@ -91,6 +90,8 @@ from tokenspeed.runtime.layers.attention.registration import (
     _BACKEND_REGISTRY,
     _LINEAR_ATTN_BACKENDS,
     HYBRID_LINEAR_ATTN_BACKEND,
+    backend_uses_attention_local_qcp,
+    resolve_registered_backend,
     validate_attention_backend_name,
 )
 from tokenspeed.runtime.layers.attention.utils import (
@@ -280,16 +281,7 @@ def register_backend(
 
 
 def _resolve_backend(name: str):
-    entry = _BACKEND_REGISTRY.get(name)
-    if entry is not None and isinstance(entry[1], ImportRef):
-        archs, reference = entry
-        cls = reference.resolve()
-        if not isinstance(cls, type):
-            raise TypeError(
-                f"Attention backend {name!r} implementation {reference} is not a class"
-            )
-        entry = _BACKEND_REGISTRY[name] = (archs, cls)
-    return entry
+    return resolve_registered_backend(name)
 
 
 _HYBRID_GDN_ARCHITECTURES = {
@@ -683,7 +675,10 @@ def create_paged_router(
         spec_num_tokens=config.speculative_num_draft_tokens or 1,
         device=config.device,
         consumed_group_ids=(FULL_ATTENTION,) if name == "qsa" else None,
-        query_sharded=config.qcp_size > 1,
+        query_sharded=(
+            config.qcp_size > 1
+            and not getattr(leaf_cls, "uses_attention_local_qcp", False)
+        ),
     )
 
 
@@ -1239,8 +1234,21 @@ def _prepare_fixed_workspaces(
         )
         allocated = True
     # V4.1 allocates its gathered projections and per-request packed history
-    # per forward; it has no DSA history gather workspace to reserve.
+    # per forward, and Ascend attention-local QCP uses its own prefill
+    # workspace; neither reserves the GPU DSA history gather workspace.
     if config.qcp_size > 1 and config.component(DeepseekV41Config) is None:
+        target_dsa = config.component(DSAConfig)
+        uses_attention_local_qcp = (
+            target_dsa is not None
+            and backend_uses_attention_local_qcp(
+                config.device,
+                target_dsa.backend_name or "dsa",
+                paged_backend_cls=target_dsa.paged_backend_cls,
+            )
+        )
+    else:
+        uses_attention_local_qcp = True
+    if not uses_attention_local_qcp:
         actual_bytes += backend.preallocate_history_gather_workspace(config.context_len)
         allocated = True
         if draft_backend is not None:

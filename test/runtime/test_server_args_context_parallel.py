@@ -90,7 +90,7 @@ def test_off_by_default_everywhere():
     ],
 )
 def test_the_roles_that_take_the_flags(kwargs):
-    validate_context_parallel_roles(**kwargs)
+    validate_context_parallel_roles(device="cuda", attention_backend=None, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -147,7 +147,7 @@ def test_the_roles_that_take_the_flags(kwargs):
 )
 def test_the_roles_that_refuse_the_flags(kwargs, match):
     with pytest.raises(ValueError, match=match):
-        validate_context_parallel_roles(**kwargs)
+        validate_context_parallel_roles(device="cuda", attention_backend=None, **kwargs)
 
 
 def test_the_decode_role_reads_the_shards_with_dcp():
@@ -353,13 +353,14 @@ def test_head_tp_on_the_prefill_role_still_needs_the_shard():
         )
 
 
-def _dsa_attn_config(**overrides):
+def _dsa_attn_config(*, backend_name: str | None = None, **overrides):
     import torch
 
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
 
     spec = DSAConfig(
+        backend_name=backend_name,
         num_attention_heads=4,
         num_kv_heads=1,
         head_dim=576,
@@ -452,3 +453,414 @@ def test_v41_aggregated_kvp_requires_explicit_matching_dcp(size):
 def test_dsa_query_sharding_still_requires_sharded_kv():
     with pytest.raises(ValueError, match="KVP equal to QCP"):
         _dsa_attn_config(kvp_size=1, kvp_rank=0, kvp_group=(0,))
+
+
+def test_npu_prefill_binds_qcp_and_kvp():
+    validate_context_parallel_roles(
+        kvp_size=8,
+        dcp_size=1,
+        qcp_size=8,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="dsa",
+    )
+    validate_context_parallel_roles(
+        kvp_size=1,
+        dcp_size=1,
+        qcp_size=1,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="dsa",
+    )
+    # Ascend MLA prefill runs head-parallel TP over full queries (QCP1 + KVP8).
+    validate_context_parallel_roles(
+        kvp_size=8,
+        dcp_size=1,
+        qcp_size=1,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="tokenspeed_mla",
+    )
+    validate_context_parallel_roles(
+        kvp_size=8,
+        dcp_size=8,
+        qcp_size=1,
+        disaggregation_mode="decode",
+        device="npu",
+        attention_backend=None,
+    )
+    validate_context_parallel_roles(
+        kvp_size=8,
+        dcp_size=8,
+        qcp_size=1,
+        disaggregation_mode="null",
+        device="npu",
+        attention_backend=None,
+    )
+    for kvp, qcp in ((8, 1), (1, 8)):
+        with pytest.raises(ValueError, match="Ascend NPU DSA prefill"):
+            validate_context_parallel_roles(
+                kvp_size=kvp,
+                dcp_size=1,
+                qcp_size=qcp,
+                disaggregation_mode="prefill",
+                device="npu",
+                attention_backend="dsa",
+            )
+    with pytest.raises(ValueError, match="Ascend NPU MLA prefill"):
+        validate_context_parallel_roles(
+            kvp_size=8,
+            dcp_size=1,
+            qcp_size=8,
+            disaggregation_mode="prefill",
+            device="npu",
+            attention_backend="tokenspeed_mla",
+        )
+
+
+def test_npu_prefill_accepts_bound_qcp8_kvp8_with_dp_and_wider_ep():
+    argv = [
+        "--model",
+        "x",
+        "--device",
+        "npu",
+        "--disaggregation-mode",
+        "prefill",
+        "--world-size",
+        "16",
+        "--attn-tp-size",
+        "8",
+        "--ep-size",
+        "16",
+        "--kv-parallel-size",
+        "8",
+        "--query-context-parallel-size",
+        "8",
+        "--attention-backend",
+        "dsa",
+        "--disable-prefill-graph",
+        "--disable-pdl",
+    ]
+    args = prepare_server_args(argv)
+    assert args.mapping.attn.kvp_size == 8
+    assert args.mapping.attn.qcp_size == 8
+    assert args.mapping.attn.dp_size == 2
+    assert args.mapping.moe.ep_size == 16
+    assert args.mapping.attn.head_tp_size == 1
+
+    with pytest.raises(ValueError, match="Ascend NPU DSA prefill"):
+        prepare_server_args(
+            [
+                a if prev != "--query-context-parallel-size" else "1"
+                for prev, a in zip([None] + argv[:-1], argv)
+            ]
+        )
+
+
+def test_npu_attn_config_accepts_bound_qcp_kvp_for_dsa():
+    cfg = _dsa_attn_config(
+        device="npu",
+        kvp_size=8,
+        kvp_rank=0,
+        kvp_group=tuple(range(8)),
+        qcp_size=8,
+        qcp_rank=0,
+        qcp_group=tuple(range(8)),
+    )
+    assert cfg.qcp_size == cfg.kvp_size == 8
+    with pytest.raises(ValueError, match="KVP equal to QCP"):
+        _dsa_attn_config(
+            device="npu",
+            kvp_size=1,
+            kvp_rank=0,
+            kvp_group=(0,),
+            qcp_size=8,
+            qcp_rank=0,
+            qcp_group=tuple(range(8)),
+        )
+
+
+def test_npu_v41_keeps_model_wide_qcp_validation():
+    validate_context_parallel_roles(
+        kvp_size=1,
+        dcp_size=1,
+        qcp_size=8,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="deepseek_v41",
+    )
+    argv = [
+        "--model",
+        "x",
+        "--device",
+        "npu",
+        "--disaggregation-mode",
+        "prefill",
+        "--world-size",
+        "16",
+        "--attn-tp-size",
+        "8",
+        "--ep-size",
+        "16",
+        "--kv-parallel-size",
+        "1",
+        "--query-context-parallel-size",
+        "8",
+        "--attention-backend",
+        "deepseek_v41",
+        "--disable-prefill-graph",
+        "--disable-pdl",
+    ]
+    with pytest.raises(ValueError, match="attention DP 1"):
+        prepare_server_args(argv)
+
+
+def test_npu_qcp_requires_explicit_attention_backend():
+    with pytest.raises(ValueError, match="explicit --attention-backend"):
+        validate_context_parallel_roles(
+            kvp_size=8,
+            dcp_size=1,
+            qcp_size=8,
+            disaggregation_mode="prefill",
+            device="npu",
+            attention_backend=None,
+        )
+    argv = [
+        "--model",
+        "x",
+        "--device",
+        "npu",
+        "--disaggregation-mode",
+        "prefill",
+        "--world-size",
+        "16",
+        "--attn-tp-size",
+        "8",
+        "--ep-size",
+        "16",
+        "--kv-parallel-size",
+        "8",
+        "--query-context-parallel-size",
+        "8",
+        "--disable-prefill-graph",
+        "--disable-pdl",
+    ]
+    with pytest.raises(ValueError, match="explicit --attention-backend"):
+        prepare_server_args(argv)
+
+
+def test_comm_manager_query_sharded_for_npu_dsa_and_v41(monkeypatch):
+    from tokenspeed.runtime.distributed.comm_manager import CommManager
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    args_dsa = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--device",
+            "npu",
+            "--disaggregation-mode",
+            "prefill",
+            "--world-size",
+            "16",
+            "--attn-tp-size",
+            "8",
+            "--ep-size",
+            "16",
+            "--kv-parallel-size",
+            "8",
+            "--query-context-parallel-size",
+            "8",
+            "--attention-backend",
+            "dsa",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+        ]
+    )
+    args_v41 = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--device",
+            "npu",
+            "--disaggregation-mode",
+            "prefill",
+            "--world-size",
+            "8",
+            "--attn-tp-size",
+            "8",
+            "--ep-size",
+            "8",
+            "--kv-parallel-size",
+            "1",
+            "--query-context-parallel-size",
+            "8",
+            "--attention-backend",
+            "deepseek_v41",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+        ]
+    )
+
+    monkeypatch.setitem(global_server_args_dict, "device", "npu")
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "dsa")
+    cm_dsa = CommManager(args_dsa.mapping, 0, True, False, False, query_sharded=False)
+    assert cm_dsa.query_sharded is False
+    with pytest.raises(ValueError, match="disagrees with the attention mapping"):
+        CommManager(args_dsa.mapping, 0, True, False, False, query_sharded=True)
+
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "deepseek_v41")
+    cm_v41 = CommManager(args_v41.mapping, 0, True, False, False, query_sharded=True)
+    assert cm_v41.query_sharded is True
+    with pytest.raises(ValueError, match="disagrees with the attention mapping"):
+        CommManager(args_v41.mapping, 0, True, False, False, query_sharded=False)
+
+
+def test_npu_dsa_qcp_rejects_head_tp():
+    argv = [
+        "--model",
+        "x",
+        "--device",
+        "npu",
+        "--disaggregation-mode",
+        "prefill",
+        "--world-size",
+        "8",
+        "--attn-tp-size",
+        "8",
+        "--ep-size",
+        "8",
+        "--kv-parallel-size",
+        "8",
+        "--query-context-parallel-size",
+        "8",
+        "--attn-head-tp-size",
+        "8",
+        "--attention-backend",
+        "dsa",
+        "--disable-prefill-graph",
+        "--disable-pdl",
+    ]
+    with pytest.raises(ValueError, match="attention-local QCP"):
+        prepare_server_args(argv)
+
+
+def test_ascend_qcp_backend_subclass_inherits_capabilities_without_affecting_decode(
+    monkeypatch,
+):
+    from tokenspeed.runtime.configs.attention import AttentionArch
+    from tokenspeed.runtime.distributed.comm_manager import CommManager
+    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa import (
+        AscendDSABackend,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.base import (
+        PagedAttentionBackend,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+        OrdinaryRecipe,
+    )
+    from tokenspeed.runtime.layers.attention.registration import (
+        _BACKEND_REGISTRY,
+        backend_uses_attention_local_qcp,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    class _CustomAscendTLSDSABackend(AscendDSABackend):
+        pass
+
+    assert not hasattr(AttentionBackend, "uses_attention_local_qcp")
+    assert not hasattr(PagedAttentionBackend, "uses_attention_local_qcp")
+    assert not hasattr(DSABackend, "uses_attention_local_qcp")
+    assert AscendDSABackend.uses_attention_local_qcp is True
+    assert _CustomAscendTLSDSABackend.uses_attention_local_qcp is True
+
+    monkeypatch.setitem(
+        _BACKEND_REGISTRY,
+        "custom_npu_tls_dsa",
+        ({AttentionArch.DSA}, _CustomAscendTLSDSABackend),
+    )
+    assert backend_uses_attention_local_qcp("npu", "custom_npu_tls_dsa") is True
+    assert backend_uses_attention_local_qcp("cuda", "dsa") is False
+
+    # Registered plugin subclass works through ServerArgs, CommManager, and OrdinaryRecipe.
+    args_prefill = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--device",
+            "npu",
+            "--disaggregation-mode",
+            "prefill",
+            "--world-size",
+            "16",
+            "--attn-tp-size",
+            "8",
+            "--ep-size",
+            "16",
+            "--kv-parallel-size",
+            "8",
+            "--query-context-parallel-size",
+            "8",
+            "--attention-backend",
+            "custom_npu_tls_dsa",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+        ]
+    )
+    monkeypatch.setitem(global_server_args_dict, "device", "npu")
+    monkeypatch.setitem(
+        global_server_args_dict, "attention_backend", "custom_npu_tls_dsa"
+    )
+    cm_prefill = CommManager(
+        args_prefill.mapping, 0, True, False, False, query_sharded=False
+    )
+    assert cm_prefill.query_sharded is False
+
+    # Decode with the same subclass keeps QCP=1, KVP/DCP untouched.
+    args_decode = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--device",
+            "npu",
+            "--disaggregation-mode",
+            "decode",
+            "--world-size",
+            "8",
+            "--attn-tp-size",
+            "8",
+            "--ep-size",
+            "8",
+            "--kv-parallel-size",
+            "8",
+            "--decode-context-parallel-size",
+            "8",
+            "--attention-backend",
+            "custom_npu_tls_dsa",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+        ]
+    )
+    assert args_decode.mapping.attn.qcp_size == 1
+    assert args_decode.mapping.attn.kvp_size == 8
+    cm_decode = CommManager(
+        args_decode.mapping, 0, True, False, False, query_sharded=False
+    )
+    assert cm_decode.query_sharded is False
+
+    cfg = _dsa_attn_config(
+        device="npu",
+        backend_name="custom_npu_tls_dsa",
+        kvp_size=8,
+        kvp_rank=0,
+        kvp_group=tuple(range(8)),
+        qcp_size=8,
+        qcp_rank=0,
+        qcp_group=tuple(range(8)),
+    )
+    assert cfg.qcp_size == 8
+    recipe = OrdinaryRecipe.__new__(OrdinaryRecipe)
+    recipe.attn_config = cfg
+    assert recipe.workspace_bytes() == 0

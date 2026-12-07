@@ -53,6 +53,9 @@ from tokenspeed.runtime.distributed.mapping import Mapping, _resolve_parallelism
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
+from tokenspeed.runtime.layers.attention.registration import (
+    backend_uses_attention_local_qcp,
+)
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
 from tokenspeed.runtime.moe.dispatch_algorithm import (
     EP_DISPATCH_ALGORITHMS,
@@ -364,6 +367,8 @@ def validate_context_parallel_roles(
     dcp_size: int,
     qcp_size: int,
     disaggregation_mode: str,
+    device: str,
+    attention_backend: str | None,
 ) -> None:
     """Validate KVP/DCP roles and the PD-prefill-only QCP layout.
 
@@ -378,6 +383,35 @@ def validate_context_parallel_roles(
             "--kv-parallel-size > 1 requires --disaggregation-mode null, prefill "
             f"or decode (got {disaggregation_mode!r})"
         )
+    if disaggregation_mode == "prefill":
+        if (
+            str(device).split(":", 1)[0] == "npu"
+            and qcp_size > 1
+            and attention_backend is None
+        ):
+            raise ValueError(
+                "Ascend NPU prefill with --query-context-parallel-size > 1 "
+                "requires an explicit --attention-backend (e.g. 'dsa' or "
+                "'deepseek_v41')"
+            )
+        if (qcp_size > 1 or kvp_size > 1) and backend_uses_attention_local_qcp(
+            device, attention_backend
+        ):
+            if qcp_size != kvp_size:
+                raise ValueError(
+                    "--query-context-parallel-size must equal --kv-parallel-size on "
+                    f"Ascend NPU DSA prefill (got qcp={qcp_size}, kvp={kvp_size}): "
+                    "Ascend DSA prefill binds query context parallelism to KVP page sharding"
+                )
+        elif (
+            str(device).split(":", 1)[0] == "npu"
+            and attention_backend in ("mla", "tokenspeed_mla")
+            and qcp_size > 1
+        ):
+            raise ValueError(
+                "Ascend NPU MLA prefill runs head-parallel attention over full "
+                f"queries and requires --query-context-parallel-size 1 (got {qcp_size})"
+            )
     if qcp_size > 1:
         if disaggregation_mode != "prefill":
             raise ValueError(
@@ -443,6 +477,8 @@ def validate_qcp(
     dense_tp_size: int,
     moe_tp_ep_size: int,
     enable_mixed_batch: bool,
+    device: str,
+    attention_backend: str | None,
 ) -> None:
     """Reject query-context-parallel layouts the first landing does not serve.
 
@@ -454,6 +490,17 @@ def validate_qcp(
     sees them resolved. ``qcp_size == 1`` is off and passes.
     """
     if qcp_size == 1:
+        return
+    if enable_mixed_batch:
+        raise ValueError(
+            "--query-context-parallel-size > 1 does not support "
+            "--enable-mixed-batch: a MIXED round would carry sharded extend rows "
+            "and replicated decode rows in one forward"
+        )
+    if backend_uses_attention_local_qcp(device, attention_backend):
+        # Ascend DSA QCP shards queries locally inside each attention-TP prefill
+        # group rather than via model-wide QueryShardPlan, so DP > 1 and wider EP
+        # are valid. DeepSeek V4.1 on NPU still uses model-wide QueryShardPlan.
         return
     if attn_dp_size != 1:
         raise ValueError(
@@ -472,12 +519,6 @@ def validate_qcp(
             "complete rows (head-replicated weights, or the head-TP tail), so the "
             "drafter's replicated decode rows are never scattered and a narrower "
             "dense or MoE group has no rows to gather"
-        )
-    if enable_mixed_batch:
-        raise ValueError(
-            "--query-context-parallel-size > 1 does not support "
-            "--enable-mixed-batch: a MIXED round would carry sharded extend rows "
-            "and replicated decode rows in one forward"
         )
 
 
@@ -1908,6 +1949,8 @@ class ServerArgs:
             dcp_size=self.decode_context_parallel_size,
             qcp_size=self.mapping.attn.qcp_size,
             disaggregation_mode=self.disaggregation_mode,
+            device=self.device,
+            attention_backend=self.attention_backend,
         )
         validate_qcp(
             qcp_size=self.mapping.attn.qcp_size,
@@ -1916,6 +1959,8 @@ class ServerArgs:
             dense_tp_size=self.mapping.dense.tp_size,
             moe_tp_ep_size=self.mapping.moe.tp_ep_size,
             enable_mixed_batch=self.enable_mixed_batch,
+            device=self.device,
+            attention_backend=self.attention_backend,
         )
         # Mixed MoE TP x EP masks experts, so every rank must hold every token.
         if (
@@ -1956,6 +2001,15 @@ class ServerArgs:
         if self.head_tp_exchange_max_rows < 1:
             raise ValueError("--head-tp-exchange-max-rows must be positive")
         attn = self.mapping.attn
+        if (
+            attn.has_qcp
+            and attn.has_head_tp
+            and backend_uses_attention_local_qcp(self.device, self.attention_backend)
+        ):
+            raise ValueError(
+                "--attn-head-tp-size > 1 is not supported with Ascend NPU DSA "
+                "attention-local QCP (no model-wide QueryShardPlan exchange)"
+            )
         if attn.head_tp_serves_decode_only:
             # Head TP over attention-DP ranks serves absorbed decode rows
             # only: an expanded prefill would need every head's K/V for the

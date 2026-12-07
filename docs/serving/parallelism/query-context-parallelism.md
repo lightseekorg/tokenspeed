@@ -157,3 +157,24 @@ head TP, threading the attention module's head-TP hooks around its sparse core
 (see "Query context parallelism" in the [unified path
 design](../../design/unified_path.md)). Every other model refuses it at
 construction.
+
+## Ascend NPU DSA attention-local QCP
+
+On Ascend NPU (`--device npu`) with `--disaggregation-mode prefill`, DSA
+prefill shards query rows locally inside attention (`AscendQCPPrefill`) rather
+than through the model-wide `QueryShardPlan` (`ctx.query_shard`):
+
+- Pass an explicit `--attention-backend` whenever
+  `--query-context-parallel-size > 1` on Ascend NPU prefill (for example
+  `--attention-backend dsa` or `--attention-backend deepseek_v41`).
+- For `--attention-backend dsa`, `--query-context-parallel-size` must equal
+  `--kv-parallel-size` (launching with `--kv-parallel-size 8` and
+  `--query-context-parallel-size 1` is rejected).
+- Because the query shard is attention-local, attention DP > 1 and wider MoE EP
+  groups (such as DP2/TP8/KVP8/QCP8/EP16) are allowed, while
+  `--enable-mixed-batch` and `--attn-head-tp-size > 1` remain disallowed.
+- Ascend NPU MLA prefill (`--attention-backend mla` or `tokenspeed_mla`) runs
+  head-parallel TP over full queries and requires
+  `--query-context-parallel-size 1`.
+- DeepSeek V4.1 on Ascend NPU (`--attention-backend deepseek_v41`) continues to
+  use the model-wide `QueryShardPlan` and its standard QCP constraints above.

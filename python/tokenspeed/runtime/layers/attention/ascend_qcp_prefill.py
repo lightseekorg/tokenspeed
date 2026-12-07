@@ -146,6 +146,11 @@ def prepare_qcp_prefill_gather_metadata(
 class AscendQCPPrefillBackend:
     """Bind one recipe-sized Prefill workspace to a paged backend's cache pool."""
 
+    # Ascend QCP prefill shards queries locally inside attention via
+    # AscendQCPPrefill rather than model-wide QueryShardPlan, and uses its own
+    # Ascend prefill workspace rather than GPU DSA's history gather workspace.
+    uses_attention_local_qcp: bool = True
+
     @property
     def prefill_enabled(self):
         return self._prefill_layout is not None

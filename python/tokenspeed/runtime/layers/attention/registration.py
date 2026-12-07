@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Attention implementation declarations, independent of execution imports."""
+"""Attention implementation declarations; name validation stays import-free while capability queries resolve on demand."""
 
 from __future__ import annotations
 
@@ -98,15 +98,14 @@ _BACKEND_REGISTRY.update(
     }
 )
 
+_ASCEND_DSA_BACKEND = ImportRef(
+    "tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa",
+    "AscendDSABackend",
+)
+
 platform = current_platform()
 if platform.is_npu:
-    _BACKEND_REGISTRY["dsa"] = (
-        {AttentionArch.DSA},
-        ImportRef(
-            "tokenspeed.runtime.layers.attention.backends.paged.ascend_dsa",
-            "AscendDSABackend",
-        ),
-    )
+    _BACKEND_REGISTRY["dsa"] = ({AttentionArch.DSA}, _ASCEND_DSA_BACKEND)
     _BACKEND_REGISTRY["tokenspeed_mla"] = (
         {AttentionArch.MLA},
         ImportRef(
@@ -162,3 +161,41 @@ def validate_attention_backend_name(name: str | None, *, flag: str) -> None:
         raise ValueError(
             f"Unknown {flag} {name!r}; available: {sorted([*_BACKEND_REGISTRY, HYBRID_LINEAR_ATTN_BACKEND])}"
         )
+
+
+def resolve_registered_backend(
+    name: str,
+) -> tuple[set[AttentionArch], type[AttentionBackend]] | None:
+    """Resolve and cache a registered backend entry."""
+    entry = _BACKEND_REGISTRY.get(name)
+    if entry is not None and isinstance(entry[1], ImportRef):
+        archs, reference = entry
+        cls = reference.resolve()
+        if not isinstance(cls, type):
+            raise TypeError(
+                f"Attention backend {name!r} implementation {reference} is not a class"
+            )
+        entry = _BACKEND_REGISTRY[name] = (archs, cls)
+    return entry
+
+
+def backend_uses_attention_local_qcp(
+    device: str | None,
+    attention_backend: str | None,
+    *,
+    paged_backend_cls: type[AttentionBackend] | None = None,
+) -> bool:
+    """Return True when the backend shards queries locally inside attention
+    prefill rather than through model-wide QueryShardPlan."""
+    cls = paged_backend_cls
+    if cls is None and attention_backend is not None:
+        if (
+            attention_backend == "dsa"
+            and device is not None
+            and str(device).split(":", 1)[0] == "npu"
+        ):
+            cls = _ASCEND_DSA_BACKEND.resolve()
+        else:
+            entry = resolve_registered_backend(attention_backend)
+            cls = None if entry is None else entry[1]
+    return bool(getattr(cls, "uses_attention_local_qcp", False))

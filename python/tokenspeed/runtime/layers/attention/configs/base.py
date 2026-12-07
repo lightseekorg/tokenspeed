@@ -41,6 +41,9 @@ import torch
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+from tokenspeed.runtime.layers.attention.registration import (
+    backend_uses_attention_local_qcp,
+)
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.spec_block_geometry import resolve_draft_query_width
 
@@ -265,29 +268,44 @@ class AttnConfig:
             # DSA gathers paged history; V4.1 publishes its packed KV from
             # gathered projections and keeps full logical metadata.
             is_v41 = softmax.backend_name == "deepseek_v41"
-            if not (
-                is_v41 or (softmax.is_dsa and softmax.backend_name in (None, "dsa"))
-            ):
+            uses_attention_local_qcp = (
+                softmax.is_dsa
+                and backend_uses_attention_local_qcp(
+                    self.device,
+                    softmax.backend_name or "dsa",
+                    paged_backend_cls=softmax.paged_backend_cls,
+                )
+            )
+            is_dsa = softmax.is_dsa and (
+                softmax.backend_name in (None, "dsa") or uses_attention_local_qcp
+            )
+            device_type = str(self.device).split(":", 1)[0]
+            if not (is_v41 or is_dsa):
                 raise ValueError(
-                    "query context parallelism requires GPU DSA or V4.1 attention; "
+                    "query context parallelism requires DSA or V4.1 attention; "
                     f"got {softmax.backend_name!r}"
                 )
             if not is_v41 and self.qcp_size != self.kvp_size:
                 raise ValueError(
                     "DSA query context parallelism requires KVP equal to QCP"
                 )
-            device_type = torch.device(self.device).type
-            if device_type != "cuda" and not (is_v41 and device_type == "npu"):
-                raise ValueError("QCP requires CUDA, or Ascend NPU for V4.1")
-            # The sharded write gathers BF16 rotated latent rows, then
+            if device_type not in ("cuda", "npu"):
+                raise ValueError("QCP requires CUDA or Ascend NPU")
+            # On CUDA, the sharded write gathers BF16 rotated latent rows, then
             # latent_store writes native rows or packs group-32 MXFP8 rows.
+            # Ascend NPU DSA shards queries locally inside attention prefill and
+            # keeps its native NPU KV cache formats.
             native_bf16 = (
                 self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
             )
             packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
-            if not is_v41 and (
-                not (native_bf16 or packed_mxfp8)
-                or self.kv_cache_quant_method != "none"
+            if (
+                not is_v41
+                and not uses_attention_local_qcp
+                and (
+                    not (native_bf16 or packed_mxfp8)
+                    or self.kv_cache_quant_method != "none"
+                )
             ):
                 raise ValueError(
                     "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
@@ -323,8 +341,15 @@ class AttnConfig:
                     raise ValueError(
                         "MLA DCP decode does not support non-causal block drafts"
                     )
-            elif softmax.is_dsa and softmax.backend_name in (None, "dsa"):
-                device_type = torch.device(self.device).type
+            elif softmax.is_dsa and (
+                softmax.backend_name in (None, "dsa")
+                or backend_uses_attention_local_qcp(
+                    self.device,
+                    softmax.backend_name,
+                    paged_backend_cls=softmax.paged_backend_cls,
+                )
+            ):
+                device_type = str(self.device).split(":", 1)[0]
                 if device_type not in ("cuda", "npu"):
                     raise ValueError("DSA DCP decode requires CUDA or Ascend NPU")
                 if device_type == "cuda" and self.draft_block_decode:

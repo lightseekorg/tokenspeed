@@ -62,6 +62,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     layer_attn_kind_windows,
     layer_group_ids,
 )
+from tokenspeed.runtime.layers.attention.registration import (
+    backend_uses_attention_local_qcp,
+)
 
 # The identity grain when no kernel needs a wider page: a flexible kernel runs
 # at the block span, and 64 tokens is the page of the fixed-page MHA, MLA and
@@ -159,8 +162,9 @@ class OrdinaryRecipe(CacheRecipe):
         """The query-context-parallel history gather workspace of GPU DSA:
         one whole history of latent rows plus index-K rows packed in the
         plane's format, reserved before the arena is sized
-        (``AttnConfig.__post_init__`` has already pinned the family to GPU DSA
-        for ``qcp_size > 1``). One workspace serves the target and a draft that
+        (``AttnConfig.__post_init__`` allows ``qcp_size > 1`` only for DSA and
+        V4.1; Ascend NPU DSA shards queries locally via its own Ascend prefill
+        workspace and returns 0 here). One workspace serves the target and a draft that
         gathers into the target's buffers, so those two must pack index-K rows
         in the same format; a draft naming another is refused here, where both
         configs are visible. A draft that takes no query-context shard
@@ -172,9 +176,16 @@ class OrdinaryRecipe(CacheRecipe):
             return dsa_history_gather_workspace_bytes(
                 self.attn_config, max_model_len=self.attn_config.context_len
             )
-        if self.attn_config.qcp_size == 1:
-            return 0
         target = self.attn_config.component(DSAConfig)
+        if self.attn_config.qcp_size == 1 or (
+            target is not None
+            and backend_uses_attention_local_qcp(
+                self.attn_config.device,
+                target.backend_name or "dsa",
+                paged_backend_cls=target.paged_backend_cls,
+            )
+        ):
+            return 0
         if (
             self.draft_attn_config is not None
             and self.draft_attn_config.qcp_size > 1
