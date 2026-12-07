@@ -47,6 +47,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the one-hop broadcast is an NVIDIA NVLink path",
+    exclusive_group="process-groups",
 )
 
 _TIMEOUT_NS = 60_000_000_000
