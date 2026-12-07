@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""SM107 prefill Up GEMM plus four-branch Mix, with load-time weight packing."""
+"""SM100/SM103/SM107 prefill Up GEMM plus four-branch Mix, with load-time weight packing."""
 
 import threading
 from functools import cache
@@ -47,16 +47,28 @@ except (ImportError, NotImplementedError):
 
 _PLANS = {}
 _PLAN_LOCK = threading.Lock()
+_SUPPORTED_CAPABILITIES = frozenset({(10, 0), (10, 3), (10, 7)})
+_SUPPORTED_SHAPES = frozenset({(4, 2048, 256), (4, 2560, 320)})
 
 
 def supports_up_mix(device: torch.device) -> bool:
-    """Whether CuTe DSL and the SM107 target required by this kernel are available."""
+    """Whether CuTe DSL and an SM100/SM103/SM107 target are available."""
     return (
         _AVAILABLE
         and device.type == "cuda"
         and current_platform().is_nvidia
-        and torch.cuda.get_device_capability(device) == (10, 7)
+        and torch.cuda.get_device_capability(device) in _SUPPORTED_CAPABILITIES
     )
+
+
+def supports_up_mix_shape(hc_count: int, hidden_size: int, lowrank: int) -> bool:
+    """Whether ``(hc_count, hidden_size, lowrank)`` is supported by Up+Mix."""
+    return (hc_count, hidden_size, lowrank) in _SUPPORTED_SHAPES
+
+
+def prefill_up_mix_min_rows(hidden_size: int) -> int:
+    """Minimum token count where CuTe DSL Up+Mix beats the Triton baseline."""
+    return 2048 if hidden_size == 2048 else 4096
 
 
 def prepare_up_mix_weight(
@@ -68,16 +80,17 @@ def prepare_up_mix_weight(
     Forward still requires the canonical weight for small batches and fallbacks.
     """
     if (
-        (hc_count, hidden_size, lowrank) != (4, 2560, 320)
+        not supports_up_mix_shape(hc_count, hidden_size, lowrank)
         or weight.dtype not in (torch.bfloat16, torch.float16)
         or not supports_up_mix(weight.device)
     ):
         return None
     # Every N256 tile contains four adjacent N64 branch planes.
+    tiles = hidden_size // 64
     return (
-        weight.reshape(4, 40, 64, 320)
+        weight.reshape(hc_count, tiles, 64, lowrank)
         .permute(1, 0, 2, 3)
-        .reshape(10240, 320)
+        .reshape(hc_count * hidden_size, lowrank)
         .contiguous()
     )
 
@@ -110,7 +123,7 @@ if _AVAILABLE:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             vendors=frozenset({"nvidia"}),
-            min_arch_version=ArchVersion(10, 7),
+            min_arch_version=ArchVersion(10, 0),
             max_arch_version=ArchVersion(10, 7),
         ),
         signatures=format_signatures(
@@ -121,8 +134,8 @@ if _AVAILABLE:
         traits={
             "prefill_up_mix": frozenset({True}),
             "hc_count": frozenset({4}),
-            "hidden_size": frozenset({2560}),
-            "lowrank": frozenset({320}),
+            "hidden_size": frozenset({2048, 2560}),
+            "lowrank": frozenset({256, 320}),
             "contiguous": frozenset({True}),
             "fused_tma_aligned": frozenset({True}),
             "weights_independent": frozenset({True}),
@@ -145,22 +158,24 @@ if _AVAILABLE:
 
         Arguments and returns follow gated_residual_mix. A load-time packed
         copy of up_weight is required. Token counts and tail masks are runtime;
-        one plan serves all row counts for a device, dtype, PDL and capacity.
+        one plan serves all row counts for a device, dtype, shape, PDL and capacity.
         """
         from tokenspeed_kernel.ops.residual.triton import _launch_projection_epilogue
 
         rows = normalized.shape[0]
+        min_rows = prefill_up_mix_min_rows(hidden_size)
         tensors = (normalized, projection_weight, up_weight, packed_up_weight)
         if (
             not supports_up_mix(normalized.device)
             or packed_up_weight is None
-            or (hc_count, hidden_size, lowrank) != (4, 2560, 320)
-            or rows < 4096
+            or not supports_up_mix_shape(hc_count, hidden_size, lowrank)
+            or rows < min_rows
             or not weights_independent
             or any(not t.is_contiguous() or t.data_ptr() % 16 for t in tensors)
         ):
             raise ValueError(
-                "prefill Up+Mix requires SM107, T>=4096, HC4/H2560/R320 and aligned packed weights"
+                "prefill Up+Mix requires SM100/SM103/SM107, "
+                f"T>={min_rows}, HC4/H2048/R256 or HC4/H2560/R320 and aligned packed weights"
             )
         with torch.cuda.device(normalized.device):
             projected = F.linear(normalized, projection_weight)[:, :projection_rows]
@@ -171,7 +186,18 @@ if _AVAILABLE:
             stream = int(torch.cuda.current_stream(normalized.device).cuda_stream)
             capacity = _cluster_capacity(normalized.device.index, stream)
             enable_pdl = pdl_enabled()
-            key = (normalized.device.index, normalized.dtype, enable_pdl, capacity)
+            cap = torch.cuda.get_device_capability(normalized.device)
+            # SM100/SM103 cap dynamic SMEM at 228 KiB (3 stages ~224 KiB; 5 needs ~288 KiB).
+            num_ab_stage = 5 if cap == (10, 7) else 3
+            gpu_arch = f"sm_{cap[0]}{cap[1]}a"
+            key = (
+                normalized.device.index,
+                normalized.dtype,
+                hidden_size,
+                lowrank,
+                enable_pdl,
+                capacity,
+            )
             operands = _operands(activated, packed_up_weight, normalized, out)
             with _PLAN_LOCK:
                 plan = _PLANS.get(key)
@@ -179,11 +205,15 @@ if _AVAILABLE:
                     if torch.cuda.is_current_stream_capturing():
                         raise RuntimeError("warm HC Up+Mix before CUDA graph capture")
                     plan = cute.compile(
-                        HcUpMixKernel(use_pdl=enable_pdl),
+                        HcUpMixKernel(
+                            use_pdl=enable_pdl,
+                            hidden_size=hidden_size,
+                            num_ab_stage=num_ab_stage,
+                        ),
                         *operands,
                         capacity,
                         CUstream(stream),
-                        options="--gpu-arch=sm_107a --opt-level 2"
+                        options=f"--gpu-arch={gpu_arch} --opt-level 2",
                     )
                     _PLANS[key] = plan
             plan(*operands, CUstream(stream))

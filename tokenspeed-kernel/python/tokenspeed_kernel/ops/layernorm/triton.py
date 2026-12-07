@@ -604,10 +604,13 @@ def gated_residual_combine_norm(
     groups_first = (
         4096 <= rows <= 65535
         and groups == 4
-        and group_size == 2560
+        and group_size in (2048, 2560)
         and residual.dtype in (torch.bfloat16, torch.float16)
         and (
-            (platform.is_nvidia and platform.arch_version == ArchVersion(10, 7))
+            (
+                platform.is_nvidia
+                and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 9)
+            )
             or (platform.is_amd and platform.arch_version == ArchVersion(9, 5))
         )
     )
