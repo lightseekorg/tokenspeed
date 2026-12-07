@@ -19,6 +19,7 @@ prefill projection above 256 tokens.
 - If you plan to serve multimodal requests, `ffmpeg`. To check for it, run
   `ffmpeg -version`, which prints the installed version.
 
+<a id="optional-install-ffmpeg-for-multimodal-requests"></a>
 <a id="install-ffmpeg-for-multimodal-requests"></a>
 <a id="serve-on-nvidia"></a>
 <a id="serve-on-amd-mi350x-or-mi355x"></a>

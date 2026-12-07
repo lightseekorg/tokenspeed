@@ -482,7 +482,7 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        platforms: ["gb200", "gb300"],
+        platforms: ["gb300"],
         topology: "8 GPUs",
         weights: "Base checkpoint",
         bin: "tokenspeed serve",

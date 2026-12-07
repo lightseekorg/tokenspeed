@@ -149,9 +149,12 @@ function selectRecipe(id: string) {
   state.variant = variantsOn(next, state.platform)[0].id;
 }
 
+// Unavailable hardware stays focusable so its state is announced; ignore it.
 function selectPlatform(id: Platform) {
+  const available = variantsOn(recipe.value, id);
+  if (!available.length) return;
   state.platform = id;
-  state.variant = variantsOn(recipe.value, id)[0].id;
+  state.variant = available[0].id;
 }
 
 function selectVariant(id: string) {
@@ -259,7 +262,7 @@ watch(
             :key="p.id"
             type="button"
             class="rb-choice rb-stacked"
-            :disabled="variantsOn(recipe, p.id).length === 0"
+            :aria-disabled="variantsOn(recipe, p.id).length === 0"
             :aria-pressed="p.id === state.platform"
             @click="selectPlatform(p.id)"
           >
@@ -425,7 +428,7 @@ watch(
   cursor: pointer;
 }
 
-.rb-choice:hover:not(:disabled) {
+.rb-choice:hover:not([aria-disabled="true"]) {
   background: var(--ts-surface-hover);
 }
 
@@ -435,7 +438,7 @@ watch(
   outline-offset: 2px;
 }
 
-.rb-choice:disabled {
+.rb-choice[aria-disabled="true"] {
   border-style: dashed;
   background: transparent;
   color: var(--ts-secondary);

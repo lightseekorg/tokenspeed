@@ -18,8 +18,7 @@ Prepare the model, hardware, and dependencies before starting the server:
 - **Model and frontend**: Use `moonshotai/Kimi-K3`. The SMG packages pinned by
   TokenSpeed resolve this checkpoint directly. You no longer need a flattened
   local checkpoint and a separately staged remote-code cache.
-- **NVIDIA hardware**: Eight Blackwell GPUs. The recommended configuration
-  uses 8x B300.
+- **NVIDIA hardware**: The recommended NVIDIA configuration uses 8x B300 GPUs.
 - **AMD hardware**: One node with eight MI350X/MI355X (gfx950) GPUs.
 
 On NVIDIA, the KDA layers use flash-linear-attention kernels. The builder
