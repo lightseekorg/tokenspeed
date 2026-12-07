@@ -951,10 +951,36 @@ def _gqa_prologue_fp4_parallel_kernel(
         )
 
 
-def _block_tokens(num_tokens: int, block: int) -> int:
-    """Tokens per program: at least four; 512 elements at decode sizes, 2048 past 256 tokens."""
+# Largest batch whose tiles gfx950 launches as one-wave programs (measured
+# at 1 to 256 tokens: the decode and verify batches).
+_ONE_WAVE_MAX_TOKENS = 256
+
+
+def _program_tile(num_tokens: int, block: int, norm_in_tile: bool) -> tuple[int, int]:
+    """Tokens and waves per program.
+
+    A tile holds at least four tokens, 512 elements at decode sizes and 2048
+    past 256 tokens, over four waves. On gfx950, a batch of up to
+    ``_ONE_WAVE_MAX_TOKENS`` tokens whose norm reduces inside the tile
+    (``norm_in_tile``: a norm not rounded before RoPE) launches each of the
+    tile's waves as its own program. A wave keeps the rows it had in the
+    tile, so every row reduces and rounds as before (the same bytes), and
+    the tile's steps no longer exchange rows between waves through LDS behind
+    workgroup barriers: 0.2 to 3.2 us of a 2.8 to 6.5 us launch at 16 to 256
+    tokens of 18 heads, most of it with multimodal positions. Other launches
+    keep the four-wave tile: a norm rounded before RoPE sums each row over
+    the tile's waves in ``qk_rmsnorm``'s order (``_row_inv_rms``), and
+    without a norm one-wave programs measured no faster.
+    """
     elements = 512 if num_tokens <= 64 else 1024 if num_tokens <= 256 else 2048
-    return max(4, elements // block)
+    block_t = max(4, elements // block)
+    if (
+        norm_in_tile
+        and num_tokens <= _ONE_WAVE_MAX_TOKENS
+        and current_platform().is_cdna4
+    ):
+        return block_t // 4, 1
+    return block_t, 4
 
 
 @register_kernel(
@@ -1033,7 +1059,12 @@ def triton_gqa_prologue(
         mrope = None if rotary is None else rotary.mrope
         mrope_rows = positions.ndim == 2
         s0, s1, s2 = mrope.section if mrope_rows else (0, 0, 0)
-        block_t = _block_tokens(num_tokens, triton.next_power_of_2(head_dim))
+        round_before_rope = norm is not None and (norm.round_before_rope or fp4)
+        block_t, num_warps = _program_tile(
+            num_tokens,
+            triton.next_power_of_2(head_dim),
+            norm is not None and not round_before_rope,
+        )
         scales = cache.scales if cache_format is KVCacheFormat.FP8_PER_TENSOR else None
         k_scale = cache.scales.k if fp4 and cache.scales is not None else None
         v_scale = cache.scales.v if fp4 and cache.scales is not None else None
@@ -1104,7 +1135,7 @@ def triton_gqa_prologue(
             0.0 if norm is None else norm.weight_offset,
             0.0 if norm is None else norm.eps,
             HAS_NORM=norm is not None,
-            ROUND_BEFORE_ROPE=norm is not None and (norm.round_before_rope or fp4),
+            ROUND_BEFORE_ROPE=round_before_rope,
             IS_NEOX=rotary is not None and rotary.style is RopeStyle.NEOX,
             MROPE_ROWS=mrope_rows,
             INTERLEAVED=mrope_rows and mrope.interleaved,
@@ -1119,7 +1150,7 @@ def triton_gqa_prologue(
             BLOCK=triton.next_power_of_2(head_dim),
             HALF_BLOCK=max(triton.next_power_of_2(half_rotary), 1),
             ENABLE_PDL=enable_pdl,
-            num_warps=4,
+            num_warps=num_warps,
             **launch_options,
         )
     return GQAPrologueOutput(
@@ -1278,11 +1309,21 @@ def triton_relative_gqa_prologue(
 
 
 def _gqa_warmup_variants(args):
-    """BLOCK_T warmup buckets mirroring _block_tokens' element sizes, for both RETURN_K values."""
-    block_tokens = tuple(
-        sorted({max(4, elements // args["BLOCK"]) for elements in (512, 1024, 2048)})
+    """Every program tile of _program_tile's token buckets, for both RETURN_K values."""
+    tiles = sorted(
+        {
+            _program_tile(
+                tokens,
+                args["BLOCK"],
+                args["HAS_NORM"] and not args["ROUND_BEFORE_ROPE"],
+            )
+            for tokens in (64, 256, 257)
+        }
     )
-    return ({"BLOCK_T": block_tokens, "RETURN_K": (False, True)},)
+    return tuple(
+        {"BLOCK_T": (block_t,), "num_warps": (num_warps,), "RETURN_K": (False, True)}
+        for block_t, num_warps in tiles
+    )
 
 
 register_triton_warmup(_gqa_prologue_kernel, variants=_gqa_warmup_variants)

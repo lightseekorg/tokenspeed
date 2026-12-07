@@ -2823,6 +2823,56 @@ def test_gqa_token_count_reuses_compiled_tiles(mrope, fp4, dim):
                 run(count, offset)
 
 
+@pytest.mark.parametrize("round_before_rope", [False, True])
+def test_gqa_warmup_prepares_every_program_tile(round_before_rope):
+    """One launch under kernel warmup prepares the program tile of every token
+    count, with and without returned K/V. A norm rounded before RoPE keeps
+    the four-wave tile at the batch sizes where gfx950 launches another
+    norm's tile as one-wave programs."""
+    from tokenspeed_kernel.ops.attention.prologue.triton import _gqa_prologue_kernel
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    hq, hkv, dim = 4, 2, 64
+    table = cos_sin_cache(64)
+    weights = head_norm(dim, 1.0, seed=205)
+    norm = HeadNorm(weights.q_weight, weights.k_weight, 1.0, 1e-6, round_before_rope)
+    k_cache, v_cache = gqa_cache(2048, hkv, dim, BF16)
+
+    def run(case):
+        count, return_kv = case
+        q, k, v = split(qkv(count, hq, hkv, dim, seed=206), hq, hkv, dim)
+        out = gqa_prologue(
+            q,
+            k,
+            v,
+            norm=norm,
+            rotary=Rotary(
+                table, torch.arange(count, device="cuda"), RopeStyle.NEOX, None
+            ),
+            cache=HeadKVCache(
+                k_cache, v_cache, None, torch.arange(count, device="cuda")
+            ),
+            query_dtype=q.dtype,
+            return_kv=return_kv,
+            solution="triton",
+            override=None,
+        )
+        assert bytes_equal(v_cache[:count].flatten(1), v)
+        if return_kv:
+            assert bytes_equal(k_cache[:count].flatten(1), out.k)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run((33, False))
+
+    sweep = [
+        (count, return_kv)
+        for count in (1, 7, 64, 65, 200, 256, 257, 640, 1024)
+        for return_kv in (False, True)
+    ]
+    assert_warmup_covers((_gqa_prologue_kernel,), warm, run, sweep)
+
+
 def test_mla_token_count_reuses_compiled_tiles():
     """The six token tile sizes cover new batch counts without new binaries."""
     from tokenspeed_kernel.ops.embedding.triton import _mla_rope_set_kv_buffer_kernel
