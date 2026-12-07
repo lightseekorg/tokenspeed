@@ -36,6 +36,7 @@
     "gfx950/qwen38_flash/qsa.json",
     "gfx950/qwen38_flash/gdn.json",
     "gfx950/qwen4/moe.json",
+    "gfx950/qwen4/gemm.json",
     "gfx950/qwen4/gemm_fp8.json",
     "gfx950/qwen4/qsa.json",
     "gfx950/qwen4/gdn.json",
