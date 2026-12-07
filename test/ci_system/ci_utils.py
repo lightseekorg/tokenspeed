@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import IO, List
+from typing import IO, List, Mapping
 
 from ci_system import cuda_coredump
 from ci_system.ci_register import CIRegistry
@@ -84,6 +84,24 @@ def write_github_step_summary(content: str):
     if summary_file:
         with open(summary_file, "a") as f:
             f.write(content)
+
+
+# The CPU thread pool size of each test file's process. By default PyTorch
+# starts an intra-op thread per host core, hundreds on GPU hosts, and runtime
+# tests run many small CPU tensor ops (synthetic checkpoints, weight loading,
+# fixtures) where waking that many threads costs far more than the work, while
+# several files run at once. A few threads keep CPU reference math parallel.
+TEST_FILE_CPU_THREADS = 8
+
+
+def file_process_env(runner_env: Mapping[str, str]) -> dict[str, str]:
+    """The environment of one test file's process.
+
+    It is ``runner_env`` with ``OMP_NUM_THREADS``, which PyTorch, OpenMP and
+    BLAS libraries read at startup to size their thread pools, set to
+    ``TEST_FILE_CPU_THREADS`` unless ``runner_env`` already sets it.
+    """
+    return {"OMP_NUM_THREADS": str(TEST_FILE_CPU_THREADS), **runner_env}
 
 
 @dataclass
@@ -181,7 +199,12 @@ def run_unittest_files(
             output = stack.enter_context(
                 tempfile.TemporaryFile(mode="w+", errors="ignore")
             )
-            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(
+                command,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                env=file_process_env(os.environ),
+            )
             stack.pop_all()
         return _Attempt(index, test, attempt, process, output, time.perf_counter())
 
