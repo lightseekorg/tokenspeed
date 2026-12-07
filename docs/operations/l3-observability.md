@@ -1,8 +1,8 @@
 # L3 cache tier observability
 
-With `--enable-metrics`, the `prometheus` reporter, and a
-`--kvstore-storage-backend`, every engine rank exports the Mooncake Store L3
-tier's metrics on the node's `/metrics` endpoint
+With `--enable-metrics`, the `prometheus` reporter, and a configured
+`--kvstore-storage-backend` option, every engine rank exports the Mooncake
+Store L3 tier's metrics on the node's `/metrics` endpoint
 ([Prometheus metrics](../configuration/observability.md#prometheus-metrics)). This
 page explains what the series mean and how to alert on them. The design is in
 [asynchronous L3](../design/async-l3-cache.md).
@@ -59,14 +59,13 @@ All three count from submission, not from entering the state. The gauges
 include retained jobs from older cache generations. The scheduler compares
 its pressure age with `operation_high_age_ms` and `operation_low_age_ms`.
 That age uses only unfinished jobs in the current generation, so an older
-running job can dominate a gauge without
-closing current-generation pressure admission. A running age
-well past `wait_timeout_ms` means a store call that has not returned: its
-request may already have fallen back to recomputation, but the job still holds
-its operation credit and, for a GET or PUT, its Host references. A high
-`completed` age can also come from a slow call that has just finished; it is
-not the time spent
-waiting for collection. Check completed-job counts, request progress, and
+running job can dominate a gauge without closing current-generation
+pressure admission. A running age well past `wait_timeout_ms` means a
+store call that has not returned: its request may already have fallen back
+to recomputation, but the job still holds its operation credit and, for a
+GET or PUT, its Host references. A high `completed` age can also come from
+a slow call that has just finished; it is not the time spent waiting for
+collection. Check completed-job counts, request progress, and
 event-loop health before attributing persistent old completions to a polling
 backlog.
 
