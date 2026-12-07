@@ -37,7 +37,10 @@ from ci_system.ci_register import (  # noqa: E402
     register_cuda_ci,
     ut_parse_one_file,
 )
-from ci_system.ci_utils import run_unittest_files  # noqa: E402
+from ci_system.ci_utils import (  # noqa: E402
+    TEST_FILE_CPU_THREADS,
+    run_unittest_files,
+)
 from ci_system.runtime_suite import (  # noqa: E402
     max_parallel_files,
     parse_suite_arguments,
@@ -268,6 +271,37 @@ def test_each_file_output_is_printed_as_one_block(tmp_path, caplog):
         (block,) = [b for b in blocks if test.filename in b]
         assert f"marker-s{i}" in block
         assert all(f"marker-s{j}" not in block for j in range(3) if j != i)
+
+
+def _thread_setting_file(tmp_path: Path) -> CIRegistry:
+    """A test file that writes its ``OMP_NUM_THREADS`` to ``threads.log``."""
+    path = tmp_path / "test_threads.py"
+    path.write_text(
+        "import os\n"
+        "def test_it():\n"
+        f"    with open({str(tmp_path / 'threads.log')!r}, 'w') as log:\n"
+        "        log.write(os.environ.get('OMP_NUM_THREADS', 'unset'))\n"
+    )
+    return CIRegistry(
+        backend=DeviceBackend.CUDA,
+        filename=str(path),
+        est_time=1,
+        suite="runtime-1gpu",
+    )
+
+
+def test_files_run_with_a_capped_cpu_thread_pool(tmp_path, monkeypatch):
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+
+    assert _run([_thread_setting_file(tmp_path)], max_parallel_files=1) == 0
+    assert (tmp_path / "threads.log").read_text() == str(TEST_FILE_CPU_THREADS)
+
+
+def test_the_runner_thread_setting_wins(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+
+    assert _run([_thread_setting_file(tmp_path)], max_parallel_files=1) == 0
+    assert (tmp_path / "threads.log").read_text() == "3"
 
 
 def _registration(tmp_path: Path, arguments: str) -> Path:

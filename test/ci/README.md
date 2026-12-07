@@ -94,6 +94,13 @@ that host packed tasks, whose CPUs and host memory carry them, and
 `runtime-2gpu` runs serially on AMD, where concurrent two-rank tests have hung
 in Iris initialization.
 
+Each file's process, and every process it starts, gets `OMP_NUM_THREADS` set to
+`TEST_FILE_CPU_THREADS` (`test/ci_system/ci_utils.py`) unless the runner's
+environment sets it. PyTorch otherwise starts an intra-op thread per host core,
+and the small CPU tensor ops that runtime tests build fixtures and checkpoints
+from spend most of their time waking those threads, more so when files run side
+by side on a busy host.
+
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
 normal path during prefill and low-latency path during decode, and the task
