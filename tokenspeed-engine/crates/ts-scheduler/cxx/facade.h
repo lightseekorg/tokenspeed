@@ -113,6 +113,7 @@ SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& s
                                                   rust::Slice<const std::int32_t> input_ids,
                                                   std::int32_t max_prefix_tokens);
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);
 CacheGroupPages cache_group_pages(const tokenspeed::Scheduler& scheduler, rust::Str group_id);
