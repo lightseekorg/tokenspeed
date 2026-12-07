@@ -256,6 +256,7 @@ pub(crate) fn pair_on_port_with_metrics(
         decode_allocation_policy,
         metrics,
         Duration::from_secs(60),
+        false,
     )
 }
 
@@ -278,11 +279,12 @@ pub(crate) fn pair_with_waiting_timeout(
         "early",
         None,
         waiting_timeout,
+        false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pair_configured(
+pub(crate) fn pair_configured(
     library: PathBuf,
     source: &[u8],
     destination: &[u8],
@@ -292,6 +294,7 @@ fn pair_configured(
     decode_allocation_policy: &str,
     metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
     waiting_timeout: Duration,
+    epd_admission: bool,
 ) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
@@ -323,6 +326,7 @@ fn pair_configured(
             "cache_layout": layout(None),
             "cache_fields_by_stage": [FIELDS],
             "decode_allocation_policy": decode_allocation_policy,
+            "epd_admission": epd_admission,
         }),
         bootstrap_timeout,
         failed_session_ttl: Duration::from_secs(30),
@@ -345,6 +349,7 @@ fn pair_configured(
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,
     })
@@ -372,13 +377,16 @@ impl Pair {
         self.decode_outbox.hand_over_remote_prefill().unwrap();
     }
 
-    /// The forward thread hands over a Prefill plan's remote decode of
-    /// `rid`.
-    pub(crate) fn send(&self, rid: &str, token: i32, candidates: Vec<i32>) -> Result<(), String> {
-        self.prefill_outbox
-            .stage_remote_decode(remote_decode(rid, token, candidates))
-            .unwrap();
-        self.prefill_outbox.hand_over_remote_decode()
+    /// The control thread publishes a Prefill plan's remote decode of `rid`.
+    pub(crate) fn send(
+        &mut self,
+        rid: &str,
+        token: i32,
+        candidates: Vec<i32>,
+    ) -> Result<(), String> {
+        self.prefill
+            .send_remote_decode(remote_decode(rid, token, candidates))
+            .map_err(|error| error.to_string())
     }
 }
 

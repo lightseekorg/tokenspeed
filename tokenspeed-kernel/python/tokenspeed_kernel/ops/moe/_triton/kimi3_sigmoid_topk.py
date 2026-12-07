@@ -223,9 +223,10 @@ def kimi3_sigmoid_bias_topk(
     return topk_weights, topk_ids
 
 
-# Rows of one sorted launch: the arrival masks keep one bit per row, eight
-# 32-bit words per expert.
-_SORTED_ROW_WORDS = 8
+# Rows of one sorted launch: the arrival masks keep one bit per row, up to
+# sixteen 32-bit words per expert. A launch packs each expert's words densely,
+# as many as its rows need.
+_SORTED_ROW_WORDS = 16
 _SORTED_MAX_ROWS = 32 * _SORTED_ROW_WORDS
 # Routes each sorting program places, one per thread.
 _SORTED_HELPER_ROUTES = 512
@@ -235,10 +236,12 @@ _SELF_SORT_MAX_ROWS = 32
 # The shared-expert down projection a sorted launch can carry. Each program
 # writes a block of output columns of every row, reducing K in 256-wide steps:
 # 32 columns spread the weight over more CUs through 32 rows, and 64 halve the
-# activation reads above that.
+# activation reads above that. Past 128 rows each program writes one 128-row
+# chunk of its columns instead, reducing K in 128-wide steps.
 _SHARED_DOWN_BLOCK_K = 256
 _SHARED_DOWN_NARROW_ROWS = 32
-_SHARED_DOWN_MAX_ROWS = 128
+_SHARED_DOWN_CHUNK_ROWS = 128
+_SHARED_DOWN_CHUNK_BLOCK_K = 128
 
 
 def _shared_down_block_n(rows: int) -> int:
@@ -276,13 +279,12 @@ def _kimi3_sorted_routes(
     helper,
     helpers,
     BLOCK_SHIFT: tl.constexpr,
-    ROW_WORDS: tl.constexpr,
     WORDS: tl.constexpr,
     HELPER_ROUTES: tl.constexpr,
 ):
     """Place sorting program ``helper``'s share of the block-aligned expert sort.
 
-    ``masks[e * ROW_WORDS + r // 32]`` has bit ``r % 32`` set when row ``r``
+    ``masks[e * WORDS + r // 32]`` has bit ``r % 32`` set when row ``r``
     routes to expert ``e``; rows end below ``32 * WORDS``. A row picks
     distinct experts, so the routes before ``(r, e)`` in expert ``e``'s run
     are its rows below ``r``: the sorted order is the flat top-k order,
@@ -304,7 +306,7 @@ def _kimi3_sorted_routes(
     expert = tl.arange(0, padded_experts)
     expert_valid = expert < num_experts
     word = tl.arange(0, WORDS)
-    word_offsets = expert[:, None] * ROW_WORDS + word[None, :]
+    word_offsets = expert[:, None] * WORDS + word[None, :]
     expert_masks = tl.load(masks + word_offsets, mask=expert_valid[:, None], other=0)
     word_counts = _popcount(expert_masks)
     count = tl.sum(word_counts, axis=1)
@@ -444,17 +446,19 @@ def _kimi3_shared_down_tile(
     out_stride,
     rows,
     tile,
+    first_row,
     K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """Write columns ``tile * BLOCK_N`` onward of ``hidden @ weight.T`` for every row.
+    """Write columns ``tile * BLOCK_N`` onward of ``hidden @ weight.T`` for
+    rows ``first_row`` onward.
 
     Reduces in FP32 and stores the output dtype; rows past ``rows`` pad the
     MFMA tile and are neither read nor written.
     """
-    row = tl.arange(0, BLOCK_M)
+    row = first_row + tl.arange(0, BLOCK_M)
     column = tile * BLOCK_N + tl.arange(0, BLOCK_N)
     k = tl.arange(0, BLOCK_K)
     row_valid = (row < rows)[:, None]
@@ -501,6 +505,7 @@ def _kimi3_sigmoid_bias_topk_sorted_kernel(
     WORDS: tl.constexpr,
     HELPER_ROUTES: tl.constexpr,
     SHARED_TILES: tl.constexpr,
+    SHARED_COLUMN_TILES: tl.constexpr,
     SHARED_K: tl.constexpr,
     SHARED_BLOCK_M: tl.constexpr,
     SHARED_BLOCK_N: tl.constexpr,
@@ -551,7 +556,7 @@ def _kimi3_sigmoid_bias_topk_sorted_kernel(
         if SELF_SORT:
             mask_words = masks + selected_ids
         else:
-            mask_words = masks + selected_ids * ROW_WORDS + pid // 32
+            mask_words = masks + selected_ids * WORDS + pid // 32
         tl.atomic_or(
             mask_words,
             tl.full([topk], 1, tl.int32) << (pid % 32),
@@ -608,7 +613,6 @@ def _kimi3_sigmoid_bias_topk_sorted_kernel(
                 helper,
                 helpers,
                 BLOCK_SHIFT,
-                ROW_WORDS,
                 WORDS,
                 HELPER_ROUTES,
             )
@@ -616,13 +620,15 @@ def _kimi3_sigmoid_bias_topk_sorted_kernel(
             if SHARED_TILES > 0:
                 # The shared-expert down projection shares no data with the
                 # routing; its programs run while the rows route and sort.
+                tile = pid - rows
                 _kimi3_shared_down_tile(
                     shared_hidden,
                     shared_weight,
                     shared_out,
                     shared_out_stride,
                     rows,
-                    pid - rows,
+                    tile % SHARED_COLUMN_TILES,
+                    tile // SHARED_COLUMN_TILES * SHARED_BLOCK_M,
                     SHARED_K,
                     SHARED_BLOCK_M,
                     SHARED_BLOCK_N,
@@ -637,7 +643,7 @@ def kimi3_sorted_routing_supported(num_experts: int, top_k: int) -> bool:
 
 def kimi3_sorted_routing_accepts(router_logits: torch.Tensor) -> bool:
     """Whether ``kimi3_sigmoid_bias_topk_sorted`` takes these logits: contiguous
-    GPU FP32 ``[rows, 896]`` with ``1 <= rows <= 256``."""
+    GPU FP32 ``[rows, 896]`` with ``1 <= rows <= 512``."""
     return (
         router_logits.dim() == 2
         and router_logits.shape[1] == 896
@@ -665,7 +671,7 @@ def kimi3_sorted_routing_fuses_shared_down(
     """Whether ``kimi3_sigmoid_bias_topk_sorted`` can carry this down projection.
 
     ``hidden_states`` and ``weight`` must be contiguous BF16 ``[rows, K]`` and
-    ``[N, K]`` on one device, with at most 128 rows, ``K`` a multiple of 256
+    ``[N, K]`` on one device, with at most 512 rows, ``K`` a multiple of 256
     and ``N`` of 64 (of 32 through 32 rows). ``out``, when given, must be
     BF16 ``[rows, N]`` with unit inner stride and non-overlapping rows.
     """
@@ -683,7 +689,7 @@ def kimi3_sorted_routing_fuses_shared_down(
     rows, width = hidden_states.shape
     output_width = weight.shape[0]
     if (
-        not 0 < rows <= _SHARED_DOWN_MAX_ROWS
+        not 0 < rows <= _SORTED_MAX_ROWS
         or weight.shape[1] != width
         or width % _SHARED_DOWN_BLOCK_K
         or output_width % _shared_down_block_n(rows)
@@ -723,7 +729,7 @@ def kimi3_sigmoid_bias_topk_sorted(
 
     Args:
         router_logits: Contiguous FP32 logits shaped ``[rows, 896]``, with
-            ``1 <= rows <= 256``.
+            ``1 <= rows <= 512``.
         correction_bias: Contiguous FP32 selection bias shaped ``[896]``.
         routed_scaling_factor: Scale applied to selected route weights.
         normalize_topk_weights: Normalize selected sigmoid scores when true.
@@ -785,6 +791,8 @@ def kimi3_sigmoid_bias_topk_sorted(
     helpers = 0 if self_sort else triton.cdiv(routes, _SORTED_HELPER_ROUTES)
     shared_block_m = 16
     shared_block_n = 32
+    shared_block_k = _SHARED_DOWN_BLOCK_K
+    shared_column_tiles = 1
     if shared_down is None:
         shared_hidden = shared_weight = shared_out = router_logits
         shared_tiles = shared_width = shared_out_stride = 0
@@ -805,10 +813,15 @@ def kimi3_sigmoid_bias_topk_sorted(
             shared_out = shared_hidden.new_empty((rows, shared_weight.shape[0]))
         shared_width = shared_hidden.shape[1]
         shared_block_n = _shared_down_block_n(rows)
-        shared_tiles = shared_weight.shape[0] // shared_block_n
+        shared_column_tiles = shared_weight.shape[0] // shared_block_n
         shared_out_stride = shared_out.stride(0)
-        # MFMA row tiles: one binary each through 16, 32, 64 and 128 rows.
-        shared_block_m = max(16, triton.next_power_of_2(rows))
+        if rows <= _SHARED_DOWN_CHUNK_ROWS:
+            # MFMA row tiles: one binary each through 16, 32, 64 and 128 rows.
+            shared_block_m = max(16, triton.next_power_of_2(rows))
+        else:
+            shared_block_m = _SHARED_DOWN_CHUNK_ROWS
+            shared_block_k = _SHARED_DOWN_CHUNK_BLOCK_K
+        shared_tiles = shared_column_tiles * triton.cdiv(rows, shared_block_m)
     _kimi3_sigmoid_bias_topk_sorted_kernel[(rows + shared_tiles + helpers,)](
         router_logits,
         correction_bias,
@@ -830,14 +843,15 @@ def kimi3_sigmoid_bias_topk_sorted(
         BLOCK_SHIFT=block_size.bit_length() - 1,
         ROW_WORDS=_SORTED_ROW_WORDS,
         # Mask words the rows use, in power-of-two buckets: one binary each
-        # through 32 (self-sorting), 64, 128 and 256 rows.
+        # through 32 (self-sorting), 64, 128, 256 and 512 rows.
         WORDS=triton.next_power_of_2(triton.cdiv(rows, 32)),
         HELPER_ROUTES=_SORTED_HELPER_ROUTES,
         SHARED_TILES=shared_tiles,
+        SHARED_COLUMN_TILES=shared_column_tiles,
         SHARED_K=shared_width,
         SHARED_BLOCK_M=shared_block_m,
         SHARED_BLOCK_N=shared_block_n,
-        SHARED_BLOCK_K=_SHARED_DOWN_BLOCK_K,
+        SHARED_BLOCK_K=shared_block_k,
         SELF_SORT=self_sort,
         num_warps=8,
         num_stages=1,

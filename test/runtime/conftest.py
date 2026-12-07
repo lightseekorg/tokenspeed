@@ -108,6 +108,7 @@ def kimi_recipe(
             index_head_dim=128,
             index_n_heads=32,
             index_k_format=dsa_index_k_format,
+            indexer_logits_dtype=torch.float32,
         )
     attn_config = AttnConfig(
         device="cpu",
@@ -135,6 +136,14 @@ def kimi_recipe(
             attn_config,
             kv_cache_dtype=torch.bfloat16,
             components=(mla, linear_attn),
+        )
+    elif draft_attn == "mla_block":
+        # A DFlash2 MLA block draft: the target's latent geometry, no KDA.
+        draft_attn_config = dataclasses.replace(
+            attn_config,
+            is_draft=True,
+            draft_block_decode=True,
+            components=(mla,),
         )
     elif draft_attn == "mha":
         gqa = MHAConfig(

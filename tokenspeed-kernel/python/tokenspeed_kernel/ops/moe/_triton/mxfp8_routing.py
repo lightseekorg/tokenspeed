@@ -1,0 +1,386 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""MXFP8 quantize of routed activations that also fills a trtllm-gen routing slot."""
+
+from __future__ import annotations
+
+import torch
+from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.moe._triton.block_scaled import _trigger_after_stores
+from tokenspeed_kernel.platform import current_platform
+
+# Routes one launch plans; every plan program reads all of them, at int32 offsets.
+MAX_ROUTES = 8192
+_BLOCK_ROWS = 8
+# Quantized columns per program, whole 32-element scale groups.
+_BLOCK_COLS = 512
+# Experts whose counts, padding rows and CTA maps each plan program writes.
+_EXPERTS_PER_PROGRAM = 16
+
+
+@triton.jit
+def _mxfp8_quantize_block(
+    x,
+    x_stride,
+    x_fp8,
+    x_scale,
+    rows,
+    block,
+    HIDDEN: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    """Quantize the rows and columns of ``block`` with flashinfer's MXFP8 rounding.
+
+    Per 32-element group: ``e8m0 = clamp(ceil(log2(amax / 448)), -127, 127)
+    + 127`` and ``fp8 = rn(x * 2^-exp)``; an all-zero group takes -127.
+    """
+    column_blocks: tl.constexpr = (HIDDEN + BLOCK_COLS - 1) // BLOCK_COLS
+    groups: tl.constexpr = HIDDEN // 32
+    first_row = (block // column_blocks).to(tl.int64) * BLOCK_ROWS
+    row = tl.arange(0, BLOCK_ROWS)
+    column = (block % column_blocks) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+    row_valid = (first_row + row < rows)[:, None]
+    mask = row_valid & (column < HIDDEN)[None, :]
+    values = tl.load(
+        x + first_row * x_stride + row[:, None] * x_stride + column[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    grouped = tl.reshape(values, (BLOCK_ROWS, BLOCK_COLS // 32, 32))
+    amax = tl.max(tl.abs(grouped), axis=2)
+    exponent = tl.clamp(tl.ceil(tl.log2(amax / 448.0)), -127.0, 127.0)
+    exponent = tl.where(amax > 0, exponent, -127.0)
+    scaled = tl.reshape(
+        grouped * tl.exp2(-exponent)[:, :, None], (BLOCK_ROWS, BLOCK_COLS)
+    )
+    tl.store(
+        x_fp8 + first_row * HIDDEN + row[:, None] * HIDDEN + column[None, :],
+        scaled.to(tl.float8e4nv),
+        mask=mask,
+    )
+    group = (block % column_blocks) * (BLOCK_COLS // 32) + tl.arange(
+        0, BLOCK_COLS // 32
+    )
+    tl.store(
+        x_scale + first_row * groups + row[:, None] * groups + group[None, :],
+        (exponent + 127.0).to(tl.uint8),
+        mask=row_valid & (group < groups)[None, :],
+    )
+
+
+@triton.jit
+def _route_plan_block(
+    topk_ids,
+    rows,
+    block,
+    total_padded,
+    expanded_to_permuted,
+    permuted_to_token,
+    tokens_per_expert,
+    cta_to_expert,
+    cta_row_limit,
+    live_ctas,
+    TOP_K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    LOCAL_OFFSET: tl.constexpr,
+    NUM_LOCAL: tl.constexpr,
+    BLOCK_LOCAL: tl.constexpr,
+    TILE: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_ROUTES: tl.constexpr,
+    OWN_ROUTES: tl.constexpr,
+    EXPERTS_PER_PROGRAM: tl.constexpr,
+    MAX_EXPERT_CTAS: tl.constexpr,
+):
+    """Write plan program ``block``'s share of the trtllm-gen routing slot.
+
+    Every program counts all routes per local expert, so each derives the
+    tile-padded expert offsets without waiting for another. Program ``block``
+    places the routes of its ``BLOCK_TOKENS`` tokens, each after the earlier
+    routes of its expert, and writes the counts, padding rows and CTA maps of
+    its ``EXPERTS_PER_PROGRAM`` experts.
+    """
+    routes = rows * TOP_K
+    route = tl.arange(0, BLOCK_ROUTES)
+    expert = tl.load(topk_ids + route, mask=route < routes, other=-1) - LOCAL_OFFSET
+    local = (route < routes) & (expert >= 0) & (expert < NUM_LOCAL)
+    first_route = block * (BLOCK_TOKENS * TOP_K)
+    # One histogram counts the routes before this program's tokens and those after.
+    halves = tl.reshape(
+        tl.histogram(
+            expert + tl.where(route < first_route, 0, BLOCK_LOCAL),
+            2 * BLOCK_LOCAL,
+            mask=local,
+        ),
+        [2, BLOCK_LOCAL],
+    )
+    earlier = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, halves, 0), axis=0)
+    count = tl.sum(halves, axis=0)
+    ctas = (count + TILE - 1) // TILE
+    first_cta = tl.cumsum(ctas, 0) - ctas
+
+    own = first_route + tl.arange(0, OWN_ROUTES)
+    own_valid = (own < routes) & (own < first_route + BLOCK_TOKENS * TOP_K)
+    own_expert = tl.load(topk_ids + own, mask=own_valid, other=-1) - LOCAL_OFFSET
+    own_local = own_valid & (own_expert >= 0) & (own_expert < NUM_LOCAL)
+    token = own // TOP_K
+    # Route order, not token order: a row can repeat an expert (an all-NaN row's argmax passes do).
+    same_before = (
+        (own_expert[:, None] == own_expert[None, :])
+        & own_local[None, :]
+        & (own[None, :] < own[:, None])
+    )
+    permuted = tl.gather(
+        first_cta * TILE + earlier, tl.where(own_local, own_expert, 0), 0
+    ) + tl.sum(same_before.to(tl.int32), axis=1)
+    tl.store(
+        expanded_to_permuted + own, tl.where(own_local, permuted, -1), mask=own_valid
+    )
+    tl.store(permuted_to_token + permuted, token, mask=own_local)
+
+    global_expert = block * EXPERTS_PER_PROGRAM + tl.arange(0, EXPERTS_PER_PROGRAM)
+    local_expert = global_expert - LOCAL_OFFSET
+    is_local = (local_expert >= 0) & (local_expert < NUM_LOCAL)
+    index = tl.where(is_local, local_expert, 0)
+    expert_count = tl.where(is_local, tl.gather(count, index, 0), 0)
+    tl.store(
+        tokens_per_expert + global_expert,
+        expert_count,
+        mask=global_expert < NUM_EXPERTS,
+    )
+    expert_ctas = (expert_count + TILE - 1) // TILE
+    expert_first_cta = tl.gather(first_cta, index, 0)
+    # The padding rows of each live tile read -1, as flashinfer's routing writes them.
+    pad = tl.arange(0, TILE)
+    tl.store(
+        permuted_to_token
+        + (expert_first_cta * TILE + expert_count)[:, None]
+        + pad[None, :],
+        tl.full([EXPERTS_PER_PROGRAM, TILE], -1, tl.int32),
+        mask=is_local[:, None]
+        & (pad[None, :] < (expert_ctas * TILE - expert_count)[:, None]),
+    )
+    # One chunk unless a row repeats an expert, which can give it more routes than rows.
+    for chunk in range(0, tl.max(expert_ctas, axis=0), MAX_EXPERT_CTAS):
+        cta = expert_first_cta[:, None] + chunk + tl.arange(0, MAX_EXPERT_CTAS)[None, :]
+        live = is_local[:, None] & (cta < (expert_first_cta + expert_ctas)[:, None])
+        tl.store(
+            cta_to_expert + cta,
+            tl.broadcast_to(
+                local_expert[:, None], [EXPERTS_PER_PROGRAM, MAX_EXPERT_CTAS]
+            ),
+            mask=live,
+        )
+        tl.store(
+            cta_row_limit + cta,
+            tl.minimum(
+                (cta + 1) * TILE, (expert_first_cta * TILE + expert_count)[:, None]
+            ),
+            mask=live,
+        )
+    if block == 0:
+        total_ctas = tl.sum(ctas, axis=0)
+        tl.store(total_padded, total_ctas * TILE)
+        tl.store(live_ctas, total_ctas)
+        # The expert GEMMs read one entry past the padded routes.
+        tl.store(permuted_to_token + total_ctas * TILE, -1)
+
+
+@triton.jit(do_not_specialize=["x_stride", "rows", "quant_programs"])
+def _mxfp8_quantize_routing_kernel(
+    x,
+    x_stride,
+    x_fp8,
+    x_scale,
+    topk_ids,
+    rows,
+    quant_programs,
+    total_padded,
+    expanded_to_permuted,
+    permuted_to_token,
+    tokens_per_expert,
+    cta_to_expert,
+    cta_row_limit,
+    live_ctas,
+    HIDDEN: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    LOCAL_OFFSET: tl.constexpr,
+    NUM_LOCAL: tl.constexpr,
+    BLOCK_LOCAL: tl.constexpr,
+    TILE: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_ROUTES: tl.constexpr,
+    OWN_ROUTES: tl.constexpr,
+    EXPERTS_PER_PROGRAM: tl.constexpr,
+    MAX_EXPERT_CTAS: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0)
+    if pid < quant_programs:
+        _mxfp8_quantize_block(
+            x, x_stride, x_fp8, x_scale, rows, pid, HIDDEN, BLOCK_ROWS, BLOCK_COLS
+        )
+    else:
+        _route_plan_block(
+            topk_ids,
+            rows,
+            pid - quant_programs,
+            total_padded,
+            expanded_to_permuted,
+            permuted_to_token,
+            tokens_per_expert,
+            cta_to_expert,
+            cta_row_limit,
+            live_ctas,
+            TOP_K,
+            NUM_EXPERTS,
+            LOCAL_OFFSET,
+            NUM_LOCAL,
+            BLOCK_LOCAL,
+            TILE,
+            BLOCK_TOKENS,
+            BLOCK_ROUTES,
+            OWN_ROUTES,
+            EXPERTS_PER_PROGRAM,
+            MAX_EXPERT_CTAS,
+        )
+    if ENABLE_PDL:
+        # Every program, quantize or plan, reaches here after its stores; none returns early.
+        _trigger_after_stores()
+
+
+def triton_mxfp8_quantize_routing(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    num_experts: int,
+    local_expert_offset: int,
+    num_local_experts: int,
+    routing: object,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``x`` to MXFP8 and fill one trtllm-gen routing slot, in one launch.
+
+    The quantization is flashinfer ``mxfp8_quantize``'s with linear scales;
+    the slot holds what flashinfer's routing of the same precomputed routes
+    writes, except that routes within an expert keep token order.
+
+    Args:
+        x: BF16 or FP16 activations ``[rows, hidden]`` with unit inner stride
+            and ``hidden`` a multiple of 32.
+        topk_ids: Contiguous INT32 global expert ids ``[rows, top_k]``, with
+            ``rows * top_k`` at most ``MAX_ROUTES``; ids off this rank's
+            experts are not routed here.
+        num_experts: Global expert count.
+        local_expert_offset: First expert this rank serves.
+        num_local_experts: Number of experts this rank serves.
+        routing: A flashinfer routing metadata slot sized for these routes and
+            its ``tile_n``, written in place: ``total_num_padded_tokens``,
+            ``expanded_idx_to_permuted_idx``, ``permuted_idx_to_token_idx``,
+            ``num_tokens_per_expert``, ``cta_idx_xy_to_batch_idx``,
+            ``cta_idx_xy_to_mn_limit`` and ``num_non_exiting_ctas``.
+        enable_pdl: Launch with programmatic dependent launch (NVIDIA only):
+            the launch waits for its predecessor first and releases the expert
+            GEMM only once every program's stores are visible, since the GEMM
+            reads the tile metadata before its own wait.
+
+    Returns:
+        ``(x_fp8, x_scale)``: FP8 E4M3 ``[rows, hidden]`` and E8M0 scale bytes
+        ``[rows, hidden // 32]``.
+    """
+    rows, hidden = x.shape
+    top_k = topk_ids.shape[1]
+    if (
+        x.dtype not in (torch.bfloat16, torch.float16)
+        or x.stride(1) != 1
+        or hidden % 32
+        or topk_ids.shape[0] != rows
+        or topk_ids.dtype != torch.int32
+        or not topk_ids.is_contiguous()
+        or not 0 < rows * top_k <= MAX_ROUTES
+    ):
+        raise ValueError(
+            f"MXFP8 routing takes [rows, 32k] BF16/FP16 activations and contiguous "
+            f"INT32 ids [rows, top_k] with at most {MAX_ROUTES} routes"
+        )
+    if (
+        num_local_experts <= 0
+        or local_expert_offset < 0
+        or local_expert_offset + num_local_experts > num_experts
+        or routing.num_tokens_per_expert.numel() != num_experts
+        or routing.expanded_idx_to_permuted_idx.numel() < rows * top_k
+    ):
+        raise ValueError("the routing slot must hold these routes and every expert")
+    tile = routing.tile_n
+    x_fp8 = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
+    x_scale = torch.empty((rows, hidden // 32), dtype=torch.uint8, device=x.device)
+    # Route counts in power-of-two buckets; past 256 rows larger token blocks win.
+    block_routes = triton.next_power_of_2(rows * top_k)
+    block_tokens = 2 if rows <= 256 else 4
+    quant_programs = triton.cdiv(rows, _BLOCK_ROWS) * triton.cdiv(hidden, _BLOCK_COLS)
+    plan_programs = max(
+        triton.cdiv(rows, block_tokens), triton.cdiv(num_experts, _EXPERTS_PER_PROGRAM)
+    )
+    use_pdl = enable_pdl and current_platform().is_nvidia
+    _mxfp8_quantize_routing_kernel[(quant_programs + plan_programs,)](
+        x,
+        x.stride(0),
+        x_fp8,
+        x_scale,
+        topk_ids,
+        rows,
+        quant_programs,
+        routing.total_num_padded_tokens,
+        routing.expanded_idx_to_permuted_idx,
+        routing.permuted_idx_to_token_idx,
+        routing.num_tokens_per_expert,
+        routing.cta_idx_xy_to_batch_idx,
+        routing.cta_idx_xy_to_mn_limit,
+        routing.num_non_exiting_ctas,
+        HIDDEN=hidden,
+        BLOCK_ROWS=_BLOCK_ROWS,
+        BLOCK_COLS=_BLOCK_COLS,
+        TOP_K=top_k,
+        NUM_EXPERTS=num_experts,
+        LOCAL_OFFSET=local_expert_offset,
+        NUM_LOCAL=num_local_experts,
+        BLOCK_LOCAL=triton.next_power_of_2(num_local_experts),
+        TILE=tile,
+        BLOCK_TOKENS=block_tokens,
+        BLOCK_ROUTES=block_routes,
+        OWN_ROUTES=triton.next_power_of_2(block_tokens * top_k),
+        EXPERTS_PER_PROGRAM=_EXPERTS_PER_PROGRAM,
+        # CTAs per expert at one route per row; the kernel loops for experts a row repeats.
+        MAX_EXPERT_CTAS=triton.next_power_of_2(
+            triton.cdiv(block_routes // top_k, tile)
+        ),
+        ENABLE_PDL=use_pdl,
+        num_warps=8,
+        num_stages=1,
+        **({"launch_pdl": True} if use_pdl else {}),
+    )
+    return x_fp8, x_scale

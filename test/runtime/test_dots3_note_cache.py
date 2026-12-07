@@ -76,6 +76,7 @@ def _recipe(*, draft_layers: int, pd: bool):
         index_head_dim=128,
         index_n_heads=64,
         index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
         swa=swa,
     )
     config = AttnConfig(

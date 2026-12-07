@@ -35,7 +35,7 @@ use std::{
 use ts_metrics::{
     DiskExecutorStats, DiskMetrics, DiskSchedulerStats, EngineLabels, EngineMetrics, Exporter,
     KvTransferMetrics, L3ExecutorSnapshot, L3Labels, L3Metrics, L3OperationSnapshot,
-    L3SchedulerStats, MetricEvent, MetricsConfig,
+    L3SchedulerStats, MetricEvent, MetricsConfig, PdPhase,
 };
 
 fn fixtures() -> PathBuf {
@@ -209,6 +209,84 @@ fn decode_ready_wait_exports_duration_and_the_100ms_bucket() {
         ),
         2.0
     );
+}
+
+#[test]
+fn pd_phases_export_individual_counts_seconds_and_zero_buckets() {
+    let directory = scratch_dir("pd-phases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".into(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    let phases = [
+        (
+            PdPhase::BootstrapWait,
+            "tokenspeed:pd_bootstrap_wait_seconds",
+            0.2,
+        ),
+        (
+            PdPhase::PrefillScheduleWait,
+            "tokenspeed:pd_prefill_schedule_wait_seconds",
+            0.4,
+        ),
+        (
+            PdPhase::PrefillDispatchWait,
+            "tokenspeed:pd_prefill_dispatch_wait_seconds",
+            0.6,
+        ),
+        (PdPhase::Prefill, "tokenspeed:pd_prefill_time_seconds", 0.8),
+        (
+            PdPhase::PrefillKvTransferTail,
+            "tokenspeed:pd_prefill_kv_transfer_tail_seconds",
+            1.0,
+        ),
+        (
+            PdPhase::DecodeKvReserveWait,
+            "tokenspeed:pd_decode_kv_reserve_wait_seconds",
+            1.2,
+        ),
+        (
+            PdPhase::DecodeKvArrivalWait,
+            "tokenspeed:pd_decode_kv_arrival_wait_seconds",
+            1.4,
+        ),
+    ];
+    // Distinct phase totals expose any permutation of the metric collectors.
+    for (phase, _, duration) in phases {
+        for seconds in [0.0, 0.025, duration] {
+            engine.observe_pd_phase(phase, seconds);
+        }
+    }
+    let text = render(&directory).expect("PD metrics tests require prometheus_client");
+    for (_, name, duration) in phases {
+        let value = |suffix: &str, label: Option<&str>| -> f64 {
+            text.lines()
+                .find(|line| {
+                    line.starts_with(&format!("{name}{suffix}{{"))
+                        && label.is_none_or(|label| line.contains(label))
+                })
+                .unwrap_or_else(|| panic!("missing {name}{suffix} in {text}"))
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(value("_count", None), 3.0);
+        assert!((value("_sum", None) - (0.025 + duration)).abs() < 1e-12);
+        assert_eq!(value("_bucket", Some("le=\"0.0\"")), 1.0);
+        assert_eq!(value("_bucket", Some("le=\"0.025\"")), 2.0);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -700,7 +778,7 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     );
     engine.peer.increment("landed_tokens", 8);
     engine.peer.holder_event("read_released");
-    engine.peer.decision("adaptive_recompute");
+    engine.peer.decision("lookup_miss");
     let completed = engine.peer.queue_read("a".into(), 0, 64);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
@@ -732,7 +810,7 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
         ),
         (
             "tokenspeed:peer_decisions_total{",
-            r#"reason="adaptive_recompute""#,
+            r#"reason="lookup_miss""#,
         ),
     ] {
         assert!(text.lines().any(|line| line.starts_with(metric)
@@ -979,5 +1057,167 @@ fn physical_release_samples_distinguish_slots_parents_groups_and_tiers() {
         assert!(text.contains(&format!("tokenspeed:cache_releases_total{{app_key=\"\",dp_rank=\"0\",group=\"{group}\",model_name=\"m\",tier=\"{tier}\",unit=\"{unit}\"}} {count}.0")), "{text}");
     }
     assert!(!text.contains("group=\"1\",model_name=\"m\",tier=\"device\",unit=\"parents\""));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn classified_samples_keep_video_separate_from_images_and_text() {
+    use ts_metrics::{RequestMedia, RequestMetricKind};
+    let directory = scratch_dir("request-media");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for (media, value) in [
+        (RequestMedia::Text, 1.0),
+        (RequestMedia::Multimodal, 2.0),
+        (RequestMedia::Video, 3.0),
+    ] {
+        for kind in [
+            RequestMetricKind::Ttft,
+            RequestMetricKind::Tpot,
+            RequestMetricKind::PromptTokens,
+        ] {
+            engine.observe_classified_request(kind, value, media);
+        }
+    }
+    let text = render(&directory).expect("prometheus_client is required for this test");
+    for (label, value) in [("text", 1), ("multimodal", 2), ("video", 3)] {
+        for metric in ["ttft_seconds", "tpot_seconds", "prompt_tokens"] {
+            assert!(text.contains(&format!("tokenspeed:classified_{metric}_sum{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} {value}.0")), "{text}");
+            assert!(text.contains(&format!("tokenspeed:classified_{metric}_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} 1.0")), "{text}");
+        }
+    }
+    for value in [0.003, 0.009] {
+        engine.observe_classified_request(RequestMetricKind::Tpot, value, RequestMedia::Text);
+    }
+    let text = render(&directory).unwrap();
+    for (bound, count) in [("0.002", 0), ("0.005", 1), ("0.01", 2)] {
+        assert!(text.contains(&format!(
+            "tokenspeed:classified_tpot_seconds_bucket{{app_key=\"\",dp_rank=\"0\",le=\"{bound}\",model_name=\"m\",request_type=\"text\"}} {count}.0"
+        )), "{text}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn completed_forward_counts_separate_mixed_rows_and_ignore_idle_padding() {
+    let directory = scratch_dir("completed-forwards");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    metrics.record_target_forward_dispatch();
+    metrics.record_target_forward_dispatch();
+    metrics.record_forward_completed(2, 0, 4096);
+    metrics.record_forward_completed(1, 3, 128);
+    metrics.record_forward_completed(0, 5, 0);
+    metrics.record_forward_completed(0, 0, 0);
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    let value = |name: &str, phase: Option<&str>| -> f64 {
+        text.lines()
+            .find(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && phase.is_none_or(|phase| line.contains(&format!("phase=\"{phase}\"")))
+            })
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_batches_total",
+            Some("prefill")
+        ),
+        2.0
+    );
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_requests_total",
+            Some("prefill")
+        ),
+        3.0
+    );
+    assert_eq!(
+        value("tokenspeed:completed_forward_batches_total", Some("decode")),
+        2.0
+    );
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_requests_total",
+            Some("decode")
+        ),
+        8.0
+    );
+    assert_eq!(
+        value("tokenspeed:computed_prefill_tokens_total", None),
+        4224.0
+    );
+    assert_eq!(
+        value("tokenspeed:target_forward_dispatches_total", None),
+        2.0
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn host_cache_occupancy_replaces_gauges_and_reports_empty_pool() {
+    let directory = scratch_dir("host-cache-occupancy");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".into(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for expected in [[100, 20, 6500, 1000], [100, 100, 0, 0], [0, 0, 0, 0]] {
+        metrics.record_host_cache_blocks(expected[0], expected[1], expected[2], expected[3]);
+        let text = render(&directory).expect("Prometheus rendering is required for this test");
+        for (state, count) in ["total", "free", "cached", "pinned"]
+            .into_iter()
+            .zip(expected)
+        {
+            let metric = if matches!(state, "total" | "free") {
+                "tokenspeed:host_cache_blocks{"
+            } else {
+                "tokenspeed:host_cache_entries{"
+            };
+            let line = text
+                .lines()
+                .find(|line| {
+                    line.starts_with(metric) && line.contains(&format!("state=\"{state}\""))
+                })
+                .unwrap();
+            let value: f64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert_eq!(value, f64::from(count));
+        }
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }

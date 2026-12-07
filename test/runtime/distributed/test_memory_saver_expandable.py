@@ -36,7 +36,9 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
     initialize_communication,
 )
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=30, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 _CONFIG = (
@@ -66,6 +68,25 @@ def worker(configuration):
         assert torch.cuda.memory._snapshot()["allocator_settings"] == original_settings
         assert {name: os.environ.get(name) for name in _ENV_NAMES} == original_env
 
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+        CacheFieldSpec,
+        pack,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+    # The ordinary allocator must provide registerable KV even without a saver.
+    group = CacheGroupSpec("history", "full_history", 1, 1, replayable=False)
+    field = CacheFieldSpec("kv", "kv", (1, 1024), "uint8")
+    layout = pack(
+        ((group, (field,)),),
+        prefix_granularity=1,
+        cache_blocks_per_lcm_block={"history": 1},
+        alignment=256,
+        max_padding_fraction=0.25,
+    )
+    arena = CacheArena(layout.bind(32 * 1024), "cuda", cache_group_specs=(group,))
+    assert_restored()
     before = torch.full((24 << 20,), 17, dtype=torch.uint8, device="cuda")
     # Even a failed load must restore settings and leave the next scope usable.
     with pytest.raises(RuntimeError, match="load failed"):
@@ -105,6 +126,7 @@ def worker(configuration):
 
     segments = torch.cuda.memory_snapshot()
     for tensor, expandable in (
+        (arena.buffer, False),
         (before, True),
         (after, True),
         (weights, False),

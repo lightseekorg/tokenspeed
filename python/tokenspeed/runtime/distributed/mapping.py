@@ -619,6 +619,7 @@ class Mapping(MappingBase):
         moe_ep_size: int | None = None,
         moe_dp_size: int | None = None,
         moe_weight_sharing_size: int | None = None,
+        dense_weight_sharing_size: int | None = None,
         vision_tp_size: int | None = None,
         vision_dp_size: int | None = None,
         linear_attn_tp_size: int | None = None,
@@ -676,6 +677,13 @@ class Mapping(MappingBase):
             ep_size=moe_ep_size,
             dp_size=moe_dp_size,
         )
+        self.dense_weight_sharing_size = dense_weight_sharing_size
+        if dense_weight_sharing_size is not None and (
+            dense_weight_sharing_size != moe_weight_sharing_size
+        ):
+            raise ValueError(
+                "Dense and expert weight sharing require the same group size"
+            )
         self.moe_weight_sharing_size = moe_weight_sharing_size
         if moe_weight_sharing_size is not None:
             if (

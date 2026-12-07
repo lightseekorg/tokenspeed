@@ -42,6 +42,7 @@ from tokenspeed.runtime.layers.hyperconnection import (
 )
 from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpModel, _Qwen4ExpDecoderMixin
 from tokenspeed.runtime.models.qwen4_exp_nextn import Qwen4ExpDraftAttentionDecoderLayer
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def test_runtime_uses_tokenspeed_kernel_boundary() -> None:
@@ -807,3 +808,167 @@ def test_prefill_weight_reload_preserves_graph(dtype):
             residuals[2], expected_inject, rtol=0.005, atol=0.002
         )
     graph.reset()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() != (10, 7),
+    reason="requires SM107",
+)
+@pytest.mark.parametrize(("world_size", "dense_tp"), [(1, 1), (2, 2), (2, 1)])
+@torch.inference_mode()
+def test_target_prefill_weight_admission(
+    monkeypatch, world_size: int, dense_tp: int
+) -> None:
+    from tokenspeed_kernel.selection import kernel_override
+
+    from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    config = Qwen4ExpTextConfig(
+        vocab_size=128,
+        hidden_size=2560,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        layer_types=["full_attention", "full_attention"],
+        hc_count=4,
+        hc_lowrank=320,
+        num_experts=None,
+    )
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        model = Qwen4ExpModel(
+            config,
+            Mapping(
+                rank=0,
+                world_size=world_size,
+                attn_tp_size=world_size,
+                dense_tp_size=dense_tp,
+            ),
+            enable_fp8_attn_proj=False,
+        )
+    for site in model.modules():
+        if isinstance(site, GatedResidualSimple):
+            site.process_weights_after_loading(site)
+    first, second = model.layers
+    rows = 8
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+    )
+    hyper_input = torch.randn(rows, 4 * 2560, device="cuda", dtype=torch.bfloat16)
+    block, residuals = first.attn_hyper_connection.mix(hyper_input, normalized=None)
+    expected = first.mlp_hyper_connection.combine_mix(block, residuals, ctx)
+    with kernel_override(
+        "residual", "gated_residual_prefill", "cute_dsl_gated_residual_prefill"
+    ):
+        monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+        model.prepare_prefill_weights()
+        assert first.mlp_hyper_connection.prefill_projection is None
+        assert second.attn_hyper_connection.prefill_projection is None
+        monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+        model.prepare_prefill_weights()
+    # The first attention mixer and the final output never consume a fused boundary.
+    assert first.attn_hyper_connection.prefill_projection is None
+    assert model.hyper_connection_mixer.prefill_projection is None
+    first_storage = first.mlp_hyper_connection.prefill_projection.untyped_storage()
+    sites = [second.mlp_hyper_connection]
+    if world_size == dense_tp:
+        sites.append(second.attn_hyper_connection)
+    else:
+        # The gather between injection and mixing prevents this fused boundary.
+        assert second.attn_hyper_connection.prefill_projection is None
+    for site in sites:
+        assert (
+            site.prefill_projection.untyped_storage().data_ptr()
+            == first_storage.data_ptr()
+        )
+    # Preparing weights for large prefills preserves native BF16 small-batch results.
+    actual = first.mlp_hyper_connection.combine_mix(block, residuals, ctx)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="requires SM107",
+)
+@torch.inference_mode()
+def test_fused_prefill_graph_replay() -> None:
+    from dataclasses import replace
+
+    from tokenspeed_kernel.selection import kernel_override
+
+    from tokenspeed.runtime.execution.breakable_cuda_graph import BreakableCapture
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.hyperconnection import (
+        prepare_gated_residual_prefill_weights,
+    )
+
+    rows, hc, hidden = 16384, 4, 2560
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+        is_prefill_graph_dummy=True,
+    )
+    with torch.device("cuda"):
+        mixer = GatedResidualSimple(
+            HyperConnectionConfig(hc_count=hc, hidden_size=hidden, hc_lowrank=320)
+        ).bfloat16()
+        mixer.process_weights_after_loading(mixer)
+        block, residual, logits = [
+            torch.randn(rows, width, dtype=torch.bfloat16)
+            for width in (hidden, hc * hidden, hc)
+        ]
+    state = (residual, residual, logits)
+    with kernel_override(
+        "residual", "gated_residual_prefill", "cute_dsl_gated_residual_prefill"
+    ):
+        prepare_gated_residual_prefill_weights([mixer])
+        graph = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+        graph.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(graph.stream):
+            mixer.combine_mix(block, state, ctx)
+        torch.cuda.current_stream().wait_stream(graph.stream)
+        with graph:
+            mixed, captured = mixer.combine_mix(block, state, ctx)
+
+        for live_rows, num_decodes, width in (
+            (rows, 0, 1),
+            (rows, 1, 1),
+            (16037, 42, 4),
+        ):
+            block[:live_rows].normal_()
+            block[live_rows:].zero_()
+            live_ctx = replace(
+                ctx,
+                bs=1 + num_decodes,
+                forward_mode=ForwardMode.from_num_extends(1, 1 + num_decodes),
+                output_layout=ForwardOutputLayout(1, 1, num_decodes, width),
+                is_prefill_graph_dummy=False,
+                input_num_tokens=live_rows,
+            )
+            # Use the bucket geometry on both sides to isolate replay from split-K rounding.
+            expected, eager = mixer.combine_mix(block, state, live_ctx)
+            graph.replay(valid_rows=live_rows)
+            torch.testing.assert_close(mixed, expected, rtol=0, atol=0)
+            torch.testing.assert_close(captured.gate, eager.gate, rtol=0, atol=0)

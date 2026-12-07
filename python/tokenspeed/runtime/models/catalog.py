@@ -54,6 +54,9 @@ BUILTIN_MODELS = {
     "DFlash2DraftModel": ImportRef(
         "tokenspeed.runtime.models.dflash2", "DFlash2DraftModel"
     ),
+    "DFlash2DominoDraftModel": ImportRef(
+        "tokenspeed.runtime.models.dflash2_domino", "DFlash2DominoDraftModel"
+    ),
     "Dots3NoteForCausalLM": ImportRef(
         "tokenspeed.runtime.models.dots3_note", "Dots3NoteForCausalLM"
     ),
@@ -187,5 +190,11 @@ BUILTIN_MODELS = {
     ),
     "Qwen4ExpForCausalLMNextN": ImportRef(
         "tokenspeed.runtime.models.qwen4_exp_nextn", "Qwen4ExpForCausalLMNextN"
+    ),
+    "Qwen4MoeForConditionalGeneration": ImportRef(
+        "tokenspeed.runtime.models.qwen4_exp", "Qwen4MoeForConditionalGeneration"
+    ),
+    "Qwen4MoeForCausalLM": ImportRef(
+        "tokenspeed.runtime.models.qwen4_exp", "Qwen4MoeForCausalLM"
     ),
 }

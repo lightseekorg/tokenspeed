@@ -486,6 +486,15 @@ class PagedAttention(nn.Module):
         if (
             self.fp8_kv_scales is not None
             and isinstance(target, HeadKVCache)
+            and target.format is KVCacheFormat.FP4
+        ):
+            raise NotImplementedError(
+                f"layer {self.layer_id} has per-tensor KV-cache scales "
+                f"{self.fp8_kv_scales}, which an FP4 cache does not apply"
+            )
+        if (
+            self.fp8_kv_scales is not None
+            and isinstance(target, HeadKVCache)
             and target.format is KVCacheFormat.FP8
         ):
             # Every reader of this cache must apply the scales it was written at.
@@ -521,6 +530,11 @@ class PagedAttention(nn.Module):
             # The DECODE dispatch would skip the PD cache step a catch-up round records.
             record_kv_cache=not ctx.forward_mode.is_decode_or_idle(),
         )
+
+    def uses_fp8_latent_cache(self, ctx: ForwardContext, slots: torch.Tensor) -> bool:
+        """Whether this layer writes tensorwise FP8 latent rows."""
+        target = ctx.token_to_kv_pool.kv_write_target(self.layer_id, slots, None)
+        return isinstance(target, LatentKVCache) and target.format is KVCacheFormat.FP8
 
     def latent_prologue(
         self,

@@ -432,7 +432,7 @@ def test_runtime_release_materializes_replay_on_the_execution_stream():
 
     executor = Executor(value.backend, torch.cuda.Stream(), torch.cuda.current_stream())
     executor.execution_stream.wait_stream(executor.default_stream)
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     plane = _data_plane(handle, defer_recurrent_state=True)
     rids = [request.request_id for request in requests]
     plane.admit(

@@ -103,14 +103,14 @@ def test_prefill_swa_indices_cold_chunk_masks_missing_history() -> None:
             },
         ),
         (
-            "dsv4_prefill",
-            dsv41_generator.prepare_dsv4_prefill,
+            "dsv41_dense_prefill",
+            dsv41_generator.prepare_dsv41_dense_prefill,
             {"prefix_tokens": 0, "tokens": 64, "compress_ratio": 1},
             {"num_q_heads": 16, "selected_width": 640, "sinks": True},
         ),
         (
-            "dsv4_prefill",
-            dsv41_generator.prepare_dsv4_prefill,
+            "dsv41_dense_prefill",
+            dsv41_generator.prepare_dsv41_dense_prefill,
             {"prefix_tokens": 0, "tokens": 64, "compress_ratio": 0},
             {"selected_width": 128},
         ),
@@ -170,7 +170,7 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
 
 def test_dsv41_generator_rejects_unimplemented_model_profile() -> None:
     request = _request(
-        "dsv4_prefill",
+        "dsv41_dense_prefill",
         {
             "model_profile": "unknown",
             "prefix_tokens": 0,
@@ -180,4 +180,4 @@ def test_dsv41_generator_rejects_unimplemented_model_profile() -> None:
     )
 
     with pytest.raises(BenchmarkCaseError, match="model_profile"):
-        dsv41_generator.prepare_dsv4_prefill(request, None)
+        dsv41_generator.prepare_dsv41_dense_prefill(request, None)

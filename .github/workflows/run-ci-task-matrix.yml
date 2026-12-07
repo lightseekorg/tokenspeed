@@ -54,6 +54,7 @@ jobs:
     timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || ((matrix.name == 'ut-tokenspeed-kernel' || startsWith(matrix.name, 'ut-tokenspeed-kernel-part-')) && inputs.timeout_minutes < 90 && 90 || inputs.timeout_minutes) }}
     continue-on-error: ${{ matrix.optional }}
     env:
+      IS_NPU_RUNNER: ${{ startsWith(matrix.runner, 'tokenspeed-npu-arm64-') }}
       INSTALL_TOKENSPEED_MLA_FROM_SOURCE: ${{ inputs.install_tokenspeed_mla_from_source }}
       BASE_REF: ${{ inputs.comparison_base_ref }}
       CANDIDATE_REF: ${{ inputs.comparison_candidate_ref }}
@@ -68,46 +69,88 @@ jobs:
       TOKENSPEED_CI_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
       - name: Check NPU runner environment
-        if: matrix.runner == 'tokenspeed-npu-arm64'
+        if: env.IS_NPU_RUNNER == 'true'
         env:
-          NPU_RUNNER_NAME: ${{ vars.TOKENSPEED_NPU_ARM_RUNNER_NAME }}
+          NPU_RUNNER_LABEL: ${{ matrix.runner }}
           NPU_REPOSITORY: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
           TASK_NAME: ${{ matrix.name }}
+          TASK_TYPE: ${{ matrix.type }}
         run: |
           set -euo pipefail
-          [[ -n "$NPU_RUNNER_NAME" && "$RUNNER_NAME" = "$NPU_RUNNER_NAME" ]] || { echo 'NPU runner name does not match the deployment' >&2; exit 1; }
           [[ "$GITHUB_SERVER_URL" = https://github.com ]] || { echo 'Unsupported GitHub server' >&2; exit 1; }
           [[ "$GITHUB_REPOSITORY" = lightseekorg/tokenspeed || ( -n "$NPU_REPOSITORY" && "$GITHUB_REPOSITORY" = "$NPU_REPOSITORY" ) ]] || { echo 'Repository is not allowed on the NPU runner' >&2; exit 1; }
           [[ "$(uname -s)" = Linux ]] || { echo 'Linux is required' >&2; exit 1; }
           case "$(uname -m)" in aarch64|arm64) ;; *) echo 'ARM64 is required' >&2; exit 1 ;; esac
-          [[ "$(id -un)" = ci-npu && "$RUNNER_ENVIRONMENT" = self-hosted ]] || { echo 'The self-hosted ci-npu user is required' >&2; exit 1; }
+          [[ "$(id -u)" != 0 && "$RUNNER_ENVIRONMENT" = self-hosted ]] || { echo 'A non-root self-hosted runner is required' >&2; exit 1; }
           [[ "$TASK_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo 'Invalid task name' >&2; exit 1; }
-          /srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin/python3 -B -c 'import yaml'
-          work="$GITHUB_WORKSPACE/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TASK_NAME}-tokenspeed-npu-arm64"
+          python3 -B - <<'PYTHON'
+          import os
+          import re
+          import torch
+          import torch_npu
+          import yaml
+          label = os.environ["NPU_RUNNER_LABEL"]
+          match = re.fullmatch(r"tokenspeed-npu-arm64-(1|2|4|8)npu", label)
+          assert match is not None, "Unsupported NPU runner label"
+          assert torch.npu.is_available(), "No allocated NPU is available"
+          assert torch.npu.device_count() == int(match.group(1)), "Allocated NPU count does not match the runner label"
+          PYTHON
+          work="$GITHUB_WORKSPACE/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TASK_NAME}-${NPU_RUNNER_LABEL}"
           echo "NPU_CI_WORK=$work" >> "$GITHUB_ENV"
           echo "WORK_DIR=$work/checkout" >> "$GITHUB_ENV"
           echo 'PYTHONDONTWRITEBYTECODE=1' >> "$GITHUB_ENV"
           echo 'PYTHONUNBUFFERED=1' >> "$GITHUB_ENV"
-          echo /srv/tokenspeed-npu/cann9-torch29-py312-root/venv/bin >> "$GITHUB_PATH"
+          echo "NPU_CI_PREINSTALLED=${NPU_CI_PREINSTALLED:-0}" >> "$GITHUB_ENV"
+          if [ "${NPU_CI_PREINSTALLED:-0}" = 1 ] && [ "$TASK_TYPE" = eval ]; then
+            echo "CI_WHEEL_CACHE_DIR=$RUNNER_TEMP/npu-engine-wheels" >> "$GITHUB_ENV"
+            echo "CCACHE_DIR=$RUNNER_TEMP/npu-engine-compiler-cache/ccache" >> "$GITHUB_ENV"
+            echo "CCACHE_BASEDIR=$(realpath -m "$work/checkout")" >> "$GITHUB_ENV"
+            echo 'CCACHE_MAXSIZE=256M' >> "$GITHUB_ENV"
+            echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/npu-engine-ccache-stats.log" >> "$GITHUB_ENV"
+            echo 'CMAKE_C_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
+            echo 'CMAKE_CXX_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
+            # Older prepared images have only ccache; keep them usable.
+            if command -v sccache >/dev/null 2>&1; then
+              test "$(sccache --version)" = 'sccache 0.21.0'
+              echo "RUSTC_WRAPPER=$(realpath "$(command -v sccache)")" >> "$GITHUB_ENV"
+              echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+              echo "SCCACHE_DIR=$RUNNER_TEMP/npu-engine-compiler-cache/sccache" >> "$GITHUB_ENV"
+              echo 'SCCACHE_CACHE_SIZE=512M' >> "$GITHUB_ENV"
+              echo "SCCACHE_BASEDIRS=$(realpath -m "$work/checkout")" >> "$GITHUB_ENV"
+              echo 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH' >> "$GITHUB_ENV"
+              echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/npu-engine-sccache.sock" >> "$GITHUB_ENV"
+              echo 'SCCACHE_IDLE_TIMEOUT=0' >> "$GITHUB_ENV"
+            else
+              echo 'This runner image has no sccache; Rust compilation remains uncached.'
+            fi
+          fi
 
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: ${{ matrix.workflow_stage == 'kernel-benchmark' && '0' || '1' }}
-          persist-credentials: ${{ matrix.runner != 'tokenspeed-npu-arm64' && matrix.workflow_stage != 'kernel-benchmark' }}
-          path: run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}-${{ matrix.runner }}${{ matrix.runner == 'tokenspeed-npu-arm64' && '/checkout' || '' }}
+          persist-credentials: ${{ env.IS_NPU_RUNNER != 'true' && matrix.workflow_stage != 'kernel-benchmark' }}
+          path: run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}-${{ matrix.runner }}${{ env.IS_NPU_RUNNER == 'true' && '/checkout' || '' }}
 
       - name: Set work directory
         run: |
           work_dir="${{ github.workspace }}/run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}-${{ matrix.runner }}"
-          if [ "${{ matrix.runner }}" = tokenspeed-npu-arm64 ]; then
+          if [ "$IS_NPU_RUNNER" = true ]; then
             work_dir="$NPU_CI_WORK/checkout"
           fi
           echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
           # Correctness jobs must be able to compile on full shared volumes.
           # Performance jobs retain their established warm kernel cache.
-          if [ "${{ matrix.type }}" = "ut" ] || [ "${{ matrix.type }}" = "eval" ]; then
+          # AMD kernel unit tests keep the shared warm cache to speed up CI.
+          use_job_triton_cache=false
+          case "${{ matrix.type }}:${{ matrix.runner }}:${{ matrix.name }}" in
+            eval:*) use_job_triton_cache=true ;;
+            ut:amd-*:*tokenspeed-kernel*) ;;
+            ut:*) use_job_triton_cache=true ;;
+          esac
+          if [ "$use_job_triton_cache" = true ]; then
             echo "TRITON_CACHE_DIR=$work_dir/.triton-cache" >> "$GITHUB_ENV"
           fi
           # Keep project dependencies job-local, but reuse EvalScope downloads
@@ -141,7 +184,7 @@ jobs:
           key: mi450-sim-${{ runner.os }}-rocjitsu-9083cc2a-rocm-20260822-v1
 
       - name: Install pipeline dependency
-        if: matrix.runner != 'tokenspeed-npu-arm64'
+        if: env.IS_NPU_RUNNER != 'true'
         # pypi.org occasionally returns "Content-Type: Unknown" for the simple
         # index, which strict pip>=22 refuses to parse. Retry a few times.
         run: |
@@ -152,8 +195,60 @@ jobs:
           done
           exit 1
 
+      - name: Identify NPU engine cache
+        id: npu-engine-key
+        if: env.IS_NPU_RUNNER == 'true' && matrix.type == 'eval' && env.NPU_CI_PREINSTALLED == '1'
+        env:
+          TASK_CONFIG: ${{ matrix.config }}
+          TASK_RUNNER: ${{ matrix.runner }}
+        run: |
+          cd "$WORK_DIR"
+          python3 - <<'PYTHON'
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "test/ci_system")
+          from engine_cache import build_requirements, cache_key, install_build_requirements
+          from pipeline import get_default_runner_env, get_runner_specific_env, merge_env, normalize_task
+          workspace = Path.cwd()
+          task = normalize_task(workspace / os.environ["TASK_CONFIG"], workspace)
+          runner = os.environ["TASK_RUNNER"]
+          env = merge_env(task.get("env", {}))
+          env.update(get_default_runner_env(runner))
+          env.update(get_runner_specific_env(task, runner))
+          os.environ.update(env)
+          requirements = build_requirements(workspace)
+          install_build_requirements(workspace, requirements)
+          key = cache_key(workspace, requirements)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"key={key}\n")
+              output.write(f"environment={key.split('-', 1)[0]}\n")
+          PYTHON
+
+      - name: Restore NPU engine wheel
+        id: npu-engine-cache
+        if: steps.npu-engine-key.outputs.key != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
+          key: npu-engine-v1-${{ steps.npu-engine-key.outputs.key }}
+
+      - name: Restore NPU compiler cache
+        id: npu-compiler-cache
+        if: steps.npu-engine-key.outputs.key != '' && steps.npu-engine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/npu-engine-compiler-cache
+          key: npu-engine-compiler-v1-${{ steps.npu-engine-key.outputs.key }}
+          restore-keys: npu-engine-compiler-v1-${{ steps.npu-engine-key.outputs.environment }}-
+
+      - name: Start NPU Rust compiler cache
+        id: npu-sccache-start
+        if: steps.npu-compiler-cache.outcome == 'success' && env.SCCACHE_DIR != ''
+        run: sccache --start-server
+
       - name: Install CI task
-        if: matrix.runner != 'tokenspeed-npu-arm64'
+        if: env.IS_NPU_RUNNER != 'true' || matrix.type == 'eval'
         run: |
           cd "${{ env.WORK_DIR }}"
           mkdir -p .ci-artifacts
@@ -165,6 +260,45 @@ jobs:
             --only-stage install \
             --keep-runner-state \
             --result-json .ci-artifacts/result.json
+
+      - name: Report NPU compiler cache
+        if: always() && steps.npu-compiler-cache.outcome == 'success'
+        run: |
+          if [ -f "$CCACHE_STATSLOG" ]; then
+            ccache --show-log-stats
+          else
+            echo 'No C/C++ compilation was needed.'
+          fi
+
+      - name: Report and stop NPU Rust compiler cache
+        id: npu-sccache-stop
+        if: always() && steps.npu-sccache-start.outcome == 'success'
+        run: sccache --stop-server
+
+      - name: Check NPU engine cache publication
+        id: npu-engine-publish
+        if: steps.npu-engine-key.outputs.key != '' && steps.npu-engine-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
+        env:
+          ENGINE_KEY: ${{ steps.npu-engine-key.outputs.key }}
+        run: |
+          # A changed dependency/environment must not publish under an old key.
+          if compgen -G "$CI_WHEEL_CACHE_DIR/tokenspeed-engine/$ENGINE_KEY/*.whl" >/dev/null; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save NPU engine wheel
+        if: steps.npu-engine-publish.outputs.ready == 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
+          key: ${{ steps.npu-engine-cache.outputs.cache-primary-key }}
+
+      - name: Save NPU compiler cache
+        if: steps.npu-engine-publish.outputs.ready == 'true' && steps.npu-compiler-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true' && (env.SCCACHE_DIR == '' || steps.npu-sccache-stop.outcome == 'success')
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/npu-engine-compiler-cache
+          key: ${{ steps.npu-compiler-cache.outputs.cache-primary-key }}
 
       - name: Save MI450 simulator cache
         # Keep disabled while the simulator toolchain is baked into the
@@ -182,7 +316,7 @@ jobs:
         run: |
           cd "${{ env.WORK_DIR }}"
           # NPU run_step.sh checks a clean checkout before each phase.
-          if [ "${{ matrix.runner }}" != tokenspeed-npu-arm64 ]; then
+          if [ "$IS_NPU_RUNNER" != true ]; then
             mkdir -p .ci-artifacts
           fi
           python3 test/ci_system/pipeline.py execute \
@@ -195,7 +329,7 @@ jobs:
             --result-json .ci-artifacts/result.json
 
       - name: Checkout source reporter
-        if: ${{ always() && (matrix.runner != 'tokenspeed-npu-arm64' || env.NPU_CI_WORK != '') }}
+        if: ${{ always() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
@@ -205,7 +339,7 @@ jobs:
           persist-credentials: false
 
       - name: Record checked-out source
-        if: ${{ always() && (matrix.runner != 'tokenspeed-npu-arm64' || env.NPU_CI_WORK != '') }}
+        if: ${{ always() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
         env:
           EXPECTED_SOURCE: ${{ inputs.checkout_ref || github.sha }}
           CONFIG: ${{ matrix.config }}
@@ -216,7 +350,7 @@ jobs:
           --config "$CONFIG" --runner "$RUNNER"
 
       - name: Collect NPU operator reports
-        if: ${{ always() && matrix.runner == 'tokenspeed-npu-arm64' && env.NPU_CI_WORK != '' }}
+        if: ${{ always() && env.IS_NPU_RUNNER == 'true' && env.NPU_CI_WORK != '' }}
         run: |
           destination="$WORK_DIR/.ci-artifacts/published/npu"
           mkdir -p "$destination"
@@ -227,7 +361,7 @@ jobs:
           done
 
       - name: Upload task result
-        if: ${{ always() && (matrix.runner != 'tokenspeed-npu-arm64' || env.NPU_CI_WORK != '') }}
+        if: ${{ always() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
         uses: actions/upload-artifact@v4
         with:
           name: pr-test-${{ matrix.name }}-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -238,7 +372,7 @@ jobs:
           include-hidden-files: true
 
       - name: Upload task logs on failure
-        if: ${{ failure() && (matrix.runner != 'tokenspeed-npu-arm64' || env.NPU_CI_WORK != '') }}
+        if: ${{ failure() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
         uses: actions/upload-artifact@v4
         with:
           name: pr-test-${{ matrix.name }}-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}-logs
@@ -251,12 +385,12 @@ jobs:
       - name: Cleanup work directory
         if: always()
         run: |
-          if [ "${{ matrix.runner }}" = tokenspeed-npu-arm64 ] && [ -z "${NPU_CI_WORK:-}" ]; then
+          if [ "$IS_NPU_RUNNER" = true ] && [ -z "${NPU_CI_WORK:-}" ]; then
             exit 0
           fi
           case "${{ matrix.runner }}" in
             gb200*) python3 "${{ env.WORK_DIR }}/test/ci_system/process_group_manager.py" cleanup-stale || true ;;
-            tokenspeed-npu-arm64) rm -rf "$NPU_CI_WORK" ;;
+            tokenspeed-npu-arm64-*) rm -rf "$NPU_CI_WORK" ;;
           esac
           rm -rf "${{ env.WORK_DIR }}"
           rm -rf "${{ env.WORK_DIR }}-source"

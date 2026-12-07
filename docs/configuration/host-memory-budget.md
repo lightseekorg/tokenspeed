@@ -2,7 +2,7 @@
 
 Each rank checks its Host L2 and retraction snapshot pool against an equal
 share of its node's available memory when it starts
-([Host L2 and Mooncake Store L3 sizing](./server.md#host-l2-and-mooncake-store-l3)). That check sees one
+([Host L2 and Mooncake Store L3 sizing](./cache-tiers.md#host-l2-sizing)). That check sees one
 process at one moment. It reserves nothing for other jobs, replicas, or
 prefill/decode worlds on the same node, and it does not count Mooncake client
 segments, staging buffers, or storage providers.
@@ -62,8 +62,12 @@ The shape, abridged to one of a rank's six required allocations:
 ```
 
 Every field is required. The only exception is the `note` string an
-allocation may carry. Unknown fields, duplicate JSON keys, duplicate ids,
-and references to unknown nodes, containers, or allocations are errors.
+allocation may carry. Unknown fields, duplicate JSON keys, and references to
+unknown nodes, containers, or allocations are errors. Duplicate IDs are
+rejected within their scope: nodes, containers, and jobs within the manifest;
+replicas within a job; processes within a replica; allocations within a process.
+Shared allocation IDs may repeat across processes when their declarations
+agree, as described in [Sharing and accounting](#sharing-and-accounting).
 Sizes and counts must be JSON integers. Floats, booleans, strings, negative
 values, and zero limits or counts are refused.
 
@@ -139,10 +143,10 @@ Other kinds take `measured` or `declared` bytes, or `included_in`.
 `sharing` is `private` or `shared`. A private allocation counts once for
 each of its entry's `count` processes. A shared allocation counts once
 however many processes declare it, for example a shared-memory segment
-that every rank of a container maps. Its id is global, and every
+that every rank of a container maps. Its ID is global, and every
 declaration of it must agree on kind, reservation, and memory domain. The
 memory domain is the same container, or the same node outside any
-container. An id that is shared in one place and private in another is an
+container. An ID that is shared in one place and private in another is an
 error. `l2`, `snapshot_pool`, `slot_state`, `process_headroom`,
 `l3_client_segment`, and `l3_client_staging` belong to one process and cannot
 be shared. Sharing the remote store's objects does not make the clients'

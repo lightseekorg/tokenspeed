@@ -29,32 +29,8 @@ use std::sync::mpsc;
 use bytes::Bytes;
 use ts_pd::{NetError, SendError, Sockets};
 
-use crate::peer::wire::{Malformed, Reply, Request};
-
 const REQUEST: &[u8] = b"q";
 const REPLY: &[u8] = b"r";
-
-/// A message off the endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Inbound {
-    /// Another replica asks this one, as a holder.
-    Request(Request),
-    /// A holder answers this one, as a reader.
-    Reply(Reply),
-}
-
-impl Inbound {
-    /// A message's frames, decoded.
-    pub fn decode(frames: &[Bytes]) -> Result<Self, Malformed> {
-        match frames {
-            [kind, payload] if kind.as_ref() == REQUEST => {
-                Request::decode(payload).map(Inbound::Request)
-            }
-            [kind, payload] if kind.as_ref() == REPLY => Reply::decode(payload).map(Inbound::Reply),
-            _ => Err(Malformed),
-        }
-    }
-}
 
 /// The endpoint.
 pub struct PeerNet {
@@ -118,17 +94,7 @@ impl PeerNet {
         self.sockets.port()
     }
 
-    /// Queue `request` to the holder at `endpoint`.
-    pub fn request(&self, endpoint: &str, request: &Request) -> Result<(), PeerSendError> {
-        self.send(endpoint, REQUEST, request.encode())
-    }
-
-    /// Queue a reply to the named reader, including its DP rank.
-    pub fn reply(&self, endpoint: &str, reply: &Reply) -> Result<(), PeerSendError> {
-        self.send(endpoint, REPLY, reply.encode())
-    }
-
-    /// Route a v1 frame using the same public DP endpoint as legacy traffic.
+    /// Route a peer message to its replica leader.
     pub fn versioned(
         &self,
         endpoint: &str,
@@ -170,7 +136,7 @@ impl PeerNet {
 mod tests {
     use std::time::Duration;
 
-    use ts_scheduler::PeerLeaseView;
+    use super::super::v1::Message;
 
     use super::*;
 
@@ -199,16 +165,12 @@ mod tests {
         let holder = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
         let (unused, _) = mpsc::channel();
         let reader = PeerNet::start("127.0.0.1", 0, unused).unwrap();
-        let request = Request::Pin {
-            lease: PeerLeaseView {
-                reader: format!("127.0.0.1:{}", reader.port()),
-                id: 3,
-            },
-        };
+        let request = Message::LayoutReq(3, format!("127.0.0.1:{}", reader.port()));
         reader
-            .request(&format!("127.0.0.1:{}", holder.port()), &request)
+            .versioned(&format!("127.0.0.1:{}", holder.port()), &request)
             .unwrap();
         let frames = received.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(Inbound::decode(&frames), Ok(Inbound::Request(request)));
+        assert_eq!(frames[0].as_ref(), REQUEST);
+        assert_eq!(Message::decode(&frames[1], false), Some(request));
     }
 }

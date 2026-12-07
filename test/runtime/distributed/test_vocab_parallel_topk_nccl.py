@@ -33,6 +33,7 @@ Usage:
 import os
 import socket
 import sys
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -46,7 +47,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, suite="runtime-2gpu")
+register_cuda_ci(est_time=120, suite="runtime-2gpu")
 
 VOCAB, HIDDEN, ROWS, TOP_K = 64, 16, 5, 4
 SEED = 3
@@ -233,6 +234,96 @@ def test_a_quantized_head_survives_the_real_collective():
 
 def test_two_ranks_keep_their_candidates_through_a_cuda_graph():
     _run(2, _check_capture_and_replay)
+
+
+def _check_gvr_candidates(rank, world_size, device, group, *, dtype):
+    from tokenspeed_kernel.platform import pdl_enabled
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
+
+    rows, shard, top_k = 56, 25256, 16
+    selected = select_kernel(
+        "sampling",
+        "vocab_shard_topk",
+        format_signature(logits=dense_tensor_format(dtype)),
+        traits={
+            "n": shard,
+            "k": top_k,
+            "softcap": False,
+            "softcap_form": None,
+            "vocab_mask": False,
+            "values_out": False,
+            "halo_out": False,
+        },
+    )
+    assert selected.name == "cute_dsl_gvr_vocab_shard_topk"
+    generator = torch.Generator().manual_seed(SEED)
+    logits = torch.randn(rows, world_size * shard, generator=generator).to(
+        device, dtype
+    )
+    logits[0].zero_()
+    logits[0, ::512] = 8
+    # Force an FP32 cutoff bin whose members differ in their low mantissa bits.
+    bits = (
+        0x3F800000
+        + torch.arange(world_size * shard, device=device, dtype=torch.int32) % 191
+    )
+    logits[1] = bits.view(torch.float32).to(dtype)
+    head = _quantized_head(shard, device, logits[:, rank * shard : (rank + 1) * shard])
+    head.shard_indices = SimpleNamespace(
+        num_org_elements=shard,
+        num_org_elements_padded=shard,
+        num_added_elements=0,
+        org_vocab_start_index=rank * shard,
+    )
+    selector = VocabParallelTopK(
+        head,
+        tp_size=world_size,
+        tp_rank=rank,
+        tp_group=group,
+        vocab_size=world_size * shard,
+        top_k=top_k,
+        max_rows=rows,
+        logit_scale=None,
+        softcapping=None,
+        skip_all_gather=False,
+        dp_sampling_enabled=False,
+        fp8_weight=None,
+    )
+    assert selector.enabled
+    hidden = torch.zeros(rows, HIDDEN, device=device, dtype=dtype)
+    expected_ids = logits.argsort(dim=1, descending=True, stable=True)[:, :top_k]
+    expected_values = logits.gather(1, expected_ids).float()
+    pdl_enabled(True)
+    ids, values = selector(hidden)
+    assert torch.equal(ids, expected_ids)
+    torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids, values = selector(hidden)
+    logits.zero_()
+    logits[:, -20:] = 9
+    expected_ids = logits.argsort(dim=1, descending=True, stable=True)[:, :top_k]
+    expected_values = logits.gather(1, expected_ids).float()
+    ids.fill_(-1)
+    values.fill_(float("nan"))
+    pdl_enabled(False)
+    graph.replay()
+    assert torch.equal(ids, expected_ids)
+    torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_two_ranks_merge_gvr_top16_values_and_ids(dtype):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ):
+        pytest.skip("SM 10.0, 10.3 and 10.7 GVR vocabulary selection")
+    _run(2, partial(_check_gvr_candidates, dtype=dtype))
 
 
 if __name__ == "__main__":

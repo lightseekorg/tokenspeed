@@ -38,12 +38,12 @@ use std::{
 use ts_scheduler::{PeerEventKind, PeerEventView, PeerFetchView, PeerLookupView, Scheduler};
 
 pub(super) struct Report {
-    legacy: Vec<u8>,
+    pub now_us: i64,
     retirement_bound_ms: u32,
     quarantine_us: i64,
     can_serve_disk: bool,
     proposals: Vec<(i64, Message, Message)>,
-    messages: Vec<(i64, bool, Message)>,
+    messages: Vec<(i64, Message)>,
     deadlines: Vec<(u64, i64)>,
     votes: Vec<Vote>,
 }
@@ -58,7 +58,7 @@ fn msg(r: &mut Reader<'_>) -> Option<Message> {
 impl Report {
     fn encode(self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.bytes(&self.legacy);
+        w.i64(self.now_us);
         w.u32(self.retirement_bound_ms);
         w.i64(self.quarantine_us);
         w.flag(self.can_serve_disk);
@@ -69,9 +69,8 @@ impl Report {
             write_msg(&mut w, &a);
         }
         w.count(self.messages.len());
-        for (received, economical, m) in self.messages {
+        for (received, m) in self.messages {
             w.i64(received);
-            w.flag(economical);
             write_msg(&mut w, &m);
         }
         w.count(self.deadlines.len());
@@ -90,7 +89,7 @@ impl Report {
     }
     fn decode(b: &[u8]) -> Option<Self> {
         let mut r = Reader::new(b);
-        let legacy = r.bytes()?.to_vec();
+        let now_us = r.i64()?;
         let retirement_bound_ms = r.u32()?;
         let quarantine_us = r.i64()?;
         let can_serve_disk = r.flag()?;
@@ -98,7 +97,7 @@ impl Report {
             .map(|_| Some((r.i64()?, msg(&mut r)?, msg(&mut r)?)))
             .collect::<Option<Vec<_>>>()?;
         let messages = (0..r.count()?)
-            .map(|_| Some((r.i64()?, r.flag()?, msg(&mut r)?)))
+            .map(|_| Some((r.i64()?, msg(&mut r)?)))
             .collect::<Option<Vec<_>>>()?;
         let deadlines = (0..r.count()?)
             .map(|_| Some((r.u64()?, r.i64()?)))
@@ -114,7 +113,7 @@ impl Report {
             })
             .collect::<Option<Vec<_>>>()?;
         r.finish(Self {
-            legacy,
+            now_us,
             retirement_bound_ms,
             quarantine_us,
             can_serve_disk,
@@ -189,93 +188,7 @@ impl PendingReleases {
     }
 }
 
-// Leader-only observations. Classify by topology and source tier so a
-// cross-node host read cannot set the price of a local device read.
-#[derive(Clone, Copy, Default)]
-struct ReadCost {
-    samples: u32,
-    scale: f64,
-    next_probe_us: i64,
-}
-impl ReadCost {
-    const BASE_READ_US: f64 = 80_000.0;
-    const LOCAL_READ_US_PER_TOKEN: f64 = 15.0;
-    const REMOTE_READ_US_PER_TOKEN: f64 = 30.0;
-    const PREFILL_US_PER_TOKEN: f64 = 80.0;
-    const MARGIN_US: f64 = 20_000.0;
-    const PROBE_INTERVAL_US: i64 = 30_000_000;
-    const PROBE_COST_FRACTION: f64 = 0.25;
-
-    fn nominal(extra: i32, remote: bool) -> f64 {
-        let per_token = if remote {
-            Self::REMOTE_READ_US_PER_TOKEN
-        } else {
-            Self::LOCAL_READ_US_PER_TOKEN
-        };
-        Self::BASE_READ_US + f64::from(extra) * per_token
-    }
-    fn observe(&mut self, extra: i32, remote: bool, us: i64) {
-        if extra <= 0 || us <= 0 {
-            return;
-        }
-        let scale = (us as f64 / Self::nominal(extra, remote)).clamp(1.0 / 64.0, 64.0);
-        self.samples = (self.samples + 1).min(8);
-        self.scale += (scale - self.scale) / f64::from(self.samples);
-    }
-    fn economical(&mut self, extra: i32, remote: bool, now: i64) -> bool {
-        if extra <= 0 {
-            return false;
-        }
-        // DP's saved-compute estimate and margin. Use the measured group
-        // critical path for the transfer estimate; periodically re-sample.
-        let saved = f64::from(extra) * Self::PREFILL_US_PER_TOKEN;
-        let nominal = Self::nominal(extra, remote);
-        if self.samples == 0 || saved > self.scale * nominal + Self::MARGIN_US {
-            return true;
-        }
-        if now >= self.next_probe_us
-            && saved > nominal * Self::PROBE_COST_FRACTION + Self::MARGIN_US
-        {
-            self.next_probe_us = now.saturating_add(Self::PROBE_INTERVAL_US);
-            return true;
-        }
-        false
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ReadPath {
-    bucket: usize,
-    remote: bool,
-}
-
-impl ReadPath {
-    pub(super) fn from_tiers(
-        key: &Key,
-        width: usize,
-        mut tiers: impl Iterator<Item = ts_scheduler::PeerTier>,
-    ) -> Option<Self> {
-        use ts_scheduler::PeerTier;
-        let mask = tiers.try_fold(0, |mask, tier| {
-            Some(
-                mask | match tier {
-                    PeerTier::Device => 1,
-                    PeerTier::Host => 2,
-                    PeerTier::Disk => 4,
-                    _ => return None,
-                },
-            )
-        })?;
-        let remote = key.reader.name.rsplit_once(':').map(|p| p.0)
-            != key.holder.name.rsplit_once(':').map(|p| p.0);
-        (mask != 0).then_some(Self {
-            bucket: usize::from(remote) * 16 + usize::from(width == 8) * 8 + mask,
-            remote,
-        })
-    }
-}
-
 pub(super) struct Control {
-    costs: [ReadCost; 32],
     origin: Instant,
     deadlines: Vec<(u64, i64)>,
     pub layout: Arc<Replica>,
@@ -294,7 +207,9 @@ pub(super) struct Control {
     fences: VecDeque<Vec<u64>>,
     signaled: mpsc::Receiver<Instant>,
     missing: Vec<PeerEventView>,
+    pub(super) async_host: bool,
     admission: bool,
+    pub(super) require_retirement: bool,
     replica_can_serve_disk: bool,
     retirement_bound_ms: u32,
     quarantine_us: i64,
@@ -320,7 +235,6 @@ impl Control {
         let (tx, signaled) = mpsc::channel();
         (
             Self {
-                costs: [ReadCost::default(); 32],
                 origin,
                 deadlines: Vec::new(),
                 layout,
@@ -339,7 +253,9 @@ impl Control {
                 fences: VecDeque::new(),
                 signaled,
                 missing: Vec::new(),
+                async_host: false,
                 admission: true,
+                require_retirement: false,
                 replica_can_serve_disk,
                 retirement_bound_ms,
                 quarantine_us: quarantine_us.max(0),
@@ -351,7 +267,7 @@ impl Control {
         )
     }
     pub fn reader(&self) -> bool {
-        self.layout.members.len() == 8
+        self.layout.accepts_reads
     }
     pub fn wake(&self) -> Option<Arc<super::DriverWake>> {
         self.ch.as_ref().map(|c| c.versioned_wake.clone())
@@ -366,12 +282,24 @@ impl Control {
     pub fn len(&self) -> usize {
         self.attempts.len() + self.offers.active_count()
     }
+    pub fn cancel_request(&mut self, rid: &str) {
+        for attempt in self
+            .attempts
+            .values_mut()
+            .filter(|a| a.lookup.request_id == rid)
+        {
+            attempt.invalidate();
+        }
+    }
     pub fn invalidate(&mut self) {
         if self.admission {
             tracing::warn!(
                 "weight generation changed; restart to resume cross-layout peer sharing"
             );
         }
+        self.pause_admission();
+    }
+    pub fn pause_admission(&mut self) {
         self.admission = false;
         self.known.clear();
         self.rediscover.clear();
@@ -379,6 +307,24 @@ impl Control {
             a.invalidate();
         }
     }
+    pub fn install_layout(&mut self, layout: Arc<Replica>) {
+        assert!(!self.admission && self.len() == 0);
+        self.gen.epoch = self
+            .gen
+            .epoch
+            .checked_add(1)
+            .expect("peer generation exhausted");
+        self.replica_can_serve_disk = layout.can_push_disk();
+        self.layout = layout;
+        self.known.clear();
+        self.rediscover.clear();
+    }
+
+    pub fn resume_admission(&mut self) -> (Generation, Arc<Replica>) {
+        self.admission = true;
+        (self.gen.clone(), self.layout.clone())
+    }
+
     fn send(&self, m: Message) {
         let Some(ch) = &self.ch else {
             return;
@@ -403,10 +349,6 @@ impl Control {
         lookups: Vec<PeerLookupView>,
         now: i64,
     ) {
-        if !fetches.is_empty() {
-            self.fences
-                .push_back(fetches.iter().map(|f| f.lease.id).collect());
-        }
         for f in fetches {
             let failed = PeerEventView {
                 kind: PeerEventKind::FetchDone,
@@ -418,11 +360,12 @@ impl Control {
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     self.attempts.entry(f.lease.id)
                 {
-                    if let Some(a) = self
+                    if let Some(mut a) = self
                         .known
                         .get(&f.holder)
                         .and_then(|source| Attempt::restore(&f, &self.gen, source))
                     {
+                        a.require_retirement = self.require_retirement;
                         entry.insert(a);
                     }
                 }
@@ -462,6 +405,7 @@ impl Control {
             }
             let target = q.holder.clone();
             let mut a = Attempt::new(q);
+            a.require_retirement = self.require_retirement;
             if let Some((g, source)) = self
                 .known
                 .get(&target)
@@ -478,7 +422,7 @@ impl Control {
             self.attempts.insert(id, a);
         }
     }
-    pub fn report(&mut self, legacy: Vec<u8>) -> Vec<u8> {
+    pub fn report(&mut self) -> Vec<u8> {
         let inbox = self
             .ch
             .as_ref()
@@ -488,32 +432,11 @@ impl Control {
             .into_iter()
             .map(|(at, m)| {
                 let received = at.saturating_duration_since(self.origin).as_micros() as i64;
-                let mut economical = true;
-                if let Message::Offered(k, Some((o, _, pages))) = &m {
-                    if let Some(a) = self
-                        .attempts
-                        .get(&k.lease)
-                        .filter(|a| a.awaiting_answer(k, received))
-                    {
-                        let extra = o.end.saturating_sub(a.lookup.local_tokens);
-                        let path = a.estimated_read_path(k, &self.layout, o.end, pages);
-                        economical = path.is_some_and(|p| {
-                            self.costs[p.bucket].economical(extra, p.remote, received)
-                        });
-                        tracing::debug!(
-                            lease = k.lease,
-                            extra,
-                            ?path,
-                            economical,
-                            "sharded peer group choice"
-                        );
-                    }
-                }
-                (received, economical, m)
+                (received, m)
             })
             .collect();
         Report {
-            legacy,
+            now_us: self.origin.elapsed().as_micros() as i64,
             retirement_bound_ms: self.retirement_bound_ms,
             quarantine_us: self.quarantine_us,
             can_serve_disk: self.pusher.can_serve_disk(),
@@ -524,35 +447,28 @@ impl Control {
         }
         .encode()
     }
-    pub fn unpack(reports: &[Vec<u8>]) -> Result<(Vec<Vec<u8>>, Vec<Report>), PeerError> {
-        let mut rs = reports
+    pub fn unpack(reports: &[Vec<u8>]) -> Result<Vec<Report>, PeerError> {
+        reports
             .iter()
             .map(|b| Report::decode(b).ok_or(PeerError::Report))
-            .collect::<Result<Vec<_>, _>>()?;
-        let legacy = rs
-            .iter_mut()
-            .map(|r| std::mem::take(&mut r.legacy))
-            .collect();
-        Ok((legacy, rs))
+            .collect()
     }
-    fn receive(
-        &mut self,
-        received: i64,
-        economical: bool,
-        m: Message,
-        s: &mut Scheduler,
-        round: &mut PeerRound,
-    ) {
+    fn receive(&mut self, received: i64, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
         let now = round.now_us;
         match &m {
             Message::LayoutReply(id, g, sid, d, wire) => {
                 if !self.admission
-                    || *sid != self.layout.semantic
                     || self
                         .attempts
                         .get(id)
                         .is_none_or(|a| a.lookup.holder != g.name)
                 {
+                    return;
+                }
+                if *sid != self.layout.semantic {
+                    if let Some(attempt) = self.attempts.get_mut(id) {
+                        attempt.reject_discovery(round);
+                    }
                     return;
                 }
                 let Some(source) = Replica::decode(*sid, wire.clone()) else {
@@ -617,10 +533,16 @@ impl Control {
                     }
                     let count = round.events.len();
                     let decisions = round.decisions.len();
-                    a.answer(&m, received, economical, round);
+                    a.answer(&m, received, round);
                     if self.rank == 0 && round.decisions.len() != decisions {
                         if let Some(meter) = &self.meter {
-                            meter.decision("adaptive_recompute");
+                            meter.decision(
+                                round
+                                    .decisions
+                                    .last()
+                                    .expect("an answer recorded a decision")
+                                    .1,
+                            );
                         }
                     }
                     tracing::debug!(
@@ -633,8 +555,8 @@ impl Control {
                     );
                 }
             }
-            Message::Pin(k, o) if k.holder == self.gen => {
-                if !self.admission {
+            Message::Pin(k, o) => {
+                if !self.admission || k.holder != self.gen {
                     self.send(Message::Grant(k.clone(), o.clone(), false));
                     return;
                 }
@@ -754,8 +676,8 @@ impl Control {
                 a.set_lookup_deadline(deadline);
             }
         }
-        for (received, economical, m) in first.messages.drain(..) {
-            self.receive(received, economical, m, s, round);
+        for (received, m) in first.messages.drain(..) {
+            self.receive(received, m, s, round);
         }
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
@@ -794,31 +716,19 @@ impl Control {
         }
         let mut outgoing = Vec::new();
         for a in self.attempts.values_mut() {
+            if self.async_host {
+                if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
+                    self.votes.push(v);
+                }
+            }
             let (v, m) = a.tick(
+                self.retirement_bound_ms,
                 reads,
                 self.meter.as_ref().map(|m| (m, self.rank)),
                 self.push_timeout,
                 now,
                 round,
             );
-            if self.rank == 0 {
-                if let Some((path, extra, elapsed, hit)) = a.take_read_sample(now) {
-                    let measured = if hit {
-                        elapsed
-                    } else {
-                        elapsed.max(i64::from(extra) * ReadCost::PREFILL_US_PER_TOKEN as i64)
-                    };
-                    self.costs[path.bucket].observe(extra, path.remote, measured);
-                    tracing::debug!(
-                        lease = a.lookup.lease.id,
-                        ?path,
-                        extra,
-                        elapsed,
-                        hit,
-                        "sharded peer read outcome"
-                    );
-                }
-            }
             if let Some(v) = v {
                 self.votes.push(v);
             }
@@ -836,9 +746,16 @@ impl Control {
         for m in outgoing {
             self.send(m);
         }
-        let expired = self
-            .offers
-            .expire(now, retirement_bound_ms, s, self.pusher.as_ref());
+        let expired = self.offers.expire(
+            now,
+            if self.require_retirement {
+                0
+            } else {
+                retirement_bound_ms
+            },
+            s,
+            self.pusher.as_ref(),
+        );
         self.votes.extend(expired);
         round.events.append(&mut self.missing);
         Ok(())
@@ -848,21 +765,6 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn group_cost_uses_incremental_tokens_and_periodically_rechecks_a_slow_path() {
-        let mut cost = ReadCost::default();
-        assert!(!cost.economical(0, true, 1));
-        assert!(cost.economical(1280, true, 1));
-        cost.observe(1280, true, 72_000);
-        assert!(cost.economical(1280, true, 2));
-        assert!(!cost.economical(128, true, 2));
-        let mut slow = ReadCost::default();
-        slow.observe(8192, true, 2_000_000);
-        assert!(slow.economical(8192, true, 1));
-        assert!(!slow.economical(8192, true, 2));
-        assert!(slow.economical(8192, true, 30_000_001));
-    }
 
     #[test]
     fn late_releases_retry_fairly_and_only_matching_terminal_acks_unblock_a_holder() {

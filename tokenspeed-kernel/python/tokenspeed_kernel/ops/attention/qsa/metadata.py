@@ -47,10 +47,12 @@ class QSAWorkspace:
     ) -> None:
         self.allocation_region = allocation_region
         self.runners: dict[torch.device, Any] = {}
+        self.unity_gates: dict[torch.device, torch.Tensor] = {}
 
     def clear(self) -> None:
-        """Release cached eager plans and scratch without invalidating graphs."""
+        """Drop eager cache entries. Capture owners retain their resources."""
         self.runners.clear()
+        self.unity_gates.clear()
 
 
 @dataclass(frozen=True)
@@ -65,12 +67,16 @@ class QSASparseMetadata:
     zero-based causal positions, consecutive within each request's prefill span.
     ``query_start_loc`` is the CPU cumulative
     query length tuple, including both endpoints, so groups never cross requests.
+    ``cu_query_lens``, when supplied, is an int32 device tensor containing
+    the same cumulative offsets as ``query_start_loc``.
     ``seq_lens`` is the live int32 [requests] KV length, shared with the forward
     layout. Each nonempty query span ends at its request's KV length.
     ``page_size`` is the physical cache page size; ``block_size`` is the
     indexer's compression ratio. Cache padding must contain finite values.
     ``workspace`` owns reusable plans for this KV pool. Direct CUDA Graph
     capture must run inside ``tokenspeed_kernel.workspace.capture_session``.
+    ``decode_warmup_shape`` optionally supplies the maximum decode request
+    count and the verification query width for startup kernel preparation.
     """
 
     selected_blocks: torch.Tensor
@@ -82,6 +88,8 @@ class QSASparseMetadata:
     block_size: int
     workspace: QSAWorkspace
     seq_lens: torch.Tensor
+    decode_warmup_shape: tuple[int, int] | None = None
+    cu_query_lens: torch.Tensor | None = None
 
     def validate(
         self, rows: int, selected_width: int, *, query_width: int | None

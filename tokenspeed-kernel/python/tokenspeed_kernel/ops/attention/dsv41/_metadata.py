@@ -38,6 +38,36 @@ def index_logit_rows(columns: int) -> int:
     return max(1, INDEX_LOGIT_BYTES // (max(1, columns) * 2))
 
 
+# Tiled scorers (AMD Gluon) bound each FP32 [query rows, columns] logits tile
+# by this many bytes; one tile is live per call. TOKENSPEED_PREFILL_INDEX_LOGITS_MB
+# sets it when given. The unset default scores a capacity-wide 1M-token
+# ratio-2 decode batch (2 MiB per row) in 255-row tiles: 32 requests verifying
+# six tokens each stay whole.
+TILED_INDEX_LOGIT_BYTES = (
+    int(os.environ.get("TOKENSPEED_PREFILL_INDEX_LOGITS_MB", "512")) << 20
+)
+
+
+def tiled_index_logit_rows(columns: int, budget: int | None = None) -> int:
+    """Most query rows of one tiled scorer's [rows, columns] FP32 logits tile.
+
+    ``budget`` defaults to TILED_INDEX_LOGIT_BYTES. The scorers address a tile
+    row as int32 row * columns, so a tile also stays below 2**31 elements.
+    """
+    columns = max(1, columns)
+    budget = TILED_INDEX_LOGIT_BYTES if budget is None else budget
+    return max(1, min(budget // (columns * 4), (2**31 - 1) // columns))
+
+
+def tiled_index_logit_bytes(rows: int, columns: int) -> int:
+    """Peak scratch of one tiled index_topk call over [rows, columns] logits.
+
+    One FP32 logits tile plus its FP32 8-row block maxima.
+    """
+    tile = min(max(0, rows), tiled_index_logit_rows(columns)) * max(1, columns) * 4
+    return tile + tile // 8
+
+
 class IndexGeometry:
     def __init__(self, tensors):
         self.tensors = tensors

@@ -71,10 +71,10 @@ env:
     tokenspeed-kernel/test/ops/test_attention_mla.py::test_mla_project_value_amd_batches[8]
     tokenspeed-kernel/test/test_kernel_api_selection.py::test_kernel_api_selection[cdna5/attention.mla_project_value/gluon_mla_project_value_gfx1250/batch8-sigmoid-gate@mi450]
     # KDA: native-layout prefill and retained verification for T1 and MTP,
-    # packed convolution, uneven groups, stamps, and graph metadata refresh.
+    # packed convolution, uneven groups, and graph metadata refresh.
     tokenspeed-kernel/test/ops/test_kda_recurrent.py::test_kda_paged_prefill_preserves_native_state_layout
     tokenspeed-kernel/test/ops/attention/test_kda_retained_integration.py::test_materialize_shared_source_and_reset_private_lengths[v_major]
-    tokenspeed-kernel/test/ops/attention/test_kda_retained_integration.py::test_batched_retained_commit_packed_groups_and_stamps[False-4]
+    tokenspeed-kernel/test/ops/attention/test_kda_retained_integration.py::test_batched_retained_commit_packed_groups_and_padding[False-4]
     tokenspeed-kernel/test/ops/attention/test_kda_retained_integration.py::test_public_retained_verify_keeps_shared_source_and_materializes_endpoint[1-False]
     tokenspeed-kernel/test/ops/attention/test_kda_retained_integration.py::test_public_retained_verify_keeps_shared_source_and_materializes_endpoint[4-False]
     tokenspeed-kernel/test/ops/attention/test_kda_retained_integration.py::test_packed_verify_convolution_uses_request_boundaries

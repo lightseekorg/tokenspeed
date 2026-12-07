@@ -79,7 +79,7 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         priority=Priority.SPECIALIZED,
         traits={
             "delta_compatible": frozenset({True}),
-            "fused_output_norm": frozenset({True}),
+            "fused_output_norm": frozenset({False, True}),
             "has_delta": frozenset({False, True}),
             "hidden_dimension_contiguous": frozenset({True}),
             "inputs_on_same_gpu": frozenset({True}),
@@ -104,8 +104,6 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         block_write_idx: int,
     ) -> torch.Tensor:
         """Adapt block-major runtime storage to the Gluon token-major kernel."""
-        if out_norm_weight is None:
-            raise ValueError("Gluon AttnRes forward requires an output RMSNorm")
         return _attn_res_rmsnorm_gfx950_impl(
             layer_residual=layer_residual,
             block_residual=block_residual.transpose(0, 1),
@@ -454,8 +452,9 @@ if current_platform().is_amd:
         ),
         traits={
             "hc_count": frozenset({4}),
-            "hidden_size": frozenset({2560}),
-            "lowrank": frozenset({320}),
+            # Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+            "hidden_size": frozenset({2048, 2560}),
+            "lowrank": frozenset({256, 320}),
             "contiguous": frozenset({True}),
             "deterministic": frozenset({False, True}),
             "weights_independent": frozenset({False, True}),
