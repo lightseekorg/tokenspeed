@@ -310,6 +310,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("drop_short_prompt_end_checkpoints", &tokenspeed::SchedulerConfig::drop_short_prompt_end_checkpoints)
         .def_rw("demote_superseded_state_checkpoints",
                 &tokenspeed::SchedulerConfig::demote_superseded_state_checkpoints)
+        .def_rw("evict_host_tail_checkpoints_first", &tokenspeed::SchedulerConfig::evict_host_tail_checkpoints_first)
         .def_rw("prefix_cache_evict_policy", &tokenspeed::SchedulerConfig::prefix_cache_evict_policy)
         .def_rw("prefix_cache_gds_prefill_cost", &tokenspeed::SchedulerConfig::prefix_cache_gds_prefill_cost)
         .def_rw("prefix_cache_gds_disk_block_costs", &tokenspeed::SchedulerConfig::prefix_cache_gds_disk_block_costs)
@@ -1201,6 +1202,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             "__init__",
             [](SharedL2Pool* self, const tokenspeed::SchedulerConfig& config, std::int32_t num_lcm_blocks,
                std::int32_t headroom_lcm_blocks) {
+                if (config.evict_host_tail_checkpoints_first) {
+                    throw std::invalid_argument(
+                        "--kvstore-evict-tail-checkpoints-first requires a local write-back Host cache");
+                }
                 // A rank's default window counts its own requests; the pool
                 // counts every rank's, so it takes no default.
                 if (!config.checkpoint_retention_requests) {
