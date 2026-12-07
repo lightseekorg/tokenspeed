@@ -41,6 +41,7 @@ import torch.distributed as dist
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
+from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
 from utils import is_cdna4
 
 
@@ -225,6 +226,17 @@ class _TestMoeLayer(torch.nn.Module):
             self.register_parameter("w2_weight_bias", None)
 
 
+def _capacity(profile: _BenchmarkProfile, ep_size: int) -> int:
+    """The per-rank token capacity a server sizes this profile's workspace to."""
+    return gluon_petit_capacity(
+        profile.experts,
+        profile.top_k,
+        profile.hidden,
+        profile.logical_intermediate,
+        ep_size,
+    ).max_tokens_per_rank
+
+
 def _make_plan(profile: _BenchmarkProfile, ep_size: int) -> dict:
     return kernel_moe_plan(
         "mxfp4",
@@ -252,6 +264,7 @@ def _make_plan(profile: _BenchmarkProfile, ep_size: int) -> dict:
         features=frozenset(),
         deepep_mode=None,
         deepep_low_latency_max_num_tokens_per_gpu=None,
+        persistent_max_num_tokens_per_gpu=_capacity(profile, ep_size),
         solution="gluon",
     )
 
@@ -408,6 +421,7 @@ def test_distributed_petit_reference(profile_name):
     device = torch.device("cuda", local_rank)
     ws = _WORLD_SIZE
     layer = _TestMoeLayer(profile, ws, device)
+    capacity = _capacity(profile, ws)
     _weights(layer, profile, rank, ws)
     plan = _make_plan(profile, ws)
     kernel_moe_process_weights(plan, layer)
@@ -425,7 +439,10 @@ def test_distributed_petit_reference(profile_name):
         # For both DSv4.1 profiles, 640 tokens take the 4-warp 64-row stage-1 tile
         # (Flash 480-1,007 tokens, DSpark 352-703).
         ("stage1_m64_w4", [640] * ws),
-        ("capacity", [1024] + [1] * (ws - 1)),
+        ("capacity", [capacity] + [1] * (ws - 1)),
+        # Refreshed steps route every rank's tokens to one destination, which
+        # fills its worst-case receive pool.
+        ("full", [capacity] * ws),
     ):
         count = counts[rank]
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
@@ -526,7 +543,7 @@ def test_distributed_petit_deferred_routes(profile_name):
     for counts in (
         [0, 1, 15, 16, 31, 32, 63, 64],
         [128] * 8,
-        [1024] + [0] * 7,
+        [_capacity(profile, 8)] + [0] * 7,
     ):
         count = counts[rank]
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
