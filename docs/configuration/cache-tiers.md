@@ -632,6 +632,8 @@ requires identical layouts. A custom state recipe supplies its ABI and, when
 present, the retained DFlash draft's weight identity and layout.
 On Ascend, CPU-backed target weights preserve reusable Device KV across a same-checkpoint sleep.
 Disk reloads require released KV, a complete flushed load and an agreed version.
+Publish the complete checkpoint before starting a load and keep its files stable
+until the load returns. Later loads may reuse the directory.
 The worker retains the identity of its loaded checkpoint across remaps, including
 when a WeightStore updater is configured. A dummy bootstrap uses a private
 identity. Only a complete, replica-wide WeightStore commit moves a worker into

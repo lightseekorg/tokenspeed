@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 import inspect
-from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 import torch
@@ -47,6 +46,7 @@ from tokenspeed.runtime.layers.linear import (
     prepare_dp_linear_communication,
     release_dp_linear_communication,
 )
+from tokenspeed.runtime.layers.moe.peer_weights import peer_weights_controller_for
 from tokenspeed.runtime.layers.moe.utils import initialize_moe_config
 from tokenspeed.runtime.model_loader.weight_utils import (
     non_unit_kv_scale_message,
@@ -527,6 +527,29 @@ class ModelRunner:
             logger.exception("update_weights_from_distributed failed")
             return False, str(e)
 
+    def _weight_update_cpu_group(
+        self, models: list[torch.nn.Module]
+    ) -> torch.distributed.ProcessGroup | None:
+        """Match the ranks that enter the Host weight operation together."""
+        mapping = self.mapping
+        if (
+            mapping.has_attn_dp
+            and not mapping.requires_forward_coordination
+            and self.server_args.kvstore_storage_backend is None
+        ):
+            # Independent DP replicas reload separately. A mutable peer weight
+            # owner retains the world agreement used before its shards refresh.
+            if not any(
+                (owner := peer_weights_controller_for(model)) is not None
+                and owner.owned_updates_enabled
+                for model in models
+            ):
+                return None
+        # A pipeline's replica includes all stages. Coupled attention-DP
+        # workers (including workers sharing L3) enter the Host gate together.
+        ranks = mapping.world_group
+        return pg_manager.get_process_group("gloo", ranks) if len(ranks) > 1 else None
+
     def update_weights_from_mooncake(
         self,
         version: int,
@@ -563,14 +586,12 @@ class ModelRunner:
             self.server_args.enable_memory_saver
             and self.server_args.peer_prefix_port is not None
         )
-        preserve_update_error = False
+        update_failed = False
         try:
             with weight_update_session(
                 models,
                 require_complete=require_complete or remappable_peer,
-                cpu_group=pg_manager.get_process_group(
-                    "gloo", self.mapping.world_group
-                ),
+                cpu_group=self._weight_update_cpu_group(models),
             ):
                 result = self.model_update.update(models, version, snapshot=snapshot)
                 if self.server_args.enable_memory_saver:
@@ -579,11 +600,11 @@ class ModelRunner:
             device_module.synchronize(self.gpu_id)
             return True, f"applied model version {version}: {result}"
         except Exception as e:  # noqa: BLE001 - surface to the control plane
-            preserve_update_error = self.server_args.enable_memory_saver
+            update_failed = True
             logger.exception("update_weights_from_mooncake failed")
             return False, str(e)
         finally:
-            if preserve_update_error:
+            if update_failed and self.server_args.enable_memory_saver:
                 # A failed SDK call or post-load hook can leave work in flight.
                 try:
                     device_module.synchronize(self.gpu_id)
@@ -594,7 +615,7 @@ class ModelRunner:
             try:
                 device_module.empty_cache()
             except Exception:
-                if not preserve_update_error:
+                if not update_failed:
                     raise
                 logger.exception("Device cache cleanup after a failed weight update")
 
@@ -636,8 +657,6 @@ class ModelRunner:
                 self.server_args.enable_memory_saver
                 and self.server_args.weight_memory_policy == "discard"
             )
-            has_peer_weights = self.mapping.moe_weight_sharing_size is not None
-            coordinated_restore = require_complete or has_peer_weights
             ignored_disk_names: frozenset[str] = frozenset()
             shapes = None
             weights = None
@@ -645,15 +664,8 @@ class ModelRunner:
             peer_checkpoint_id = None
             loader = None
 
-            def _prepare_disk_load(*, fail_by_raising: bool) -> tuple[bool, str] | None:
-                """Validate disk reloadability and open the checkpoint tensor stream.
-
-                Populates the enclosing ``ignored_disk_names``, ``shapes``, and
-                ``weights`` bindings consumed by ``_counted``. When
-                ``fail_by_raising`` is True (used inside a coordinated group
-                preflight), failures raise ``ValueError``; otherwise, returns
-                ``(False, message)`` on validation failure or ``None`` on success.
-                """
+            def _prepare_disk_load() -> None:
+                """Validate and open this rank's stream before any peer starts loading."""
                 nonlocal ignored_disk_names, shapes, weights, model_path, loader
                 if require_complete:
                     ignored_disk_names = (
@@ -671,9 +683,7 @@ class ModelRunner:
                         + "), and a checkpoint holds them untransformed. Nothing was "
                         f"written; restart the engine with {model_path!r} instead"
                     )
-                    if fail_by_raising:
-                        raise ValueError(message)
-                    return False, message
+                    raise ValueError(message)
                 loader = get_model_loader(
                     LoadConfig(
                         load_format=load_format,
@@ -697,23 +707,18 @@ class ModelRunner:
                         f"{type(loader).__name__}, which does not read checkpoint "
                         "files; an in-place reload needs a file-backed format"
                     )
-                    if fail_by_raising:
-                        raise ValueError(message)
-                    return False, message
+                    raise ValueError(message)
                 folder, shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )
                 if problem is not None:
-                    if fail_by_raising:
-                        raise ValueError(f"{problem}; nothing was written")
-                    return False, f"{problem}; nothing was written"
+                    raise ValueError(f"{problem}; nothing was written")
                 if remappable_peer:
                     # Pin the stream and its peer identity to the very same snapshot.
                     model_path = folder
                 weights = loader.get_checkpoint_weights(
                     model_path, None, self.model, self.model_config.mapping
                 )
-                return None
 
             def _counted():
                 nonlocal consumed
@@ -722,34 +727,12 @@ class ModelRunner:
                     consumed += 1
                     yield name, tensor
 
-            with ExitStack() as session:
-                if coordinated_restore:
-                    # A local preparation or copy error must reach peers before
-                    # any rank enters peer quiesce or post-load collectives.
-                    cpu_group = (
-                        pg_manager.get_process_group("gloo", self.mapping.world_group)
-                        if len(self.mapping.world_group) > 1
-                        else None
-                    )
-                    session.enter_context(
-                        weight_update_session(
-                            [self.model],
-                            require_complete=require_complete,
-                            cpu_group=cpu_group,
-                            preflight=lambda: _prepare_disk_load(fail_by_raising=True),
-                        )
-                    )
-                else:
-                    failure = _prepare_disk_load(fail_by_raising=False)
-                    if failure is not None:
-                        return failure
-                    session.enter_context(
-                        weight_update_session(
-                            [self.model],
-                            require_complete=require_complete,
-                            cpu_group=None,
-                        )
-                    )
+            with weight_update_session(
+                [self.model],
+                require_complete=require_complete,
+                cpu_group=self._weight_update_cpu_group([self.model]),
+                preflight=_prepare_disk_load,
+            ):
                 # Same session and KV-cache scale screen as a distributed load.
                 rejected: list[str] = []
                 try:

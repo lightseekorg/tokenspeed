@@ -366,8 +366,12 @@ def test_runner_uses_the_global_rank_as_reader_rank_and_wraps_a_session(
     torch.cuda.synchronize.assert_called_once()
 
 
-def test_runner_turns_an_sdk_error_into_a_failed_result(sdk, monkeypatch):
-    monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock())
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_runner_turns_an_sdk_error_into_a_failed_result(
+    sdk, monkeypatch, cleanup_fails
+):
+    cleanup_error = RuntimeError("cache cleanup failed") if cleanup_fails else None
+    monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock(side_effect=cleanup_error))
     monkeypatch.setattr(torch.cuda, "synchronize", mock.Mock())
     sdk.fail_with = RuntimeError("store unreachable")
     runner = _runner(_model_update_args())

@@ -169,6 +169,7 @@ def _runner(model: torch.nn.Module, booted_from: Path) -> ModelRunner:
     )
     runner.server_args = SimpleNamespace(
         enable_memory_saver=False,
+        kvstore_storage_backend=None,
         weight_memory_policy=None,
         peer_prefix_port=None,
         model_update_config=None,
@@ -310,6 +311,87 @@ def test_disk_copy_failure_aborts_before_post_load_without_a_peer(
     ) in message
     commit.assert_not_called()
     assert not model._weight_update_active
+
+
+def _check_partial_disk_update_group(rank, root):
+    root = Path(root)
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        mapping = Mapping(rank=rank, world_size=2)
+        pg_manager.register_process_group("gloo", mapping.world_group, dist.group.WORLD)
+        model = make_qwen3_model(tied=True, mapping=mapping)
+        runner = _runner(model, root)
+        runner.mapping = runner.model_config.mapping = mapping
+        req = UpdateWeightFromDiskReqInput(model_path=str(root / "partial"))
+        backend = mock.Mock()
+        if rank == 1:
+            backend.synchronize.side_effect = RuntimeError("device copy failed")
+        with (
+            mock.patch.object(torch, "get_device_module", return_value=backend),
+            mock.patch.object(
+                model, "end_weight_update", wraps=model.end_weight_update
+            ) as commit,
+        ):
+            ok, message = runner.update_weights_from_disk(req)
+        assert not ok and "device copy failed" in message, message
+        commit.assert_not_called()
+
+        # A request to one independent replica must finish without rank 1
+        # entering either the reload or its post-load agreement collective.
+        if rank == 0:
+            mapping = Mapping(
+                rank=0,
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_weight_sharing_size=2,
+                dense_tp_size=1,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            )
+            model = make_qwen3_model(tied=True, mapping=mapping)
+            runner = _runner(model, root)
+            runner.mapping = runner.model_config.mapping = mapping
+            ok, message = runner.update_weights_from_disk(req)
+            assert ok, message
+            weight_name = "model.embed_tokens.weight"
+            disk_weight = qwen3_checkpoint()[weight_name]
+            torch.testing.assert_close(model.model.embed_tokens.weight, disk_weight)
+
+            def sdk_update(models, version, *, snapshot):
+                models[0].load_weights([(weight_name, disk_weight + version)])
+
+            runner.model_update = SimpleNamespace(update=sdk_update)
+            with mock.patch.object(torch, "get_device_module", return_value=backend):
+                ok, message = runner.update_weights_from_mooncake(
+                    2, [model], require_complete=False
+                )
+            assert ok, message
+            torch.testing.assert_close(model.model.embed_tokens.weight, disk_weight + 2)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo required")
+def test_partial_disk_update_agrees_copy_errors_only_across_participating_ranks(
+    tmp_path,
+):
+    _write_qwen3_checkpoint(
+        tmp_path / "partial",
+        {"model.embed_tokens.weight": qwen3_checkpoint()["model.embed_tokens.weight"]},
+        "safetensors",
+    )
+    torch.multiprocessing.spawn(
+        _check_partial_disk_update_group, args=(str(tmp_path),), nprocs=2
+    )
 
 
 @pytest.mark.parametrize("complete", [False, True])
