@@ -1375,6 +1375,7 @@ class TestAttnResTests:
         it takes."""
         layer = SimpleNamespace(
             _premixed_input=None,
+            _banked_input=None,
             _attnres_scores=object(),
             moe_tail=None,
             _fused_attnres_graph_available=mock.Mock(return_value=True),
@@ -1541,6 +1542,7 @@ class TestAttnResTests:
                 partials = tuple(object() for _ in range(6)) if combined else None
                 layer = SimpleNamespace(
                     _premixed_input=None,
+                    _banked_input=None,
                     _attnres_scores=None,
                     _attnres_score_args=mock.Mock(return_value=()),
                     moe_tail=None,
@@ -1576,6 +1578,7 @@ class TestAttnResTests:
                     is_moe_layer=False,
                     mlp=mock.Mock(return_value=torch.zeros_like(prefix)),
                 )
+                _bind_dense_mlp(layer)
                 hidden_states, block_residual = object(), torch.zeros(1, 8, _HIDDEN)
                 with (
                     mock.patch.object(
@@ -1878,6 +1881,9 @@ def test_padded_prefill_replay_keeps_every_attnres_row(bucket):
         BreakableCapture,
         break_here,
     )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
     hidden = 7168
     generator = torch.Generator(device="cuda").manual_seed(bucket)
@@ -1936,7 +1942,10 @@ def test_padded_prefill_replay_keeps_every_attnres_row(bucket):
 
     fill(bucket)
     layer(lambda: attention_rows)
-    cap = BreakableCapture(live_rows=True)
+    cap = BreakableCapture(
+        live_rows=True,
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+    )
     with cap:
         captured = layer(lambda: break_here(torch.clone, attention_out, attention_rows))
     for live in (bucket, bucket - 1, bucket // 2 + 3, 1, None):

@@ -910,11 +910,10 @@ def test_dcp_decode_records_core_on_the_real_k31_selection(monkeypatch, solution
 @pytest.mark.parametrize("kvp", [1, 8])
 def test_real_gfx1250_k31_sparse_leaf_selection(monkeypatch, kvp):
     """KVP1 remains native, while KVP8 uses the native LSE decode core and
-    keeps portable candidate scoring/merge rather than claiming gfx950's
-    records or owned-page paths."""
+    gfx1250's index candidate scoring rather than claiming gfx950's records
+    core or owned top-k."""
     from tokenspeed_kernel.selection import select_kernel
 
-    dsa = backends.dsa
     backend = object.__new__(dsa.DSABackend)
     values = dict(
         _K31_SPARSE_LEAF,
@@ -950,7 +949,7 @@ def test_real_gfx1250_k31_sparse_leaf_selection(monkeypatch, kvp):
             "dsa_prefill(q_len=1, return_lse=True)": "triton_dsa_prefill",
             "dsa_decode(q_len=1, return_lse=True)": ("gluon_dsa_decode_lse_gfx1250"),
             "dsa_decode(q_len=4, return_lse=True)": ("gluon_dsa_decode_lse_gfx1250"),
-            "dsa_index_candidates": "triton_dsa_sharded_index_candidates",
+            "dsa_index_candidates": "gluon_dsa_index_candidates_gfx1250",
         }
     assert not backend._owned_decode_topk
     assert not backend._dcp_decode_records_core
