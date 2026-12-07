@@ -120,16 +120,33 @@ KvEventBatch KvEventPrefixView::applyMutationsForTest(std::span<const KvEventMut
 
 template <bool TrackStats>
 KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutation> mutations, ApplyStats* stats) {
-    std::vector<std::uint64_t> removed_candidates;
-    std::vector<std::uint64_t> updated_order;
-    std::unordered_set<std::uint64_t> updated_set;
-    updated_order.reserve(mutations.size());
-    updated_set.reserve(mutations.size());
+    if (mutations.empty()) return {};
+    // A wrapped generation must not alias one retained by a live node.
+    if (round_ == std::numeric_limits<std::uint64_t>::max()) {
+        for (auto& [hash, node] : nodes_) {
+            node.updated_round = 0;
+            node.visited_round = 0;
+            node.updated_child_round = 0;
+        }
+        round_ = 0;
+    }
+    ++round_;
+    removed_candidates_.clear();
+    updated_order_.clear();
+    pending_.clear();
+    visited_.clear();
+    removed_.clear();
+    stored_.clear();
+
     for (const auto& mutation : mutations) {
         const auto hash = mutation.block_hash;
+        Node* node_ptr = nullptr;
         if (mutation.stored) {
             const auto& stored = *mutation.stored;
             if (stored.block_hash != hash) throw std::invalid_argument("event descriptor hash mismatch");
+            if (stored.parent_block_hash == hash) {
+                throw std::invalid_argument("a routing boundary cannot be its own parent");
+            }
             auto& node = nodes_[hash];
             if (node.registered && node.parent != stored.parent_block_hash) {
                 throw std::invalid_argument("a routing boundary cannot change its parent");
@@ -137,31 +154,47 @@ KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutati
             if (mutation.resident == std::array<bool, kNumKvEventMedia>{}) {
                 throw std::invalid_argument("a stored routing boundary must be resident somewhere");
             }
+            node.hash = hash;
             node.parent = stored.parent_block_hash;
             node.registered = true;
-            if (node.parent) nodes_[*node.parent].children.insert(hash);
+            if (node.parent) {
+                auto& parent_node = nodes_[*node.parent];
+                parent_node.hash = *node.parent;
+                parent_node.children.insert(hash);
+                node.parent_ptr = &parent_node;
+            } else {
+                node.parent_ptr = nullptr;
+            }
             node.descriptor = mutation.stored;
             node.resident = mutation.resident;
+            node_ptr = &node;
         } else {
             const auto it = nodes_.find(hash);
             if (it == nodes_.end()) continue;
             it->second.descriptor.reset();
             it->second.resident = {};
-            removed_candidates.push_back(hash);
+            removed_candidates_.push_back(hash);
+            node_ptr = &it->second;
         }
-        if (updated_set.insert(hash).second) updated_order.push_back(hash);
+        if (node_ptr->updated_round != round_) {
+            node_ptr->updated_round = round_;
+            updated_order_.push_back(node_ptr);
+        }
     }
-    // Start at mutated nodes whose immediate parent did not mutate. A
-    // visibility change can reach one of these nodes again through an
-    // unchanged parent, so emit only the net change after propagation.
-    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> updated_children;
-    std::vector<std::uint64_t> pending;
-    for (const auto hash : updated_order) {
-        const auto parent = nodes_.at(hash).parent;
-        if (parent && updated_set.contains(*parent)) {
-            updated_children[*parent].push_back(hash);
+    // Start at mutated nodes whose immediate parent did not mutate. Link
+    // mutated children onto their mutated parent via an intrusive per-round
+    // list so unchanged-parent propagation still reaches them without a map.
+    for (Node* node : updated_order_) {
+        Node* parent = node->parent_ptr;
+        if (parent && parent->updated_round == round_) {
+            if (parent->updated_child_round != round_) {
+                parent->updated_child_round = round_;
+                parent->first_updated_child = nullptr;
+            }
+            node->next_updated_sibling = parent->first_updated_child;
+            parent->first_updated_child = node;
         } else {
-            pending.push_back(hash);
+            pending_.push_back(node);
         }
     }
 
@@ -171,68 +204,92 @@ KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutati
     constexpr auto kHost = static_cast<std::size_t>(KvEventMedium::kHost);
     constexpr auto kDisk = static_cast<std::size_t>(KvEventMedium::kDisk);
     const auto visible_anywhere = [](const auto& visible) { return std::ranges::any_of(visible, std::identity{}); };
-    std::unordered_map<std::uint64_t, std::pair<std::array<bool, kNumKvEventMedia>, std::int32_t>> initial_state;
-    while (!pending.empty()) {
-        const auto hash = pending.back();
-        pending.pop_back();
+    while (!pending_.empty()) {
+        Node* node = pending_.back();
+        pending_.pop_back();
         if constexpr (TrackStats) ++stats->visited_nodes;
-        auto& node = nodes_.at(hash);
-        const Node* parent = node.parent ? &nodes_.at(*node.parent) : nullptr;
+        const Node* parent = node->parent_ptr;
         const bool parent_visible = parent == nullptr || visible_anywhere(parent->visible);
-        const auto prev_visible = node.visible;
-        const auto prev_depth = node.depth;
-        initial_state.try_emplace(hash, prev_visible, prev_depth);
-        node.visible = {
-            node.resident[kDevice] && (parent == nullptr || parent->visible[kDevice]),
-            node.resident[kHost] && parent_visible,
-            node.resident[kDisk] && parent_visible,
-        };
-        if (visible_anywhere(node.visible)) {
-            node.depth = parent == nullptr ? 0 : parent->depth + 1;
+        const auto prev_visible = node->visible;
+        const auto prev_depth = node->depth;
+        if (node->visited_round != round_) {
+            node->visited_round = round_;
+            node->was_visible = prev_visible;
+            node->was_depth = prev_depth;
+            visited_.push_back(node);
         }
-        const bool propagate_all = node.visible[kDevice] != prev_visible[kDevice] ||
-                                   visible_anywhere(node.visible) != visible_anywhere(prev_visible) ||
-                                   (visible_anywhere(node.visible) && node.depth != prev_depth);
+        node->visible = {
+            node->resident[kDevice] && (parent == nullptr || parent->visible[kDevice]),
+            node->resident[kHost] && parent_visible,
+            node->resident[kDisk] && parent_visible,
+        };
+        if (visible_anywhere(node->visible)) {
+            node->depth = parent == nullptr ? 0 : parent->depth + 1;
+        }
+        const bool propagate_all = node->visible[kDevice] != prev_visible[kDevice] ||
+                                   visible_anywhere(node->visible) != visible_anywhere(prev_visible) ||
+                                   (visible_anywhere(node->visible) && node->depth != prev_depth);
         if (propagate_all) {
-            pending.insert(pending.end(), node.children.begin(), node.children.end());
-        } else if (const auto children = updated_children.find(hash); children != updated_children.end()) {
-            pending.insert(pending.end(), children->second.begin(), children->second.end());
+            for (const auto child_hash : node->children) {
+                pending_.push_back(&nodes_.at(child_hash));
+            }
+        } else if (node->updated_child_round == round_) {
+            for (Node* child = node->first_updated_child; child != nullptr; child = child->next_updated_sibling) {
+                pending_.push_back(child);
+            }
         }
     }
-    std::vector<std::tuple<std::int32_t, std::uint8_t, std::uint64_t>> removed, stored;
     std::size_t token_count = 0;
-    for (const auto& [hash, state] : initial_state) {
-        const auto& [was_visible, was_depth] = state;
-        const auto& node = nodes_.at(hash);
+    for (const Node* node : visited_) {
         for (std::size_t medium = 0; medium < kNumKvEventMedia; ++medium) {
-            if (was_visible[medium] == node.visible[medium]) continue;
-            if (node.visible[medium]) {
-                stored.emplace_back(node.depth, static_cast<std::uint8_t>(medium), hash);
-                const auto count = node.descriptor->token_ids.size();
+            if (node->was_visible[medium] == node->visible[medium]) continue;
+            if (node->visible[medium]) {
+                stored_.push_back(StoredEntry{
+                    .depth = node->depth,
+                    .medium = static_cast<std::uint8_t>(medium),
+                    .hash = node->hash,
+                    .node = node,
+                });
+                const auto count = node->descriptor->token_ids.size();
                 if (count > std::numeric_limits<std::size_t>::max() - token_count) {
                     throw std::length_error("KV event token count overflows size_t");
                 }
                 token_count += count;
             } else {
-                removed.emplace_back(was_depth, static_cast<std::uint8_t>(medium), hash);
+                removed_.push_back(RemovedEntry{
+                    .depth = node->was_depth,
+                    .medium = static_cast<std::uint8_t>(medium),
+                    .hash = node->hash,
+                });
             }
         }
     }
     // Removals are leaf-first and stores are parent-first.
-    std::sort(removed.begin(), removed.end(), std::greater<>());
-    std::sort(stored.begin(), stored.end());
+    std::sort(removed_.begin(), removed_.end(), [](const RemovedEntry& lhs, const RemovedEntry& rhs) {
+        return std::tie(lhs.depth, lhs.medium, lhs.hash) > std::tie(rhs.depth, rhs.medium, rhs.hash);
+    });
+    std::sort(stored_.begin(), stored_.end(), [](const StoredEntry& lhs, const StoredEntry& rhs) {
+        return std::tie(lhs.depth, lhs.medium, lhs.hash) < std::tie(rhs.depth, rhs.medium, rhs.hash);
+    });
     KvEventBatch result;
-    const auto count = removed.size() + stored.size();
+    const auto count = removed_.size() + stored_.size();
     result.Reserve(count, count, token_count);
-    for (const auto& [depth, medium, hash] : removed) {
-        result.Remove(std::span{&hash, 1}, static_cast<KvEventMedium>(medium));
+    for (const auto& entry : removed_) {
+        result.Remove(std::span{&entry.hash, 1}, static_cast<KvEventMedium>(entry.medium));
     }
-    for (const auto& [depth, medium, hash] : stored) {
-        const auto& descriptor = *nodes_.at(hash).descriptor;
+    for (const auto& entry : stored_) {
+        const auto& descriptor = *entry.node->descriptor;
         result.Store(std::span{&descriptor.block_hash, 1}, descriptor.parent_block_hash, descriptor.token_ids,
-                     descriptor.block_size, static_cast<KvEventMedium>(medium));
+                     descriptor.block_size, static_cast<KvEventMedium>(entry.medium));
     }
-    for (const auto hash : removed_candidates) Prune(hash);
+    // Release Node* references from reused buffers before Prune erases nodes.
+    updated_order_.clear();
+    pending_.clear();
+    visited_.clear();
+    stored_.clear();
+    removed_.clear();
+    for (const auto hash : removed_candidates_) Prune(hash);
+    removed_candidates_.clear();
     return result;
 }
 
