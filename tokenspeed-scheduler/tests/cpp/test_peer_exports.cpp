@@ -50,7 +50,7 @@ PeerConfig Config() {
                       .lookup_timeout_us = 100,
                       .min_fetch_tokens = kP,
                       .landing_tier = PeerLandingTier::kDevice,
-                      .max_host_landing_blocks = 0,
+                      .max_host_landing_bytes = 0,
                       .host_ready_timeout_us = 0};
 }
 

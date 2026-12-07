@@ -47,6 +47,7 @@ use ts_control::{
         },
         read::Arena,
         registered::{Member, Replica as RegisteredReplica},
+        v1::Message,
         Peer, PeerListener, PeerSettings, PeerTransfers,
     },
 };
@@ -198,7 +199,6 @@ fn make_scheduler(
     device_lcm_pages: usize,
     with_disk: bool,
     versioned_shards: bool,
-    host_landing: bool,
 ) -> Scheduler {
     interpreter();
     let (snap_pages, max_retract) = if width == 8 {
@@ -223,22 +223,19 @@ fn make_scheduler(
                                              min_clean_tokens=0, require_reuse_for_cleaning=False)",
             host_pages = HOST_LCM_BLOCKS + 1,
             disk_pages = DISK_LCM_BLOCKS + 1,
-            max_host_blocks = 4 * width,
-            max_write_blocks = 2 * width,
+            max_host_blocks = HOST_LCM_BLOCKS * width,
+            max_write_blocks = HOST_LCM_BLOCKS * width,
         )
     } else {
         format!(
             "cfg.num_device_pages = {device_lcm_pages}\n\
              cfg.num_snapshot_pages = 1\n\
-             cfg.disable_l2_cache = True"
+             cfg.disable_l2_cache = False; cfg.num_host_pages = {host_pages}; cfg.host_group_packing = [{width}, 1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack",
+            host_pages = HOST_LCM_BLOCKS + 1,
         )
     };
     let vs = if versioned_shards { "True" } else { "False" };
-    let (tier, credits, ready_timeout) = if host_landing {
-        ("Host", 8, 2_000_000)
-    } else {
-        ("Device", 0, 0)
-    };
+    let landing_bytes = HOST_LCM_BLOCKS * BLOCK_BYTES;
     let role = if width == 8 { "P" } else { "Fused" };
     Python::attach(|py| {
         let code = format!(
@@ -279,9 +276,9 @@ cfg.peer_config = ts.PeerConfig(
     hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000,
     min_fetch_tokens={PAGE},
-    landing_tier=ts.PeerLandingTier.{tier},
-    max_host_landing_blocks={credits},
-    host_ready_timeout_us={ready_timeout},
+    landing_tier=ts.PeerLandingTier.Host,
+    max_host_landing_bytes={landing_bytes}, host_block_bytes=[{BLOCK_BYTES}, {BLOCK_BYTES}], host_rank_count={width},
+    host_ready_timeout_us=2_000_000,
     versioned_shards={vs},
 )
 result = ts.Scheduler(cfg)
@@ -520,7 +517,6 @@ impl MultiRankReplica {
             100,
             custom_pusher,
             None,
-            false,
         )
     }
 
@@ -540,7 +536,6 @@ impl MultiRankReplica {
         retirement_bound_ms: u32,
         custom_pusher: Option<Arc<dyn PagePusher>>,
         disk_enabled_flags: Option<Vec<Arc<AtomicBool>>>,
-        host_landing: bool,
     ) -> Self {
         let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
@@ -716,7 +711,6 @@ impl MultiRankReplica {
                 device_lcm_pages,
                 with_disk,
                 versioned_shards,
-                host_landing,
             )));
             let pusher: Arc<dyn PagePusher> = if let Some(custom) = custom_pusher.clone() {
                 custom
@@ -894,7 +888,12 @@ impl MultiRankReplica {
             if r.rank == 0 {
                 for ev in &round.events {
                     if ev.kind == PeerEventKind::LookupAnswered && ev.num_tokens > 0 {
-                        self.last_offered_pages = ev.pages.clone();
+                        let Some(Message::Offered(_, Some((_, _, pages)))) =
+                            Message::decode(&ev.checkpoint, true)
+                        else {
+                            panic!("expected a positive lookup checkpoint");
+                        };
+                        self.last_offered_pages = pages;
                     }
                     if ev.kind == PeerEventKind::FetchFrozen {
                         self.saw_frozen = true;
@@ -1021,12 +1020,10 @@ impl MultiRankReplica {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.round();
-            let stats = self.ranks[0].scheduler.lock().disk_stats();
             let busy = self
                 .ranks
                 .iter()
-                .any(|r| !r.in_flight.is_empty() || !r.acks.is_empty())
-                || stats.queued_cleanings > 0;
+                .any(|r| !r.in_flight.is_empty() || !r.acks.is_empty());
             if !busy {
                 return;
             }
@@ -1117,7 +1114,9 @@ fn verify_landed_bytes(
             let local_dst = 1 + ((dst.block_id - 1) as u64) / reader.width as u64;
             let holder_rank = ((src.block_id - 1) as usize) % holder.width;
             let expected = &holder.on_disk[&(holder_rank, 0, src.block_id)];
-            let dst_addr = reader.ranks[reader_rank].kv_dev_base + local_dst * BLOCK_BYTES as u64;
+            let dst_addr = reader.ranks[reader_rank].kv_dev_base
+                + 0x60_000
+                + (local_dst - 1) * BLOCK_BYTES as u64;
             let actual = arena.read_bytes(dst_addr, BLOCK_BYTES);
             assert_eq!(
                 actual, *expected,
@@ -1128,8 +1127,9 @@ fn verify_landed_bytes(
             // State checkpoint: replicated across all 8 reader ranks with TP8 head slicing.
             let state_bytes = STATE_GLOBAL_HEADS * STATE_HEAD_BYTES / reader.width;
             for reader_rank in 0..reader.width {
-                let dst_addr = reader.ranks[reader_rank].st_dev_base
-                    + (dst.block_id as u64) * state_bytes as u64;
+                let dst_addr = reader.ranks[reader_rank].kv_dev_base
+                    + 0x60_000
+                    + (dst.block_id - 1) as u64 * BLOCK_BYTES as u64;
                 let actual = arena.read_bytes(dst_addr, state_bytes);
                 let expected = if holder.width == 1 {
                     let full_state = &holder.on_disk[&(0, 1, src.block_id)];
@@ -1182,8 +1182,11 @@ fn tp8_kvp8_holder_disk_to_tp8_kvp8_reader_hybrid() {
     // Warm an 8-page (32-token) prompt so ALL 8 KVP8 ranks own Disk KV blocks + State checkpoint.
     let prefix: Vec<i32> = (1..=8 * PAGE).collect();
     holder.run_to_finish("seed", prefix.clone());
-    // Push seed out of Device (4 state blocks) and Host (8 state blocks) onto Disk!
-    holder.evict_all_device_and_host(10_000, 8, 12);
+    let other_prefix: Vec<i32> = (200..200 + 2 * PAGE).collect();
+    holder.run_to_finish("second-seed", other_prefix.clone());
+    // Push both seeds out of Device (4 state blocks) and Host (8 state blocks) onto Disk!
+    // With one live State slot per request, 8-page prompts leave the 2-page seed on Device.
+    holder.evict_all_device_and_host(10_000, 4, 24);
 
     // Reader requests `prefix` + 1 new page from TP8 holder.
     let mut prompt = prefix.clone();
@@ -1209,6 +1212,24 @@ fn tp8_kvp8_holder_disk_to_tp8_kvp8_reader_hybrid() {
 
     // Finish reader request and verify zero leaked pins or leases on both sides.
     reader.finish_request("tp8-disk-hit");
+
+    // Reuse this reader after its first transfer. Only the last page is new.
+    reader.run_to_finish("local-prefix", other_prefix[..PAGE as usize].to_vec());
+    let mut follow = other_prefix;
+    follow.extend(91_000..91_000 + PAGE);
+    let (landed, suffix) = drive_peer_landing(&mut holder, &mut reader, "one-page-gain", follow);
+    assert_eq!(suffix.begin_tokens, PAGE);
+    assert_eq!(suffix.end_tokens - suffix.begin_tokens, PAGE);
+    assert_eq!(landed, suffix.end_tokens);
+    assert!(suffix.destinations.iter().all(|p| p.tier == PeerTier::Host));
+    verify_landed_bytes(
+        &holder,
+        &reader,
+        &arena,
+        &reader.last_offered_pages,
+        &suffix,
+    );
+    reader.finish_request("one-page-gain");
     holder.assert_no_leaked_pins();
     reader.assert_no_leaked_pins();
 }
@@ -1244,7 +1265,6 @@ fn single_member_reader_lands_on_host_before_prefill() {
         0,
         None,
         None,
-        true,
     );
     let prefix: Vec<i32> = (1..=4 * PAGE).collect();
     holder.run_to_finish("host-seed", prefix.clone());
@@ -1292,6 +1312,31 @@ fn verify_single_holder_landing(reader_width: usize) {
 
     let mut prompt = prefix.clone();
     prompt.extend(80_000..80_000 + PAGE);
+    if reader_width == 1 {
+        // Single-member Host reservations run in the peer worker.
+        let id = "disk-to-host";
+        reader.submit_requests(&[req_spec(id, prompt, &holder.name)]);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            holder.round();
+            let (rows, fetches) = reader.round();
+            assert!(fetches.is_empty());
+            if let Some((_, landed)) = rows.into_iter().find(|(rid, _)| rid == id) {
+                assert_eq!(landed, prefix.len() as i32);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reader
+            .last_offered_pages
+            .iter()
+            .any(|p| p.tier == PeerTier::Disk));
+        reader.finish_request(id);
+        holder.assert_no_leaked_pins();
+        reader.assert_no_leaked_pins();
+        return;
+    }
     let (landed_prefix, fetch) =
         drive_peer_landing(&mut holder, &mut reader, "tp1-to-tp8-disk", prompt);
 
@@ -1759,7 +1804,7 @@ impl PagePusher for ToggleDiskPusher {
 #[test]
 fn disk_pin_uses_the_reported_replica_capability_on_every_rank() {
     let semantic = [0x8a; 32];
-    let arena = Arena::new(ARENA_BASE_OFFSET as usize + 9 * 0x80_000);
+    let arena = Arena::new(ARENA_BASE_OFFSET as usize + 16 * 0x80_000);
     let flags: Vec<_> = (0..8).map(|_| Arc::new(AtomicBool::new(true))).collect();
     let mut holder = MultiRankReplica::start_with_full_options(
         8,
@@ -1776,10 +1821,9 @@ fn disk_pin_uses_the_reported_replica_capability_on_every_rank() {
         100,
         None,
         Some(flags.clone()),
-        false,
     );
     let mut reader = MultiRankReplica::start(
-        1,
+        8,
         55,
         READER_DEVICE_LCM,
         false,
@@ -1904,7 +1948,6 @@ fn non_leader_member_disk_quarantine_truncates_offers_to_device_host_and_reports
         0,
         None,
         Some(flags.clone()),
-        false,
     );
     let prom_dir = std::env::temp_dir().join(format!(
         "ts-peer-quar-prom-{}-{}",
@@ -2057,6 +2100,13 @@ fn a_short_read_below_the_breaker_threshold_preserves_healthy_rows() {
     let before = holder.ranks[0].scheduler.lock().disk_stats();
     holder.submit_requests(&[req_spec("bad-row", prompt, "")]);
     assert!(holder.round().0.is_empty());
+    assert!(
+        holder.ranks[0]
+            .in_flight
+            .values()
+            .all(|op| op.kind == DiskOpKind::Read),
+        "only the Disk read should be in flight while the file is truncated"
+    );
     fence_disk_reads(&holder);
     std::fs::write(&file, contents).unwrap();
 
@@ -2237,8 +2287,21 @@ fn degradation_on_one_rank_disables_disk_for_the_replica() {
     }
 
     assert_eq!(local_fallback, Some(local.len() as i32));
-    // Leave the fallback forward outstanding so it has yet to publish
-    // the old Disk-only suffix when the peer asks for it.
+    reader.assert_no_leaked_pins();
+    drop(reader);
+    // Start a clean reader so Host-landed pages from `active-push` do not
+    // satisfy `degraded-peer` locally, while leaving the holder's fallback
+    // forward outstanding so it has yet to publish the old Disk-only suffix.
+    let mut reader = MultiRankReplica::start(
+        8,
+        54,
+        READER_DEVICE_LCM,
+        false,
+        true,
+        ARENA_BASE_OFFSET + 8 * 0x80_000,
+        &arena,
+        semantic,
+    );
     let (prefix, _) = drive_peer_landing(&mut holder, &mut reader, "degraded-peer", prompt);
     assert_eq!(prefix, local.len() as i32);
     assert!(!reader.last_offered_pages.is_empty());

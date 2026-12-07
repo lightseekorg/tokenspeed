@@ -92,7 +92,7 @@ def _pull_worker(rank: int, port: int) -> None:
         timeout=timedelta(seconds=180),
     )
     group = dist.new_group(backend="nccl", timeout=timedelta(seconds=180))
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         combine_dcp_attention_partials,
     )
     from tokenspeed_kernel.ops.communication._iris import (

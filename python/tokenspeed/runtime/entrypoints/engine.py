@@ -63,6 +63,7 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.launcher import (
     interface_for_host,
+    prepare_worker_start_context,
     set_pinned_allocator_default,
     set_rocm_tool_registration_default,
 )
@@ -227,9 +228,16 @@ def _start_ranks(
     memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=server_args.enable_memory_saver, device=server_args.device
     )
+    ranks = _scheduler_ranks(server_args)
+    start_context = prepare_worker_start_context(
+        server_args.device,
+        server_args.mapping,
+        len(ranks),
+        memory_saver_adapter.configure_subprocess,
+    )
     procs, readers = [], []
     try:
-        for rank in _scheduler_ranks(server_args):
+        for rank in ranks:
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
@@ -237,7 +245,7 @@ def _start_ranks(
                 binary,
                 rank_server_args,
                 port_args,
-                memory_saver_adapter.configure_subprocess(),
+                start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
             )
@@ -261,9 +269,13 @@ def _start_encode_ranks(
     (``server_args.zmq_handshake_endpoint()``), which then sends it the
     encode requests. ``parent_death_signal`` as for ``_start_ranks``."""
     binary = host_binary()
+    ranks = _scheduler_ranks(server_args)
+    start_context = prepare_worker_start_context(
+        server_args.device, server_args.mapping, len(ranks), contextlib.nullcontext
+    )
     procs, readers = [], []
     try:
-        for rank in _scheduler_ranks(server_args):
+        for rank in ranks:
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
@@ -271,7 +283,7 @@ def _start_encode_ranks(
                 binary,
                 rank_server_args,
                 port_args,
-                contextlib.nullcontext(),
+                start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
             )
@@ -286,6 +298,8 @@ def _start_encode_ranks(
 # How long a headless launcher waits for its schedulers to exit after asking
 # them to, before killing them.
 _SCHEDULER_EXIT_GRACE_S = 30.0
+# How long the launcher's final cleanup joins each scheduler before killing its tree.
+_SCHEDULER_CLEANUP_JOIN_S = 5.0
 
 
 def _start_kv_bootstrap_server(server_args: ServerArgs):
@@ -451,15 +465,25 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
             )
         scheduler_procs.extend(procs)
         scheduler_pipe_readers.extend(readers)
-        for data in receive_ready_messages(scheduler_pipe_readers, scheduler_procs):
-            if data.get("status") != "ready":
-                raise RuntimeError(
-                    "Scheduler initialization failed. See the error messages above."
-                )
-        logger.info(
-            "headless scheduler(s) ready; SMG handshake endpoint="
-            f"{server_args.zmq_handshake_endpoint()!s}",
-        )
+        try:
+            ready_messages = receive_ready_messages(
+                scheduler_pipe_readers,
+                scheduler_procs,
+                stop_requested=lambda: bool(terminate_requested_at),
+            )
+        except InterruptedError:
+            # A request during rank creation may precede their registration.
+            _terminate_schedulers()
+        else:
+            for data in ready_messages:
+                if data.get("status") != "ready":
+                    raise RuntimeError(
+                        "Scheduler initialization failed. See the error messages above."
+                    )
+            logger.info(
+                "headless scheduler(s) ready; SMG handshake endpoint="
+                f"{server_args.zmq_handshake_endpoint()!s}",
+            )
 
         failed = _supervise_schedulers(
             scheduler_procs,
@@ -474,7 +498,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # (signal, dead rank, readiness failure) unwound this launcher.
         _terminate_schedulers()
         for proc in scheduler_procs:
-            proc.join(timeout=5)
+            proc.join(timeout=_SCHEDULER_CLEANUP_JOIN_S)
         # The ranks sent their last events: the relay flushes its sinks
         # before the process tree, which it belongs to, goes down.
         try:

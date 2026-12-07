@@ -22,15 +22,18 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from itertools import pairwise
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
 from tokenspeed_kernel.signature import (
     MXFP8_BLOCK_SCALE,
+    NVFP4_BLOCK_SCALE,
     dense_tensor_format,
     format_signature,
     tensor_format,
@@ -119,6 +122,7 @@ def select_qsa_sparse_attention_kernel(
     sparse_metadata: QSASparseMetadata | None,
     override: str | None,
     solution: str | None,
+    scale: float | None = None,
 ):
     """Select the ``qsa_sparse_attention`` kernel for validated inputs.
 
@@ -131,10 +135,24 @@ def select_qsa_sparse_attention_kernel(
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_fp8_prefill_layout,
     )
+    from tokenspeed_kernel.ops.attention.qsa.flashinfer_prims import (
+        can_use_primts_fp4_layout,
+    )
+    from tokenspeed_kernel.ops.attention.qsa.flashinfer_sparse import (
+        can_use_flashinfer_sparse_layout,
+    )
 
+    # FP4 serves the same logical head width for separate and inline scales.
+    fp4_kv = k_cache.dtype == torch.uint8
+    head_dim = q.shape[-1]
+    key_head_dim = head_dim if fp4_kv else k_cache.shape[-1]
+    value_head_dim = head_dim if fp4_kv else v_cache.shape[-1]
     query_width = 1 if max_seqlen_q is None else max_seqlen_q
+    scalar_scales = not isinstance(k_scale, torch.Tensor) and not isinstance(
+        v_scale, torch.Tensor
+    )
     supported_tma_gather_layout = False
-    if max_seqlen_q is None and sparse_metadata is not None:
+    if not fp4_kv and max_seqlen_q is None and sparse_metadata is not None:
         from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
             can_use_cute_dsl_tma_gather_qsa,
         )
@@ -147,9 +165,9 @@ def select_qsa_sparse_attention_kernel(
         "q_len": query_width,
         "num_q_heads": q.shape[1],
         "num_kv_heads": k_cache.shape[1],
-        "head_dim": q.shape[-1],
-        "value_head_dim": v_cache.shape[-1],
-        "equal_head_dims": q.shape[-1] == k_cache.shape[-1] == v_cache.shape[-1],
+        "head_dim": head_dim,
+        "value_head_dim": value_head_dim,
+        "equal_head_dims": head_dim == key_head_dim == value_head_dim,
         "selected_width": selected_slots.shape[1],
         "is_decode": max_seqlen_q is not None,
         "has_sparse_metadata": sparse_metadata is not None,
@@ -165,16 +183,35 @@ def select_qsa_sparse_attention_kernel(
             else None
         ),
         "page_size": None if sparse_metadata is None else sparse_metadata.page_size,
-        "scalar_scales": not isinstance(k_scale, torch.Tensor)
-        and not isinstance(v_scale, torch.Tensor),
-        "unscaled_kv": k_scale is None and v_scale is None,
+        "scalar_scales": scalar_scales,
+        "supported_primts_layout": (
+            head_dim == 256
+            and sparse_metadata is not None
+            and can_use_primts_fp4_layout(
+                k_cache, v_cache, k_scale, v_scale, sparse_metadata.page_size
+            )
+            if fp4_kv
+            else scalar_scales
+        ),
+        "supported_flashinfer_sparse_layout": can_use_flashinfer_sparse_layout(
+            q, k_cache, v_cache, k_scale, v_scale, sparse_metadata, scale=scale
+        ),
+        "unscaled_kv": not fp4_kv and k_scale is None and v_scale is None,
         "supported_tma_gather_layout": supported_tma_gather_layout,
-        "supported_fp8_prefill_layout": max_seqlen_q is None
+        "supported_fp8_prefill_layout": not fp4_kv
+        and max_seqlen_q is None
         and can_use_cute_dsl_fp8_prefill_layout(
             q, k_cache, v_cache, selected_slots, sparse_metadata
         ),
     }
-    signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+    if fp4_kv:
+        signature = format_signature(
+            q=dense_tensor_format(q.dtype),
+            k_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
+            v_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
+        )
+    else:
+        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
     return select_kernel(
         "attention",
         "qsa_sparse_attention",
@@ -206,7 +243,9 @@ def qsa_sparse_attention(
         q: Query tensor shaped ``[tokens, query_heads, head_dim]``.
         k_cache: Flattened key cache shaped
             ``[cache_slots, kv_heads, head_dim]``. Slot 1 must contain finite
-            values for masked reads; slot 0 may contain NaN/Inf.
+            values for masked reads; slot 0 may contain NaN/Inf. An FP4 cache
+            stores ``head_dim // 2`` uint8 E2M1 bytes per head, followed by
+            ``head_dim // 16`` E4M3 bytes when scales are inline.
         v_cache: Flattened value cache shaped
             ``[cache_slots, kv_heads, value_head_dim]`` with the same slot 1
             requirement. Both caches must have at least two slots.
@@ -220,8 +259,12 @@ def qsa_sparse_attention(
         metadata_capacity_rows: Row capacity reserved by stateful fallback
             implementations. Pass ``None`` to use the actual query-row count;
             workspace-free kernels ignore it.
-        k_scale: Optional scalar FP8 key descale.
-        v_scale: Optional scalar FP8 value descale.
+        k_scale: Optional scalar FP8 key descale, or the FP4 key scale plane
+            shaped ``[cache_slots, kv_heads, head_dim // 16]`` (uint8 E4M3
+            bytes, one scale per 16 channels, no global scale).
+        v_scale: Optional scalar FP8 value descale, or the FP4 value scale
+            plane with four consecutive tokens interleaved within each head.
+            Pass ``None`` for both FP4 scale planes for inline scales.
         override: Optional registered kernel name or solution override.
         solution: Optional kernel solution selected through normal capability
             and shape filtering.
@@ -240,6 +283,8 @@ def qsa_sparse_attention(
     for its supported dense geometry; these extra roundings can change outputs.
     Other supported NVIDIA inputs retain FA2.
     GFX950 uses the Gluon kernel and other AMD GPUs the portable Triton kernel.
+    SM100/SM103 D256 FP4 KV uses PrimTS with compatible logical metadata and
+    cache strides. The portable Triton kernel reads FP4 KV over physical slots.
     Selection preserves prefill versus decode before adapting ragged inputs to
     independent one-token query rows.
     """
@@ -258,14 +303,28 @@ def qsa_sparse_attention(
             q.shape[0], selected_slots.shape[1], query_width=max_seqlen_q
         )
     if q.shape[0] == 0:
-        return q.new_empty((0, q.shape[1], v_cache.shape[-1]))
+        value_dim = q.shape[-1] if k_cache.dtype == torch.uint8 else v_cache.shape[-1]
+        return q.new_empty((0, q.shape[1], value_dim))
     if k_cache.shape[0] < 2 or v_cache.shape[0] < 2:
         raise ValueError("QSA caches must include slot 1 for masked reads")
-    if is_warming_up() and _warmup_uses_cute_dsl(
-        "qsa_sparse_attention",
-        "cute_dsl_blackwell_qsa_sparse_attention",
-        override=override,
-        solution=solution,
+    if k_cache.dtype == torch.uint8:
+        if not valid_fp4_kv_layout(
+            k_cache, v_cache, k_scale, v_scale, head_dim=q.shape[-1]
+        ):
+            raise ValueError(
+                "FP4 KV attention requires matching uint8 rows with inline or separate scales"
+            )
+    elif isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
+        raise ValueError("block-scale planes require an FP4 KV cache")
+    if (
+        is_warming_up()
+        and k_cache.dtype != torch.uint8
+        and _warmup_uses_cute_dsl(
+            "qsa_sparse_attention",
+            "cute_dsl_blackwell_qsa_sparse_attention",
+            override=override,
+            solution=solution,
+        )
     ):
         from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
             _warmup_qsa_sparse_attention,
@@ -289,6 +348,7 @@ def qsa_sparse_attention(
         sparse_metadata=sparse_metadata,
         override=override,
         solution=solution,
+        scale=scale,
     )
     metadata_kwargs = {}
     if "qsa_sparse_metadata" in KernelRegistry.get().get_by_name(kernel.name).features:
@@ -317,10 +377,8 @@ def qsa_sparse_attention(
 def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
     """Whether large QSA prefill calls attend an FP8 E4M3 cache directly.
 
-    On SM107 the direct-slot CuTe kernel's FP8 prefill tactic, which serves
-    twelve query heads per KV head over two KV heads, beats copying the call's
-    pages into the BF16 scratch. Other GPUs and head geometries keep the
-    scratch.
+    SM107 grouped prefill reads the original cache for eight or twelve
+    query heads per KV head over two KV heads.
 
     Args:
         q_heads: Query heads per rank.
@@ -334,7 +392,64 @@ def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
         platform.is_nvidia
         and platform.arch_version == ArchVersion(10, 7)
         and kv_heads == 2
-        and q_heads == 12 * kv_heads
+        and q_heads in (16, 24)
+    )
+
+
+def qsa_block_prefill_if_supported(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    metadata: QSASparseMetadata,
+    *,
+    max_seq_len: int,
+    scale: float,
+    out: torch.Tensor,
+) -> torch.Tensor | None:
+    """Attend to logical QSA blocks when the grouped FP8 prefill layout fits.
+
+    Args:
+        q: BF16 prefill queries in original row order.
+        k_cache: Physical E4M3FN keys at unit scale.
+        v_cache: Values in the same layout as the keys.
+        metadata: Logical selection and host/device cumulative query lengths.
+        max_seq_len: Maximum visible KV length from the host forward metadata.
+        scale: Softmax scale.
+        out: Contiguous BF16 destination matching q.
+
+    Returns:
+        The filled destination, or None when grouped prefill is unavailable.
+    """
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qsa_byte_union,
+    )
+
+    # The registry uses the process platform. A serving rank with a different
+    # architecture than its input device cannot select this grouped kernel.
+    if not qsa_prefill_reads_fp8_cache(q.shape[1], k_cache.shape[1]):
+        return None
+    pages = -(-max_seq_len // metadata.page_size)
+    if not can_use_cute_dsl_qsa_byte_union(q, k_cache, v_cache, metadata, pages):
+        return None
+    kernel = select_kernel(
+        "attention",
+        "qsa_block_prefill",
+        _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache),
+    )
+    offsets = metadata.query_start_loc
+    return kernel(
+        q,
+        k_cache,
+        v_cache,
+        metadata.selected_blocks,
+        metadata.query_positions,
+        metadata.block_table[: len(offsets) - 1, :pages],
+        metadata.cu_query_lens,
+        extend_lens=tuple(end - begin for begin, end in pairwise(offsets)),
+        page_size=metadata.page_size,
+        scale=scale,
+        enable_pdl=pdl_enabled(),
+        out=out,
     )
 
 
@@ -852,6 +967,7 @@ import tokenspeed_kernel.ops.attention.qsa.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.flashinfer_prims  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.qsa.flashinfer_sparse  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 
 # isort: on
@@ -860,6 +976,7 @@ import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 __all__ = [
     "qsa_bf16_kv_scratch",
     "qsa_bf16_scratch_pages",
+    "qsa_block_prefill_if_supported",
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",

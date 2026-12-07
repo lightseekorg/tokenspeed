@@ -889,6 +889,8 @@ class RowShardedEngramEmbedding(nn.Module):
         self.layer_id = layer_id
         self._mmap_keep: list[object] = []
         self._host_gpu_registered = False
+        self._shared_host = shared_host
+        self._mxfp8_canonical = False
         self.packed: torch.Tensor | None = None
         if self.group is not None:
             self.packed, self.row_start, self.row_end, local_bytes = (
@@ -1077,6 +1079,7 @@ class RowShardedEngramEmbedding(nn.Module):
             rows = rows.view(torch.uint8)
         elif rows.dtype != torch.float8_e4m3fn:
             raise TypeError("Engram table weights must stay FP8 E4M3")
+        self._mxfp8_canonical = False
         param.data[local_start : local_start + rows.shape[0]].copy_(rows)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
@@ -1119,6 +1122,11 @@ class RowShardedEngramEmbedding(nn.Module):
         """
         if parameter_name not in ("weight", "scale") or chunk_rows < 1:
             raise ValueError("Expected weight/scale and a positive row chunk size")
+        # Clear on every rank, including followers that skip the host copy:
+        # this prevents followers from serving canonical gathers over the
+        # writer's freshly copied, not-yet-canonicalized rows across a reload
+        # and keeps sync=True callers entering any shared barrier in lockstep.
+        self._mxfp8_canonical = False
         if not self._shared_writer:
             return
         param = getattr(self, parameter_name)
@@ -1130,6 +1138,73 @@ class RowShardedEngramEmbedding(nn.Module):
             if rows.device.type != "cpu":
                 raise ValueError("Open Engram safetensors on CPU before slicing")
             self._copy_rows(param, rows, start - self.row_start)
+
+    def prepare_mxfp8_rows(self, *, device: torch.device, sync: bool) -> bool:
+        """Canonicalize packed host rows in place once after loading.
+
+        Rewrites ``self.packed`` in place to the group-32 UE8M0 activation
+        contract (1e-4 amax floor) with zero extra persistent host memory, so
+        :meth:`mxfp8_rows` can copy bytes directly on every forward instead of
+        dequantizing and re-quantizing every looked-up row.
+
+        Args:
+            device: Explicit execution device (``cuda`` for GPU-UVA in-place
+                canonicalization; ``cpu`` only for explicit CPU callers/tests).
+            sync: When True and ``self._shared_host`` (derived from
+                ``EngramHostAlloc.layout == "shared"``) is True in a multi-rank
+                process group, runs a distributed barrier after the writer
+                completes. Callers preparing multiple layers should pass
+                ``sync=False`` and synchronize once after all layers so
+                layouts with different per-rank Engram sets cannot deadlock.
+
+        Returns:
+            True if the table is now considered canonical on this rank (the
+            writer rewrote it in place; shared-table followers rely on the
+            writer plus caller synchronization), False if skipped.
+        """
+        if (
+            self.group is not None
+            or not self.has_full_packed_table
+            or self._mxfp8_canonical
+            or self.packed is None
+            or self.packed.device.type == "meta"
+        ):
+            return False
+        exec_device = torch.device(device)
+        if exec_device.type == "cuda" and not self._host_gpu_registered:
+            raise RuntimeError(
+                f"Engram layer {self.layer_id}: host table is not GPU-registered "
+                "for CUDA UVA canonicalization"
+            )
+        local_rows = self.row_end - self.row_start
+        if self._shared_writer and local_rows > 0:
+            t0 = time.perf_counter()
+            host_gather.canonicalize_mxfp8_table(
+                self.packed,
+                start_row=0,
+                end_row=local_rows,
+                device=exec_device,
+            )
+            if exec_device.type == "cuda":
+                # Flush UVA stores to host memory before peers or CPU read them.
+                torch.cuda.synchronize(exec_device)
+            elapsed = time.perf_counter() - t0
+            nbytes = local_rows * self.packed.shape[1]
+            bw_gbs = (2.0 * nbytes / elapsed / 1e9) if elapsed > 0 else 0.0
+            logger.info(
+                f"Engram layer {self.layer_id}: canonicalized "
+                f"{nbytes / 2**30:.2f} GiB host table in place on "
+                f"{exec_device} in {elapsed:.2f}s ({bw_gbs:.1f} GB/s R+W)"
+            )
+        if (
+            sync
+            and self._shared_host
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            torch.distributed.barrier()
+        self._mxfp8_canonical = True
+        return True
 
     def mxfp8_rows(self, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather CUDA [T, hash columns] IDs as the MXFP8 input of wkv.
@@ -1145,6 +1220,10 @@ class RowShardedEngramEmbedding(nn.Module):
             )
         if self.group is not None and not self.group.ready:
             raise RuntimeError("Engram group weights are not ready")
+        if self._mxfp8_canonical:
+            return host_gather.canonical_mxfp8_row_gather(
+                self.packed, indices, None, None
+            )
         return host_gather.mxfp8_row_gather(self.packed, indices, None, None)
 
     def _gather_bf16_rows(self, indices: torch.Tensor) -> torch.Tensor:
@@ -1164,6 +1243,13 @@ class RowShardedEngramEmbedding(nn.Module):
         TP-sharded tables reduce local contributions across ranks. With a query
         shard they first gather IDs and then reduce-scatter the result.
         """
+        if self._mxfp8_canonical:
+            raise RuntimeError(
+                f"Engram layer {self.layer_id}: host table was canonicalized "
+                "in place for MXFP8 gathers (1e-4 amax floor) and cannot serve "
+                "the BF16 dequantization path; call mxfp8_rows() with 2D CUDA "
+                "indices instead"
+            )
         sharded = query_shard is not None and query_shard.size > 1
         if sharded:
             if indices.ndim != 2 or indices.shape[0] != query_shard.local_rows:
@@ -1316,9 +1402,18 @@ class DeepseekV41Engram(nn.Module):
         # The embedding reduces [tokens, n_hash_cols * head_dim] across attention
         # TP; widen the one-shot lane to that width so decode batches take the
         # workspace kernel. Collective: every rank builds the same layers.
+        # gfx950 has no lane: prepare_v41_all_reduce_buffers sizes the group's
+        # Iris all-reduce for this width instead.
+        self.reduce_width = (
+            engram_reduce_lane_width(layout) if self.embed.needs_tp_reduce else 0
+        )
         self.reduce_lane_armed = False
-        if self.embed.needs_tp_reduce and torch.distributed.is_initialized():
-            width = engram_reduce_lane_width(layout)
+        if (
+            self.reduce_width
+            and torch.distributed.is_initialized()
+            and not current_platform().is_cdna4
+        ):
+            width = self.reduce_width
             self.reduce_lane_armed = prepare_all_reduce_lane(
                 mapping.attn.tp_group, width
             )
@@ -1327,6 +1422,36 @@ class DeepseekV41Engram(nn.Module):
                     f"{prefix!s}: one-shot all-reduce lane of width {width:d} not "
                     "armed; the Engram embedding reduce falls back to NCCL"
                 )
+
+    def prepare_mxfp8_rows(self, *, sync: bool) -> bool:
+        """Canonicalize a GPU-registered host table in place for MXFP8 gathers.
+
+        Skips canonicalization when CUDA is unavailable rather than falling
+        back to a slow host-CPU pass over full Engram tables (only the 2D CUDA
+        ``mxfp8_rows`` path consumes the canonicalized representation).
+
+        Args:
+            sync: Whether to run a distributed barrier after the shared-host
+                writer completes. Callers preparing multiple layers should pass
+                ``sync=False`` and synchronize once afterward.
+
+        Returns:
+            True if the table is now considered canonical on this rank, False
+            if skipped.
+        """
+        if (
+            self.embed.group is None
+            and self.embed.has_full_packed_table
+            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.weight.dtype == torch.float8_e4m3fn
+            and torch.cuda.is_available()
+            and self.embed._host_gpu_registered
+        ):
+            return self.embed.prepare_mxfp8_rows(
+                device=self.wkv.weight.device,
+                sync=sync,
+            )
+        return False
 
     def checkpoint_weight_aliases(self) -> dict[str, str]:
         """Return raw layers.<id>.engram checkpoint names to runtime param paths.
@@ -1378,6 +1503,7 @@ class DeepseekV41Engram(nn.Module):
             and hash_ids.ndim == 2
             and self.embed.has_full_packed_table
             and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.weight.dtype == torch.float8_e4m3fn
         ):
             # The table rows are MXFP8 already: hand wkv its quantized input
             # without the BF16 round trip. No collective runs on this path.

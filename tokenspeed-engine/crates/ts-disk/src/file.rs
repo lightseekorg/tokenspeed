@@ -197,7 +197,7 @@ mod tests {
             file_offset: ALIGNMENT as u64,
             address: 0,
             len: ALIGNMENT,
-            buffer: 0,
+            piece: 0,
         };
         let (tx, rx) = mpsc::channel();
         for fault_count in 1..=4 {

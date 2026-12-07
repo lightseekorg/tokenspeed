@@ -67,6 +67,9 @@ if TYPE_CHECKING:
         TreeDraftInputs,
         TreeVerifyInputs,
     )
+    from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+        RemoteCacheAdmission,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -342,24 +345,17 @@ class CachePoolBinding:
         del slot
         return []
 
-    def bind_request_stop_flags(
-        self, stopped: torch.Tensor, request_ends: torch.Tensor
-    ) -> None:
-        """Share the request-end flags with the nodes that read them.
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        """Share the request-end stop flags with the nodes that read them.
 
         ``stopped`` is ``RuntimeStates.stopped``, one bool per request slot.
         The sampling epilogue sets it in the forward that ends a request,
-        before the decode commit runs. ``request_ends`` is the executor's
-        INT32 per-row report of a forward's requests (``apply_stop_conditions``
-        writes it in the sampling epilogue): a commit that cannot complete
-        the deferred decode state of a request that ended raises its row to
-        ``REQUEST_ENDED_INCOMPLETE``, and the control plane then stops rather
-        than publish it. The executor binds both once; their storage lives as
-        long as the executor. Broadcast to child backends; a node whose
-        commit leaves no deferred state ignores them.
+        before the decode commit runs. The executor binds it once; its storage
+        lives as long as the executor. Broadcast to child backends; a node
+        whose commit leaves no deferred state ignores it.
         """
         for child in self.child_backends():
-            child.bind_request_stop_flags(stopped, request_ends)
+            child.bind_request_stop_flags(stopped)
 
     def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
         """Bind the per-row device INT64 execution slots buffer; broadcast to children."""
@@ -552,6 +548,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
+    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
+    # a draft's rows independently of the batch. Left False, the flag is
+    # never read: the launch would look right while the draft's decode
+    # attention stays batch-dependent, so a drafter refuses the pairing.
+    supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
         self.device = config.device
@@ -983,6 +984,22 @@ class AttentionBackend(CachePoolBinding, ABC):
         """
         return self.write_locations(layer, forward_mode)
 
+    def offloads_sparse_kv(self, layer: PagedAttention) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        del layer
+        return False
+
+    def sparse_kv_read_indices(
+        self, layer: PagedAttention, selection: torch.Tensor
+    ) -> torch.Tensor:
+        """Return prepared hot-buffer read slots for an offloaded layer.
+
+        Non-offloaded layers return ``selection`` unchanged. Offloaded layers
+        require a matching :meth:`prepare_sparse_kv_access` for the current step.
+        """
+        del layer
+        return selection
+
     # ------------------------------------------------------------------
     # PD / speculative side state
     # ------------------------------------------------------------------
@@ -990,6 +1007,17 @@ class AttentionBackend(CachePoolBinding, ABC):
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear model-specific restore state before remote cache admission."""
         del slot_indices
+
+    @property
+    def needs_remote_cache_admissions(self) -> bool:
+        """Whether remote landing needs request frontiers and destination page tables."""
+        return False
+
+    def prepare_remote_cache_admissions(
+        self, admissions: Mapping[int, RemoteCacheAdmission]
+    ) -> None:
+        """Prepare before transfer. Slot-only backends keep their existing hook."""
+        self.prepare_remote_cache_slots(list(admissions))
 
     def mark_remote_cache_ready(self, slot_index: int) -> None:
         """Arm model-specific hydration after a remote cache transfer succeeds."""

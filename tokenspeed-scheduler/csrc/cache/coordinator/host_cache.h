@@ -36,6 +36,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/admission_history.h"
@@ -99,6 +100,8 @@ public:
     // demoted entries (SetCheckpointDemotion): free Host space would take
     // them back.
     void QueueCachedBlocksForStore(std::span<const std::string> content_hashes);
+    // Same as QueueCachedBlocksForStore, restricted to State cache groups.
+    void QueueCachedStateBlocksForStore(std::span<const std::string> content_hashes);
     // The oldest store candidates, at most max_candidates of them (all of
     // them by default); the rest stay queued for a later drain. A candidate
     // of an ended session is dropped.
@@ -223,6 +226,17 @@ public:
     std::int32_t NumFreeLcmBlocks() const {
         return store_.HostPool() == nullptr ? 0 : store_.HostPool()->NumEmptyLcmBlocks();
     }
+    struct CleanReserveReport {
+        // True when Host empty whole parents plus cleanly evictable
+        // Disk-backed whole parents already meet `target_parents`.
+        bool meets_target{false};
+        // True when Disk has no free capacity and every evictable Disk entry
+        // already backs a counted clean-reserve Host parent.
+        bool disk_saturated{false};
+        // Host LCM parent IDs currently counted as whole clean reserve parents.
+        std::unordered_set<std::int32_t> counted_disk_clean_parents;
+    };
+    CleanReserveReport CleanReserveStatus(std::int32_t target_parents) const;
     // Whether no Host entry is pinned, so ClearCache may drop them all.
     bool IsClearable() const;
     // The store candidates ClearDeviceCache dropped before any drain took
@@ -262,6 +276,7 @@ private:
 
     HostAllocationBatch acquireGdsBlocks(std::span<const std::uint32_t> group_ids,
                                          std::span<const std::int32_t> buckets, bool allow_logical_loss, bool whole);
+    void queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only);
 
     CacheStore& store_;
     CacheEvictor& evictor_;

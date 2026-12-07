@@ -240,6 +240,7 @@ def test_probe_timeout_is_propagated(tmp_path, monkeypatch):
     blocked_python.write_text("#!/bin/sh\nexec sleep 65\n")
     blocked_python.chmod(0o755)
     monkeypatch.setattr(launcher.sys, "executable", str(blocked_python))
+    monkeypatch.setattr(launcher, "_ALLOCATOR_PROBE_TIMEOUT_S", 1)
     with pytest.raises(subprocess.TimeoutExpired):
         launcher._supports_allocator_setting(SETTING)
 

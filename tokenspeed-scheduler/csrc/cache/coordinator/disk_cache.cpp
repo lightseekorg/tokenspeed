@@ -90,6 +90,88 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std:
     return batch;
 }
 
+DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<const std::uint32_t> group_ids,
+                                                                  std::span<const std::int32_t> buckets,
+                                                                  const VictimAvoidPredicate& avoid_victim) {
+    _assert(store_.DiskPool() != nullptr, "AcquireDiskBlocksPrefix requires a Disk pool");
+    _assert(group_ids.size() == buckets.size(), "Disk allocation needs one bucket per requested block");
+    BlockPool& pool = *store_.DiskPool();
+    DiskAllocationBatch batch;
+    batch.blocks.resize(group_ids.size());
+    const auto acquire_in_bucket = [&](std::uint32_t group_id, std::int32_t bucket) {
+        const std::array<std::int32_t, 1> one{bucket};
+        std::vector<CacheBlockRef> refs = pool.AcquireBlocksInBuckets(group_id, one);
+        return refs.empty() ? CacheBlockRef{} : std::move(refs.front());
+    };
+    // Greedily take free capacity strictly in prefix order so no later row
+    // consumes free blocks or triggers Disk evictions past an earlier miss.
+    std::size_t first_miss = group_ids.size();
+    for (std::size_t row = 0; row < group_ids.size(); ++row) {
+        _assert(group_ids[row] < store_.Groups().size(), "Disk block group id out of range");
+        _assert(buckets[row] >= 0 && buckets[row] < store_.Groups()[group_ids[row]].Allocator().ShardCount(),
+                "Disk block bucket is outside the group's shard count");
+        batch.blocks[row] = acquire_in_bucket(group_ids[row], buckets[row]);
+        if (!batch.blocks[row]) {
+            first_miss = row;
+            break;
+        }
+    }
+    if (first_miss < group_ids.size()) {
+        std::vector<TierEvictionPlanner::VictimSet> victims;
+        std::vector<std::size_t> accepted;
+        bool skipped_any = false;
+        {
+            TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
+            std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
+            TierEvictionPlanner::VictimSkipPredicate wrapped;
+            if (avoid_victim) {
+                wrapped = [&](std::uint32_t gid, CacheBlockLocation loc) {
+                    if (avoid_victim(gid, loc)) {
+                        skipped_any = true;
+                        return true;
+                    }
+                    return false;
+                };
+            }
+            for (std::size_t row = first_miss; row < group_ids.size(); ++row) {
+                _assert(group_ids[row] < store_.Groups().size(), "Disk block group id out of range");
+                _assert(buckets[row] >= 0 && buckets[row] < store_.Groups()[group_ids[row]].Allocator().ShardCount(),
+                        "Disk block bucket is outside the group's shard count");
+                auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+                ++bucket_blocks;
+                if (planner.Fit(block_demands, wrapped)) {
+                    accepted.push_back(row);
+                } else {
+                    --bucket_blocks;
+                    break;
+                }
+            }
+            if (!accepted.empty()) {
+                planner.Minimize(block_demands);
+                victims = planner.TakeVictims();
+            }
+        }
+        if (accepted.empty() && first_miss == 0 && skipped_any) {
+            batch.declined_eviction = true;
+        }
+        for (const auto& set : victims) {
+            for (const auto& [group_id, location] : set.members) {
+                if (store_.Groups()[group_id].Index().Contains(pool, location)) {
+                    FatalCheck(evictor_.EvictDiskCachedBlock(group_id, location, &CacheEvictor::DiskEvictionStats::lru),
+                               "a planned Disk victim became pinned");
+                }
+            }
+        }
+        for (const std::size_t row : accepted) {
+            batch.blocks[row] = acquire_in_bucket(group_ids[row], buckets[row]);
+            FatalCheck(static_cast<bool>(batch.blocks[row]), "planned Disk placement failed");
+        }
+    }
+    batch.allocated = static_cast<std::size_t>(
+        std::ranges::count_if(batch.blocks, [](const CacheBlockRef& block) { return static_cast<bool>(block); }));
+    return batch;
+}
+
 void DiskCache::CacheDiskBlock(CacheBlockRef& block_ref, const CacheKey& key,
                                const PrefixCacheIndex::CachedBlockMetadata& metadata) {
     _assert(store_.DiskPool() != nullptr, "CacheDiskBlock requires a Disk pool");

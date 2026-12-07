@@ -20,8 +20,11 @@
 
 #include "a2a_fp8.cuh"
 #include "tvm_ffi_utils.h"
+#include "../../../thirdparty/cuda/csrc/pdl.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
+
+using tokenspeed::cuda::launch_with_pdl;
 
 // Collective progress requires a fully co-resident grid (blocks <= SM count).
 // Concurrent blocking kernels must not pin SMs during the exchange.
@@ -94,19 +97,24 @@ template <int NRanks, bool Inverse, bool Quantize>
 __global__ __launch_bounds__(1024, 1) void chunk_a2a(
     const uint4 *input, uint4 *output, float *scales, uint64_t **peers,
     uint64_t **flag_peers, uint64_t *control, int64_t capacity, int64_t rows,
-    int64_t channels, int rank) {
-  const uint64_t epoch = begin_epoch(control);
-  const int ring = static_cast<int>(epoch % 3ULL);
-  const int64_t offset = int64_t(ring) * capacity;
+    int64_t channels, int rank, bool enable_pdl) {
   const int64_t width = channels / (8 * NRanks), count = rows * width;
   const int64_t valid_rows = NRanks * rows;
   const int64_t padded_rows = (valid_rows + 3) / 4 * 4;
   uint4 *buffers[NRanks];
+  const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x,
+                stride = gridDim.x * blockDim.x;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaGridDependencySynchronize();
+  }
+#endif
+  const uint64_t epoch = begin_epoch(control);
+  const int ring = static_cast<int>(epoch % 3ULL);
+  const int64_t offset = int64_t(ring) * capacity;
 #pragma unroll
   for (int p = 0; p < NRanks; ++p)
     buffers[p] = reinterpret_cast<uint4 *>(peers[p] + offset);
-  const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x,
-                stride = gridDim.x * blockDim.x;
   // A CTA owns a striped chunk of every peer segment.
   for (int64_t i = tid; i < count; i += stride) {
     const int64_t row = i / width, col = i % width;
@@ -159,6 +167,11 @@ __global__ __launch_bounds__(1024, 1) void chunk_a2a(
   if constexpr (Quantize)
     pad_a2a_fp8<NRanks>(reinterpret_cast<uint32_t *>(output), scales, rows,
                         channels);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
   end_epoch(control, epoch);
 }
 static uintptr_t effective_addr(TensorView tensor) {
@@ -190,7 +203,7 @@ void exchange_chunk_impl(TensorView flags, TensorView input, TensorView output,
                          TensorView peers, TensorView control,
                          TensorView chunk_scratch, TensorView chunk_flags,
                          int64_t capacity, int64_t rows, int64_t channels,
-                         int64_t rank, int64_t blocks, bool inverse) {
+                         int64_t rank, int64_t blocks, bool inverse, bool enable_pdl) {
   ffi::CUDADeviceGuard guard(input.device().device_id);
   CHECK_INPUT(input);
   CHECK_INPUT(output);
@@ -226,11 +239,15 @@ void exchange_chunk_impl(TensorView flags, TensorView input, TensorView output,
   TVM_FFI_ICHECK(control.dtype().code == kDLInt && control.dtype().bits == 64 &&
                  control.numel() == 2);
   auto stream = get_stream(input.device());
-#define CHUNK(INVERSE)                                                         \
-  chunk_a2a<NRanks, INVERSE, false><<<blocks, 1024, 0, stream>>>(              \
-      tensor_ptr<const uint4>(input), tensor_ptr<uint4>(output), nullptr,      \
-      tensor_ptr<uint64_t *>(peers), tensor_ptr<uint64_t *>(flags),            \
-      tensor_ptr<uint64_t>(control), capacity, rows, channels, rank)
+#define CHUNK(INVERSE) \
+  do { \
+    auto kernel = chunk_a2a<NRanks, INVERSE, false>; \
+    TVM_FFI_ICHECK(launch_with_pdl(kernel, blocks, 1024, stream, enable_pdl, \
+        tensor_ptr<const uint4>(input), tensor_ptr<uint4>(output), \
+        static_cast<float *>(nullptr), tensor_ptr<uint64_t *>(peers), \
+        tensor_ptr<uint64_t *>(flags), tensor_ptr<uint64_t>(control), \
+        capacity, rows, channels, int(rank), enable_pdl) == cudaSuccess); \
+  } while (false)
   if (inverse) {
     CHUNK(true);
   } else {
@@ -244,11 +261,11 @@ void exchange_chunk(TensorView flags, TensorView input, TensorView output,
                     TensorView peers, TensorView control,
                     TensorView chunk_scratch, TensorView chunk_flags,
                     int64_t capacity, int64_t rows, int64_t channels,
-                    int64_t rank, int64_t blocks, bool inverse) {
+                    int64_t rank, int64_t blocks, bool inverse, bool enable_pdl) {
 #define DISPATCH(N)                                                            \
   exchange_chunk_impl<N>(flags, input, output, peers, control, chunk_scratch,  \
                          chunk_flags, capacity, rows, channels, rank, blocks,  \
-                         inverse)
+                         inverse, enable_pdl)
   switch (peers.numel()) {
   case 2:
     DISPATCH(2);
@@ -272,7 +289,7 @@ void exchange_chunk_fp8_impl(TensorView flags, TensorView input,
                              TensorView peers, TensorView control,
                              TensorView chunk_scratch, TensorView chunk_flags,
                              int64_t capacity, int64_t rows, int64_t channels,
-                             int64_t rank, int64_t blocks) {
+                             int64_t rank, int64_t blocks, bool enable_pdl) {
   ffi::CUDADeviceGuard guard(input.device().device_id);
   CHECK_INPUT(input);
   CHECK_INPUT(output);
@@ -310,23 +327,22 @@ void exchange_chunk_fp8_impl(TensorView flags, TensorView input,
   TVM_FFI_ICHECK_EQ(control.numel(), 2);
   for (auto tensor : {output, scales, peers, flags, control})
     TVM_FFI_ICHECK_EQ(input.device().device_id, tensor.device().device_id);
-  chunk_a2a<NRanks, false, true>
-      <<<blocks, 1024, 0, get_stream(input.device())>>>(
-          tensor_ptr<const uint4>(input), tensor_ptr<uint4>(output),
-          tensor_ptr<float>(scales), tensor_ptr<uint64_t *>(peers),
-          tensor_ptr<uint64_t *>(flags), tensor_ptr<uint64_t>(control),
-          capacity, rows, channels, rank);
+  auto kernel = chunk_a2a<NRanks, false, true>;
+  TVM_FFI_ICHECK(launch_with_pdl(kernel, blocks, 1024, get_stream(input.device()), enable_pdl,
+      tensor_ptr<const uint4>(input), tensor_ptr<uint4>(output), tensor_ptr<float>(scales),
+      tensor_ptr<uint64_t *>(peers), tensor_ptr<uint64_t *>(flags), tensor_ptr<uint64_t>(control),
+      capacity, rows, channels, int(rank), enable_pdl) == cudaSuccess);
   TVM_FFI_ICHECK(cudaGetLastError() == cudaSuccess);
 }
 void exchange_chunk_fp8(TensorView flags, TensorView input, TensorView output,
                         TensorView scales, TensorView peers, TensorView control,
                         TensorView chunk_scratch, TensorView chunk_flags,
                         int64_t capacity, int64_t rows, int64_t channels,
-                        int64_t rank, int64_t blocks) {
+                        int64_t rank, int64_t blocks, bool enable_pdl) {
 #define DISPATCH(N)                                                            \
   exchange_chunk_fp8_impl<N>(flags, input, output, scales, peers, control,     \
                              chunk_scratch, chunk_flags, capacity, rows,       \
-                             channels, rank, blocks)
+                             channels, rank, blocks, enable_pdl)
   switch (peers.numel()) {
   case 2:
     DISPATCH(2);

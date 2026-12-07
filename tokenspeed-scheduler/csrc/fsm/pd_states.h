@@ -113,13 +113,9 @@ private:
 // stopped (TransferStoppedEvent). Nothing is scheduled or published here, and
 // it is no retraction victim.
 struct PdTransferring {
-    enum class Owner { Pd, PeerFetch };
-
-    PdTransferring(ForwardResources resources, Owner owner) : resources{std::move(resources)}, owner{owner} {}
+    explicit PdTransferring(ForwardResources resources) : resources{std::move(resources)} {}
 
     ForwardResources resources;
-    // Only the transport that could touch these pages can retire them.
-    Owner owner;
     // A transport stop may arrive before the last local forward result.
     bool transfer_stopped{false};
 };

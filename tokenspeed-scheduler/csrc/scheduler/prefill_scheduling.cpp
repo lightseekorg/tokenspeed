@@ -67,23 +67,6 @@ bool Scheduler::PrefillContext::containsCandidate(PrefillCandidate candidate) co
            candidates_[candidate.index] == candidate.request;
 }
 
-bool Scheduler::PrefillContext::TryPeerLanding(PrefillCandidate candidate) {
-    if (!containsCandidate(candidate)) {
-        throw std::invalid_argument("peer landing must name a round candidate");
-    }
-    Request& request = *candidate.request;
-    if (Budget().stopped || !Eligible(request) || serial_holder_ ||
-        (blocked_resident_ && blocked_resident_ != &request)) {
-        return true;
-    }
-    const auto* submitted = request.GetIf<fsm::Submitted>();
-    if (submitted == nullptr || !submitted->admission.peer_hit) return false;
-    if (!scheduler_.adaptive_device_peer_) return true;
-    Request* request_ptr = &request;
-    scheduler_.schedulePeerLandings(feedback_, build_, std::span(&request_ptr, 1), new_prompts_sealed_);
-    return build_.Scheduled(request);
-}
-
 bool Scheduler::PrefillContext::PrefillAllowed(const Request& request) const {
     return scheduler_.prefillAllowed(request, build_);
 }

@@ -120,6 +120,10 @@ def resolve_dtype(kv_cache_dtype_str: str) -> torch.dtype:
     elif kv_cache_dtype_str == "mxfp8":
         # fp8-e4m3 data; the UE8M0 scale sidecar lives in the pool's scale buffers (kv_cache_mxfp8)
         return torch.float8_e4m3fn
+    elif kv_cache_dtype_str == "nvfp4":
+        # Packed E2M1 pairs; the pool stores uint8 payloads of half the head
+        # dim plus one E4M3 scale byte per 16 channels (Qwen4-Exp QSA only).
+        return torch.float4_e2m1fn_x2
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype_str!r}")
 
@@ -382,9 +386,10 @@ def model_wide_kwargs(
 
     ``shards_kv_history`` says whether this family's draft can live in a
     page-sharded history group. One that stores K/V head rows cannot (PD
-    cannot transfer them out of one), so it is configured without KVP and its
-    recipe must give it an unsharded group; the registry refuses a plan that
-    page-shards it.
+    cannot transfer them out of one), nor can an MLA block draft whose every
+    layer slides (MLA DCP decode reads no window), so it is configured without
+    KVP and its recipe must give it an unsharded group; the registry refuses a
+    plan that page-shards it.
     """
     max_bs = server_args.max_num_seqs // (
         server_args.data_parallel_size or server_args.mapping.attn.dp_size

@@ -415,6 +415,12 @@ impl DiskTier {
         let mut regions = vec![(host.base, host.len)];
         regions.extend(ring.iter().map(|ring| (ring.address(), ring.size())));
         let executor = Arc::new(Executor::start(file, &regions, settings.executor)?);
+        executor.retain_until_retired(Arc::clone(&settings.host_owner));
+        if let Some(ring) = &ring {
+            // Keep the peer staging ring mapped until shutdown confirms every
+            // worker exited and every kernel I/O retired.
+            executor.retain_until_retired(Arc::clone(ring));
+        }
         tracing::info!(
             file = %settings.file.display(),
             bytes = settings.file_bytes,
@@ -671,13 +677,21 @@ impl DiskTier {
         })
     }
 
+    /// Attach an ownership lease (for example the Python Host cache pool)
+    /// that stays alive until the Disk executor confirms shutdown retirement.
+    pub fn retain_until_retired(&self, lease: impl std::any::Any + Send + Sync + 'static) {
+        self.executor.retain_until_retired(lease);
+    }
+
     /// Cancel what is queued and wait for what runs to retire.
-    pub fn close(&mut self, timeout: Duration) -> Result<(), ts_disk::executor::CloseError> {
+    pub fn close(&mut self, timeout: Duration) -> Result<(), ts_disk::CloseError> {
         let result = self.executor.close(timeout);
-        if result.is_err() {
-            // The executor could still reference either allocation.
-            std::mem::forget(self.ring.take());
-            std::mem::forget(self.host_owner.take());
+        if let Err(error) = &result {
+            if !error.is_memory_safe_to_unmap() && !error.is_retryable() {
+                // The executor could still reference either allocation.
+                std::mem::forget(self.ring.take());
+                std::mem::forget(self.host_owner.take());
+            }
         }
         result
     }
@@ -685,8 +699,16 @@ impl DiskTier {
 
 impl Drop for DiskTier {
     fn drop(&mut self) {
-        if let Err(error) = self.close(ts_disk::CLOSE_TIMEOUT) {
-            tracing::error!(%error, "retaining Disk buffers after executor close");
+        if Arc::strong_count(&self.executor) > 1 {
+            match self.close(ts_disk::CLOSE_TIMEOUT) {
+                Ok(()) => {}
+                Err(error) if error.is_memory_safe_to_unmap() => {
+                    tracing::warn!(%error, "Disk tier closed after a drained fault");
+                }
+                Err(error) => {
+                    tracing::error!(%error, "retaining Disk buffers after executor close");
+                }
+            }
         }
     }
 }
@@ -1127,19 +1149,36 @@ mod tests {
         let start = Instant::now();
         let closed = tier.close(timeout);
         assert!(start.elapsed() >= timeout);
-        release.send(()).unwrap();
-        assert!(closed.is_err());
+        assert_eq!(closed, Err(ts_disk::CloseError::TimedOut));
         if panic_on_cancel {
             assert_eq!(
                 cancellation.try_recv().unwrap(),
                 Err(ts_disk::IoError::Cancelled)
             );
         }
-        drop(tier);
+        // Dropping local references and DiskTier handles while the executor has
+        // not yet confirmed retirement must keep both allocations alive.
         drop(host);
         drop(ring);
+        tier.host_owner = None;
+        tier.ring = None;
         assert!(host_buffer.upgrade().is_some());
         assert!(staging_buffer.upgrade().is_some());
+
+        // Once the in-flight callback finishes, a retry confirms retirement
+        // (or reports the sticky callback panic) and allows clean release.
+        release.send(()).unwrap();
+        let second = tier.close(Duration::from_secs(5));
+        if panic_on_cancel {
+            assert_eq!(second, Err(ts_disk::CloseError::CallbackPanic));
+            assert!(second.unwrap_err().is_memory_safe_to_unmap());
+        } else {
+            assert_eq!(second, Ok(()));
+        }
+        drop(tier);
+        drop(executor);
+        assert!(host_buffer.upgrade().is_none());
+        assert!(staging_buffer.upgrade().is_none());
     }
 
     #[test]

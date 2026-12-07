@@ -826,7 +826,7 @@ mod ffi {
     struct PeerEventView {
         /// What happened.
         kind: PeerEventKind,
-        /// The lease it concerns (all but FetchDone).
+        /// The lease identifying the lookup or transfer attempt.
         lease: PeerLeaseView,
         /// Lookup: the prompt's full-page chain hashes.
         prefix_hashes: Vec<String>,
@@ -841,13 +841,7 @@ mod ffi {
         /// Pin: the boundary the holder's answer named; LookupAnswered: the
         /// holder's boundary; FetchDone: the boundary confirmed.
         num_tokens: i32,
-        /// Reader-local monotonic times for adaptive Device feedback (zero when absent).
-        dispatch_us: i64,
-        /// First instant when the device fence and the fetch plan are both ready.
-        writable_us: i64,
-        /// RELEASE arrival on success, or protocol retirement on failure.
-        terminal_us: i64,
-        /// Reader-local original lookup answer.
+        /// LookupAnswered: the encoded offer, including its source pages, for later pinning.
         checkpoint: Vec<u8>,
         /// FetchDone: the landing request.
         request_id: String,
@@ -877,7 +871,7 @@ mod ffi {
         landing_requests: usize,
         /// Reader: landings currently frozen pending DMA retirement.
         frozen_targets: usize,
-        /// Reader: Device blocks currently held by frozen landings.
+        /// Reader: Host blocks currently held by frozen landings.
         frozen_blocks: usize,
         /// Reader: tokens landed so far.
         landed_tokens: u64,
@@ -1072,7 +1066,6 @@ mod ffi {
         ) -> SharedPtr<PeerPinRelease>;
         fn release_peer_pin(handle: &SharedPtr<PeerPinRelease>) -> bool;
         fn enable_async_host_peer(scheduler: Pin<&mut Scheduler>) -> bool;
-        fn enable_async_device_peer(scheduler: Pin<&mut Scheduler>, adaptive: bool) -> bool;
         fn reserve_peer_host(
             scheduler: Pin<&mut Scheduler>,
             lease: &PeerLeaseView,
@@ -1506,10 +1499,6 @@ impl Scheduler {
         ffi::advance_peer(self.pinned(), now_us, events)
     }
 
-    /// Enable independent Device reads with the supplied admission behavior.
-    pub fn enable_async_device_peer(&mut self, adaptive: bool) -> bool {
-        ffi::enable_async_device_peer(self.pinned(), adaptive)
-    }
     /// Enable independent reservations into the Host landing tier.
     pub fn enable_async_host_peer(&mut self) -> bool {
         ffi::enable_async_host_peer(self.pinned())

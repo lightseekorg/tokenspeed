@@ -462,15 +462,19 @@ class EplbSettings:
         specs: The placement geometry the device side reports.
         algorithm: ``--eplb-algorithm``.
         rebalance_num_iterations: Forwards between snapshots.
+        window_size: Forwards sampled for a periodic snapshot.
         layers_per_chunk: Layers moved per round.
         ep_ranks: This rank's EP group, in EP-rank order.
+        draft_specs: The independently balanced draft in the same EP group, if present.
     """
 
     specs: ExpertRebalanceSpecs
     algorithm: str
     rebalance_num_iterations: int
+    window_size: int
     layers_per_chunk: int
     ep_ranks: tuple[int, ...]
+    draft_specs: ExpertRebalanceSpecs | None = None
 
 
 def dp_coordination_ranks(
@@ -568,7 +572,6 @@ class HostConfig:
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
         finish_log: This rank logs each request's finish line: the
             attention-TP group's first rank.
-        ttft_trace_sampling_percentage: Percentage of PD rooms to log at bootstrap and first output.
         log_request_stats: ``--enable-log-request-stats``: the finish line is
             the request's timing summary.
         kv_events: The scheduler records KV cache events
@@ -655,7 +658,6 @@ class HostConfig:
     log_spec_accept_lengths: bool
     finish_log: bool
     log_request_stats: bool
-    ttft_trace_sampling_percentage: int
     kv_events: bool
     kv_events_publisher: KVEventsConfig | None
     otlp_traces_endpoint: str | None
@@ -743,6 +745,7 @@ class HostDataPlane:
         epd_publisher,
         starting: bool,
         record_cache_observations: bool = False,
+        draft_layer_offset: int | None = None,
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
@@ -750,6 +753,7 @@ class HostDataPlane:
         self._device = handle
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
+        self._draft_layer_offset = draft_layer_offset
         # The engine serves its own startup requests (``HostConfig``'s
         # ``startup_requests``) until ``finish_startup``.
         self._starting = starting
@@ -1207,6 +1211,9 @@ class HostDataPlane:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
 
+    def describe_resumed_peer_cache(self, weight_version: str):
+        return self._device.describe_resumed_peer_cache(weight_version)
+
     def finish_memory_resume(self) -> None:
         """Rebuild resources after the scheduler's all-rank wake gate."""
         self._device.finish_memory_resume()
@@ -1275,14 +1282,28 @@ class HostDataPlane:
         out; a completion query, on the control thread."""
         return self._epd.released()
 
-    def snapshot_expert_load(self) -> tuple[list[list[int]], list[list[int]]]:
-        """This rank's route counters since the previous snapshot and the
-        placement they were counted under, as ``[layers, physical]`` rows."""
-        snapshot = self._device.snapshot_expert_load()
-        return (
-            snapshot.physical_count.tolist(),
-            snapshot.physical_to_logical_map.tolist(),
-        )
+    def set_expert_recording(self, enabled: bool) -> None:
+        """Start a fresh expert-load window or stop counting for that window.
+
+        On the forward thread, this runs after the in-flight forward and
+        before the next one. Enabling clears the counters for each EPLB runner.
+        """
+        self._device.set_expert_recording(enabled)
+
+    def snapshot_expert_load(
+        self,
+    ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
+        """Return each bank's slot counts, slot map and logical load."""
+        snapshot = self._device.snapshot_expert_load(draft=False)
+        counts = snapshot.physical_count.tolist()
+        placement = snapshot.physical_to_logical_map.tolist()
+        logical = snapshot.logical_count.tolist()
+        if self._draft_layer_offset is not None:
+            draft = self._device.snapshot_expert_load(draft=True)
+            counts.extend(draft.physical_count.tolist())
+            placement.extend(draft.physical_to_logical_map.tolist())
+            logical.extend(draft.logical_count.tolist())
+        return counts, placement, logical
 
     def apply_expert_placement(
         self,
@@ -1292,6 +1313,11 @@ class HostDataPlane:
     ) -> None:
         """Move one chunk of layers' experts: their new placement rows and
         this rank's ``(recv, send, local_copy, free_rider)`` per layer."""
+        # The controller schedules one model per chunk, target layers first.
+        offset = self._draft_layer_offset
+        draft = offset is not None and layer_ids[0] >= offset
+        if draft:
+            layer_ids = [layer - offset for layer in layer_ids]
         self._device.apply_expert_placement(
             layer_ids,
             torch.tensor(rows, dtype=torch.int32),
@@ -1306,6 +1332,7 @@ class HostDataPlane:
                     layer_ids, moves
                 )
             },
+            draft=draft,
         )
 
 
@@ -1654,16 +1681,16 @@ class HostBootstrap:
                     incarnation=self.peer_sharing.incarnation,
                     answer_timeout_ms=server_args.peer_prefix_answer_timeout_ms,
                     min_fetch_tokens=server_args.peer_prefix_min_fetch_tokens,
-                    landing_tier=server_args.peer_prefix_landing_tier,
+                    is_reader=server_args.disaggregation_mode != "decode",
+                    max_host_landing_size=server_args.peer_prefix_max_host_landing_size,
                     versioned_shards=bool(self.peer_sharing.semantic_id),
-                    num_host_blocks=(
-                        host_block_capacity(
-                            device.host_cache.storage,
-                            device.host_cache.ownership.shard_counts,
-                        )
+                    host_pool_bytes=(
+                        device.host_cache.storage.host_buffer_bytes
                         if device.host_cache is not None
                         else 0
                     ),
+                    host_block_bytes=device.specs.host_cache_block_bytes,
+                    host_rank_count=server_args.mapping.attn.tp_size,
                 )
             specs = device.specs
             geometry = specs.cache_geometry
@@ -1866,7 +1893,6 @@ class HostBootstrap:
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
                 finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
-                ttft_trace_sampling_percentage=server_args.ttft_trace_sampling_percentage,
                 kv_events=kv_events,
                 kv_events_publisher=(
                     kv_events_config
@@ -1921,9 +1947,14 @@ class HostBootstrap:
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,
+                        draft_specs=specs.draft_expert_rebalance,
                         algorithm=server_args.eplb_algorithm,
                         rebalance_num_iterations=server_args.eplb_rebalance_num_iterations,
-                        layers_per_chunk=server_args.eplb_rebalance_layers_per_chunk,
+                        window_size=server_args.eplb_window_size
+                        or server_args.eplb_rebalance_num_iterations,
+                        layers_per_chunk=server_args.effective_eplb_layers_per_chunk(
+                            specs.expert_rebalance.num_layers
+                        ),
                         ep_ranks=tuple(mapping.moe.ep_group),
                     )
                     if server_args.enable_eplb
@@ -1983,6 +2014,11 @@ class HostBootstrap:
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                draft_layer_offset=(
+                    specs.expert_rebalance.num_layers
+                    if specs.draft_expert_rebalance is not None
+                    else None
+                ),
             )
             self._device = device.handle
             on_startup_failure.pop_all()
@@ -2124,6 +2160,12 @@ def _build_rank(
             "--peer-prefix-port requires a ts-host binary with peer prefix "
             "sharing; rebuild tokenspeed-engine together with this runtime"
         )
+    if (
+        server_args.peer_prefix_port is not None
+        and server_args.enable_memory_saver
+        and not replica_memory_transitions
+    ):
+        raise RuntimeError("Peer memory saver requires coordinated memory transitions")
     if server_args.shared_l2_config is not None and shared_l2_handle is None:
         raise RuntimeError(
             "--shared-l2-config requires a ts-host binary with the shared L2 "

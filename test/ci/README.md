@@ -64,15 +64,16 @@ NVIDIA kernel unit tests are split by path to keep individual jobs around
 | `part-iv` | NVIDIA `ops/test_qsa*.py` and `ops/test_gdn*.py` |
 | `part-v` | Remaining NVIDIA `ops/` tests |
 
+Parts ii–v run their test files in four pytest-xdist workers that share the
+GPU (`-n 4 --dist loadfile`), which keeps each file's tests in one worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
 kernel suite once. New files enter the corresponding remainder partition.
 
 On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
-`test/amd/gfx950/ops/monokernel/`; `ut-tokenspeed-kernel-part-amd-gfx950` runs
-the rest of `test/amd/gfx950/`. `ut-tokenspeed-kernel-part-amd-ops` runs
-`test/ops/`, and `ut-tokenspeed-kernel` runs the rest, preserving its separate
+`test/amd/gfx950/ops/monokernel/` and `ut-tokenspeed-kernel-part-amd-ops` runs
+`test/ops/`. `ut-tokenspeed-kernel` runs the rest, preserving its separate
 numerics, TRT-LLM communication, and CUDA processes.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
@@ -80,6 +81,18 @@ All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `est_time` (`run_ci_suite.py --auto-partition-*`). The suite starts one `pytest`
 process per file, so per-file startup is a large share of its time, and
 running it in one job takes longer than the kernel unit tests.
+
+`run_ci_suite.py --max-parallel-files N` runs up to `N` of those processes at
+once on the task's GPUs. A file that reads device-wide free memory, starts an
+engine (which sizes its cache from that memory and binds default ports), or
+asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
+the shared files. A pre-commit check requires it for runtime tests that call
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
+`CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
+that host packed tasks, whose CPUs and host memory carry them, and
+`runtime-2gpu` runs serially on AMD, where concurrent two-rank tests have hung
+in Iris initialization.
 
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
@@ -95,13 +108,12 @@ tensor parallelism 2 and three-step MTP. It keeps KVStore enabled and uses the
 bounded non-thinking chat template for CI stability. The task requires a score
 of at least 0.96.
 
-The AMD variant runs the AMD Quark MXFP4 checkpoint the same way on two MI35x
-GPUs. Its MTP layer is BF16 in the checkpoint, so the draft model runs
+The AMD variant runs the AMD Quark MXFP4 checkpoint the same way, but on one
+MI35x GPU. Its MTP layer is BF16 in the checkpoint, so the draft model runs
 unquantized.
 
 The Qwen3.8 Flash Next MXFP4 monokernel task serves the same checkpoint on
-one GPU with `--decode-monokernel` and three-step MTP. It uses the same 2-GPU
-MI35x runners, whose Hugging Face cache already holds the checkpoint. It sends the first
+one GPU with `--decode-monokernel` and three-step MTP. It sends the first
 128 GSM8K test questions one at a time
 (`test/single_request_benchmark/gsm8k_decode.py`). Every decode step then has
 one request, so the decode monokernel serves every step. The batched GSM8K
@@ -109,7 +121,7 @@ eval runs more than four token rows per step, so it keeps the regular path.
 One server start gates two things. The benchmark exits with status 1 when
 accuracy is below 0.88. `perf_reference` gates the per-request decode rate,
 which leaves out time to first token. The reference comes from main runs on
-that runner and sits just below the latest of them, with a threshold of 0.95.
+the 2-GPU MI35x runners and sits just below the latest of them, with a threshold of 0.95.
 A failure blocks the pull request. The benchmark
 writes per-request records under
 `.ci-artifacts/published/gsm8k-single-request`.
@@ -723,6 +735,56 @@ nvidia--Kimi-K3-NVFP4/f8c5234a0a880bcc6cbf779a315e7ee2f405b812
 Inferact--Kimi-K3-DSpark/cf6b8244620e7ea4b0651d214f28e89eac75bed6
 ```
 
+### Packed UT overflow
+
+The NVIDIA B200 workflow prefers GB200 for its configured 1-GPU and 2-GPU
+packs. Before dispatch, it checks idle dispatcher counts using the repository's
+`TOKENSPEED_CI_RUNNER_READ_TOKEN` secret (organization **Self-hosted runners:
+read** permission). The number of GB300 candidates is bounded by the idle
+dispatcher count, independently of the two-node compute limit. Every pack is
+eligible for B200 fallback when it is enabled.
+Candidates with a free GB200 dispatcher first check Slurm idle capacity there
+before submitting. If either layer is full, the pack may borrow an idle GB300
+node. If no GB300 dispatcher is available or admission is refused, its tasks
+may use B200 runners. Packs without a B200 route return to the normal
+GB200 queue when GB300 admission is refused. Set
+`TOKENSPEED_CI_UT_PACK_GB300_FALLBACK=false` to disable GB300 borrowing. B200
+borrowing is off until `TOKENSPEED_CI_UT_PACK_B200_FALLBACK=true`; set it to
+`false` to disable new B200 borrowing. Missing runner-list permission skips
+opportunistic Slurm probes; B200 fallback still works when enabled, otherwise
+packs retain the normal GB200 route.
+
+Both pack sizes share a **two-node GB300 limit across workflow runs**. Every
+GB300 dispatcher must use the same `TS_CI_ARTIFACT_ROOT` on a filesystem that
+supports shared `flock` locks. Admission holds that lock while checking and
+submitting; all nonterminal jobs marked `tokenspeed-ut-pack-gb300` count,
+including pending/completing jobs and jobs whose dispatcher exited. Other GB300
+workloads keep their existing scheduling. Each pack still uses one exclusive
+four-GPU node, with four 1-GPU slots or two 2-GPU slots.
+
+Capacity snapshots cannot reserve a GitHub runner or a Slurm node. Admission
+checks Slurm again on the selected dispatcher. GB200 idle packs and GB300
+borrowing use idle nodes and actual scheduling: Slurm's test-only start
+estimate can miss backfill opportunities. If a job still cannot start after
+60 seconds, it is withdrawn only while pending, and only a confirmed
+never-started job continues through the fallback routes. A started or failed
+test is never rerun on another cluster. Reports retain the exact source SHA
+and effective GPU runner.
+
+B200 overflow expands each Slurm pack into independent tasks through
+`run-ci-task-matrix.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+Tasks keep their original selection, device count, source checkout and
+artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
+pack-level concurrency queue or separate 16-GPU borrowing limit; the runner
+pools and available cluster resources determine capacity.
+
+ARC and Kubernetes allocate available B200 GPUs through the existing runner
+pools. If capacity fills before a fallback starts, it waits in the normal B200
+queue; pending B200 tasks do not migrate to Slurm when nodes become idle.
+A started or failed B200 task is not retried on another cluster. Enabling
+this option requires the ordinary 1-GPU and 2-GPU runner labels to be provisioned
+on the B200 hosts intended for borrowing; no additional dispatcher is needed.
+
 ### B300 DeepSWE
 
 `B300 DeepSWE` is a manual, single-node 8-GPU workflow for Kimi K3. It starts
@@ -862,6 +924,9 @@ with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 Slurm containers set `FLASHINFER_WORKSPACE_BASE` so FlashInfer's C++ and
 CuTe-DSL JIT artifacts use the shared cache. FlashInfer appends
 `.cache/flashinfer` to this base; `XDG_CACHE_HOME` alone does not redirect it.
+They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
+otherwise caches under the container's discarded home directory and every task
+would compile its kernels cold.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
 CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
@@ -898,6 +963,16 @@ reaches a terminal state. `--report-dir PATH` then collects a `manifest.json`,
 Markdown summary, per-job logs, and available `result.json` files under
 `PATH`. The command succeeds only when every job reaches `COMPLETED`. SIGINT or
 SIGTERM while waiting calls `scancel` for the jobs submitted by that command.
+
+Packed tasks show their own results rather than the allocation's combined exit
+status. A task is complete once both its result and exit code are recorded;
+later slots can remain running while an earlier slot finishes. Failed tasks
+include a bounded error excerpt in the summary and an Actions annotation
+(a warning for optional tasks). Excerpts prefer failed test names and explicit
+errors, including evaluation scores that do not meet their thresholds, over
+ordinary log output. If an allocation ends before a task records its
+result, the report identifies the allocation state and missing result. The
+packed-job summary links to the full artifact and lists each task's log filename.
 
 The manual `Slurm Dispatch` GitHub workflow runs on the organization runner
 with the `slurm-dispatch` label. That runner belongs on the Slurm coordinator

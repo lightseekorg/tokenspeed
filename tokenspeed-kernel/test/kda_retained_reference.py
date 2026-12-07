@@ -23,7 +23,6 @@
 import torch
 from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
 from tokenspeed_kernel.ops.attention import kda
-from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
 from tokenspeed_kernel.platform import current_platform
 
 
@@ -94,14 +93,7 @@ def make_case(
     length[reads > 0] = accepted_history
     slots = torch.arange(batch, device="cuda", dtype=torch.int32)
     history = kda.KdaRetainedHistory(correction, key, decay, length, live, slots)
-    metadata = torch.zeros(batch, 3, device="cuda", dtype=torch.int64)
-    metadata[:, 0] = torch.arange(batch, device="cuda")
-    metadata[:, 1] = 4
-    metadata[:, 2] = 2**32 + 13
-    stamps = torch.full((batch, max(width, 7), 2), -1, device="cuda", dtype=torch.int64)
-    records = kda.KdaRetainedRecords(
-        torch.empty_like(raw), history, metadata, stamps, starts
-    )
+    records = kda.KdaRetainedRecords(torch.empty_like(raw), history, starts)
     return dict(
         raw=raw,
         conv=conv,
@@ -273,14 +265,12 @@ def check_fused_retained_append(
         x["state_pool"],
         x["state_indices"],
         records.query_start_loc,
-        torch.tensor([0, width], device="cuda", dtype=torch.int32),
+        torch.tensor([1, width], device="cuda", dtype=torch.int32),
         width=width,
-        record_metadata=records.metadata,
-        record_stamps=records.stamps,
         original_qkv=records.original_qkv,
         conv=x["conv_states"],
     )
-    assert history.length[slots, 0].tolist() == [accepted, accepted + width]
+    assert history.length[slots, 0].tolist() == [accepted + 1, accepted + width]
     torch.testing.assert_close(x["state_pool"], initial[0], atol=0, rtol=0)
     for field, before in zip(
         (history.correction, history.key, history.decay), candidates
@@ -409,10 +399,7 @@ def _run_commit(
     query_start_loc,
     accepted,
     width,
-    record_metadata,
-    record_stamps,
     request_stopped,
-    request_ends,
     activation_dtype,
     conv_state_dtype,
 ):
@@ -433,8 +420,6 @@ def _run_commit(
         query_start_loc=query_start_loc,
         record_slots=history.record_slots,
         record_slot_count=history.length.shape[0],
-        record_metadata=record_metadata,
-        record_stamps=record_stamps[None],
         # One layer: the records gain a unit layer axis.
         retained_correction=history.correction[:, None],
         retained_key=history.key[:, None],
@@ -442,7 +427,6 @@ def _run_commit(
         replay_length=history.length,
         request_slots=history.record_slots,
         request_stopped=request_stopped,
-        request_ends=request_ends,
         draft_token_num=width,
         history_capacity=history.correction.shape[2],
         num_heads=heads,
@@ -455,10 +439,7 @@ def _run_commit(
 
 
 def commit(case, accepted, *, ended_slots):
-    """Commit accepted prefixes; requests in ``ended_slots`` ended this forward.
-
-    Returns each row's request end after the commit (``request_ends``).
-    """
+    """Commit accepted prefixes; requests in ``ended_slots`` ended this forward."""
     records, conv, state = case["records"], case["conv"], case["state"]
     history = records.history
     qkv = records.original_qkv
@@ -466,14 +447,6 @@ def commit(case, accepted, *, ended_slots):
         history.length.shape[0], device="cuda", dtype=torch.bool
     )
     request_stopped[list(ended_slots)] = True
-    # Each row's report as the stop conditions leave it; the commit raises a
-    # row whose state it cannot complete.
-    slots = history.record_slots.long()
-    request_ends = torch.where(
-        (slots >= 0) & request_stopped[slots.clamp_min(0)],
-        REQUEST_ENDED,
-        0,
-    ).to(torch.int32)
     _run_commit(
         descriptors=torch.tensor(
             [_commit_descriptor(qkv, conv, state)],
@@ -487,14 +460,10 @@ def commit(case, accepted, *, ended_slots):
         query_start_loc=records.query_start_loc,
         accepted=accepted,
         width=case["width"],
-        record_metadata=records.metadata,
-        record_stamps=records.stamps,
         request_stopped=request_stopped,
-        request_ends=request_ends,
         activation_dtype=qkv.dtype,
         conv_state_dtype=conv.dtype,
     )
-    return request_ends
 
 
 # Uploads and scratch tensors per published layer layout, kept for graph capture.
@@ -509,8 +478,6 @@ def publish(
     accepted,
     *,
     width,
-    record_metadata=None,
-    record_stamps=None,
     original_qkv=None,
     conv=None,
 ):
@@ -519,19 +486,12 @@ def publish(
     No request ends here, so the commit writes no dense state. A verify run on
     already-convolved q/k/v leaves no original QKV or convolution pool; the
     commit then advances zero-filled scratch ones over the state pool's pages.
-    A verify run without stamps gets each row's window stamped as a verify
-    would, so the commit checks acceptance against the row's pages, slot,
-    window and the history capacity only. Uploads and scratch tensors are made
-    on the first, eager call; a CUDA-graph capture of a later call reuses them.
+    Uploads and scratch tensors are made on the first, eager call; a CUDA-graph
+    capture of a later call reuses them.
     """
     device = state.device
     heads, dim = state.shape[1], state.shape[-1]
     batch = accepted.numel()
-    if record_metadata is None:
-        record_metadata = torch.zeros(batch, 3, device=device, dtype=torch.int64)
-        record_metadata[:, 0] = torch.arange(batch, device=device)
-        record_stamps = torch.zeros(batch, width, 2, device=device, dtype=torch.int64)
-        record_stamps[..., 0] = torch.arange(width, device=device)
     layout = (
         state.data_ptr(),
         tuple(state.shape),
@@ -571,11 +531,8 @@ def publish(
             ),
             torch.zeros(1, device=device, dtype=torch.int32),
             torch.zeros(history.length.shape[0], device=device, dtype=torch.bool),
-            torch.zeros(batch, device=device, dtype=torch.int32),
         )
-    qkv, window, descriptors, group_indices, request_stopped, request_ends = (
-        _PUBLISHED_LAYERS[layout]
-    )
+    qkv, window, descriptors, group_indices, request_stopped = _PUBLISHED_LAYERS[layout]
     _run_commit(
         descriptors=descriptors,
         group_indices=group_indices,
@@ -585,10 +542,7 @@ def publish(
         query_start_loc=query_start_loc,
         accepted=accepted,
         width=width,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         request_stopped=request_stopped,
-        request_ends=request_ends,
         activation_dtype=qkv.dtype,
         conv_state_dtype=window.dtype,
     )
@@ -600,7 +554,8 @@ def check_prefix(case, accepted, expected):
     for row, page in enumerate(history.live_state_indices.tolist()):
         if int(case["reads"][row]) <= 0 or page <= 0:
             continue
-        count = max(0, min(int(accepted[row]), len(states[row]) - 1))
+        max_take = len(states[row]) - 1
+        count = min(max(1, int(accepted[row])), max_take) if max_take > 0 else 0
         actual = endpoint(case["state"][page], history, row)
         torch.testing.assert_close(actual, states[row][count], atol=2e-4, rtol=1e-2)
         torch.testing.assert_close(

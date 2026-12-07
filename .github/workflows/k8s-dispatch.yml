@@ -25,7 +25,8 @@ on:
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml
           - test/ci/eval/glm-5.2-nvfp4-mtp-evalscope-aime26.yaml
           - test/ci/eval/glm-5.3-flash-fp8-mtp-evalscope-aime26.yaml
-          - test/ci/eval/glm-5.3-flash-fp8-mtp-evalscope-aime26-amd.yaml
+          - test/ci/eval/glm-5.3-flash-mxfp4-mtp-evalscope-aime26-amd.yaml
+          - test/ci/eval/glm-5.3-mxfp4-mtp-evalscope-gsm8k-amd.yaml
           - test/ci/eval/gpt-oss-120b-mxfp4-evalscope-gpqa-diamond.yaml
           - test/ci/eval/gpt-oss-120b-mxfp4-evalscope-gpqa-diamond-amd.yaml
           - test/ci/eval/inkling-nvfp4-mtp-evalscope-aime25.yaml
@@ -70,7 +71,6 @@ on:
           - test/ci/ut/import-tokenspeed-kernel-mi450-sim.yaml
           - test/ci/ut/ut-tokenspeed-kernel-amd-2gpu.yaml
           - test/ci/ut/ut-tokenspeed-kernel-mi450-sim.yaml
-          - test/ci/ut/ut-tokenspeed-kernel-part-amd-gfx950.yaml
           - test/ci/ut/ut-tokenspeed-kernel-part-amd-monokernel.yaml
           - test/ci/ut/ut-tokenspeed-kernel-part-amd-ops.yaml
           - test/ci/ut/ut-tokenspeed-kernel-part-i.yaml

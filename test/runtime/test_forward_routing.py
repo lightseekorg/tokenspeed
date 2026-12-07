@@ -51,7 +51,8 @@ class _PrefillPeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del landing_fences, fence_device
         self._trace.append(("send-kv", op))
 
 
@@ -63,7 +64,10 @@ class _DecodePeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del op, fence_device
+        for fence in landing_fences:
+            fence.synchronize()
         self._trace.append("rdma")
 
 
@@ -83,10 +87,13 @@ def _handle(trace, kv_transfer=None):
             # A drafter's pending round, finished before every task but a
             # forward.
             complete_pending_drafting=lambda: trace.append("settle"),
-            prepare_remote_cache_slots=lambda rows: trace.append(("slots", rows)),
+            prepare_remote_cache_slots=lambda rows, *, remote_prefill: trace.append(
+                ("slots", rows)
+            ),
             reset_remote_prefill_cache_lengths=lambda op: trace.append("seed-lengths"),
         ),
         kv_transfer=kv_transfer,
+        fence_l2_transfers_before_forward=False,
     )
 
 
@@ -242,7 +249,8 @@ def test_a_failed_transfer_submission_fails_the_plan():
     trace = []
     peer = _PrefillPeer(trace)
 
-    def _boom(op):
+    def _boom(op, *, landing_fences, fence_device=None):
+        del op, landing_fences, fence_device
         raise RuntimeError("no bootstrap sender")
 
     peer.execute = _boom

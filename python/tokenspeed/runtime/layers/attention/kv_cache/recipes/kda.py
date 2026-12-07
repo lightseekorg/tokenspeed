@@ -210,8 +210,7 @@ def kda_verify_workspace_bytes(
         decay records and INT32 accepted count, over
         ``RequestSlotLayout(max_bs).capacity`` rows (the null row and the
         CUDA-graph padding row included); plus per-batch QKV, commit
-        descriptors, routing arrays and generation/position stamps used by
-        verify and decode.
+        descriptors and execution-slot routing used by verify and decode.
     """
     from tokenspeed_kernel.ops.attention.kda import (
         KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
@@ -225,11 +224,7 @@ def kda_verify_workspace_bytes(
     )
     qkv_row_bytes = linear.conv_state_shape[0] * config.dtype.itemsize
     qkv_bytes = num_layers * config.max_bs * draft_token_num * qkv_row_bytes
-    group_count = sum(spec.attn_kind == "state" for spec, _ in groups)
     descriptor_columns = KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS
     metadata_bytes = num_layers * (descriptor_columns * 8 + 4)
-    metadata_bytes += group_count * 4 * 8
-    metadata_bytes += (2 * group_count + 1) * config.max_bs * 4
-    metadata_bytes += config.max_bs * 4 * 8
-    metadata_bytes += num_layers * config.max_bs * draft_token_num * 2 * 8
+    metadata_bytes += config.max_bs * 8
     return retained_bytes + qkv_bytes + metadata_bytes

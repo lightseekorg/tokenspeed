@@ -91,6 +91,27 @@ def test_reasoning_parser_fans_out_to_both():
     assert r.gateway == ["--reasoning-parser", "qwen3"]
 
 
+@pytest.mark.parametrize(
+    ("flags", "gateway"),
+    [
+        ([], []),
+        (["--trust-remote-code"], ["--trust-remote-code"]),
+        (["--no-trust-remote-code"], []),
+        (["--trust-remote-code", "--no-trust-remote-code"], []),
+        (["--no-trust-remote-code", "--trust-remote-code"], ["--trust-remote-code"]),
+    ],
+)
+def test_trust_remote_code_follows_engine_policy(flags, gateway):
+    r = _split(flags)
+    assert r.engine == flags
+    assert r.gateway == gateway
+
+
+def test_trust_remote_code_rejects_a_value():
+    with pytest.raises(ValueError, match="--trust-remote-code does not take a value"):
+        _split(["--trust-remote-code=false"])
+
+
 def test_tp_alias_routes_to_engine():
     r = _split(["--tp", "2"])
     assert r.engine == ["--tensor-parallel-size", "2"]

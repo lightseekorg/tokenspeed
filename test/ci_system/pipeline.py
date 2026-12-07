@@ -1952,8 +1952,10 @@ def execute_task(
         )
     declared_runner = runner
     runner = apply_slurm_runner_override(declared_runner, runner_override, setup_mode)
-    if is_npu_runner(runner) and (task["type"] != "ut" or setup_mode != "ci"):
-        raise ValueError("NPU operator tasks require type=ut and --setup-mode=ci")
+    if is_npu_runner(runner) and (
+        task["type"] not in {"ut", "eval"} or setup_mode != "ci"
+    ):
+        raise ValueError("NPU tasks require type=ut or eval and --setup-mode=ci")
     targets = summarize_task_targets(task, repo_root)
 
     env = merge_env(task.get("env", {}))

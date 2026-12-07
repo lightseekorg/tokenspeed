@@ -124,6 +124,9 @@ from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeVerifyInputs,
 )
+from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+    RemoteCacheAdmission,
+)
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
@@ -166,6 +169,8 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
+    from tokenspeed_engine import scheduler
+
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
@@ -822,16 +827,18 @@ class ModelExecutor:
                 )
 
                 DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
-            self.drafter = DrafterImpl(
-                spec_num_tokens=config.spec_num_tokens,
-                spec_num_steps=config.spec_num_steps,
-                draft_model_runner=draft_model_runner,
-                runtime_states=self.runtime_states,
-                input_buffers=self.input_buffers,
-                attn_backend=draft_attn_backend,
-                token_to_kv_pool=draft_token_to_kv_pool,
-                vocab_size=config.vocab_size,
-            )
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self.drafter = DrafterImpl(
+                    spec_num_tokens=config.spec_num_tokens,
+                    spec_num_steps=config.spec_num_steps,
+                    draft_model_runner=draft_model_runner,
+                    runtime_states=self.runtime_states,
+                    input_buffers=self.input_buffers,
+                    attn_backend=draft_attn_backend,
+                    token_to_kv_pool=draft_token_to_kv_pool,
+                    vocab_size=config.vocab_size,
+                )
+                self.drafter.bind_memory_saver_adapter(self.memory_saver_adapter)
             self.drafter.wire_target(self.model_runner.model)
             MultimodalRuntime.wire_drafter(
                 self.input_buffers, self.model_runner.model_config
@@ -892,11 +899,8 @@ class ModelExecutor:
         )
 
         # A backend that defers dense state writes completes them in the
-        # decode commit of the forward that ends a request, and reports a row
-        # whose state it could not complete in request_ends.
-        self.attn_backend.bind_request_stop_flags(
-            self.runtime_states.stopped, self.request_ends
-        )
+        # decode commit of the forward that ends a request.
+        self.attn_backend.bind_request_stop_flags(self.runtime_states.stopped)
         # Each forward row's execution slot; padding rows hold max_bs + 1.
         self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
         self._configure_for_pools()
@@ -2501,6 +2505,7 @@ class ModelExecutor:
             device=self.device,
         )
 
+    @maybe_inference_mode()
     def execute_idle_forward(self, dp_metadata: DpForwardMetadata):
         """Run a zero-token forward so this rank participates in NCCL collectives.
 
@@ -2547,8 +2552,8 @@ class ModelExecutor:
                             0, 0, padded_bs, self.config.output_length
                         ),
                     )
-                # IDLE doesn't produce tokens, so no sampler/drafter call here —
-                # only the model forward, which still participates in collectives.
+                # Replay includes the captured sampler and drafter collectives.
+                # Dummy rows participate without publishing output tokens.
                 # The draft router's idle refresh zeroes its history stack rows,
                 # so the captured drafter steps' KV writes land on the dummy
                 # page (#955's aliasing hazard is handled at the table source).
@@ -2595,15 +2600,12 @@ class ModelExecutor:
                     block_tables=self.forward_step.placeholder_block_tables(0),
                     for_graph_replay=True,
                 )
-                # Eager breaks write the handoff tensors allocated at capture.
-                # Match the active target's inference mode on the idle entry.
-                with maybe_inference_mode():
-                    self.prefill_graph.replay(
-                        ctx,
-                        empty,
-                        buckets=buckets,
-                        model_kwargs=kwargs,
-                    )
+                self.prefill_graph.replay(
+                    ctx,
+                    empty,
+                    buckets=buckets,
+                    model_kwargs=kwargs,
+                )
             else:
                 self.model_runner.forward(
                     ctx,
@@ -2663,6 +2665,7 @@ class ModelExecutor:
                         spec_step_idx=step_idx,
                         **draft_kwargs,
                     )
+                self.drafter.finish_idle_forward(ctx)
 
     # ------------------------------------------------------------------
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob
@@ -3179,6 +3182,12 @@ class ModelExecutor:
                     # are now backend-internal (pool-indexed, seeded on flip
                     # from sp.seed), so the event loop no longer threads them
                     # through.
+                    if num_extends:
+                        self.sampling_backend.set_prefill_chunks(
+                            forward_op.extend_prefix_lens,
+                            forward_op.input_lengths[:num_extends],
+                            forward_op.prefill_lengths[:num_extends],
+                        )
                     self.sampling_backend.prepare_step(
                         admission_ids=admission_ids,
                         request_pool_indices=forward_op.request_pool_indices,
@@ -3494,7 +3503,12 @@ class ModelExecutor:
         if step_counter is not None and num_extends > 0:
             step_counter.record_cache()
 
-    def prepare_remote_cache_slots(self, req_pool_indices: list[int]) -> None:
+    def prepare_remote_cache_slots(
+        self,
+        req_pool_indices: list[int],
+        *,
+        remote_prefill: scheduler.Forward.Batch,
+    ) -> None:
         """Clear backend restore state before publishing RDMA destinations.
 
         A slot granted to a remote admission may be a victim's the same
@@ -3506,7 +3520,11 @@ class ModelExecutor:
         slots = [int(slot) for slot in req_pool_indices]
         self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
-            self.attn_backend.prepare_remote_cache_slots(slots)
+            if self.attn_backend.needs_remote_cache_admissions:
+                admissions = RemoteCacheAdmission.from_prefill(remote_prefill, slots)
+                self.attn_backend.prepare_remote_cache_admissions(admissions)
+            else:
+                self.attn_backend.prepare_remote_cache_slots(slots)
 
     def mark_remote_cache_ready(self, req_pool_idx: int) -> None:
         """Arm backend first-decode hydration after remote transfer success."""

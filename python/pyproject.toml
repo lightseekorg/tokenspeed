@@ -53,6 +53,7 @@ dependencies = [
     "numpy",
     "openai>=2.24.1",
     "openai-harmony",
+    "opentelemetry-api<1.46",
     "orjson",
     "packaging",
     "partial-json-parser",
@@ -74,11 +75,10 @@ dependencies = [
     "torch",
     "torchvision",
     "tokenspeed-kernel>=0.1.5.dev0",
-    "tokenspeed-mooncake>=0.3.13.post20261119",
     "tokenspeed-engine>=0.1.1.dev0",
-    "tokenspeed-smg==1.16.0.post20261121",
-    "tokenspeed-smg-grpc-proto==0.5.0.post20261121",
-    "tokenspeed-smg-grpc-servicer==0.16.0.post20261121",
+    "tokenspeed-smg==1.16.0.post20261204",
+    "tokenspeed-smg-grpc-proto==0.5.0.post20261204",
+    "tokenspeed-smg-grpc-servicer==0.16.0.post20261204",
     "tokenspeed-xgrammar==0.2.9.post20261125",
     "tqdm",
     "transformers==5.12.0",
@@ -95,7 +95,7 @@ ts = "tokenspeed.cli:main"
 "Homepage" = "https://github.com/lightseekorg/tokenspeed"
 
 [project.optional-dependencies]
-ascend-memory-saver = ["torch-npu-memory-saver==0.1.6"]
+ascend-memory-saver = ["torch-npu-memory-saver==0.1.7"]
 runai = ["runai-model-streamer>=0.16.1"]
 
 [tool.setuptools]

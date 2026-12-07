@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     iris_arch_policy,
 )
 from tokenspeed_kernel.ops.communication.iris import _PRODUCER_DIRECT_GL_DTYPES
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.warmup import (
     compile_registered_variants,
@@ -75,7 +76,7 @@ class IrisAllGather:
     def can_run(self, tensor: torch.Tensor) -> bool:
         """Check prepared TP4/TP8 storage for a possibly chunked hidden-shard gather."""
         return (
-            current_platform().is_cdna4
+            iris_kernels_supported(current_platform())
             and self.producer.peers.world_size in (4, 8)
             and tensor.ndim == 2
             and tensor.dtype == self.producer.data.dtype == torch.bfloat16
@@ -252,13 +253,13 @@ def all_gather_columns_can_run(
         max_bytes: Capacity of the symmetric input and local output buffers.
 
     Returns:
-        Whether the CDNA4 Gluon kernel supports the collective geometry.
+        Whether the Gluon kernel supports the collective geometry.
     """
     total_numel = num_tokens * local_hidden_size * world_size
     element_bytes = dtype.itemsize
     elements_per_word = 8 // element_bytes
     return (
-        current_platform().is_cdna4
+        iris_kernels_supported(current_platform())
         and world_size in (4, 8)
         and num_tokens > 0
         and local_hidden_size > 0
@@ -339,7 +340,6 @@ def iris_pull_allgather_columns(
         RANK,
         WORLD_SIZE,
         NUM_WARPS,
-        SUBGROUP_SIZE,
         PUBLISH=True,
         PEER_SIGNAL_STORE_CACHE=PEER_SIGNAL_STORE_CACHE,
     )
@@ -383,7 +383,6 @@ def iris_pull_allgather_columns(
         RANK,
         WORLD_SIZE,
         NUM_WARPS,
-        SUBGROUP_SIZE,
         PUBLISH=True,
         PEER_SIGNAL_STORE_CACHE=PEER_SIGNAL_STORE_CACHE,
     )

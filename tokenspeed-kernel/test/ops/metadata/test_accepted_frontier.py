@@ -97,6 +97,7 @@ def test_fused_advance_rejects_mistyped_cache_lengths():
 def test_fused_advance_compiles_once_across_batch_shapes():
     """Batch and extend counts change every round; none may key a new binary."""
     from tokenspeed_kernel.ops.metadata.accepted_frontier import (
+        _advance_accepted_frontier_ascend_kernel,
         _advance_accepted_frontier_kernel,
     )
     from utils import assert_no_triton_compile
@@ -114,7 +115,12 @@ def test_fused_advance_compiles_once_across_batch_shapes():
         assert torch.equal(valid, expected)
 
     run(7, 3)
-    with assert_no_triton_compile(_advance_accepted_frontier_kernel):
+    kernel = (
+        _advance_accepted_frontier_ascend_kernel
+        if _DEVICE == "npu"
+        else _advance_accepted_frontier_kernel
+    )
+    with assert_no_triton_compile(kernel):
         for batch, num_extends in (
             (1, 0),
             (1, 1),

@@ -1,34 +1,69 @@
 # TokenSpeed-Kernel-NPU
 
-TokenSpeed-Kernel-NPU contains the Ascend-specific operators used by
-TokenSpeed. Keeping these implementations in a standalone package mirrors the
-AMD package layout and keeps the TokenSpeed runtime vendor-neutral.
+TokenSpeed-Kernel-NPU contains the Ascend-specific implementations used by
+TokenSpeed. Applications import operators from `tokenspeed-kernel`, which owns
+registration and dispatch to this package.
 
-The initial Ascend path provides paged MHA, RMSNorm, Q/K RMSNorm, rotary
-embedding, and the Triton-Ascend import adapter required by CANN 9.0.0.
+Implementations include paged MHA, dense and sparse MLA, DSA, normalization,
+RoPE, activation and GEMM operations, MoE, W4A4, sampling, and context-parallel
+cache transport. See the [operator sources](python/tokenspeed_kernel_npu/ops).
+Some paths require additional `flash_ops`/OPP operators; having an implementation
+in this package does not mean every model or configuration is covered by CI.
+
+## Development environment
+
+The ARM64/Python 3.12 model-CI path uses a prepared Ascend runner environment.
+The published [NPU runner image](https://hub.docker.com/r/lightseekorg/tokenspeed-runner-npu)
+provides this stack:
+
+| Component | Version |
+| --- | --- |
+| CANN | 9.2.0 |
+| PyTorch / TorchNPU | 2.13.0+cpu / 2.13.0 |
+| Triton / Triton-Ascend | 3.6.0 / 3.6.0 |
+| Transformers | 5.12.0 |
+| Apache TVM FFI | 0.1.13.post3 |
+| protobuf | 6.33.5 |
+| pytest | >=8.3.2,<9 |
+
+Use a compatible Ascend host driver and expose the allocated NPU devices to the
+environment. PyTorch's `+cpu` build is intentional: TorchNPU supplies the NPU
+backend. For an existing prepared environment, run from the repository root:
+
+```bash
+# Source the matching CANN environment if your container has not done so.
+source "${ASCEND_HOME_PATH:?Set ASCEND_HOME_PATH to your CANN installation}/set_env.sh"
+bash test/ci_system/install_deps_npu.sh
+export PYTHONPATH="$PWD/python:$PWD/tokenspeed-kernel/python:$PWD/tokenspeed-kernel-npu/python:$PWD/tokenspeed-scheduler/python${PYTHONPATH:+:$PYTHONPATH}"
+python3 -m tokenspeed.cli serve --help
+```
+
+[The model installer](../test/ci_system/install_deps_npu.sh) preserves the image's
+accelerator packages, protobuf and pytest, installs runtime dependencies from
+`python/pyproject.toml`, and builds the native engine from the same checkout.
+It selects CPU torchvision to match CPU torch and checks `PreTrainedModel`
+imports before serving. A CUDA-linked torchvision wheel can otherwise fail
+with `operator torchvision::nms does not exist` on this stack.
+The runtime and kernel modules are loaded through `PYTHONPATH`; the installer
+does not install the runtime or NPU kernel package in editable mode. It assumes
+the compatible image packages are already present and does not install CANN or
+the host driver. Keep the image's pytest 8 requirement for Triton-Ascend instead
+of replacing it with the runtime project's development-test pin.
+
+The standalone [package metadata](pyproject.toml) still pins Triton-Ascend
+3.2.1 for the older stack. Do not run an unconstrained package install over the
+model-CI environment above; use the source paths instead.
+
+For the optional Ascend Memory Saver package, PTA requirements and startup
+instructions, see the [serving guide](../docs/serving/ascend-memory-saver.md).
+
+## Operator behavior and optional dependencies
 
 Per-head Q/K normalization uses native RMSNorm. RoPE supports K-only updates
 and casts only the cache rows selected by the current positions. Block-draft
 MHA dispatch exposes a `block_draft` trait so providers can register noncausal
 block implementations. Decode and schedule calls require an explicit
 `block_draft` value: `False` for ordinary decode and `True` for draft blocks.
-
-For development from this repository:
-
-```bash
-test/ci_system/install_triton_ascend.sh
-```
-
-The validated stack is CANN 9.0.0, PyTorch 2.9.0, `torch_npu` 2.9.0.post2,
-Transformers 5.12.0, Triton 3.2.0, and Triton-Ascend 3.2.1. The setup script
-records every Python package mutation needed by this Ascend path, including the
-`apache-tvm-ffi==0.1.13` build dependency and editable install of this package.
-
-For the optional Ascend Memory Saver package, PTA requirements and startup
-instructions, see the [serving guide](../docs/serving/ascend-memory-saver.md).
-
-TokenSpeed applications should continue to import operators from
-`tokenspeed-kernel`; it owns registration and dispatch to this package.
 
 LongCat OE host-table registration and packed lookup use the `custom` Torch
 namespace supplied by the unified `flash_ops` `.run` installation. Source that
@@ -92,51 +127,33 @@ CPU scheduler lengths are passed directly, without a device length readback.
 MLA decode partial packing reuses its compiled kernel across changing batch
 sizes and preserves empty-shard masks during Graph replay.
 
-Run the operator correctness suite on a visible NPU with:
+## Tests and model serving
+
+Run tests inside an allocated NPU environment with the CANN environment and
+source paths configured as above. The full operator directory includes paths
+that need additional custom operators, so install their matching `flash_ops`/OPP
+packages before running the complete suite:
 
 ```bash
-source /usr/local/Ascend/cann-9.0.0/set_env.sh
-PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}" \
-    pytest -q tokenspeed-kernel-npu/test
+python3 -m pytest -q tokenspeed-kernel-npu/test
 ```
 
-For the complete Qwen3-0.6B launch command, ACL Graph capture sizes, serving
-limits, and a request example, see the
-[Ascend model recipe](../docs/recipes/models.md#qwen3-06b-on-ascend-npu).
+The automated [operator CI](../docs/npu-operator-ci.md) currently selects
+`scatter` and `virtual_slots_to_local` through its
+[manifest](../test/ci/npu/manifest.json). It runs accuracy before performance;
+performance is recorded without a latency threshold. It is not the full pytest
+suite above.
 
-## Serving dependencies in a source checkout
+The separate [model workflow](../.github/workflows/ascend-npu-model-tests.yml)
+runs [Qwen3-0.6B GSM8K](../test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml):
+one NPU, BF16, eager prefill and decode, greedy sampling, and a pre-staged local
+checkpoint. It evaluates 100 examples with thinking disabled, four concurrent
+requests and a 1,024-token generation limit, with an accuracy floor of 0.60.
+See the [Qwen3 Ascend recipe](../docs/recipes/qwen3.md#qwen3-06b-on-ascend-npu)
+for the matching launch and request commands. This task does not establish
+coverage for ACL Graphs, multi-NPU serving or the optional custom-operator paths.
 
-When running TokenSpeed directly from a checkout through `PYTHONPATH`, install
-the SMG gateway explicitly, at the version `python/pyproject.toml` pins. Run
-these commands from the repository root with the same Python interpreter used
-to launch TokenSpeed:
-
-```bash
-source /usr/local/Ascend/cann-9.0.0/set_env.sh
-
-python -m pip install \
-    "tokenspeed-smg==1.13.0.post20261019" \
-    "viztracer"
-```
-
-If the host requires an outbound HTTP proxy, configure it for the installation
-without committing credentials:
-
-```bash
-export PROXY_URL="http://<username>:<password>@<proxy-host>:<port>"
-export HTTP_PROXY="${PROXY_URL}"
-export HTTPS_PROXY="${PROXY_URL}"
-export http_proxy="${PROXY_URL}"
-export https_proxy="${PROXY_URL}"
-```
-
-Verify the gateway, then the engine from the source paths:
-
-```bash
-python -m smg launch --help
-PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}" \
-    python -m tokenspeed.runtime.entrypoints.engine --help
-```
+## Implementation notes
 
 ### DSA/MLA Prefill transport
 

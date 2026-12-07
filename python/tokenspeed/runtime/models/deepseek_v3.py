@@ -36,7 +36,9 @@ from compressed_tensors.quantization import QuantizationStrategy
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.mla import (
     mla_project_value,
+    mla_project_value_fp8,
     mla_project_value_prefers_contiguous_weight,
+    select_mla_query_fp8_kernel,
 )
 from tokenspeed_kernel.ops.attention.mla.tokenspeed_mla import mla_kv_pack_quantize_fp8
 from tokenspeed_kernel.ops.attention.prologue import MLAExpandedKV, MLAPrologueOutput
@@ -49,6 +51,7 @@ from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     build_moe_checkpoint_loader,
@@ -82,6 +85,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
@@ -439,7 +443,12 @@ class DeepseekV3MoE(MoEBlock):
             experts,
             shared_experts,
             alt_stream,
-            fusions=(MoEBlockFusion.FINALIZE_ADD_SHARED,),
+            fusions=(
+                MoEBlockFusion.FINALIZE_ADD_SHARED,
+                MoEBlockFusion.ROUTER_TOPK,
+                MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+                MoEBlockFusion.COMBINE_IN_ALLREDUCE,
+            ),
         )
 
 
@@ -1402,8 +1411,24 @@ class DeepseekV3AttentionMLA(nn.Module):
         (no head TP, or the replicated decode rows of a query-sharding
         engine) the rows are this rank's own from the start.
         """
-        Q, q_pe = self.absorb_query(q, absorbed_query)
-        if self.head_tp_exchanges(ctx):
+        exchanges = self.head_tp_exchanges(ctx)
+        projected = None
+        if (
+            ctx.query_shard is None
+            and not exchanges
+            and absorbed_query is None
+            and self.absorption_kernel_plan is None
+            and self.rotary_emb is None
+            and self.attn_mqa.uses_fp8_latent_cache(ctx, out_cache_loc)
+        ):
+            weight = self.w_kc.transpose(1, 2)
+            projection = select_mla_query_fp8_kernel(q, weight, self.qk_rope_head_dim)
+            if projection is not None:
+                projected = projection(q, weight, self.qk_rope_head_dim)
+        Q, q_pe = (
+            self.absorb_query(q, absorbed_query) if projected is None else projected
+        )
+        if exchanges:
             # The RoPE part travels inside the query through the exchange;
             # the prologue then rotates the query's own RoPE channels.
             Q[..., self.kv_lora_rank :] = q_pe
@@ -1499,7 +1524,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             )
         if use_projected_value_decode:
             return attn_output
-        return self.project_attended_heads(attn_output, ctx, output, gate=output_gate)
+        return self.project_attended_heads(
+            attn_output, ctx, output, gate=output_gate, output_fp8=None
+        )
 
     def sparse_prefill_attn_v_proj(
         self,
@@ -1511,6 +1538,8 @@ class DeepseekV3AttentionMLA(nn.Module):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        output_fp8: GroupFp8Rows | None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The sparse prefill core over this rank's extend rows, then
         :meth:`project_attended_heads`: the sequence a DSA model's extend
@@ -1519,7 +1548,9 @@ class DeepseekV3AttentionMLA(nn.Module):
         query shard attends the gathered history and is joined by an empty
         shard too; under head TP the tokens-to-heads exchange; the local
         ``w_vc``). ``topk_slots`` / ``topk_lens`` / ``kv_seq_lens`` are the
-        backend's sparse-prefill arguments for ``Q``'s rows."""
+        backend's sparse-prefill arguments for ``Q``'s rows; ``output_fp8``
+        is as :meth:`project_attended_heads` takes it. ``output_gate``
+        optionally applies the raw sigmoid gate in the value projection."""
         attn_output = ctx.attn_backend.forward_sparse_prefill(
             q=Q,
             layer=self.attn_mqa,
@@ -1529,7 +1560,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             topk_lens=topk_lens,
             max_seq_len=max_seq_len,
         )
-        return self.project_attended_heads(attn_output, ctx, output, gate=None)
+        return self.project_attended_heads(
+            attn_output, ctx, output, gate=output_gate, output_fp8=output_fp8
+        )
 
     def project_attended_heads(
         self,
@@ -1538,6 +1571,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         output: torch.Tensor,
         *,
         gate: torch.Tensor | None,
+        output_fp8: GroupFp8Rows | None,
     ) -> torch.Tensor:
         """The value projection of core attention's output into ``output``.
 
@@ -1547,7 +1581,9 @@ class DeepseekV3AttentionMLA(nn.Module):
         group's collective rows before the local ``w_vc``; the attention-TP
         slice otherwise, projected in place. A forward with no rows to
         project (an empty query shard, a wholly idle head group) returns
-        ``output`` untouched.
+        ``output`` untouched. With ``output_fp8`` (ungated) the projection
+        writes ``o_proj``'s E4M3 rows and per-128-column scales there instead
+        of ``output``, which it then leaves untouched.
         """
         if self.head_tp_exchanges(ctx):
             attn_output = self.head_tp_gather_heads(
@@ -1556,6 +1592,18 @@ class DeepseekV3AttentionMLA(nn.Module):
         else:
             attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
         if attn_output.shape[0] == 0:
+            return output
+        if output_fp8 is not None:
+            if gate is not None:
+                raise ValueError("the quantizing value projection takes no gate")
+            mla_project_value_fp8(
+                attn_output,
+                self.w_vc,
+                codes_out=output_fp8.codes,
+                scales_out=output_fp8.scales,
+                override=None,
+                solution=None,
+            )
             return output
         return mla_project_value(attn_output, self.w_vc, gate=gate, out=output)
 
@@ -1877,9 +1925,25 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         residual: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden_states, residual = self.comm_manager.input_reduce_norm(
-            hidden_states, residual
+        attn_inputs = {}
+        rows = (
+            hidden_states.num_tokens
+            if isinstance(hidden_states, DeferredMoECombine)
+            else hidden_states.shape[0]
         )
+        if self.attention_takes_group_fp8_rows(rows):
+            # The input norm also hands the first projection its rows quantized.
+            hidden_states, residual, hidden_fp8 = (
+                self.comm_manager.input_reduce_norm_group_fp8(hidden_states, residual)
+            )
+            # A frozen dataclass: the breakable graph rebinds its tensors.
+            attn_inputs["hidden_fp8"] = (
+                None if hidden_fp8 is None else GroupFp8Rows(*hidden_fp8)
+            )
+        else:
+            hidden_states, residual = self.comm_manager.input_reduce_norm(
+                hidden_states, residual
+            )
         capture_layer_input(self.comm_manager, residual, ctx, aux_hidden_states)
         # The attention runs its own communication.
         hidden_states = self.self_attn(
@@ -1887,12 +1951,20 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             hidden_states=hidden_states,
             ctx=ctx,
             comm_manager=self.comm_manager,
+            **attn_inputs,
         )
         residual = self.narrow_residual(residual, ctx)
         hidden_states, residual = self.comm_manager.post_attn_reduce_norm(
             hidden_states, residual, ctx
         )
         return hidden_states, residual
+
+    def attention_takes_group_fp8_rows(self, rows: int) -> bool:
+        """Whether the attention's first projection takes the input norm's
+        ``rows`` rows quantized per 128 columns (a ``hidden_fp8`` attention
+        argument, ``GroupFp8Rows``). The attention's GEMM quantizes them
+        otherwise; GLM DSA layers override this."""
+        return False
 
     def forward_idle_attn(
         self,
@@ -1917,6 +1989,37 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         """Align the residual with the attention output's rows; the draft
         layer narrows it to the live rows on a narrowing step."""
         return residual
+
+    def forward_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        ctx: ForwardContext,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> torch.Tensor | DeferredMoECombine:
+        if self.defers_moe_combine(hidden_states.shape[0]):
+            hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
+            return self.mlp.forward_deferred_combine(
+                hidden_states, num_global_tokens, max_num_tokens_per_gpu
+            )
+        return super().forward_mlp(
+            hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
+        )
+
+    def defers_moe_combine(self, num_tokens: int) -> bool:
+        """Whether this layer returns its MoE output uncombined.
+
+        Where the output's all-reduce is fused into the next layer's input
+        norm (or the final norm), that kernel combines the routes as it reads
+        them (``CommManager.input_reduce_norm`` / ``final_norm``), which saves
+        the combine launch.
+        """
+        return (
+            self.is_moe_layer
+            and self.mlp.defers_combine(num_tokens)
+            and self.comm_manager.should_fuse(num_tokens)
+        )
 
 
 class DeepseekV3Model(nn.Module):
@@ -2211,14 +2314,6 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
-
-    def set_embed_and_head(self, embed, head):
-        del self.model.embed_tokens.weight
-        del self.lm_head.weight
-        self.model.embed_tokens.weight = embed
-        self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
