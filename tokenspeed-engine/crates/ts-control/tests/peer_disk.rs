@@ -46,7 +46,7 @@ use ts_control::{
         registered::{Member, Replica as RegisteredReplica},
         v1::{Generation, Key, Message},
         wire::Prompt,
-        Peer, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
+        Peer, PeerListener, PeerSettings, PeerTransfers,
     },
 };
 use ts_disk::{Backend, ExecutorConfig, Memory};
@@ -62,7 +62,7 @@ const DEVICE_PAGES: usize = 9;
 const HOST_BLOCKS: usize = 8;
 const DISK_BLOCKS: usize = 32;
 /// The reader's Device pages in the arena.
-const READER_BASE: u64 = 0;
+const READER_BASE: u64 = 4096;
 
 fn interpreter() {
     static START: Once = Once::new();
@@ -107,7 +107,7 @@ fn scheduler(name: &str, incarnation: u64, holder: bool) -> Scheduler {
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.num_disk_pages = {disk_pages}\n\
              cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation=64,\n\
-                                             max_host_blocks=4, max_write_host_blocks=2,\n\
+                                             max_host_blocks=6, max_write_host_blocks=6,\n\
                                              max_queued_cleanings=64, min_prefetch_tokens=1,\n\
                                              wait_timeout_us=10_000_000, ready_timeout_us=10_000_000,\n\
                                              min_clean_tokens=0, require_reuse_for_cleaning=False)\n\
@@ -118,7 +118,7 @@ fn scheduler(name: &str, incarnation: u64, holder: bool) -> Scheduler {
     } else {
         "cfg.num_device_pages = 64\n\
          cfg.num_snapshot_pages = 1\n\
-         cfg.disable_l2_cache = True\n\
+         cfg.disable_l2_cache = False; cfg.num_host_pages = 9; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
          device_pages = 64"
             .to_owned()
     };
@@ -139,8 +139,8 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity={PAGE
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
                                 soft_pin_us=1_000_000, hard_pin_us=1_000_000,
                                 lookup_timeout_us=1_000_000, min_fetch_tokens={PAGE},
-                                landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0,
-                                host_ready_timeout_us=0, versioned_shards=False)
+                                landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={HOST_BLOCKS} * {BLOCK_BYTES}, host_block_bytes=[{BLOCK_BYTES}], host_rank_count=1,
+                                host_ready_timeout_us=1_000_000, versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#
         );
@@ -178,7 +178,7 @@ fn geometry(base: u64, push: &str) -> RankGeometry {
             bytes: BLOCK_BYTES as u64,
         }],
         host: Some(HostPool {
-            address: 0,
+            address: base + (DEVICE_PAGES * BLOCK_BYTES) as u64,
             groups: vec![HostGroup {
                 parent_bytes: BLOCK_BYTES as u64,
                 packing: 1,
@@ -256,7 +256,7 @@ struct Replica {
 impl Replica {
     fn start(holder: bool, arena: &Arena) -> Self {
         let incarnation = if holder { 1 } else { 2 };
-        let mut listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
         let push = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", incarnation).unwrap();
         let disk = holder.then(|| {
@@ -306,7 +306,7 @@ impl Replica {
         // The holder's Device pages are never read: its prefix is on Disk.
         let base = if holder { 1 << 30 } else { READER_BASE };
         let geometry = geometry(base, push.name());
-        let registered = holder.then(|| {
+        let registered = {
             let wire = serde_json::json!({
                 "plan": {"prefix_granularity": PAGE, "lcm_block_bytes": BLOCK_BYTES,
                     "num_lcm_blocks": DEVICE_PAGES - 1,
@@ -324,29 +324,31 @@ impl Replica {
                 geometry: geometry.clone(),
                 bounds: vec![(HOST_BLOCKS + 1) as i64],
                 disk_bounds: Vec::new(),
-                regions: vec![(base, (DEVICE_PAGES * BLOCK_BYTES) as u64)],
+                regions: vec![(base, ((DEVICE_PAGES + HOST_BLOCKS) * BLOCK_BYTES) as u64)],
             };
-            let layout = Arc::new(RegisteredReplica::register([7; 32], wire.to_string().as_bytes(), &[member.encode(0)]).unwrap());
-            listener.set_registered_layout(layout.clone());
-            (layout, listener.versioned_channel())
-        });
-        let mut peer = Peer::start(
+            Arc::new(
+                RegisteredReplica::register(
+                    [7; 32],
+                    wire.to_string().as_bytes(),
+                    &[member.encode(0)],
+                    !holder,
+                )
+                .unwrap(),
+            )
+        };
+        let peer = Peer::start(
             settings(&name, incarnation),
-            PeerProgress::Coordinated,
             0,
-            vec![geometry],
+            registered,
             Some(listener),
             scheduler.clone(),
             PeerTransfers {
                 reader: Arc::new(arena.clone()),
                 pusher: Arc::new(push),
             },
+            300_000,
         )
         .unwrap();
-        if let Some((layout, channel)) = registered {
-            peer.enable_versioned(layout, name.clone(), incarnation, Some(channel), 0)
-                .unwrap();
-        }
         Self {
             name,
             scheduler,
@@ -485,18 +487,18 @@ impl Replica {
         self.finish(request);
     }
 
-    /// Runs rounds until every queued cleaning is written.
+    /// Runs rounds until every residency cleaning write has settled.
     fn settle(&mut self) {
         let start = Instant::now();
-        while !self.in_flight.is_empty()
-            || !self.acks.is_empty()
-            || self.scheduler.lock().disk_stats().queued_cleanings > 0
-        {
+        loop {
+            self.round();
+            if self.in_flight.is_empty() && self.acks.is_empty() {
+                return;
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "cleaning stalled"
             );
-            self.round();
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -525,7 +527,7 @@ fn v1_exchange(
 }
 
 #[test]
-fn a_holder_pushes_a_prefix_only_its_disk_holds_into_the_readers_landing() {
+fn disk_only_prefix_without_registered_disk_bounds_falls_back_to_prefill() {
     let arena = Arena::new(64 * BLOCK_BYTES);
     let mut holder = Replica::start(true, &arena);
     let mut reader = Replica::start(false, &arena);
@@ -582,8 +584,7 @@ fn a_holder_pushes_a_prefix_only_its_disk_holds_into_the_readers_landing() {
     }
 
     // The holder registered without `disk_bounds` (`!can_push_disk()`), so a
-    // Disk-only prefix still misses cleanly on v1 before PIN or DMA, while
-    // legacy Disk push remains available on the same holder.
+    // Disk-only prefix still misses cleanly on v1 before PIN or DMA.
     assert!(matches!(
         v1_exchange(&mut holder, &client, &replies, query(2)),
         Message::Offered(_, None)
@@ -610,29 +611,8 @@ fn a_holder_pushes_a_prefix_only_its_disk_holds_into_the_readers_landing() {
         std::thread::sleep(Duration::from_millis(2));
     };
 
-    assert_eq!(landings.len(), 1, "one landing");
-    let landing = &landings[0];
-    assert_eq!((landing.begin_tokens, landing.end_tokens), (0, 8));
-    assert_eq!(prefix, 8, "the pushed prefix resumes the prompt");
-    // Each destination holds a page the holder cleaned to Disk, byte for byte.
-    let mut landed: Vec<Vec<u8>> = landing
-        .destinations
-        .iter()
-        .map(|destination| {
-            arena.read_bytes(
-                READER_BASE + destination.block_id as u64 * BLOCK_BYTES as u64,
-                BLOCK_BYTES,
-            )
-        })
-        .collect();
-    landed.dedup();
-    assert_eq!(landed.len(), 2, "two distinct pages");
-    for page in &landed {
-        assert!(
-            holder.on_disk.values().any(|cleaned| cleaned == page),
-            "a landed page is not one the holder cleaned"
-        );
-    }
+    assert!(landings.is_empty());
+    assert_eq!(prefix, 0);
     holder.round();
     let stats = holder.scheduler.lock().peer_stats();
     assert_eq!((stats.leases, stats.pinned_blocks), (0, 0));

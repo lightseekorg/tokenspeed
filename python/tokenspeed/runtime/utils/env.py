@@ -43,6 +43,8 @@ global_server_args_dict: dict = {
     "deepseek_v4_indexer_prefill_max_logits_mb": ServerArgs.deepseek_v4_indexer_prefill_max_logits_mb,
     "disable_deepseek_v41_token_blacklist": ServerArgs.disable_deepseek_v41_token_blacklist,
     "engram_host_table": ServerArgs.engram_host_table,
+    "engram_group_size": ServerArgs.engram_group_size,
+    "engram_group_store": ServerArgs.engram_group_store,
     "engram_host_table_dir": ServerArgs.engram_host_table_dir,
     "engram_host_table_layout": ServerArgs.engram_host_table_layout,
     "engram_host_table_alloc": ServerArgs.engram_host_table_alloc,
@@ -58,6 +60,7 @@ global_server_args_dict: dict = {
     "force_deterministic_rsag": ServerArgs.force_deterministic_rsag,
     "batch_invariant_collectives": ServerArgs.batch_invariant_collectives,
     "numerics": ServerArgs.numerics,
+    "enable_draft_forward_batch_invariant": ServerArgs.enable_draft_forward_batch_invariant,
     "prefill_collective_payload": ServerArgs.prefill_collective_payload,
     "owned_attention_output": ServerArgs.owned_attention_output,
     "dense_fp8_small_m": ServerArgs.dense_fp8_small_m,
@@ -73,6 +76,7 @@ global_server_args_dict: dict = {
     "moe_combine_order": ServerArgs.moe_combine_order,
     "dsa_slot_order": ServerArgs.dsa_slot_order,
     "dsa_index_k_format": ServerArgs.dsa_index_k_format,
+    "indexer_logits_dtype": ServerArgs.indexer_logits_dtype,
     "tp_batch_invariant": ServerArgs.tp_batch_invariant,
     "head_tp_exchange_max_rows": ServerArgs.head_tp_exchange_max_rows,
     "low_latency_max_num_tokens_per_gpu": ServerArgs.low_latency_max_num_tokens_per_gpu,
@@ -92,6 +96,7 @@ global_server_args_dict: dict = {
     "mm_attention_backend": ServerArgs.mm_attention_backend,
     "comm_fusion_max_num_tokens": ServerArgs.comm_fusion_max_num_tokens,
     "enable_allreduce_fusion": ServerArgs.enable_allreduce_fusion,
+    "allreduce_quantization": ServerArgs.allreduce_quantization,
     "max_prefill_tokens": ServerArgs.max_prefill_tokens,
     "max_model_len": ServerArgs.max_model_len,
     "max_num_seqs": ServerArgs.max_num_seqs,
@@ -131,6 +136,8 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "deepseek_v4_indexer_prefill_max_logits_mb": server_args.deepseek_v4_indexer_prefill_max_logits_mb,
             "disable_deepseek_v41_token_blacklist": server_args.disable_deepseek_v41_token_blacklist,
             "engram_host_table": server_args.engram_host_table,
+            "engram_group_size": server_args.engram_group_size,
+            "engram_group_store": server_args.engram_group_store,
             "engram_host_table_dir": server_args.engram_host_table_dir,
             "engram_host_table_layout": server_args.engram_host_table_layout,
             "engram_host_table_alloc": server_args.engram_host_table_alloc,
@@ -143,6 +150,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "force_deterministic_rsag": server_args.force_deterministic_rsag,
             "batch_invariant_collectives": server_args.batch_invariant_collectives,
             "numerics": server_args.numerics,
+            "enable_draft_forward_batch_invariant": server_args.enable_draft_forward_batch_invariant,
             "prefill_collective_payload": server_args.prefill_collective_payload,
             "owned_attention_output": server_args.owned_attention_output,
             "dense_fp8_small_m": server_args.dense_fp8_small_m,
@@ -158,6 +166,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "moe_combine_order": server_args.moe_combine_order,
             "dsa_slot_order": server_args.dsa_slot_order,
             "dsa_index_k_format": server_args.dsa_index_k_format,
+            "indexer_logits_dtype": server_args.indexer_logits_dtype,
             "tp_batch_invariant": server_args.tp_batch_invariant,
             "head_tp_exchange_max_rows": server_args.head_tp_exchange_max_rows,
             "low_latency_max_num_tokens_per_gpu": server_args.low_latency_max_num_tokens_per_gpu,
@@ -181,6 +190,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "mm_attention_backend": server_args.mm_attention_backend,
             "comm_fusion_max_num_tokens": server_args.comm_fusion_max_num_tokens,
             "enable_allreduce_fusion": server_args.enable_allreduce_fusion,
+            "allreduce_quantization": server_args.allreduce_quantization,
             "max_prefill_tokens": server_args.max_prefill_tokens,
             "max_model_len": server_args.max_model_len,
             "max_num_seqs": server_args.max_num_seqs,
@@ -362,11 +372,11 @@ class Envs:
     TOKENSPEED_HOST_BINARY = EnvStr(None)
     # The Mooncake library the Rust host's PD peer loads
     # (libtokenspeed_transfer_engine.so); by default the one installed with
-    # the tokenspeed-mooncake wheel.
+    # the Mooncake wheel.
     TOKENSPEED_MOONCAKE_LIBRARY = EnvStr(None)
     # The Mooncake store library the Rust host's L3 executor loads
-    # (libmooncake_store.so); by default the one installed with the
-    # tokenspeed-mooncake wheel.
+    # (libmooncake_store.so); by default the one installed with the Mooncake
+    # wheel.
     TOKENSPEED_MOONCAKE_STORE_LIBRARY = EnvStr(None)
 
     # Mooncake
@@ -426,11 +436,14 @@ class Envs:
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
     TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
+    TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
+    TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
     # Qwen4-Exp QSA
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
+    TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)
 
     # Multimodal / VLM
     TOKENSPEED_LOG_MM_TIMING = EnvBool(False)

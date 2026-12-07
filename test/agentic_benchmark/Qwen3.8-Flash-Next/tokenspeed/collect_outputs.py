@@ -67,11 +67,16 @@ def decoded_tok_per_iter(run_dir: Path) -> float:
     return tokens / iterations if iterations else -1.0
 
 
-def collect(sweep_dir: Path, *, expected_concurrencies: list[int]) -> list[dict]:
+def collect(
+    sweep_dir: Path,
+    *,
+    expected_concurrencies: list[int],
+    config: str,
+) -> list[dict]:
     """Return CI-compatible metric rows, rejecting failed or incomplete sweeps."""
     rows = []
     seen = set()
-    for summary_path in sorted((sweep_dir / CONFIG).rglob("benchmark_summary.json")):
+    for summary_path in sorted((sweep_dir / config).rglob("benchmark_summary.json")):
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         if summary["Failed Requests"]:
             raise ValueError(f"{summary_path}: benchmark contains failed requests")
@@ -89,7 +94,7 @@ def collect(sweep_dir: Path, *, expected_concurrencies: list[int]) -> list[dict]
             raise ValueError(f"{summary_path}: invalid output throughput")
         rows.append(
             {
-                "config": CONFIG,
+                "config": config,
                 "Conc.": concurrency,
                 "Latency (tps/user)": round(1000.0 / tpot_ms, 2),
                 "Output Throughput (tok/min/gpu)": round(
@@ -102,7 +107,7 @@ def collect(sweep_dir: Path, *, expected_concurrencies: list[int]) -> list[dict]
     if not rows or seen != set(expected_concurrencies):
         raise ValueError(
             f"Expected concurrencies {sorted(set(expected_concurrencies))}, "
-            f"found {sorted(seen)} in {sweep_dir / CONFIG}"
+            f"found {sorted(seen)} in {sweep_dir / config}"
         )
     return sorted(rows, key=lambda row: row["Conc."])
 
@@ -111,9 +116,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sweep_dir", type=Path)
     parser.add_argument("--expected-concurrencies", type=int, nargs="+", required=True)
+    parser.add_argument(
+        "--config", default=CONFIG, help="Benchmark config subdirectory name"
+    )
     parser.add_argument("-o", "--output", type=Path, help="CSV path; omit for stdout")
     args = parser.parse_args()
-    rows = collect(args.sweep_dir, expected_concurrencies=args.expected_concurrencies)
+    rows = collect(
+        args.sweep_dir,
+        expected_concurrencies=args.expected_concurrencies,
+        config=args.config,
+    )
     output = (
         args.output.open("w", newline="", encoding="utf-8")
         if args.output

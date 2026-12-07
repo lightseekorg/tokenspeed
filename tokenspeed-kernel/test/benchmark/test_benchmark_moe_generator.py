@@ -850,6 +850,90 @@ def test_moe_apply_generator_plans_dynamic_mxfp4_activations(
     assert captured["ispp"] == intermediate_per_partition
 
 
+def _glm53_apply_request(model_profile: str, tp_size: int) -> BenchmarkRequest:
+    """GLM-5.3's routed experts: H 6144, I 2048, 256 experts, top-8, A4W4."""
+    return BenchmarkRequest(
+        family="moe",
+        mode="apply",
+        parameters={
+            "model_profile": model_profile,
+            "tokens": 4,
+            "hidden_size": 6144,
+            "intermediate_size": 2048,
+            "num_experts": 256,
+            "num_local_experts": 256,
+            "topk": 8,
+            "tp_size": tp_size,
+            "ep_size": 1,
+            "ep_rank": 0,
+            "input_dtype": "bfloat16",
+            "router_logits_dtype": "bfloat16",
+            "weight_dtype": "mxfp4",
+            "activation": "silu",
+            "routing_mode": "precomputed_topk",
+            "route_scope": "global",
+            "route_distribution": "router",
+            "routed_scaling_factor": 2.5,
+            "normalize_topk_weights": True,
+            "internal_activation_dtype": "mxfp4",
+            "token_count_scope": "global",
+        },
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+
+
+@pytest.mark.parametrize(
+    "model_profile, tp_size, intermediate_per_partition",
+    [("glm53_tp4", 4, 512), ("glm53_tp8", 8, 256)],
+)
+def test_moe_apply_generator_plans_glm53_tensor_parallel_experts(
+    monkeypatch: pytest.MonkeyPatch,
+    model_profile: str,
+    tp_size: int,
+    intermediate_per_partition: int,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def capture_plan(**kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("plan captured")
+
+    monkeypatch.setattr(moe_generator, "load_builtin_kernels", lambda: None)
+    monkeypatch.setattr(moe_ops, "moe_plan", capture_plan)
+    with pytest.raises(RuntimeError, match="plan captured"):
+        prepare_moe_apply(_glm53_apply_request(model_profile, tp_size), None)
+
+    # Every rank holds all 256 experts with its 1 / TP slice of each.
+    assert captured["ispp"] == intermediate_per_partition
+    assert captured["hidden"] == 6144
+    assert (captured["num_experts"], captured["ep_size"]) == (256, 1)
+    assert captured["internal_activation_dtype"] == "mxfp4"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("model_profile, tp_size", [("glm53_tp4", 4), ("glm53_tp8", 8)])
+def test_moe_apply_runs_glm53_experts_on_benchmark_layer(
+    model_profile: str, tp_size: int
+) -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if not platform.is_cdna4:
+        pytest.skip("dynamic MXFP4 experts require an AMD CDNA4 GPU")
+
+    prepared = prepare_moe_apply(_glm53_apply_request(model_profile, tp_size), platform)
+    output = prepared.invocation.invoke()
+
+    assert output.shape == (4, 6144)
+    assert prepared.parameters["intermediate_size_per_partition"] == 2048 // tp_size
+    if tp_size == 8:
+        # GLM-5.3's experts past the register-resident decode width.
+        assert prepared.registration.name == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+
+
 def _muse_apply_request(**overrides: object) -> BenchmarkRequest:
     parameters = {
         "model_profile": "muse_spark_tp8",
@@ -926,6 +1010,47 @@ def test_moe_apply_defers_finalize_over_prequantized_input() -> None:
     assert finalized.shape == (4, 4096)
     assert deferred.parameters["do_finalize"] is False
     assert deferred.parameters["prequantized_input"] is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_moe_apply_runs_dynamic_mxfp4_experts_on_benchmark_layer() -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if not platform.is_cdna4:
+        pytest.skip("dynamic MXFP4 experts require an AMD CDNA4 GPU")
+
+    prepared = prepare_moe_apply(
+        _qwen38_request(
+            "apply",
+            model_profile="qwen38_flash_tp1",
+            tokens=4,
+            hidden_size=2560,
+            intermediate_size=640,
+            num_experts=512,
+            num_local_experts=512,
+            topk=10,
+            tp_size=1,
+            ep_size=1,
+            ep_rank=0,
+            input_dtype="bfloat16",
+            router_logits_dtype="bfloat16",
+            weight_dtype="mxfp4",
+            activation="silu",
+            routing_mode="precomputed_topk",
+            route_scope="global",
+            route_distribution="router",
+            routed_scaling_factor=1.0,
+            normalize_topk_weights=True,
+            internal_activation_dtype="mxfp4",
+            token_count_scope="global",
+        ),
+        platform,
+    )
+    output = prepared.invocation.invoke()
+
+    assert prepared.registration.name == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    assert output.shape == (4, 2560)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")

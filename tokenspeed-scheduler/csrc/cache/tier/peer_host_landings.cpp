@@ -31,10 +31,10 @@
 
 namespace tokenspeed {
 
-PeerHostLandings::PeerHostLandings(CacheCoordinator& coordinator, std::int32_t max_host_blocks)
-    : coordinator_{coordinator}, max_host_blocks_{max_host_blocks} {
+PeerHostLandings::PeerHostLandings(CacheCoordinator& coordinator, const PeerConfig& config)
+    : coordinator_{coordinator}, config_{config} {
     FatalCheck(coordinator_.Store().HostPool() != nullptr, "peer Host landings need a Host pool");
-    FatalCheck(max_host_blocks_ > 0, "peer Host landings need positive Host block credits");
+    FatalCheck(config_.max_host_landing_bytes > 0, "peer Host landings need a positive byte budget");
 }
 
 std::uint64_t PeerHostLandings::nextId() {
@@ -42,12 +42,6 @@ std::uint64_t PeerHostLandings::nextId() {
         throw std::overflow_error("peer Host landing ids exhausted");
     }
     return next_id_++;
-}
-
-std::size_t PeerHostLandings::NumHeldHostBlocks() const {
-    std::size_t held = 0;
-    for (const auto& [id, landing] : landings_) held += landing.host_blocks.size();
-    return held;
 }
 
 std::vector<const CacheBlockRef*> PeerHostLandings::HeldHostBlockRefs() const {
@@ -65,8 +59,6 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
                                                                  const PeerLeaseId& lease, const std::string& holder,
                                                                  std::int32_t local_tokens, bool* retry) {
     FatalCheck(!by_request_.contains(request_id), "a request lands into Host once at a time");
-    const std::size_t held = NumHeldHostBlocks();
-    const auto limit = static_cast<std::size_t>(max_host_blocks_);
     if (retry) *retry = false;
     // The holder answered the boundary whole, so every key it needs stands in
     // as a Host hit: the reservation then gives the keys the Host lacks above
@@ -74,11 +66,15 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
     const StorageQuery boundary =
         coordinator_.Storage().SharedPrefixKeys(prompt, std::numeric_limits<std::size_t>::max());
     if (boundary.max_tokens != prompt.max_tokens) return std::nullopt;
-    bool shortage = false;
-    StorageReservation reservation = coordinator_.Storage().ReserveExactStoragePrefix(
-        prompt, boundary.keys, limit - std::min(held, limit), limit, shortage);
+    const std::vector<std::int64_t> zero(config_.host_rank_count, 0);
+    HostLandingBudget budget{config_.max_host_landing_bytes, config_.host_block_bytes, zero, zero, zero};
+    for (const auto& [id, landing] : landings_) {
+        for (std::size_t rank = 0; rank < landing.bytes_by_rank.size(); ++rank)
+            budget.held[rank] += landing.bytes_by_rank[rank];
+    }
+    StorageReservation reservation = coordinator_.Storage().ReserveExactStoragePrefix(prompt, boundary.keys, budget);
     if (reservation.keys.empty()) {
-        if (retry) *retry = shortage;
+        if (retry) *retry = budget.retry;
         return std::nullopt;
     }
 
@@ -107,6 +103,7 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
                               .end_tokens = prompt.max_tokens,
                               .keys = std::move(reservation.keys),
                               .host_blocks = std::move(reservation.blocks),
+                              .bytes_by_rank = std::move(budget.destinations),
                               .tail_prior = std::move(reservation.tail_prior),
                               .tail = std::move(reservation.tail),
                               .recovery_metadata = coordinator_.TrackRecoveryMetadata(prompt, reservation.num_tokens)});
@@ -121,6 +118,13 @@ bool PeerHostLandings::HasProgressPending() const {
 bool PeerHostLandings::Completed(std::uint64_t id) const {
     const auto it = landings_.find(id);
     return it == landings_.end() || it->second.completed;
+}
+
+std::int32_t PeerHostLandings::PublishedPrefixTokens(const StorageLease& lease) const {
+    if (!lease.IssuedBy(*this)) return 0;
+    const Landing& landing = landings_.at(lease.OperationId());
+    // Start requires destinations. A failed Finish discards them.
+    return landing.completed && !landing.host_blocks.empty() ? landing.end_tokens : 0;
 }
 
 std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_id, std::int32_t num_tokens) {
@@ -145,6 +149,7 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
         spdlog::debug("[Peer] rid={} Host landing confirmed {} of {} tokens; its blocks go back", request_id,
                       num_tokens, landing.end_tokens);
         landing.host_blocks.clear();
+        landing.bytes_by_rank.clear();
     }
     // A request still holds the published entries until its admission takes
     // them (the Ready hold); one that let go is done with them.

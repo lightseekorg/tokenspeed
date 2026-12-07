@@ -44,8 +44,8 @@ struct DiskConfig {
     // Of those, at most this many for cleaning writes, so a slow drive leaves
     // prefetches room.
     std::int32_t max_write_host_blocks;
-    // Host entries waiting to be cleaned. The queue holds keys, not blocks;
-    // past the bound its oldest key is dropped.
+    // Retained for wire/config compatibility; cleaning discovers dirty Host
+    // entries from residency under both GDS and LRU.
     std::int32_t max_queued_cleanings;
     // A prefetch is worth starting only when Disk extends the local hit by
     // at least this many tokens.

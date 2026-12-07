@@ -389,8 +389,11 @@ std::vector<GroupDemand> CacheStore::ReplayedDemands(const PrefixProbe& prefix,
     // window's first token -- the slots below stay null holes, as
     // absolute-slot tables require -- and the model regenerates the rows.
     // Closed groups keep their dense demand beyond the hit. A demand that
-    // already names a sparse suffix is a remote landing (the peer's retained
-    // tail) and is left alone: nothing is regenerated here.
+    // already names a sparse suffix is either a remote landing (the peer's
+    // retained tail) or a local replayable prefill demand already shaped to its
+    // trailing retention window by ShapeReplayablePrefillDemands (whose
+    // interior chunk rows pass in activations/registers), and is left alone:
+    // nothing is regenerated here.
     std::vector<GroupDemand> replayed;
     const std::int32_t hit_tokens = std::max(prefix.device.num_common_tokens, prefix.host.num_common_tokens);
     if (metadata_.replay_window_tokens > 0 && hit_tokens > 0) {

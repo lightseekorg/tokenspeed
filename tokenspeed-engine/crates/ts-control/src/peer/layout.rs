@@ -280,12 +280,14 @@ impl<'a> PeerReadPlan<'a> {
         readers: usize,
         reader: usize,
     ) -> Result<Self, LayoutError> {
-        if readers != 8 || !matches!(holders, 1 | 8) || reader >= readers {
+        if holders == 0 || reader >= readers {
             return Err(LayoutError::new("unsupported peer read topology"));
         }
         for (layout, width) in [(source, holders), (dest, readers)] {
             if !layout.group_specs.iter().any(|g| {
-                g.attn_kind == "full_history" && g.full_suffix() && g.shard_count == width as i64
+                g.attn_kind == "full_history"
+                    && g.full_suffix()
+                    && (g.shard_count == 1 || g.shard_count == width as i64)
             }) || layout.group_specs.iter().any(|g| {
                 g.replayable
                     || match g.attn_kind.as_str() {
@@ -294,7 +296,10 @@ impl<'a> PeerReadPlan<'a> {
                                 || g.transfer_policy.as_deref() != Some("latest_snapshot")
                         }
                         "sliding_window" => !g.full_suffix() || g.shard_count != 1,
-                        "full_history" => !g.full_suffix() || g.shard_count != width as i64,
+                        "full_history" => {
+                            !g.full_suffix()
+                                || (g.shard_count != 1 && g.shard_count != width as i64)
+                        }
                         _ => true,
                     }
             }) {
@@ -310,7 +315,26 @@ impl<'a> PeerReadPlan<'a> {
             .map(|(i, g)| (g.group_id.as_str(), i))
             .collect();
         let mut groups = vec![Vec::new(); indices.len()];
-        for (rank, fragments) in route.fragments_by_prefill_rank {
+        for (rank, mut fragments) in route.fragments_by_prefill_rank {
+            // PD represents its identity route by an empty fragment list. Peer
+            // memory registrations and Host packing still need per-field spans.
+            if fragments.is_empty() {
+                for group in &dest.group_specs {
+                    for field in dest.fields_for_group(&group.group_id) {
+                        let bytes = field.payload_bytes();
+                        fragments.push(Fragment {
+                            group_id: group.group_id.clone(),
+                            field_id: field.field_id.clone(),
+                            src_byte_offset: 0,
+                            dst_byte_offset: 0,
+                            src_row_stride_bytes: bytes,
+                            dst_row_stride_bytes: bytes,
+                            bytes_per_row: bytes,
+                            rows_per_page: 1,
+                        });
+                    }
+                }
+            }
             for f in fragments {
                 groups[indices[f.group_id.as_str()]].push((rank as usize, f));
             }
@@ -346,7 +370,7 @@ impl<'a> PeerReadPlan<'a> {
         let mut push_spans = BTreeMap::<(usize, u32, i32, usize), Vec<PushSpan>>::new();
         for &(src, dst) in pages {
             if (src.group_id, src.slot) != (dst.group_id, dst.slot)
-                || dst.tier != PeerTier::Device
+                || !matches!(dst.tier, PeerTier::Device | PeerTier::Host)
                 || !slots.insert((dst.group_id, dst.slot))
                 || !blocks.insert((dst.group_id, dst.block_id))
             {
@@ -928,7 +952,8 @@ mod tests {
             regions: vec![(100, 4096)],
         };
         let wire = contract_wire(1).to_string();
-        let source = Replica::register([1; 32], wire.as_bytes(), &[member.encode(0)]).unwrap();
+        let source =
+            Replica::register([1; 32], wire.as_bytes(), &[member.encode(0)], false).unwrap();
         let received = Replica::decode(source.semantic, source.descriptor).unwrap();
         let endpoint = received.members[0].endpoint();
         assert!(endpoint.geometry.host.is_none());

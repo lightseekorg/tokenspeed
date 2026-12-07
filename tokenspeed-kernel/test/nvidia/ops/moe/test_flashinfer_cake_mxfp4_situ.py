@@ -55,8 +55,8 @@ REPEAT_TOLERANCE = 3e-3
 def _runtime_reason() -> str | None:
     if not torch.cuda.is_available():
         return "requires CUDA"
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        return "FlashInfer's Cake MXFP4 MoE targets SM100/SM103"
+    if torch.cuda.get_device_capability() != (10, 3):
+        return "FlashInfer builds the Cake MXFP4 MoE kernels for SM103 only"
     if not cake_mxfp4_moe.available():
         return "FlashInfer without the Cake MXFP4 MoE kernels"
     return None

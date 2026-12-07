@@ -31,6 +31,7 @@ Read these documents with this one:
 
 | Model directory | Model |
 |---|---|
+| [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: the FFN half of every decoder layer, TP2 or TP4 with MXFP4 routed experts. |
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
 | [`qwen4_exp/`](qwen4_exp/README.md) | Qwen3.8-Flash-Next: Gated DeltaNet and QSA attention layers. |
 

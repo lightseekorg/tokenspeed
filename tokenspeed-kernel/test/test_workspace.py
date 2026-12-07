@@ -181,3 +181,57 @@ def test_session_overflow_zeroes_inside_the_graph(monkeypatch) -> None:
     graph.replay()
     torch.cuda.synchronize()
     assert torch.all(fits == 6) and torch.all(overflows == 1)
+
+
+def _segment_pools(tensor: torch.Tensor) -> set[tuple[int, int]]:
+    pointer = tensor.data_ptr()
+    return {
+        tuple(segment["segment_pool_id"])
+        for segment in torch.cuda.memory_snapshot()
+        if segment["address"] <= pointer < segment["address"] + segment["total_size"]
+    }
+
+
+def test_eager_buffers_and_arenas_are_allocated_in_the_state_region(
+    monkeypatch,
+) -> None:
+    # A runtime that releases memory registers a region keeping their storage.
+    pool = torch.cuda.MemPool()
+    monkeypatch.setattr(workspace, "_STATE_REGION", workspace._STATE_REGION)
+    # Registered vendor setters would keep this test's pool after teardown.
+    monkeypatch.setattr(workspace, "_REGION_SETTERS", [])
+    workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(pool))
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        # A fresh stream gets a fresh eager buffer.
+        eager = zeroed_state(24, dtype=torch.int32, device=_DEVICE)
+    assert _segment_pools(eager) == {pool.id}
+
+    out = torch.empty(4, dtype=torch.int32, device=_DEVICE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with capture_session(graph), torch.cuda.graph(graph, stream=stream):
+            captured = _bump_and_restore(out)
+    stream.synchronize()
+    # The captured launch's state is a slice of the session's arena.
+    assert _segment_pools(captured) == {pool.id}
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.all(out == 1) and torch.all(captured == 0)
+
+
+def test_vendor_region_setters_follow_the_state_region(monkeypatch) -> None:
+    # A package's cached buffers (split-K partials) take the registered
+    # region: a setter gets the current one at once and every later one.
+    monkeypatch.setattr(workspace, "_STATE_REGION", workspace._STATE_REGION)
+    monkeypatch.setattr(workspace, "_REGION_SETTERS", [])
+    seen = []
+    workspace.add_state_region_setter(seen.append)
+    assert seen == [workspace._STATE_REGION]
+    pool = torch.cuda.MemPool()
+
+    def region():
+        return torch.cuda.use_mem_pool(pool)
+
+    workspace.set_zeroed_state_region(region)
+    assert seen[-1] is region and len(seen) == 2

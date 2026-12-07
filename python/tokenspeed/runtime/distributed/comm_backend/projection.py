@@ -42,12 +42,8 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.workspace import WorkspacePool
 
 
-# Minimum physical subgroup maximum for automatic fusion, independent of bucket.
-# Other TP sizes keep ordinary dispatch; direct kernel calls remain available.
-_FUSED_COL_TP_SIZES = (2, 4)
 _FUSED_BF16_COL_MIN_ROWS = 32
 _FUSED_FP8_COL_MIN_ROWS = 64
-_FUSED_ROW_TP_SIZES = (2, 4)
 _FUSED_BF16_ROW_MIN_ROWS = 64
 _FUSED_FP8_ROW_MIN_ROWS = 64
 
@@ -745,17 +741,10 @@ class ProjectionBackend:
                     if kind == "row"
                     else fused_tp_column_projection_supported
                 )
-                fused_tp_sizes = (
-                    _FUSED_ROW_TP_SIZES if kind == "row" else _FUSED_COL_TP_SIZES
-                )
                 min_fused_rows = _fused_min_rows(
                     kind, spec.weight_dtype == torch.bfloat16
                 )
-                if len(spec.group) not in fused_tp_sizes:
-                    fused_disabled_reason = (
-                        f"automatic TP{len(spec.group)} fusion is disabled"
-                    )
-                elif spec.max_tokens < min_fused_rows:
+                if spec.max_tokens < min_fused_rows:
                     fused_disabled_reason = (
                         f"prepared capacity {spec.max_tokens} is below the "
                         f"TP{len(spec.group)} minimum of {min_fused_rows} rows"
@@ -883,8 +872,6 @@ class ProjectionBackend:
         # Use the subgroup maximum so unequal or empty owners take the same
         # collective path. Each weight format has one cutoff across row buckets.
         rows = max(owner_rows)
-        if len(owner_rows) not in _FUSED_COL_TP_SIZES:
-            return False
         bf16 = workspace.spec.weight_dtype == torch.bfloat16
         if (
             workspace.fused_column is None
@@ -936,8 +923,6 @@ class ProjectionBackend:
         # Use the subgroup maximum so unequal or empty owners take the same
         # collective path. Smaller owners still pad to the common row bucket.
         rows = max(owner_rows)
-        if len(owner_rows) not in _FUSED_ROW_TP_SIZES:
-            return False
         bf16 = workspace.spec.weight_dtype == torch.bfloat16
         if (
             workspace.fused_row is None

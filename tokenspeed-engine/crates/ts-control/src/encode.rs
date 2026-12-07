@@ -31,14 +31,23 @@
 //!
 //! A request is admitted by the data plane, whose embedding cache may hold
 //! its item; the others wait in arrival order for a batch under the token
-//! and item budgets. Each batched item leases a slot of the send ring, which
-//! the data plane copies its rows into; once the copy finished, the rows go
-//! to the sender, and the slot returns when the room concludes. Only what is
-//! the same on every rank decides a batch: a room's conclusion, which each
-//! rank sees at its own time, only frees its slot.
+//! and item budgets. An item is batched only once every prefill rank of its
+//! room has asked for its destination, or the room can no longer write (it
+//! was cancelled): an item the prefill ranks have no receive slot for would
+//! otherwise hold a send ring slot while the receive slot it needs waits for
+//! that slot. A room whose prefill ranks never asked past the bootstrap
+//! timeout is failed and its admission returned to the data plane, so it
+//! never takes a send slot at all. The tower therefore batches what the
+//! prefill ranks can accept rather than filling the ring ahead of them. Each
+//! batched item leases a slot of the send ring, which the data plane copies
+//! its rows into; once the copy finished, the rows go to the sender, and the
+//! slot returns when the room concludes. Only what is the same on every rank
+//! decides a batch: the ranks agree on which queued admissions are ready and
+//! which timed out in the exchange, and a room's conclusion, which each rank
+//! sees at its own time, only frees its slot.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -48,7 +57,7 @@ use std::{
 
 use bytes::Bytes;
 use ts_collective::{Group, Mesh};
-use ts_pd::{EmbeddingChunk, EmbeddingSender};
+use ts_pd::{EmbeddingChunk, EmbeddingSender, Readiness};
 use ts_wire::EncodeRequest;
 
 use crate::{
@@ -173,6 +182,13 @@ struct Round {
     free: usize,
     /// Some rank has work in flight.
     busy: bool,
+    /// The queued admissions every rank can hand over now.
+    ready: HashSet<u64>,
+    /// The queued admissions some rank can no longer write: its room timed
+    /// out waiting for the prefill ranks, they cancelled it, or it already
+    /// concluded and was reclaimed. Every rank drops them, so the queues stay
+    /// the same on every rank.
+    dropped: HashSet<u64>,
 }
 
 /// An encode rank's loop.
@@ -256,7 +272,8 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             }
             let mut moved = !round.messages.is_empty();
             self.admit(round.messages)?;
-            moved |= self.batch(round.free)?;
+            moved |= self.drop_queued(&round.dropped)?;
+            moved |= self.batch(round.free, &round.ready)?;
             moved |= self.hand_over()?;
             moved |= self.reclaim();
             self.record_snapshot();
@@ -302,20 +319,36 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     }
 
     /// Agree on the round: the first rank's messages and stop request, the
-    /// slots free everywhere and whether any rank is busy.
+    /// slots free everywhere, the queued admissions ready everywhere and the
+    /// ones that can no longer be written somewhere, and whether any rank is
+    /// busy. An admission joins either set in the round after it arrives.
     fn exchange(&mut self, stop: bool, messages: Vec<Vec<Bytes>>) -> Result<Round, EncodeError> {
         let (free, busy) = (self.free.len(), self.busy());
+        let (ready, dropped) = self.hand_over_states();
         if self.group.size() == 1 {
             return Ok(Round {
                 stop,
                 messages,
                 free,
                 busy,
+                ready,
+                dropped,
             });
         }
         let mut part = Writer::new();
         part.flag(busy);
         part.count(free);
+        // `ready` is bounded by outstanding asks (each implies a leased
+        // receive slot on the asking ranks) plus retries of a room that is
+        // already ready; a waiting duplicate stays out, and a terminal one
+        // rides the dropped set only in the round it is dropped. Neither set
+        // tracks the waiting queue.
+        for set in [&ready, &dropped] {
+            part.count(set.len());
+            for admission in set {
+                part.count(usize::try_from(*admission).map_err(|_| EncodeError::Exchange)?);
+            }
+        }
         if self.group.index() == 0 {
             part.flag(stop);
             part.count(messages.len());
@@ -332,11 +365,31 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             messages: Vec::new(),
             free,
             busy: false,
+            ready,
+            dropped: HashSet::new(),
         };
         for (member, part) in parts.iter().enumerate() {
             let mut reader = Reader::new(part);
             round.busy |= reader.flag().ok_or(EncodeError::Exchange)?;
             round.free = round.free.min(reader.count().ok_or(EncodeError::Exchange)?);
+            let count = reader.count().ok_or(EncodeError::Exchange)?;
+            let mut theirs = HashSet::with_capacity(count);
+            for _ in 0..count {
+                let admission = u64::try_from(reader.count().ok_or(EncodeError::Exchange)?)
+                    .map_err(|_| EncodeError::Exchange)?;
+                theirs.insert(admission);
+            }
+            round.ready.retain(|admission| theirs.contains(admission));
+            let count = reader.count().ok_or(EncodeError::Exchange)?;
+            for _ in 0..count {
+                let admission = u64::try_from(reader.count().ok_or(EncodeError::Exchange)?)
+                    .map_err(|_| EncodeError::Exchange)?;
+                // A room one rank can no longer write is dropped on every
+                // rank: the item can no longer be written everywhere, and
+                // every rank must drop its admission so the queues stay the
+                // same.
+                round.dropped.insert(admission);
+            }
             if member == 0 {
                 round.stop = reader.flag().ok_or(EncodeError::Exchange)?;
                 let count = reader.count().ok_or(EncodeError::Exchange)?;
@@ -389,19 +442,41 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             let admission = self.next_admission;
             let room = request.bootstrap_room;
             let item = match request.items.as_slice() {
-                [item] => Some(Admitted {
-                    room,
-                    rows: item
-                        .offsets
-                        .iter()
-                        .flatten()
-                        .map(|&(start, end)| end - start + 1)
-                        .sum(),
-                    duplicate: !self.sender.begin(room),
-                    received_at: Instant::now(),
-                    queued_at: Instant::now(),
-                    started: None,
-                }),
+                [item] => item
+                    .offsets
+                    .iter()
+                    .flatten()
+                    .try_fold(0i64, |total, &(start, end)| {
+                        let count = end.checked_sub(start)?.checked_add(1)?;
+                        // A range covers at least one row of the prompt; a
+                        // reversed or negative one is malformed, not an
+                        // empty item (an item with no rows has an empty
+                        // offsets list).
+                        (start >= 0 && count > 0).then(|| total.checked_add(count))?
+                    })
+                    .map(|rows| Admitted {
+                        room,
+                        rows,
+                        duplicate: !self.sender.begin(room),
+                        received_at: Instant::now(),
+                        queued_at: Instant::now(),
+                        started: None,
+                    })
+                    .or_else(|| {
+                        if let Some(metrics) = &self.metrics {
+                            metrics.invalid();
+                        }
+                        tracing::error!(
+                            request_id = request.request_id,
+                            room,
+                            "an encode request's token ranges are invalid or overflow their row count"
+                        );
+                        if self.sender.begin(room) {
+                            self.sender
+                                .fail(room, "its token ranges are invalid or overflow their row count");
+                        }
+                        None
+                    }),
                 items => {
                     if let Some(metrics) = &self.metrics {
                         metrics.invalid();
@@ -424,7 +499,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 tracing::error!(
                     request_id = request.request_id,
                     room,
-                    "another encode request holds the room; its embedding is not sent"
+                    "the room is already held or was cancelled; its embedding is not sent"
                 );
             }
             // The data plane still takes a refused request, so its
@@ -468,25 +543,131 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         Ok(())
     }
 
-    /// Form at most one forward from what waits, within the `free` slots
-    /// every rank has: the items the cache held first (they skip the
-    /// tower), then those waiting in arrival order under the budgets.
-    fn batch(&mut self, free: usize) -> Result<bool, EncodeError> {
-        let mut batch = Vec::new();
-        while batch.len() < free {
-            let Some(admission) = self.hits.pop_front() else {
-                break;
-            };
-            batch.push(admission);
+    /// Split the queued admissions by what this rank's sender says about
+    /// their rooms: what can be handed over now, and what can no longer be
+    /// written (the room timed out waiting for its prefill ranks, they
+    /// cancelled it, or it concluded and was reclaimed). A duplicate
+    /// admission is embedded but never sent:
+    /// once its room is ready it joins the batch like the admission that
+    /// owns it, and a duplicate of a room the prefill ranks have not asked
+    /// for yet stays out of the ready set, so the exchange payload tracks
+    /// the pools rather than the retry queue.
+    fn hand_over_states(&self) -> (HashSet<u64>, HashSet<u64>) {
+        let mut ready = HashSet::new();
+        let mut dropped = HashSet::new();
+        for admission in self.hits.iter().chain(self.misses.iter()).copied() {
+            let request = &self.requests[&admission];
+            match self.sender.readiness(request.room) {
+                // A room the sender already failed or cancelled can never be
+                // written: a duplicate's rows would only be thrown away, and
+                // dropping it is group-safe because the dropped set is a
+                // union.
+                Readiness::Expired | Readiness::Cancelled | Readiness::Concluded => {
+                    dropped.insert(admission);
+                }
+                Readiness::Ready => {
+                    ready.insert(admission);
+                }
+                Readiness::Waiting => {}
+            }
         }
-        let (mut tokens, mut items) = (0, 0);
+        (ready, dropped)
+    }
+
+    /// Drop the admissions whose rooms can no longer be written. A timed-out
+    /// room is failed; a cancelled one already concluded, and a concluded one
+    /// is already reclaimed (a missing entry only gets a defensive tombstone).
+    /// Every dropped admission goes back to the data plane without taking a
+    /// send slot.
+    fn drop_queued(&mut self, unwritable: &HashSet<u64>) -> Result<bool, EncodeError> {
+        if unwritable.is_empty() {
+            return Ok(false);
+        }
+        let mut dropped = Vec::new();
+        let mut hits = VecDeque::with_capacity(self.hits.len());
+        for admission in self.hits.drain(..) {
+            if unwritable.contains(&admission) {
+                dropped.push(admission);
+            } else {
+                hits.push_back(admission);
+            }
+        }
+        self.hits = hits;
+        let mut misses = VecDeque::with_capacity(self.misses.len());
+        for admission in self.misses.drain(..) {
+            if unwritable.contains(&admission) {
+                dropped.push(admission);
+            } else {
+                misses.push_back(admission);
+            }
+        }
+        self.misses = misses;
+        if dropped.is_empty() {
+            return Ok(false);
+        }
+        for admission in &dropped {
+            let request = self.requests.remove(admission).expect("queued admission");
+            // A duplicate never owns its room: the admission that began the
+            // room decides its outcome, so a duplicated request that timed out
+            // only gives its data back and leaves that room alone.
+            if !request.duplicate {
+                // The sender leaves a cancelled room alone: it concluded when
+                // the cancel arrived.
+                self.sender.timed_out(request.room);
+            }
+        }
+        self.data_plane.release(&dropped)?;
+        Ok(true)
+    }
+
+    /// Form at most one forward from what waits, within the `free` slots
+    /// every rank has, in admission order under the token and item budgets.
+    /// Only the admissions ready on every rank are batched: handing over an
+    /// item the prefill ranks have no receive slot for would park it on its
+    /// send slot while the receive slot it needs waits for that slot.
+    fn batch(&mut self, free: usize, ready: &HashSet<u64>) -> Result<bool, EncodeError> {
+        if free == 0 || ready.is_empty() {
+            return Ok(false);
+        }
+        let mut batch = Vec::new();
+        let (mut tokens, mut items): (i64, usize) = (0, 0);
+        // What waits stays queued, in order: items not ready yet and, once
+        // the forward is full, items behind it.
+        let mut kept_hits = VecDeque::with_capacity(self.hits.len());
+        let mut kept_misses = VecDeque::with_capacity(self.misses.len());
         while batch.len() < free {
+            let take_hit = match (self.hits.front(), self.misses.front()) {
+                (Some(hit), Some(miss)) => hit < miss,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_hit {
+                let Some(hit) = self.hits.pop_front() else {
+                    break;
+                };
+                if ready.contains(&hit) {
+                    batch.push(hit);
+                } else {
+                    kept_hits.push_back(hit);
+                }
+                continue;
+            }
             let Some(&admission) = self.misses.front() else {
                 break;
             };
+            if !ready.contains(&admission) {
+                self.misses.pop_front();
+                kept_misses.push_back(admission);
+                continue;
+            }
             let rows = self.requests[&admission].rows;
+            // The first miss always runs, even past the budget; a later one
+            // must fit, and a sum that does not fit an i64 never does.
             if items > 0
-                && (tokens + rows > self.config.max_batch_tokens
+                && (tokens
+                    .checked_add(rows)
+                    .is_none_or(|total| total > self.config.max_batch_tokens)
                     || items >= self.config.max_batch_items)
             {
                 break;
@@ -496,14 +677,20 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             tokens += rows;
             items += 1;
         }
+        kept_misses.extend(self.misses.drain(..));
+        self.misses = kept_misses;
+        kept_hits.extend(self.hits.drain(..));
+        self.hits = kept_hits;
         if batch.is_empty() {
             return Ok(false);
         }
         if let Some(metrics) = &self.metrics {
-            metrics.batch(
-                batch.len(),
-                batch.iter().map(|id| self.requests[id].rows).sum(),
-            );
+            // Counts come from the wire; a sum that does not fit an i64
+            // reports the largest representable count instead of wrapping.
+            let rows = batch
+                .iter()
+                .try_fold(0i64, |total, id| total.checked_add(self.requests[id].rows));
+            metrics.batch(batch.len(), rows.unwrap_or(i64::MAX));
         }
         let leased: Vec<(u64, usize)> = batch
             .into_iter()
@@ -719,6 +906,15 @@ mod tests {
     #[derive(Default)]
     struct Sends {
         begun: HashSet<u64>,
+        /// Rooms the fake sender has no prefill destination for.
+        unready: HashSet<u64>,
+        /// Rooms the fake sender reports as timed out.
+        expired: HashSet<u64>,
+        /// Rooms the fake sender reports as cancelled.
+        cancelled: HashSet<u64>,
+        /// Rooms a failed or timed-out admission left unwritable: the real
+        /// sender's tombstone has no TTL.
+        tombstoned: HashSet<u64>,
         sent: Vec<EmbeddingChunk>,
         failed: Vec<u64>,
         concluded: Vec<u64>,
@@ -733,7 +929,40 @@ mod tests {
 
     impl EmbeddingSender for FakeSender {
         fn begin(&mut self, room: u64) -> bool {
-            self.sends.lock().unwrap().begun.insert(room)
+            let mut sends = self.sends.lock().unwrap();
+            // A cancelled or failed room carries a tombstone: the real
+            // sender refuses it, so the request is classified as a duplicate.
+            if sends.cancelled.contains(&room) || sends.tombstoned.contains(&room) {
+                return false;
+            }
+            sends.begun.insert(room)
+        }
+
+        fn readiness(&self, room: u64) -> Readiness {
+            let sends = self.sends.lock().unwrap();
+            if sends.cancelled.contains(&room) || sends.tombstoned.contains(&room) {
+                Readiness::Cancelled
+            } else if sends.expired.contains(&room) {
+                Readiness::Expired
+            } else if sends.unready.contains(&room) {
+                Readiness::Waiting
+            } else if !sends.begun.contains(&room) {
+                // The real sender no longer tracks a room it concluded and
+                // reclaimed; a queued duplicate for it must be dropped.
+                Readiness::Concluded
+            } else {
+                Readiness::Ready
+            }
+        }
+
+        fn timed_out(&mut self, room: u64) {
+            let mut sends = self.sends.lock().unwrap();
+            if sends.cancelled.contains(&room) {
+                return;
+            }
+            sends.tombstoned.insert(room);
+            sends.failed.push(room);
+            sends.begun.remove(&room);
         }
 
         fn send(&mut self, chunk: EmbeddingChunk) {
@@ -743,6 +972,7 @@ mod tests {
 
         fn fail(&mut self, room: u64, _reason: &str) {
             let mut sends = self.sends.lock().unwrap();
+            sends.tombstoned.insert(room);
             sends.failed.push(room);
             sends.begun.remove(&room);
         }
@@ -848,35 +1078,48 @@ mod tests {
             .collect()
     }
 
-    /// Run every rank `rounds` rounds, in lockstep.
-    fn run(ranks: &mut [Rank], rounds: usize) {
-        std::thread::scope(|scope| {
-            for rank in ranks.iter_mut() {
-                scope.spawn(move || {
-                    let stop = AtomicBool::new(false);
-                    for round in 0..rounds {
-                        // The first rank asks to stop in the last round.
-                        stop.store(round + 1 == rounds, Ordering::Relaxed);
+    /// Run every rank one round, in lockstep; false once the first rank asked
+    /// to stop.
+    fn run_round(ranks: &mut [Rank], stop: bool) -> bool {
+        let stopped: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranks
+                .iter_mut()
+                .map(|rank| {
+                    scope.spawn(move || {
                         let received = match rank.encode.intake.as_mut() {
                             Some(intake) => intake.receive(Duration::ZERO),
                             None => Vec::new(),
                         };
-                        let round = rank
-                            .encode
-                            .exchange(stop.load(Ordering::Relaxed), received)
-                            .unwrap();
+                        let round = rank.encode.exchange(stop, received).unwrap();
                         if round.stop {
-                            return;
+                            return true;
                         }
                         rank.encode.admit(round.messages).unwrap();
-                        rank.encode.batch(round.free).unwrap();
+                        rank.encode.drop_queued(&round.dropped).unwrap();
+                        rank.encode.batch(round.free, &round.ready).unwrap();
                         rank.encode.hand_over().unwrap();
                         rank.encode.reclaim();
                         rank.encode.record_snapshot();
-                    }
-                });
-            }
+                        false
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
         });
+        !stopped.iter().any(|stopped| *stopped)
+    }
+
+    /// Run every rank `rounds` rounds, in lockstep.
+    fn run(ranks: &mut [Rank], rounds: usize) {
+        for round in 0..rounds {
+            // The first rank asks to stop in the last round.
+            if !run_round(ranks, round + 1 == rounds) {
+                return;
+            }
+        }
     }
 
     #[test]
@@ -910,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn forwards_keep_arrival_order_within_their_budgets_and_cache_hits_skip_ahead() {
+    fn forwards_keep_admission_order_within_their_budgets() {
         let rounds = vec![
             vec![
                 // Six rows each: two would pass the ten-row budget.
@@ -923,9 +1166,324 @@ mod tests {
         let mut ranks = ranks(8, &[0], rounds);
         run(&mut ranks, 10);
         let log = ranks[0].log.lock().unwrap();
-        // Round one: a alone (b would pass the budget); round two: the hit
-        // first, then b and c.
-        assert_eq!(log.batches, [vec![1], vec![4, 2, 3]]);
+        // Round one: a alone (b would pass the budget); round two: b and c
+        // under the budget, then the hit, which skips the tower but not the
+        // queue.
+        assert_eq!(log.batches, [vec![1], vec![2, 3, 4]]);
+    }
+
+    #[test]
+    fn a_cache_hit_does_not_overtake_an_earlier_miss_when_the_ring_is_bounded() {
+        // One send slot and one receive slot: the miss admitted first must
+        // transfer first. A hit taking the slot would hold it until the
+        // receiver gives the hit a slot, and the receiver gives its only
+        // slot to the miss until it lands.
+        let rounds = vec![vec![
+            request("miss", 1, vec![vec![(0, 5)]]),
+            request("hit", 1000, vec![vec![(0, 99)]]),
+        ]];
+        let mut ranks = ranks(1, &[0], rounds);
+        run(&mut ranks, 8);
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.batches, [vec![1], vec![2]]);
+        let sends = ranks[0].sends.lock().unwrap();
+        assert_eq!(
+            sends
+                .sent
+                .iter()
+                .map(|chunk| chunk.room)
+                .collect::<Vec<_>>(),
+            [1, 1000]
+        );
+        assert_eq!(ranks[0].encode.free.len(), 1);
+    }
+
+    #[test]
+    fn an_item_waits_for_its_prefill_destinations_before_it_takes_a_send_slot() {
+        // The prefill side's grammar queue can stage the hit first although
+        // it arrived second. The miss has no destination yet and must not
+        // take the only send slot: the hit's receive slot would then wait on
+        // that slot while the miss waited on the hit's receive slot.
+        let rounds = vec![vec![
+            request("miss", 1, vec![vec![(0, 5)]]),
+            request("hit", 1000, vec![vec![(0, 99)]]),
+        ]];
+        let mut ranks = ranks(1, &[0], rounds);
+        ranks[0].sends.lock().unwrap().unready.insert(1);
+        // The first round admits both and nothing is ready yet; the second
+        // hands over the hit only.
+        assert!(run_round(&mut ranks, false));
+        assert!(ranks[0].log.lock().unwrap().batches.is_empty());
+        assert!(run_round(&mut ranks, false));
+        assert_eq!(ranks[0].log.lock().unwrap().batches, [vec![2]]);
+        ranks[0].sends.lock().unwrap().unready.remove(&1);
+        assert!(run_round(&mut ranks, false));
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.batches, [vec![2], vec![1]]);
+        let sends = ranks[0].sends.lock().unwrap();
+        assert_eq!(
+            sends
+                .sent
+                .iter()
+                .map(|chunk| chunk.room)
+                .collect::<Vec<_>>(),
+            [1000, 1]
+        );
+    }
+
+    #[test]
+    fn a_send_waits_until_every_rank_sees_the_prefill_destinations() {
+        // The send slots are agreed on every rank, so a batch may only hold
+        // admissions every rank can hand over.
+        let rounds = vec![vec![request("a", 1, vec![vec![(0, 5)]])]];
+        let mut ranks = ranks(1, &[0, 0], rounds);
+        ranks[1].sends.lock().unwrap().unready.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        assert!(ranks
+            .iter()
+            .all(|rank| rank.log.lock().unwrap().batches.is_empty()));
+        ranks[1].sends.lock().unwrap().unready.remove(&1);
+        assert!(run_round(&mut ranks, false));
+        assert!(ranks
+            .iter()
+            .all(|rank| rank.log.lock().unwrap().batches == [vec![1]]));
+    }
+
+    #[test]
+    fn an_expired_item_is_failed_without_taking_a_send_slot() {
+        // The prefill ranks never asked for the first item. It must fail and
+        // leave the queue instead of parking on the only send slot ahead of a
+        // request that can transfer.
+        let rounds = vec![vec![
+            request("stale", 1, vec![vec![(0, 5)]]),
+            request("live", 2, vec![vec![(0, 5)]]),
+        ]];
+        let mut ranks = ranks(1, &[0], rounds);
+        ranks[0].sends.lock().unwrap().expired.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.batches, [vec![2]]);
+        assert_eq!(log.released, [1]);
+        drop(log);
+        let sends = ranks[0].sends.lock().unwrap();
+        assert_eq!(sends.failed, [1]);
+        assert_eq!(
+            sends
+                .sent
+                .iter()
+                .map(|chunk| chunk.room)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+    }
+
+    #[test]
+    fn a_room_one_rank_timed_out_is_failed_on_every_rank() {
+        // Rank 0 has every destination, rank 1 never got one: the item can no
+        // longer be written on every rank, so every rank fails it and neither
+        // takes a send slot.
+        let rounds = vec![vec![request("a", 1, vec![vec![(0, 5)]])]];
+        let mut ranks = ranks(1, &[0, 0], rounds);
+        ranks[1].sends.lock().unwrap().expired.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert!(log.batches.is_empty(), "the timed-out room took a forward");
+            assert_eq!(log.released, [1]);
+            drop(log);
+            assert_eq!(rank.sends.lock().unwrap().failed, [1]);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_item_is_dropped_without_taking_a_send_slot() {
+        // The prefill ranks cancelled the first room before it was handed
+        // over: its rows would only be thrown away, so the loop drops the
+        // admission instead of running the tower and leasing a send slot.
+        let rounds = vec![vec![
+            request("cancelled", 1, vec![vec![(0, 5)]]),
+            request("live", 2, vec![vec![(0, 5)]]),
+        ]];
+        let mut ranks = ranks(1, &[0], rounds);
+        ranks[0].sends.lock().unwrap().cancelled.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.batches, [vec![2]]);
+        assert_eq!(log.released, [1]);
+        drop(log);
+        let sends = ranks[0].sends.lock().unwrap();
+        assert!(sends.failed.is_empty(), "a cancelled room was failed");
+        assert_eq!(
+            sends
+                .sent
+                .iter()
+                .map(|chunk| chunk.room)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_room_is_dropped_even_as_a_duplicate() {
+        // The gateway's retry names the same room, which is already
+        // tombstoned, so `begin` fails on every rank and both admissions are
+        // duplicates. Neither may run the tower or take a send slot.
+        let rounds = vec![vec![
+            request("first", 1, vec![vec![(0, 5)]]),
+            request("retry", 1, vec![vec![(0, 5)]]),
+        ]];
+        let mut ranks = ranks(1, &[0], rounds);
+        ranks[0].sends.lock().unwrap().cancelled.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        let log = ranks[0].log.lock().unwrap();
+        assert!(
+            log.batches.is_empty(),
+            "a cancelled room ran a forward: {:?}",
+            log.batches
+        );
+        assert_eq!(log.released, [1, 2]);
+    }
+
+    #[test]
+    fn a_duplicate_of_a_room_cancelled_on_one_rank_is_dropped_on_every_rank() {
+        // The retry's room is tombstoned on rank 0, where `begin` refuses
+        // both admissions, while rank 1 holds the owner. The dropped union
+        // must take both admissions out before the batch on every rank; only
+        // rank 1's owning admission fails the room.
+        let rounds = vec![vec![
+            request("first", 1, vec![vec![(0, 5)]]),
+            request("retry", 1, vec![vec![(0, 5)]]),
+        ]];
+        let mut ranks = ranks(1, &[0, 0], rounds);
+        ranks[0].sends.lock().unwrap().cancelled.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert!(log.batches.is_empty(), "a cancelled room ran a forward");
+            assert_eq!(log.released, [1, 2]);
+        }
+        assert!(ranks[0].sends.lock().unwrap().failed.is_empty());
+        assert_eq!(ranks[1].sends.lock().unwrap().failed, [1]);
+    }
+
+    #[test]
+    fn a_queued_duplicate_is_dropped_once_its_room_concludes() {
+        // One send slot: the owner is batched alone and its room concludes
+        // before the duplicate can be batched. The duplicate must not stay
+        // queued once the sender has reclaimed the room.
+        let rounds = vec![vec![
+            request("owner", 1, vec![vec![(0, 2)]]),
+            request("retry", 1, vec![vec![(0, 2)]]),
+        ]];
+        let mut ranks = ranks(1, &[0], rounds);
+        run(&mut ranks, 8);
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.batches, [vec![1]]);
+        assert_eq!(log.released, [2]);
+        drop(log);
+        let sends = ranks[0].sends.lock().unwrap();
+        assert_eq!(
+            sends
+                .sent
+                .iter()
+                .map(|chunk| chunk.room)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(ranks[0].encode.free.len(), 1);
+    }
+
+    #[test]
+    fn a_duplicate_waits_with_its_room_before_joining_the_batch() {
+        // The retry's room is not ready yet: the duplicate stays out of the
+        // ready set (and so out of the exchange payload) until it is, then
+        // it joins the batch and is discarded without being sent.
+        let rounds = vec![vec![
+            request("owner", 1, vec![vec![(0, 2)]]),
+            request("retry", 1, vec![vec![(0, 2)]]),
+        ]];
+        let mut ranks = ranks(4, &[0], rounds);
+        ranks[0].sends.lock().unwrap().unready.insert(1);
+        // The first round admits them; the next one computes readiness and
+        // must still leave the duplicate out while the room is not ready.
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        assert!(ranks[0].log.lock().unwrap().batches.is_empty());
+        ranks[0].sends.lock().unwrap().unready.remove(&1);
+        assert!(run_round(&mut ranks, false));
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.batches, [vec![1, 2]]);
+        drop(log);
+        let sends = ranks[0].sends.lock().unwrap();
+        assert_eq!(
+            sends
+                .sent
+                .iter()
+                .map(|chunk| chunk.room)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+    }
+
+    #[test]
+    fn a_room_cancelled_on_one_rank_is_dropped_on_every_rank() {
+        // Rank 1's prefill rank cancelled the room while rank 0 still waits.
+        // The item can no longer be written everywhere, so every rank drops
+        // its admission and neither takes a send slot; only the rank whose
+        // room is still open is failed.
+        let rounds = vec![vec![request("a", 1, vec![vec![(0, 5)]])]];
+        let mut ranks = ranks(1, &[0, 0], rounds);
+        ranks[1].sends.lock().unwrap().cancelled.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert!(log.batches.is_empty(), "the cancelled room took a forward");
+            assert_eq!(log.released, [1]);
+        }
+        assert_eq!(ranks[0].sends.lock().unwrap().failed, [1]);
+        assert!(ranks[1].sends.lock().unwrap().failed.is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_admission_that_times_out_leaves_its_room_alone() {
+        // The same room already completed on rank 1 and is still in flight on
+        // rank 0, so the retried request is a duplicate on rank 0 and a new
+        // room on rank 1. When the retry times out, only rank 1 fails its
+        // room: the duplicate must not cancel rank 0's original transfer.
+        let rounds = vec![vec![request("retry", 7, vec![vec![(0, 5)]])]];
+        let mut ranks = ranks(1, &[0, 0], rounds);
+        ranks[0].sends.lock().unwrap().begun.insert(7);
+        ranks[1].sends.lock().unwrap().expired.insert(7);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        assert!(ranks[0].sends.lock().unwrap().failed.is_empty());
+        assert_eq!(ranks[1].sends.lock().unwrap().failed, [7]);
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert!(log.batches.is_empty());
+            assert_eq!(log.released, [1]);
+        }
+    }
+
+    #[test]
+    fn a_batch_whose_row_sum_does_not_fit_an_i64_splits() {
+        // Each request's row count alone fills an i64; adding the second one
+        // must not wrap into a batch that passes the budget.
+        let rounds = vec![vec![
+            request("huge-a", 1, vec![vec![(0, i64::MAX - 1)]]),
+            request("huge-b", 2, vec![vec![(0, i64::MAX - 1)]]),
+        ]];
+        let mut ranks = ranks(2, &[0], rounds);
+        run(&mut ranks, 6);
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.batches, [vec![1], vec![2]]);
     }
 
     #[test]
@@ -938,15 +1496,19 @@ mod tests {
             request("ok", 21, vec![vec![(0, 1)]]),
             // The same room again: embedded, not sent.
             request("again", 21, vec![vec![(0, 1)]]),
+            // A reversed or negative range is malformed, not a zero-row
+            // item.
+            request("reversed", 8, vec![vec![(5, 4)]]),
+            request("negative", 9, vec![vec![(-1, 1)]]),
         ]];
         let mut ranks = ranks(4, &[0], rounds);
         run(&mut ranks, 10);
         let log = ranks[0].log.lock().unwrap();
-        assert_eq!(log.admitted, [1, 2, 3, 4]);
-        assert_eq!(log.released, [1]);
+        assert_eq!(log.admitted, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(log.released, [1, 5, 6]);
         assert_eq!(log.batches, [vec![2, 3, 4]]);
         let sends = ranks[0].sends.lock().unwrap();
-        assert_eq!(sends.failed, [7, 13]);
+        assert_eq!(sends.failed, [7, 8, 9, 13]);
         assert_eq!(
             sends
                 .sent

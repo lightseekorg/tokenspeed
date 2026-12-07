@@ -114,6 +114,7 @@ def _prefill(lengths: list[int], *, batch_invariant: bool) -> torch.Tensor:
         local_tokens=_LOCAL,
         slot_order="selection",
         solution="deep_gemm",
+        logits_dtype=torch.float32,
     )
     return rows.cpu()
 

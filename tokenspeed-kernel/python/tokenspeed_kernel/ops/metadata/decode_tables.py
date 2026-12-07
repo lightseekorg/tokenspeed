@@ -24,7 +24,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
@@ -183,34 +183,25 @@ def prepare_decode_tables(
     Each target is None or a disjoint
     (length buffer, page table, length floor) tuple owned by its leaf. Destinations
     must not alias live sources or each other. Length floors <= 1 preserve the input.
-    Non-CUDA tensors use the Torch reference; GPU implementations use the registry.
+    CUDA/ROCm and Ascend int32 page tables use the kernel registry.
     """
     if locations.dtype != torch.int64:
         raise ValueError("write locations require an int64 destination")
+    kernel = None
     if not tables.is_cuda:
+        # Importing the reference also registers it for NPU kernel selection.
         from tokenspeed_kernel.numerics.torch.metadata import (
             torch_prepare_decode_tables,
         )
 
-        torch_prepare_decode_tables(
-            sources,
-            tables,
-            locations,
-            lengths,
-            actual_bs,
-            tokens_per_req,
-            ratios,
-            atom_pages_per_block,
-            pages,
-            page_sizes,
-            targets,
+        if tables.device.type != "npu" or tables.dtype != torch.int32:
+            kernel = torch_prepare_decode_tables
+    if kernel is None:
+        kernel = select_kernel(
+            "metadata",
+            "prepare_decode_tables",
+            format_signature(tables=dense_tensor_format(tables.dtype)),
         )
-        return
-    kernel = select_kernel(
-        "metadata",
-        "prepare_decode_tables",
-        format_signature(tables=dense_tensor_format(tables.dtype)),
-    )
     kernel(
         sources,
         tables,
@@ -285,3 +276,50 @@ def triton_prepare_decode_tables(
         CAPACITY=tables.shape[2],
         BLOCK=256,
     )
+
+
+if current_platform().is_npu:
+    from tokenspeed_kernel_npu.ops.decode_tables import (
+        prepare_decode_tables as _npu_prepare_decode_tables,
+    )
+    from tokenspeed_kernel_npu.ops.decode_tables import (
+        prepare_decode_tables_available as _npu_prepare_decode_tables_available,
+    )
+
+    @register_kernel(
+        "metadata",
+        "prepare_decode_tables",
+        name="npu_prepare_decode_tables",
+        solution="flash_npu",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=format_signatures("tables", "dense", {torch.int32}),
+        priority=Priority.SPECIALIZED,
+        availability=_npu_prepare_decode_tables_available,
+    )
+    def npu_prepare_decode_tables(
+        sources,
+        tables,
+        locations,
+        lengths,
+        actual_bs,
+        tokens_per_req,
+        ratios,
+        atom_pages_per_block,
+        pages,
+        page_sizes,
+        targets,
+    ):
+        """Ascend C implementation of :func:`prepare_decode_tables`."""
+        _npu_prepare_decode_tables(
+            sources,
+            tables,
+            locations,
+            lengths,
+            actual_bs,
+            tokens_per_req,
+            ratios,
+            atom_pages_per_block,
+            pages,
+            page_sizes,
+            targets,
+        )

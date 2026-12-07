@@ -63,7 +63,6 @@ _CHECKPOINT_METADATA_FILES = (
 _LOAD_FORMAT_WEIGHT_PATTERN_GROUPS: dict[str, tuple[tuple[str, ...], ...]] = {
     "auto": (("*.safetensors",), ("*.bin",), ("*.pt",)),
     "safetensors": (("*.safetensors",),),
-    "instanttensor": (("*.safetensors",),),
     "runai_streamer": (("*.safetensors",),),
     "mistral": (("consolidated*.safetensors",),),
     "pt": (("*.pt",),),

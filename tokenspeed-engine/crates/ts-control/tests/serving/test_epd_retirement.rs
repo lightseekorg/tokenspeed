@@ -27,14 +27,14 @@ use ts_pd::{
     BootstrapServer, EmbeddingChunk, EmbeddingSender, PeerConfig, Registry,
 };
 
-#[path = "../../../ts-pd/src/tests_support.rs"]
-mod native;
+use super::native;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn epd_memory_release_waits_for_remote_write_retirement_after_request_failure() {
     let library = native::NativeLibrary::new();
-    let source = vec![0x41u8; 3];
-    let destination = vec![0x5au8; 3];
+    // `epd_request`'s image covers two prompt tokens.
+    let source = vec![0x41u8; 2];
+    let destination = vec![0x5au8; 2];
     let peer = |regions| PeerConfig {
         library: library.path().to_path_buf(),
         local_ip: "127.0.0.1".to_owned(),
@@ -65,7 +65,7 @@ async fn epd_memory_release_waits_for_remote_write_retirement_after_request_fail
                 shard: false,
                 pool: Some(PoolRegion {
                     base: destination.as_ptr() as u64,
-                    slot_bytes: 3,
+                    slot_bytes: 2,
                     slots: 1,
                 }),
                 deepstack_pool: None,
@@ -92,10 +92,10 @@ async fn epd_memory_release_waits_for_remote_write_retirement_after_request_fail
     sender.send(EmbeddingChunk {
         room: 7,
         source: source.as_ptr() as u64,
-        rows: 3,
+        rows: 2,
         hidden: 1,
         dtype: "torch.uint8".to_owned(),
-        nbytes: 3,
+        nbytes: 2,
         deepstack_source: 0,
         deepstack_width: 0,
         deepstack_nbytes: 0,

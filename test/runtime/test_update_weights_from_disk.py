@@ -226,7 +226,15 @@ def _saver_handle(model, startup, policy, monkeypatch, *, device):
     if device == "cuda":
         monkeypatch.setattr(torch.cuda, "synchronize", lambda _: None)
     handle_type = AscendMemorySaverDeviceHandle if device == "npu" else DeviceHandle
-    return handle_type(executor, weight_memory=state), runner, state
+    return (
+        handle_type(
+            executor,
+            weight_memory=state,
+            fence_l2_transfers_before_forward=False,
+        ),
+        runner,
+        state,
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])
@@ -550,6 +558,48 @@ def test_qwen3_update_requires_all_fused_sources(missing):
     with pytest.raises(ValueError, match=rf"missing checkpoint weights: .*{missing}"):
         with weight_update_session([model], require_complete=True, cpu_group=None):
             model.load_weights(source.items())
+
+
+def test_a_wrapped_causal_lm_derives_once_at_the_session_end():
+    """A multimodal entry class is no BaseCausalLM; the causal LM it holds
+    still defers its derivation to the end of a chunked update."""
+    from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    class _LM(BaseCausalLM):
+        def __init__(self) -> None:
+            super().__init__(
+                config=SimpleNamespace(), mapping=SimpleNamespace(), encoder_only=True
+            )
+            self.proj = torch.nn.Linear(4, 4, bias=False)
+            self.derived: torch.Tensor | None = None
+            self.post_load_calls = 0
+
+        def post_load_weights(self) -> None:
+            self.post_load_calls += 1
+            self.derived = bind_or_copy(self.derived, self.proj.weight.detach() * 2)
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = _LM()
+
+        def load_weights(self, weights) -> None:
+            self.language_model.load_weights(weights)
+
+    wrapper = _Wrapper()
+    lm = wrapper.language_model
+    lm.load_weights([("proj.weight", torch.ones(4, 4))])
+    derived = lm.derived
+    with weight_update_session([wrapper], require_complete=False, cpu_group=None):
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 3.0))])
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 5.0))])
+        assert lm.post_load_calls == 1
+    assert lm.post_load_calls == 2
+    assert lm.derived is derived and torch.equal(derived, torch.full((4, 4), 10.0))
+    with pytest.raises(TypeError, match="complete weight update"):
+        with weight_update_session([wrapper], require_complete=True, cpu_group=None):
+            pass
 
 
 def test_qwen3_weight_discard_preserves_all_registered_buffers():
@@ -1227,24 +1277,33 @@ def test_ascend_disk_refresh_draft_guard_applies_only_to_discard(
         torch.testing.assert_close(parameter, previous)
 
 
-def test_non_npu_dwdp_still_rejects_online_weight_updates(tmp_path):
-    path = _write_checkpoint(tmp_path / "step-1", scale=7.0)
+def test_non_peer_model_is_not_gated_by_weight_sharing_size(tmp_path, monkeypatch):
+    # `_TinyModel` has no peer controller, so `moe_weight_sharing_size` alone
+    # must not block the runner. A real peer owner is covered by
+    # test_peer_owner_without_owned_updates_is_refused_at_admission; startup
+    # rejects this non-owner configuration, so this only pins the runner path.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args, **_kwargs: None)
+    path = tmp_path / "step-1"
+    expected = _write_checkpoint(path, scale=7.0)
     model = _TinyModel()
     runner = _runner(model, path)
     runner.device = "cuda"
+    runner.model_update = None
     runner.mapping.moe_weight_sharing_size = 8
 
     ok_disk, msg_disk = runner.update_weights_from_disk(
         UpdateWeightFromDiskReqInput(model_path=str(path))
     )
-    assert not ok_disk
-    assert "immutable" in msg_disk
+    assert ok_disk, msg_disk
+    torch.testing.assert_close(model.w, expected["w"])
+    torch.testing.assert_close(model.b, expected["b"])
 
     ok_mc, msg_mc = runner.update_weights_from_mooncake(
         "v1", models=[model], require_complete=False
     )
     assert not ok_mc
-    assert "immutable" in msg_mc
+    assert "immutable" not in msg_mc
+    assert "--model-update-config" in msg_mc
 
 
 if __name__ == "__main__":

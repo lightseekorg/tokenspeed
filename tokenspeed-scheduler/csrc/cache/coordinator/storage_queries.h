@@ -60,6 +60,19 @@ struct StorageQuery {
     std::int32_t max_tokens{0};
 };
 
+// The same reservation must fit on every reader rank. Warm pins last through
+// destination allocation, while only the newly allocated bytes follow the lease.
+struct HostLandingBudget {
+    std::int64_t limit;
+    std::span<const std::int64_t> block_bytes;
+    std::vector<std::int64_t> held;
+    std::vector<std::int64_t> requested;
+    std::vector<std::int64_t> destinations;
+    bool retry{false};
+
+    bool Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, bool destination);
+};
+
 class StorageQueries {
 public:
     // `enabled` says whether the engine runs an L3 storage tier (it needs a
@@ -92,7 +105,7 @@ public:
     // Reserve only a complete peer landing. A transient shortage sets retry;
     // an illegal boundary or a suffix exceeding the absolute limit does not.
     StorageReservation ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                                 std::size_t available, std::size_t limit, bool& retry);
+                                                 HostLandingBudget& budget);
     StorageReservation ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                          std::size_t max_blocks);
     // Peer sharing with a Disk tier (docs/rfcs/0006-disk-tier.md): what a
@@ -105,7 +118,7 @@ public:
 
 private:
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                            std::size_t available, std::size_t limit, bool* exact_retry,
+                                            std::size_t max_blocks, HostLandingBudget* budget,
                                             const BlockPool* source_pool);
     // The complete dependency set selected by a matcher, with each key's
     // absolute logical block index (including holes before an SWA window);

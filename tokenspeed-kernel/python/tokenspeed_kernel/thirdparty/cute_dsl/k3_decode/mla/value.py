@@ -13,10 +13,12 @@
 
 """MLA value projection (W_UV) and optional sigmoid gate of the BF16 attention latent."""
 
+import math
 from functools import cache
 
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass import BFloat16, Float32, Int32, Uint32
 from cutlass.cute.runtime import make_fake_stream
 
@@ -141,6 +143,25 @@ def compile_value(heads: int, gated: bool, arch: str):
     )
 
 
+@cache
+def compile_value_kernels(heads: int, gated: bool, arch: str, num_sms: int):
+    from tokenspeed_kernel.thirdparty.cute_dsl.mla_project_value import (
+        compile_value_gemm,
+    )
+
+    # Compile the tile and alignment variants during the first warmup call.
+    return (
+        compile_value(heads, gated, arch),
+        {
+            words: {
+                n: compile_value_gemm(heads, gated, words, arch, n, num_sms)
+                for n in ((64,) if gated else (64, 128))
+            }
+            for words in (1, 4)
+        },
+    )
+
+
 def mla_value(latent, w_uv, gate, output, stream):
     """``output = bf16(latent @ w_uv)`` per head, times ``sigmoid(gate)`` when given.
 
@@ -150,13 +171,40 @@ def mla_value(latent, w_uv, gate, output, stream):
     None), and ``output`` ``[rows, heads * 128]`` with unit inner stride; all BF16.
     """
     heads = w_uv.shape[0]
-    code = compile_value(heads, gate is not None, architecture(latent.device))
-    # An ungated launch passes the output for the gate, which it never reads.
-    code(
-        dynamic_view(latent),
-        to_cute(w_uv),
-        dynamic_view(output if gate is None else gate, 4),
-        dynamic_view(output, 4),
-        Int32(latent.shape[0]),
-        stream,
+    sms = torch.cuda.get_device_properties(latent.device).multi_processor_count
+    warp_mma, gemms = compile_value_kernels(
+        heads, gate is not None, architecture(latent.device), sms
     )
+    # An ungated launch passes the output for the gate, which it never reads.
+    latent_view, weight_view = dynamic_view(latent), to_cute(w_uv)
+    gate_tensor = output if gate is None else gate
+    # Each 16-row head tile has four CTAs; keep warp MMA through four SM waves.
+    if math.ceil(latent.shape[0] / 16) * heads <= sms:
+        warp_mma(
+            latent_view,
+            weight_view,
+            dynamic_view(gate_tensor, 4),
+            dynamic_view(output, 4),
+            Int32(latent.shape[0]),
+            stream,
+        )
+    else:
+        vectorized = all(
+            t.data_ptr() % 16 == 0 and t.stride(0) % 8 == 0
+            for t in (gate, output)
+            if t is not None
+        )
+        # Wider ungated tiles pay off once each SM has two full tiles of work.
+        tile_tokens = (
+            128 if gate is None and latent.shape[0] * heads >= 256 * sms else 64
+        )
+        vector_words = 4 if vectorized else 1
+        code = gemms[vector_words][tile_tokens]
+        align = vector_words * 4
+        code(
+            latent_view,
+            weight_view,
+            dynamic_view(gate_tensor, align),
+            dynamic_view(output, align),
+            stream,
+        )

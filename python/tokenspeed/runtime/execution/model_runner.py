@@ -139,7 +139,7 @@ class ModelRunner:
             gpu_id: Local device index.
             global_rank: This worker's global rank.
             checkpoint_load_group: Global ranks that load this model together,
-                for a distributed loader's collectives; None means every rank.
+                used to coordinate checkpoint reads; None means every rank.
                 A pipeline stage's draft names its stage, since the other
                 stages may not build it (``create_model_runner``).
             is_draft_worker: Whether this is the speculative draft model.
@@ -212,30 +212,25 @@ class ModelRunner:
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=server_args.enable_memory_saver, device=self.device
         )
-        # The target's expert placement (redundant replicas, load counters) is
-        # process-global so its model picks it up while it is built and loaded.
-        # A draft routes its own experts trivially: the target's placement is
-        # hidden while the draft is built, then restored for serving.
-        # Online rebalancing (--enable-eplb) moves the target's expert weights
-        # between slots: its staging buffer and P2P channels are reserved here,
-        # after the load and before the cache profile sizes the KV arena.
-        self.expert_location_updater: ExpertLocationUpdater | None = None
-        if self.is_draft_worker:
-            target_placement = get_global_expert_location_metadata()
-            set_global_expert_location_metadata(None)
-            try:
-                self.load_model()
-            finally:
-                set_global_expert_location_metadata(target_placement)
-        else:
-            set_global_expert_location_metadata(
-                build_expert_placement(server_args, model_config)
+        # Layers and checkpoint loaders capture their model's placement at construction.
+        # Restore the target global after building a draft; the two banks have different ids.
+        target_placement = get_global_expert_location_metadata()
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            self.expert_placement = build_expert_placement(
+                server_args, model_config, draft=self.is_draft_worker
             )
+        self.expert_location_updater: ExpertLocationUpdater | None = None
+        set_global_expert_location_metadata(self.expert_placement)
+        try:
             self.load_model()
-            if server_args.enable_eplb:
-                self.expert_location_updater = build_expert_location_updater(
-                    self.model, model_config, server_args
-                )
+            if server_args.enable_eplb and self.expert_placement is not None:
+                with self.memory_saver_adapter.named_region("runtime_states"):
+                    self.expert_location_updater = build_expert_location_updater(
+                        self.model, model_config, server_args
+                    )
+        finally:
+            if self.is_draft_worker:
+                set_global_expert_location_metadata(target_placement)
         if draft_moe_override:
             server_args.moe_backend = saved_moe_backend
             global_server_args_dict_update(server_args)
@@ -309,15 +304,12 @@ class ModelRunner:
         before the first forward (captured graphs hold its address) and is
         accounted for by the cache profile like the communication buffers.
         """
-        placement = get_global_expert_location_metadata()
-        if (
-            not self.is_draft_worker
-            and placement is not None
-            and placement.load_rows is not None
-        ):
-            placement.reserve_load_rows(
-                self.server_args.mapping.moe.tp_ep_size * max_num_tokens
-            )
+        placement = self.expert_placement
+        if placement is not None and placement.load_rows is not None:
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                placement.reserve_load_rows(
+                    self.server_args.mapping.moe.tp_ep_size * max_num_tokens
+                )
         prepared = self.prepare_dp_linear_communication(max_num_tokens)
         prepare = getattr(self.model, "prepare_communication_runtime", None)
         if prepare is None:
@@ -510,8 +502,8 @@ class ModelRunner:
 
             # The update loads to completion so the model stays consistent,
             # then fails on a scale. A BaseCausalLM session screens the stream
-            # itself and raises at its end; this wrap covers the models that
-            # take no session (multimodal wrappers).
+            # itself and raises at its end; this wrap covers the loaders no
+            # session screens (a wrapper's own, around its causal LMs).
             rejected: list[str] = []
             with weight_update_session(
                 [self.model], require_complete=False, cpu_group=None
@@ -555,11 +547,6 @@ class ModelRunner:
         Returns:
             ``(ok, message)`` for the control plane.
         """
-        if self.mapping.moe_weight_sharing_size is not None and self.device != "npu":
-            return (
-                False,
-                "Peer expert weights are immutable; restart to change the checkpoint",
-            )
         if self.model_update is None:
             return False, (
                 "update_weights_from_mooncake requires the server to start with "
@@ -618,18 +605,13 @@ class ModelRunner:
         the model holds would fail partway through the load. A failure after
         tensors have reached the model says the weights may be partial.
         """
-        from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
+        from tokenspeed.runtime.configs.load_config import LoadConfig
         from tokenspeed.runtime.model_loader.loader import (
             DefaultModelLoader,
             get_model_loader,
             post_load_transformed_modules,
         )
 
-        if self.mapping.moe_weight_sharing_size is not None and self.device != "npu":
-            return (
-                False,
-                "Peer expert weights are immutable; restart to change the checkpoint",
-            )
         model_path = str(obj.model_path)
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
@@ -700,15 +682,6 @@ class ModelRunner:
                     if fail_by_raising:
                         raise ValueError(message)
                     return False, message
-                if (
-                    self.device == "npu"
-                    and loader.load_config.load_format == LoadFormat.INSTANTTENSOR
-                ):
-                    raise ValueError(
-                        "InstantTensor checkpoint loading uses CUDA/NCCL and is not "
-                        "implemented for NPU"
-                    )
-
                 shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )

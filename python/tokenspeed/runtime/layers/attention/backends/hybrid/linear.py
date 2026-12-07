@@ -28,6 +28,7 @@ forwards dispatch per layer id.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 import torch
@@ -42,6 +43,9 @@ from tokenspeed.runtime.layers.attention.backends.state.mamba import MambaAttnBa
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+        RemoteCacheAdmission,
+    )
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
 
@@ -113,6 +117,14 @@ class HybridLinearAttnBackend(AttentionBackend):
     def prefetch_sparse_kv(self, layer, selection, positions):
         return self._backend_for_layer(layer.layer_id).prefetch_sparse_kv(
             layer, selection, positions
+        )
+
+    def offloads_sparse_kv(self, layer) -> bool:
+        return self._backend_for_layer(layer.layer_id).offloads_sparse_kv(layer)
+
+    def sparse_kv_read_indices(self, layer, selection):
+        return self._backend_for_layer(layer.layer_id).sparse_kv_read_indices(
+            layer, selection
         )
 
     @property
@@ -216,6 +228,26 @@ class HybridLinearAttnBackend(AttentionBackend):
         return (self.full_attn_backend, self.linear_attn_backend)
 
     @property
+    def needs_remote_cache_admissions(self) -> bool:
+        return any(
+            backend.needs_remote_cache_admissions for backend in self.child_backends()
+        )
+
+    def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
+        for backend in self.child_backends():
+            backend.prepare_remote_cache_slots(slot_indices)
+
+    def prepare_remote_cache_admissions(
+        self, admissions: Mapping[int, RemoteCacheAdmission]
+    ) -> None:
+        for backend in self.child_backends():
+            backend.prepare_remote_cache_admissions(admissions)
+
+    def mark_remote_cache_ready(self, slot_index: int) -> None:
+        for backend in self.child_backends():
+            backend.mark_remote_cache_ready(slot_index)
+
+    @property
     def stores_in_forward_state_checkpoints(self) -> bool:
         return all(
             backend.stores_in_forward_state_checkpoints
@@ -282,6 +314,11 @@ class HybridLinearAttnBackend(AttentionBackend):
         return self.full_attn_backend.supports_narrowed_draft_decode(forward_mode)
 
     # ---- Forward dispatch ----
+
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether the linear attention backend permits zero-token prefill slots."""
+        return self.linear_attn_backend.prefill_graph_allows_empty_slots
 
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode

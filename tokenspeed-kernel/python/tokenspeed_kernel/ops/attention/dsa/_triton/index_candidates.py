@@ -426,6 +426,7 @@ def _gather_candidates(
         score = tl.load(
             Values + row * VALUE_STRIDE + col, mask=valid, other=-float("inf")
         )
+    score = score.to(tl.float32)
     page = tl.load(Positions + row * COLS + offset // PAGE, mask=valid, other=-1)
     valid = valid & (score > -float("inf"))
     logical = page * PAGE + offset % PAGE

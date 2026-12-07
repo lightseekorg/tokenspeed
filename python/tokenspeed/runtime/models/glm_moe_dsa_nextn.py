@@ -39,6 +39,9 @@ from tokenspeed.runtime.layers.attention.dsa.utils import (
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_nextn import (
@@ -56,6 +59,9 @@ from tokenspeed.runtime.models.glm5 import (
 
 class GlmMoeDsaModelNextN(DeepseekModelNextN):
     decoder_cls = GlmMoeDsaDecoderLayer
+    # Quark MXFP4 checkpoints list the draft layer's block-FP8 attention
+    # modules by checkpoint name (``model.layers.78.self_attn.*``).
+    decoder_named_after_checkpoint_layer = True
 
     def forward(
         self,
@@ -64,22 +70,20 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
         ctx: ForwardContext,
         captured_hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None]:
-        hidden_states = self.embed_tokens(input_ids)
-        hidden_states = torch.where(positions.unsqueeze(-1) == 0, 0, hidden_states)
         if captured_hidden_states is None:
             if not ctx.forward_mode.is_idle():
                 raise ValueError("GLM-MoE-DSA NextN requires captured_hidden_states.")
-            captured_hidden_states = hidden_states
-
-        hidden_states = self.eh_proj(
-            torch.cat(
-                (
-                    self.enorm(hidden_states),
-                    self.hnorm(captured_hidden_states),
-                ),
-                dim=-1,
+            # An idle forward's rows carry no target state; they only join
+            # the decoder's collectives.
+            fused = self.eh_proj.weight.new_zeros(
+                (input_ids.shape[0], self.eh_proj.input_size_per_partition)
             )
-        )
+        else:
+            # The embedding is zeroed at position 0, where the sequence has
+            # no previous token.
+            fused = self.eh_proj_input(input_ids, positions, captured_hidden_states)
+
+        hidden_states, _ = self.eh_proj(fused)
 
         residual = None
         hidden_states, residual = self.decoder(
@@ -196,6 +200,11 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
         return self.get_param(params_dict, name)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        # Quark MXFP4 checkpoints name block-FP8 weight scales
+        # ``weight_scale``; the loaders below read ``weight_scale_inv``.
+        weights = preprocess_mxfp4_checkpoint_weights(
+            weights, self.quant_config, dequantize_mxfp4_module=lambda module: False
+        )
         super().load_weights(self._load_indexer_weights(weights))
 
     def _load_indexer_weights(

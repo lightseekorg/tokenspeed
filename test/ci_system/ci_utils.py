@@ -2,28 +2,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
 # SPDX-FileCopyrightText: Copyright 2023-2024 SGLang Team
 
+import contextlib
 import logging
 import os
 import re
 import subprocess
-import threading
+import tempfile
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Union
+from typing import IO, List, Mapping
 
 from ci_system import cuda_coredump
+from ci_system.ci_register import CIRegistry
 
 from tokenspeed.runtime.utils.process import kill_process_tree
 
 # Configure logger to output to stdout
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class TestFile:
-    name: str
-    estimated_time: float = 60
 
 
 # Patterns that indicate retriable accuracy/performance failures
@@ -82,30 +78,6 @@ def is_retriable_failure(output: str) -> tuple[bool, str]:
     return False, "unknown failure type"
 
 
-def run_with_timeout(
-    func: Callable,
-    args: tuple = (),
-    kwargs: Optional[dict] = None,
-    timeout: float = None,
-):
-    """Run a function with timeout."""
-    ret_value = []
-
-    def _target_func():
-        ret_value.append(func(*args, **(kwargs or {})))
-
-    t = threading.Thread(target=_target_func)
-    t.start()
-    t.join(timeout=timeout)
-    if t.is_alive():
-        raise TimeoutError()
-
-    if not ret_value:
-        raise RuntimeError()
-
-    return ret_value[0]
-
-
 def write_github_step_summary(content: str):
     """Write content to GitHub Step Summary if available."""
     summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -114,22 +86,72 @@ def write_github_step_summary(content: str):
             f.write(content)
 
 
+# The CPU thread pool size of each test file's process. By default PyTorch
+# starts an intra-op thread per host core, hundreds on GPU hosts, and runtime
+# tests run many small CPU tensor ops (synthetic checkpoints, weight loading,
+# fixtures) where waking that many threads costs far more than the work, while
+# several files run at once. A few threads keep CPU reference math parallel.
+TEST_FILE_CPU_THREADS = 8
+
+
+def file_process_env(runner_env: Mapping[str, str]) -> dict[str, str]:
+    """The environment of one test file's process.
+
+    It is ``runner_env`` with ``OMP_NUM_THREADS``, which PyTorch, OpenMP and
+    BLAS libraries read at startup to size their thread pools, set to
+    ``TEST_FILE_CPU_THREADS`` unless ``runner_env`` already sets it.
+    """
+    return {"OMP_NUM_THREADS": str(TEST_FILE_CPU_THREADS), **runner_env}
+
+
+@dataclass
+class _Attempt:
+    """One run of one test file."""
+
+    index: int
+    test: CIRegistry
+    attempt: int
+    process: subprocess.Popen
+    output: IO[str]
+    started: float
+
+
+def _can_start(
+    test: CIRegistry, running: List[_Attempt], max_parallel_files: int
+) -> bool:
+    """Whether ``test`` may start next to the files already running."""
+    if not running:
+        return True
+    if test.exclusive_gpu is not None or any(
+        r.test.exclusive_gpu is not None for r in running
+    ):
+        return False
+    return len(running) < max_parallel_files
+
+
 def run_unittest_files(
-    files: List[Union[TestFile, str, object]],
+    files: List[CIRegistry],
     timeout_per_file: float,
+    max_parallel_files: int,
     continue_on_error: bool = False,
     enable_retry: bool = False,
     max_attempts: int = 2,
     retry_wait_seconds: int = 60,
 ):
     """
-    Run a list of test files.
+    Run test files, each in its own pytest process, up to
+    ``max_parallel_files`` at once on the runner's GPUs.
+
+    Files declaring ``exclusive_gpu`` run first, one at a time and alone; the
+    rest start longest first. Each file's output is printed as one block when
+    it finishes.
 
     Args:
-        files: List of TestFile objects to run
+        files: Registered test files to run.
         timeout_per_file: Timeout in seconds for each test file
+        max_parallel_files: Most files running at once; 1 runs them serially.
         continue_on_error: If True, continue running remaining tests even if one fails.
-                          If False, stop at first failure (default behavior for PR tests).
+                          If False, start no new file after the first failure.
         enable_retry: If True, retry failed tests that appear to be accuracy/performance
                      assertion failures (not code errors).
         max_attempts: Maximum number of attempts per file including initial run (default: 2).
@@ -145,132 +167,141 @@ def run_unittest_files(
     failed_tests = []
     retried_tests = []  # Track which tests were retried
 
-    for i, file in enumerate(files):
-        if hasattr(file, "filename") and hasattr(file, "est_time"):
-            filename, estimated_time = file.filename, file.est_time
-        elif isinstance(file, str):
-            filename, estimated_time = file, 60
-        else:
-            filename, estimated_time = file.name, file.estimated_time
+    ordered = [t for t in files if t.exclusive_gpu is not None] + sorted(
+        (t for t in files if t.exclusive_gpu is None), key=lambda t: -t.est_time
+    )
+    last = len(ordered) - 1
+    # (index, test, attempt, earliest start)
+    pending = [(i, test, 1, 0.0) for i, test in enumerate(ordered)]
+    running: List[_Attempt] = []
+    attempts = max_attempts if enable_retry else 1
+    # Set by a failure without continue_on_error; no file or retry starts after it.
+    stopped = False
 
-        process = None
-        output_lines = []
-
-        def run_one_file(filename, capture_output=False):
-            nonlocal process, output_lines
-
-            full_path = os.path.join(os.getcwd(), filename)
-            command = [
-                "python3",
-                "-m",
-                "pytest",
-                full_path,
-                "-v",
-                "-s",
-                "--log-cli-level=INFO",
-            ]
+    def start(index: int, test: CIRegistry, attempt: int) -> _Attempt:
+        command = [
+            "python3",
+            "-m",
+            "pytest",
+            os.path.join(os.getcwd(), test.filename),
+            "-v",
+            "-s",
+            "--log-cli-level=INFO",
+        ]
+        if attempt > 1:
             logger.info(
-                f".\n.\nBegin ({i}/{len(files) - 1}):\n{' '.join(command)}\n.\n.\n"
+                f"\n[CI Retry] Attempt {attempt}/{max_attempts} for {test.filename}\n"
             )
-            file_tic = time.perf_counter()
-
-            if capture_output:
-                # Capture output for retry decision
-                process = subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    errors="ignore",  # Ignore non-UTF-8 bytes to prevent UnicodeDecodeError
-                )
-                output_lines = []
-                for line in process.stdout:
-                    logger.info(line.rstrip())
-                    output_lines.append(line)
-                process.wait()
-            else:
-                process = subprocess.Popen(command, stdout=None, stderr=None)
-                process.wait()
-
-            elapsed = time.perf_counter() - file_tic
-
-            logger.info(
-                f".\n.\nEnd ({i}/{len(files) - 1}):\n{filename=}, {elapsed=:.0f}, {estimated_time=}\n.\n.\n"
+        logger.info(f".\n.\nBegin ({index}/{last}):\n{' '.join(command)}\n.\n.\n")
+        # The stack closes the output if Popen fails; the attempt owns it after.
+        with contextlib.ExitStack() as stack:
+            # Ignore non-UTF-8 bytes to prevent UnicodeDecodeError.
+            output = stack.enter_context(
+                tempfile.TemporaryFile(mode="w+", errors="ignore")
             )
-            return process.returncode
+            process = subprocess.Popen(
+                command,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                env=file_process_env(os.environ),
+            )
+            stack.pop_all()
+        return _Attempt(index, test, attempt, process, output, time.perf_counter())
 
-        # Retry loop for each file
-        attempt = 1
-        file_passed = False
-        was_retried = False
+    def finish(run: _Attempt, timed_out: bool) -> bool:
+        """Print the run's output and record its result.
 
-        while attempt <= (max_attempts if enable_retry else 1):
-            if attempt > 1:
-                logger.info(
-                    f"\n[CI Retry] Attempt {attempt}/{max_attempts} for {filename}\n"
-                )
-                was_retried = True
-
-            try:
-                ret_code = run_with_timeout(
-                    run_one_file,
-                    args=(filename,),
-                    kwargs={"capture_output": enable_retry},
-                    timeout=timeout_per_file,
-                )
-
-                if ret_code == 0:
-                    file_passed = True
-                    if was_retried:
-                        logger.info(
-                            f"\n✓ PASSED on retry (attempt {attempt}): {filename}\n"
-                        )
-                        retried_tests.append((filename, attempt, "passed"))
-                    passed_tests.append(filename)
-                    break
-                else:
-                    # Check if we should retry
-                    if enable_retry and ret_code == 1 and attempt < max_attempts:
-                        output = "".join(output_lines)
-                        is_retriable, reason = is_retriable_failure(output)
-
-                        if is_retriable:
-                            logger.info(f"\n[CI Retry] {filename} failed with {reason}")
-                            logger.info(
-                                f"[CI Retry] Waiting {retry_wait_seconds}s before retry...\n"
-                            )
-                            time.sleep(retry_wait_seconds)
-                            attempt += 1
-                            continue
-                        else:
-                            logger.info(
-                                f"\n[CI Retry] {filename} failed with {reason} - not retrying\n"
-                            )
-
-                    # No retry or not retriable
-                    logger.info(
-                        f"\n✗ FAILED: {filename} returned exit code {ret_code}\n"
-                    )
-                    if was_retried:
-                        retried_tests.append((filename, attempt, "failed"))
-                    failed_tests.append((filename, f"exit code {ret_code}"))
-                    break
-
-            except TimeoutError:
-                kill_process_tree(process.pid)
-                time.sleep(5)
-                logger.info(
-                    f"\n✗ TIMEOUT: {filename} after {timeout_per_file} seconds\n"
-                )
-                if was_retried:
-                    retried_tests.append((filename, attempt, "timeout"))
-                failed_tests.append((filename, f"timeout after {timeout_per_file}s"))
-                break
-
-        if not file_passed:
+        Returns True if the run passed or a retry of it is scheduled.
+        """
+        nonlocal success
+        filename = run.test.filename
+        elapsed = time.perf_counter() - run.started
+        run.output.seek(0)
+        output = run.output.read()
+        run.output.close()
+        logger.info(f".\n.\nOutput ({run.index}/{last}): {filename}\n{output}")
+        logger.info(
+            f".\n.\nEnd ({run.index}/{last}):\n{filename=}, {elapsed=:.0f}, "
+            f"estimated_time={run.test.est_time}\n.\n.\n"
+        )
+        if timed_out:
+            logger.info(f"\n✗ TIMEOUT: {filename} after {timeout_per_file} seconds\n")
+            if run.attempt > 1:
+                retried_tests.append((filename, run.attempt, "timeout"))
+            failed_tests.append((filename, f"timeout after {timeout_per_file}s"))
             success = False
-            if not continue_on_error:
-                break
+            return False
+        ret_code = run.process.returncode
+        if ret_code == 0:
+            if run.attempt > 1:
+                logger.info(
+                    f"\n✓ PASSED on retry (attempt {run.attempt}): {filename}\n"
+                )
+                retried_tests.append((filename, run.attempt, "passed"))
+            passed_tests.append(filename)
+            return True
+        if enable_retry and ret_code == 1 and run.attempt < attempts and not stopped:
+            is_retriable, reason = is_retriable_failure(output)
+            if is_retriable:
+                logger.info(f"\n[CI Retry] {filename} failed with {reason}")
+                logger.info(
+                    f"[CI Retry] Waiting {retry_wait_seconds}s before retry...\n"
+                )
+                pending.insert(
+                    0,
+                    (
+                        run.index,
+                        run.test,
+                        run.attempt + 1,
+                        time.perf_counter() + retry_wait_seconds,
+                    ),
+                )
+                return True
+            logger.info(
+                f"\n[CI Retry] {filename} failed with {reason} - not retrying\n"
+            )
+        logger.info(f"\n✗ FAILED: {filename} returned exit code {ret_code}\n")
+        if run.attempt > 1:
+            retried_tests.append((filename, run.attempt, "failed"))
+        failed_tests.append((filename, f"exit code {ret_code}"))
+        success = False
+        return False
+
+    try:
+        while running or pending:
+            now = time.perf_counter()
+            for run in list(running):
+                timed_out = run.process.poll() is None
+                if timed_out:
+                    if now - run.started <= timeout_per_file:
+                        continue
+                    kill_process_tree(run.process.pid)
+                    run.process.wait()
+                running.remove(run)
+                if not finish(run, timed_out) and not continue_on_error:
+                    # Let the running files finish; start no new one.
+                    stopped = True
+                    for _, test, attempt, _ in pending:
+                        if attempt > 1:
+                            failed_tests.append(
+                                (test.filename, "retry not run after another failure")
+                            )
+                    pending.clear()
+            # Start the next files in order; a retry waits out its delay.
+            while pending:
+                due = [p for p in pending if p[3] <= now]
+                if not due:
+                    break
+                index, test, attempt, _ = due[0]
+                if not _can_start(test, running, max_parallel_files):
+                    break
+                pending.remove(due[0])
+                running.append(start(index, test, attempt))
+            time.sleep(0.5)
+    finally:
+        for run in running:
+            kill_process_tree(run.process.pid)
+            run.output.close()
 
     elapsed_total = time.perf_counter() - tic
 

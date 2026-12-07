@@ -45,10 +45,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# A fresh worker process reads this host's own NUMA balancing sysctl.
+HOST_NUMA_BALANCING = launcher.numa_balancing_enabled(launcher.NUMA_BALANCING_SYSCTL)
+
+
+def _set_numa_balancing(monkeypatch, tmp_path, mode):
+    sysctl = tmp_path / "numa_balancing"
+    sysctl.write_text(f"{mode}\n")
+    monkeypatch.setattr(launcher, "NUMA_BALANCING_SYSCTL", str(sysctl))
+
+
 @pytest.fixture(autouse=True)
-def allocator_environment(monkeypatch):
+def allocator_environment(monkeypatch, tmp_path):
     for key in KEYS:
         monkeypatch.delenv(key, raising=False)
+    # In-process calls see NUMA balancing off unless a test sets a mode.
+    _set_numa_balancing(monkeypatch, tmp_path, 0)
 
 
 def _native_supports(setting):
@@ -174,6 +186,32 @@ def test_explicit_registration_choice_is_kept(
     assert os.environ["PYTORCH_ALLOC_CONF"] == f"{registration}{added}"
 
 
+@pytest.mark.parametrize("mode", [1, 2])
+def test_numa_balancing_keeps_rocm_default_allocation(
+    monkeypatch, tmp_path, native_supports_threshold, background_suffix, mode
+):
+    # NUMA balancing migrates registered (private anonymous) pinned pages, and
+    # each migration suspends the process's GPU queues, so ROCm keeps
+    # hipHostMalloc. Both balancing modes migrate pages.
+    _set_numa_balancing(monkeypatch, tmp_path, mode)
+    launcher.set_pinned_allocator_default()
+    added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
+    assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+
+
+@pytest.mark.parametrize(
+    "content, enabled", [("0\n", False), ("1\n", True), ("2\n", True)]
+)
+def test_numa_balancing_sysctl_modes(tmp_path, content, enabled):
+    sysctl = tmp_path / "numa_balancing"
+    sysctl.write_text(content)
+    assert launcher.numa_balancing_enabled(str(sysctl)) is enabled
+
+
+def test_kernel_without_numa_balancing_has_no_sysctl(tmp_path):
+    assert launcher.numa_balancing_enabled(str(tmp_path / "missing")) is False
+
+
 def test_highest_precedence_variable_gets_default(
     monkeypatch, native_supports_threshold, background_suffix, rocm_suffix
 ):
@@ -202,6 +240,7 @@ def test_probe_timeout_is_propagated(tmp_path, monkeypatch):
     blocked_python.write_text("#!/bin/sh\nexec sleep 65\n")
     blocked_python.chmod(0o755)
     monkeypatch.setattr(launcher.sys, "executable", str(blocked_python))
+    monkeypatch.setattr(launcher, "_ALLOCATOR_PROBE_TIMEOUT_S", 1)
     with pytest.raises(subprocess.TimeoutExpired):
         launcher._supports_allocator_setting(SETTING)
 
@@ -274,7 +313,9 @@ print(json.dumps({"fork": "passed", "fresh_process": "passed"}))
         env=dict(
             os.environ,
             EXPECT_PINNED_THRESHOLD=str(int(native_supports_threshold)),
-            EXPECT_HOST_REGISTER=str(int(bool(rocm_suffix))),
+            EXPECT_HOST_REGISTER=str(
+                int(bool(rocm_suffix) and not HOST_NUMA_BALANCING)
+            ),
         ),
         capture_output=True,
         text=True,

@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.gemm._flashinfer.fp8_quant import (
     flashinfer_fp8_blockscale_quantize_prepacked,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.platform import pdl_enabled
 
 ROWS = 128
 HIDDEN = 7168
@@ -217,10 +218,12 @@ def _check_epoch_boundaries(rank, device, size):
         packet = (output, state.peers, state.control, state.scratch)
         args = (rows, KDA_WIDTH, rank, state.blocks, False)
         with pytest.raises(RuntimeError, match="numel"):
-            state.module.exchange(full, *packet, state.words + 1, *args)
+            state.module.exchange(full, *packet, state.words + 1, *args, pdl_enabled())
         misaligned = full.new_empty(full.numel() + 1)[1:].view_as(full)
         with pytest.raises(RuntimeError, match="alignment"):
-            state.module.exchange(misaligned, *packet, state.words, *args)
+            state.module.exchange(
+                misaligned, *packet, state.words, *args, pdl_enabled()
+            )
         chunk = (
             output,
             state.chunk_peers,
@@ -234,11 +237,21 @@ def _check_epoch_boundaries(rank, device, size):
         )
         with pytest.raises(RuntimeError, match="numel"):
             state.chunk_module.exchange_chunk(
-                state.chunk_flag_peers, full, *chunk, state.blocks + 1, False
+                state.chunk_flag_peers,
+                full,
+                *chunk,
+                state.blocks + 1,
+                False,
+                pdl_enabled(),
             )
         with pytest.raises(RuntimeError, match="alignment"):
             state.chunk_module.exchange_chunk(
-                state.chunk_flag_peers, misaligned, *chunk, state.blocks, False
+                state.chunk_flag_peers,
+                misaligned,
+                *chunk,
+                state.blocks,
+                False,
+                pdl_enabled(),
             )
         with pytest.raises(RuntimeError, match="numel"):
             state.module.exchange(
@@ -251,6 +264,7 @@ def _check_epoch_boundaries(rank, device, size):
                 rank,
                 state.blocks,
                 False,
+                pdl_enabled(),
             )
         with pytest.raises(RuntimeError, match="numel"):
             state.chunk_module.exchange_chunk(
@@ -264,10 +278,16 @@ def _check_epoch_boundaries(rank, device, size):
                 rank,
                 state.blocks,
                 False,
+                pdl_enabled(),
             )
         with pytest.raises(RuntimeError, match="numel"):
             state.chunk_module.exchange_chunk(
-                state.chunk_flag_peers, full, *chunk, state.blocks - 1, False
+                state.chunk_flag_peers,
+                full,
+                *chunk,
+                state.blocks - 1,
+                False,
+                pdl_enabled(),
             )
 
     _check_dlpack_offset(state, full[:1], rank, size)
@@ -327,6 +347,7 @@ def _check_dlpack_offset(state, inputs, rank, size):
                     rank,
                     state.blocks,
                     False,
+                    pdl_enabled(),
                 )
             else:
                 state.module.exchange(
@@ -341,6 +362,7 @@ def _check_dlpack_offset(state, inputs, rank, size):
                     rank,
                     state.blocks,
                     False,
+                    pdl_enabled(),
                 )
 
         with pytest.raises(RuntimeError, match="alignment"):
@@ -460,8 +482,9 @@ def _check_shared_collectives(rank, device, size):
         reduction.close()
 
 
-def _worker(rank, size, rendezvous):
+def _worker(rank, size, rendezvous, enable_pdl):
     torch.cuda.set_device(rank)
+    pdl_enabled(enable_pdl)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
@@ -480,12 +503,13 @@ def _worker(rank, size, rendezvous):
 
 
 @pytest.mark.parametrize("size", [2, 4, 8], ids=["tp2", "tp4", "tp8"])
-def test_projection_tp(size, tmp_path):
+@pytest.mark.parametrize("enable_pdl", (False, True), ids=("pdl-off", "pdl-on"))
+def test_projection_tp(size, tmp_path, enable_pdl):
     if torch.cuda.device_count() < size:
         pytest.skip(f"requires {size} NVLink CUDA GPUs on one host")
     mp.spawn(
         _worker,
-        args=(size, f"file://{tmp_path / 'rendezvous'}"),
+        args=(size, f"file://{tmp_path / 'rendezvous'}", enable_pdl),
         nprocs=size,
         join=True,
     )

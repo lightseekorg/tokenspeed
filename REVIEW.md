@@ -44,6 +44,88 @@ pre-existing issues from regressions introduced by the PR.
 - Broken code/documentation references and configuration documentation that
   disagrees with the implementation.
 
+## Review documentation changes
+
+All new and updated documentation must follow the framework below. Apply the
+project's design documents and technical contracts first, then these guides.
+Make any intentional exception consistently and explain it when it affects
+readers.
+
+### Structure content around reader goals
+
+Use [Diátaxis](https://diataxis.fr/) and the
+[Mintlify documentation structure course](https://learn.mintlify.com/courses/structure-docs/overview)
+to classify each page as a tutorial, how-to guide, technical reference, or
+explanation. Keep one primary goal per page and do not force a page into a
+different type merely to follow a template.
+
+- Put tutorials and task guides in the reader's workflow, with prerequisites
+  before instructions, numbered steps for ordered actions, and observable
+  verification after examples.
+- Keep reference content easy to scan and avoid duplicating parameter tables or
+  design explanations across pages.
+- Keep design notes and historical RFCs separate from current operating
+  instructions. Preserve public paths, existing anchors, and incoming links
+  when moving or renaming content.
+- Organize navigation around user goals rather than repository structure.
+
+### Apply the technical writing style
+
+Follow the
+[Google developer documentation style guide](https://developers.google.com/style).
+Use second person and active voice where appropriate, sentence-case headings,
+conditions before instructions, descriptive link text, serial commas, and code
+font for code-related text. Introduce examples with their purpose and values to
+replace, and state the expected result when it is not obvious.
+
+Check technical claims, commands, parameters, and examples against the source,
+configuration, or existing tests. Do not invent supported models, hardware,
+flags, endpoints, performance results, or validation outcomes.
+
+### Meet accessibility requirements
+
+Follow [WCAG 2.2](https://www.w3.org/WAI/standards-guidelines/wcag/) and the
+[Google accessibility guidance](https://developers.google.com/style/accessibility).
+Check for a continuous heading hierarchy, meaningful image alt text, table
+headers, descriptive links, and cues that do not depend on color alone. For
+theme or interactive changes, also verify keyboard navigation, visible focus,
+color contrast, reduced motion, and reflow without page-level horizontal
+scrolling. Let wide tables scroll within their own containers.
+
+### Preserve the visual system
+
+Use [Primer product UI](https://primer.style/product/) as the visual reference.
+Keep the documentation restrained and GitHub-like: simple navigation, readable
+typography, subtle borders, neutral surfaces, and limited blue emphasis. Do not
+add marketing heroes, decorative gradients, heavy shadows, or page-specific
+visual treatments that diverge from the shared theme.
+
+### Validate documentation as code
+
+Follow the
+[Write the Docs Docs-as-Code guidance](https://www.writethedocs.org/guide/docs-as-code.html)
+and the [documentation verification guide](CONTRIBUTING.md#verify-documentation-changes).
+Use version control, plain-text review, and automated checks for documentation
+changes.
+
+1. Run the complete `pre-commit run --all-files` from the repository root.
+2. Build the VitePress site with the locked dependencies and confirm that it
+   reports no dead internal page links:
+
+   ```bash
+   cd docs
+   bun install --frozen-lockfile
+   bun run docs:build
+   ```
+
+3. Start `bun run docs:preview` and inspect every changed page at desktop and
+   mobile widths. Check external links and URL fragments that changed; the
+   build does not fetch external destinations or validate every fragment.
+4. Confirm that the PR describes the reader-facing change and records exact
+   commands and observable results. If a relevant check was not run, require
+   the reason and remaining validation plan rather than assuming that it
+   passed.
+
 ## Domain references
 
 Treat the design documents as the source of truth. Justify and document
@@ -64,7 +146,6 @@ deliberate deviations in the same change.
 ## Skip
 
 - Formatting-only changes and style comments already enforced by tooling.
-- Documentation-only PRs under `docs/**`.
 - Dependency version bumps with no code changes.
 
 ## Claude workflow setup and operation
