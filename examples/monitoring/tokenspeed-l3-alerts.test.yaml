@@ -74,9 +74,10 @@ tests:
       exp_annotations:
         summary: L3 get jobs older than 30s are queued on TP rank 0.
         description: 'Ages count from submission. A running job this old is native I/O that has not returned;
-          it keeps its Host references and operation credit even after its request was cancelled. Check
-          the store''s latency and transport; requests past wait_timeout_ms already recompute. A queued
-          job has not reached a worker: check queued counts, worker saturation, and the pressure gate.'
+          it keeps its operation credit, and a GET or PUT keeps its Host references, even after its
+          request was cancelled. Check the store''s latency and transport; requests past wait_timeout_ms
+          may already be recomputing. A queued job has not reached a worker: check queued counts, worker
+          saturation, and the pressure gate.'
   - eval_time: 12m
     alertname: TokenSpeedL3CompletionsUndelivered
     exp_alerts:
@@ -110,10 +111,10 @@ tests:
         tp_rank: '0'
         severity: warning
       exp_annotations:
-        summary: The L3 store has been refusing jobs on TP rank 0 for 10 minutes.
-        description: The backend failed and its recovery probes keep failing; jobs are rejected without
-          a store call and requests recompute. This recovers on its own once a probe succeeds. Check the
-          store's master and providers.
+        summary: The L3 executor has been refusing jobs on TP rank 0 for 10 minutes.
+        description: The backend is open or half-open; the executor rejects jobs without a store call
+          and requests can recompute. Recovery requires a successful probe. Check the store's master
+          and providers.
   - eval_time: 12m
     alertname: TokenSpeedL3PressureGateClosed
     exp_alerts:
@@ -184,11 +185,11 @@ tests:
         engine_role: 'null'
         severity: critical
       exp_annotations:
-        summary: L3 native I/O retirement is unproven on DP rank 0; restart required.
+        summary: L3 native I/O retirement is unproven on DP rank 0; check retained capacity.
         description: Native retirement is unproven and retained Host blocks cannot be reclaimed yet. A
           fresh generation may still accept safe operations; inspect tokenspeed:l3_io_blocked for the
-          active namespace. Plan a process restart to reclaim retained memory; use gateway readiness for
-          routing.
+          active namespace. Plan a drained process restart when retained capacity becomes insufficient;
+          use gateway readiness for routing.
   - eval_time: 12m
     alertname: TokenSpeedL3BackendUnavailable
     exp_alerts: []
@@ -336,7 +337,7 @@ tests:
         tp_rank: '0'
         severity: warning
       exp_annotations:
-        summary: The L3 store has been refusing jobs on TP rank 0 for 10 minutes.
-        description: The backend failed and its recovery probes keep failing; jobs are rejected without
-          a store call and requests recompute. This recovers on its own once a probe succeeds. Check the
-          store's master and providers.
+        summary: The L3 executor has been refusing jobs on TP rank 0 for 10 minutes.
+        description: The backend is open or half-open; the executor rejects jobs without a store call
+          and requests can recompute. Recovery requires a successful probe. Check the store's master
+          and providers.

@@ -280,6 +280,10 @@ export default defineConfig({
             link: "/operations/l3-release-validation"
           },
           {
+            text: "L3 cache tier observability",
+            link: "/operations/l3-observability"
+          },
+          {
             text: "Ascend NPU ARM operator CI",
             link: "/npu-operator-ci"
           },

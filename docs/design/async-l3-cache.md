@@ -614,11 +614,11 @@ data plane keeps the Host allocation.
 
 With Prometheus metrics enabled, L3 exports rank-local query/GET/PUT counters,
 queue/backend cumulative durations, queued/running/completed job counts,
-their payload-byte totals and each state's oldest job age. Completed jobs
+their payload-byte totals, and each state's oldest job age. Completed jobs
 remain charged until their facts are polled. Ages count from submission on
 the executor's monotonic clock, as the pressure age does, so a detached
-running job keeps aging until it retires. Separate scheduler gauges retain
-visibility of Ready holds and quarantined references after runtime
+running job keeps aging until its store call returns. Separate scheduler gauges
+retain visibility of Ready holds and quarantined references after runtime
 completion. Waiting soft timeouts and
 Ready expiration are different counters; client detachment increments neither.
 Pressure bypasses and dropped backup candidate keys have separate counters;
@@ -673,7 +673,7 @@ quarantine separately records whether the transport has proved retirement.
 The `backend_calls` event counts adapter invocations; a create-only PUT can
 finish after its existence check without calling the native PUT API.
 [L3 cache tier observability](../operations/l3-observability.md) covers
-aggregation, alerts and the difference between degraded and quarantined
+aggregation, alerts, and the difference between degraded and quarantined
 storage.
 
 ### Supported scope
