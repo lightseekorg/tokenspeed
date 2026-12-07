@@ -643,6 +643,705 @@ def gluon_attn_res_staged_fwd_gfx1250(
         )
 
 
+# The ring kernels stage H = 7168's 3584 pairs per row as TDM blocks of 2048,
+# 1024 and 512 pairs (512-pair chunks 0-3, 4-5 and 6), none of them padding.
+_SEGMENT_A = gl.constexpr(2048)
+_SEGMENT_B = gl.constexpr(1024)
+_SEGMENT_C = gl.constexpr(512)
+_TILE_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [1, 0]))
+_ROW_SHARED = gl.constexpr(gl.SwizzledSharedLayout(1, 1, 1, [0]))
+
+
+@gluon.jit
+def _ring_tiles(ROWS: gl.constexpr):
+    return (
+        gl.allocate_shared_memory(gl.int32, [ROWS, _SEGMENT_A], _TILE_SHARED),
+        gl.allocate_shared_memory(gl.int32, [ROWS, _SEGMENT_B], _TILE_SHARED),
+        gl.allocate_shared_memory(gl.int32, [ROWS, _SEGMENT_C], _TILE_SHARED),
+    )
+
+
+@gluon.jit
+def _ring_rows():
+    return (
+        gl.allocate_shared_memory(gl.int32, [_SEGMENT_A], _ROW_SHARED),
+        gl.allocate_shared_memory(gl.int32, [_SEGMENT_B], _ROW_SHARED),
+        gl.allocate_shared_memory(gl.int32, [_SEGMENT_C], _ROW_SHARED),
+    )
+
+
+@gluon.jit
+def _issue_snapshot_segment(
+    block_words,
+    tile,
+    token,
+    live,
+    START: gl.constexpr,
+    WIDTH: gl.constexpr,
+    stride_block_t: gl.constexpr,
+    stride_block_n,
+    H: gl.constexpr,
+    NUM_BLOCKS: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+):
+    """Load pairs [START, START + WIDTH) of a token's snapshot rows into
+    ``tile``; rows past NUM_BLOCKS load as zero."""
+    snapshots = cdna5.tdm.make_tensor_descriptor(
+        base=block_words + token * (stride_block_t // 2),
+        shape=(NUM_BLOCKS, H // 2),
+        strides=(stride_block_n // 2, 1),
+        block_shape=(BLOCK_ROWS, WIDTH),
+        layout=_TILE_SHARED,
+    )
+    cdna5.tdm.async_load(snapshots, [0, START], tile, pred=live)
+
+
+@gluon.jit
+def _issue_snapshot(
+    block_words,
+    tiles,
+    token,
+    live,
+    stride_block_t: gl.constexpr,
+    stride_block_n,
+    H: gl.constexpr,
+    NUM_BLOCKS: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+    SEGMENT: gl.constexpr = -1,
+):
+    """Load a token's snapshot rows into the three tile segments, or only
+    segment SEGMENT."""
+    if SEGMENT < 0 or SEGMENT == 0:
+        _issue_snapshot_segment(
+            block_words,
+            tiles[0],
+            token,
+            live,
+            0,
+            _SEGMENT_A,
+            stride_block_t,
+            stride_block_n,
+            H,
+            NUM_BLOCKS,
+            BLOCK_ROWS,
+        )
+    if SEGMENT < 0 or SEGMENT == 1:
+        _issue_snapshot_segment(
+            block_words,
+            tiles[1],
+            token,
+            live,
+            _SEGMENT_A,
+            _SEGMENT_B,
+            stride_block_t,
+            stride_block_n,
+            H,
+            NUM_BLOCKS,
+            BLOCK_ROWS,
+        )
+    if SEGMENT < 0 or SEGMENT == 2:
+        _issue_snapshot_segment(
+            block_words,
+            tiles[2],
+            token,
+            live,
+            _SEGMENT_A + _SEGMENT_B,
+            _SEGMENT_C,
+            stride_block_t,
+            stride_block_n,
+            H,
+            NUM_BLOCKS,
+            BLOCK_ROWS,
+        )
+
+
+@gluon.jit
+def _issue_row_segment(
+    words,
+    row_segment,
+    token,
+    live,
+    START: gl.constexpr,
+    WIDTH: gl.constexpr,
+    stride_t: gl.constexpr,
+    H: gl.constexpr,
+):
+    """Load pairs [START, START + WIDTH) of a token's row of ``words``."""
+    row = cdna5.tdm.make_tensor_descriptor(
+        base=words + token * (stride_t // 2),
+        shape=(H // 2,),
+        strides=(1,),
+        block_shape=(WIDTH,),
+        layout=_ROW_SHARED,
+    )
+    cdna5.tdm.async_load(row, [START], row_segment, pred=live)
+
+
+@gluon.jit
+def _issue_row(words, rows, token, live, stride_t: gl.constexpr, H: gl.constexpr):
+    """Load a token's row of ``words`` into the three row segments."""
+    _issue_row_segment(words, rows[0], token, live, 0, _SEGMENT_A, stride_t, H)
+    _issue_row_segment(words, rows[1], token, live, _SEGMENT_A, _SEGMENT_B, stride_t, H)
+    _issue_row_segment(
+        words,
+        rows[2],
+        token,
+        live,
+        _SEGMENT_A + _SEGMENT_B,
+        _SEGMENT_C,
+        stride_t,
+        H,
+    )
+
+
+@gluon.jit
+def _tile_chunk(tiles, chunk: gl.constexpr, CHUNK: gl.constexpr):
+    """A 512-pair chunk of the staged snapshot tile."""
+    if chunk < _SEGMENT_A // CHUNK:
+        return tiles[0].slice(chunk * CHUNK, CHUNK, 1)
+    elif chunk < (_SEGMENT_A + _SEGMENT_B) // CHUNK:
+        return tiles[1].slice(chunk * CHUNK - _SEGMENT_A, CHUNK, 1)
+    else:
+        return tiles[2].slice(chunk * CHUNK - _SEGMENT_A - _SEGMENT_B, CHUNK, 1)
+
+
+@gluon.jit
+def _row_chunk(rows, chunk: gl.constexpr, CHUNK: gl.constexpr):
+    """A 512-pair chunk of a staged residual row."""
+    if chunk < _SEGMENT_A // CHUNK:
+        return rows[0].slice(chunk * CHUNK, CHUNK, 0)
+    elif chunk < (_SEGMENT_A + _SEGMENT_B) // CHUNK:
+        return rows[1].slice(chunk * CHUNK - _SEGMENT_A, CHUNK, 0)
+    else:
+        return rows[2].slice(chunk * CHUNK - _SEGMENT_A - _SEGMENT_B, CHUNK, 0)
+
+
+def _ring_launch_metadata(grid, kernel, args):
+    """_launch_metadata for the persistent ring kernels, whose grid is
+    programs rather than tokens."""
+    return _launch_metadata((args["tokens"],), kernel, args)
+
+
+@gluon.jit
+def _live_count(live_rows, tokens, HAS_LIVE_ROWS: gl.constexpr):
+    if HAS_LIVE_ROWS:
+        return gl.minimum(gl.load(live_rows), tokens)
+    else:
+        return tokens
+
+
+@gluon.jit(launch_metadata=_ring_launch_metadata, do_not_specialize=("tokens",))
+def gluon_attn_res_ring_fwd_gfx1250(
+    layer_residual,
+    delta,
+    block_residual,
+    res_weight,
+    score_rms_weight,
+    output_rms_weight,
+    output,
+    live_rows,
+    tokens,
+    stride_layer_t: gl.constexpr,
+    stride_delta_t: gl.constexpr,
+    stride_block_t: gl.constexpr,
+    stride_block_n: tl.int64,
+    stride_output_t: gl.constexpr,
+    H: gl.constexpr,
+    N: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+    BLOCK_WRITE_IDX: gl.constexpr,
+    HAS_DELTA: gl.constexpr,
+    WRITE_BLOCK: gl.constexpr,
+    SCORE_EPS: gl.constexpr,
+    OUTPUT_EPS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    HOLD: gl.constexpr,
+    HAS_LIVE_ROWS: gl.constexpr = False,
+):
+    # gluon_attn_res_staged_fwd_gfx1250's mix, token for token and bit for
+    # bit, in persistent programs that load the next token's snapshots,
+    # residual and delta while they mix the current one. HOLD keeps the
+    # scored chunks in registers for the mix, so the tile reloads after
+    # scoring; otherwise the mix rereads them and each segment reloads once
+    # the mix has read it. The weights load once per program.
+    NUM_BLOCKS: gl.constexpr = N - 1
+    gl.static_assert(NUM_BLOCKS > 0, "the staged mix needs a snapshot")
+    gl.static_assert(H == 7168, "the ring stages seven 512-pair chunks")
+    CHUNK: gl.constexpr = 32 * _WORDS * NUM_WARPS
+    gl.static_assert(CHUNK == _SEGMENT_C, "a chunk per 512 pairs")
+    CHUNKS: gl.constexpr = (H // 2) // CHUNK
+    SEGMENT_END_A: gl.constexpr = _SEGMENT_A // CHUNK - 1
+    SEGMENT_END_B: gl.constexpr = (_SEGMENT_A + _SEGMENT_B) // CHUNK - 1
+    tile_layout: gl.constexpr = gl.BlockedLayout(
+        [BLOCK_ROWS, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
+    )
+    pair_layout: gl.constexpr = gl.SliceLayout(0, tile_layout)
+    row_layout: gl.constexpr = gl.SliceLayout(1, tile_layout)
+    tiles = _ring_tiles(BLOCK_ROWS)
+    prefix_rows = _ring_rows()
+    if HAS_DELTA:
+        delta_rows = _ring_rows()
+    else:
+        delta_rows = prefix_rows
+    block_words = block_residual.to(gl.pointer_type(gl.int32))
+    layer_words = layer_residual.to(gl.pointer_type(gl.int32))
+    delta_words = delta.to(gl.pointer_type(gl.int32))
+    first = gl.program_id(0)
+    programs = gl.num_programs(0)
+    live = _live_count(live_rows, tokens, HAS_LIVE_ROWS)
+    _issue_snapshot(
+        block_words,
+        tiles,
+        first,
+        first < live,
+        stride_block_t,
+        stride_block_n,
+        H,
+        NUM_BLOCKS,
+        BLOCK_ROWS,
+    )
+    _issue_row(layer_words, prefix_rows, first, first < live, stride_layer_t, H)
+    if HAS_DELTA:
+        _issue_row(delta_words, delta_rows, first, first < live, stride_delta_t, H)
+
+    chunk_pairs = gl.arange(0, CHUNK, layout=pair_layout)
+    scorer_even = ()
+    scorer_odd = ()
+    out_words = ()
+    for chunk in gl.static_range(CHUNKS):
+        pairs = chunk * CHUNK + chunk_pairs
+        res_even, res_odd = _unpack(
+            cdna5.buffer_load(res_weight.to(gl.pointer_type(gl.int32)), pairs)
+        )
+        score_even, score_odd = _unpack(
+            cdna5.buffer_load(score_rms_weight.to(gl.pointer_type(gl.int32)), pairs)
+        )
+        scorer_even += (res_even * score_even,)
+        scorer_odd += (res_odd * score_odd,)
+        out_words += (
+            cdna5.buffer_load(output_rms_weight.to(gl.pointer_type(gl.int32)), pairs),
+        )
+    rows = gl.arange(0, BLOCK_ROWS, layout=row_layout)
+
+    for token in range(first, tokens, programs):
+        if token >= live:
+            _store_padding_row(
+                layer_residual,
+                block_residual,
+                output_rms_weight,
+                output,
+                token,
+                stride_layer_t,
+                stride_block_t,
+                stride_block_n,
+                stride_output_t,
+                H,
+                BLOCK_WRITE_IDX,
+                HAS_DELTA,
+                WRITE_BLOCK,
+                NUM_WARPS,
+            )
+        else:
+            following = token + programs
+            reload = following < live
+            next_token = gl.minimum(following, live - 1)
+            cdna5.tdm.async_wait(0)
+            gl.barrier()
+            prefix_even = ()
+            prefix_odd = ()
+            prefix_square = gl.zeros([CHUNK], gl.float32, pair_layout)
+            prefix_dot = gl.zeros([CHUNK], gl.float32, pair_layout)
+            square = gl.zeros([BLOCK_ROWS, CHUNK], gl.float32, tile_layout)
+            dot = gl.zeros([BLOCK_ROWS, CHUNK], gl.float32, tile_layout)
+            held = ()
+            for chunk in gl.static_range(CHUNKS):
+                pairs = chunk * CHUNK + chunk_pairs
+                mask = pairs < H // 2
+                even, odd = _unpack(
+                    _row_chunk(prefix_rows, chunk, CHUNK).load(pair_layout)
+                )
+                if HAS_DELTA:
+                    delta_even, delta_odd = _unpack(
+                        _row_chunk(delta_rows, chunk, CHUNK).load(pair_layout)
+                    )
+                    even = (even + delta_even).to(gl.bfloat16).to(gl.float32)
+                    odd = (odd + delta_odd).to(gl.bfloat16).to(gl.float32)
+                    _store_pairs(
+                        layer_residual,
+                        token * (stride_layer_t // 2) + pairs,
+                        mask,
+                        even,
+                        odd,
+                    )
+                if WRITE_BLOCK:
+                    _store_pairs(
+                        block_residual + BLOCK_WRITE_IDX * stride_block_n.to(gl.int64),
+                        token * (stride_block_t // 2) + pairs,
+                        mask,
+                        even,
+                        odd,
+                    )
+                prefix_square += even * even + odd * odd
+                prefix_dot += even * scorer_even[chunk] + odd * scorer_odd[chunk]
+                prefix_even += (even,)
+                prefix_odd += (odd,)
+                words = _tile_chunk(tiles, chunk, CHUNK).load(tile_layout)
+                if HOLD:
+                    held += (words,)
+                even, odd = _unpack(words)
+                square += even * even + odd * odd
+                dot += even * gl.expand_dims(
+                    scorer_even[chunk], 0
+                ) + odd * gl.expand_dims(scorer_odd[chunk], 0)
+            # The residual rows are read; with HOLD so is the tile.
+            gl.barrier()
+            if HOLD:
+                _issue_snapshot(
+                    block_words,
+                    tiles,
+                    next_token,
+                    reload,
+                    stride_block_t,
+                    stride_block_n,
+                    H,
+                    NUM_BLOCKS,
+                    BLOCK_ROWS,
+                )
+            _issue_row(layer_words, prefix_rows, next_token, reload, stride_layer_t, H)
+            if HAS_DELTA:
+                _issue_row(
+                    delta_words, delta_rows, next_token, reload, stride_delta_t, H
+                )
+            prefix_square_sum, prefix_dot_sum = gl.reduce(
+                (prefix_square, prefix_dot), 0, _add_pair
+            )
+            prefix_score = prefix_dot_sum * gl.rsqrt(
+                prefix_square_sum * (1.0 / H) + SCORE_EPS
+            )
+            square_sums, dots = gl.reduce((square, dot), 1, _add_pair)
+            scores = dots * gl.rsqrt(square_sums * (1.0 / H) + SCORE_EPS)
+            scores = gl.where(rows < NUM_BLOCKS, scores, -float("inf"))
+            max_score = gl.maximum(gl.max(scores, axis=0), prefix_score)
+            prefix_weight = gl.exp(prefix_score - max_score)
+            weights = gl.exp(scores - max_score)
+            # Normalize the few weights rather than every mixed element.
+            inverse_denominator = 1.0 / (gl.sum(weights, axis=0) + prefix_weight)
+            weights = gl.expand_dims(weights * inverse_denominator, 1)
+            prefix_weight *= inverse_denominator
+
+            mixed_square = gl.zeros([CHUNK], gl.float32, pair_layout)
+            mixed_even = ()
+            mixed_odd = ()
+            for chunk in gl.static_range(CHUNKS):
+                if HOLD:
+                    even, odd = _unpack(held[chunk])
+                else:
+                    even, odd = _unpack(
+                        _tile_chunk(tiles, chunk, CHUNK).load(tile_layout)
+                    )
+                # Preserve the AttnRes BF16 boundary before output RMSNorm.
+                mix_even = (
+                    (
+                        gl.sum(weights * even, axis=0)
+                        + prefix_weight * prefix_even[chunk]
+                    )
+                    .to(gl.bfloat16)
+                    .to(gl.float32)
+                )
+                mix_odd = (
+                    (gl.sum(weights * odd, axis=0) + prefix_weight * prefix_odd[chunk])
+                    .to(gl.bfloat16)
+                    .to(gl.float32)
+                )
+                mixed_square += mix_even * mix_even + mix_odd * mix_odd
+                mixed_even += (mix_even,)
+                mixed_odd += (mix_odd,)
+                if not HOLD and (
+                    chunk == SEGMENT_END_A
+                    or chunk == SEGMENT_END_B
+                    or chunk == CHUNKS - 1
+                ):
+                    gl.barrier()
+                    _issue_snapshot(
+                        block_words,
+                        tiles,
+                        next_token,
+                        reload,
+                        stride_block_t,
+                        stride_block_n,
+                        H,
+                        NUM_BLOCKS,
+                        BLOCK_ROWS,
+                        (chunk > SEGMENT_END_A) + (chunk > SEGMENT_END_B),
+                    )
+            inverse_rms = gl.rsqrt(
+                gl.sum(mixed_square, axis=0) * (1.0 / H) + OUTPUT_EPS
+            )
+            for chunk in gl.static_range(CHUNKS):
+                pairs = chunk * CHUNK + chunk_pairs
+                out_even, out_odd = _unpack(out_words[chunk])
+                _store_pairs(
+                    output,
+                    token * (stride_output_t // 2) + pairs,
+                    pairs < H // 2,
+                    mixed_even[chunk] * inverse_rms * out_even,
+                    mixed_odd[chunk] * inverse_rms * out_odd,
+                )
+    cdna5.tdm.async_wait(0)
+
+
+@gluon.jit(launch_metadata=_ring_launch_metadata, do_not_specialize=("tokens",))
+def gluon_attn_res_ring_register_fwd_gfx1250(
+    layer_residual,
+    delta,
+    block_residual,
+    res_weight,
+    score_rms_weight,
+    output_rms_weight,
+    output,
+    live_rows,
+    tokens,
+    stride_layer_t: gl.constexpr,
+    stride_delta_t: gl.constexpr,
+    stride_block_t: gl.constexpr,
+    stride_block_n: tl.int64,
+    stride_output_t: gl.constexpr,
+    H: gl.constexpr,
+    N: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+    BLOCK_WRITE_IDX: gl.constexpr,
+    HAS_DELTA: gl.constexpr,
+    WRITE_BLOCK: gl.constexpr,
+    SCORE_EPS: gl.constexpr,
+    OUTPUT_EPS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    HAS_LIVE_ROWS: gl.constexpr = False,
+):
+    # gluon_attn_res_fwd_gfx1250's mix on its register tile, token for token
+    # and bit for bit, in persistent programs: each token's snapshots,
+    # residual and delta stage in LDS by TDM, and once they are in registers
+    # the next token's load into the same LDS while the current one mixes.
+    tile_layout: gl.constexpr = gl.BlockedLayout(
+        [BLOCK_ROWS, _WORDS], [1, 32], [1, NUM_WARPS], [1, 0]
+    )
+    pair_layout: gl.constexpr = gl.SliceLayout(0, tile_layout)
+    row_layout: gl.constexpr = gl.SliceLayout(1, tile_layout)
+    pairs = gl.arange(0, _BLOCK_P, layout=pair_layout)
+    pair_mask = pairs < H // 2
+    NUM_BLOCKS: gl.constexpr = N - 1
+    gl.static_assert(NUM_BLOCKS > 0, "the ring mixes snapshots")
+    PREFIX_IN_TILE: gl.constexpr = NUM_BLOCKS < BLOCK_ROWS
+    tiles = gl.allocate_shared_memory(gl.int32, [BLOCK_ROWS, _BLOCK_P], _TILE_SHARED)
+    prefix_rows = gl.allocate_shared_memory(gl.int32, [_BLOCK_P], _ROW_SHARED)
+    if HAS_DELTA:
+        delta_rows = gl.allocate_shared_memory(gl.int32, [_BLOCK_P], _ROW_SHARED)
+    else:
+        delta_rows = prefix_rows
+    block_words = block_residual.to(gl.pointer_type(gl.int32))
+    layer_words = layer_residual.to(gl.pointer_type(gl.int32))
+    delta_words = delta.to(gl.pointer_type(gl.int32))
+    first = gl.program_id(0)
+    programs = gl.num_programs(0)
+    live = _live_count(live_rows, tokens, HAS_LIVE_ROWS)
+    _issue_register_token(
+        block_words,
+        layer_words,
+        delta_words,
+        tiles,
+        prefix_rows,
+        delta_rows,
+        first,
+        first < live,
+        stride_layer_t,
+        stride_delta_t,
+        stride_block_t,
+        stride_block_n,
+        H,
+        NUM_BLOCKS,
+        BLOCK_ROWS,
+        HAS_DELTA,
+    )
+    res_even, res_odd = _load_pairs(res_weight, pairs, pair_mask)
+    score_even, score_odd = _load_pairs(score_rms_weight, pairs, pair_mask)
+    weight_even = res_even * score_even
+    weight_odd = res_odd * score_odd
+    out_even, out_odd = _load_pairs(output_rms_weight, pairs, pair_mask)
+    rows = gl.arange(0, BLOCK_ROWS, layout=row_layout)
+
+    for token in range(first, tokens, programs):
+        if token >= live:
+            _store_padding_row(
+                layer_residual,
+                block_residual,
+                output_rms_weight,
+                output,
+                token,
+                stride_layer_t,
+                stride_block_t,
+                stride_block_n,
+                stride_output_t,
+                H,
+                BLOCK_WRITE_IDX,
+                HAS_DELTA,
+                WRITE_BLOCK,
+                NUM_WARPS,
+            )
+        else:
+            following = token + programs
+            cdna5.tdm.async_wait(0)
+            gl.barrier()
+            words = tiles.load(tile_layout)
+            prefix_words = prefix_rows.load(pair_layout)
+            if HAS_DELTA:
+                delta_words_t = delta_rows.load(pair_layout)
+            gl.barrier()
+            _issue_register_token(
+                block_words,
+                layer_words,
+                delta_words,
+                tiles,
+                prefix_rows,
+                delta_rows,
+                gl.minimum(following, live - 1),
+                following < live,
+                stride_layer_t,
+                stride_delta_t,
+                stride_block_t,
+                stride_block_n,
+                H,
+                NUM_BLOCKS,
+                BLOCK_ROWS,
+                HAS_DELTA,
+            )
+
+            prefix_even, prefix_odd = _unpack(prefix_words)
+            if HAS_DELTA:
+                delta_even, delta_odd = _unpack(delta_words_t)
+                prefix_even = (prefix_even + delta_even).to(gl.bfloat16).to(gl.float32)
+                prefix_odd = (prefix_odd + delta_odd).to(gl.bfloat16).to(gl.float32)
+                _store_pairs(
+                    layer_residual,
+                    token * (stride_layer_t // 2) + pairs,
+                    pair_mask,
+                    prefix_even,
+                    prefix_odd,
+                )
+            if WRITE_BLOCK:
+                _store_pairs(
+                    block_residual + BLOCK_WRITE_IDX * stride_block_n.to(gl.int64),
+                    token * (stride_block_t // 2) + pairs,
+                    pair_mask,
+                    prefix_even,
+                    prefix_odd,
+                )
+            even, odd = _unpack(words)
+            if PREFIX_IN_TILE:
+                is_prefix = gl.expand_dims(rows == NUM_BLOCKS, 1)
+                even = gl.where(is_prefix, gl.expand_dims(prefix_even, 0), even)
+                odd = gl.where(is_prefix, gl.expand_dims(prefix_odd, 0), odd)
+            scorer_even = gl.expand_dims(weight_even, 0)
+            scorer_odd = gl.expand_dims(weight_odd, 0)
+            square_sums, dots = gl.reduce(
+                (even * even + odd * odd, even * scorer_even + odd * scorer_odd),
+                1,
+                _add_pair,
+            )
+            scores = dots * gl.rsqrt(square_sums * (1.0 / H) + SCORE_EPS)
+            scores = gl.where(rows < NUM_BLOCKS + PREFIX_IN_TILE, scores, -float("inf"))
+            max_score = gl.max(scores, axis=0)
+            if not PREFIX_IN_TILE:
+                prefix_square_sum, prefix_dot = gl.reduce(
+                    (
+                        prefix_even * prefix_even + prefix_odd * prefix_odd,
+                        prefix_even * weight_even + prefix_odd * weight_odd,
+                    ),
+                    0,
+                    _add_pair,
+                )
+                prefix_score = prefix_dot * gl.rsqrt(
+                    prefix_square_sum * (1.0 / H) + SCORE_EPS
+                )
+                max_score = gl.maximum(max_score, prefix_score)
+                prefix_weight = gl.exp(prefix_score - max_score)
+            weights = gl.exp(scores - max_score)
+            # Normalize the few weights rather than every mixed element.
+            denominator = gl.sum(weights, axis=0)
+            if not PREFIX_IN_TILE:
+                denominator += prefix_weight
+            inverse_denominator = 1.0 / denominator
+            weights = gl.expand_dims(weights * inverse_denominator, 1)
+            mixed_even = gl.sum(weights * even, axis=0)
+            mixed_odd = gl.sum(weights * odd, axis=0)
+            if not PREFIX_IN_TILE:
+                prefix_weight *= inverse_denominator
+                mixed_even += prefix_weight * prefix_even
+                mixed_odd += prefix_weight * prefix_odd
+            # Preserve the AttnRes BF16 boundary before output RMSNorm.
+            mixed_even = mixed_even.to(gl.bfloat16).to(gl.float32)
+            mixed_odd = mixed_odd.to(gl.bfloat16).to(gl.float32)
+            inverse_rms = gl.rsqrt(
+                gl.sum(mixed_even * mixed_even + mixed_odd * mixed_odd, axis=0)
+                * (1.0 / H)
+                + OUTPUT_EPS
+            )
+            _store_pairs(
+                output,
+                token * (stride_output_t // 2) + pairs,
+                pair_mask,
+                mixed_even * inverse_rms * out_even,
+                mixed_odd * inverse_rms * out_odd,
+            )
+    cdna5.tdm.async_wait(0)
+
+
+@gluon.jit
+def _issue_register_token(
+    block_words,
+    layer_words,
+    delta_words,
+    tiles,
+    prefix_rows,
+    delta_rows,
+    token,
+    live,
+    stride_layer_t: gl.constexpr,
+    stride_delta_t: gl.constexpr,
+    stride_block_t: gl.constexpr,
+    stride_block_n,
+    H: gl.constexpr,
+    NUM_BLOCKS: gl.constexpr,
+    BLOCK_ROWS: gl.constexpr,
+    HAS_DELTA: gl.constexpr,
+):
+    """Load a token's register tile, residual and delta into LDS; rows past
+    NUM_BLOCKS and pairs past H / 2 load as zero."""
+    snapshots = cdna5.tdm.make_tensor_descriptor(
+        base=block_words + token * (stride_block_t // 2),
+        shape=(NUM_BLOCKS, H // 2),
+        strides=(stride_block_n // 2, 1),
+        block_shape=(BLOCK_ROWS, _BLOCK_P),
+        layout=_TILE_SHARED,
+    )
+    cdna5.tdm.async_load(snapshots, [0, 0], tiles, pred=live)
+    prefix = cdna5.tdm.make_tensor_descriptor(
+        base=layer_words + token * (stride_layer_t // 2),
+        shape=(H // 2,),
+        strides=(1,),
+        block_shape=(_BLOCK_P,),
+        layout=_ROW_SHARED,
+    )
+    cdna5.tdm.async_load(prefix, [0], prefix_rows, pred=live)
+    if HAS_DELTA:
+        update = cdna5.tdm.make_tensor_descriptor(
+            base=delta_words + token * (stride_delta_t // 2),
+            shape=(H // 2,),
+            strides=(1,),
+            block_shape=(_BLOCK_P,),
+            layout=_ROW_SHARED,
+        )
+        cdna5.tdm.async_load(update, [0], delta_rows, pred=live)
+
+
 def attn_res_rmsnorm_gfx1250(
     *,
     layer_residual: torch.Tensor,
@@ -721,6 +1420,40 @@ def attn_res_rmsnorm_gfx1250(
         raise ValueError("gfx1250 AttnRes live_rows must be one int32 on the device")
 
     output = torch.empty_like(layer_residual)
+    ring = _ring_plan(
+        tokens, hidden, num_valid_blocks, delta is not None, block_write_idx
+    )
+    if ring is not None:
+        kernel, programs_per_cu, hold = ring
+        kernel[(min(tokens, programs_per_cu * _NUM_CUS),)](
+            layer_residual,
+            delta_tensor,
+            block_residual,
+            res_weight,
+            score_rms_weight,
+            output_rms_weight,
+            output,
+            layer_residual if live_rows is None else live_rows,
+            tokens,
+            stride_layer_t=layer_residual.stride(0),
+            stride_delta_t=delta_tensor.stride(0),
+            stride_block_t=block_residual.stride(0),
+            stride_block_n=block_residual.stride(1),
+            stride_output_t=output.stride(0),
+            H=hidden,
+            N=num_valid_blocks + 1,
+            BLOCK_ROWS=triton.next_power_of_2(num_valid_blocks),
+            BLOCK_WRITE_IDX=max(block_write_idx, 0),
+            HAS_DELTA=delta is not None,
+            WRITE_BLOCK=block_write_idx >= 0,
+            SCORE_EPS=score_eps,
+            OUTPUT_EPS=output_eps,
+            NUM_WARPS=_STAGED_NUM_WARPS,
+            HAS_LIVE_ROWS=live_rows is not None,
+            num_warps=_STAGED_NUM_WARPS,
+            **({} if hold is None else {"HOLD": hold}),
+        )
+        return output
     if _use_staged_tile(tokens, num_valid_blocks):
         kernel = gluon_attn_res_staged_fwd_gfx1250
         num_warps = _STAGED_NUM_WARPS
@@ -1656,6 +2389,46 @@ def _use_staged_tile(tokens: int, num_valid_blocks: int) -> bool:
     without delta. Through a token per CU the register tile is as fast.
     """
     return tokens > _NUM_CUS and 4 <= num_valid_blocks <= 8
+
+
+_RING_MIN_TOKENS = 512
+
+
+def _ring_plan(
+    tokens: int,
+    hidden: int,
+    num_valid_blocks: int,
+    has_delta: bool,
+    block_write_idx: int,
+):
+    """The persistent ring launch for a mix, as ``(kernel, programs per CU,
+    HOLD)`` (HOLD None for the register ring), or None to run one workgroup
+    per token.
+
+    A ring program loads its next token while it mixes the current one, and
+    mixes as the per-token kernel does, bit for bit. On MI455X it is faster
+    from 1024 to 8192 tokens with two snapshots, one or two with delta, and
+    four to eight without delta or four with it, by 4-21% per mix: a K3.1
+    forward's 187 mixes take 2.22/5.65/14.45 ms at 1024/3072/8192 tokens on
+    the per-token kernels and 2.10/5.31/13.55 ms so. The other mixes keep the
+    per-token kernels, which the ring matches or trails.
+    """
+    if tokens < _RING_MIN_TOKENS or hidden != 7168 or block_write_idx >= 0:
+        return None
+    if has_delta:
+        if num_valid_blocks in (1, 2):
+            return gluon_attn_res_ring_register_fwd_gfx1250, 2, None
+        if num_valid_blocks == 4:
+            return gluon_attn_res_ring_fwd_gfx1250, 3, False
+        return None
+    if num_valid_blocks == 2:
+        return gluon_attn_res_ring_register_fwd_gfx1250, 2, None
+    if num_valid_blocks == 4:
+        # Four rows' chunks fit in registers for the mix.
+        return gluon_attn_res_ring_fwd_gfx1250, 2, True
+    if 5 <= num_valid_blocks <= 8:
+        return gluon_attn_res_ring_fwd_gfx1250, 2, False
+    return None
 
 
 def _live_floor(tokens: int) -> int:
