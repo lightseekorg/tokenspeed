@@ -5,7 +5,8 @@ launch. The design and its invariants are in
 [`docs/design/monokernel.md`](../../../../../../../docs/design/monokernel.md).
 The gfx950 building blocks, and the rules for writing a stage, are in
 [`tokenspeed_kernel_amd/ops/gfx950/monokernel/README.md`](../../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/monokernel/README.md).
-This directory holds the Qwen4-Exp ops. Each model has its own
+This directory holds the Qwen4-Exp ops (the Qwen3.8-Flash-Next and
+Qwen4-35B-A3B checkpoints). Each model has its own
 `tokenspeed_kernel/ops/model/<model>/monokernel/`. This file gives the ops,
 how a model's runtime seam calls them, and the steps to add a model.
 
@@ -16,9 +17,14 @@ through `select_kernel("monokernel", ...)` with the trait `rows`:
 
 - `prepare_<model>_<layer>(max_rows=, tensors=, dense_tiled=)` packs one
   layer once, after the weights load, into a `FusedDecodeLayer`. It returns
-  `None` when no kernel serves the layer on this platform. The runtime seam
-  then names the layer in its startup error: the switch never serves a layer
-  without its kernel.
+  `None` when no kernel serves the layer on this platform, or when the
+  layer's dimensions break a precondition of the kernel's stages. The
+  runtime seam then names the layer in its startup error: the switch never
+  serves a layer without its kernel. The kernel takes the layer's
+  dimensions from the tensors' shapes, and the ones the shapes do not give
+  from `tensors` too (Qwen4-Exp: the router's `top_k`, the QSA indexer's
+  `index_compress` and `index_topk_blocks`); a model's dimensions are
+  compile-time values of its plans, fixed once the server starts.
 - `<model>_<layer>_decode(layer, h, h_out, *, chain=, ...)` runs one step.
 
 The caller owns two values that every layer of a step shares:
@@ -38,7 +44,7 @@ number of tokens per request (`k + 1` for `k` draft tokens), and the state
 operands are the verify buffers that TokenSpeed's backends already own.
 
 A model can also have small portable kernels around its layer monokernels
-(`triton.py`). `qwen4_exp_mtp_fuse_inputs` runs the Qwen3.8-Flash-Next MTP draft
+(`triton.py`). `qwen4_exp_mtp_fuse_inputs` runs the Qwen4-Exp MTP draft
 input (two Gemma RMSNorms, two BF16 linears and the stream add) for a decode
 step's rows in one launch instead of six: the same math as the MTP head's
 `_fuse_inputs`.
@@ -109,7 +115,8 @@ A model calls the ops from its runtime seam,
 
 | What | How |
 |---|---|
-| The plan | Construct the layer's plans for every row count and chain length. The plan checks the deadlock rule when you construct it. |
+| The plan | Construct the layer's plans for every row count and chain length, and for each geometry the kernel serves. The plan checks the deadlock rule when you construct it. |
+| Geometries | Every stage and layer test at each served checkpoint's dimensions, and `prepare_*` returning `None` for dimensions that break a stage's precondition. |
 | One stage | Run a slice of the real plan (the vendor README says how). Compare with a torch reference of the regular path's math, with tight tolerances. Do not write separate test plans, because they drift from the real ones. |
 | One layer | The launcher against the regular path's ops, with looser tolerances. |
 | Rows | A launch of `R` rows equals `R` launches of one row, bit for bit. |
