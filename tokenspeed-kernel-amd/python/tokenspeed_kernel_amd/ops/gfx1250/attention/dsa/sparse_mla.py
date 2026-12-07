@@ -984,6 +984,40 @@ def _compact_topk_tile(
     offsets, values, valid = _load_topk_tile(
         candidate_logits, tile_start, candidate_len, value_layout, BLOCK_N, IS_TAIL
     )
+    return _compact_tile_values(
+        offsets,
+        values,
+        valid,
+        candidate_start,
+        threshold,
+        written_winners,
+        written_candidates,
+        candidate_keys,
+        candidate_offsets,
+        out,
+        row,
+        out_stride,
+        BLOCK_N,
+    )
+
+
+@gluon.jit
+def _compact_tile_values(
+    offsets,
+    values,
+    valid,
+    candidate_start,
+    threshold,
+    written_winners,
+    written_candidates,
+    candidate_keys,
+    candidate_offsets,
+    out,
+    row,
+    out_stride: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+):
+    """:func:`_compact_topk_tile` on a loaded tile."""
     keys = _fp32_to_topk_key(values)
     high = keys >> (32 - _RADIX0_BITS)
     winner = valid & (high < threshold)
@@ -1030,37 +1064,101 @@ def _finish_from_candidates(
     group_layout: gl.constexpr,
     BLOCK_N: gl.constexpr,
     COMPACT_CAP: gl.constexpr,
+    TILES_AHEAD: gl.constexpr = False,
 ):
     """Finish a row whose first-pass bucket holds at most COMPACT_CAP keys.
 
     One more sweep writes the keys above that bucket and compacts the bucket
     into LDS, so the last two radix passes and the emit never reread the row.
     The candidates live in histogram slots past the first-pass bucket counts,
-    which only the replicated first pass uses.
+    which only the replicated first pass uses. TILES_AHEAD loads each full
+    tile of the sweep before the tile ahead of it is compacted, as
+    :func:`_bounded_first_pass` does; only the tiles' values stay live across
+    a step, which keeps the one-program plan within two programs per CU.
     """
     candidate_keys = shared_histogram.slice(_MAX_BUCKETS, COMPACT_CAP)
     candidate_offsets = shared_histogram.slice(_MAX_BUCKETS + COMPACT_CAP, COMPACT_CAP)
     written_winners = gl.full([], 0, gl.int32)
     written_candidates = gl.full([], 0, gl.int32)
     full_end = candidate_len & -BLOCK_N
-    for tile_start in range(0, full_end, BLOCK_N):
-        written_winners, written_candidates = _compact_topk_tile(
-            candidate_logits,
-            tile_start,
-            candidate_len,
-            candidate_start,
-            prefix,
-            written_winners,
-            written_candidates,
-            candidate_keys,
-            candidate_offsets,
-            out,
-            row,
-            out_stride,
-            value_layout,
-            BLOCK_N,
-            False,
-        )
+    if TILES_AHEAD:
+        num_tiles = full_end // BLOCK_N
+        last_start = gl.maximum(num_tiles - 1, 0) * BLOCK_N
+        full = gl.full([BLOCK_N], True, gl.int1, layout=value_layout)
+        tile_offsets = gl.arange(0, BLOCK_N, layout=value_layout)
+        if num_tiles > 0:
+            _, values_a, _ = _load_topk_tile(
+                candidate_logits, 0, candidate_len, value_layout, BLOCK_N, False
+            )
+            for tile in range(0, num_tiles, 2):
+                _, values_b, _ = _load_topk_tile(
+                    candidate_logits,
+                    gl.minimum((tile + 1) * BLOCK_N, last_start),
+                    candidate_len,
+                    value_layout,
+                    BLOCK_N,
+                    False,
+                )
+                gl.amd.hint.sched_barrier()
+                written_winners, written_candidates = _compact_tile_values(
+                    tile * BLOCK_N + tile_offsets,
+                    values_a,
+                    full,
+                    candidate_start,
+                    prefix,
+                    written_winners,
+                    written_candidates,
+                    candidate_keys,
+                    candidate_offsets,
+                    out,
+                    row,
+                    out_stride,
+                    BLOCK_N,
+                )
+                _, values_a, _ = _load_topk_tile(
+                    candidate_logits,
+                    gl.minimum((tile + 2) * BLOCK_N, last_start),
+                    candidate_len,
+                    value_layout,
+                    BLOCK_N,
+                    False,
+                )
+                gl.amd.hint.sched_barrier()
+                if tile + 1 < num_tiles:
+                    written_winners, written_candidates = _compact_tile_values(
+                        (tile + 1) * BLOCK_N + tile_offsets,
+                        values_b,
+                        full,
+                        candidate_start,
+                        prefix,
+                        written_winners,
+                        written_candidates,
+                        candidate_keys,
+                        candidate_offsets,
+                        out,
+                        row,
+                        out_stride,
+                        BLOCK_N,
+                    )
+    else:
+        for tile_start in range(0, full_end, BLOCK_N):
+            written_winners, written_candidates = _compact_topk_tile(
+                candidate_logits,
+                tile_start,
+                candidate_len,
+                candidate_start,
+                prefix,
+                written_winners,
+                written_candidates,
+                candidate_keys,
+                candidate_offsets,
+                out,
+                row,
+                out_stride,
+                value_layout,
+                BLOCK_N,
+                False,
+            )
     if full_end < candidate_len:
         _compact_topk_tile(
             candidate_logits,
@@ -1409,6 +1507,7 @@ def _dsa_wave32_radix_topk_kernel(
                     group_layout,
                     BLOCK_N,
                     COMPACT_CAP,
+                    TILES_AHEAD=True,
                 )
                 return
         if pass_index == 1:
