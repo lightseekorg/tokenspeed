@@ -1127,11 +1127,16 @@ def nvidia_rsag_multimem_reduce_scatter(
     local_token_offset: int,
     num_blocks: int | None,
 ) -> None:
+    num_elts = local_num_tokens * state.hidden_dim
     if local_num_tokens > 0:
         assert (
-            output.is_contiguous() and output.data_ptr() % 16 == 0
-        ), f"output must be contiguous and 16B-aligned, got ptr={output.data_ptr()}"
-    num_elts = local_num_tokens * state.hidden_dim
+            output.is_contiguous()
+            and output.data_ptr() % 16 == 0
+            and output.numel() >= num_elts
+        ), (
+            f"output must be contiguous, 16B-aligned, and hold at least "
+            f"{num_elts} elements, got ptr={output.data_ptr()}, numel={output.numel()}"
+        )
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
         num_elts, num_blocks=num_blocks
     )
@@ -1158,11 +1163,16 @@ def nvidia_rsag_multimem_all_gather(
     local_num_tokens: int,
     local_token_offset: int,
 ) -> None:
+    num_elts = local_num_tokens * state.hidden_dim
     if local_num_tokens > 0:
         assert (
-            input_tensor.is_contiguous() and input_tensor.data_ptr() % 16 == 0
-        ), f"input_tensor must be contiguous and 16B-aligned, got ptr={input_tensor.data_ptr()}"
-    num_elts = local_num_tokens * state.hidden_dim
+            input_tensor.is_contiguous()
+            and input_tensor.data_ptr() % 16 == 0
+            and input_tensor.numel() >= num_elts
+        ), (
+            f"input_tensor must be contiguous, 16B-aligned, and hold at least "
+            f"{num_elts} elements, got ptr={input_tensor.data_ptr()}, numel={input_tensor.numel()}"
+        )
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
         num_elts
     )
