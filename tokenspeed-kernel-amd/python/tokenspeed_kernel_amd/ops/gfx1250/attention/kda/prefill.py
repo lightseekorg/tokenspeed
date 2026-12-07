@@ -512,18 +512,20 @@ def _walk_issue(
     token0,
     value0,
     WRITE_OUTPUT: gl.constexpr,
+    pred=1,
 ):
     """Start one chunk's TDM copies into ring ``slot``.
 
     The descriptors end at the sequence (and U's at V), and TDM zero-fills
     past them, so the walk needs no row masks and transfer rows read no U.
+    A predicated-off chunk issues no copy but still counts for the waits.
     """
-    cdna5.tdm.async_load(w_desc, [token0, 0], w_ring.index(slot))
-    cdna5.tdm.async_load(kg_desc, [token0, 0], kg_ring.index(slot))
+    cdna5.tdm.async_load(w_desc, [token0, 0], w_ring.index(slot), pred=pred)
+    cdna5.tdm.async_load(kg_desc, [token0, 0], kg_ring.index(slot), pred=pred)
     if WRITE_OUTPUT:
-        cdna5.tdm.async_load(q_desc, [token0, 0], q_ring.index(slot))
-        cdna5.tdm.async_load(a_desc, [token0, 0], a_ring.index(slot))
-    cdna5.tdm.async_load(u_desc, [token0, value0], u_ring.index(slot))
+        cdna5.tdm.async_load(q_desc, [token0, 0], q_ring.index(slot), pred=pred)
+        cdna5.tdm.async_load(a_desc, [token0, 0], a_ring.index(slot), pred=pred)
+    cdna5.tdm.async_load(u_desc, [token0, value0], u_ring.index(slot), pred=pred)
 
 
 @gluon.jit
@@ -550,6 +552,7 @@ def _walk_chunks(
     BV: gl.constexpr,
     NW: gl.constexpr,
     WRITE_OUTPUT: gl.constexpr,
+    RING: gl.constexpr,
 ):
     """Carry ``BV`` state rows from ``value0`` across chunks [chunk_lo, chunk_hi).
 
@@ -561,7 +564,8 @@ def _walk_chunks(
 
     Each warp owns 16 whole state rows, so S and v stay in registers, where
     they are register-trivial conversions of the WMMA result. W, Kg, U, Qg
-    and Aqk arrive by TDM through a two-slot LDS ring.
+    and Aqk arrive by TDM through a ``RING``-slot LDS ring, ``RING - 1``
+    chunks ahead of the one being walked.
     """
     state_layout: gl.constexpr = _wmma_layout(NW, 0, 2)
     a_op: gl.constexpr = gl.DotOperandLayout(0, state_layout, k_width=8)
@@ -584,9 +588,9 @@ def _walk_chunks(
     u_desc = cdna5.tdm.make_tensor_descriptor(
         u + value_base, (length, V), (H * V, 1), (BT, BV), u_layout
     )
-    w_ring = gl.allocate_shared_memory(gl.bfloat16, [2, BT, K], key_layout)
-    kg_ring = gl.allocate_shared_memory(gl.bfloat16, [2, BT, K], key_layout)
-    u_ring = gl.allocate_shared_memory(gl.bfloat16, [2, BT, BV], u_layout)
+    w_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, K], key_layout)
+    kg_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, K], key_layout)
+    u_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, BV], u_layout)
     if WRITE_OUTPUT:
         a_layout: gl.constexpr = _walk_ring_layout(BT, BT)
         q_desc = cdna5.tdm.make_tensor_descriptor(
@@ -595,8 +599,8 @@ def _walk_chunks(
         a_desc = cdna5.tdm.make_tensor_descriptor(
             aqk + (begin * H + head) * BT, (length, BT), (H * BT, 1), (BT, BT), a_layout
         )
-        q_ring = gl.allocate_shared_memory(gl.bfloat16, [2, BT, K], key_layout)
-        a_ring = gl.allocate_shared_memory(gl.bfloat16, [2, BT, BT], a_layout)
+        q_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, K], key_layout)
+        a_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, BT], a_layout)
     else:
         q_desc = w_desc
         a_desc = w_desc
@@ -608,7 +612,8 @@ def _walk_chunks(
     out_cols = gl.arange(0, BV, layout=gl.SliceLayout(0, out_layout))
     decay_base = _decay_row(begin, sequence, head, H, K, BT)
 
-    if chunk_lo < chunk_hi:
+    LOADS: gl.constexpr = 3 + 2 * WRITE_OUTPUT
+    for lead in gl.static_range(RING - 1):
         _walk_issue(
             w_desc,
             u_desc,
@@ -620,34 +625,37 @@ def _walk_chunks(
             kg_ring,
             q_ring,
             a_ring,
-            0,
-            chunk_lo * BT,
+            lead,
+            (chunk_lo + lead) * BT,
             value0,
             WRITE_OUTPUT,
+            (chunk_lo + lead < chunk_hi).to(gl.int32),
         )
     chunk_decay = cdna5.buffer_load(decay + decay_base, chunk_lo * (H * K) + keys)
     for local_chunk in range(chunk_lo, chunk_hi):
         token0 = local_chunk * BT
-        slot = (local_chunk - chunk_lo) % 2
-        # Wait before issuing the next chunk, so the wait never covers it.
-        cdna5.tdm.async_wait(0)
-        if local_chunk + 1 < chunk_hi:
-            _walk_issue(
-                w_desc,
-                u_desc,
-                kg_desc,
-                q_desc,
-                a_desc,
-                w_ring,
-                u_ring,
-                kg_ring,
-                q_ring,
-                a_ring,
-                1 - slot,
-                token0 + BT,
-                value0,
-                WRITE_OUTPUT,
-            )
+        slot = (local_chunk - chunk_lo) % RING
+        # Wait for this chunk's copies only, before issuing the one RING - 1
+        # ahead into the slot the previous chunk freed.
+        cdna5.tdm.async_wait((RING - 2) * LOADS)
+        ahead = local_chunk + RING - 1
+        _walk_issue(
+            w_desc,
+            u_desc,
+            kg_desc,
+            q_desc,
+            a_desc,
+            w_ring,
+            u_ring,
+            kg_ring,
+            q_ring,
+            a_ring,
+            (slot + RING - 1) % RING,
+            ahead * BT,
+            value0,
+            WRITE_OUTPUT,
+            (ahead < chunk_hi).to(gl.int32),
+        )
         # The row after a sequence's last chunk is still inside the table.
         next_decay = cdna5.buffer_load(
             decay + decay_base, (local_chunk + 1) * (H * K) + keys
@@ -683,6 +691,8 @@ def _walk_chunks(
         kg_tile = kg_ring.index(slot).load(b_op)
         state = cdna5.wmma(v_a, kg_tile, state * chunk_decay[None, :])
         chunk_decay = next_decay
+    # The predicated-off copies past the walk are still counted.
+    cdna5.tdm.async_wait(0)
     return state
 
 
@@ -733,6 +743,7 @@ def gluon_kda_paged_prefill_state_walk_gfx1250(
     BV: gl.constexpr,
     NW: gl.constexpr,
     FROM_GROUP_ENTRY: gl.constexpr,
+    RING: gl.constexpr,
 ):
     """Walk one (row block, sequence, head, time group) and write its output.
 
@@ -780,6 +791,7 @@ def gluon_kda_paged_prefill_state_walk_gfx1250(
         BV,
         NW,
         True,
+        RING,
     )
     if group == num_groups - 1:
         cdna5.buffer_store(state, final_state + plane, offsets, mask=mask)
@@ -803,6 +815,7 @@ def gluon_kda_paged_prefill_group_summary_gfx1250(
     BT: gl.constexpr,
     BV: gl.constexpr,
     NW: gl.constexpr,
+    RING: gl.constexpr,
 ):
     """Summarize one time group of a split walk as ``S_out = S_in M + B``.
 
@@ -855,6 +868,7 @@ def gluon_kda_paged_prefill_group_summary_gfx1250(
         BV,
         NW,
         False,
+        RING,
     )
     if group == 0:
         dest = group_entry + planes.to(gl.int64) * (V * K) + group_plane
@@ -1141,6 +1155,26 @@ def _scan_groups(
     return groups
 
 
+# LDS a walk's chunk ring may take. A walk step mostly waits for its chunk's
+# copies, so the ring holds as many chunks ahead as fit.
+_WALK_RING_BYTES = 280 * 1024
+_WALK_RING_MAX = 4
+
+
+def _walk_ring(
+    chunk_size: int, key_dim: int, block_value: int, write_output: bool
+) -> int:
+    """Slots of a walk's chunk ring: its bf16 tiles, rows padded by 8."""
+
+    def tile(columns: int) -> int:
+        return chunk_size * (columns + 8) * 2
+
+    slot = 2 * tile(key_dim) + tile(block_value)
+    if write_output:
+        slot += tile(key_dim) + tile(chunk_size)
+    return max(2, min(_WALK_RING_MAX, _WALK_RING_BYTES // slot))
+
+
 def _launch_state_walk(
     *,
     w: torch.Tensor,
@@ -1189,6 +1223,7 @@ def _launch_state_walk(
             BV=block,
             NW=warps,
             FROM_GROUP_ENTRY=groups > 1,
+            RING=_walk_ring(chunk_size, key_dim, block, True),
             num_warps=warps,
             # The backend defaults to coexec only up to four warps.
             llvm_fn_attrs="amdgpu-sched-strategy=coexec",
@@ -1236,6 +1271,7 @@ def _launch_state_walk(
         groups,
         BV=summary_block,
         NW=4,
+        RING=_walk_ring(chunk_size, key_dim, summary_block, False),
         num_warps=4,
         **common,
     )
