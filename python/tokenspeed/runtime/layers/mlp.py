@@ -32,10 +32,11 @@ from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu import (
 )
 from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Group
-from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.activation import SiluAndMul, SwigluOAI
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.dense.nvfp4 import Nvfp4LinearMethod
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
@@ -49,6 +50,7 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import envs
 
 _is_blackwell = current_platform().is_blackwell
+_is_cdna5 = current_platform().is_cdna5
 
 
 class GatedMLPFusion(enum.Enum):
@@ -104,7 +106,8 @@ class GatedMLP(nn.Module):
     the gate/up GEMM and then ``down_proj.forward_with_activation``, whose
     quantization method may fuse the activation into its input quantization;
     BF16 decode rows whose gate/up GEMV splits K apply SwiGLU in its
-    reduction instead, with the same bits.
+    reduction instead, with the same bits. On CDNA5, SwigluOAI's gate/up
+    rows from 65 to 511 keep the plain matmul.
     ``fusions`` lists the fused kernels validated for the model, since each
     rounds differently from the separate kernels.
     """
@@ -206,9 +209,34 @@ class GatedMLP(nn.Module):
             if activated is not None:
                 output, _ = self.down_proj(activated)
             else:
-                gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
+                gate_up = self._plain_gate_up(x) if x_nvfp4 is None else None
+                if gate_up is None:
+                    gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
                 output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
         return output
+
+    def _plain_gate_up(self, x: torch.Tensor) -> torch.Tensor | None:
+        """SwigluOAI gate/up rows from the plain matmul where CDNA5 would run
+        its matrix-core GEMV past 64 rows (65 to 511), or None elsewhere.
+
+        That GEMV rounds a few gate/up values one unit differently from the
+        plain matmul, and the SwigluOAI clamp amplifies such differences past
+        the activation's reference tolerance.
+        """
+        proj = self.gate_up_proj
+        method = proj.quant_method
+        if (
+            not _is_cdna5
+            or not isinstance(self.act_fn, SwigluOAI)
+            or not 65 <= x.shape[0] <= 511
+            or type(method) is not UnquantizedLinearMethod
+            or method.batch_invariant
+            or proj.bias is not None
+            or (proj.gather_output and proj.tp_size > 1)
+            or resolve_kernel_override("gemm", "mm", None) is not None
+        ):
+            return None
+        return torch.nn.functional.linear(x, proj.weight)
 
     def _activated_projection(self, x: torch.Tensor) -> torch.Tensor | None:
         """SwiGLU of the gate/up rows from a GEMV whose split-K reduction
