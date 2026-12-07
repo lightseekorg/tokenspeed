@@ -14,64 +14,43 @@ Before you start, prepare the following resources:
 - Use the `moonshotai/Kimi-K3.1-Pro` target checkpoint. Both launch commands
   also use the released `Inferact/Kimi-K3.1-Pro-DSpark` draft checkpoint.
 - Choose a supported hardware topology:
-  - NVIDIA: 8 Blackwell GPUs, or 2 nodes with 4 GPUs each. The multi-node
-    variation includes specific settings for Vera Rubin (SM107) GPUs.
+  - NVIDIA Blackwell (GB200 or GB300): 8 GPUs on one node, or 2 nodes with 4
+    GPUs each.
+  - NVIDIA Vera Rubin (SM107): 2 nodes with 4 GPUs each.
   - AMD: 8x MI350X/MI355X GPUs (gfx950).
 - For NVIDIA, install `flash-linear-attention` for the KDA layers, as for
-  Kimi K3. The NVIDIA procedure includes the installation command.
+  Kimi K3. The builder prints the installation command.
 - Leave `--attention-backend` unset, or pass `dsa`. The MLA layers then run
   the `dsa` sparse-MLA backend inside the KDA hybrid wrapper. The dense MLA
   backends do not run the indexer.
 
+## Launch the server
+
+Select your hardware and a configuration. For a 2-node configuration, also
+select the node: only `--node-rank` differs between the nodes. The builder
+prints the commands to prepare, launch, and verify the server. Hardware
+without a command for this model is unavailable.
+
+<RecipeBuilder :models="['kimi-k3-1-pro']" />
+
+Every command serves the target with the released DSpark draft, exposes the
+model as `kimi-k3.1`, and listens on port `8000`. Change `--host` and `--port`
+if your deployment needs a different HTTP address. After the launch,
+[verify that the server is ready](#verify-the-server).
+
 ## Serve on NVIDIA GPUs
 
-This procedure serves the target with the released DSpark draft.
+On NVIDIA, the context length is the checkpoint's 1,048,576 tokens. To serve
+without the draft, turn off **Speculative decoding** in the builder. The option
+drops the four speculative flags: `--speculative-algorithm`,
+`--speculative-draft-model-path`, `--speculative-num-draft-tokens`, and
+`--drafter-attention-backend`.
 
-1. Install the package required by the KDA layers on NVIDIA:
-
-   ```bash
-   pip install flash-linear-attention
-   ```
-
-2. Start TokenSpeed on 8 Blackwell GPUs. The command exposes the model as
-   `kimi-k3.1` and listens on port `8000`; change `--host` and `--port` if
-   your deployment needs a different HTTP address.
-
-   ```bash
-   tokenspeed serve moonshotai/Kimi-K3.1-Pro \
-     --served-model-name kimi-k3.1 \
-     --trust-remote-code \
-     --kv-cache-dtype fp8 \
-     --tensor-parallel-size 8 \
-     --mm-encoder-tp-mode data \
-     --moe-backend flashinfer_trtllm \
-     --max-num-seqs 64 \
-     --prefill-graph-capture-batch-sizes 1 64 \
-     --speculative-algorithm DSPARK \
-     --speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark \
-     --speculative-num-draft-tokens 8 \
-     --drafter-attention-backend mha \
-     --host 0.0.0.0 \
-     --port 8000
-   ```
-
-   The context length is the checkpoint's 1,048,576 tokens. To serve without
-   the draft, drop the four speculative flags:
-   `--speculative-algorithm`, `--speculative-draft-model-path`,
-   `--speculative-num-draft-tokens`, and `--drafter-attention-backend`.
-
-3. Optional: For a deployment on 2 nodes with 4 GPUs each, start every node
-   with the preceding command and additional distributed-launch flags.
-   Replace `<rank>` with the node's rank (`0` on the first node and `1` on
-   the second), and replace `<first-node>:<port>` with the first node's
-   address and a free port on it:
-
-   `--nnodes 2 --node-rank <rank> --dist-init-addr <first-node>:<port>`
-
-   On 2 nodes of 4 Vera Rubin (SM107) GPUs, also add
-   `--kv-parallel-size 8 --decode-context-parallel-size 8`.
-
-4. [Verify that the server is ready](#verify-the-server).
+For a deployment on 2 nodes with 4 GPUs each, the command adds the
+distributed-launch flags `--nnodes`, `--node-rank`, and `--dist-init-addr`.
+Replace `<first-node>:<port>` with the first node's address and a free port on
+it. On 2 nodes of 4 Vera Rubin (SM107) GPUs, the command also adds
+`--kv-parallel-size 8 --decode-context-parallel-size 8`.
 
 ### Tune NVIDIA prefill graphs
 
@@ -92,8 +71,8 @@ about 0.7 GB less KV cache per GPU and 2 to 3 more minutes of startup.
 
 ### Optional: Tune multi-node MoE parallelism
 
-On 2 nodes of 4 Vera Rubin (SM107) GPUs, adding
-`--ep-size 2 --moe-tp-size 4`
+On 2 nodes of 4 Vera Rubin (SM107) GPUs, the **Mixed MoE TP and EP** option
+in the builder adds `--ep-size 2 --moe-tp-size 4`. This layout
 ([mixed MoE TP and EP](../serving/parallelism.md#mixed-moe-tp-and-ep)) cut the
 decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
 token of 8k- and 16k-token prompts by about 3.5%. However, this layout turns
@@ -102,40 +81,11 @@ decode about 8% slower.
 
 ## Serve on AMD GPUs
 
-Use this procedure for TP8 with KV parallelism 8 and the released Kimi-K3.1
-DSpark draft.
+The MI355X command serves TP8 with KV parallelism 8 and the released Kimi-K3.1
+DSpark draft on 8x MI350X/MI355X GPUs (gfx950).
 
-1. Start TokenSpeed on 8x MI350X/MI355X GPUs (gfx950). The command exposes
-   the model as `kimi-k3.1` and listens on port `8000`; change `--host` and
-   `--port` if your deployment needs a different HTTP address.
-
-   ```bash
-   GPU_MAX_HW_QUEUES=2 tokenspeed serve moonshotai/Kimi-K3.1-Pro \
-     --served-model-name kimi-k3.1 \
-     --trust-remote-code \
-     --max-model-len 131072 \
-     --kv-cache-dtype fp8 \
-     --dsa-index-k-format mxfp4 \
-     --tensor-parallel-size 8 \
-     --mm-encoder-tp-mode data \
-     --kv-parallel-size 8 \
-     --decode-context-parallel-size 8 \
-     --speculative-algorithm DSPARK \
-     --speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark \
-     --speculative-num-steps 5 \
-     --drafter-attention-backend mha \
-     --prefill-graph-max-tokens 3072 \
-     --prefill-graph-capture-token-sizes 256 512 1024 1536 2048 3072 \
-     --disable-kvstore \
-     --enable-startup-requests \
-     --host 0.0.0.0 \
-     --port 8000
-   ```
-
-   CI's Kimi-K3.1 AMD accuracy and performance jobs serve this same command,
-   and `test/ci_system/test_eval_configs.py` fails if the two drift apart.
-
-2. [Verify that the server is ready](#verify-the-server).
+CI's Kimi-K3.1 AMD accuracy and performance jobs serve this same command, and
+`test/ci_system/test_eval_configs.py` fails if the two drift apart.
 
 ### Review AMD defaults and constraints
 
@@ -244,12 +194,9 @@ as `input_ids` to the native `/generate` endpoint.
 
 ## Verify the server
 
-After either launch, query the gateway's readiness endpoint. If you changed
-the HTTP address, replace `127.0.0.1:8000` with your server's address:
-
-```bash
-curl --fail http://127.0.0.1:8000/readiness
-```
+After any launch, run the builder's verification request, which queries the
+gateway's readiness endpoint. If you changed the HTTP address, replace
+`127.0.0.1:8000` with your server's address.
 
 The endpoint returns HTTP `200 OK` after the engine registers, and
 `curl --fail` exits with status `0`. The startup log also prints

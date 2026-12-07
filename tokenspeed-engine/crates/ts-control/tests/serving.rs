@@ -335,8 +335,6 @@ struct FakeDevice {
     metrics_dir: Option<PathBuf>,
     /// Every data-plane admission must already have a fresh identity.
     last_admission: u64,
-    /// This rank; PD names it as a sender of a request's KV.
-    rank: usize,
     /// Tokens generated per request so far.
     generated: HashMap<String, i32>,
     /// Each released request with the tokens it was given.
@@ -744,6 +742,18 @@ impl TransferPeer for FakePeer {
         Ok(events)
     }
 
+    fn send_remote_decode(&mut self, rows: ts_pd::BatchRows) -> Result<(), PdError> {
+        let mut wire = self.wire.lock().unwrap();
+        for (rid, &first) in rows.request_ids.iter().zip(&rows.decode_input_ids) {
+            if let Some((_, room, _, _)) = self.tracked.iter().find(|(id, ..)| id == rid) {
+                let room = wire.rooms.entry(*room).or_default();
+                room.sent = Some(first);
+                room.sent_by.push(self.rank);
+            }
+        }
+        Ok(())
+    }
+
     fn record_usage(
         &mut self,
         _rid: &str,
@@ -1003,6 +1013,11 @@ impl DataPlane for FakeDevice {
         if dispatch.dp.is_some_and(|dp| dp.idle_forward) {
             assert!(forward.is_none(), "an idle forward replaces the batch");
             *self.idle_forwards.lock().unwrap() += 1;
+        } else {
+            assert!(
+                plan.needs_device() || dispatch.retirement_id.is_some(),
+                "a plan without device work (e.g. remote-decode-only) must not enter DataPlane::execute"
+            );
         }
         let ops = plan.cache_ops();
         self.plans.lock().unwrap().push((
@@ -1031,14 +1046,6 @@ impl DataPlane for FakeDevice {
                     wire.rooms.entry(self.rooms[rid]).or_default().preallocated = Some(slot);
                     // The prefill node's token comes first.
                     self.generated.insert(rid.clone(), 1);
-                }
-            }
-            if let Some(prompts) = plan.remote_decode() {
-                for rid in &prompts.request_ids {
-                    let first = 1000 + self.generated[rid] - 1;
-                    let room = wire.rooms.entry(self.rooms[rid]).or_default();
-                    room.sent = Some(first);
-                    room.sent_by.push(self.rank);
                 }
             }
         }
@@ -2373,7 +2380,6 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .as_ref()
             .map(|dir| dir.join(rank.to_string())),
         last_admission: 0,
-        rank,
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -5317,6 +5323,11 @@ async fn a_prefill_under_deferred_allocation_computes_before_its_destination_and
         );
         assert_eq!(tokens(&decoded), [1000, 1001, 1002, 1003], "depth {depth}");
         assert_eq!(prefill.released().len(), 1, "depth {depth}");
+        assert_eq!(
+            prefill.ranks[0].plans.lock().unwrap().len(),
+            1,
+            "depth {depth}: remote-decode publication must not enqueue a second data-plane plan"
+        );
     }
 }
 
@@ -10242,6 +10253,43 @@ fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
             .extract()
             .unwrap()
     })
+}
+
+#[test]
+fn scheduler_metrics_suppress_physical_host_gauges_for_shared_l2_clients() {
+    interpreter();
+    for (name, tiers, shared) in [
+        ("disabled", Tiers::DeviceOnly, false),
+        ("local", Tiers::HostL2, false),
+        ("shared", Tiers::SharedL2, true),
+    ] {
+        let directory =
+            std::env::temp_dir().join(format!("ts-host-gauges-{}-{name}", std::process::id()));
+        let mut script = vec![Vec::new(); 30];
+        script[0].push(add("host-gauge-request", 1, 32, 2));
+        let ranks = run_scripted(
+            Layout::Single,
+            0,
+            tiers,
+            Setup {
+                metrics_dir: Some(directory.clone()),
+                pool: shared.then(|| Arc::new(Mutex::new(FakePool::default()))),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        assert_eq!(ranks[0].outcome, Ok(()));
+        assert_eq!(ranks[0].released.len(), 1);
+        let gauges = exported_gauges(&directory.join("0"));
+        for metric in [
+            "tokenspeed:host_cache_blocks",
+            "tokenspeed:host_cache_entries",
+        ] {
+            assert_eq!(gauges.contains_key(metric), !shared, "{name}: {metric}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 #[test]

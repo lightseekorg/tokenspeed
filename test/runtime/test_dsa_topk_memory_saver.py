@@ -47,6 +47,7 @@ def _check_workspace_survives_release() -> None:
     import tokenspeed_kernel.workspace as workspace
     from tokenspeed_kernel.ops.attention.dsa import cute_dsl
     from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.platform import pdl_enabled
 
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
@@ -77,9 +78,12 @@ def _check_workspace_survives_release() -> None:
         )
         return torch.stack((prefill_out, out)).sort(dim=2).values.cpu()
 
-    # The first call allocates the workspace; the prefill warmup's own launches
-    # then take it as GVR's default instead of allocating another.
+    # Warmup has no explicit CUDA ordinal; selection gets one from the logits.
+    # Both must use the same workspace in the memory saver's region.
     with kernel_warmup(enabled=True):
+        cute_dsl.warmup_gvr_prefill_topk(
+            topk, logits.dtype, torch.device("cuda"), pdl=pdl_enabled()
+        )
         expected = select()
     for row, length in enumerate(lengths):
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()

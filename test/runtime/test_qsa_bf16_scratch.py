@@ -534,8 +534,8 @@ def kernels(monkeypatch):
     monkeypatch.setattr(
         qsa_leaf,
         "qsa_sparse_attention",
-        lambda *args, override, solution, sparse_metadata, **kwargs: fp8_path(
-            *args, **kwargs
+        lambda *args, override, solution, sparse_metadata, q_scale=None, **kwargs: (
+            fp8_path(*args, **kwargs)
         ),
     )
     attention = _Calls(_reference_attention)
