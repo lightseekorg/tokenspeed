@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi-K3 RecoverSSM verify with stamped retained KDA records.
+"""Kimi-K3 RecoverSSM verify with retained KDA records.
 
 Based on vLLM c77b3faa1cc2c39edbe82365f28ce96981af1438. Retained records keep
 FP32 U, normalized K and multiplicative decay in resident request slots, and
 each slot's accepted count, which every layer shares. Verify reads each live
 page's dense base plus the records that count covers and writes this round's
-candidate records and stamps; it retains the upstream recurrence, static
+candidate records; it retains the upstream recurrence, static
 token loop, and one-warp launch. The batched prepare before verify and the
 batched commit after it are TokenSpeed's own kernels in ``ops/attention/kda``.
 """
@@ -104,8 +104,6 @@ def _kda_recoverssm_verify_kernel(
     out_ptr,
     query_start_loc_ptr,
     state_indices_ptr,
-    record_metadata_ptr,
-    record_stamps_ptr,
     history_length_ptr,
     live_indices_ptr,
     slots_ptr,
@@ -116,8 +114,6 @@ def _kda_recoverssm_verify_kernel(
     payload_slots,
     decay_strides,
     HISTORY_CAPACITY: tl.constexpr,
-    RECORD_CAPACITY: tl.constexpr,
-    RECORD_SLOTS,
     lower_bound,
     null_block_id,
     pages,
@@ -188,32 +184,6 @@ def _kda_recoverssm_verify_kernel(
     if query_len == 0:
         return
 
-    record_slot = pid_b.to(tl.int64)
-    record_start = record_slot * 0
-    record_generation = record_start
-    if record_metadata_ptr is not None:
-        record_slot = tl.load(record_metadata_ptr + pid_b * 3)
-        record_generation = tl.load(record_metadata_ptr + pid_b * 3 + 1)
-        record_start = tl.load(record_metadata_ptr + pid_b * 3 + 2)
-        slot_valid = (record_slot >= 0) & (record_slot < RECORD_SLOTS)
-        tl.device_assert(slot_valid, "invalid replay slot")
-        if not slot_valid:
-            return
-        tl.device_assert(
-            (record_generation >= 0) & (record_start >= 0), "invalid replay metadata"
-        )
-    # Commit runs after verify completes; stamps identify the slot generation
-    # and absolute token position before the payload can be consumed.
-    if record_stamps_ptr is not None:
-        if pid_v == 0 and pid_h == 0:
-            for token_offset in tl.static_range(SPEC_QUERY_LEN):
-                position = record_start + token_offset
-                stamp = (
-                    record_stamps_ptr
-                    + (record_slot * RECORD_CAPACITY + position % RECORD_CAPACITY) * 2
-                )
-                tl.store(stamp, position, mask=token_offset < query_len)
-                tl.store(stamp + 1, record_generation, mask=token_offset < query_len)
     history_length = tl.load(history_length_ptr + payload_slot * stride_history_length)
     # Every layer shares the slot's count. One outside
     # [0, HISTORY_CAPACITY - SPEC_QUERY_LEN] overflowed: the prepare folded its
@@ -396,8 +366,6 @@ def kda_recoverssm_verify(
     state_indices: torch.Tensor,
     spec_query_len: int,
     out: torch.Tensor,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     retained_history: Any,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
@@ -439,12 +407,6 @@ def kda_recoverssm_verify(
         return out
     block_k = triton.next_power_of_2(key_dim)
     grid = lambda meta: (triton.cdiv(value_dim, meta["BV"]), batch, num_heads * 1)
-    stamp_capacity = record_stamps.shape[1] if record_stamps is not None else capacity
-    stamp_slots = (
-        record_stamps.shape[0]
-        if record_stamps is not None
-        else correction_cache.shape[0]
-    )
     _kda_recoverssm_verify_kernel[grid](
         q,
         k,
@@ -459,8 +421,6 @@ def kda_recoverssm_verify(
         out,
         query_start_loc,
         state_indices,
-        record_metadata,
-        record_stamps,
         retained_history.length,
         retained_history.live_state_indices,
         retained_history.record_slots,
@@ -471,8 +431,6 @@ def kda_recoverssm_verify(
         retained_history.correction.shape[0],
         retained_history.decay.stride(),
         capacity,
-        stamp_capacity,
-        stamp_slots,
         lower_bound,
         NULL_BLOCK_ID,
         checkpoint_state.shape[0],

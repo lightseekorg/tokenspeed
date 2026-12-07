@@ -37,20 +37,22 @@ register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.query_shard import scatter_count
 from tokenspeed.runtime.layers.moe.latent import Kimi3LatentProjection
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput, TopKOutputFormat
 from tokenspeed.runtime.layers.moe.utils import All2AllBackend, MoeBackend
 from tokenspeed.runtime.models import kimi_k3
-from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
+from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE, attn_tp_route_slices
 
 
-@pytest.mark.parametrize("dp,ep,world", [(4, 2, 4), (2, 4, 4), (4, 4, 8)])
+# (attention DP, MoE EP, world): the expert group must span every attention rank.
+@pytest.mark.parametrize("dp,ep,world", [(4, 2, 4), (2, 2, 4), (4, 4, 8), (2, 8, 16)])
 def test_attn_dp_rejects_partial_world_layout_before_backend_setup(
     monkeypatch, dp: int, ep: int, world: int
 ) -> None:
     backend = mock.Mock(side_effect=AssertionError("backend setup reached"))
     monkeypatch.setattr(kimi_k3, "get_moe_backend", backend)
-    with pytest.raises(ValueError, match="attention DP == MoE EP == world size"):
+    with pytest.raises(ValueError, match="MoE TP 1 and MoE EP == world size"):
         KimiLinearMoE(
             config=SimpleNamespace(),
             mapping=Mapping(
@@ -77,12 +79,14 @@ def test_attn_dp_rejects_partial_world_layout_before_backend_setup(
 )
 @pytest.mark.parametrize("fabric_available", [False, True])
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("attn_tp", [1, 2])
 def test_attn_dp_replicates_dense_weights_and_selects_transport(
     monkeypatch,
     backend: str,
     fabric_available: bool,
     moe_backend: str,
     weights_dtype: torch.dtype,
+    attn_tp: int,
 ) -> None:
     mega_moe = moe_backend in {"mega_moe", "gluon_petit"}
     expected_a2a = "gluon_petit" if moe_backend == "gluon_petit" else "none"
@@ -134,22 +138,13 @@ def test_attn_dp_replicates_dense_weights_and_selects_transport(
     monkeypatch.setitem(
         kimi_k3.global_server_args_dict, "speculative_num_draft_tokens", 4
     )
-    mapping = SimpleNamespace(
-        world_size=2,
+    # Two attention replicas; the expert group spans every attention rank.
+    mapping = Mapping(
         rank=1,
-        attn=SimpleNamespace(dp_size=2, dp_rank=1, tp_size=1),
-        moe=SimpleNamespace(
-            ep_size=2,
-            ep_rank=1,
-            ep_group=(0, 1),
-            tp_size=1,
-            tp_rank=0,
-            tp_group=(1,),
-            tp_ep_size=2,
-            tp_ep_rank=1,
-            tp_ep_group=(0, 1),
-            dp_size=1,
-        ),
+        world_size=2 * attn_tp,
+        attn_tp_size=attn_tp,
+        moe_tp_size=1,
+        moe_ep_size=2 * attn_tp,
     )
     expected_error = (mega_moe and backend != expected_a2a) or (
         not mega_moe and backend == "flashinfer" and not fabric_available
@@ -193,10 +188,11 @@ def test_attn_dp_replicates_dense_weights_and_selects_transport(
     assert not layer.routed_expert_up_proj.narrowed
     assert layer.routed_expert_down_proj.weight.shape == (32, 64)
     assert layer.routed_expert_up_proj.weight.shape == (64, 32)
-    assert layer.shared_experts.gate_up_proj.weight.shape == (64, 64)
-    assert layer.shared_experts.down_proj.weight.shape == (64, 32)
-    assert layer.shared_experts.down_proj.tp_size == 1
-    assert layer.shared_experts.down_proj.tp_group is None
+    # Shared experts shard over the replica's attention-TP group.
+    assert layer.shared_experts.gate_up_proj.weight.shape == (64 // attn_tp, 64)
+    assert layer.shared_experts.down_proj.weight.shape == (64, 32 // attn_tp)
+    assert layer.shared_experts.down_proj.tp_size == attn_tp
+    assert layer.shared_experts.down_proj.tp_group == mapping.attn.tp_group
     assert layer.experts.kwargs["routing_mode"] == "precomputed_topk"
     assert layer.topk.topk_config.topk_weights_dtype == weights_dtype
     assert layer.comm is None
@@ -349,11 +345,12 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         num_global_tokens,
         max_num_tokens_per_gpu,
         do_finalize,
+        defer_topk_reduce,
     ):
         events.append("experts")
         assert num_global_tokens == 2 * capacity
         assert max_num_tokens_per_gpu == capacity
-        assert do_finalize
+        assert do_finalize and not defer_topk_reduce
         assert routing.router_logits is None
         if nvfp4:
             torch.testing.assert_close(routed[0], packed.reshape(-1, width // 2))
@@ -411,7 +408,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     layer = SimpleNamespace(
         mapping=SimpleNamespace(
             world_size=2,
-            attn=SimpleNamespace(dp_rank=rank),
+            attn=SimpleNamespace(dp_rank=rank, dp_size=2, tp_rank=0, tp_size=1),
             moe=SimpleNamespace(ep_group=group),
         ),
         execution_plan=SimpleNamespace(use_mega_moe=False, owns_ep_communication=False),
@@ -502,8 +499,10 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         expected_events.append("up")
     assert events == expected_events
     if rows:
-        layer.gate.assert_called_once_with(hidden)
-        layer.routed_expert_down_proj.assert_called_once_with(hidden)
+        # Attention TP 1 routes the whole replica (a view of its rows).
+        for projection in (layer.gate, layer.routed_expert_down_proj):
+            projection.assert_called_once()
+            torch.testing.assert_close(projection.call_args.args[0], hidden)
         layer.shared_experts.assert_called_once_with(hidden, down_out=None)
     else:
         layer.gate.assert_not_called()
@@ -521,12 +520,165 @@ def test_attn_dp_all_idle_skips_collectives(monkeypatch) -> None:
     monkeypatch.setattr(kimi_k3, "reduce_scatter", forbidden)
     hidden = torch.empty(0, 4)
     layer = SimpleNamespace(
-        mapping=SimpleNamespace(world_size=2, attn=SimpleNamespace(dp_rank=0))
+        mapping=SimpleNamespace(
+            world_size=2,
+            attn=SimpleNamespace(dp_rank=0, dp_size=2, tp_rank=0, tp_size=1),
+        )
     )
     ctx = SimpleNamespace(collective_global_num_tokens=None, global_num_tokens=[0, 0])
     result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden, ctx)
     assert result is hidden
     forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "counts,tp_size,dp_size,expected",
+    [
+        # Uneven split: the first ranks of a replica take the extra rows.
+        ([3, 3, 1, 1], 2, 2, [2, 1, 1, 0]),
+        # An idle replica beside a busy one.
+        ([0, 0, 5, 5], 2, 2, [0, 0, 3, 2]),
+        # Fewer rows than attention-TP ranks.
+        ([2] * 8 + [9] * 8, 8, 2, [1, 1] + [0] * 6 + [2] + [1] * 7),
+        # TP1 routes each replica whole.
+        ([4, 0, 7], 1, 3, [4, 0, 7]),
+    ],
+)
+def test_attn_tp_route_slices_cover_each_replica_once(
+    counts: list[int], tp_size: int, dp_size: int, expected: list[int]
+) -> None:
+    assert attn_tp_route_slices(counts, tp_size, dp_size) == expected
+
+
+# Attention TP2 x DP2 replicas (EP4): uneven slices, fewer rows than TP ranks,
+# and an idle replica beside a busy one.
+@pytest.mark.parametrize("replica_rows", [(3, 1), (1, 0), (0, 2)])
+def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
+    monkeypatch, replica_rows: tuple[int, int]
+) -> None:
+    tp_size = 2
+    counts = [rows for rows in replica_rows for _ in range(tp_size)]
+    capacity = max(max(scatter_count(rows, tp_size)) for rows in replica_rows)
+    hiddens = [
+        torch.arange(rows * 4, dtype=torch.float32).reshape(rows, 4) + 1 + 100 * dp
+        for dp, rows in enumerate(replica_rows)
+    ]
+    routed_rows: list[list[torch.Tensor]] = [[], []]
+    # Each attention-TP rank's output slice, as handed to the all-gather.
+    gathered: list[list[torch.Tensor]] = [[], []]
+
+    def reference(hidden: torch.Tensor) -> torch.Tensor:
+        # prefix + up(experts(down(hidden))) + shared(hidden)
+        latent = hidden[:, :2] * 2
+        return hidden + 10 + torch.cat((latent, latent), dim=-1) + hidden * 3
+
+    @contextmanager
+    def scope(*, enable, overlap):
+        yield fork
+
+    fork = SimpleNamespace(scope=scope, branch=nullcontext, join=lambda: None)
+    monkeypatch.setattr(kimi_k3, "get_is_cuda_graph_phase", lambda: False)
+    monkeypatch.setattr(kimi_k3, "get_is_capture_mode", lambda: False)
+    for rank in range(len(counts)):
+        dp_rank, tp_rank = divmod(rank, tp_size)
+        hidden = hiddens[dp_rank]
+        slices = scatter_count(hidden.shape[0], tp_size)
+        own = slice(sum(slices[:tp_rank]), sum(slices[: tp_rank + 1]))
+
+        def gate(value, dp_rank=dp_rank):
+            routed_rows[dp_rank].append(value.clone())
+            return torch.empty(value.shape[0], 2)
+
+        def dispatch(routed, ids, weights, max_tokens):
+            assert max_tokens == capacity
+            return routed, ids, weights
+
+        def reduce_scatter_rows(value, group, scattered, own=own):
+            # The shared partials of the replica's TP ranks are equal here.
+            return (value * tp_size)[own]
+
+        replica_rows_out = torch.empty_like(hidden)
+
+        def gather_rows(value, group, scattered, dp_rank=dp_rank, out=replica_rows_out):
+            gathered[dp_rank].append(value.clone())
+            return out
+
+        monkeypatch.setattr(kimi_k3, "token_reduce_scatter", reduce_scatter_rows)
+        monkeypatch.setattr(kimi_k3, "token_all_gather", gather_rows)
+        topk = mock.Mock(
+            side_effect=lambda value, logits, **_: StandardTopKOutput(
+                torch.full((value.shape[0], 2), 0.5),
+                torch.ones(value.shape[0], 2, dtype=torch.int32),
+                None,
+            )
+        )
+        topk.topk_config = SimpleNamespace(
+            topk_weights_dtype=torch.float32, topk_indices_dtype=torch.int32
+        )
+        layer = SimpleNamespace(
+            mapping=SimpleNamespace(
+                world_size=len(counts),
+                attn=SimpleNamespace(
+                    dp_rank=dp_rank,
+                    dp_size=len(replica_rows),
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    tp_group=(dp_rank * tp_size, dp_rank * tp_size + 1),
+                ),
+                moe=SimpleNamespace(ep_group=tuple(range(len(counts)))),
+            ),
+            execution_plan=SimpleNamespace(
+                use_mega_moe=False, owns_ep_communication=False
+            ),
+            moe_alltoall=SimpleNamespace(dispatch=dispatch, combine=lambda v: v),
+            stream_fork=fork,
+            routed_hidden=2,
+            top_k=2,
+            topk=topk,
+            expert_dispatch_info=None,
+            experts=SimpleNamespace(plan={"weight_dtype": "unquant"}),
+            gate=gate,
+            routed_expert_down_proj=lambda value: (value[:, :2], None),
+            shared_experts=_SharedPartials(tp_size),
+            _routed_experts=lambda routed, routing, **_: routed * 2,
+            routed_expert_norm=None,
+            routed_expert_up_proj=SimpleNamespace(
+                forward_add3=lambda value, residual, shared, **_: residual
+                + torch.cat((value, value), dim=-1)
+                + shared
+            ),
+        )
+        ctx = SimpleNamespace(
+            collective_global_num_tokens=counts, global_num_tokens=None
+        )
+
+        result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
+
+        # A busy replica returns the gathered rows; an idle one its empty prefix.
+        if hidden.shape[0]:
+            assert result is replica_rows_out
+        else:
+            assert result.shape == (0, 4)
+    for dp_rank, hidden in enumerate(hiddens):
+        seen = routed_rows[dp_rank]
+        torch.testing.assert_close(torch.cat(seen) if seen else hidden[:0], hidden)
+        # The replica's TP ranks computed disjoint slices that tile its rows.
+        slices = gathered[dp_rank]
+        torch.testing.assert_close(
+            torch.cat(slices) if slices else hidden[:0], reference(hidden)
+        )
+
+
+class _SharedPartials:
+    """Shared experts sharded over ``tp_size`` ranks: each returns 1/tp of the sum."""
+
+    shared_parallel = None
+
+    def __init__(self, tp_size: int) -> None:
+        self.tp_size = tp_size
+
+    def __call__(self, value: torch.Tensor, *, down_out) -> torch.Tensor:
+        return value * 3 / self.tp_size
 
 
 def test_attn_dp_forward_bypasses_tp_tail() -> None:
@@ -564,7 +716,10 @@ def test_attn_dp_rejects_invalid_token_metadata_before_collectives(
     monkeypatch.setattr(kimi_k3, "all_gather", forbidden)
     monkeypatch.setattr(kimi_k3, "reduce_scatter", forbidden)
     layer = SimpleNamespace(
-        mapping=SimpleNamespace(world_size=2, attn=SimpleNamespace(dp_rank=0))
+        mapping=SimpleNamespace(
+            world_size=2,
+            attn=SimpleNamespace(dp_rank=0, dp_size=2, tp_rank=0, tp_size=1),
+        )
     )
     ctx = SimpleNamespace(collective_global_num_tokens=counts, global_num_tokens=None)
     with pytest.raises(ValueError, match="matching collective token counts"):
@@ -632,7 +787,10 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     up.weight.data.normal_(std=0.1)
     layer = SimpleNamespace(
         execution_plan=SimpleNamespace(use_mega_moe=True, owns_ep_communication=True),
-        mapping=SimpleNamespace(world_size=2, attn=SimpleNamespace(dp_rank=0)),
+        mapping=SimpleNamespace(
+            world_size=2,
+            attn=SimpleNamespace(dp_rank=0, dp_size=2, tp_rank=0, tp_size=1),
+        ),
         stream_fork=SimpleNamespace(scope=scope),
         topk=mock.Mock(return_value=StandardTopKOutput(weights, ids, None)),
         expert_dispatch_info=None,

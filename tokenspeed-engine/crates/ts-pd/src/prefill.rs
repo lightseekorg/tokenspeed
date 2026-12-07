@@ -24,9 +24,10 @@
 //!
 //! Threads: one handles the control socket (registrations and
 //! pre-allocations), a few run transfers, sharded by destination session so
-//! one session's transfers stay ordered. The scheduling loop only registers
-//! requests, records usage and polls; the forward thread hands over each
-//! plan's remote decode and arms layerwise chunks ([`PrefillOutbox`]).
+//! one session's transfers stay ordered. The scheduling loop registers
+//! requests, publishes completed remote decodes, records usage and polls;
+//! the forward thread arms layerwise chunks and deferred page holds
+//! ([`PrefillOutbox`]).
 //!
 //! Every route, manifest and copy is planned here, over the rank's cache
 //! transfer contract ([`crate::layout`]).
@@ -46,7 +47,7 @@ use bytes::Bytes;
 use ts_collective::{Group, Mesh, Reduce};
 
 use crate::{
-    batch::{BatchRows, Staged},
+    batch::BatchRows,
     control::{stalled_drains, BootstrapInfo, Draining, PdError, PdEvent, TransferPeer},
     http,
     layout::{
@@ -275,8 +276,9 @@ struct State {
     // Queued and executing jobs that can still read source pages.
     pending_chunks: HashMap<u64, usize>,
     /// A native write error does not establish a remote DMA fence. Such a
-    /// room must never acknowledge cancellation and release its destinations.
-    uncertain: HashSet<u64>,
+    /// room must never acknowledge cancellation and release its destinations
+    /// unless the opt-in unsafe retirement timeout expires.
+    uncertain: HashMap<u64, Instant>,
     /// Cancelled room ids, retained until their associated cache identities
     /// retire. An empty set has not received a manifest yet: no TTL proves
     /// that a delayed manifest can no longer arrive. Failures/timeouts also
@@ -324,14 +326,44 @@ struct State {
 
 impl State {
     /// Take cancellation replies only after all writers retired with no
-    /// uncertain native write. Failure notices alone never release D pages.
+    /// uncertain native write (unless the opt-in unsafe retirement timeout
+    /// expired with no chunks still pending). Failure notices alone never
+    /// release D pages.
     #[allow(clippy::type_complexity)]
-    fn take_cancellation_replies(&mut self) -> Vec<((u64, String), (String, u16))> {
+    fn take_cancellation_replies(
+        &mut self,
+        unsafe_retirement_timeout: Option<Duration>,
+        now: Instant,
+    ) -> Vec<((u64, String), (String, u16))> {
+        if let Some(timeout) = unsafe_retirement_timeout {
+            let expired: Vec<u64> = self
+                .uncertain
+                .iter()
+                .filter(|(&room, since)| {
+                    !self.pending_chunks.contains_key(&room)
+                        && now.saturating_duration_since(**since) >= timeout
+                })
+                .map(|(&room, _)| room)
+                .collect();
+            if !expired.is_empty() {
+                for &room in &expired {
+                    self.uncertain.remove(&room);
+                }
+                let sample_rooms: Vec<u64> = expired.iter().copied().take(8).collect();
+                tracing::warn!(
+                    stage = "pd_kv_send",
+                    timeout_secs = timeout.as_secs_f64(),
+                    expired_rooms = expired.len(),
+                    ?sample_rooms,
+                    "event=ts_transfer_retirement_forced force-retiring uncertain PD KV room(s) after unsafe retirement timeout"
+                );
+            }
+        }
         let ready: Vec<_> = self
             .cancellation_replies
             .keys()
             .filter(|(room, _)| {
-                !self.pending_chunks.contains_key(room) && !self.uncertain.contains(room)
+                !self.pending_chunks.contains_key(room) && !self.uncertain.contains_key(room)
             })
             .cloned()
             .collect();
@@ -494,6 +526,7 @@ struct Shared {
     interval_fields: Vec<Option<BTreeSet<String>>>,
     /// Signaled when a layerwise room's bootstrap payload arrives.
     metadata_ready: Condvar,
+    unsafe_retirement_timeout: Option<Duration>,
 }
 
 impl Shared {
@@ -684,7 +717,9 @@ impl Shared {
     /// This also runs without any registered Prefill request: an unclaimed
     /// room's cancellation must not wait for the bootstrap TTL or a forward.
     fn flush_cancellations(&self) {
-        let replies = self.state().take_cancellation_replies();
+        let replies = self
+            .state()
+            .take_cancellation_replies(self.unsafe_retirement_timeout, Instant::now());
         for ((room, cache_id), (endpoint, port)) in replies {
             let _ = self.transport.sockets.send_coalesced(
                 &endpoint,
@@ -1205,7 +1240,7 @@ impl Shared {
             self.transport
                 .write_cache(&registration.session_id, &registration.cache_id, copies)
         {
-            self.state().uncertain.insert(room);
+            self.state().uncertain.insert(room, Instant::now());
             self.mark_session_failed(&registration.cache_id);
             return Err(format!(
                 "Mooncake transfer failed for {}:{}: {error}",
@@ -1466,19 +1501,13 @@ impl Drop for PendingChunk {
     }
 }
 
-/// Where the forward thread hands a Prefill rank's peer its work; never
+/// Where the forward thread hands a Prefill rank's peer its device-side work
+/// (layerwise chunks, deferred page holds, registration lifecycle); never
 /// waits for a transfer.
-///
-/// A plan's remote decode is staged when the plan goes to the data plane
-/// ([`PrefillOutbox::stage_remote_decode`]) and handed over by the data plane
-/// once the drafter's pending round finished
-/// ([`PrefillOutbox::hand_over_remote_decode`]): the KV it sends includes
-/// what that round writes.
 #[derive(Clone)]
 pub struct PrefillOutbox {
     shared: Arc<Shared>,
     queues: Arc<Vec<mpsc::Sender<QueuedChunk>>>,
-    staged: Staged,
     /// Layerwise: the producer steps armed so far, modulo `STEP_COUNT_MAX`
     /// (the host half of `StepCounter`).
     armed_steps: Arc<Mutex<u64>>,
@@ -1553,79 +1582,6 @@ impl PrefillOutbox {
         self.shared.layerwise.is_some()
     }
 
-    /// Stage a plan's remote decode: the prompts whose KV goes out now.
-    pub fn stage_remote_decode(&self, rows: BatchRows) -> Result<(), String> {
-        self.staged.stage(rows)
-    }
-
-    /// Whether a staged remote decode still waits to be handed over.
-    pub fn remote_decode_pending(&self) -> bool {
-        self.staged.is_pending()
-    }
-
-    /// The staged remote decode's device prerequisites are met: send each
-    /// prompt's KV to its destinations (`HostPrefillPeer.execute`). A room
-    /// that streams layerwise already sends; it only gets its bootstrap
-    /// payload.
-    pub fn hand_over_remote_decode(&self) -> Result<(), String> {
-        let rows = self.staged.take()?;
-        for (index, rid) in rows.request_ids.iter().enumerate() {
-            let Some(room) = self.shared.state().rooms_by_rid.get(rid).copied() else {
-                continue;
-            };
-            let token = *rows
-                .decode_input_ids
-                .get(index)
-                .ok_or("a remote decode row has no first token")?;
-            if token < 0 {
-                return Err("Cache-transfer bootstrap token is unavailable".to_owned());
-            }
-            let spec_candidate_ids = rows
-                .spec_candidate_ids
-                .get(index)
-                .filter(|ids| !ids.is_empty())
-                .cloned();
-            let source = {
-                let mut state = self.shared.state();
-                if self.shared.metrics.is_some() && state.rooms_by_rid.get(rid) == Some(&room) {
-                    state
-                        .handoff_started
-                        .entry(room)
-                        .or_insert_with(Instant::now);
-                }
-                let destinations = state.destinations.get(&room).map_or(&[][..], Vec::as_slice);
-                if destinations.is_empty() {
-                    drop(state);
-                    self.send_unplanned(rid, room)?;
-                    continue;
-                }
-                let windows: Vec<&Manifest> = destinations
-                    .iter()
-                    .filter_map(|destination| destination.manifest.as_deref())
-                    .collect();
-                match windows.first() {
-                    Some(window) if !state.layerwise_rooms.contains(&room) => {
-                        same_prompt_window(&windows)?;
-                        Some(Arc::new(
-                            build_manifest(
-                                &rows.tables,
-                                &self.shared.layout.local,
-                                index,
-                                window.prefix_len,
-                                window.prompt_len,
-                                window.state_prefix_cached,
-                            )
-                            .map_err(|error| error.0)?,
-                        ))
-                    }
-                    _ => None,
-                }
-            };
-            self.send(rid, room, i64::from(token), spec_candidate_ids, source);
-        }
-        Ok(())
-    }
-
     /// Layerwise streaming: arm one chunk per extend row of the forward the
     /// plan launches whose request has a destination, ahead of the forward
     /// (`HostPrefillPeer.prepare_prefill`). Every row is planned before any
@@ -1654,54 +1610,6 @@ impl PrefillOutbox {
         Ok(())
     }
 
-    /// A request's KV is written: send it to its destinations
-    /// (`add_transfer_request`), or, for a room streaming layerwise, give its
-    /// final chunk the bootstrap payload.
-    fn send(
-        &self,
-        rid: &str,
-        room: u64,
-        bootstrap_token: i64,
-        spec_candidate_ids: Option<Vec<i32>>,
-        source: Option<Arc<Manifest>>,
-    ) {
-        {
-            let mut state = self.shared.state();
-            if state.layerwise_rooms.contains(&room) {
-                // Its KV already streams: only its final report waits on this.
-                if !state.ended(room) {
-                    state
-                        .prefill_metadata
-                        .insert(room, (bootstrap_token, spec_candidate_ids));
-                    self.shared.metadata_ready.notify_all();
-                    drop(state);
-                    tracing::debug!(
-                        rid,
-                        room,
-                        "bootstrap metadata ready for final layerwise chunk"
-                    );
-                }
-                return;
-            }
-        }
-        tracing::debug!(
-            rid,
-            room,
-            prefix_tokens = source.as_ref().map(|m| m.prefix_len),
-            prompt_tokens = source.as_ref().map(|m| m.prompt_len),
-            "submitting full KV transfer"
-        );
-        self.enqueue(
-            rid,
-            Chunk::Full {
-                room,
-                source,
-                bootstrap_token,
-                spec_candidate_ids,
-            },
-        );
-    }
-
     /// Layerwise streaming: queue one armed chunk of `room`'s request; its
     /// intervals are complete at `target_steps`.
     fn send_layerwise(&self, chunk: LayerwiseChunk, target_steps: Vec<u64>) {
@@ -1718,7 +1626,9 @@ impl PrefillOutbox {
             final_chunk = chunk.final_window.is_some(),
             "submitting layerwise KV chunk"
         );
-        self.enqueue(
+        enqueue_chunk(
+            &self.shared,
+            &self.queues,
             &chunk.rid,
             Chunk::Layerwise {
                 room: chunk.room,
@@ -1728,63 +1638,55 @@ impl PrefillOutbox {
             },
         );
     }
+}
 
-    /// Queue `chunk` on the worker its destinations shard to: one room's
-    /// chunks always reach the same worker, in order.
-    fn enqueue(&self, rid: &str, chunk: Chunk) {
-        let room = chunk.room();
-        let (shard, queued) = {
-            let mut state = self.shared.state();
-            if state.ended(room) {
-                tracing::debug!(rid, room, "the room already failed or ended");
-                return;
-            }
-            let Some(destinations) = state.destinations.get(&room) else {
-                // A dummy rank already succeeded, or the room was dropped.
-                return;
-            };
-            let ports: u64 = destinations
-                .iter()
-                .filter_map(|destination| state.registrations.get(&destination.cache_id))
-                .filter_map(|registration| wire::session_port(&registration.session_id))
-                .sum();
-            *state.pending_chunks.entry(room).or_default() += 1;
-            let queued = QueuedChunk {
-                chunk,
-                _retirement: PendingChunk {
-                    shared: self.shared.clone(),
-                    room,
-                },
-            };
-            ((ports % self.queues.len() as u64) as usize, queued)
+/// Queue `chunk` on the worker its destinations shard to: one room's
+/// chunks always reach the same worker, in order.
+fn enqueue_chunk(
+    shared: &Arc<Shared>,
+    queues: &[mpsc::Sender<QueuedChunk>],
+    rid: &str,
+    chunk: Chunk,
+) {
+    let room = chunk.room();
+    let (shard, queued) = {
+        let mut state = shared.state();
+        if state.ended(room) {
+            tracing::debug!(rid, room, "the room already failed or ended");
+            return;
+        }
+        let Some(destinations) = state.destinations.get(&room) else {
+            // A dummy rank already succeeded, or the room was dropped.
+            return;
         };
-        let final_transfer = queued.chunk.final_transfer();
-        if self.queues[shard].send(queued).is_err() {
-            self.shared
-                .abort_room(room, "the PD transfer workers stopped");
-        } else if let Some((window, pages)) = final_transfer {
-            tracing::info!(
-                rid,
-                bootstrap_room = room,
-                rank = self.shared.status_rank,
-                start_idx = window.start,
-                end_idx = window.end,
-                pages,
-                "event=ts_prefill_kv_transfer_queued"
-            );
-        }
-    }
-
-    /// A request reached its remote decode with no destination on record:
-    /// fine for a room that already failed or ended, a broken invariant
-    /// otherwise.
-    fn send_unplanned(&self, rid: &str, room: u64) -> Result<(), String> {
-        if self.shared.state().ended(room) {
-            return Ok(());
-        }
-        Err(format!(
-            "Cache-transfer destination metadata is unavailable for {rid} (room {room})"
-        ))
+        let ports: u64 = destinations
+            .iter()
+            .filter_map(|destination| state.registrations.get(&destination.cache_id))
+            .filter_map(|registration| wire::session_port(&registration.session_id))
+            .sum();
+        *state.pending_chunks.entry(room).or_default() += 1;
+        let queued = QueuedChunk {
+            chunk,
+            _retirement: PendingChunk {
+                shared: shared.clone(),
+                room,
+            },
+        };
+        ((ports % queues.len() as u64) as usize, queued)
+    };
+    let final_transfer = queued.chunk.final_transfer();
+    if queues[shard].send(queued).is_err() {
+        shared.abort_room(room, "the PD transfer workers stopped");
+    } else if let Some((window, pages)) = final_transfer {
+        tracing::info!(
+            rid,
+            bootstrap_room = room,
+            rank = shared.status_rank,
+            start_idx = window.start,
+            end_idx = window.end,
+            pages,
+            "event=ts_prefill_kv_transfer_queued"
+        );
     }
 }
 
@@ -1903,6 +1805,7 @@ struct Sender {
 /// A Prefill rank's PD transfer peer.
 pub struct PrefillPeer {
     shared: Arc<Shared>,
+    queues: Arc<Vec<mpsc::Sender<QueuedChunk>>>,
     stop: Arc<AtomicBool>,
     bootstrap_timeout: Duration,
     /// Tracked requests, in registration order (every replica member
@@ -1940,6 +1843,7 @@ impl PrefillPeer {
             deferred: config.bootstrap_payload["decode_allocation_policy"] == "deferred",
             interval_fields,
             metadata_ready: Condvar::new(),
+            unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -1981,6 +1885,26 @@ impl PrefillPeer {
 
         let mut payload = config.bootstrap_payload.clone();
         payload["rank_port"] = port.into();
+        if payload["epd_admission"] == true {
+            let state = shared.clone();
+            let endpoint =
+                crate::readiness::serve(&config.peer.local_ip, stop.clone(), move |rooms| {
+                    let state = state.state();
+                    rooms
+                        .iter()
+                        .map(|room| {
+                            if state.cancelled.contains_key(room)
+                                || state.rooms.get(*room) == Some(TransferPoll::Failed)
+                            {
+                                -1
+                            } else {
+                                i8::from(state.tracked.contains(room))
+                            }
+                        })
+                        .collect()
+                })?;
+            payload["epd_readiness"] = serde_json::json!(endpoint);
+        }
         match http::put_json(&config.bootstrap_url, &payload, Duration::from_secs(5)) {
             Ok(()) => tracing::debug!("registered with the bootstrap server"),
             Err(error) => tracing::error!(
@@ -1989,15 +1913,16 @@ impl PrefillPeer {
                 "the Prefill rank failed to register with the bootstrap server"
             ),
         }
+        let queues = Arc::new(queues);
         let outbox = PrefillOutbox {
             shared: shared.clone(),
-            queues: Arc::new(queues),
-            staged: Staged::default(),
+            queues: queues.clone(),
             armed_steps: Arc::new(Mutex::new(0)),
         };
         Ok((
             Self {
                 shared,
+                queues,
                 stop,
                 bootstrap_timeout: config.bootstrap_timeout,
                 order: Vec::new(),
@@ -2370,6 +2295,105 @@ impl TransferPeer for PrefillPeer {
         );
     }
 
+    fn send_remote_decode(&mut self, rows: BatchRows) -> Result<(), PdError> {
+        for (index, rid) in rows.request_ids.iter().enumerate() {
+            let (room, bootstrap_token, spec_candidate_ids, source) = {
+                let mut state = self.shared.state();
+                let Some(room) = state.rooms_by_rid.get(rid).copied() else {
+                    continue;
+                };
+                let token = *rows.decode_input_ids.get(index).ok_or_else(|| {
+                    PdError::Peer("a remote decode row has no first token".to_owned())
+                })?;
+                if token < 0 {
+                    return Err(PdError::Peer(
+                        "Cache-transfer bootstrap token is unavailable".to_owned(),
+                    ));
+                }
+                let bootstrap_token = i64::from(token);
+                let spec_candidate_ids = rows
+                    .spec_candidate_ids
+                    .get(index)
+                    .filter(|ids| !ids.is_empty())
+                    .cloned();
+                if self.shared.metrics.is_some() {
+                    state
+                        .handoff_started
+                        .entry(room)
+                        .or_insert_with(Instant::now);
+                }
+                if state.destinations.get(&room).is_none_or(Vec::is_empty) {
+                    if state.ended(room) {
+                        continue;
+                    }
+                    return Err(PdError::Peer(format!(
+                        "Cache-transfer destination metadata is unavailable for {rid} (room {room})"
+                    )));
+                }
+                if state.layerwise_rooms.contains(&room) {
+                    // Its KV already streams: only its final report waits on this.
+                    if !state.ended(room) {
+                        state
+                            .prefill_metadata
+                            .insert(room, (bootstrap_token, spec_candidate_ids));
+                        drop(state);
+                        self.shared.metadata_ready.notify_all();
+                        tracing::debug!(
+                            rid,
+                            room,
+                            "bootstrap metadata ready for final layerwise chunk"
+                        );
+                    }
+                    continue;
+                }
+                let windows: Vec<&Manifest> = state
+                    .destinations
+                    .get(&room)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter_map(|destination| destination.manifest.as_deref())
+                    .collect();
+                let source = match windows.first() {
+                    Some(window) => {
+                        same_prompt_window(&windows).map_err(PdError::Peer)?;
+                        Some(Arc::new(
+                            build_manifest(
+                                &rows.tables,
+                                &self.shared.layout.local,
+                                index,
+                                window.prefix_len,
+                                window.prompt_len,
+                                window.state_prefix_cached,
+                            )
+                            .map_err(|error| PdError::Peer(error.0))?,
+                        ))
+                    }
+                    None => None,
+                };
+                (room, bootstrap_token, spec_candidate_ids, source)
+            };
+            tracing::debug!(
+                rid,
+                room,
+                prefix_tokens = source.as_ref().map(|m| m.prefix_len),
+                prompt_tokens = source.as_ref().map(|m| m.prompt_len),
+                "submitting full KV transfer"
+            );
+            enqueue_chunk(
+                &self.shared,
+                &self.queues,
+                rid,
+                Chunk::Full {
+                    room,
+                    source,
+                    bootstrap_token,
+                    spec_candidate_ids,
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn record_usage(
         &mut self,
         rid: &str,
@@ -2629,6 +2653,7 @@ mod tests {
     #[test]
     fn cancellation_ack_waits_for_the_last_pending_chunk() {
         let mut state = State::default();
+        let now = Instant::now();
         let key = (4, "cache".to_owned());
         let route = ("decode".to_owned(), 7000);
         state.cancel_room(4, Some("cache"));
@@ -2636,30 +2661,61 @@ mod tests {
             .cancellation_replies
             .insert(key.clone(), route.clone());
         state.pending_chunks.insert(4, 2);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         *state.pending_chunks.get_mut(&4).unwrap() -= 1;
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         state.pending_chunks.remove(&4);
-        assert_eq!(state.take_cancellation_replies(), [(key, route)]);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert_eq!(state.take_cancellation_replies(None, now), [(key, route)]);
+        assert!(state.take_cancellation_replies(None, now).is_empty());
     }
 
     #[test]
     fn uncertain_writes_never_acknowledge_cancellation() {
         let mut state = State::default();
+        let now = Instant::now();
         let key = (5, "cache".to_owned());
         state.cancel_room(5, Some("cache"));
         state
             .cancellation_replies
             .insert(key.clone(), ("decode".to_owned(), 7000));
-        state.uncertain.insert(5);
+        state.uncertain.insert(5, now);
         state.pending_chunks.insert(5, 1);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         state.pending_chunks.remove(&5);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         state.clear(5);
-        assert!(state.take_cancellation_replies().is_empty());
+        assert!(state.take_cancellation_replies(None, now).is_empty());
         assert!(state.cancellation_replies.contains_key(&key));
+    }
+
+    #[test]
+    fn uncertain_writes_acknowledge_after_unsafe_retirement_timeout() {
+        let mut state = State::default();
+        let start = Instant::now();
+        let timeout = Some(Duration::from_secs(300));
+        let key = (6, "cache".to_owned());
+        let route = ("decode".to_owned(), 7000);
+        state.cancel_room(6, Some("cache"));
+        state
+            .cancellation_replies
+            .insert(key.clone(), route.clone());
+        state.uncertain.insert(6, start);
+        state.pending_chunks.insert(6, 1);
+        // Never force-retire while a chunk is still executing, even past timeout.
+        assert!(state
+            .take_cancellation_replies(timeout, start + Duration::from_secs(600))
+            .is_empty());
+        state.pending_chunks.remove(&6);
+        // Before timeout elapses, keep holding the cancellation ack.
+        assert!(state
+            .take_cancellation_replies(timeout, start + Duration::from_secs(299))
+            .is_empty());
+        // Once timeout elapses with no chunks pending, acknowledge cancellation.
+        assert_eq!(
+            state.take_cancellation_replies(timeout, start + Duration::from_secs(300)),
+            [(key, route)]
+        );
+        assert!(!state.uncertain.contains_key(&6));
     }
 }
 

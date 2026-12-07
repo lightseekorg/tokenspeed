@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope
@@ -32,6 +33,7 @@ from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers import MiniMaxM3VLTextConfig
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.minimax_m3_config import (
     MiniMaxM3Config,
@@ -51,7 +53,6 @@ from tokenspeed.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
@@ -1508,55 +1509,31 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3SparseForCausalLM):
     def get_input_embeddings(self):
         return self.model.embed_tokens
 
-    @torch.no_grad()
-    def forward(
-        self,
-        ctx: ForwardContext,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        multimodal_context = kwargs.pop("multimodal_context", None)
-        has_multimodal_prefill = (
-            multimodal_context is not None
-            and multimodal_context.has_extend_inputs()
-            and not ctx.forward_mode.is_decode_or_idle()
-        )
-        if not has_multimodal_prefill:
-            return super().forward(
-                ctx,
-                input_ids,
-                positions,
-                **kwargs,
-            )
+    @override
+    def prepare_model_kwargs(
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
+        multimodal_context = kwargs.get("multimodal_context")
+        if (
+            multimodal_context is None
+            or not multimodal_context.has_extend_inputs()
+            or ctx.forward_mode.is_decode_or_idle()
+        ):
+            return model_kwargs
         if self.multimodal_embedder is None:
             raise RuntimeError(
                 "MiniMax-M3 received image or video input while running with "
                 "--language-model-only."
             )
-
-        input_embeds, model_kwargs = self.multimodal_embedder.apply(
+        input_embeds, embed_kwargs = self.multimodal_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.embed_tokens,
             ctx=multimodal_context,
             encoders=self.get_multimodal_encoder_specs(),
             multimodal_model=self,
         )
-        hidden_states, aux_hidden_states = self.model(
-            input_ids,
-            positions,
-            ctx,
-            input_embeds=input_embeds,
-            **model_kwargs,
-        )
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            logits_metadata,
-            aux_hidden_states,
-        )
+        return {**model_kwargs, **embed_kwargs, "input_embeds": input_embeds}
 
     def _load_non_language_weight(
         self,

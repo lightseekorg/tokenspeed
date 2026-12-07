@@ -72,6 +72,7 @@ pub struct FakeEngine {
     pub received: mpsc::UnboundedReceiver<EngineRequest>,
     commands: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
+    pub control_replies: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 enum Command {
@@ -80,6 +81,9 @@ enum Command {
         rid: String,
         k: i64,
         finish: Option<String>,
+        sent: oneshot::Sender<()>,
+    },
+    ReportLoad {
         sent: oneshot::Sender<()>,
     },
     DisconnectInput(oneshot::Sender<()>),
@@ -98,6 +102,15 @@ impl FakeEngine {
                 sent,
             })
             .unwrap();
+        wait.await.unwrap();
+    }
+
+    /// Publish an idle load report: the heartbeat that keeps a live engine
+    /// fresh between requests, as the engine sends it: an empty batch with no
+    /// request rows, carrying only the load snapshot.
+    pub async fn report_load(&self) {
+        let (sent, wait) = oneshot::channel();
+        self.commands.send(Command::ReportLoad { sent }).unwrap();
         wait.await.unwrap();
     }
 
@@ -160,8 +173,17 @@ pub enum Role {
     Scheduler,
     /// A scheduler that sends no terminal output for a client abort.
     SilentScheduler,
+    /// A scheduler whose control replies wait for explicit permits.
+    GatedScheduler,
     /// An EPD encode server, which takes encode requests only.
     Encoder,
+}
+
+struct EngineConfig {
+    index: u16,
+    dp_rank: i64,
+    dp_size: i64,
+    role: Role,
 }
 
 /// [`start`] as `role`.
@@ -174,16 +196,21 @@ pub fn start_as(
 ) -> FakeEngine {
     let (received_tx, received) = mpsc::unbounded_channel();
     let (commands, commands_rx) = mpsc::unbounded_channel();
+    let control_replies = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let reply_gate = control_replies.clone();
     let handshake_address = handshake_address.to_owned();
     let task = tokio::spawn(async move {
         run(
             handshake_address,
-            index,
-            dp_rank,
-            dp_size,
-            role,
+            EngineConfig {
+                index,
+                dp_rank,
+                dp_size,
+                role,
+            },
             received_tx,
             commands_rx,
+            reply_gate,
         )
         .await;
     });
@@ -191,18 +218,23 @@ pub fn start_as(
         received,
         commands,
         task,
+        control_replies,
     }
 }
 
 async fn run(
     handshake_address: String,
-    index: u16,
-    dp_rank: i64,
-    dp_size: i64,
-    role: Role,
+    config: EngineConfig,
     received: mpsc::UnboundedSender<EngineRequest>,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    control_replies: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
+    let EngineConfig {
+        index,
+        dp_rank,
+        dp_size,
+        role,
+    } = config;
     let mut handshake = DealerSocket::with_options(options(index));
     handshake.connect(&handshake_address).await.unwrap();
     let hello = ReadyMessage {
@@ -230,7 +262,9 @@ async fn run(
         ..Default::default()
     };
     match role {
-        Role::Scheduler | Role::SilentScheduler => registration.declare_scheduler(),
+        Role::Scheduler | Role::SilentScheduler | Role::GatedScheduler => {
+            registration.declare_scheduler()
+        }
         Role::Encoder => registration.declare_encoder(),
     }
     input
@@ -262,6 +296,13 @@ async fn run(
                             running.remove(&rid);
                         }
                         output.send(single(step(index, &rid, k, finish.as_deref(), 3, &running, false))).await.unwrap();
+                        let _ = sent.send(());
+                    }
+                    Command::ReportLoad { sent } => {
+                        output
+                            .send(single(load_batch(index, &running)))
+                            .await
+                            .unwrap();
                         let _ = sent.send(());
                     }
                     Command::DisconnectInput(done) => {
@@ -313,6 +354,9 @@ async fn run(
             }
             // A flush succeeds on engine 0 only; nothing else is paused.
             EngineRequest::Control(request) => {
+                if role == Role::GatedScheduler {
+                    control_replies.acquire().await.unwrap().forget();
+                }
                 let reply = match *request {
                     ControlRequest::FlushCache(_) => {
                         ControlOutput::FlushCache(FlushCacheReqOutput {
@@ -393,6 +437,43 @@ fn step(
         output_top_logprobs_idx: vec![],
         reasoning_tokens: vec![k * 10],
         request_timing: vec![],
+    }))
+    .to_frames()
+}
+
+/// One idle heartbeat: an empty batch carrying only the load snapshot, the
+/// shape `ts-control`'s `output_batch(Vec::new(), ..)` produces.
+fn load_batch(index: u16, running: &HashSet<String>) -> Vec<Bytes> {
+    EngineOutput::Batch(Box::new(BatchTokenIDOutSlim {
+        rids: Some(Vec::new()),
+        output_ids: Vec::new(),
+        finished_reasons: Vec::new(),
+        prompt_tokens: Vec::new(),
+        completion_tokens: Vec::new(),
+        cached_tokens: Vec::new(),
+        output_token_logprobs_val: Vec::new(),
+        output_token_logprobs_idx: Vec::new(),
+        engine_index: i64::from(index),
+        num_running: running.len() as i64,
+        num_waiting: 0,
+        kv_active_pages: 0,
+        kv_total_pages: 100,
+        kv_used_pages: 7,
+        num_resident_tokens: Some(0),
+        num_waiting_uncached_tokens: Some(0),
+        finish_reason_details: Vec::new(),
+        spec_verify_ct: Vec::new(),
+        accept_draft_tokens: Vec::new(),
+        input_token_logprobs_val: Vec::new(),
+        input_token_logprobs_idx: Vec::new(),
+        input_top_logprobs_val: Vec::new(),
+        input_top_logprobs_idx: Vec::new(),
+        output_top_logprobs_val: Vec::new(),
+        output_top_logprobs_idx: Vec::new(),
+        output_token_cumulative_probs_val: Vec::new(),
+        reasoning_tokens: Vec::new(),
+        request_timing: Vec::new(),
+        output_full_vocab_topk: Vec::new(),
     }))
     .to_frames()
 }

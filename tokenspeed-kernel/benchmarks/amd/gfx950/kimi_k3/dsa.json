@@ -120,48 +120,6 @@
       }
     },
     {
-      "id": "kimi_k3.attention.dsa_select_owned_candidates/kvp8-verify-t8-217k-float32",
-      "comparison_epoch": 1,
-      "measurement_blocks": 50,
-      "definition": {
-        "family": "attention",
-        "mode": "dsa_select_owned_candidates",
-        "parameters": {
-          "batch": 8,
-          "q_len_per_req": 8,
-          "sequence_length": 217344,
-          "kvp_size": 8
-        },
-        "cold_cache": true,
-        "seed": 4931
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
-      "id": "kimi_k3.attention.dsa_select_owned_candidates/kvp8-verify-t6-217k-float32",
-      "comparison_epoch": 1,
-      "measurement_blocks": 50,
-      "definition": {
-        "family": "attention",
-        "mode": "dsa_select_owned_candidates",
-        "parameters": {
-          "batch": [8, 12, 16, 48],
-          "q_len_per_req": 6,
-          "sequence_length": 217344,
-          "kvp_size": 8
-        },
-        "cold_cache": true,
-        "seed": 4932
-      },
-      "policy": {
-        "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 1.0
-      }
-    },
-    {
       "id": "kimi_k3.attention.dsa_decode_dcp_records/kvp8-verify-t8-217k-float8",
       "comparison_epoch": 1,
       "measurement_blocks": 50,

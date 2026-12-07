@@ -325,6 +325,7 @@ def prepare_mha_decode(
             solution=request.solution,
             override=request.registration,
             block_draft=False,
+            batch_invariant=False,
             output_gate=gate,
             output_gate_eps=_OUTPUT_GATE_EPS if output_gate else None,
         )

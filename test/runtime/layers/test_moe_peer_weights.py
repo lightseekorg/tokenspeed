@@ -20,6 +20,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.communication.peer_weights import (
@@ -29,6 +32,15 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 )
 
 from tokenspeed.runtime.layers.moe.peer_weights import MoEPeerWeights
+
+# CI registration (AST-parsed, runtime no-op).
+sys.path.insert(
+    0,
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+)
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 class _CpuStore:
@@ -232,6 +244,18 @@ def test_peer_weight_update_and_sleep_wake_preserve_view_addresses():
     for layer, expected in zip(layers, before_peer, strict=True):
         assert torch.equal(layer.weight, expected)
 
+    # A model that has not declared an owned writer is refused before any
+    # session state opens or peer storage is quiesced.
+    with pytest.raises(RuntimeError, match="immutable"):
+        with weight_update_session([model], require_complete=False, cpu_group=None):
+            raise AssertionError("body must not run without an owned writer")
+    assert store.events == []
+    assert not model._weight_update_active
+    with pytest.raises(RuntimeError, match="immutable"):
+        manager.prepare_weight_update()
+    assert store.events == []
+    manager.enable_owned_updates()
+
     # Preflight failure aborts before quiescing peer storage.
     with pytest.raises(ValueError, match="bad checkpoint"):
         with weight_update_session(
@@ -287,4 +311,22 @@ def test_peer_weight_update_and_sleep_wake_preserve_view_addresses():
             assert float(layer.weight[0, 0]) == 31.0 + index
             assert float(layer.weight[2, 0]) == 41.0 + index
     assert [layer.weight.data_ptr() for layer in layers] == addresses
+
+    # A wrapper that holds the model without delegating its controller still
+    # quiesces and refreshes the model's peer storage.
+    class _Wrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = model
+
+        def load_weights(self, weights):
+            self.language_model.load_weights(weights)
+
+    store.events.clear()
+    model.events.clear()
+    wrapper = _Wrapper()
+    with weight_update_session([wrapper], require_complete=False, cpu_group=None):
+        wrapper.load_weights([("0", torch.tensor(51.0)), ("1", torch.tensor(52.0))])
+    assert store.events == ["prepare", "refresh"]
+    assert model.events == ["load", "post_load"]
     manager.close()

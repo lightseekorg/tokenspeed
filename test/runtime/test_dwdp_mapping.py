@@ -18,6 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import os
+import sys
+
 import pytest
 
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -27,6 +30,12 @@ from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import DpForwardMetadata
 from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+# CI registration (AST-parsed, runtime no-op).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 def _mapping(rank, *, sharing_size):
@@ -145,8 +154,6 @@ def test_cli_selects_storage_separately_from_execution():
         ["--moe-tp-size", "16"],
         ["--kvstore-storage-backend", "mooncake"],
         ["--enable-eplb"],
-        ["--enable-memory-saver", "--weight-memory-policy", "cpu_backup"],
-        ["--load-format", "dummy"],
         ["--load-format", "extensible"],
     ],
 )
@@ -238,7 +245,7 @@ def test_no_attention_dp_means_no_dp_group():
     )
 
 
-@pytest.mark.parametrize("load_format", ["auto", "safetensors"])
+@pytest.mark.parametrize("load_format", ["auto", "safetensors", "dummy"])
 def test_peer_weights_accept_supported_checkpoint_loaders(load_format):
     assert (
         prepare_server_args(BASE + ["--load-format", load_format]).load_format
@@ -246,19 +253,31 @@ def test_peer_weights_accept_supported_checkpoint_loaders(load_format):
     )
 
 
-def test_peer_weights_accept_npu_dummy_checkpoint_loader():
+@pytest.mark.parametrize(
+    "policy,extra",
+    [
+        ("cpu_backup", []),
+        (
+            "discard",
+            [
+                "--model-update-config",
+                "{}",
+                "--model-update-sdk-module",
+                "test_sdk",
+                "--model-update-engine-type",
+                "fluent_llm",
+                "--model-update-draft-weights",
+                "retain",
+            ],
+        ),
+    ],
+)
+def test_peer_weights_accept_cuda_memory_saver(policy, extra):
     args = prepare_server_args(
-        BASE
-        + [
-            "--device",
-            "npu",
-            "--disable-prefill-graph",
-            "--disable-pdl",
-            "--load-format",
-            "dummy",
-        ]
+        BASE + ["--enable-memory-saver", "--weight-memory-policy", policy, *extra]
     )
-    assert args.load_format == "dummy"
+    assert args.enable_memory_saver
+    assert args.weight_memory_policy == policy
 
 
 @pytest.mark.parametrize("role", ["decode", "null"])
@@ -331,3 +350,41 @@ def test_peer_weights_accept_prefill_graph_or_eager_execution(graph_args):
         assert not args.enforce_eager
         assert not args.disable_prefill_graph
         assert args.prefill_graph_max_tokens == 8192
+
+
+def test_dense_weights_share_the_expert_storage_group():
+    args = prepare_server_args(
+        BASE
+        + [
+            "--dense-weight-sharing-size",
+            "16",
+            "--enforce-eager",
+            "--disable-prefill-graph",
+        ]
+    )
+    args.mapping.rank = 11
+    assert args.mapping.dense_weight_sharing_size == 16
+    assert args.mapping.moe_weight_group == tuple(range(16))
+    assert args.mapping.attn.tp_group == args.mapping.moe.tp_ep_group == (11,)
+    assert not args.mapping.requires_forward_coordination
+
+
+def test_dense_weights_reject_a_different_storage_group():
+    with pytest.raises(ValueError, match="same group size"):
+        prepare_server_args(
+            BASE
+            + [
+                "--dense-weight-sharing-size",
+                "8",
+                "--enforce-eager",
+                "--disable-prefill-graph",
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "execution", [[], ["--enforce-eager"], ["--disable-prefill-graph"]]
+)
+def test_dense_weights_require_eager_prefill(execution):
+    with pytest.raises(ValueError, match="eager prefill"):
+        prepare_server_args(BASE + ["--dense-weight-sharing-size", "16", *execution])

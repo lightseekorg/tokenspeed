@@ -39,7 +39,9 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=5, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 @pytest.mark.parametrize(
@@ -81,7 +83,7 @@ def test_nccl_suspend_without_a_process_group_is_a_no_op():
 
 
 @torch.no_grad()
-def _projection_sleep_worker(rank, rendezvous):
+def _projection_sleep_worker(rank, rendezvous, row_parallel):
     import torch.distributed as dist
 
     from tokenspeed.runtime.distributed.comm_backend.registry import (
@@ -98,6 +100,7 @@ def _projection_sleep_worker(rank, rendezvous):
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.model_runner import ModelRunner
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.linear import DPRowParallelLinear
     from tokenspeed.runtime.models.kimi_k3_projection import KimiMLAColumnProj
     from tokenspeed.runtime.utils.env import global_server_args_dict
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
@@ -174,9 +177,13 @@ def _projection_sleep_worker(rank, rendezvous):
             with saver.cuda_graph(
                 self.graph, pool=None, stream=self.stream, tag="cuda_graph"
             ):
-                self.output = self.model_runner.model.forward_intermediate(
-                    self.inputs, ctx=self.ctx
-                ).clone()
+                if row_parallel:
+                    result = self.model_runner.model(self.inputs, ctx=self.ctx)[0]
+                else:
+                    result = self.model_runner.model.forward_intermediate(
+                        self.inputs, ctx=self.ctx
+                    )
+                self.output = result.clone()
 
         def replay(self):
             self.graph.replay()
@@ -184,18 +191,31 @@ def _projection_sleep_worker(rank, rendezvous):
 
     values = (torch.arange(features).remainder(127) + rank).to(torch.bfloat16)
     values = values.expand(rows, features).contiguous()
-    expected = values[:, torch.arange(columns) % features]
+    expected = values[
+        :, torch.arange(columns) % (features // world if row_parallel else features)
+    ]
     with saver.region(tag="weights", enable_cpu_backup=True), torch.device(device):
-        model = KimiMLAColumnProj(
-            features,
-            columns,
-            DenseLayerMapping(rank=rank, world_size=world, tp_size=world, dp_size=1),
-            False,
-            "qkv_a",
+        parallel = DenseLayerMapping(
+            rank=rank, world_size=world, tp_size=world, dp_size=1
         )
+        if row_parallel:
+            model = DPRowParallelLinear(
+                features,
+                columns,
+                parallel=parallel,
+                params_dtype=torch.bfloat16,
+                quant_config=None,
+                prefix="o_proj",
+            )
+        else:
+            model = KimiMLAColumnProj(features, columns, parallel, False, "qkv_a")
         local = torch.arange(model.weight.shape[0])
         model.weight.zero_()
-        model.weight[local, (rank * model.weight.shape[0] + local) % features] = 1
+        if row_parallel:
+            if rank == 0:
+                model.weight[local, local % (features // world)] = 1
+        else:
+            model.weight[local, (rank * model.weight.shape[0] + local) % features] = 1
         model.quant_method.process_weights_after_loading(model)
         inputs = values.to(device)
     del local
@@ -214,25 +234,45 @@ def _projection_sleep_worker(rank, rendezvous):
         collective_global_num_tokens=[rows] * world,
     )
     executor = ProjectionExecutor(runner, inputs, ctx)
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     host = HostDataPlane(
         handle,
         profiler=None,
-        regions=memory_regions(handle, saver, nccl_suspendable=True),
+        regions=memory_regions(
+            handle,
+            saver,
+            graph_tag="cuda_graph",
+            nccl_suspendable=True,
+            synchronize_kv_before_registration=False,
+        ),
         report_compiles=False,
         max_encoder_tokens=None,
         attn_tp_cpu_group=cpu_group,
         epd_publisher=None,
         starting=False,
+        defer_recurrent_state=False,
         replica_memory_transitions=False,
     )
     executor.capture_graphs(entries=None, observer=None)
     torch.testing.assert_close(executor.replay(), expected, rtol=0, atol=0)
     for cycle in range(2):
         workspace = model.projection_workspace
-        native = workspace.fused_column
+        native = workspace.fused_row if row_parallel else workspace.fused_column
         assert native is not None
-        symmetric_bytes = native.a.nbytes + native.receive.nbytes
+        symmetric_bytes = (
+            sum(
+                t.nbytes
+                for t in (
+                    native.a,
+                    native.receive,
+                    native.ready,
+                    native.ack,
+                    native.input_flags,
+                )
+            )
+            if row_parallel
+            else native.inputs.nbytes + native.receive.nbytes + native.control.nbytes
+        )
         host.release_memory(["weights", "cuda_graph"])
         torch.cuda.empty_cache()
         free_before = torch.cuda.mem_get_info(device)[0]
@@ -257,7 +297,12 @@ def _projection_sleep_worker(rank, rendezvous):
         dist.barrier(group=cpu_group)
         host.finish_memory_resume()
         assert model.projection_workspace is not workspace
-        assert model.projection_workspace.fused_column is not None
+        native = (
+            model.projection_workspace.fused_row
+            if row_parallel
+            else model.projection_workspace.fused_column
+        )
+        assert native is not None
         assert (model.weight.data_ptr(), inputs.data_ptr()) == (
             weight_pointer,
             input_pointer,
@@ -275,7 +320,8 @@ def _projection_sleep_worker(rank, rendezvous):
     dist.destroy_process_group()
 
 
-def test_bf16_projection_two_nccl_sleep_wake_cycles(tmp_path):
+@pytest.mark.parametrize("row_parallel", [False, True])
+def test_bf16_projection_two_nccl_sleep_wake_cycles(tmp_path, row_parallel):
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -292,7 +338,7 @@ def test_bf16_projection_two_nccl_sleep_wake_cycles(tmp_path):
     ).configure_subprocess():
         torch.multiprocessing.spawn(
             _projection_sleep_worker,
-            args=((tmp_path / "rendezvous").as_uri(),),
+            args=((tmp_path / "rendezvous").as_uri(), row_parallel),
             nprocs=4,
             join=True,
         )

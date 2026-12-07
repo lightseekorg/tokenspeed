@@ -79,8 +79,7 @@ Only an **unset** environment variable skips the test. Once set, even a
 blank value, invalid config, unavailable dependency, missing CUDA device,
 missing native library or model-loading failure fails the requested gate.
 Retain the configuration, checkpoint revision, engine logs, hardware and
-software versions with any claimed result. No GPU serving run is recorded
-by this change.
+software versions with any claimed result. No GPU serving result has been recorded yet.
 
 ## Configuration
 

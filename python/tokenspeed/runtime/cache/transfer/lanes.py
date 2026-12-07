@@ -36,13 +36,14 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import psutil
 import torch
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
+    BlockTransferBatch,
     HostTransferGeometry,
     HostTransferWorkspace,
     StagingBuffer,
@@ -428,7 +429,7 @@ class HostTransferLane:
 
     def _stage(
         self,
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         device_buffers,
         host_buffer,
@@ -475,7 +476,7 @@ class HostTransferLane:
     def _start(
         self,
         direction: str,
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         device_buffers,
         host_buffer,
@@ -484,7 +485,7 @@ class HostTransferLane:
         prerequisite_stream,
         backend: str,
     ):
-        """Launch one whole-geometry batch on ``stream``; return its completion event.
+        """Launch one whole-geometry batch on ``stream`` and return its event.
 
         No layer-ready flags in either direction: a D2H's sources are read by
         nobody until the ACK, and an H2D's destinations are read by nothing in
@@ -493,7 +494,8 @@ class HostTransferLane:
 
         Args:
             direction: ``"d2h"`` or ``"h2d"``.
-            transfers: ``(group_index, device_block_id, host_block_id)`` rows,
+            transfers: A :class:`BlockTransferBatch` or sequence of
+                ``(group_index, device_block_id, host_block_id)`` rows with
                 1-based local block ids. Empty when every row of the op
                 belongs to other KVP ranks: the op then completes as an empty
                 copy -- nothing is staged and the transport is never asked for
@@ -546,11 +548,19 @@ class HostTransferLane:
         finish.record(stream)
         return finish
 
-    def start_d2h(self, transfers: Sequence[tuple[int, int, int]], **launch):
+    def start_d2h(
+        self,
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
+        **launch,
+    ):
         """Launch one Device-to-Host batch; arguments as for :meth:`_start`."""
         return self._start("d2h", transfers, **launch)
 
-    def start_h2d(self, transfers: Sequence[tuple[int, int, int]], **launch):
+    def start_h2d(
+        self,
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
+        **launch,
+    ):
         """Launch one Host-to-Device batch; arguments as for :meth:`_start`."""
         return self._start("h2d", transfers, **launch)
 
@@ -572,14 +582,18 @@ class CompletionQueue:
         with self._lock:
             self._pending.append((finish_event, payload))
 
-    def pop_ready(self) -> list:
-        """Release the payloads whose events completed, oldest first. Never blocks."""
+    def pop_ready(self, *, on_ready: Callable[[Any], Any] | None = None) -> list:
+        """Release ready payloads, oldest first; never wait for a device event.
+
+        An optional, CPU-only observer freezes metadata immediately after each
+        successful query, before later queries or the caller processes any ACKs.
+        """
         ready = []
         with self._lock:
             still = []
             for finish_event, payload in self._pending:
                 if finish_event.query():
-                    ready.append(payload)
+                    ready.append(payload if on_ready is None else on_ready(payload))
                 else:
                     still.append((finish_event, payload))
             self._pending = still

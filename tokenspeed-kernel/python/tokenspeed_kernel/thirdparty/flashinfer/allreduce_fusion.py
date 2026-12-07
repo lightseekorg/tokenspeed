@@ -21,7 +21,11 @@
 """FlashInfer LL/BT/HT behind one workspace.
 
 The pinned FlashInfer version includes the H3584 HT kernel and tuning presets.
-LL/BT routes cap at 1024 tokens; HT covers the full serving capacity.
+``allreduce_fusion_config`` routes up to 32 tokens to LL, up to 1024 to BT and
+the rest of the serving capacity to HT, except on SM107, where BT serves every
+M above 32. There BT measured faster than the GB300 HT presets at 1025 to 8192
+rows at TP4 and TP8 (TP16 and larger M are unmeasured), while its workspace
+takes about 43 KB per row of capacity against 14 KB for HT.
 """
 
 from __future__ import annotations
@@ -41,8 +45,8 @@ def allreduce_fusion_support_error(group, hidden_size, top_k, max_num_tokens, dt
     if not torch.cuda.is_available():
         return "CUDA is unavailable"
     device = torch.device("cuda", torch.cuda.current_device())
-    if not (10, 0) <= torch.cuda.get_device_capability(device) <= (10, 3):
-        return "allreduce fusion requires data-center Blackwell"
+    if not (10, 0) <= torch.cuda.get_device_capability(device) <= (10, 7):
+        return "allreduce fusion requires an SM100 to SM107 GPU"
     try:
         import torch.distributed._symmetric_memory as symm_mem
         from flashinfer.comm import allreduce_fusion
@@ -78,96 +82,139 @@ def allreduce_fusion_support_error(group, hidden_size, top_k, max_num_tokens, dt
     return None
 
 
+def allreduce_fusion_config(tp_size: int, hidden_size: int, top_k: int):
+    """FlashInfer routes of the fused all-reduce, by token count M.
+
+    LL serves up to 32 rows and BT up to 1024; the GB300 H3584 HT presets serve
+    larger M. A profile keyed to compute capability (10, 7), which FlashInfer
+    prefers on SM107, routes every M above 32 to BT instead.
+
+    Args:
+        tp_size: Ranks of the all-reduce group.
+        hidden_size: Routed latent width.
+        top_k: Expert contributions per token.
+
+    Returns:
+        The ``MNNVLCuteDSLConfig`` the workspace resolves per architecture.
+    """
+    from flashinfer.comm.mnnvl_cutedsl.config import (
+        KernelTarget,
+        MNNVLCuteDSLConfig,
+        MRangeDispatch,
+        ProtocolKind,
+        StaticProfile,
+    )
+    from flashinfer.comm.mnnvl_cutedsl.kernel_bt.protocol import (
+        BTAllReduceTuning,
+        BTCollectiveTuning,
+        BTFinalizeTuning,
+    )
+    from flashinfer.comm.mnnvl_cutedsl.kernel_ht.protocol import (
+        HT_ALL_REDUCE_GB300_H3584,
+        HT_FINALIZE_GB300_H3584_K16,
+    )
+    from flashinfer.comm.mnnvl_cutedsl.kernel_ll.protocol import (
+        LLAllReduceTuning,
+        LLCollectiveTuning,
+        LLFinalizeTuning,
+    )
+
+    ll_collective = LLCollectiveTuning(
+        cluster_size=8, rank_lanes=1, threads=128, enable_pdl=True
+    )
+    bt_collective = BTCollectiveTuning(
+        reduction_threads=224, rms_threads=448, enable_pdl=True
+    )
+    ll_finalize = KernelTarget(
+        ProtocolKind.LL,
+        LLFinalizeTuning(
+            elements_per_thread=4,
+            threads=128,
+            prefetch_group=16,
+            load_shared_expert_before_pdl=False,
+            collective=ll_collective,
+        ),
+    )
+    bt_finalize = KernelTarget(
+        ProtocolKind.BT,
+        BTFinalizeTuning(
+            elements_per_thread=2,
+            threads=256,
+            prefetch_group=1,
+            load_shared_expert_before_pdl=False,
+            collective=bt_collective,
+        ),
+    )
+    # SM107: 5% faster than bt_finalize at 64 rows, 18-19% at 512-1024, 22-23% at 8192.
+    sm107_bt_finalize = KernelTarget(
+        ProtocolKind.BT,
+        BTFinalizeTuning(
+            elements_per_thread=4,
+            threads=128,
+            prefetch_group=16,
+            load_shared_expert_before_pdl=False,
+            collective=bt_collective,
+        ),
+    )
+    ht_finalize = KernelTarget(ProtocolKind.HT, HT_FINALIZE_GB300_H3584_K16)
+    ll_all_reduce = KernelTarget(
+        ProtocolKind.LL,
+        LLAllReduceTuning(
+            publish_elements_per_thread=8,
+            publish_threads=128,
+            publish_release_before_store=False,
+            collective=ll_collective,
+        ),
+    )
+    bt_all_reduce = KernelTarget(
+        ProtocolKind.BT,
+        BTAllReduceTuning(
+            publish_threads=256,
+            publish_vectors_per_thread=1,
+            collective=bt_collective,
+        ),
+    )
+    ht_all_reduce = KernelTarget(ProtocolKind.HT, HT_ALL_REDUCE_GB300_H3584)
+
+    def profile(upper_bounds, finalize, all_reduce, compute_capability):
+        return StaticProfile(
+            tp_size=tp_size,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            dtype=torch.bfloat16,
+            finalize_routes=MRangeDispatch(upper_bounds=upper_bounds, targets=finalize),
+            all_reduce_routes=MRangeDispatch(
+                upper_bounds=upper_bounds, targets=all_reduce
+            ),
+            compute_capability=compute_capability,
+        )
+
+    return MNNVLCuteDSLConfig(
+        profiles=(
+            profile(
+                (32, None),
+                (ll_finalize, sm107_bt_finalize),
+                (ll_all_reduce, bt_all_reduce),
+                (10, 7),
+            ),
+            profile(
+                (32, 1024, None),
+                (ll_finalize, bt_finalize, ht_finalize),
+                (ll_all_reduce, bt_all_reduce, ht_all_reduce),
+                None,
+            ),
+        )
+    )
+
+
 class MNNVLAllReduceFusionBackend:
-    """Own both input forms and all three protocol workspaces before capture."""
+    """Own both input forms and the routed protocols' workspaces before capture."""
 
     def __init__(self, group, hidden_size, top_k, max_num_tokens, rms_eps):
-        from flashinfer.comm.mnnvl_cutedsl.config import (
-            KernelTarget,
-            MNNVLCuteDSLConfig,
-            MRangeDispatch,
-            ProtocolKind,
-            StaticProfile,
-        )
-        from flashinfer.comm.mnnvl_cutedsl.kernel_bt.protocol import (
-            BTAllReduceTuning,
-            BTCollectiveTuning,
-            BTFinalizeTuning,
-        )
-        from flashinfer.comm.mnnvl_cutedsl.kernel_ht.protocol import (
-            HT_ALL_REDUCE_GB300_H3584,
-            HT_FINALIZE_GB300_H3584_K16,
-        )
-        from flashinfer.comm.mnnvl_cutedsl.kernel_ll.protocol import (
-            LLAllReduceTuning,
-            LLCollectiveTuning,
-            LLFinalizeTuning,
-        )
         from flashinfer.comm.mnnvl_cutedsl_ar import (
             MNNVLCuteDSLAllReduceFusionWorkspace,
         )
 
-        ll_collective = LLCollectiveTuning(
-            cluster_size=8, rank_lanes=1, threads=128, enable_pdl=True
-        )
-        bt_collective = BTCollectiveTuning(
-            reduction_threads=224, rms_threads=448, enable_pdl=True
-        )
-        profile = StaticProfile(
-            tp_size=group.size(),
-            hidden_size=hidden_size,
-            top_k=top_k,
-            dtype=torch.bfloat16,
-            finalize_routes=MRangeDispatch(
-                upper_bounds=(32, 1024, None),
-                targets=(
-                    KernelTarget(
-                        ProtocolKind.LL,
-                        LLFinalizeTuning(
-                            elements_per_thread=4,
-                            threads=128,
-                            prefetch_group=16,
-                            load_shared_expert_before_pdl=False,
-                            collective=ll_collective,
-                        ),
-                    ),
-                    KernelTarget(
-                        ProtocolKind.BT,
-                        BTFinalizeTuning(
-                            elements_per_thread=2,
-                            threads=256,
-                            prefetch_group=1,
-                            load_shared_expert_before_pdl=False,
-                            collective=bt_collective,
-                        ),
-                    ),
-                    KernelTarget(ProtocolKind.HT, HT_FINALIZE_GB300_H3584_K16),
-                ),
-            ),
-            all_reduce_routes=MRangeDispatch(
-                upper_bounds=(32, 1024, None),
-                targets=(
-                    KernelTarget(
-                        ProtocolKind.LL,
-                        LLAllReduceTuning(
-                            publish_elements_per_thread=8,
-                            publish_threads=128,
-                            publish_release_before_store=False,
-                            collective=ll_collective,
-                        ),
-                    ),
-                    KernelTarget(
-                        ProtocolKind.BT,
-                        BTAllReduceTuning(
-                            publish_threads=256,
-                            publish_vectors_per_thread=1,
-                            collective=bt_collective,
-                        ),
-                    ),
-                    KernelTarget(ProtocolKind.HT, HT_ALL_REDUCE_GB300_H3584),
-                ),
-            ),
-        )
         self._workspace = MNNVLCuteDSLAllReduceFusionWorkspace(
             tp_size=group.size(),
             tp_rank=group.rank(),
@@ -182,7 +229,7 @@ class MNNVLAllReduceFusionBackend:
             include_shared_expert=False,
             add_residual=False,
             write_residual_output=False,
-            config=MNNVLCuteDSLConfig(profiles=(profile,)),
+            config=allreduce_fusion_config(group.size(), hidden_size, top_k),
         )
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.output = torch.empty(

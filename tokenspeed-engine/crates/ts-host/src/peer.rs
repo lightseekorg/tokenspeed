@@ -24,23 +24,25 @@
 //! data plane reports each plan's landing fence through.
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use ts_collective::{Group, Mesh};
 use ts_control::{
     disk::DiskTier,
     peer::{
-        geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
+        geometry::{DeviceField, HostGroup, HostPool, RankGeometry, Spans},
         landing::Timeouts,
         push::{EngineWriter, PushEndpoint, PushSource},
-        read::EngineReader,
+        read::{EngineReader, PageReader},
         registered::{Member, Replica},
-        Peer, PeerFence, PeerListener, PeerProgress, PeerSettings, PeerTransfers,
+        Peer, PeerFence, PeerListener, PeerSettings, PeerTransfers, Registration,
+        RegistrationGeometry,
     },
 };
 use ts_scheduler::Scheduler;
@@ -112,41 +114,14 @@ impl Settings {
             return Ok(None);
         }
         let geometry = settings.getattr("geometry")?;
-        let device = geometry
-            .getattr("device")?
-            .try_iter()?
-            .map(|field| {
-                let field = field?;
-                Ok(DeviceField {
-                    group_id: field.getattr("group")?.extract()?,
-                    field_id: field.getattr("field_id")?.extract()?,
-                    address: field.getattr("address")?.extract()?,
-                    page_stride: field.getattr("page_stride")?.extract()?,
-                    bytes: field.getattr("bytes")?.extract()?,
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let host = geometry.getattr("host")?;
-        let host = if host.is_none() {
-            None
-        } else {
-            Some(HostPool {
-                address: host.getattr("address")?.extract()?,
-                groups: host
-                    .getattr("groups")?
-                    .try_iter()?
-                    .map(|group| {
-                        let group = group?;
-                        Ok(HostGroup {
-                            parent_bytes: group.getattr("parent_bytes")?.extract()?,
-                            packing: group.getattr("packing")?.extract()?,
-                            block_bytes: group.getattr("block_bytes")?.extract()?,
-                            field_offsets: group.getattr("field_offsets")?.extract()?,
-                        })
-                    })
-                    .collect::<PyResult<Vec<_>>>()?,
-            })
-        };
+        let RegistrationGeometry {
+            device,
+            host,
+            regions,
+            contract,
+            host_bounds,
+            semantic,
+        } = registration_geometry(&geometry)?;
         Ok(Some(Self {
             peer: PeerSettings {
                 name: settings.getattr("name")?.extract()?,
@@ -173,14 +148,177 @@ impl Settings {
             local_ip: settings.getattr("local_ip")?.extract()?,
             protocol: settings.getattr("protocol")?.extract()?,
             ib_device: settings.getattr("ib_device")?.extract()?,
-            regions: geometry.getattr("regions")?.extract()?,
-            contract: geometry.getattr("transfer_contract")?.extract()?,
-            host_bounds: geometry.getattr("host_virtual_bounds")?.extract()?,
-            semantic_id: settings.getattr("semantic_id")?.extract()?,
+            regions,
+            contract,
+            host_bounds,
+            semantic_id: semantic.into(),
             source_role: settings.getattr("source_role")?.extract()?,
             device,
             host,
         }))
+    }
+}
+
+pub(crate) fn registration_geometry(geometry: &Bound<'_, PyAny>) -> PyResult<RegistrationGeometry> {
+    let device = geometry
+        .getattr("device")?
+        .try_iter()?
+        .map(|field| {
+            let field = field?;
+            Ok(DeviceField {
+                group_id: field.getattr("group")?.extract()?,
+                field_id: field.getattr("field_id")?.extract()?,
+                address: field.getattr("address")?.extract()?,
+                page_stride: field.getattr("page_stride")?.extract()?,
+                bytes: field.getattr("bytes")?.extract()?,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let host = geometry.getattr("host")?;
+    let host = if host.is_none() {
+        None
+    } else {
+        Some(HostPool {
+            address: host.getattr("address")?.extract()?,
+            groups: host
+                .getattr("groups")?
+                .try_iter()?
+                .map(|group| {
+                    let group = group?;
+                    Ok(HostGroup {
+                        parent_bytes: group.getattr("parent_bytes")?.extract()?,
+                        packing: group.getattr("packing")?.extract()?,
+                        block_bytes: group.getattr("block_bytes")?.extract()?,
+                        field_offsets: group.getattr("field_offsets")?.extract()?,
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?,
+        })
+    };
+    Ok(RegistrationGeometry {
+        device,
+        host,
+        regions: geometry.getattr("regions")?.extract()?,
+        contract: geometry.getattr("transfer_contract")?.extract()?,
+        host_bounds: geometry.getattr("host_virtual_bounds")?.extract()?,
+        semantic: geometry.getattr("semantic_id")?.extract()?,
+    })
+}
+
+#[derive(Default)]
+struct RemappableReader(RwLock<Option<Arc<ts_mooncake::Engine>>>);
+
+impl PageReader for RemappableReader {
+    fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+        let engine = self.0.read();
+        engine
+            .as_ref()
+            .ok_or("peer cache is not registered")?
+            .read(session, &spans.sources, &spans.destinations, &spans.lengths)
+            .map_err(|error| error.to_string())
+    }
+}
+
+struct NativeRegistration {
+    reader: Arc<RemappableReader>,
+    library: PathBuf,
+    local_ip: String,
+    protocol: String,
+    ib_device: String,
+    regions: Vec<usize>,
+    sessions: HashSet<String>,
+    push: String,
+    accepts_reads: bool,
+}
+
+// Keep collided listeners alive during selection so the allocator cannot
+// repeatedly hand this rank the very same retired port on the next attempt.
+const SESSION_ATTEMPTS: usize = 16;
+
+fn open_fresh_session<T>(
+    used: &mut HashSet<String>,
+    mut open: impl FnMut() -> Result<T, String>,
+    name: impl Fn(&T) -> &str,
+) -> Result<T, String> {
+    let mut collisions = Vec::new();
+    for _ in 0..SESSION_ATTEMPTS {
+        let session = open()?;
+        if used.insert(name(&session).to_owned()) {
+            return Ok(session);
+        }
+        collisions.push(session);
+    }
+    Err(format!(
+        "Mooncake returned retired peer sessions in {SESSION_ATTEMPTS} attempts"
+    ))
+}
+
+impl Registration for NativeRegistration {
+    fn release(&mut self) -> Result<(), String> {
+        let mut engine = self.reader.0.write();
+        while let Some(&address) = self.regions.last() {
+            engine
+                .as_ref()
+                .expect("registration owns its engine")
+                .unregister(address)
+                .map_err(|error| error.to_string())?;
+            self.regions.pop();
+        }
+        engine.take();
+        Ok(())
+    }
+
+    fn prepare(&mut self, geometry: RegistrationGeometry) -> Result<Arc<Replica>, String> {
+        let mut current = self.reader.0.write();
+        if current.is_some() {
+            return Err("the previous peer session still owns registered memory".into());
+        }
+        let library =
+            ts_mooncake::Library::load(&self.library).map_err(|error| error.to_string())?;
+        let engine = Arc::new(open_fresh_session(
+            &mut self.sessions,
+            || {
+                ts_mooncake::Engine::start(
+                    library.clone(),
+                    &self.local_ip,
+                    &self.protocol,
+                    &self.ib_device,
+                )
+                .map_err(|error| error.to_string())
+            },
+            ts_mooncake::Engine::session_id,
+        )?);
+        let session = engine.session_id().to_owned();
+        let member = Member {
+            geometry: RankGeometry {
+                session,
+                device: geometry.device,
+                host: geometry.host,
+                push: Some(self.push.clone()),
+            },
+            bounds: geometry.host_bounds,
+            disk_bounds: Vec::new(),
+            regions: geometry
+                .regions
+                .iter()
+                .map(|&(a, n)| (a as u64, n as u64))
+                .collect(),
+        };
+        let layout = Replica::register(
+            geometry.semantic,
+            &geometry.contract,
+            &[member.encode(0)],
+            self.accepts_reads,
+        )
+        .ok_or("restored peer cache has an invalid registered layout")?;
+        *current = Some(engine.clone());
+        for (address, length) in geometry.regions {
+            engine
+                .register(address, length)
+                .map_err(|error| error.to_string())?;
+            self.regions.push(address);
+        }
+        Ok(Arc::new(layout))
     }
 }
 
@@ -195,7 +333,13 @@ pub fn start(
     scheduler: Arc<Mutex<Scheduler>>,
     outbox: &Outbox,
     disk: Option<&DiskTier>,
+    remappable: bool,
 ) -> Result<Peer, String> {
+    if remappable && (replica.size() != 1 || disk.is_some()) {
+        return Err(
+            "remappable peer cache requires one member per replica and no Disk tier".into(),
+        );
+    }
     let library =
         ts_mooncake::Library::load(&settings.library).map_err(|error| error.to_string())?;
     if !library.reads() {
@@ -239,22 +383,14 @@ pub fn start(
         host: settings.host,
         push: Some(push.name().to_owned()),
     };
-    let gathered = mesh
-        .all_gather(replica, &local.encode())
-        .map_err(|error| error.to_string())?;
-    let geometries = gathered
-        .iter()
-        .map(|bytes| RankGeometry::decode(bytes))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("a replica member's peer geometry does not decode")?;
     // Agree capability and rank-independent contract before any conditional
     // collective. All ranks participate even when one lacks a pinned identity.
     let mut capability = Vec::new();
     if !settings.contract.is_empty()
         && settings.semantic_id.len() == 32
         && matches!(
-            (settings.source_role.as_str(), geometries.len()),
-            ("prefill", 8) | ("decode", 1)
+            (settings.source_role.as_str(), replica.size()),
+            ("prefill" | "null", 1..=256) | ("decode", 1..=256)
         )
     {
         capability.extend_from_slice(&settings.semantic_id);
@@ -300,30 +436,33 @@ pub fn start(
                 .try_into()
                 .map_err(|_| "invalid peer semantic digest")?;
             Some(Arc::new(
-                Replica::register(digest, &settings.contract, &members)
-                    .ok_or("invalid registered peer layout")?,
+                Replica::register(
+                    digest,
+                    &settings.contract,
+                    &members,
+                    settings.source_role != "decode",
+                )
+                .ok_or("invalid registered peer layout")?,
             ))
         } else {
             None
         };
-    if !settings.contract.is_empty()
-        && settings.source_role == "prefill"
-        && geometries.len() == 8
-        && registered.is_none()
-    {
-        return Err(
-            "TP8/KVP8 peer reader requires a pinned weight identity and a common registered layout"
-                .into(),
-        );
-    }
+    let layout = registered.ok_or(
+        "peer sharing requires a common identity and registered layout on every replica member",
+    )?;
+    let retirement_bound_ms =
+        resolve_retirement_bound_ms(std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS"))?;
     if let Some((executor, disk_layout, ring, slot_bytes)) = push_source {
-        push.serve(PushSource {
-            executor,
-            disk_layout,
-            ring,
-            slot_bytes,
-            writer: Arc::new(EngineWriter(engine.clone())),
-        })
+        push.serve_bounded(
+            PushSource {
+                executor,
+                disk_layout,
+                ring,
+                slot_bytes,
+                writer: Arc::new(EngineWriter(engine.clone())),
+            },
+            std::time::Duration::from_millis(retirement_bound_ms.into()),
+        )
         .map_err(|error| error.to_string())?;
     }
     tracing::debug!(
@@ -339,13 +478,10 @@ pub fn start(
             .collect::<Vec<_>>(),
         "peer geometry"
     );
-    let progress = PeerProgress::for_replica(geometries.len(), &mut scheduler.lock())
-        .map_err(|error| error.to_string())?;
     // Replicas read only holders of the same namespace; a mismatch answers
     // as a miss, so the namespace is worth seeing in the log.
     tracing::info!(
-        ?progress,
-        members = geometries.len(),
+        members = replica.size(),
         name = settings.peer.name,
         session = engine.session_id(),
         incarnation = settings.peer.incarnation,
@@ -353,7 +489,7 @@ pub fn start(
         weight_version = settings.peer.weight_version,
         "peer prefix sharing up"
     );
-    let mut listener = if replica.index() == 0 {
+    let listener = if replica.index() == 0 {
         Some(
             PeerListener::bind_node(
                 mesh,
@@ -367,69 +503,63 @@ pub fn start(
     } else {
         None
     };
-    if let (Some(listener), Some(layout)) = (listener.as_mut(), registered.as_ref()) {
-        listener.set_registered_layout(layout.clone());
-    }
-    let channel = listener.as_ref().map(PeerListener::versioned_channel);
-    let name = settings.peer.name.clone();
-    let incarnation = settings.peer.incarnation;
+    let (reader, registration): (Arc<dyn PageReader>, Option<NativeRegistration>) = if remappable {
+        let reader = Arc::new(RemappableReader::default());
+        let registration = NativeRegistration {
+            reader: reader.clone(),
+            library: settings.library,
+            local_ip: settings.local_ip,
+            protocol: settings.protocol,
+            ib_device: settings.ib_device,
+            regions: settings.regions.iter().map(|&(a, _)| a).collect(),
+            sessions: HashSet::from([engine.session_id().to_owned()]),
+            push: push.name().to_owned(),
+            accepts_reads: settings.source_role != "decode",
+        };
+        *reader.0.write() = Some(engine);
+        (reader, Some(registration))
+    } else {
+        (Arc::new(EngineReader(engine)), None)
+    };
     let mut peer = Peer::start(
         settings.peer,
-        progress,
         replica.index(),
-        geometries,
+        layout,
         listener,
         scheduler,
         PeerTransfers {
-            reader: Arc::new(EngineReader(engine)),
+            reader,
             pusher: Arc::new(push),
         },
+        retirement_bound_ms,
     )
     .map_err(|error| error.to_string())?;
-    if let Some(layout) = registered {
-        let retirement_env = std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS");
-        let retirement_env_unset = matches!(retirement_env, Err(std::env::VarError::NotPresent));
-        let retirement_bound_ms =
-            resolve_retirement_bound_ms(retirement_env, layout.can_push_disk())?;
-        if replica.index() == 0 {
-            if retirement_bound_ms == 0 {
-                tracing::warn!(
-                    disk_push = layout.can_push_disk(),
-                    "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS is unset (0); orphaned grants from crashed readers retain holder pins until restart"
-                );
-            } else if layout.can_push_disk() && retirement_env_unset {
-                tracing::info!(
-                    retirement_bound_ms,
-                    "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS unset on Disk-push holder; defaulting to bounded orphan-grant reclamation"
-                );
-            }
-        }
-        let progress_mesh = if replica.size() > 1 {
-            let listener =
-                ts_collective::Listener::bind(&settings.bind_host).map_err(|e| e.to_string())?;
-            let port = listener.port().map_err(|e| e.to_string())?;
-            let address = format!("{}:{port}", settings.push_host);
-            let addresses = mesh
-                .all_gather(replica, address.as_bytes())
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(String::from_utf8)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            let rank = replica.index();
-            let group =
-                Group::new(0, (0..addresses.len()).collect(), rank).map_err(|e| e.to_string())?;
-            let transport = Mesh::connect(rank, listener, &addresses, Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-            Some((transport, group))
-        } else {
-            None
-        };
-        peer.enable_versioned(layout, name, incarnation, channel, retirement_bound_ms)
-            .map_err(|e| e.to_string())?;
-        peer.start_versioned_progress(progress_mesh)
-            .map_err(|e| e.to_string())?;
+    if let Some(registration) = registration {
+        peer.enable_memory_transitions(Box::new(registration));
     }
+    let progress_mesh = if replica.size() > 1 {
+        let listener =
+            ts_collective::Listener::bind(&settings.bind_host).map_err(|e| e.to_string())?;
+        let port = listener.port().map_err(|e| e.to_string())?;
+        let address = format!("{}:{port}", settings.push_host);
+        let addresses = mesh
+            .all_gather(replica, address.as_bytes())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(String::from_utf8)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let rank = replica.index();
+        let group =
+            Group::new(0, (0..addresses.len()).collect(), rank).map_err(|e| e.to_string())?;
+        let transport = Mesh::connect(rank, listener, &addresses, Duration::from_secs(60))
+            .map_err(|e| e.to_string())?;
+        Some((transport, group))
+    } else {
+        None
+    };
+    peer.start_versioned_progress(progress_mesh)
+        .map_err(|e| e.to_string())?;
     // A second start would be a second peer; there is one per process.
     if outbox.fence.set(peer.fence()).is_err() {
         return Err("the host's peer started twice".to_owned());
@@ -437,26 +567,13 @@ pub fn start(
     Ok(peer)
 }
 
-/// Default orphan-grant reclamation bound (ms past `SUBMIT_WINDOW`) for v1
-/// holders that can push Disk pages when `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS`
-/// is unset. Leaves ~2x headroom past the ~65s cancel+quarantine window while
-/// ensuring crashed readers cannot permanently pin Disk/Device/Host blocks.
-const DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS: u32 = 90_000;
-
-fn resolve_retirement_bound_ms(
-    env_var: Result<String, std::env::VarError>,
-    can_push_disk: bool,
-) -> Result<u32, String> {
+fn resolve_retirement_bound_ms(env_var: Result<String, std::env::VarError>) -> Result<u32, String> {
     match env_var {
         Ok(s) => Ok(s
             .parse::<std::num::NonZeroU32>()
             .map_err(|_| "TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS must be a positive u32")?
             .get()),
-        Err(std::env::VarError::NotPresent) => Ok(if can_push_disk {
-            DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS
-        } else {
-            0
-        }),
+        Err(std::env::VarError::NotPresent) => Ok(ts_control::peer::DEFAULT_RETIREMENT_BOUND_MS),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -466,19 +583,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retirement_bound_defaults_for_disk_holders_and_preserves_explicit_and_non_disk() {
+    fn retries_a_retired_session_without_reusing_it() {
+        let mut used = HashSet::from(["retired".to_owned()]);
+        let mut opened = ["retired", "fresh"].into_iter();
+        let session = open_fresh_session(
+            &mut used,
+            || Ok(opened.next().expect("one collision then a fresh session")),
+            |value| value,
+        )
+        .unwrap();
+        assert_eq!(session, "fresh");
         assert_eq!(
-            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent), true),
-            Ok(DEFAULT_DISK_PUSH_RETIREMENT_BOUND_MS)
+            used,
+            HashSet::from(["retired".to_owned(), "fresh".to_owned()])
         );
+    }
+
+    #[test]
+    fn applies_a_bound_to_repeated_session_collisions() {
+        let mut used = HashSet::from(["retired".to_owned()]);
+        let mut attempts = 0;
+        let result = open_fresh_session(
+            &mut used,
+            || {
+                attempts += 1;
+                Ok("retired")
+            },
+            |value| value,
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, SESSION_ATTEMPTS);
+        assert_eq!(used.len(), 1);
+    }
+
+    #[test]
+    fn retirement_bound_is_shared_by_readers_and_holders() {
         assert_eq!(
-            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent), false),
-            Ok(0)
+            resolve_retirement_bound_ms(Err(std::env::VarError::NotPresent)),
+            Ok(300_000)
         );
-        assert_eq!(
-            resolve_retirement_bound_ms(Ok("45000".into()), true),
-            Ok(45_000)
-        );
-        assert!(resolve_retirement_bound_ms(Ok("0".into()), true).is_err());
+        assert_eq!(resolve_retirement_bound_ms(Ok("45000".into())), Ok(45_000));
+        assert!(resolve_retirement_bound_ms(Ok("0".into())).is_err());
     }
 }

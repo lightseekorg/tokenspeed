@@ -25,10 +25,13 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
+    KdaPrefillConv,
     KdaPrefillResult,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     apply_kda_output_norm,
+    check_kda_output_norm,
 )
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
@@ -41,7 +44,13 @@ from tokenspeed_kernel.signature import format_signatures
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.decode import (
+        kda_retained_verify_fuses_output_norm_gfx950 as _verify_fuses_norm_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.decode import (
         launch_gluon_kda_retained_verify_gfx950 as _retained_verify_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
+        PrefillConv as _PrefillConv,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
         launch_gluon_kda_paged_prefill_gfx950 as _kda_prefill_impl,
@@ -68,11 +77,18 @@ if current_platform().is_amd:
             "dense",
             {torch.float16, torch.bfloat16},
         ),
+        traits={"prefill_conv": frozenset({True})},
         priority=Priority.SPECIALIZED,
     )
-    def gluon_kda_paged_prefill_gfx950(**kwargs) -> KdaPrefillResult:
+    def gluon_kda_paged_prefill_gfx950(
+        *, conv: KdaPrefillConv | None = None, **kwargs
+    ) -> KdaPrefillResult:
         """Run specialized gfx950 KDA prefill with V-major state."""
-        output, final_state = _kda_prefill_impl(**kwargs, warm_variants=is_warming_up())
+        if conv is not None:
+            conv = _PrefillConv(conv.weight, conv.states, conv.blocks, conv.has_history)
+        output, final_state = _kda_prefill_impl(
+            **kwargs, conv=conv, warm_variants=is_warming_up()
+        )
         return KdaPrefillResult(out=output, final_state=final_state)
 
     @register_kernel(
@@ -97,51 +113,6 @@ if current_platform().is_amd:
         output, final_state = _kda_prefill_gfx1250_impl(**kwargs)
         return KdaPrefillResult(out=output, final_state=final_state)
 
-    def _gluon_kda_fused_paged_verify_vmajor_gfx950(
-        mixed_qkv: torch.Tensor,
-        conv_weights: torch.Tensor,
-        conv_states: torch.Tensor,
-        f_a_out: torch.Tensor,
-        f_b_weight: torch.Tensor,
-        beta_logits: torch.Tensor,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        *,
-        state_pool: torch.Tensor,
-        read_indices: torch.Tensor,
-        num_heads: int,
-        head_dim: int,
-        draft_token_num: int,
-        lower_bound: float | None,
-        retained_records: KdaRetainedRecords,
-        output_norm: KdaOutputNorm | None,
-        g_raw: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Fuse gate, convolution and verify; a supplied raw gate takes precedence."""
-        result = gluon_kda_retained_verify_gfx950(
-            mixed_qkv=mixed_qkv,
-            original_qkv=retained_records.original_qkv,
-            conv_weights=conv_weights,
-            conv_states=conv_states,
-            raw_g=g_raw,
-            f_a_out=f_a_out if g_raw is None else None,
-            f_b_weight=f_b_weight if g_raw is None else None,
-            beta_logits=beta_logits,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            state_pool=state_pool[:, :num_heads],
-            read_indices=read_indices,
-            query_start_loc=retained_records.query_start_loc,
-            retained_history=retained_records.history,
-            record_metadata=retained_records.metadata,
-            record_stamps=retained_records.stamps,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            draft_token_num=draft_token_num,
-            lower_bound=lower_bound,
-        )
-        return apply_kda_output_norm(result, output_norm)
-
     @register_kernel(
         "attention",
         "kda_fused_paged_verify",
@@ -164,51 +135,6 @@ if current_platform().is_amd:
     )
     def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(*args, **kwargs):
         return _gluon_kda_fused_paged_verify_vmajor_gfx950(*args, **kwargs)
-
-    def _gluon_kda_fused_paged_verify_vmajor_gfx1250(
-        mixed_qkv: torch.Tensor,
-        conv_weights: torch.Tensor,
-        conv_states: torch.Tensor,
-        f_a_out: torch.Tensor,
-        f_b_weight: torch.Tensor,
-        beta_logits: torch.Tensor,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        *,
-        state_pool: torch.Tensor,
-        read_indices: torch.Tensor,
-        num_heads: int,
-        head_dim: int,
-        draft_token_num: int,
-        lower_bound: float | None,
-        retained_records: KdaRetainedRecords,
-        output_norm: KdaOutputNorm | None,
-        g_raw: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Fuse gate, convolution and verify; a supplied raw gate takes precedence."""
-        result = gluon_kda_retained_verify_gfx1250(
-            mixed_qkv=mixed_qkv,
-            original_qkv=retained_records.original_qkv,
-            conv_weights=conv_weights,
-            conv_states=conv_states,
-            raw_g=g_raw,
-            f_a_out=f_a_out if g_raw is None else None,
-            f_b_weight=f_b_weight if g_raw is None else None,
-            beta_logits=beta_logits,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            state_pool=state_pool[:, :num_heads],
-            read_indices=read_indices,
-            query_start_loc=retained_records.query_start_loc,
-            retained_history=retained_records.history,
-            record_metadata=retained_records.metadata,
-            record_stamps=retained_records.stamps,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            draft_token_num=draft_token_num,
-            lower_bound=lower_bound,
-        )
-        return apply_kda_output_norm(result, output_norm)
 
     @register_kernel(
         "attention",
@@ -235,10 +161,21 @@ if current_platform().is_amd:
 
 
 def _validate_retained_request(
-    history, reads, starts, metadata, stamps, *, heads, dim, window, device
+    history, qkv_ring, reads, starts, *, heads, dim, window, device
 ):
     """Check current request geometry; immutable storage was checked at construction."""
     batch = reads.numel()
+    if (
+        qkv_ring.window != window
+        or qkv_ring.rows.shape[0] != history.correction.shape[0]
+        or qkv_ring.rows.shape[2] != 3 * heads * dim
+        or qkv_ring.heads.shape != (batch,)
+        or qkv_ring.rows.device != device
+    ):
+        raise ValueError(
+            "the pre-convolution ring must keep window + 3 rows of every "
+            "channel per record slot and one head per request"
+        )
     if (
         history.correction.shape[1] != heads
         or history.correction.shape[-1] != dim
@@ -257,27 +194,13 @@ def _validate_retained_request(
         raise ValueError("retained KDA candidate window exceeds history capacity")
     if any(x.device != device for x in (history.correction, reads, starts)):
         raise ValueError("retained history and requests must use the checkpoint device")
-    if (metadata is None) != (stamps is None):
-        raise ValueError("retained KDA metadata and stamps must be supplied together")
-    if metadata is not None:
-        if (
-            metadata.shape != (batch, 3)
-            or stamps.ndim != 3
-            or (stamps.shape[1] < window or stamps.shape[2] != 2)
-            or any(
-                x.dtype != torch.int64 or not x.is_contiguous() or x.device != device
-                for x in (metadata, stamps)
-            )
-        ):
-            raise ValueError("retained KDA metadata must match requests and capacity")
 
 
 def gluon_kda_retained_verify_gfx950(
     *,
     mixed_qkv: torch.Tensor,
-    original_qkv: torch.Tensor | None,
+    qkv_ring: KdaQkvRing,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
     raw_g: torch.Tensor | None,
     f_a_out: torch.Tensor | None,
     f_b_weight: torch.Tensor | None,
@@ -288,25 +211,13 @@ def gluon_kda_retained_verify_gfx950(
     read_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     retained_history: KdaRetainedHistory,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     num_heads: int,
     head_dim: int,
     draft_token_num: int,
     lower_bound: float | None,
+    output_norm: KdaOutputNorm | None = None,
 ) -> torch.Tensor:
-    """Verify packed pre-convolution QKV using request-owned accepted records.
-
-    conv_states and state_pool contain source checkpoints. retained_history
-    selects private live pages and FP32 U/normalized-K/decay storage. Verify
-    writes candidates after the accepted prefix, without publishing length.
-    original_qkv optionally retains input rows for commit. raw_g excludes
-    f_a_out/f_b_weight; otherwise both projection inputs are required.
-    record_metadata and record_stamps are both tensors or both None.
-    num_heads/head_dim describe the checkpoint; draft_token_num bounds each
-    packed interval in query_start_loc. lower_bound selects the decay formula.
-    Return attention output with shape [1, tokens, heads, dim].
-    """
+    """Launch AMD gfx950 Gluon retained verify kernel over pre-convolution ring and records."""
     if (
         state_pool.ndim != 4
         or state_pool.shape[1:] != (num_heads, head_dim, head_dim)
@@ -317,20 +228,30 @@ def gluon_kda_retained_verify_gfx950(
         )
     _validate_retained_request(
         retained_history,
+        qkv_ring,
         read_indices,
         query_start_loc,
-        record_metadata,
-        record_stamps,
         heads=num_heads,
         dim=head_dim,
         window=draft_token_num,
         device=state_pool.device,
     )
-    return _retained_verify_gfx950(
+    if output_norm is not None:
+        check_kda_output_norm(
+            output_norm,
+            mixed_qkv.shape[0],
+            num_heads,
+            head_dim,
+            device=mixed_qkv.device,
+        )
+    fuse_norm = output_norm is not None and _verify_fuses_norm_gfx950(
+        read_indices.numel(), mixed_qkv.shape[0], draft_token_num, raw_g is not None
+    )
+    result = _retained_verify_gfx950(
         mixed_qkv=mixed_qkv,
-        original_qkv=original_qkv,
+        qkv_ring=qkv_ring.rows,
+        qkv_ring_heads=qkv_ring.heads,
         conv_weights=conv_weights,
-        conv_pool=conv_states,
         raw_g=raw_g,
         f_a_out=f_a_out,
         f_b_weight=f_b_weight,
@@ -346,21 +267,26 @@ def gluon_kda_retained_verify_gfx950(
         retained_length=retained_history.length,
         live_indices=retained_history.live_state_indices,
         record_slots=retained_history.record_slots,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
+        output_norm=(
+            (output_norm.gate, output_norm.weight, output_norm.eps)
+            if fuse_norm
+            else None
+        ),
     )
+    if fuse_norm:
+        return result.view(result.shape[1], -1)
+    return apply_kda_output_norm(result, output_norm)
 
 
 def gluon_kda_retained_verify_gfx1250(
     *,
     mixed_qkv: torch.Tensor,
-    original_qkv: torch.Tensor | None,
+    qkv_ring: KdaQkvRing,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
     raw_g: torch.Tensor | None,
     f_a_out: torch.Tensor | None,
     f_b_weight: torch.Tensor | None,
@@ -371,25 +297,12 @@ def gluon_kda_retained_verify_gfx1250(
     read_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     retained_history: KdaRetainedHistory,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     num_heads: int,
     head_dim: int,
     draft_token_num: int,
     lower_bound: float | None,
 ) -> torch.Tensor:
-    """Verify packed pre-convolution QKV using request-owned accepted records.
-
-    conv_states and state_pool contain source checkpoints. retained_history
-    selects private live pages and FP32 U/normalized-K/decay storage. Verify
-    writes candidates after the accepted prefix, without publishing length.
-    original_qkv optionally retains input rows for commit. raw_g excludes
-    f_a_out/f_b_weight; otherwise both projection inputs are required.
-    record_metadata and record_stamps are both tensors or both None.
-    num_heads/head_dim describe the checkpoint; draft_token_num bounds each
-    packed interval in query_start_loc. lower_bound selects the decay formula.
-    Return attention output with shape [1, tokens, heads, dim].
-    """
+    """Launch AMD gfx1250 Gluon retained verify kernel over pre-convolution ring and records."""
     if (
         state_pool.ndim != 4
         or state_pool.shape[1:] != (num_heads, head_dim, head_dim)
@@ -400,10 +313,9 @@ def gluon_kda_retained_verify_gfx1250(
         )
     _validate_retained_request(
         retained_history,
+        qkv_ring,
         read_indices,
         query_start_loc,
-        record_metadata,
-        record_stamps,
         heads=num_heads,
         dim=head_dim,
         window=draft_token_num,
@@ -411,9 +323,9 @@ def gluon_kda_retained_verify_gfx1250(
     )
     return _retained_verify_gfx1250(
         mixed_qkv=mixed_qkv,
-        original_qkv=original_qkv,
+        qkv_ring=qkv_ring.rows,
+        qkv_ring_heads=qkv_ring.heads,
         conv_weights=conv_weights,
-        conv_pool=conv_states,
         raw_g=raw_g,
         f_a_out=f_a_out,
         f_b_weight=f_b_weight,
@@ -429,12 +341,80 @@ def gluon_kda_retained_verify_gfx1250(
         retained_length=retained_history.length,
         live_indices=retained_history.live_state_indices,
         record_slots=retained_history.record_slots,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
+    )
+
+
+def _gluon_kda_fused_paged_verify(
+    verify,
+    mixed_qkv: torch.Tensor,
+    conv_weights: torch.Tensor,
+    f_a_out: torch.Tensor,
+    f_b_weight: torch.Tensor,
+    beta_logits: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    *,
+    state_pool: torch.Tensor,
+    read_indices: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    draft_token_num: int,
+    lower_bound: float | None,
+    retained_records: KdaRetainedRecords,
+    output_norm: KdaOutputNorm | None,
+    g_raw: torch.Tensor | None = None,
+    fuses_norm: bool = False,
+) -> torch.Tensor:
+    """Shared AMD Gluon verify wrapper validating output norm before device launch."""
+    if retained_records.qkv_ring is None:
+        raise ValueError("fused KDA verify requires a pre-convolution ring")
+    if output_norm is not None:
+        check_kda_output_norm(
+            output_norm,
+            mixed_qkv.shape[0],
+            num_heads,
+            head_dim,
+            device=mixed_qkv.device,
+        )
+    extra = {"output_norm": output_norm} if fuses_norm else {}
+    result = verify(
+        mixed_qkv=mixed_qkv,
+        qkv_ring=retained_records.qkv_ring,
+        conv_weights=conv_weights,
+        raw_g=g_raw,
+        f_a_out=f_a_out if g_raw is None else None,
+        f_b_weight=f_b_weight if g_raw is None else None,
+        beta_logits=beta_logits,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        state_pool=state_pool[:, :num_heads],
+        read_indices=read_indices,
+        query_start_loc=retained_records.query_start_loc,
+        retained_history=retained_records.history,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        draft_token_num=draft_token_num,
+        lower_bound=lower_bound,
+        **extra,
+    )
+    return result if fuses_norm else apply_kda_output_norm(result, output_norm)
+
+
+def _gluon_kda_fused_paged_verify_vmajor_gfx950(*args, **kwargs) -> torch.Tensor:
+    """The gfx950 registered fused verify (``_gluon_kda_fused_paged_verify``)."""
+    return _gluon_kda_fused_paged_verify(
+        gluon_kda_retained_verify_gfx950, *args, fuses_norm=True, **kwargs
+    )
+
+
+def _gluon_kda_fused_paged_verify_vmajor_gfx1250(*args, **kwargs) -> torch.Tensor:
+    """The gfx1250 registered fused verify (``_gluon_kda_fused_paged_verify``)."""
+    return _gluon_kda_fused_paged_verify(
+        gluon_kda_retained_verify_gfx1250, *args, **kwargs
     )
 
 
@@ -462,3 +442,26 @@ if current_platform().is_amd:
         from tokenspeed_kernel.ops.attention.kda._retained import batched_commit
 
         batched_commit(**kwargs)
+
+    @register_kernel(
+        "attention",
+        "kda_retained_materialize",
+        name="gluon_kda_batched_retained_materialize",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}), min_arch_version=ArchVersion(9, 5)
+        ),
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "batched_layers": frozenset({True}),
+            "retained_history": frozenset({True}),
+            "head_dim": frozenset({128}),
+            "recurrent_layout": frozenset({"v_major"}),
+        },
+    )
+    def gluon_kda_batched_retained_materialize(**kwargs) -> None:
+        """Fold every AMD layer's retracted victim records in one launch."""
+        from tokenspeed_kernel.ops.attention.kda._retained import batched_materialize
+
+        batched_materialize(**kwargs)

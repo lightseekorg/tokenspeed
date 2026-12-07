@@ -720,7 +720,6 @@ def test_slurm_runner_override_keeps_task_env_and_uses_gb300_hardware(
     [
         ("eval", None, {}, "error"),
         ("perf", None, {}, "error"),
-        ("server_smoke", None, {}, "error"),
         ("eval", None, {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
         ("eval", "off", {}, "error"),
         ("perf", "off", {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
@@ -791,7 +790,6 @@ def _task_run_env(monkeypatch, tmp_path, task):
     [
         ("eval", None, "error"),
         ("perf", None, "error"),
-        ("server_smoke", None, "error"),
         ("eval", "warn", "error"),
         ("ut", None, None),
         ("ut", "warn", "warn"),
@@ -1442,7 +1440,9 @@ def test_scan_full_tests_request_skips_every_narrowing(tmp_path, capsys, monkeyp
     ] == [("kernel", None), ("other", None)]
 
 
-_RUN_SUITE = "python3 test/runtime/run_ci_suite.py --device cuda --suite"
+_RUN_SUITE = (
+    "python3 test/runtime/run_ci_suite.py --device cuda --max-parallel-files 1 --suite"
+)
 _RUNTIME_FILES = {
     "test/runtime/test_long.py": 'register_cuda_ci(est_time=100, suite="runtime-1gpu")\n',
     "test/runtime/test_short.py": 'register_cuda_ci(est_time=10, suite="runtime-1gpu")\n',
@@ -1623,6 +1623,39 @@ def test_scan_drops_model_tasks_for_other_models_changes(
     assert pipeline.main(argv) == 0
     matrix = json.loads(capsys.readouterr().out)
     assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
+    ("task_type", "stage", "valid"),
+    [
+        ("eval", "model-test", True),
+        ("eval", "unit-test", False),
+        ("ut", "model-test", False),
+    ],
+)
+def test_task_type_must_match_its_workflow_stage(tmp_path, task_type, stage, valid):
+    body = _default_body("task", ["amd-mi355-1gpu"]).replace(
+        "type: ut", f"type: {task_type}"
+    )
+    body = body.replace("workflow_stage: unit-test", f"workflow_stage: {stage}")
+    path = _write_task_yaml(tmp_path, "task.yaml", body)
+    if valid:
+        assert pipeline.normalize_task(path, tmp_path)["workflow_stage"] == stage
+    else:
+        with pytest.raises(ValueError, match="incompatible with workflow_stage"):
+            pipeline.normalize_task(path, tmp_path)
+
+
+def test_eval_task_without_a_server_runs_only_its_command():
+    task = {
+        "type": "eval",
+        "install": ["install deps"],
+        "eval": {"command": "check serving"},
+    }
+    assert pipeline.get_stage_commands(task) == [
+        ("install", ["install deps"]),
+        ("eval", ["check serving"]),
+    ]
 
 
 def _model_task_body(name: str, extra: str) -> str:
@@ -1926,7 +1959,15 @@ def test_execute_task_retries_eval_after_command_failure(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("group", "expected"),
     [
-        ("npu", ["tokenspeed-npu-arm64"]),
+        (
+            "npu",
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+        ),
         ("amd-mi350", ["amd-mi35x-1gpu-test"]),
         ("amd-mi450", ["amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
         ("amd", ["amd-mi35x-1gpu-test", "amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
@@ -1945,7 +1986,10 @@ def test_build_matrix_keeps_npu_separate_from_gpu_groups(
         _default_body(
             "ut-vendors",
             [
-                "tokenspeed-npu-arm64",
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
                 "amd-mi35x-1gpu-test",
                 "amd-mi450-1gpu",
                 "amd-mi45x-cpu-test",
@@ -2527,3 +2571,18 @@ def test_stale_torch_extension_cleanup_fails_if_lock_survives(tmp_path, monkeypa
 def test_jit_cache_env_keeps_explicit_overrides():
     env = {"RUNNER_NAME": "gb200-1gpu-0", "TRITON_CACHE_DIR": "/mnt/triton"}
     assert "TRITON_CACHE_DIR" not in get_jit_cache_env(env)
+
+
+def test_npu_model_task_can_plan_eval(capsys):
+    repo_root = Path(__file__).resolve().parents[2]
+    result = pipeline.execute_task(
+        config="test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml",
+        runner="tokenspeed-npu-arm64-1npu",
+        work_dir=str(repo_root),
+        dry_run=True,
+        print_plan=True,
+        result_json=None,
+    )
+    assert result == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["stages"] == ["install", "server", "eval.install", "eval"]

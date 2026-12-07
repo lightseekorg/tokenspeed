@@ -317,6 +317,8 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
     DecodeOperation decode;
     decode.request_id = "d";
     decode.request_pool_index = 3;
+    decode.execution_slot = 2;
+    decode.execution_slot_fresh = false;
     decode.input_length = 1;
     decode.prefill_length = 6;
     decode.decode_input_id = 99;
@@ -324,6 +326,8 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
     PrefillOperation prefill;
     prefill.request_id = "p";
     prefill.request_pool_index = 5;
+    prefill.execution_slot = 5;
+    prefill.execution_slot_fresh = true;
     prefill.prefill_length = 4;
     const std::vector<std::int32_t> prefill_tokens{7, 8};
     prefill.input_ids = prefill_tokens;
@@ -338,6 +342,8 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
     EXPECT_EQ(batch.request_ids, (std::vector<std::string>{"p", "d"}));
     // The per-request fields follow the rows through the partition.
     EXPECT_EQ(batch.request_pool_indices, (std::vector<std::int32_t>{5, 3}));
+    EXPECT_EQ(batch.execution_slots, (std::vector<std::int32_t>{5, 2}));
+    EXPECT_EQ(batch.execution_slot_fresh, (std::vector<bool>{true, false}));
     EXPECT_EQ(batch.input_lengths, (std::vector<std::int32_t>{2, 1}));
     EXPECT_EQ(batch.prefill_lengths, (std::vector<std::int32_t>{4, 6}));
     EXPECT_EQ(nested.at("full").at(0), PageIds(full, prefill_row));

@@ -36,6 +36,10 @@ from tokenspeed.runtime.configs.attention import AttentionArch
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.configs.qwen4_exp_config import (
+    QWEN4_ARCHITECTURES,
+    QWEN4_MULTIMODAL_ARCHITECTURES,
+)
 from tokenspeed.runtime.layers.quantization import QUANTIZATION_METHODS
 from tokenspeed.runtime.layers.quantization.inkling2 import is_inkling2_manifest_stub
 from tokenspeed.runtime.layers.rotary_embedding import yarn_get_mscale
@@ -62,13 +66,6 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
-_QWEN4_EXP_ARCHITECTURES = frozenset(
-    {
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForCausalLMNextN",
-    }
-)
 _MLA_ARCHITECTURES = frozenset(
     {
         "DeepseekV3ForCausalLM",
@@ -94,6 +91,16 @@ _DSA_ARCHITECTURES = frozenset(
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
     }
+)
+# GLM-MoE-DSA and DeepSeek-V3.2 (one implementation, glm5.py): every DSA
+# operation runs in GlmMoeDsaAttention's eager break, which narrows a padded
+# prefill replay to its live rows (ModelConfig.dsa_padded_prefill_replay).
+_GLM_DSA_TARGET_ARCHITECTURES = frozenset(
+    {"GlmMoeDsaForCausalLM", "DeepseekV32ForCausalLM"}
+)
+# Their MTP drafts (glm_moe_dsa_nextn.py).
+_GLM_DSA_DRAFT_ARCHITECTURES = frozenset(
+    {"GlmMoeDsaForCausalLMNextN", "DeepseekV32ForCausalLMNextN"}
 )
 _MSA_ARCHITECTURES = frozenset(
     {
@@ -149,9 +156,11 @@ def override_model_config(model_config, ext_yaml):
 
 
 def is_qwen4_exp(config: PretrainedConfig) -> bool:
+    """Return whether the model uses the Qwen4-Exp hybrid runtime."""
     return (
-        getattr(config, "model_type", None) in {"qwen4_exp", "qwen4_exp_text"}
-        or resolve_architecture(config) in _QWEN4_EXP_ARCHITECTURES
+        getattr(config, "model_type", None)
+        in {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
+        or resolve_architecture(config) in QWEN4_ARCHITECTURES
     )
 
 
@@ -199,9 +208,24 @@ def configure_dsa_attention(model_config, server_args: ServerArgs) -> None:
     Every attention hook takes the resolved launch so a hook can key a choice
     on it (``ModelProfile.configure_attention``); the in-tree ones plan the
     same geometry under every launch.
+
+    A GLM-MoE-DSA or DeepSeek-V3.2 target declares the padded prefill replay
+    contract: ``GlmMoeDsaAttention`` keeps every DSA operation in one eager
+    break that narrows a padded replay to its live rows. Its MTP draft
+    declares that the drafter runs its DSA layers eagerly in extend rounds
+    when the checkpoint carries the draft's top-k across MTP steps
+    (``index_share_for_mtp_iteration``), which keeps Eagle from recording
+    them.
     """
     del server_args
     _configure_dsa_geometry(model_config)
+    architecture = resolve_architecture(model_config.hf_config)
+    if architecture in _GLM_DSA_TARGET_ARCHITECTURES:
+        model_config.dsa_padded_prefill_replay = True
+    elif architecture in _GLM_DSA_DRAFT_ARCHITECTURES:
+        model_config.dsa_draft_extend_eager = bool(
+            getattr(model_config.hf_text_config, "index_share_for_mtp_iteration", False)
+        )
 
 
 def _configure_dsa_geometry(model_config) -> None:
@@ -589,7 +613,7 @@ def _is_dflash2_mla(
         hf_config, "dflash_config", None
     )
     return (
-        "DFlash2DraftModel" in architectures
+        bool({"DFlash2DraftModel", "DFlash2DominoDraftModel"} & set(architectures))
         and isinstance(dflash_config, dict)
         and dflash_config.get("attention_mode") == "mla"
     )
@@ -606,7 +630,8 @@ def _apply_block_spec_widths(
         server_args: Server args whose speculative widths are checked, or set
             when they were left at their defaults. Explicit widths may draft
             fewer tokens than the checkpoint's block, except for DeepSeek V4.1
-            DSpark, whose drafter always drafts the whole block.
+            DSpark, whose drafter always drafts the whole block; DFlash ones
+            may also draft more.
         hf_config: The draft checkpoint's config.
         hf_text_config: Its text config, searched first.
 
@@ -628,6 +653,14 @@ def _apply_block_spec_widths(
             allow_shorter=resolve_architecture(hf_config)
             != "DeepseekV41ForCausalLMDSpark",
         )
+        num_steps = int(server_args.speculative_num_steps)
+        trained_steps, _ = resolve_block_widths(algorithm, block_size)
+        if num_steps > trained_steps:
+            logger.warning(
+                f"{algorithm} drafts {num_steps} tokens per block, past the "
+                f"{trained_steps} its checkpoint was trained at; acceptance past "
+                "the trained block depends on the draft."
+            )
         return block_size
     num_steps, num_draft_tokens = resolve_block_widths(algorithm, block_size)
     server_args.speculative_num_steps = num_steps
@@ -748,7 +781,7 @@ class ModelConfig:
     def __init__(
         self,
         model_path: str,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         revision: str | None = None,
         context_length: int | None = None,
         model_override_args: dict | None = None,
@@ -977,7 +1010,7 @@ class ModelConfig:
             not is_qwen4_exp_model or not self.hf_text_config.ple_layer_ids
         ):
             raise ValueError(
-                "--enable-ple-hot-cache requires a Qwen4-Exp target model with PLE layers"
+                "--enable-ple-hot-cache requires a Qwen4 target model with PLE layers"
             )
         if is_qwen4_exp_model:
             self.hf_text_config.enable_ple_hot_cache = enable_ple_hot_cache
@@ -1022,6 +1055,10 @@ class ModelConfig:
         self.index_k_format: str | None = None
         # Rank-uniform: all DSA ops run in one eager break that narrows padded replays.
         self.dsa_padded_prefill_replay: bool = False
+        # A DSA draft whose layers the drafter runs only eagerly in extend
+        # rounds (no extend-round graph records them), so its leaf need not
+        # veto the target's prefill graphs.
+        self.dsa_draft_extend_eager: bool = False
 
         # MLA/DSA families carry per-head dimension metadata that does not
         # follow the standard hidden_size / num_attention_heads derivation above.
@@ -1405,7 +1442,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "DeepseekV41ForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
-        "Qwen4ExpForConditionalGeneration",
+        *QWEN4_MULTIMODAL_ARCHITECTURES,
         "Qwen3OmniMoeForConditionalGeneration",
         "Qwen3ASRForConditionalGeneration",
         "KimiK25ForConditionalGeneration",

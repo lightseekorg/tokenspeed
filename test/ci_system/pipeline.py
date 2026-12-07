@@ -42,11 +42,11 @@ except ImportError as exc:  # pragma: no cover
     raise SystemExit("PyYAML is required to run test/ci_system/pipeline.py") from exc
 
 
-SUPPORTED_TYPES = {"ut", "server_smoke", "eval", "perf"}
+SUPPORTED_TYPES = {"ut", "eval", "perf"}
 # Task types that start a server. They serve with the JIT compile check armed
 # as an error: a compile-time kernel parameter that keeps taking new values
 # after startup (a per-batch constexpr) fails the run instead of stalling it.
-SERVING_TASK_TYPES = {"server_smoke", "eval", "perf"}
+SERVING_TASK_TYPES = {"eval", "perf"}
 JIT_COMPILE_CHECK_ENV = "TOKENSPEED_JIT_COMPILE_CHECK"
 DATA_PLANE_SYNC_DEBUG_ENV = "TOKENSPEED_DATA_PLANE_SYNC_DEBUG"
 SUPPORTED_TRIGGERS = {
@@ -62,7 +62,7 @@ SUPPORTED_TRIGGERS = {
 SCAN_TRIGGER_TASK_TRIGGERS = {"post-submit": {"per-commit", "post-submit"}}
 WORKFLOW_STAGE_TYPES = {
     "import-check": {"ut"},
-    "unit-test": {"ut", "server_smoke"},
+    "unit-test": {"ut"},
     "kernel-benchmark": {"perf"},
     "model-test": {"eval", "perf"},
 }
@@ -151,7 +151,7 @@ def is_amd_runner(runner: str) -> bool:
 
 
 def is_npu_runner(runner: str) -> bool:
-    return runner == "tokenspeed-npu-arm64"
+    return runner.startswith("tokenspeed-npu-arm64-")
 
 
 def is_cpu_only_runner(runner: str) -> bool:
@@ -877,7 +877,7 @@ def setup_runner(
     if setup_mode != "ci":
         raise ValueError(f"unsupported setup mode: {setup_mode!r}")
     if is_npu_runner(runner):
-        # The existing NPU entry owns its deployed environment and host lock.
+        # The NPU runner image provides its dependencies and device allocation.
         return local_env, pgm
 
     if is_gb200_runner(runner):
@@ -1865,12 +1865,6 @@ def get_stage_commands(task: Dict[str, Any]) -> List[tuple[str, Any]]:
         stages.append(("ut", commands))
         return stages
 
-    if task_type == "server_smoke":
-        smoke = task.get("smoke", {})
-        if smoke.get("command"):
-            stages.append(("smoke", [smoke["command"]]))
-        return stages
-
     if task_type in {"eval", "perf"}:
         server = task.get("server", {})
         if server.get("command"):
@@ -1958,8 +1952,10 @@ def execute_task(
         )
     declared_runner = runner
     runner = apply_slurm_runner_override(declared_runner, runner_override, setup_mode)
-    if is_npu_runner(runner) and (task["type"] != "ut" or setup_mode != "ci"):
-        raise ValueError("NPU operator tasks require type=ut and --setup-mode=ci")
+    if is_npu_runner(runner) and (
+        task["type"] not in {"ut", "eval"} or setup_mode != "ci"
+    ):
+        raise ValueError("NPU tasks require type=ut or eval and --setup-mode=ci")
     targets = summarize_task_targets(task, repo_root)
 
     env = merge_env(task.get("env", {}))

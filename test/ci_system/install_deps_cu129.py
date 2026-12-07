@@ -28,7 +28,6 @@ import runpy
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
 PYPI = "https://pypi.org/simple"
@@ -41,6 +40,7 @@ NATIVE_PACKAGES = {
     "tokenspeed-fast-hadamard-transform",
     "tokenspeed-fa3",
     "tokenspeed-flashkda",
+    "tokenspeed-mooncake",
 }
 
 
@@ -135,6 +135,19 @@ def kernel_requirements(workspace: Path) -> list[str]:
     return captured["install_requires"]
 
 
+def native_requirements(requirements: list[str]) -> list[str]:
+    """Select the kernel requirements installed from the LightSeek cu129 index.
+
+    Args:
+        requirements: The kernel's cu129 install requirements.
+
+    Returns:
+        The exact pins of NATIVE_PACKAGES, in requirement order. PyPI has
+        the same versions of these packages built for CUDA 13.
+    """
+    return [req for req in requirements if req.split("==")[0] in NATIVE_PACKAGES]
+
+
 def pip_install(arguments: list[str], index: str) -> None:
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "--index-url", index, *arguments],
@@ -160,7 +173,6 @@ def main() -> None:
                     "cuda-toolkit==12.6.3",
                     "cuda-python==12.9.7",
                     "cuda-bindings==12.9.7",
-                    "tokenspeed-mooncake==0.3.13.post20261119",
                     "nvidia-cutlass-dsl-libs-cu13<0",
                     "nvidia-cublas<0",
                     "nvidia-cuda-runtime<0",
@@ -213,14 +225,10 @@ def install(workspace: Path, cuda_home: Path, constraints: Path) -> None:
     requirements = kernel_requirements(workspace)
     pip_install(["torch", "torchvision"], PYTORCH)
 
-    native = [req for req in requirements if req.split("==")[0] in NATIVE_PACKAGES]
-    runtime = tomllib.loads((workspace / "python" / "pyproject.toml").read_text())
-    mooncake = [
-        req
-        for req in runtime["project"]["dependencies"]
-        if req.startswith("tokenspeed-mooncake>=")
-    ]
-    pip_install(["--force-reinstall", "--no-deps", *native, *mooncake], WHEELS)
+    pip_install(
+        ["--force-reinstall", "--no-deps", *native_requirements(requirements)],
+        WHEELS,
+    )
 
     flashinfer = next(
         req.split("==")[1]
@@ -233,7 +241,7 @@ def install(workspace: Path, cuda_home: Path, constraints: Path) -> None:
     )
     # Resolve native wheels' transitive dependencies after the right binaries
     # are installed. Matching public versions (including local suffixes) stay.
-    pip_install([*requirements, *mooncake, cubin], PYPI)
+    pip_install([*requirements, cubin], PYPI)
     pip_install(
         [
             "--no-build-isolation",

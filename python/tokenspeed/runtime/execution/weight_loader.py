@@ -172,7 +172,7 @@ class WeightLoader:
             gpu_id: GPU ID
             memory_saver_adapter: Memory saver adapter
             checkpoint_load_group: Global ranks loading this model together,
-                for a distributed loader's collectives; None means every
+                used to coordinate checkpoint reads; None means every
                 rank. See ``LoadConfig.checkpoint_load_group``.
             is_draft_worker: Whether these are draft allocations; frozen drafts
                 keep CPU backup even when target weights use discard.

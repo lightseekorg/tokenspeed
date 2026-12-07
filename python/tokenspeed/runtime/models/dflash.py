@@ -20,17 +20,22 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.embedding import apply_k_rope as _apply_k_rope
+from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import plan_dense_gemm
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import KernelPlan
 from torch import nn
 
-from tokenspeed.runtime.configs.dflash_profile import dflash_model_profile
+from tokenspeed.runtime.configs.dflash_profile import (
+    _is_dflash_mla_config,
+    dflash_model_profile,
+)
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -55,8 +60,8 @@ from tokenspeed.runtime.layers.paged_attention import (
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import (
     Phi3LongRoPEScaledRotaryEmbedding,
-    RopeScaling,
     RotaryEmbedding,
+    deepseek_yarn_native_positions,
     get_rope,
 )
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
@@ -80,19 +85,19 @@ if TYPE_CHECKING:
 _FUSED_REDUCE_NORM_MAX_ROWS = 128
 
 
-def _draft_rope_cache_positions(rope_scaling: dict[str, Any] | None) -> int | None:
-    if (
-        rope_scaling is None
-        or RopeScaling.type_from_dict(rope_scaling) != "deepseek_yarn"
-    ):
-        return None
-    context = global_server_args_dict.get("max_model_len")
+def _draft_rope_cache_positions(
+    rope_scaling: dict[str, Any] | None, target_context_len: int | None = None
+) -> int | None:
+    context = (
+        target_context_len
+        if target_context_len is not None
+        else global_server_args_dict.get("max_model_len")
+    )
     verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
     if context is None or context <= 0 or verify_width is None or verify_width <= 0:
         return None
-    scaling = RopeScaling.from_dict(rope_scaling)
-    native_rows = math.ceil(scaling.original_max_position_embeddings * scaling.factor)
-    if native_rows < context:
+    native_rows = deepseek_yarn_native_positions(rope_scaling)
+    if native_rows is None or native_rows < context:
         return None
     # Raw draft positions can extend past the last admitted token.
     positions = spec_rope_positions(context, verify_width)
@@ -143,6 +148,19 @@ class DFlashAttention(nn.Module):
             tp_size=self.mapping.attn.tp_size,
             tp_group=self.mapping.attn.tp_group,
         )
+        # The context K|V write slices qkv_proj, which the layer's own plan does
+        # not cover: plan it at construction when the draft is batch-invariant
+        # (no post-load hook, which would make the draft refuse an in-place reload).
+        self.kv_proj_plan: KernelPlan | None = None
+        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            self.kv_proj_plan = plan_dense_gemm(
+                mode="mm",
+                input_size=self.hidden_size,
+                output_size=2 * self.kv_size,
+                dtype=self.qkv_proj.weight.dtype,
+                batch_size=None,
+                batch_invariant=True,
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
@@ -170,7 +188,9 @@ class DFlashAttention(nn.Module):
             max_position=int(getattr(config, "max_position_embeddings", 32768)),
             base=rope_theta,
             rope_scaling=rope_scaling,
-            cache_position_count=_draft_rope_cache_positions(rope_scaling),
+            cache_position_count=_draft_rope_cache_positions(
+                rope_scaling, getattr(config, "dflash_target_context_len", None)
+            ),
         )
 
         sliding_window_size = _get_dflash_layer_sliding_window(config, layer_id)
@@ -211,7 +231,10 @@ class DFlashAttention(nn.Module):
             kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
             weight = qkv_proj.weight[kv_slice]
             bias = qkv_proj.bias[kv_slice] if qkv_proj.bias is not None else None
-            kv = F.linear(hidden_states, weight, bias)
+            if self.kv_proj_plan is not None:
+                kv = kernel_mm(hidden_states, weight, bias=bias, plan=self.kv_proj_plan)
+            else:
+                kv = F.linear(hidden_states, weight, bias)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
             return k, v
         qkv, _ = qkv_proj(hidden_states)
@@ -396,6 +419,30 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _require_batch_invariant_draft(layer_cls, config, quant_config) -> None:
+    """Stop the launch when ``--enable-draft-forward-batch-invariant`` names a
+    draft it was not built and checked for: layers of the plain GQA draft layer
+    class (not DFlash2's or another family's), all with a sliding window, and
+    unquantized weights."""
+    layer_types = get_dflash_layer_types(config)
+    mla = _is_dflash_mla_config(config)
+    windowed = layer_types is not None and all(
+        layer_type == "sliding_attention" for layer_type in layer_types
+    )
+    if (
+        layer_cls is not DFlashDecoderLayer
+        or mla
+        or not windowed
+        or quant_config is not None
+    ):
+        raise ValueError(
+            "--enable-draft-forward-batch-invariant supports only a DFLASH GQA "
+            "draft with sliding-window layers and unquantized weights; got "
+            f"layer class {layer_cls.__name__}, mla={mla}, "
+            f"layer_types={layer_types}, quantized={quant_config is not None}"
+        )
+
+
 class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
     decoder_layer_cls = DFlashDecoderLayer
 
@@ -454,6 +501,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
     ) -> None:
         super().__init__()
         self.config = config
+        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            _require_batch_invariant_draft(self.decoder_layer_cls, config, quant_config)
         # Under attention DP, a rank whose DP group holds no request skips the
         # draft, so the MLP is replicated (Mapping.replicated_for_draft) to
         # leave its peers no dense collective to wait on. At attention DP 1
@@ -885,6 +934,25 @@ def get_dflash_attention_window_sink(config: Any) -> int:
     if sink is None:
         return 0
     return int(sink)
+
+
+def get_dflash_window_tokens(config: Any, num_layers: int) -> int | None:
+    """The tokens a draft whose ``num_layers`` layers all slide reads: its
+    window and the row reading it.
+
+    None when a layer reads the whole history, the window keeps a sink, or
+    ``layer_types`` does not label every layer: such a draft needs its full
+    history kept.
+    """
+    layer_types = get_dflash_layer_types(config)
+    if (
+        not layer_types
+        or len(layer_types) != num_layers
+        or any(layer_type != "sliding_attention" for layer_type in layer_types)
+        or get_dflash_attention_window_sink(config)
+    ):
+        return None
+    return get_dflash_attention_sliding_window_size(config) + 1
 
 
 def _get_dflash_layer_sliding_window(config, layer_id: int) -> int:

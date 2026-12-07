@@ -234,7 +234,7 @@ int ts_mooncake_abi_version(void) { return 1; }
 
 void *ts_mooncake_create(const char *host, const char *metadata,
                         const char *protocol, const char *devices) {
-    if (strcmp(protocol, "rdma") != 0 && strcmp(protocol, "ascend_direct") != 0) return NULL;
+    if (strcmp(protocol, "rdma") != 0 && strcmp(protocol, "ascend_direct") != 0 && strcmp(protocol, "tcp") != 0) return NULL;
     pthread_mutex_lock(&mutex);
     Engine *engine = NULL;
     for (int slot = 0; slot < ENGINES; ++slot) {

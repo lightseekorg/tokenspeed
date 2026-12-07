@@ -105,8 +105,8 @@ struct SchedulerConfig {
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
     bool HasSnapshotPool() const { return snapshot_allocator.total_pages > 1; }
     // The Host pool's blocks in its densest group: its usable parents times
-    // the largest host_group_packing. The bound on the Host credits of L3,
-    // the Disk tier and peer Host landings, which count blocks in any group:
+    // the largest host_group_packing. The bound on the Host credits of L3
+    // and the Disk tier, which count blocks in any group:
     // a hybrid model's read holds every KV page under the State checkpoint it
     // reaches.
     std::int64_t HostBlockCapacity() const {
@@ -269,6 +269,7 @@ struct SchedulerConfig {
     // means 16 * max_batch_size; at most kMaxCheckpointRetentionRequests.
     std::optional<std::int64_t> checkpoint_retention_requests;
     std::string prefix_cache_evict_policy{"lru"};
+    bool evict_host_tail_checkpoints_first{false};
     std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
     std::vector<double> prefix_cache_gds_disk_block_costs;
     PrefixCacheEvictionConfig ResolveEvictionConfig() const;
@@ -297,6 +298,9 @@ struct SchedulerConfig {
     // Positive when prefill_chunk_yield_tokens is; the default leaves it
     // unbounded.
     std::int32_t prefill_chunk_yield_max_rounds{std::numeric_limits<std::int32_t>::max()};
+    // D role: maximum Submitted prompts admitted remotely into plan.remote_prefill
+    // in one scheduling round (default 1; positive, > 1 for D role only).
+    std::int32_t max_remote_admissions_per_round{1};
 
     // The single validation entry point for a scheduler configuration: every
     // scheduler scalar, every group's own invariants, and the cross-checks

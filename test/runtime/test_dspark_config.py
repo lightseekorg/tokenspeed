@@ -321,10 +321,13 @@ def test_geometry_applies_the_family_convention() -> None:
         SimpleNamespace(block_size=7), spec_num_tokens=4, spec_algorithm="DSPARK"
     ) == (4, 3)
     assert _resolve_block_geometry(SimpleNamespace(block_size=8), 4, "DFLASH") == (4, 3)
+    # A DFlash launch may also draft a wider block than its checkpoint's; a
+    # DSpark one may not.
+    assert _resolve_block_geometry(SimpleNamespace(block_size=5), 8, "DFLASH") == (8, 7)
 
-    with pytest.raises(ValueError, match=r"--speculative-num-steps 6"):
+    with pytest.raises(ValueError, match=r"--speculative-num-steps 7"):
         _resolve_block_geometry(
-            SimpleNamespace(block_size=7), spec_num_tokens=8, spec_algorithm="DFLASH"
+            SimpleNamespace(block_size=7), spec_num_tokens=9, spec_algorithm="DSPARK"
         )
 
 
@@ -345,6 +348,19 @@ def test_validate_shorter_widths_only_when_allowed() -> None:
     with pytest.raises(ValueError, match=r"at most"):
         validate_block_widths(
             "DSPARK", 7, num_steps=8, num_draft_tokens=9, allow_shorter=True
+        )
+
+
+def test_validate_wider_dflash_widths_only_when_allowed() -> None:
+    validate_block_widths(
+        "DFLASH", 5, num_steps=7, num_draft_tokens=8, allow_shorter=True
+    )
+
+    with pytest.raises(ValueError, match=r"--speculative-num-steps 4"):
+        validate_block_widths("DFLASH", 5, num_steps=7, num_draft_tokens=8)
+    with pytest.raises(ValueError, match=r"one more than the steps"):
+        validate_block_widths(
+            "DFLASH", 5, num_steps=7, num_draft_tokens=7, allow_shorter=True
         )
 
 
@@ -393,10 +409,23 @@ def test_model_config_checks_explicit_widths_against_the_checkpoint() -> None:
     assert _apply_block_spec_widths(args, cfg, cfg) == 8
     assert (args.speculative_num_steps, args.speculative_num_draft_tokens) == (7, 8)
 
-    with pytest.raises(ValueError, match=r"--speculative-num-steps 7"):
+    args = _spec_args("DFLASH", steps=3, draft_tokens=4, explicit=False)
+    assert _apply_block_spec_widths(args, cfg, cfg) == 8
+    assert (args.speculative_num_steps, args.speculative_num_draft_tokens) == (7, 8)
+
+    with pytest.raises(ValueError, match=r"--speculative-num-steps 8"):
         _apply_block_spec_widths(
-            _spec_args("DFLASH", steps=8, draft_tokens=9, explicit=True), cfg, cfg
+            _spec_args("DSPARK", steps=9, draft_tokens=10, explicit=True), cfg, cfg
         )
+
+
+def test_model_config_keeps_explicit_dflash_widths_wider_than_the_checkpoint() -> None:
+    """A block-5 DFlash2 checkpoint launched at 7 drafts."""
+    cfg = SimpleNamespace(dflash_config={"block_size": 5})
+    args = _spec_args("DFLASH", steps=7, draft_tokens=8, explicit=True)
+
+    assert _apply_block_spec_widths(args, cfg, cfg) == 5
+    assert (args.speculative_num_steps, args.speculative_num_draft_tokens) == (7, 8)
 
 
 def test_model_config_keeps_explicit_widths_shorter_than_the_checkpoint() -> None:
@@ -649,6 +678,7 @@ def _draft_dtype(server_dtype: str, target_dtype: torch.dtype) -> object:
     server_args = SimpleNamespace(
         dtype=server_dtype,
         quantization=None,
+        speculative_algorithm=None,
         speculative_draft_model_quantization=None,
         trust_remote_code=True,
         revision=None,
@@ -657,6 +687,7 @@ def _draft_dtype(server_dtype: str, target_dtype: torch.dtype) -> object:
         max_model_len=262144,
         hf_overrides="{}",
         decode_monokernel=False,
+        speculative_draft_moe_quantization="none",
     )
     target = SimpleNamespace(
         dtype=target_dtype, hf_config=SimpleNamespace(architectures=[])

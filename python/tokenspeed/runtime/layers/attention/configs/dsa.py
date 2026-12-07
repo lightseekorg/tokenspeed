@@ -130,6 +130,14 @@ def dsa_history_gather_page_size(config: AttnConfig) -> int:
     return dsa_kernel_page_size(config)
 
 
+def dsa_kv_cache_row_elements(config: AttnConfig) -> int:
+    """Stored elements per latent row, including packed scales and padding."""
+    spec = config.component(DSAConfig)
+    if spec is None:
+        raise ValueError("latent row geometry requires a DSA component")
+    return spec.cache_row_elements(config)
+
+
 def dsa_history_gather_workspace_bytes(
     config: AttnConfig, *, max_model_len: int
 ) -> int:
@@ -153,7 +161,8 @@ def dsa_history_gather_workspace_bytes(
         max_model_len, page_size=dsa_history_gather_page_size(config)
     )
     kv_bytes = (
-        spec.kv_cache_dim * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
+        dsa_kv_cache_row_elements(config)
+        * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
     )
     row_bytes = index_k_row_bytes(spec.index_head_dim, spec.index_k_format)
     if dsa_kvp_history_prefill(config):
@@ -186,7 +195,8 @@ def dsa_padded_prefill_replay(
     server_args: ServerArgs, model_config: ModelConfig, is_draft: bool
 ) -> bool:
     """Whether the DSA target replays breakable prefill graphs (padded to a
-    token bucket) with its DSA attention at eager breaks.
+    token bucket) with its DSA attention at eager breaks, or, for a draft,
+    whether its DSA leaf admits the target's prefill graphs.
 
     The model declares the contract (``dsa_padded_prefill_replay``: every DSA
     operation sits in one eager break that narrows a padded replay to its live
@@ -194,7 +204,12 @@ def dsa_padded_prefill_replay(
     with layerwise KV transfer off (its step counter turns the inline KDA route
     off), and on the aggregated role, where a mixed round's decode rows ride in
     the narrowed break with the extend's. ``--disable-prefill-graph`` turns it
-    off.
+    off, and so does ``--enable-memory-saver``: a breakable prefill graph's
+    private pool is captured segment by segment outside the saver's
+    ``cuda_graph`` region, so releasing GPU memory could not return it. A
+    draft replays no padded prefill graph of its own; under the same launch
+    it admits the target's where the drafter runs its DSA layers only eagerly
+    in extend rounds (``dsa_draft_extend_eager``).
     """
     if server_args.disaggregation_mode == "prefill":
         role_admits = server_args.disaggregation_layerwise_interval <= 0
@@ -202,12 +217,17 @@ def dsa_padded_prefill_replay(
         role_admits = True
     else:
         role_admits = False
+    declared = (
+        model_config.dsa_draft_extend_eager
+        if is_draft
+        else model_config.dsa_padded_prefill_replay
+    )
     return (
-        model_config.dsa_padded_prefill_replay
-        and not is_draft
+        declared
         and role_admits
         and server_args.pipeline_parallel_size == 1
         and not server_args.disable_prefill_graph
+        and not server_args.enable_memory_saver
     )
 
 
@@ -219,6 +239,7 @@ class DSAConfig(MLAConfig):
     index_n_heads: int
     # Storage of the index-key plane, one of INDEX_K_FORMATS.
     index_k_format: str
+    indexer_logits_dtype: torch.dtype
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
@@ -242,6 +263,9 @@ class DSAConfig(MLAConfig):
             # keeps the FP8-with-scale rows every in-tree scoring leaf reads; a
             # plugin that scores the checkpoint's bf16 keys names "bf16".
             index_k_format=model_config.index_k_format,
+            indexer_logits_dtype={"float32": torch.float32, "bfloat16": torch.bfloat16}[
+                server_args.indexer_logits_dtype
+            ],
             index_kpool=getattr(model_config, "index_kpool", None),
             padded_prefill_replay=dsa_padded_prefill_replay(
                 server_args, model_config, is_draft

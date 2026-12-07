@@ -86,7 +86,10 @@ class UnloadedExperts(nn.Module):
         num_global_tokens,
         max_num_tokens_per_gpu,
         do_finalize,
+        out=None,
+        defer_topk_reduce=False,
     ):
+        assert out is None and not defer_topk_reduce
         factor = (
             topk_output.topk_weights.float()
             * (1.0 + topk_output.topk_ids.float() / self.num_experts)
@@ -137,6 +140,25 @@ def build_layer(monkeypatch, *, alt_stream):
     # what lets the generic packed kernels match the inputs.
     layer.pack_input_projection_weights()
     return layer
+
+
+def test_repacking_after_a_live_update_keeps_the_packed_storage(monkeypatch):
+    layer = build_layer(monkeypatch, alt_stream=None)
+    packed = layer.packed_input_projection_weight
+    gate_rows = layer.gate.weight.shape[0]
+    shared = layer.shared_experts.gate_up_proj
+    updated_shared = torch.randn_like(shared.weight)
+    with torch.no_grad():
+        # One loader writes its row view in place, another rebinds the data.
+        layer.gate.weight.fill_(0.5)
+        shared.weight.data = updated_shared
+
+    layer.pack_input_projection_weights()
+
+    assert layer.packed_input_projection_weight is packed
+    assert torch.equal(packed[:gate_rows], torch.full_like(packed[:gate_rows], 0.5))
+    assert torch.equal(packed[-shared.weight.shape[0] :], updated_shared)
+    assert shared.weight.data_ptr() == packed[-shared.weight.shape[0] :].data_ptr()
 
 
 def forward_context(rows):

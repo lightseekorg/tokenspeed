@@ -138,7 +138,14 @@ def test_gluon_owned_page_scorer_is_default_and_matches_reference(heads, group, 
         _set_key_scale(cache, page * PAGE_SIZE + position % PAGE_SIZE, value)
 
     pages = plan_dsa_index_candidates(
-        q, weights, cache, table, requests, lens, page_size=PAGE_SIZE
+        q,
+        weights,
+        cache,
+        table,
+        requests,
+        lens,
+        page_size=PAGE_SIZE,
+        logits_dtype=torch.float32,
     )
     assert pages is not None and pages.kernel == GLUON
     # A BF16 query is outside the Gluon leaf's contract and keeps the
@@ -152,6 +159,7 @@ def test_gluon_owned_page_scorer_is_default_and_matches_reference(heads, group, 
             requests,
             lens,
             page_size=PAGE_SIZE,
+            logits_dtype=torch.float32,
         )
         is None
     )
@@ -177,9 +185,26 @@ def test_gluon_owned_page_scorer_is_default_and_matches_reference(heads, group, 
     buffer = torch.full((rows * topk + 64,), float("nan"), device=device)
     scores_out = buffer[: rows * topk].view(rows, topk)
     candidates = [
-        dsa_index_candidates(q, weights, cache, table, requests, lens, **kwargs),
         dsa_index_candidates(
-            q, strided, cache, table, requests, lens, scores_out=scores_out, **kwargs
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            lens,
+            **kwargs,
+            logits_dtype=torch.float32,
+        ),
+        dsa_index_candidates(
+            q,
+            strided,
+            cache,
+            table,
+            requests,
+            lens,
+            scores_out=scores_out,
+            **kwargs,
+            logits_dtype=torch.float32,
         ),
     ]
     sent_offsets, sent = candidates[1]
@@ -244,7 +269,14 @@ def test_gluon_owned_page_prefill_rows_score_like_one_row_groups(heads, device):
 
     table, requests, lens, q, q_scales, weights, cache = _prefill_inputs(heads, device)
     pages = plan_dsa_index_candidates(
-        q, weights, cache, table, requests, lens, page_size=PAGE_SIZE
+        q,
+        weights,
+        cache,
+        table,
+        requests,
+        lens,
+        page_size=PAGE_SIZE,
+        logits_dtype=torch.float32,
     )
     lengths = pages.lengths.reshape(-1)
     assert pages.pages.shape[1] * PAGE_SIZE > 4096
@@ -304,7 +336,14 @@ def test_gluon_owned_page_scorer_compiles_once_across_batches(device):
             requests, rows, columns, device
         )
         pages = plan_dsa_index_candidates(
-            q, weights, cache, table, request_ids, lens, page_size=PAGE_SIZE
+            q,
+            weights,
+            cache,
+            table,
+            request_ids,
+            lens,
+            page_size=PAGE_SIZE,
+            logits_dtype=torch.float32,
         )
         return launch_gluon_dsa_index_candidates_gfx950(
             q,
@@ -370,7 +409,14 @@ def test_gluon_owned_page_decode_runs_over_the_batch_score_alike(
         torch.randn(320 * PAGE_SIZE, HEAD_DIM, device=device), PAGE_SIZE
     )
     pages = plan_dsa_index_candidates(
-        q, weights, cache, table, requests, lens, page_size=PAGE_SIZE
+        q,
+        weights,
+        cache,
+        table,
+        requests,
+        lens,
+        page_size=PAGE_SIZE,
+        logits_dtype=torch.float32,
     )
     lengths = pages.lengths.reshape(-1)
 
@@ -462,6 +508,7 @@ def test_gluon_owned_page_scorer_forces_mandatory_windows(device):
         solution=None,
         q_scales=q_scales,
         query_group_size=4,
+        logits_dtype=torch.float32,
     )
 
     for row in range(requests.numel()):

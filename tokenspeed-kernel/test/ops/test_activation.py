@@ -24,6 +24,7 @@ from tokenspeed_kernel.ops.activation.triton import (
     _moe_finalize_gate_add_kernel,
     _relu2_kernel,
     fused_gate_sigmoid_mul_add,
+    moe_finalize_add_shared,
     moe_finalize_gate_add,
     relu2,
     sigmoid_mul,
@@ -559,6 +560,38 @@ def test_moe_finalize_gate_add_token_order_matches_identity_map(
         gemm2_out, None, weights, hidden, gate_weight, shared
     )
     torch.testing.assert_close(token_order, mapped, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize("token_order", [False, True])
+@pytest.mark.parametrize(
+    "num_tokens,hidden_dim,top_k,pad",
+    [(1, 2560, 10, 0), (17, 6144, 8, 0), (5, 3072, 8, 256)],
+)
+def test_moe_finalize_add_shared_is_the_gate_add_with_a_unit_gate(
+    num_tokens: int,
+    hidden_dim: int,
+    top_k: int,
+    pad: int,
+    token_order: bool,
+    with_shared: bool,
+    device: str,
+) -> None:
+    gemm2_out, permuted, weights, _, _, shared = _moe_finalize_inputs(
+        num_tokens, hidden_dim, top_k, pad, torch.float32, device
+    )
+    if token_order:
+        permuted = None
+    # sigmoid(hidden . gate) of a 2560+ sum rounds to 1.0 in FP32, so the gate
+    # add adds the shared output itself (a zero one leaves the routed sum).
+    ones = torch.ones(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+    gate = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
+    added = shared if with_shared else torch.zeros_like(shared)
+    expected = moe_finalize_gate_add(gemm2_out, permuted, weights, ones, gate, added)
+    actual = moe_finalize_add_shared(
+        gemm2_out, permuted, weights, shared if with_shared else None, hidden_dim
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_moe_finalize_gate_add_empty(device: str) -> None:

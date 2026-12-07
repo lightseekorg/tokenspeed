@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use ts_metrics::PdPhase;
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
 use ts_wire::output::FinishDetails;
@@ -34,9 +35,14 @@ use ts_wire::output::FinishDetails;
 use crate::{
     codec::{Reader, Writer},
     request::{AbortCode, FinishReason, InputLogprobs, RequestState},
-    request_stats::{self, wall_seconds, RequestTimings},
+    request_stats::{self, wall_seconds, PdMilestone, RequestTimings},
     request_timing::EventStamp,
 };
+
+type ClassifiedRequestSample = (ts_metrics::RequestMetricKind, f64, ts_metrics::RequestMedia);
+
+/// Destinations and output clock for one collected TPOT observation.
+type TpotObservation<'a> = (&'a mut Vec<f64>, &'a mut Vec<ClassifiedRequestSample>, f64);
 
 const NUMERICAL_ERROR: &str = "Request terminated: numerical corruption (NaN logits or \
      out-of-vocab sample) detected during generation.";
@@ -48,9 +54,6 @@ const PENDING_ABORT_TTL: Duration = Duration::from_secs(300);
 /// request, in that forward or an earlier one (`REQUEST_ENDED` in
 /// `tokenspeed_kernel.ops.metadata.stop_conditions`); 0 while it runs.
 pub const REQUEST_ENDED: i32 = 1;
-/// The entry when the device ended the request but could not complete a
-/// decode state it defers (`REQUEST_ENDED_INCOMPLETE`).
-pub const REQUEST_ENDED_INCOMPLETE: i32 = 2;
 
 /// Owned, flat binary output. A row is borrowed only while committing this result.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -91,9 +94,9 @@ pub struct ForwardResult {
     pub output_token_cumulative_probs: Option<Vec<f64>>,
     /// Per-row NaN-guard flags; `None` with the guard off.
     pub nan_flags: Option<Vec<i32>>,
-    /// Per row, whether the device ended the request ([`REQUEST_ENDED`],
-    /// [`REQUEST_ENDED_INCOMPLETE`]) or not (0): what a cache that defers
-    /// decode state (`OutputProcessor::defers_decode_state`) publishes on.
+    /// Per row, whether the device ended the request ([`REQUEST_ENDED`]) or
+    /// not (0): what a cache that defers decode state
+    /// (`OutputProcessor::defers_decode_state`) publishes on.
     pub request_ends: Option<Vec<i32>>,
     /// P role: each row's sampled token and the drafter's candidates, the
     /// bootstrap payload a completed prompt's remote decode carries; `None`
@@ -424,10 +427,6 @@ pub enum CommitError {
     /// A decode row kept no token although its request runs.
     #[error("decode request {0} kept no token")]
     EmptyDecode(String),
-    /// The device ended a request but could not complete the decode state
-    /// it defers: the state its finish would publish lacks accepted tokens.
-    #[error("request {0} ended with a deferred decode state the device did not complete")]
-    IncompleteDecodeState(String),
     /// A cache that defers decode state needs the device's request ends.
     #[error("forward result lacks {0}")]
     MissingColumn(&'static str),
@@ -529,8 +528,6 @@ pub struct FinishLog {
     /// `--enable-log-request-stats`: the timing summary replaces the
     /// accept-length line.
     pub request_stats: bool,
-    /// Percentage of PD rooms to trace through their first output.
-    pub ttft_percentage: u8,
 }
 
 /// Per-request latency samples and token totals since the last drain.
@@ -538,12 +535,16 @@ pub struct FinishLog {
 pub struct RequestMetrics {
     /// Detail for admission/no-attempt terminal samples.
     pub peer_local_reasons: Vec<String>,
+    /// Completed PD phases and their durations, once per request and phase.
+    pub pd_phase_seconds: Vec<(PdPhase, f64)>,
     /// Expected and actually consumed remote tokens per finished hinted request.
     pub peer_usage: Vec<(Option<u64>, u64, &'static str)>,
     /// Unfinished lookup/admission intervals closed by request completion.
     pub peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     /// Time from request creation to its first output token.
     pub ttft_seconds: Vec<f64>,
+    /// Classified observations: kind, value, and normalized request media type.
+    pub classified_samples: Vec<ClassifiedRequestSample>,
     /// Time from request creation to its end (role-specific end boundary).
     pub request_seconds: Vec<f64>,
     /// Decode phase: first token to request end (plain and decode roles).
@@ -588,6 +589,7 @@ pub struct OutputProcessor {
     /// Identities allocated so far, before data-plane admission.
     admissions: u64,
     metrics_enabled: bool,
+    pd_phase_seconds: Vec<(PdPhase, f64)>,
     /// Metric deltas since the event loop last drained them.
     peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     peer_local_reasons: Vec<String>,
@@ -596,6 +598,7 @@ pub struct OutputProcessor {
     prompt_tokens: u64,
     cache_hit_tokens: u64,
     ttft_seconds: Vec<f64>,
+    classified_samples: Vec<ClassifiedRequestSample>,
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
     tpot_seconds: Vec<f64>,
@@ -637,6 +640,7 @@ impl OutputProcessor {
             last_commit_at: 0.0,
             admissions: 0,
             metrics_enabled,
+            pd_phase_seconds: Vec::new(),
             trace,
             peer_stops: Vec::new(),
             peer_local_reasons: Vec::new(),
@@ -645,6 +649,7 @@ impl OutputProcessor {
             prompt_tokens: 0,
             cache_hit_tokens: 0,
             ttft_seconds: Vec::new(),
+            classified_samples: Vec::new(),
             request_seconds: Vec::new(),
             decode_seconds: Vec::new(),
             tpot_seconds: Vec::new(),
@@ -664,10 +669,12 @@ impl OutputProcessor {
     /// Per-request latency samples and token totals since the last drain.
     pub fn take_request_metrics(&mut self) -> RequestMetrics {
         RequestMetrics {
+            pd_phase_seconds: std::mem::take(&mut self.pd_phase_seconds),
             peer_stops: std::mem::take(&mut self.peer_stops),
             peer_local_reasons: std::mem::take(&mut self.peer_local_reasons),
             peer_usage: std::mem::take(&mut self.peer_samples),
             ttft_seconds: std::mem::take(&mut self.ttft_seconds),
+            classified_samples: std::mem::take(&mut self.classified_samples),
             request_seconds: std::mem::take(&mut self.request_seconds),
             decode_seconds: std::mem::take(&mut self.decode_seconds),
             tpot_seconds: std::mem::take(&mut self.tpot_seconds),
@@ -701,22 +708,28 @@ impl OutputProcessor {
         }
     }
 
-    /// Stamp the first dispatch of `rids`, for the request stats.
+    /// Stamp the first dispatch of `rids` for request stats and PD phases.
     pub fn mark_scheduled(&mut self, rids: &[String]) {
         let stats = self.finish_log.request_stats || self.trace.is_some();
-        if !stats && self.finish_log.ttft_percentage == 0 {
+        if !stats && self.role == Role::Plain {
             return;
         }
         let now = stats.then(wall_seconds);
+        // One clock read per batch, and none once every row is stamped.
+        let mut pd_now = None;
         for rid in rids {
             if let Some(state) = self.states.get_mut(rid) {
                 if let (Some(timings), Some(now)) = (state.timings.as_mut(), now) {
                     timings.mark_scheduled(now);
                 }
-                if let Some(trace) = state.ttft.as_mut() {
-                    if trace.scheduled_ms.is_none() {
-                        trace.scheduled_ms = Some(trace.ms());
-                    }
+                if let Some(timings) = state.pd_timings.as_mut() {
+                    self.pd_phase_seconds.extend(
+                        timings
+                            .mark_with(PdMilestone::Scheduled, || {
+                                *pd_now.get_or_insert_with(Instant::now)
+                            })
+                            .filter(|_| self.metrics_enabled),
+                    );
                 }
             }
         }
@@ -760,6 +773,13 @@ impl OutputProcessor {
             }
             // Cache and prompt totals feed the derived cache metrics.
             self.prompt_tokens += state.prompt_len.max(0) as u64;
+            if let Some(mm) = state.metric_media {
+                self.classified_samples.push((
+                    ts_metrics::RequestMetricKind::PromptTokens,
+                    state.prompt_len.max(0) as f64,
+                    mm,
+                ));
+            }
             self.cache_hit_tokens += state.cached_tokens.max(0) as u64;
             let completion_tokens = state.output_ids.len() as u64;
             self.completion_tokens += completion_tokens;
@@ -779,9 +799,6 @@ impl OutputProcessor {
         outputs: &mut [StreamedOutput],
     ) {
         self.collect_stream_end(state, wall_seconds());
-        if let Some(trace) = &state.ttft {
-            trace.finish(rid, state);
-        }
         // Keep the existing backend completion boundary even with logging disabled.
         let finished = EventStamp::now();
         let finished_at = finished.wall_seconds();
@@ -855,6 +872,13 @@ impl OutputProcessor {
             return;
         }
         self.ttft_seconds.push((first - created).max(0.0));
+        if let Some(mm) = state.metric_media {
+            self.classified_samples.push((
+                ts_metrics::RequestMetricKind::Ttft,
+                (first - created).max(0.0),
+                mm,
+            ));
+        }
         if self.role == Role::Prefill {
             return;
         }
@@ -921,14 +945,6 @@ impl OutputProcessor {
         self.spec_num_tokens
     }
 
-    /// Whether this rank can collect sampled PD first-output summaries.
-    pub(crate) fn ttft_sampling_enabled(&self) -> bool {
-        self.finish_log.enabled
-            && self.finish_log.ttft_percentage > 0
-            && self.role != Role::Plain
-            && tracing::enabled!(target: "ts_control::request_stats", tracing::Level::INFO)
-    }
-
     /// When `rid` reached the scheduler's waiting queue, the first time this
     /// is asked after it did: a retraction re-queues
     /// a request without re-stamping it.
@@ -950,31 +966,33 @@ impl OutputProcessor {
     pub fn mark_submitted(&mut self, rid: &str, at: Instant) {
         if let Some(state) = self.states.get_mut(rid) {
             state.submitted_at = Some(at);
-            if let Some(trace) = state.ttft.as_mut() {
-                let now = trace.ms();
-                trace.submitted_ms.get_or_insert(now);
+            if let Some(timings) = state.pd_timings.as_mut() {
+                let _ = timings.mark(PdMilestone::Submitted, at);
             }
         }
     }
 
-    /// Stamp the first plan selecting a sampled request, before DP agreement.
+    /// Stamp the first plan selecting a PD request, before DP agreement.
     /// Remote admission reserves the D landing pages; it is not a forward.
     pub fn mark_planned(&mut self, rids: &[String], remote_admission: bool) {
-        if self.finish_log.ttft_percentage == 0 {
-            return;
-        }
+        let milestone = if remote_admission {
+            PdMilestone::RemoteAdmitted
+        } else {
+            PdMilestone::Planned
+        };
+        // One clock read per batch, and none once every row is stamped.
+        let mut now = None;
         for rid in rids {
-            if let Some(trace) = self
+            if let Some(timings) = self
                 .states
                 .get_mut(rid)
-                .and_then(|state| state.ttft.as_mut())
+                .and_then(|state| state.pd_timings.as_mut())
             {
-                let now = trace.ms();
-                if remote_admission {
-                    trace.remote_admitted_ms.get_or_insert(now);
-                } else {
-                    trace.planned_ms.get_or_insert(now);
-                }
+                self.pd_phase_seconds.extend(
+                    timings
+                        .mark_with(milestone, || *now.get_or_insert_with(Instant::now))
+                        .filter(|_| self.metrics_enabled),
+                );
             }
         }
     }
@@ -1002,23 +1020,13 @@ impl OutputProcessor {
         self.states.get(rid)
     }
 
-    pub(crate) fn sample_ttft(
-        &self,
-        state: &mut RequestState,
-        bootstrap: Option<&ts_pd::BootstrapInfo>,
-    ) {
-        if self.ttft_sampling_enabled() {
-            state.ttft = bootstrap.and_then(|b| {
-                request_stats::TtftTrace::sample(self.finish_log.ttft_percentage, self.role, b)
-            });
-        }
-    }
-
     pub(crate) fn bootstrapped(&mut self, rid: &str) {
-        if self.finish_log.ttft_percentage > 0 {
-            if let Some(trace) = self.states.get_mut(rid).and_then(|s| s.ttft.as_mut()) {
-                trace.bootstrapped(rid);
-            }
+        if let Some(timings) = self.states.get_mut(rid).and_then(|s| s.pd_timings.as_mut()) {
+            self.pd_phase_seconds.extend(
+                timings
+                    .mark(PdMilestone::Bootstrapped, Instant::now())
+                    .filter(|_| self.metrics_enabled),
+            );
         }
     }
 
@@ -1072,8 +1080,12 @@ impl OutputProcessor {
         let Some(mut state) = self.states.remove(rid) else {
             return committed;
         };
-        if let Some(trace) = &mut state.ttft {
-            trace.transfer_done_ms = Some(trace.ms());
+        if let Some(timings) = &mut state.pd_timings {
+            self.pd_phase_seconds.extend(
+                timings
+                    .mark(PdMilestone::TransferDone, Instant::now())
+                    .filter(|_| self.metrics_enabled),
+            );
         }
         if !state.finished() {
             state.finished_reason = Some(FinishReason::Length(state.output_ids.len() as i64));
@@ -1086,7 +1098,12 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                Self::tpot_observation(
+                    self.metrics_enabled,
+                    self.role,
+                    &mut self.tpot_seconds,
+                    &mut self.classified_samples,
+                ),
             )
             .into_iter()
             .collect();
@@ -1117,10 +1134,25 @@ impl OutputProcessor {
         if self.metrics_enabled {
             state.decode_ready_at.get_or_insert_with(Instant::now);
         }
-        if let Some(trace) = &mut state.ttft {
-            trace.transfer_done_ms = Some(trace.ms());
+        if let Some(timings) = &mut state.pd_timings {
+            self.pd_phase_seconds.extend(
+                timings
+                    .mark(PdMilestone::TransferDone, Instant::now())
+                    .filter(|_| self.metrics_enabled),
+            );
         }
         state.cached_tokens = cached_tokens;
+        if state.max_new_tokens == 0 {
+            state.request_timing.kv_ready(
+                EventStamp::at(kv_ready_at.0, kv_ready_at.1),
+                state.output_ids.len(),
+            );
+            if let Some(timings) = state.timings.as_mut() {
+                timings.mark_prefill_done(wall_seconds());
+            }
+            state.check_finished(false);
+            return;
+        }
         if state.full_vocab_top_k > 0 {
             let packed =
                 bootstrap_topk_row
@@ -1209,7 +1241,12 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                Self::tpot_observation(
+                    self.metrics_enabled,
+                    self.role,
+                    &mut self.tpot_seconds,
+                    &mut self.classified_samples,
+                ),
             )
             .into_iter()
             .collect();
@@ -1244,7 +1281,12 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                Self::tpot_observation(
+                    self.metrics_enabled,
+                    self.role,
+                    &mut self.tpot_seconds,
+                    &mut self.classified_samples,
+                ),
             )
             .into_iter()
             .collect();
@@ -1277,6 +1319,10 @@ impl OutputProcessor {
             .push_back((rid.to_owned(), Instant::now()));
     }
 
+    pub(crate) fn has_pending_abort(&self, rid: &str) -> bool {
+        self.pending_aborts.iter().any(|(id, _)| id == rid)
+    }
+
     /// Drop aborts that waited too long for their request.
     pub fn sweep_pending_aborts(&mut self) {
         while let Some((_, at)) = self.pending_aborts.front() {
@@ -1304,7 +1350,12 @@ impl OutputProcessor {
             self.stream_interval,
             self.spec_num_tokens,
             self.metrics_enabled,
-            Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            Self::tpot_observation(
+                self.metrics_enabled,
+                self.role,
+                &mut self.tpot_seconds,
+                &mut self.classified_samples,
+            ),
         )
         .into_iter()
         .collect();
@@ -1333,7 +1384,12 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                Self::tpot_observation(
+                    self.metrics_enabled,
+                    self.role,
+                    &mut self.tpot_seconds,
+                    &mut self.classified_samples,
+                ),
             )
             .into_iter()
             .collect();
@@ -1367,7 +1423,12 @@ impl OutputProcessor {
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
-                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                Self::tpot_observation(
+                    self.metrics_enabled,
+                    self.role,
+                    &mut self.tpot_seconds,
+                    &mut self.classified_samples,
+                ),
             )
             .into_iter()
             .collect();
@@ -1398,7 +1459,12 @@ impl OutputProcessor {
                     self.stream_interval,
                     self.spec_num_tokens,
                     self.metrics_enabled,
-                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                    Self::tpot_observation(
+                        self.metrics_enabled,
+                        self.role,
+                        &mut self.tpot_seconds,
+                        &mut self.classified_samples,
+                    ),
                 ));
             } else if state.abort_notify_client {
                 committed.outputs.extend(Self::stream_state(
@@ -1407,7 +1473,12 @@ impl OutputProcessor {
                     self.stream_interval,
                     self.spec_num_tokens,
                     self.metrics_enabled,
-                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                    Self::tpot_observation(
+                        self.metrics_enabled,
+                        self.role,
+                        &mut self.tpot_seconds,
+                        &mut self.classified_samples,
+                    ),
                 ));
             }
             self.complete_request(&abort.request_id, &state, &mut committed.outputs);
@@ -1696,9 +1767,6 @@ impl OutputProcessor {
                 && batch.extend_prefix_lens[i] + batch.input_lengths[i] < batch.prefill_lengths[i];
             let nan_flag = result.nan_flags.as_ref().is_some_and(|flags| flags[i] != 0);
             let request_end = result.request_ends.as_ref().map_or(0, |ends| ends[i]);
-            if request_end == REQUEST_ENDED_INCOMPLETE {
-                return Err(CommitError::IncompleteDecodeState(rid.to_owned()));
-            }
 
             let Some(state) = self.states.get_mut(rid) else {
                 // It ended while this forward was in flight. The forward still
@@ -1710,9 +1778,6 @@ impl OutputProcessor {
                 continue;
             };
             if i < batch.num_extends {
-                if let Some(trace) = &mut state.ttft {
-                    trace.prefill_chunks += 1;
-                }
                 tracing::debug!(
                     rid,
                     prefix_tokens = batch.extend_prefix_lens[i],
@@ -1751,10 +1816,12 @@ impl OutputProcessor {
                     })?;
             }
             if !is_decode {
-                if let Some(trace) = &mut state.ttft {
-                    if trace.prompt_done_ms.is_none() {
-                        trace.prompt_done_ms = Some(trace.ms());
-                    }
+                if let Some(timings) = &mut state.pd_timings {
+                    self.pd_phase_seconds.extend(
+                        timings
+                            .mark(PdMilestone::PromptDone, Instant::now())
+                            .filter(|_| self.metrics_enabled),
+                    );
                 }
             }
             if let Some(timings) = state.timings.as_mut() {
@@ -1809,8 +1876,16 @@ impl OutputProcessor {
                 _ => -1,
             };
             let before = state.output_ids.len();
+            // Prefill may sample a token even with no generation budget.
+            // Keep it for scheduler feedback, but omit it from client output.
+            let output_ids = if state.max_new_tokens == 0 {
+                state.check_finished(hostfunc);
+                &model_ids[..0]
+            } else {
+                model_ids.as_slice()
+            };
             let mut invalid_full_vocab = false;
-            for (j, &token) in model_ids.iter().enumerate() {
+            for (j, &token) in output_ids.iter().enumerate() {
                 let full_logprob = if state.full_vocab_top_k > 0 {
                     match result
                         .full_vocab_topk
@@ -1920,7 +1995,10 @@ impl OutputProcessor {
                     break;
                 }
             }
-            if self.role == Role::Plain && !is_decode && !state.output_ids.is_empty() {
+            if self.role == Role::Plain
+                && !is_decode
+                && (state.max_new_tokens == 0 || !state.output_ids.is_empty())
+            {
                 state
                     .request_timing
                     .kv_ready(EventStamp::now(), state.output_ids.len());
@@ -2024,12 +2102,13 @@ impl OutputProcessor {
     }
 
     /// Pair the sample destination with its output clock, only when collected.
-    fn tpot_observation(
+    fn tpot_observation<'a>(
         metrics_enabled: bool,
         role: Role,
-        samples: &mut Vec<f64>,
-    ) -> Option<(&mut Vec<f64>, f64)> {
-        (metrics_enabled && role != Role::Prefill).then(|| (samples, wall_seconds()))
+        samples: &'a mut Vec<f64>,
+        classified: &'a mut Vec<ClassifiedRequestSample>,
+    ) -> Option<TpotObservation<'a>> {
+        (metrics_enabled && role != Role::Prefill).then(|| (samples, classified, wall_seconds()))
     }
 
     /// The output due from one request this step, at its stream interval,
@@ -2041,7 +2120,7 @@ impl OutputProcessor {
         stream_interval: i64,
         spec_num_tokens: Option<usize>,
         metrics_enabled: bool,
-        tpot_observation: Option<(&mut Vec<f64>, f64)>,
+        tpot_observation: Option<TpotObservation<'_>>,
     ) -> Option<StreamedOutput> {
         if !state.output_due(stream_interval) {
             return None;
@@ -2064,8 +2143,8 @@ impl OutputProcessor {
         if state.finished() {
             state.finished_output = true;
         }
-        if let Some(trace) = state.ttft.take() {
-            trace.finish(rid, state);
+        if let Some(timings) = &mut state.pd_timings {
+            let _ = timings.mark(PdMilestone::OutputPrepared, Instant::now());
         }
         tracing::debug!(
             rid,
@@ -2080,9 +2159,13 @@ impl OutputProcessor {
         state.send_token_offset = state.output_ids.len();
         let n_new = output_ids.len();
         if n_new > 0 {
-            if let Some((samples, now)) = tpot_observation {
+            if let Some((samples, classified, now)) = tpot_observation {
                 if let Some(timing) = &mut state.stream_output_timing {
-                    samples.push((now - timing.last_output).max(0.0) / n_new as f64);
+                    let seconds = (now - timing.last_output).max(0.0) / n_new as f64;
+                    samples.push(seconds);
+                    if let Some(mm) = state.metric_media {
+                        classified.push((ts_metrics::RequestMetricKind::Tpot, seconds, mm));
+                    }
                     timing.last_output = now;
                     timing.output_tokens += n_new;
                 } else {
@@ -2138,7 +2221,10 @@ impl OutputProcessor {
             prompt_tokens: state.prompt_len,
             completion_tokens: state.output_ids.len() as i64,
             cached_tokens: state.cached_tokens,
-            reasoning_tokens: state.reasoning_tokens.map_or(0, |tokens| tokens.count()),
+            reasoning_tokens: state
+                .reasoning_tokens
+                .as_ref()
+                .map_or(0, |tokens| tokens.count()),
             output_logprobs,
             output_token_cumulative_probs,
             finish_details: state.finished_reason.as_ref().map(FinishReason::details),
@@ -2177,7 +2263,12 @@ impl OutputProcessor {
                 interval,
                 spec,
                 metrics_enabled,
-                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+                Self::tpot_observation(
+                    self.metrics_enabled,
+                    self.role,
+                    &mut self.tpot_seconds,
+                    &mut self.classified_samples,
+                ),
             ) {
                 outputs.push(output);
             }
@@ -2424,7 +2515,6 @@ mod tests {
     const NO_FINISH_LOG: FinishLog = FinishLog {
         enabled: false,
         request_stats: false,
-        ttft_percentage: 0,
     };
 
     fn processor(spec_num_tokens: Option<usize>) -> OutputProcessor {
@@ -2759,8 +2849,10 @@ mod tests {
             continues: String::new(),
             may_open: String::new(),
             schema_slot: String::new(),
+            bounded: None,
+            budget_slot: String::new(),
             markers: Some((1, 2)),
-            implicit_closer: None,
+            implicit_closer: vec![],
             boundary: None,
         };
         let mut state = RequestState::new(vec![1], 10, BTreeSet::new(), true, None, false);
@@ -2785,69 +2877,301 @@ mod tests {
     }
 
     #[test]
-    fn ttft_sampling_depends_on_pd_summary_settings_and_the_log_filter() {
-        use tracing::Level;
-
-        for (level, role, enabled, percentage, request_stats, expected) in [
-            (Level::INFO, Role::Prefill, true, 100, false, true),
-            (Level::INFO, Role::Decode, true, 100, false, true),
-            (Level::INFO, Role::Decode, true, 1, false, true),
-            (Level::INFO, Role::Prefill, true, 0, false, false),
-            (Level::INFO, Role::Decode, true, 0, true, false),
-            (Level::DEBUG, Role::Decode, true, 0, false, false),
-            (Level::WARN, Role::Decode, true, 100, true, false),
-            (Level::INFO, Role::Decode, false, 100, true, false),
-            (Level::INFO, Role::Plain, true, 100, true, false),
-            (Level::DEBUG, Role::Decode, true, 100, false, true),
-        ] {
+    fn pd_milestones_survive_without_metrics_or_info_logging() {
+        for level in [tracing::Level::WARN, tracing::Level::INFO] {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(level)
                 .with_writer(std::io::sink)
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
-                let processor = OutputProcessor::new(
-                    None,
-                    1,
-                    None,
-                    role,
-                    false,
-                    FinishLog {
-                        enabled,
-                        request_stats,
-                        ttft_percentage: percentage,
-                    },
-                    false,
-                    None,
-                );
-                let mut state =
-                    RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
-                // Room 4 is selected even at one percent sampling.
-                processor.sample_ttft(
-                    &mut state,
-                    Some(&ts_pd::BootstrapInfo {
-                        room: 4,
-                        host: "p".into(),
-                        port: 8080,
-                    }),
-                );
-                assert_eq!(state.ttft.is_some(), expected);
-                assert_eq!(processor.ttft_sampling_enabled(), expected);
+                for role in [Role::Prefill, Role::Decode] {
+                    for metrics_enabled in [false, true] {
+                        let mut p = OutputProcessor::new(
+                            None,
+                            1,
+                            None,
+                            role,
+                            false,
+                            NO_FINISH_LOG,
+                            metrics_enabled,
+                            None,
+                        );
+                        let mut state = RequestState::new(
+                            vec![8, 9, 10, 11],
+                            4,
+                            BTreeSet::new(),
+                            true,
+                            None,
+                            false,
+                        );
+                        state.pd_timings = request_stats::PdTimings::new(role, Instant::now());
+                        register_state(&mut p, "r".into(), state);
+                        p.mark_submitted("r", Instant::now());
+                        p.bootstrapped("r");
+                        let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                        let submitted = timings.submitted.unwrap();
+                        let bootstrapped = timings.bootstrapped.unwrap();
+                        assert!(submitted <= bootstrapped);
+                        p.mark_submitted("r", Instant::now());
+                        p.bootstrapped("r");
+                        let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                        assert_eq!(timings.submitted, Some(submitted));
+                        assert_eq!(timings.bootstrapped, Some(bootstrapped));
+                        let phases = p.take_request_metrics().pd_phase_seconds;
+                        assert_eq!(
+                            phases.iter().map(|s| s.0).collect::<Vec<_>>(),
+                            if metrics_enabled {
+                                vec![PdPhase::BootstrapWait]
+                            } else {
+                                vec![]
+                            }
+                        );
+                        if role == Role::Prefill {
+                            p.mark_planned(&["r".into()], false);
+                            p.mark_scheduled(&["r".into()]);
+                            p.mark_planned(&["r".into()], false);
+                            p.mark_scheduled(&["r".into()]);
+                            p.commit(&batch(&[("r", 2, 0, 4)], 1), None, &result(&[12], &[1]))
+                                .unwrap();
+                            let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                            assert!(timings.planned.unwrap() <= timings.scheduled.unwrap());
+                            assert!(timings.prompt_done.is_none());
+                            assert!(timings.transfer_done.is_none());
+                            let phases = p.take_request_metrics().pd_phase_seconds;
+                            assert_eq!(
+                                phases.iter().map(|s| s.0).collect::<Vec<_>>(),
+                                if metrics_enabled {
+                                    vec![PdPhase::PrefillScheduleWait, PdPhase::PrefillDispatchWait]
+                                } else {
+                                    vec![]
+                                }
+                            );
+                            p.commit(&batch(&[("r", 2, 2, 4)], 1), None, &result(&[12], &[1]))
+                                .unwrap();
+                            let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                            assert!(timings.scheduled.unwrap() <= timings.prompt_done.unwrap());
+                            assert!(timings.transfer_done.is_none());
+                            assert!(timings.output_prepared.is_none());
+                            let phases = p.take_request_metrics().pd_phase_seconds;
+                            assert_eq!(
+                                phases.iter().map(|s| s.0).collect::<Vec<_>>(),
+                                if metrics_enabled {
+                                    vec![PdPhase::Prefill]
+                                } else {
+                                    vec![]
+                                }
+                            );
+                            let finished = p.finish_prefill("r");
+                            assert_eq!(finished.outputs.len(), 1);
+                            assert_eq!(finished.released, ["r"]);
+                            let phases = p.take_request_metrics().pd_phase_seconds;
+                            assert_eq!(
+                                phases.iter().map(|s| s.0).collect::<Vec<_>>(),
+                                if metrics_enabled {
+                                    vec![PdPhase::PrefillKvTransferTail]
+                                } else {
+                                    vec![]
+                                }
+                            );
+                            assert!(p.finish_prefill("r").outputs.is_empty());
+                        } else {
+                            p.mark_planned(&["r".into()], true);
+                            let remote_admitted = p
+                                .state("r")
+                                .unwrap()
+                                .pd_timings
+                                .as_ref()
+                                .unwrap()
+                                .remote_admitted
+                                .unwrap();
+                            p.mark_planned(&["r".into()], true);
+                            p.remote_prefill_done(
+                                "r",
+                                12,
+                                0,
+                                None,
+                                None,
+                                (SystemTime::now(), Instant::now()),
+                            );
+                            let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                            assert_eq!(timings.remote_admitted, Some(remote_admitted));
+                            assert!(remote_admitted <= timings.transfer_done.unwrap());
+                            assert!(timings.planned.is_none());
+                            assert!(timings.scheduled.is_none());
+                            let phases = p.take_request_metrics().pd_phase_seconds;
+                            assert_eq!(
+                                phases.iter().map(|s| s.0).collect::<Vec<_>>(),
+                                if metrics_enabled {
+                                    vec![PdPhase::DecodeKvReserveWait, PdPhase::DecodeKvArrivalWait]
+                                } else {
+                                    vec![]
+                                }
+                            );
+                            p.mark_planned(&["r".into()], false);
+                            p.mark_scheduled(&["r".into()]);
+                            p.commit(&batch(&[("r", 1, 0, 4)], 0), None, &result(&[13], &[1]))
+                                .unwrap();
+                            let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                            let planned = timings.planned.unwrap();
+                            let scheduled = timings.scheduled.unwrap();
+                            let output_prepared = timings.output_prepared.unwrap();
+                            assert!(timings.transfer_done.unwrap() <= planned);
+                            assert!(planned <= scheduled);
+                            assert!(scheduled <= output_prepared);
+                            // Streaming and replanning retain the first timestamps.
+                            p.mark_planned(&["r".into()], false);
+                            p.mark_scheduled(&["r".into()]);
+                            p.commit(&batch(&[("r", 1, 0, 4)], 0), None, &result(&[14], &[1]))
+                                .unwrap();
+                            let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                            assert_eq!(timings.planned, Some(planned));
+                            assert_eq!(timings.scheduled, Some(scheduled));
+                            assert_eq!(timings.output_prepared, Some(output_prepared));
+                            p.commit(&batch(&[("r", 1, 0, 4)], 0), None, &result(&[15], &[1]))
+                                .unwrap();
+                        }
+                        assert!(p.state("r").is_none());
+                        assert!(p.take_request_metrics().pd_phase_seconds.is_empty());
+                        let mut replacement =
+                            RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
+                        replacement.pd_timings =
+                            request_stats::PdTimings::new(role, Instant::now());
+                        register_state(&mut p, "r".into(), replacement);
+                        let timings = p.state("r").unwrap().pd_timings.as_ref().unwrap();
+                        assert!(timings.submitted.is_none());
+                        assert!(timings.bootstrapped.is_none());
+                        assert!(timings.output_prepared.is_none());
+                    }
+                }
             });
         }
     }
 
     #[test]
-    fn sampled_rooms_emit_bootstrap_and_first_output_once() {
+    fn pd_transfer_failure_and_cancellation_do_not_complete_unreached_phases() {
+        for role in [Role::Prefill, Role::Decode] {
+            for cancelled in [false, true] {
+                let mut p =
+                    OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, true, None);
+                let mut state =
+                    RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
+                state.pd_timings = request_stats::PdTimings::new(role, Instant::now());
+                register_state(&mut p, "failed".into(), state);
+                p.mark_submitted("failed", Instant::now());
+                p.bootstrapped("failed");
+                let expected = if role == Role::Prefill {
+                    p.mark_planned(&["failed".into()], false);
+                    p.mark_scheduled(&["failed".into()]);
+                    p.commit(
+                        &batch(&[("failed", 2, 0, 2)], 1),
+                        None,
+                        &result(&[10], &[1]),
+                    )
+                    .unwrap();
+                    vec![
+                        PdPhase::BootstrapWait,
+                        PdPhase::PrefillScheduleWait,
+                        PdPhase::PrefillDispatchWait,
+                        PdPhase::Prefill,
+                    ]
+                } else {
+                    p.mark_planned(&["failed".into()], true);
+                    vec![PdPhase::BootstrapWait, PdPhase::DecodeKvReserveWait]
+                };
+                assert_eq!(
+                    p.take_request_metrics()
+                        .pd_phase_seconds
+                        .iter()
+                        .map(|s| s.0)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                if cancelled {
+                    p.mark_abort("failed", false);
+                }
+                let ended = p.fail_transfer("failed");
+                assert_eq!(ended.released, ["failed"]);
+                if cancelled {
+                    assert!(ended.outputs.is_empty());
+                } else {
+                    assert_eq!(ended.outputs.len(), 1);
+                    let timing = ended.outputs[0].request_timing.as_ref().unwrap();
+                    assert!(timing.events.accepted.is_some());
+                    assert!(timing.events.kv_ready.is_none());
+                }
+                // Transfer failure cannot manufacture an arrival or transfer-tail sample.
+                assert!(p.take_request_metrics().pd_phase_seconds.is_empty());
+                assert!(p.fail_transfer("failed").released.is_empty());
+                assert!(p.take_request_metrics().pd_phase_seconds.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn bootstrap_only_decode_reports_only_its_completed_pd_phases() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        let mut state = RequestState::new(vec![8, 9], 1, BTreeSet::new(), true, None, false);
+        state.pd_timings = request_stats::PdTimings::new(Role::Decode, Instant::now());
+        register_state(&mut p, "one".into(), state);
+        p.mark_submitted("one", Instant::now());
+        p.bootstrapped("one");
+        p.mark_planned(&["one".into()], true);
+        p.remote_prefill_done(
+            "one",
+            10,
+            0,
+            None,
+            None,
+            (SystemTime::now(), Instant::now()),
+        );
+        let ended = p.finish_remote_prefill_only("one");
+        assert_eq!(ended.released, ["one"]);
+        assert_eq!(ended.outputs[0].output_ids, [10]);
+        assert!(ended.outputs[0]
+            .request_timing
+            .as_ref()
+            .unwrap()
+            .events
+            .kv_ready
+            .is_some());
+        assert_eq!(
+            p.take_request_metrics()
+                .pd_phase_seconds
+                .iter()
+                .map(|s| s.0)
+                .collect::<Vec<_>>(),
+            [
+                PdPhase::BootstrapWait,
+                PdPhase::DecodeKvReserveWait,
+                PdPhase::DecodeKvArrivalWait
+            ]
+        );
+        assert!(p.finish_remote_prefill_only("one").released.is_empty());
+        assert!(p.take_request_metrics().pd_phase_seconds.is_empty());
+    }
+
+    #[test]
+    fn pd_completion_and_admission_errors_keep_request_logs_without_stage_summaries() {
         use std::{io::Read, os::unix::net::UnixStream};
         let (writer, mut reader) = UnixStream::pair().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
             .with_writer(move || writer.try_clone().unwrap())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             for role in [Role::Prefill, Role::Decode] {
-                let mut processor = OutputProcessor::new(
+                let mut p = OutputProcessor::new(
                     None,
                     1,
                     None,
@@ -2856,198 +3180,130 @@ mod tests {
                     FinishLog {
                         enabled: true,
                         request_stats: false,
-                        ttft_percentage: 1,
                     },
                     false,
                     None,
                 );
-                // Python zlib.crc32 of the decimal room, modulo 1000:
-                // room 4 lands in bucket 8, room 5 is outside the sample.
-                for (room, rid) in [(4, "kept"), (5, "skipped")] {
-                    let mut state =
-                        RequestState::new(vec![8, 9], 1, BTreeSet::new(), true, None, false);
-                    let bootstrap = ts_pd::BootstrapInfo {
-                        room,
-                        host: "p".into(),
-                        port: 8080,
-                    };
-                    processor.sample_ttft(&mut state, Some(&bootstrap));
-                    register_state(&mut processor, rid.into(), state);
-                    processor.mark_submitted(rid, Instant::now());
-                    processor.bootstrapped(rid);
-                    processor.bootstrapped(rid);
-                    if role == Role::Prefill {
-                        processor.mark_planned(&[rid.into()], false);
-                        processor.mark_scheduled(&[rid.into()]);
-                        let committed = processor
-                            .commit(&batch(&[(rid, 2, 0, 2)], 1), None, &result(&[10], &[1]))
-                            .unwrap();
-                        assert!(committed.outputs.is_empty());
-                        if rid == "kept" {
-                            let trace = processor.state(rid).unwrap().ttft.as_ref().unwrap();
-                            assert!(trace.transfer_done_ms.is_none());
-                        }
-                        processor.finish_prefill(rid);
-                    } else {
-                        processor.mark_planned(&[rid.into()], true);
-                        processor.remote_prefill_done(
-                            rid,
-                            10,
-                            1,
-                            None,
-                            None,
-                            (SystemTime::now(), Instant::now()),
-                        );
-                        processor.finish_remote_prefill_only(rid);
-                    }
+                let mut state =
+                    RequestState::new(vec![8, 9], 1, BTreeSet::new(), true, None, false);
+                state.pd_timings = request_stats::PdTimings::new(role, Instant::now());
+                register_state(&mut p, "completed".into(), state);
+                p.mark_submitted("completed", Instant::now());
+                p.bootstrapped("completed");
+                if role == Role::Prefill {
+                    p.mark_planned(&["completed".into()], false);
+                    p.mark_scheduled(&["completed".into()]);
+                    p.commit(
+                        &batch(&[("completed", 2, 0, 2)], 1),
+                        None,
+                        &result(&[10], &[1]),
+                    )
+                    .unwrap();
+                    p.finish_prefill("completed");
+                } else {
+                    p.mark_planned(&["completed".into()], true);
+                    p.remote_prefill_done(
+                        "completed",
+                        10,
+                        1,
+                        None,
+                        None,
+                        (SystemTime::now(), Instant::now()),
+                    );
+                    p.finish_remote_prefill_only("completed");
                 }
+                let mut state =
+                    RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
+                state.pd_timings = request_stats::PdTimings::new(role, Instant::now());
+                state.abort("invalid request", true, Some(400));
+                assert_eq!(p.publish_finished_at_admission("rejected", state).len(), 1);
+                assert!(p.rids().is_empty());
+                assert!(p.take_request_metrics().pd_phase_seconds.is_empty());
             }
         });
         let mut log = String::new();
         reader.read_to_string(&mut log).unwrap();
-        let records = |marker| {
-            log.lines()
-                .filter_map(|line| line.split_once(marker))
-                .map(|(_, data)| serde_json::from_str::<serde_json::Value>(data).unwrap())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(records("TTFTBootstrap ").len(), 1, "{log}");
-        let summaries = records("TTFTBreakdown ");
-        assert_eq!(summaries.len(), 2, "{log}");
-        for summary in &summaries {
-            assert_eq!(summary["rid"], "kept");
-            assert_eq!(summary["room"], 4);
-            assert_eq!(summary["status"], "first_output");
-            assert!(summary["phases_ms"]["bootstrap"].is_number());
-            assert!(summary["milestones_ms"]["submitted"].is_number());
-        }
-        assert_eq!(summaries[0]["prefill_chunks"], 1);
-        assert!(summaries[0]["phases_ms"]["prefill"].is_number());
-        assert!(summaries[0]["phases_ms"]["ready_to_plan"].is_number());
-        assert!(summaries[0]["phases_ms"]["plan_to_dispatch"].is_number());
-        assert!(summaries[1]["phases_ms"]["remote_admission"].is_number());
-        assert!(summaries[1]["milestones_ms"]["first_planned"].is_null());
-        assert!(summaries[0]["phases_ms"]["transfer_observe"].is_number());
-        assert!(summaries[0]["phases_ms"]["output_pack"].is_number());
-        assert!(summaries[1]["phases_ms"]["output_after_landing"].is_number());
+        assert!(!log.contains("TTFTBootstrap"), "{log}");
+        assert!(!log.contains("TTFTBreakdown"), "{log}");
+        assert_eq!(log.matches("event=ts_request_accepted").count(), 2, "{log}");
+        assert_eq!(log.matches("event=ts_request_finished").count(), 4, "{log}");
+        assert_eq!(log.matches("invalid request").count(), 2, "{log}");
     }
 
     #[test]
-    fn admission_failure_emits_one_ttft_breakdown() {
-        use std::{io::Read, os::unix::net::UnixStream};
-        for role in [Role::Prefill, Role::Decode] {
-            let (writer, mut reader) = UnixStream::pair().unwrap();
-            let subscriber = tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.try_clone().unwrap())
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                let mut processor = OutputProcessor::new(
+    fn classified_tpot_follows_noninitial_output_chunks() {
+        use ts_metrics::RequestMetricKind;
+        for mm in [
+            ts_metrics::RequestMedia::Text,
+            ts_metrics::RequestMedia::Multimodal,
+            ts_metrics::RequestMedia::Video,
+        ] {
+            let mut state = RequestState::new(vec![1, 2], 10, BTreeSet::new(), true, None, false);
+            state.metric_media = Some(mm);
+            state.output_ids = vec![7];
+            let mut samples = Vec::new();
+            let mut classified = Vec::new();
+            OutputProcessor::stream_state(
+                "r",
+                &mut state,
+                1,
+                None,
+                true,
+                Some((&mut samples, &mut classified, 10.0)),
+            );
+            assert!(samples.is_empty());
+            state.output_ids.extend([8, 9]);
+            OutputProcessor::stream_state(
+                "r",
+                &mut state,
+                1,
+                None,
+                true,
+                Some((&mut samples, &mut classified, 10.5)),
+            );
+            assert_eq!(samples, vec![0.25]);
+            assert_eq!(classified, vec![(RequestMetricKind::Tpot, 0.25, mm)]);
+        }
+    }
+
+    #[test]
+    fn classified_request_samples_preserve_role_boundaries() {
+        use ts_metrics::RequestMetricKind;
+        for role in [Role::Plain, Role::Prefill, Role::Decode] {
+            for multimodal in [
+                ts_metrics::RequestMedia::Text,
+                ts_metrics::RequestMedia::Multimodal,
+                ts_metrics::RequestMedia::Video,
+            ] {
+                let mut p = OutputProcessor::new(
                     None,
                     1,
-                    None,
+                    Some(4096),
                     role,
                     false,
-                    FinishLog {
-                        enabled: true,
-                        request_stats: false,
-                        ttft_percentage: 100,
-                    },
+                    NO_FINISH_LOG,
                     true,
                     None,
                 );
-                let mut state =
-                    RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
-                processor.sample_ttft(
-                    &mut state,
-                    Some(&ts_pd::BootstrapInfo {
-                        room: 4,
-                        host: "p".into(),
-                        port: 8080,
-                    }),
+                register(&mut p, "classified", 4, 8, &[]);
+                let mut state = p.states.remove("classified").unwrap();
+                state.metric_media = Some(multimodal);
+                state.created_time = 100.0;
+                state.first_token_time = 100.25;
+                state.output_ids = vec![7];
+                p.complete_request("classified", &state, &mut []);
+                let samples = p.take_request_metrics();
+                assert_eq!(samples.ttft_seconds, vec![0.25]);
+                assert_eq!(
+                    samples.classified_samples,
+                    vec![
+                        (RequestMetricKind::PromptTokens, 4.0, multimodal),
+                        (RequestMetricKind::Ttft, 0.25, multimodal),
+                    ]
                 );
-                state.abort("invalid request", true, Some(400));
-                let outputs = processor.publish_finished_at_admission("rejected", state);
-                assert_eq!(outputs.len(), 1);
-                assert!(processor.rids().is_empty());
-                let metrics = processor.take_request_metrics();
-                assert!(metrics.tpot_seconds.is_empty());
-                assert!(metrics.e2e_tpot_seconds.is_empty());
-            });
-            let mut log = String::new();
-            reader.read_to_string(&mut log).unwrap();
-            assert_eq!(log.matches("TTFTBreakdown ").count(), 1, "{log}");
-            assert_eq!(log.matches("event=ts_request_finished").count(), 1, "{log}");
-            assert!(log.contains("\"status\":\"abort\""), "{log}");
+                assert!(p.take_request_metrics().classified_samples.is_empty());
+            }
         }
-    }
-
-    #[test]
-    fn sampled_milestones_keep_the_first_submission_and_each_plan_kind() {
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(std::io::sink)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            let mut processor = OutputProcessor::new(
-                None,
-                1,
-                None,
-                Role::Decode,
-                false,
-                FinishLog {
-                    enabled: true,
-                    request_stats: false,
-                    ttft_percentage: 100,
-                },
-                false,
-                None,
-            );
-            let mut state = RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
-            processor.sample_ttft(
-                &mut state,
-                Some(&ts_pd::BootstrapInfo {
-                    room: 4,
-                    host: "p".into(),
-                    port: 8080,
-                }),
-            );
-            register_state(&mut processor, "r".into(), state);
-            processor.mark_submitted("r", Instant::now());
-            processor.bootstrapped("r");
-            processor.mark_planned(&["r".into()], true);
-            let trace = processor.state("r").unwrap().ttft.as_ref().unwrap();
-            let first_submit = trace.submitted_ms.unwrap();
-            let remote_admitted = trace.remote_admitted_ms.unwrap();
-            assert!(trace.planned_ms.is_none());
-
-            processor.remote_prefill_done(
-                "r",
-                10,
-                0,
-                None,
-                None,
-                (SystemTime::now(), Instant::now()),
-            );
-            processor.mark_planned(&["r".into()], false);
-            processor.mark_scheduled(&["r".into()]);
-            let trace = processor.state("r").unwrap().ttft.as_ref().unwrap();
-            let first_plan = trace.planned_ms.unwrap();
-            let first_dispatch = trace.scheduled_ms.unwrap();
-            assert!(remote_admitted <= trace.transfer_done_ms.unwrap());
-            assert!(trace.transfer_done_ms.unwrap() <= first_plan);
-            assert!(first_plan <= first_dispatch);
-
-            processor.mark_submitted("r", Instant::now());
-            processor.mark_planned(&["r".into()], true);
-            processor.mark_planned(&["r".into()], false);
-            processor.mark_scheduled(&["r".into()]);
-            let trace = processor.state("r").unwrap().ttft.as_ref().unwrap();
-            assert_eq!(trace.submitted_ms, Some(first_submit));
-            assert_eq!(trace.remote_admitted_ms, Some(remote_admitted));
-            assert_eq!(trace.planned_ms, Some(first_plan));
-            assert_eq!(trace.scheduled_ms, Some(first_dispatch));
-        });
     }
 
     #[test]
@@ -3085,7 +3341,11 @@ mod tests {
             p.stream_interval,
             p.spec_num_tokens,
             p.metrics_enabled,
-            (p.metrics_enabled && p.role != Role::Prefill).then_some((&mut p.tpot_seconds, now)),
+            (p.metrics_enabled && p.role != Role::Prefill).then_some((
+                &mut p.tpot_seconds,
+                &mut p.classified_samples,
+                now,
+            )),
         )
     }
 
@@ -3423,8 +3683,10 @@ mod tests {
             continues: String::new(),
             may_open: String::new(),
             schema_slot: String::new(),
+            bounded: None,
+            budget_slot: String::new(),
             markers: Some((0, 2)),
-            implicit_closer: None,
+            implicit_closer: vec![],
             boundary: None,
         };
         let state = p.states.get_mut("a").unwrap();
@@ -3436,7 +3698,7 @@ mod tests {
         let state = p.state("a").expect("still registered");
         assert_eq!(state.first_token_time, 0.0);
         assert_eq!(state.output_ids, vec![7]);
-        assert_eq!(state.reasoning_tokens.unwrap().count(), 1);
+        assert_eq!(state.reasoning_tokens.as_ref().unwrap().count(), 1);
     }
 
     #[test]
@@ -3450,7 +3712,6 @@ mod tests {
             FinishLog {
                 enabled: true,
                 request_stats: true,
-                ttft_percentage: 0,
             },
             false,
             None,
@@ -3525,13 +3786,9 @@ mod tests {
     fn a_hinted_request_reports_one_terminal_local_reason() {
         let mut p = processor(None);
         for (outcome, reason, expected) in [
-            (
-                "admission",
-                Some("adaptive_recompute"),
-                Some("adaptive_recompute"),
-            ),
+            ("admission", Some("lookup_miss"), Some("lookup_miss")),
             ("not_attempted", None, Some("not_attempted_unknown")),
-            ("pin", Some("adaptive_recompute"), None),
+            ("pin", Some("lookup_miss"), None),
         ] {
             register(&mut p, "r", 12, 1, &[]);
             let mut state = p.states.remove("r").unwrap();
@@ -4580,6 +4837,127 @@ mod tests {
     }
 
     #[test]
+    fn zero_budget_finishes_prefill_without_emitting_the_sample() {
+        let mut p = processor(None);
+        register(&mut p, "r", 2, 0, &[]);
+        let c = p
+            .commit(&batch(&[("r", 1, 0, 2)], 1), None, &result(&[3], &[1]))
+            .unwrap();
+        assert!(c.outputs.is_empty());
+        let partial_timing =
+            p.state("r")
+                .unwrap()
+                .request_timing
+                .finish("plain", None, 0.0, &EventStamp::now());
+        assert!(partial_timing.events.kv_ready.is_none());
+        assert!(partial_timing.kv_output_tokens.is_none());
+
+        let c = p
+            .commit(&batch(&[("r", 1, 1, 2)], 1), None, &result(&[4], &[1]))
+            .unwrap();
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert!(timing.events.kv_ready.is_some());
+        assert_eq!(timing.kv_output_tokens, Some(0));
+        assert!(c.outputs[0].output_ids.is_empty());
+        assert_eq!(c.outputs[0].finish_reason, Some("length"));
+        assert_eq!(c.events[1].kind, ForwardEventKind::Finish);
+        assert_eq!(c.released, ["r"]);
+    }
+
+    #[test]
+    fn zero_budget_omits_full_vocab_rows_for_unemitted_tokens() {
+        for role in [Role::Plain, Role::Decode] {
+            for has_row in [false, true] {
+                let mut p =
+                    OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, false, None);
+                register_full_vocab(&mut p, 0, &[]);
+                let done = if role == Role::Decode {
+                    p.remote_prefill_done(
+                        "binary",
+                        3,
+                        0,
+                        has_row.then_some(-0.5),
+                        has_row.then(|| full_vocab_row(3)),
+                        (SystemTime::now(), Instant::now()),
+                    );
+                    p.finish_remote_prefill_only("binary")
+                } else {
+                    let forward = if has_row {
+                        full_vocab_result(&[3], &[1])
+                    } else {
+                        result(&[3], &[1])
+                    };
+                    p.commit(&batch(&[("binary", 2, 0, 2)], 1), None, &forward)
+                        .unwrap()
+                };
+                let output = &done.outputs[0];
+                assert_eq!(output.finish_reason, Some("length"));
+                assert!(output.output_ids.is_empty());
+                assert!(output.output_full_vocab_topk.is_empty());
+                assert_eq!(
+                    output.request_timing.as_ref().unwrap().kv_output_tokens,
+                    Some(0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_budget_returns_prompt_scores_without_emitting_the_sample() {
+        let mut p = processor(None);
+        let mut state = RequestState::new(vec![5, 6, 7], 0, BTreeSet::new(), true, None, true);
+        state.set_logprobs(crate::request::LogprobRequest {
+            start: 0,
+            top_logprobs_num: 0,
+            computes_prompt_logprobs: true,
+        });
+        register_state(&mut p, "r".to_owned(), state);
+        let prefill = batch(&[("r", 3, 0, 3)], 1);
+        let plan = p.logprob_plan(&prefill).input.unwrap();
+        let c = p
+            .commit(&prefill, Some(&plan), &scored(&plan, &[9]))
+            .unwrap();
+        let output = &c.outputs[0];
+        assert!(output.output_ids.is_empty());
+        assert_eq!(output.finish_reason, Some("length"));
+        let scores = output.input_logprobs.as_ref().unwrap();
+        assert_eq!(scores.ids, [5, 6, 7]);
+        assert_eq!(scores.values, [None, Some(0.0), Some(-1.0)]);
+    }
+
+    #[test]
+    fn zero_budget_finishes_remote_prefill_without_emitting_the_bootstrap() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            false,
+            None,
+        );
+        register(&mut p, "r", 2, 0, &[]);
+        let observed = (SystemTime::now(), Instant::now());
+        p.remote_prefill_done("r", 4, 0, None, None, observed);
+        let c = p.finish_remote_prefill_only("r");
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert_eq!(timing.kv_output_tokens, Some(0));
+        assert_eq!(
+            timing.events.kv_ready.as_ref().unwrap().ts_unix_ns,
+            observed
+                .0
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                .to_string(),
+        );
+        assert!(c.outputs[0].output_ids.is_empty());
+        assert_eq!(c.outputs[0].finish_reason, Some("length"));
+        assert_eq!(c.released, ["r"]);
+    }
+
+    #[test]
     fn a_client_abort_finishes_silently_at_the_next_commit() {
         let mut p = processor(None);
         register(&mut p, "r", 2, 10, &[]);
@@ -4791,24 +5169,6 @@ mod tests {
             .unwrap();
         assert_eq!(c.outputs[0].finish_reason, Some("stop"));
         assert_eq!(c.events[1].kind, ForwardEventKind::Abort);
-    }
-
-    #[test]
-    fn a_state_the_device_could_not_complete_is_an_engine_error() {
-        // The device ended the request but rejected a layer's commit: the
-        // state its finish would publish lacks accepted tokens.
-        let mut p = deferring_processor(None);
-        register(&mut p, "s", 2, 10, &[7]);
-        p.commit(&batch(&[("s", 2, 0, 2)], 1), None, &result(&[3], &[1]))
-            .unwrap();
-        let error = p
-            .commit(
-                &batch(&[("s", 1, 0, 2)], 0),
-                None,
-                &ended(&[7], &[1], REQUEST_ENDED_INCOMPLETE),
-            )
-            .unwrap_err();
-        assert!(matches!(error, CommitError::IncompleteDecodeState(rid) if rid == "s"));
     }
 
     #[test]

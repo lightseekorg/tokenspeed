@@ -44,7 +44,9 @@ import tokenspeed_kernel.ops.residual as residual_ops  # noqa: E402
 from tokenspeed_kernel.ops.residual import attn_res_fwd  # noqa: E402
 from tokenspeed_kernel.ops.residual.torch import torch_attn_res_fwd  # noqa: E402
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.layers.layernorm import RMSNorm  # noqa: E402
+from tokenspeed.runtime.layers.linear import ReplicatedLinear  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3  # noqa: E402
 
 _HIDDEN = 64
@@ -75,7 +77,52 @@ def _reference_apply_attn_res(prefix_sum, block_residual, proj, norm):
     )
 
 
+def _bind_dense_mlp(layer):
+    """Give a fake decoder layer the real ``dense_mlp`` over its ``mlp``,
+    with no dense reduce on the attention reducer."""
+    layer._dense_reduce_on_attn = False
+    layer.dense_mlp = MethodType(kimi_k3.KimiLinearDecoderLayer.dense_mlp, layer)
+
+
 class TestAttnResTests:
+    def test_attn_res_fold_rewrites_its_products_in_place(self):
+        layer = kimi_k3.KimiLinearDecoderLayer.__new__(kimi_k3.KimiLinearDecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer.self_attention_res_norm = RMSNorm(_HIDDEN, eps=_EPS)
+        layer.mlp_res_norm = RMSNorm(_HIDDEN, eps=_EPS)
+        layer.self_attention_res_proj = ReplicatedLinear(_HIDDEN, 1, bias=False)
+        layer.mlp_res_proj = ReplicatedLinear(_HIDDEN, 1, bias=False)
+        layer._attn_wp = None
+        layer._mlp_wp = None
+
+        def load(seed):
+            torch.manual_seed(seed)
+            with torch.no_grad():
+                for module in (
+                    layer.self_attention_res_norm,
+                    layer.mlp_res_norm,
+                    layer.self_attention_res_proj,
+                    layer.mlp_res_proj,
+                ):
+                    module.weight.uniform_(0.5, 1.5)
+            layer.fold_attn_res_weights()
+            return [
+                (norm.weight.float() * proj.weight.reshape(-1).float()).to(
+                    torch.bfloat16
+                )
+                for norm, proj in (
+                    (layer.self_attention_res_norm, layer.self_attention_res_proj),
+                    (layer.mlp_res_norm, layer.mlp_res_proj),
+                )
+            ]
+
+        load(0)
+        attn_wp, mlp_wp = layer._attn_wp, layer._mlp_wp
+        # A live update re-derives into the tensors captured graphs read.
+        expected = load(1)
+        assert layer._attn_wp is attn_wp and layer._mlp_wp is mlp_wp
+        assert torch.equal(attn_wp, expected[0]) and torch.equal(mlp_wp, expected[1])
+
     def test_batched_iris_reduce_consumes_attnres_combine(self):
 
         import tokenspeed.runtime.models.kimi_k3_comm as kimi_k3_comm
@@ -480,14 +527,19 @@ class TestAttnResTests:
                     self_attn=SelfAttention(),
                     comm_manager=object(),
                     mapping=SimpleNamespace(attn=SimpleNamespace(tp_group=object())),
-                    mlp_res_proj=object(),
-                    mlp_res_norm=object(),
-                    post_attention_layernorm=object(),
+                    mlp_res_proj=SimpleNamespace(weight=torch.empty(1, _HIDDEN)),
+                    mlp_res_norm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
+                    post_attention_layernorm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
                     is_moe_layer=False,
                     mlp=mlp,
                     _prepare_next_fallback_attnres_partial=mock.Mock(),
                     _next_fallback_attnres_partial_args=mock.Mock(return_value=None),
                 )
+                _bind_dense_mlp(layer)
                 layer.k3_comm = kimi_k3_comm.K3AttnComm.__new__(kimi_k3_comm.K3AttnComm)
                 layer.k3_comm.iris_state = None
                 layer.k3_comm.mapping = layer.mapping
@@ -507,6 +559,7 @@ class TestAttnResTests:
                             ctx=SimpleNamespace(forward_mode=forward_mode),
                             block_residual=block_residual,
                             stream=None,
+                            banked=None,
                         )
                     )
 
@@ -559,14 +612,19 @@ class TestAttnResTests:
                     self_attn=self_attn,
                     comm_manager=object(),
                     mapping=SimpleNamespace(attn=SimpleNamespace(tp_group=object())),
-                    mlp_res_proj=object(),
-                    mlp_res_norm=object(),
-                    post_attention_layernorm=object(),
+                    mlp_res_proj=SimpleNamespace(weight=torch.empty(1, _HIDDEN)),
+                    mlp_res_norm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
+                    post_attention_layernorm=SimpleNamespace(
+                        weight=torch.empty(_HIDDEN), variance_epsilon=_EPS
+                    ),
                     is_moe_layer=False,
                     mlp=lambda value: torch.full_like(value, 5),
                     _prepare_next_fallback_attnres_partial=mock.Mock(),
                     _next_fallback_attnres_partial_args=mock.Mock(return_value=owed),
                 )
+                _bind_dense_mlp(layer)
                 layer.k3_comm = kimi_k3_comm.K3AttnComm.__new__(kimi_k3_comm.K3AttnComm)
                 layer.k3_comm.iris_state = None
                 layer.k3_comm.mapping = layer.mapping
@@ -587,6 +645,7 @@ class TestAttnResTests:
                         ctx=SimpleNamespace(forward_mode=ForwardMode.DECODE),
                         block_residual=block_residual,
                         stream=None,
+                        banked=None,
                     )
 
                 carried = owed is dual and fusable
@@ -632,7 +691,7 @@ class TestAttnResTests:
                     self_attention_res_norm=norm,
                     input_layernorm=norm,
                     self_attn=mock.Mock(return_value=partial),
-                    mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1)),
+                    mapping=Mapping(rank=0, world_size=8, attn_tp_size=8),
                     mlp_res_proj=SimpleNamespace(weight=weight),
                     mlp_res_norm=norm,
                     post_attention_layernorm=norm,
@@ -649,7 +708,7 @@ class TestAttnResTests:
                 ) as pre_mix:
                     actual, actual_history = (
                         kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-                            layer, torch.empty(0), hidden, ctx, history, None
+                            layer, torch.empty(0), hidden, ctx, history, None, None
                         )
                     )
                 assert (actual) is (output)
@@ -721,8 +780,9 @@ class TestAttnResTests:
     def test_fused_attention_reduce_preempts_decomposed_graph(self):
         weight = torch.empty(_HIDDEN, dtype=torch.bfloat16)
         norm = SimpleNamespace(weight=weight, variance_epsilon=_EPS)
+        split_limit = kimi_k3.ATTNRES_SPLIT_MAX_TOKENS
         use_fused_reduce = mock.Mock(
-            side_effect=lambda partial, *_args: partial.shape[0] <= 16
+            side_effect=lambda partial, *_args: partial.shape[0] <= split_limit
         )
         layer = SimpleNamespace(
             is_block_write_layer=False,
@@ -739,8 +799,10 @@ class TestAttnResTests:
             post_attention_layernorm=norm,
             k3_comm=SimpleNamespace(fused_attnres_reduce_available=use_fused_reduce),
         )
-        hidden_states = SimpleNamespace(shape=(16, _HIDDEN), is_cuda=True)
-        fallback_hidden_states = SimpleNamespace(shape=(17, _HIDDEN), is_cuda=True)
+        hidden_states = SimpleNamespace(shape=(split_limit, _HIDDEN), is_cuda=True)
+        fallback_hidden_states = SimpleNamespace(
+            shape=(split_limit + 1, _HIDDEN), is_cuda=True
+        )
         scratch = (object(), object(), object())
 
         with (
@@ -765,13 +827,12 @@ class TestAttnResTests:
             )
 
         assert (available.call_count) == (2)
-        assert (use_fused_reduce.call_count) == (2)
+        assert (use_fused_reduce.call_count) == (1)
         fused_args = use_fused_reduce.call_args_list[0].args
         assert (fused_args[0]) is (hidden_states)
         assert (fused_args[1]) is (hidden_states)
         assert (fused_args[2][0]) is (scratch)
         assert (fused_args[3]) is (weight)
-        assert (use_fused_reduce.call_args_list[1].args[0]) is (fallback_hidden_states)
 
     def test_fused_attention_reduce_runs_after_scratch_production(self, subtests):
         events = []
@@ -804,6 +865,7 @@ class TestAttnResTests:
         attention.return_value = object()
         layer = SimpleNamespace(
             _premixed_input=None,
+            _banked_input=None,
             moe_tail=None,
             _fused_attnres_graph_available=mock.Mock(return_value=False),
             _mix_into_attention=mock.Mock(return_value=(h, prefix)),
@@ -829,6 +891,7 @@ class TestAttnResTests:
             is_moe_layer=False,
             mlp=mock.Mock(return_value=torch.zeros_like(prefix)),
         )
+        _bind_dense_mlp(layer)
 
         # Exercise NVIDIA (0) and AMD (16) thresholds on either host. Scratch
         # consumers must follow scope exit even when the producer overlaps.
@@ -978,6 +1041,7 @@ class TestAttnResTests:
                 self_attn.o_proj = object()
                 layer = SimpleNamespace(
                     _premixed_input=None,
+                    _banked_input=None,
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),
@@ -1007,6 +1071,7 @@ class TestAttnResTests:
                     is_moe_layer=False,
                     mlp=mock.Mock(return_value=torch.zeros_like(prefix)),
                 )
+                _bind_dense_mlp(layer)
                 with (
                     mock.patch.object(kimi_k3, "ATTNRES_STREAM_FORK_THRESHOLD", 0),
                     mock.patch.object(
@@ -1205,6 +1270,7 @@ class TestAttnResTests:
                 premixed = object()
                 layer = SimpleNamespace(
                     _premixed_input=premixed,
+                    _banked_input=None,
                     moe_tail=None,
                     _fused_attnres_graph_available=mock.Mock(return_value=False),
                     _mix_into_attention=mock.Mock(return_value=(h, prefix)),
@@ -1303,6 +1369,68 @@ class TestAttnResTests:
             eps=_EPS,
         )
         torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+
+    def test_cuda_kernel_writes_the_snapshot_after_its_delta(self):
+        # Where no junction serves, a block-write layer's own mix stores its snapshot.
+        try:
+            from tokenspeed_kernel.ops.residual.cuda import _HAS_CUDA_KERNEL
+        except ImportError:
+            _HAS_CUDA_KERNEL = False
+        if not (_HAS_CUDA_KERNEL and torch.cuda.is_available()):
+            pytest.skip("Blackwell attn_res kernel not available")
+        from tokenspeed_kernel.ops.residual import attn_res_fwd
+
+        H, valid = 7168, 3
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        res_w, rms_w, out_w = (
+            (torch.randn(H, generator=gen, device="cuda") * s + o).bfloat16()
+            for s, o in ((0.05, 0.0), (0.1, 1.0), (0.1, 1.0))
+        )
+        # The token kernel's and online v2's row counts.
+        for T in (128, 2048):
+            prefix, delta = (
+                torch.randn(T, H, generator=gen, device="cuda").bfloat16()
+                for _ in range(2)
+            )
+            storage = torch.randn(
+                valid + 2, T, H, generator=gen, device="cuda"
+            ).bfloat16()
+            assert residual_ops.attn_res_fwd_available(
+                prefix,
+                storage,
+                res_w,
+                rms_w,
+                _EPS,
+                out_norm_weight=out_w,
+                delta=delta,
+                num_valid_blocks=valid,
+                block_write_idx=valid,
+            )
+            expected_prefix, expected_storage = prefix.clone(), storage.clone()
+            expected = attn_res_fwd(
+                expected_prefix,
+                expected_storage[:valid],
+                res_w,
+                rms_w,
+                _EPS,
+                out_norm_weight=out_w,
+                delta=delta,
+            )
+            expected_storage[valid] = expected_prefix
+            got = attn_res_fwd(
+                prefix,
+                storage,
+                res_w,
+                rms_w,
+                _EPS,
+                out_norm_weight=out_w,
+                delta=delta,
+                num_valid_blocks=valid,
+                block_write_idx=valid,
+            )
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+            torch.testing.assert_close(prefix, expected_prefix, rtol=0, atol=0)
+            torch.testing.assert_close(storage, expected_storage, rtol=0, atol=0)
 
     def test_cuda_kernel_single_token_dispatches_match_torch(self):
         """T=1 specialized dispatches.

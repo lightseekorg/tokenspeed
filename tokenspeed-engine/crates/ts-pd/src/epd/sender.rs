@@ -45,7 +45,7 @@ use serde_json::json;
 
 use super::{is_registration, Reply, TransferInfo};
 use crate::{
-    control::{EmbeddingChunk, EmbeddingSender},
+    control::{EmbeddingChunk, EmbeddingSender, Readiness},
     http,
     status::TransferPoll,
     Copy, PeerConfig, StartError, Transport,
@@ -69,8 +69,8 @@ pub struct SenderConfig {
     /// The encode node's TP size, which the prefill ranks' block size
     /// derives from.
     pub tp_size: i64,
-    /// How long a handed-over item waits for every prefill rank of its block
-    /// to ask, and a room's requests for the item's arrival.
+    /// How long a begun room waits for every prefill rank of its block to ask
+    /// before it fails, and a room's requests for the item's arrival.
     pub bootstrap_timeout: Duration,
     /// Rooms written concurrently.
     pub transfer_workers: usize,
@@ -117,12 +117,18 @@ pub fn validate_fanout(infos: &[TransferInfo], chunk: &EmbeddingChunk) -> Option
                 info.span, chunk.rows
             ));
         }
-        if info.row_start < 0 || info.rows < 0 || info.row_start + info.rows > chunk.rows {
+        // A peer-supplied span whose end does not fit an i64 is out of
+        // range, not wrapped into one that does.
+        if info.row_start < 0
+            || info.rows < 0
+            || info
+                .row_start
+                .checked_add(info.rows)
+                .is_none_or(|end| end > chunk.rows)
+        {
             return Some(format!(
-                "embedding shard out of range: rows [{}, {}) of {}",
-                info.row_start,
-                info.row_start + info.rows,
-                chunk.rows
+                "embedding shard out of range: row_start {} + {} rows of {}",
+                info.row_start, info.rows, chunk.rows
             ));
         }
         if info.has_deepstack && chunk.deepstack_width == 0 {
@@ -152,6 +158,8 @@ pub fn validate_fanout(infos: &[TransferInfo], chunk: &EmbeddingChunk) -> Option
     shards.sort_unstable();
     for pair in shards.windows(2) {
         let ((start, count), (next, _)) = (pair[0], pair[1]);
+        // Each shard's end fits the chunk (checked above), so this cannot
+        // overflow.
         if start + count != next {
             return Some(format!(
                 "embedding shard frames do not tile contiguously: [{start}, {}) then [{next}, ...)",
@@ -192,9 +200,12 @@ struct Room {
     parked: Option<(EmbeddingChunk, Instant)>,
     sending: bool,
     cancelled: bool,
+    /// The job retired and every session was told success.
+    succeeded: bool,
     /// Sessions whose native writes may still access their destinations and
-    /// the shared source. Other sessions can acknowledge cancellation.
-    uncertain: HashSet<String>,
+    /// the shared source, with when they became uncertain. Other sessions can
+    /// acknowledge cancellation.
+    uncertain: HashMap<String, Instant>,
     concluded: bool,
     cancellation_replies: Vec<TransferInfo>,
 }
@@ -209,7 +220,8 @@ impl Room {
             parked: None,
             sending: false,
             cancelled: false,
-            uncertain: HashSet::new(),
+            succeeded: false,
+            uncertain: HashMap::new(),
             concluded: false,
             cancellation_replies: Vec::new(),
         }
@@ -220,6 +232,24 @@ impl Room {
             .values()
             .next()
             .is_some_and(|info| self.infos.len() as i64 == info.fanout)
+    }
+
+    /// Whether the rows can be handed over now: every prefill rank of the
+    /// block has asked. A cancelled room is not ready: its rows are never
+    /// written.
+    fn ready(&self) -> bool {
+        !self.cancelled && self.complete()
+    }
+
+    /// Whether the prefill ranks never asked in time: an admission the loop
+    /// still owns, past `bootstrap_timeout`, waiting for destinations that
+    /// never came. Such a room must fail instead of taking a send slot.
+    fn expired(&self, bootstrap_timeout: Duration) -> bool {
+        self.begun
+            && self.input_pending
+            && !self.cancelled
+            && !self.complete()
+            && self.since.elapsed() >= bootstrap_timeout
     }
 }
 
@@ -252,6 +282,7 @@ struct State {
     /// until sender teardown because control messages have no lifetime bound.
     retired: HashMap<(String, RetirementTarget), u64>,
     concluded: Vec<u64>,
+    unsafe_retirement_timeout: Option<Duration>,
 }
 
 impl State {
@@ -346,7 +377,7 @@ impl Shared {
             self.reply(&info, None);
             return;
         }
-        if !state.rooms[&info.room].cancelled {
+        if !state.rooms[&info.room].cancelled && !state.rooms[&info.room].succeeded {
             self.fail(
                 &mut state,
                 info.room,
@@ -356,7 +387,7 @@ impl Shared {
             );
         }
         let entry = state.rooms.get_mut(&info.room).expect("matched room");
-        if entry.sending || entry.uncertain.contains(&info.session_id) {
+        if entry.sending || entry.uncertain.contains_key(&info.session_id) {
             if !entry.cancellation_replies.contains(&info) {
                 entry.cancellation_replies.push(info);
             }
@@ -444,9 +475,65 @@ impl Shared {
         for room in expired {
             self.fail(&mut state, room, "EPD rendezvous timed out", true, true);
         }
+        let mut forced_replies = Vec::new();
+        if let Some(timeout) = state.unsafe_retirement_timeout {
+            let mut to_retire = Vec::new();
+            let mut to_conclude = Vec::new();
+            for (&room, entry) in &mut state.rooms {
+                if entry.sending || entry.uncertain.is_empty() {
+                    continue;
+                }
+                let expired_sessions: Vec<String> = entry
+                    .uncertain
+                    .iter()
+                    .filter(|(_, since)| now.saturating_duration_since(**since) >= timeout)
+                    .map(|(session, _)| session.clone())
+                    .collect();
+                if expired_sessions.is_empty() {
+                    continue;
+                }
+                for session in &expired_sessions {
+                    entry.uncertain.remove(session);
+                    if let Some(info) = entry.infos.get(session) {
+                        to_retire.push(info.clone());
+                    }
+                }
+                let (pending, ready): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut entry.cancellation_replies)
+                        .into_iter()
+                        .partition(|info| entry.uncertain.contains_key(&info.session_id));
+                entry.cancellation_replies = pending;
+                forced_replies.extend(ready);
+                if entry.uncertain.is_empty() {
+                    to_conclude.push(room);
+                }
+            }
+            if !to_retire.is_empty() || !to_conclude.is_empty() {
+                let sample_rooms: Vec<u64> = to_conclude.iter().copied().take(8).collect();
+                for info in &to_retire {
+                    state.retire(info);
+                }
+                for room in &to_conclude {
+                    state.conclude(*room);
+                }
+                tracing::warn!(
+                    rank = self.engine_rank,
+                    stage = "epd_send",
+                    timeout_secs = timeout.as_secs_f64(),
+                    retired_sessions = to_retire.len(),
+                    concluded_rooms = to_conclude.len(),
+                    ?sample_rooms,
+                    "event=ts_transfer_retirement_forced force-retiring uncertain EPD send room(s) after unsafe retirement timeout"
+                );
+            }
+        }
         state
             .rooms
             .retain(|_, entry| entry.begun || !entry.cancelled || entry.sending);
+        drop(state);
+        for info in forced_replies {
+            self.reply(&info, None);
+        }
     }
 
     /// Record retirement per destination: a failed sibling cannot invalidate
@@ -528,17 +615,22 @@ impl Shared {
             .get_mut(&job.chunk.room)
             .expect("job owns its room");
         entry.sending = false;
-        entry.uncertain.extend(
-            job.infos
-                .iter()
-                .zip(&job.safe)
-                .filter(|(_, safe)| !**safe)
-                .map(|(info, _)| info.session_id.clone()),
-        );
+        let now = Instant::now();
+        for (info, safe) in job.infos.iter().zip(&job.safe) {
+            if !*safe {
+                entry
+                    .uncertain
+                    .entry(info.session_id.clone())
+                    .or_insert(now);
+            }
+        }
         let success = job.outcome.is_ok() && !entry.cancelled;
+        if success {
+            entry.succeeded = true;
+        }
         let (pending, replies): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.cancellation_replies)
             .into_iter()
-            .partition(|info| entry.uncertain.contains(&info.session_id));
+            .partition(|info| entry.uncertain.contains_key(&info.session_id));
         entry.cancellation_replies = pending;
         for (info, safe) in job.infos.iter().zip(&job.safe) {
             if *safe {
@@ -643,7 +735,10 @@ impl Sender {
             transport,
             engine_rank: config.peer.engine_rank,
             bootstrap_timeout: config.bootstrap_timeout,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
+                ..State::default()
+            }),
             metrics,
         });
         let mut queues = Vec::with_capacity(config.transfer_workers.max(1));
@@ -726,6 +821,28 @@ impl Sender {
     pub fn port(&self) -> u16 {
         self.shared.transport.sockets.port()
     }
+
+    /// Whether `room`'s transfer was cancelled by a receiver; for the tests
+    /// that check a cancellation reached the encode rank.
+    #[cfg(test)]
+    pub(crate) fn cancelled(&self, room: u64) -> bool {
+        self.shared
+            .state()
+            .rooms
+            .get(&room)
+            .is_some_and(|entry| entry.cancelled)
+    }
+
+    /// How many prefill ranks asked for `room`'s rows; for the tests that
+    /// wait until a room is parked or transferred.
+    #[cfg(test)]
+    pub(crate) fn asks(&self, room: u64) -> usize {
+        self.shared
+            .state()
+            .rooms
+            .get(&room)
+            .map_or(0, |entry| entry.infos.len())
+    }
 }
 
 impl Drop for Sender {
@@ -749,6 +866,9 @@ impl EmbeddingSender for Sender {
         }
         entry.begun = true;
         entry.input_pending = true;
+        // The rendezvous budget runs from the admission: a destination ask
+        // that arrived before it created the room and must not spend it.
+        entry.since = Instant::now();
         true
     }
 
@@ -769,8 +889,29 @@ impl EmbeddingSender for Sender {
             drop(state);
             self.shared.dispatch(&self.queues, chunk, infos);
         } else {
-            let until = Instant::now() + self.shared.bootstrap_timeout;
+            // The loop hands a room over only once its prefill ranks asked,
+            // so this branch is reachable only if readiness and send
+            // disagree: a stale room, failed at the deadline it already
+            // passed instead of being granted a fresh bootstrap timeout.
+            let until = entry.since + self.shared.bootstrap_timeout;
             entry.parked = Some((chunk, until));
+        }
+    }
+
+    fn readiness(&self, room: u64) -> Readiness {
+        let state = self.shared.state();
+        // A failed or cancelled room keeps its tombstone after the loop
+        // reclaims its state; a queued admission for it is never written.
+        if state.tombstones.contains(&room) {
+            return Readiness::Cancelled;
+        }
+        match state.rooms.get(&room) {
+            // `concluded` removed the room; a queued admission for it (a
+            // duplicate whose owner finished first) can never be written.
+            None => Readiness::Concluded,
+            Some(entry) if entry.ready() => Readiness::Ready,
+            Some(entry) if entry.expired(self.shared.bootstrap_timeout) => Readiness::Expired,
+            _ => Readiness::Waiting,
         }
     }
 
@@ -780,6 +921,24 @@ impl EmbeddingSender for Sender {
             entry.input_pending = false;
         }
         self.shared.fail(&mut state, room, reason, false, false);
+    }
+
+    fn timed_out(&mut self, room: u64) {
+        let mut state = self.shared.state();
+        let mut cancelled = false;
+        if let Some(entry) = state.rooms.get_mut(&room) {
+            entry.input_pending = false;
+            cancelled = entry.cancelled;
+        }
+        if cancelled {
+            // The prefill ranks already cancelled it: keep that outcome, but
+            // conclude the room now. Its cancel could not while the admission
+            // still held it, and nothing else will send or time it out.
+            state.conclude(room);
+            return;
+        }
+        self.shared
+            .fail(&mut state, room, "EPD rendezvous timed out", true, true);
     }
 
     fn concluded(&mut self) -> Vec<u64> {
@@ -877,6 +1036,8 @@ mod tests {
         let mixed = [info(10, 0, 10), info(5, 5, 10)];
         // The token-count check holds even for a lone full request.
         let short_span = [info(6, 0, 6)];
+        // A shard whose end does not fit an i64 is refused, not wrapped.
+        let overflowing = [info(2, i64::MAX - 1, 10), info(2, i64::MAX, 10)];
         for infos in [
             &gap[..],
             &overlap,
@@ -884,6 +1045,7 @@ mod tests {
             &bad_dtype,
             &mixed,
             &short_span,
+            &overflowing,
         ] {
             assert!(validate_fanout(infos, &plain).is_some(), "{infos:?}");
         }
@@ -910,6 +1072,57 @@ mod tests {
         assert!(validate_fanout(&wants_deep, &plain).is_some());
         assert!(validate_fanout(&[info(10, 0, 10)], &deep).is_some());
         assert_eq!(validate_fanout(&wants_deep, &deep), None);
+    }
+
+    #[test]
+    fn a_room_is_ready_only_once_every_prefill_rank_asked() {
+        let timeout = Duration::from_secs(60);
+        let mut room = Room::new(Instant::now());
+        assert!(!room.ready());
+        assert!(!room.expired(timeout));
+        room.begun = true;
+        room.input_pending = true;
+        // One destination of a fanout of two.
+        room.infos.insert(
+            "s0".to_owned(),
+            TransferInfo {
+                fanout: 2,
+                ..info(4, 0, 4)
+            },
+        );
+        assert!(!room.ready());
+        assert!(!room.expired(timeout));
+        room.infos.insert(
+            "s4".to_owned(),
+            TransferInfo {
+                fanout: 2,
+                ..info(4, 4, 4)
+            },
+        );
+        assert!(room.ready());
+        // A cancelled room is never handed over: it cannot write, so the
+        // loop drops its admission instead of encoding it.
+        let mut cancelled = Room::new(Instant::now());
+        cancelled.begun = true;
+        cancelled.input_pending = true;
+        cancelled.infos.insert(
+            "s0".to_owned(),
+            TransferInfo {
+                fanout: 1,
+                ..info(4, 0, 4)
+            },
+        );
+        assert!(cancelled.complete());
+        cancelled.cancelled = true;
+        assert!(!cancelled.ready());
+        assert!(!cancelled.expired(timeout));
+        // One whose prefill ranks never asked expires once it is stale: it is
+        // failed instead of taking a send slot.
+        let mut stale = Room::new(Instant::now() - timeout);
+        stale.begun = true;
+        stale.input_pending = true;
+        assert!(!stale.ready());
+        assert!(stale.expired(timeout));
     }
 }
 
