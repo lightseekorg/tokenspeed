@@ -384,12 +384,14 @@ class Platform:
     def override(cls, platform: PlatformInfo) -> None:
         """Override platform detection (for testing/debugging)."""
         cls._instance = platform
+        _clear_pdl_enabled()
 
     @classmethod
     def reset(cls) -> None:
         """Reset cached platform (for testing)."""
         cls._instance = None
         _detect_cuda_nvlink_topology.cache_clear()
+        _clear_pdl_enabled()
 
 
 def current_platform() -> PlatformInfo:
@@ -446,16 +448,39 @@ def max_active_ctas(kernel) -> int:
     return resident.value
 
 
+# Whether PDL is requested: by default, or as last set through
+# ``pdl_enabled(overwrite)``.
+_pdl_requested = True
+# The request resolved on the current platform. Cleared whenever the request or
+# the platform changes, so a value resolved under ``Platform.override`` does not
+# outlive the override.
 _pdl_enabled: bool | None = None
 
 
 def pdl_enabled(overwrite: bool | None = None) -> bool:
-    global _pdl_enabled
+    """Whether kernels launch with PDL by default.
+
+    Args:
+        overwrite: When not None, requests (True) or declines (False) PDL from
+            now on, replacing the default request to use it.
+
+    Returns:
+        Whether PDL is requested and the current platform supports it (NVIDIA
+        Hopper or newer).
+    """
+    global _pdl_requested, _pdl_enabled
     if overwrite is not None:
-        _pdl_enabled = bool(overwrite) and current_platform().is_hopper_plus
-    elif _pdl_enabled is None:
-        _pdl_enabled = current_platform().is_hopper_plus
+        _pdl_requested = bool(overwrite)
+        _pdl_enabled = None
+    if _pdl_enabled is None:
+        _pdl_enabled = _pdl_requested and current_platform().is_hopper_plus
     return _pdl_enabled
+
+
+def _clear_pdl_enabled() -> None:
+    """Drop the resolved PDL default after the platform changes."""
+    global _pdl_enabled
+    _pdl_enabled = None
 
 
 def resolve_enable_pdl(enable_pdl: bool | None) -> bool:

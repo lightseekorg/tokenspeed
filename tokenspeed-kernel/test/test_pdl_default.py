@@ -23,7 +23,13 @@
 import sys
 
 import pytest
-from tokenspeed_kernel.platform import pdl_enabled, resolve_enable_pdl, with_pdl_default
+from tokenspeed_kernel.platform import (
+    Platform,
+    PlatformInfo,
+    pdl_enabled,
+    resolve_enable_pdl,
+    with_pdl_default,
+)
 
 
 def _launch(x, enable_pdl=None, *, tag="t"):
@@ -50,6 +56,24 @@ def test_missing_or_none_enable_pdl_takes_the_process_default() -> None:
 
 def test_wrapper_keeps_the_wrapped_name() -> None:
     assert launch.__name__ == "_launch" and launch.__wrapped__ is _launch
+
+
+def test_platform_override_re_resolves_the_default(
+    h100_platform: PlatformInfo, mi350_platform: PlatformInfo
+) -> None:
+    # PDL resolved under an NVIDIA override must not reach later AMD launches,
+    # whose launchers take no PDL option.
+    host_platform = Platform.get()
+    try:
+        Platform.override(h100_platform)
+        assert pdl_enabled(True)
+        Platform.override(mi350_platform)
+        assert not pdl_enabled()
+        Platform.override(h100_platform)
+        assert pdl_enabled()
+    finally:
+        Platform.override(host_platform)
+    assert pdl_enabled() == host_platform.is_hopper_plus
 
 
 if __name__ == "__main__":
