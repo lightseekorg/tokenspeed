@@ -491,6 +491,76 @@ def test_decode_exact_activation_matches_a8w4_bits_gfx1250(case: Case) -> None:
     assert torch.equal(exact.view(torch.uint8), a8w4.view(torch.uint8))
 
 
+# On K-plane gate/up weights the routed and route-free decode gate/up kernels
+# load a K tile's planes together and write the bits of N-major weights.
+@pytest.mark.parametrize("exact", [False, True], ids=["approximate", "exact"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        Case(12, 16, 3584, 384, 16, "situ", False, False),
+        Case(6, 32, 2048, 768, 8, "situ", True, True),
+    ],
+    ids=str,
+)
+def test_decode_kplane_gate_up_matches_nmajor_bits_gfx1250(
+    case: Case, exact: bool
+) -> None:
+    layer = _make_layer(case, seed=29 + case.tokens)
+    module = layer.module
+    w13 = module.w13_weight_triton_tensor
+    w2 = module.w2_weight_triton_tensor
+    planes = kplane_mxfp4_weight_gfx1250(w13, 64)
+    scales = fused._raw(module.w13_precision_config.b_mx_scale)
+    bias = getattr(module, "w13_weight_bias", None)
+    meta, gather, _, _, x_fp8 = fused._precomputed_topk_route_fp8(
+        layer.topk_weights.float(),
+        layer.topk_ids,
+        case.experts,
+        layer.hidden_states,
+        w13.act_scale,
+    )
+
+    def routed(w: torch.Tensor) -> torch.Tensor:
+        return warp_pipelined.launch_gluon_moe_decode_warp_pipelined_gfx1250(
+            x_fp8,
+            w,
+            scales,
+            bias,
+            meta,
+            gather,
+            None,
+            x_global_scale=w13.act_scale,
+            y_global_scale=w2.act_scale,
+            activation=_activation(case),
+            out_dtype=torch.float8_e4m3fn,
+            tiles=warp_pipelined.DECODE_TILES,
+            exact_activation=exact,
+        )
+
+    def route_free(w: torch.Tensor, block_k: int) -> torch.Tensor:
+        return warp_pipelined.launch_gluon_moe_decode_routes_gate_up_gfx1250(
+            layer.hidden_states,
+            w,
+            scales,
+            bias,
+            layer.topk_ids,
+            x_global_scale=w13.act_scale,
+            y_global_scale=w2.act_scale,
+            activation=_activation(case),
+            exact_activation=exact,
+            block_k=block_k,
+            num_buffers=3,
+        )
+
+    pairs = [(routed(w13), routed(planes))]
+    for block_k in (256, 512):
+        pairs.append((route_free(w13, block_k), route_free(planes, block_k)))
+    torch.cuda.synchronize()
+    for nmajor, kplane in pairs:
+        assert torch.count_nonzero(nmajor.view(torch.uint8)).item() > 0
+        assert torch.equal(kplane.view(torch.uint8), nmajor.view(torch.uint8))
+
+
 def _routed_and_route_free(layer: Layer, case: Case, exact: bool, n_tiles: int):
     """The routed decode gate/up and down rows, scattered to route order, and
     the rows of the route-free kernels that read the top-k ids directly."""
@@ -733,9 +803,10 @@ def _launched_kernels(fn) -> set[str]:
     return result, {event.key for event in prof.key_averages()}
 
 
-# 4 tokens run the GEMMs that read the top-k ids without a routing launch; 16
-# tokens run the warp-pipelined gate/up and the A8W4 down.
-@pytest.mark.parametrize("tokens", [4, 16])
+# On K-plane gate/up weights, 4 and 16 tokens run the GEMMs that read the
+# top-k ids without a routing launch; 48 tokens run the routed warp-pipelined
+# gate/up and the A8W4 down.
+@pytest.mark.parametrize("tokens", [4, 16, 48])
 def test_kimi_k3_tp8_apply_uses_measured_kernels_gfx1250(tokens: int) -> None:
     from tokenspeed_kernel.numerics.torch.moe import mxfp4_situ_moe_experts
     from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
@@ -775,6 +846,8 @@ def test_kimi_k3_tp8_apply_uses_measured_kernels_gfx1250(tokens: int) -> None:
         "gluon_mxfp4_a8w4_situ_gfx1250_precomputed_moe_apply"
     )
     moe_process_weights(plan, module)
+    w13 = module.w13_weight_triton_tensor
+    assert (w13.kplane_rows, w13.kplane_bytes) == (2 * intermediate, 64)
     hidden_states = 0.1 * torch.randn(
         tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=generator
     )
@@ -799,10 +872,11 @@ def test_kimi_k3_tp8_apply_uses_measured_kernels_gfx1250(tokens: int) -> None:
     def ran(kernel: str) -> bool:
         return any(kernel in name for name in kernels)
 
-    assert ran("gluon_moe_decode_routes_gate_up_gfx1250") == (tokens == 4)
-    assert ran("_matmul_decode_routes") == (tokens == 4)
-    assert ran("_precomputed_topk_route") == (tokens == 16)
-    assert ran("gluon_moe_decode_warp_pipelined_gfx1250") == (tokens == 16)
+    route_free = tokens <= 16
+    assert ran("gluon_moe_decode_routes_gate_up_gfx1250") == route_free
+    assert ran("_matmul_decode_routes") == route_free
+    assert ran("_precomputed_topk_route") == (not route_free)
+    assert ran("gluon_moe_decode_warp_pipelined_gfx1250") == (not route_free)
 
     expected = mxfp4_situ_moe_experts(
         hidden_states,

@@ -246,6 +246,21 @@ def _count_tensor_loads(kernels: list) -> int:
     return sum(kernel.asm["amdgcn"].count("tensor_load") for kernel in kernels)
 
 
+def _nmajor_gate_up(planes: torch.Tensor) -> torch.Tensor:
+    """The N-major rows of K-plane gate/up weights (kplane_mxfp4_weight_gfx1250);
+    the K-plane view's own indexing does not address them."""
+    experts, k_packed, n = planes.shape
+    width = planes.kplane_bytes
+    storage = torch.as_strided(
+        planes,
+        (experts, k_packed // width, n, width),
+        (k_packed * n, n * width, width, 1),
+    )
+    rows = storage.permute(0, 2, 1, 3).reshape(experts, n, k_packed).transpose(1, 2)
+    rows.act_scale = planes.act_scale
+    return rows
+
+
 @pytest.mark.parametrize("num_tokens", [1, 32, 65])
 def test_kimi_k3_tp_situ_partial_tdm_matches_whole_warp_loads_gfx1250(
     num_tokens: int,
@@ -256,6 +271,10 @@ def test_kimi_k3_tp_situ_partial_tdm_matches_whole_warp_loads_gfx1250(
     )
     plan = _make_plan()
     kernel_moe_process_weights(plan, module)
+    # Partial TDM is an A8W4 option. On N-major gate/up weights both runs take
+    # the A8W4 kernels; on K-plane ones a decode gate/up without it runs on the
+    # warp-pipelined kernel.
+    module.w13_weight_triton_tensor = _nmajor_gate_up(module.w13_weight_triton_tensor)
 
     control, control_kernels = _situ_apply_recording_kernels(
         monkeypatch,
@@ -471,6 +490,48 @@ def test_kimi_k3_tp_situ_streamed_decode_weights_match_gfx1250(
     torch.cuda.synchronize()
     assert torch.count_nonzero(cached).item() > 0
     torch.testing.assert_close(streamed, cached, atol=0, rtol=0)
+
+
+# The K3 TP8 gate/up weights are stored in K planes; every path over them (the
+# routed decode gate/up, the route-free one with 512- and 256-wide K tiles,
+# prefill) writes the bits of the same weights in N-major rows.
+@pytest.mark.parametrize(
+    "num_tokens, route_free",
+    [(4, False), (12, False), (4, True), (12, True), (48, False), (300, False)],
+)
+def test_kimi_k3_tp_situ_kplane_gate_up_matches_nmajor_gfx1250(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int, route_free: bool
+) -> None:
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
+        num_tokens
+    )
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    planes = module.w13_weight_triton_tensor
+    assert (planes.kplane_rows, planes.kplane_bytes) == (768, 64)
+    if route_free:
+        monkeypatch.setitem(
+            fused._ROUTE_FREE_DECODE,
+            (16, 3584, 384, 16, True, True),
+            ((1, 4, 512, 3, 1), (5, 16, 256, 3, 4)),
+        )
+
+    def apply() -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        ).clone()
+
+    kplane = apply()
+    module.w13_weight_triton_tensor = _nmajor_gate_up(planes)
+    nmajor = apply()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(nmajor).item() > 0
+    torch.testing.assert_close(kplane, nmajor, atol=0, rtol=0)
 
 
 def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(

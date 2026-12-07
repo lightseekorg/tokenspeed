@@ -92,9 +92,11 @@ class DecodeSched:
     FUSION: gl.constexpr
     GATHER_WARPS: gl.constexpr
     OPS_PER_K_TILE: gl.constexpr
+    # K planes per K tile of K-plane weights, or 0 for N-major weights.
+    W_PLANES: gl.constexpr
 
     @gluon.constexpr_function
-    def __init__(self, WARP_PIPELINE, USE_GATHER, TDM_MASKS):
+    def __init__(self, WARP_PIPELINE, USE_GATHER, TDM_MASKS, W_PLANES=0):
         def disjoint(*masks):
             return ALL_WARPS not in masks and all(
                 a & b == 0 for i, a in enumerate(masks) for b in masks[i + 1 :]
@@ -136,6 +138,7 @@ class DecodeSched:
         self.FUSION = gl.constexpr(fusion)
         self.GATHER_WARPS = gl.constexpr(gather_warps)
         self.OPS_PER_K_TILE = gl.constexpr(ops)
+        self.W_PLANES = gl.constexpr(W_PLANES)
 
 
 @gluon.jit
@@ -150,9 +153,13 @@ def _issue_k_tile(pgm, sched, load_idx, slot, pred=1):
         pred=pred,
         clamp_bounds=True,
     )
+    if sched.W_PLANES:
+        w_offsets = [load_idx * sched.W_PLANES, 0]
+    else:
+        w_offsets = [0, load_idx * block_k_packed_w]
     w_desc = tdm.update_tensor_descriptor(
         pgm.w_desc,
-        add_offsets=[0, load_idx * block_k_packed_w],
+        add_offsets=w_offsets,
         pred=pred,
         clamp_bounds=True,
     )
@@ -243,8 +250,12 @@ def _tdm_prefetch(pgm, sched, pred=1):
 
 
 @gluon.jit
-def _load_k_sub(pgm, slot, k_idx: gl.constexpr):
-    """Read one K subtile of a ring slot: X, the W scales, then W."""
+def _load_k_sub(pgm, slot, k_idx: gl.constexpr, W_PLANES: gl.constexpr = 0):
+    """Read one K subtile of a ring slot: X, the W scales, then W.
+
+    With ``W_PLANES``, the slot holds that many K planes of W and each K
+    subtile is one plane.
+    """
     cfg = pgm.cfg
     sub_k: gl.constexpr = cfg.BLOCK_K // cfg.NUM_SUBTILES_K
     x = (
@@ -256,12 +267,72 @@ def _load_k_sub(pgm, slot, k_idx: gl.constexpr):
         cfg, pgm.w_scale_buffer.index(slot), k_idx * sub_k, sub_k, 0, cfg.BLOCK_N
     )
     w = (
-        pgm.w_buffer.index(slot)
-        .slice(k_idx * sub_k // cfg.DIV_FACTOR_W, sub_k // cfg.DIV_FACTOR_W, 1)
+        _kplane_w_sub(cfg, pgm.w_buffer.index(slot), k_idx, W_PLANES)
         .permute([1, 0])
         .load(layout=cfg.dot_layout_w)
     )
     return x, w, w_scale
+
+
+@gluon.constexpr_function
+def _kplane_w_layout(block_n, w_planes):
+    """LDS layout of one ring slot of K-plane W: each plane keeps the padded
+    ``[block_n, 64]``-byte image of the decode down GEMM's K-plane tiles."""
+    return gl.PaddedSharedLayout.with_identity_for(
+        [[256, 16]], [w_planes, block_n * 64], [1, 0]
+    )
+
+
+@gluon.jit
+def _kplane_w_descriptor(cfg, w_tile, K, plane_stride):
+    """W of one N tile in 64-byte K planes, from ``w_tile``, its first row
+    in the first plane. The tile's rows of a plane are one contiguous run, so
+    K tile t is runs ``t * W_PLANES ..`` of ``[K // 128, BLOCK_N * 64]``,
+    ``plane_stride`` bytes apart; it stays 2-D to fuse with the scale load."""
+    W_PLANES: gl.constexpr = cfg.BLOCK_K // 128
+    return tdm.make_tensor_descriptor(
+        base=w_tile,
+        shape=(K // 128, cfg.BLOCK_N * 64),
+        strides=(plane_stride, 1),
+        block_shape=(W_PLANES, cfg.BLOCK_N * 64),
+        layout=_kplane_w_layout(cfg.BLOCK_N, W_PLANES),
+    )
+
+
+@gluon.jit
+def _allocate_kplane_ring(
+    cfg, x_dtype: gl.constexpr, w_dtype: gl.constexpr, W_PLANES: gl.constexpr
+):
+    """``allocate_ring`` for K-plane W: a slot holds W_PLANES plane runs."""
+    x_buffer = gl.allocate_shared_memory(
+        x_dtype, [cfg.NUM_BUFFERS, cfg.BLOCK_M, cfg.BLOCK_K], cfg.shared_layout_x
+    )
+    w_buffer = gl.allocate_shared_memory(
+        w_dtype,
+        [cfg.NUM_BUFFERS, W_PLANES, cfg.BLOCK_N * 64],
+        _kplane_w_layout(cfg.BLOCK_N, W_PLANES),
+    )
+    w_scale_buffer = gl.allocate_shared_memory(
+        gl.uint8,
+        [cfg.NUM_BUFFERS, cfg.BLOCK_N_PRESHUFFLED, cfg.BLOCK_K_SCALE_PRESHUFFLED],
+        cfg.shared_layout_w_scale,
+    )
+    return x_buffer, w_buffer, w_scale_buffer
+
+
+@gluon.jit
+def _kplane_w_sub(cfg, w_slot, k_idx: gl.constexpr, W_PLANES: gl.constexpr):
+    """K subtile ``k_idx`` of one ring slot of W, as ``[BLOCK_N, sub_k / 2]``."""
+    sub_k: gl.constexpr = cfg.BLOCK_K // cfg.NUM_SUBTILES_K
+    if W_PLANES:
+        gl.static_assert(W_PLANES == cfg.NUM_SUBTILES_K)
+        return w_slot.reshape(
+            (W_PLANES * cfg.BLOCK_N, sub_k // cfg.DIV_FACTOR_W)
+        ).slice(k_idx * cfg.BLOCK_N, cfg.BLOCK_N, 0)
+    else:
+        return w_slot.slice(
+            k_idx * sub_k // cfg.DIV_FACTOR_W, sub_k // cfg.DIV_FACTOR_W, 1
+        )
 
 
 @gluon.jit
@@ -280,13 +351,13 @@ def _consume_and_refill(
             with gl.amd.warp_pipeline_stage("decode_load"):
                 if k_idx == 0:
                     _issue_k_tile(pgm, sched, refill_idx, refill_slot)
-                x, w, w_scale = _load_k_sub(pgm, slot, k_idx)
+                x, w, w_scale = _load_k_sub(pgm, slot, k_idx, sched.W_PLANES)
             with gl.amd.warp_pipeline_stage("decode_compute"):
                 acc = wmma_scaled(cfg, x, w, w_scale, acc)
         else:
             if k_idx == 0:
                 _issue_k_tile(pgm, sched, refill_idx, refill_slot)
-            x, w, w_scale = _load_k_sub(pgm, slot, k_idx)
+            x, w, w_scale = _load_k_sub(pgm, slot, k_idx, sched.W_PLANES)
             acc = wmma_scaled(cfg, x, w, w_scale, acc)
     return acc
 
@@ -298,11 +369,11 @@ def _consume_tail(pgm, slot, acc, sched):
     for k_idx in gl.static_range(cfg.NUM_SUBTILES_K):
         if sched.WARP_PIPELINE:
             with gl.amd.warp_pipeline_stage("decode_tail_load"):
-                x, w, w_scale = _load_k_sub(pgm, slot, k_idx)
+                x, w, w_scale = _load_k_sub(pgm, slot, k_idx, sched.W_PLANES)
             with gl.amd.warp_pipeline_stage("decode_tail_compute"):
                 acc = wmma_scaled(cfg, x, w, w_scale, acc)
         else:
-            x, w, w_scale = _load_k_sub(pgm, slot, k_idx)
+            x, w, w_scale = _load_k_sub(pgm, slot, k_idx, sched.W_PLANES)
             acc = wmma_scaled(cfg, x, w, w_scale, acc)
     return acc
 
@@ -403,6 +474,7 @@ def _tile_setup(
     XCD_SWIZZLE: gl.constexpr,
     GROUP_M: gl.constexpr,
     address_index_type: gl.constexpr,
+    W_KPLANE_ROWS: gl.constexpr = 0,
 ):
     """Coordinates and TDM descriptors of one output tile."""
     pid_s, pid_m, pid_n, pid_k = compute_pids(
@@ -455,6 +527,13 @@ def _tile_setup(
         GatherIndx,
         start_m,
     )
+    if W_KPLANE_ROWS:
+        w_desc = _kplane_w_descriptor(
+            cfg,
+            W + expt_id * stride_w_e + pid_n * cfg.BLOCK_N * stride_w_n,
+            K,
+            W_KPLANE_ROWS * stride_w_n,
+        )
     return (
         expt_id,
         start_m,
@@ -607,8 +686,13 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
     INDEX_TYPE: gl.constexpr,
     UPCAST_INDICES: gl.constexpr,
     EXACT_ACTIVATION: gl.constexpr = False,
+    W_KPLANE_ROWS: gl.constexpr = 0,
 ):
-    """Persistent decode kernel for the gate/up (gather) or down GEMM."""
+    """Persistent decode kernel for the gate/up (gather) or down GEMM.
+
+    With W_KPLANE_ROWS, W is in 64-byte K planes of that many rows and every
+    128-wide K subtile is one plane (NUM_K_SUBTILES = BLOCK_K // 128).
+    """
     NUM_WARPS: gl.constexpr = 8
     gl.static_assert(gl.num_ctas() == 1)
     USE_GATHER: gl.constexpr = GatherIndx is not None
@@ -625,7 +709,8 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
     gl.assume(unpadded_m >= 0)
     total_tiles = unpadded_m * grid_n
 
-    sched = DecodeSched(WARP_PIPELINE, USE_GATHER, TDM_MASKS)
+    W_PLANES: gl.constexpr = BLOCK_K // 128 if W_KPLANE_ROWS else 0
+    sched = DecodeSched(WARP_PIPELINE, USE_GATHER, TDM_MASKS, W_PLANES)
     cfg = WarpPipelineConfig(
         BLOCK_M,
         BLOCK_N,
@@ -649,9 +734,14 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
 
     pid = gl.program_id(0)
     nprog = gl.num_programs(0)
-    x_buffer, w_buffer, w_scale_buffer = allocate_ring(
-        cfg, X.dtype.element_ty, W.dtype.element_ty
-    )
+    if W_KPLANE_ROWS:
+        x_buffer, w_buffer, w_scale_buffer = _allocate_kplane_ring(
+            cfg, X.dtype.element_ty, W.dtype.element_ty, W_PLANES
+        )
+    else:
+        x_buffer, w_buffer, w_scale_buffer = allocate_ring(
+            cfg, X.dtype.element_ty, W.dtype.element_ty
+        )
     ELEM_BYTES: gl.constexpr = Y.dtype.element_ty.primitive_bitwidth // 8
     if ASYNC_STORE:
         # 16 bytes per lane: 256 lanes cover the 16 x 128 tile once, and each
@@ -714,6 +804,7 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
             XCD_SWIZZLE,
             GROUP_M,
             address_index_type,
+            W_KPLANE_ROWS,
         )
         pgm = RingProgram(
             cfg,
@@ -794,6 +885,7 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
                 XCD_SWIZZLE,
                 GROUP_M,
                 address_index_type,
+                W_KPLANE_ROWS,
             )
             next_pgm = RingProgram(
                 cfg,
@@ -920,15 +1012,34 @@ def gluon_moe_decode_warp_pipelined_gfx1250(
 
 @gluon.jit
 def _route_issue_w(
-    cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, k_tile, slot, pred
+    cfg,
+    w_desc,
+    w_scale_desc,
+    w_buffer,
+    w_scale_buffer,
+    k_tile,
+    slot,
+    pred,
+    W_PLANES: gl.constexpr = 0,
 ):
-    """Issue K tile ``k_tile`` of W and its scales into ``slot`` as one fused op."""
-    w_desc_k = tdm.update_tensor_descriptor(
-        w_desc,
-        add_offsets=[0, k_tile * (cfg.BLOCK_K // cfg.DIV_FACTOR_W)],
-        pred=pred,
-        clamp_bounds=True,
-    )
+    """Issue K tile ``k_tile`` of W and its scales into ``slot`` as one fused op.
+
+    With ``W_PLANES``, W is in K planes and a K tile is ``W_PLANES`` of them.
+    """
+    if W_PLANES:
+        w_desc_k = tdm.update_tensor_descriptor(
+            w_desc,
+            add_offsets=[k_tile * W_PLANES, 0],
+            pred=pred,
+            clamp_bounds=True,
+        )
+    else:
+        w_desc_k = tdm.update_tensor_descriptor(
+            w_desc,
+            add_offsets=[0, k_tile * (cfg.BLOCK_K // cfg.DIV_FACTOR_W)],
+            pred=pred,
+            clamp_bounds=True,
+        )
     w_scale_desc_k = tdm.update_tensor_descriptor(
         w_scale_desc,
         add_offsets=[0, k_tile * cfg.BLOCK_K_SCALE_PRESHUFFLED],
@@ -968,6 +1079,7 @@ def _route_step(
     k_tiles: gl.constexpr,
     inv_x_scale,
     acc,
+    W_PLANES: gl.constexpr = 0,
 ):
     """Refill the slot the previous step read with K tile ``k_tile +
     NUM_BUFFERS - 1``, cast this K tile's token rows to E4M3 once, as the
@@ -983,6 +1095,7 @@ def _route_step(
         refill,
         refill % cfg.NUM_BUFFERS,
         pred,
+        W_PLANES,
     )
     _route_issue_x(
         cfg, x_desc, x_buffer, gathered_m, refill, refill % cfg.NUM_BUFFERS, pred
@@ -1002,8 +1115,7 @@ def _route_step(
             cfg, w_scale_buffer.index(slot), k_idx * sub_k, sub_k, 0, cfg.BLOCK_N
         )
         w = (
-            w_buffer.index(slot)
-            .slice(k_idx * sub_k // cfg.DIV_FACTOR_W, sub_k // cfg.DIV_FACTOR_W, 1)
+            _kplane_w_sub(cfg, w_buffer.index(slot), k_idx, W_PLANES)
             .permute([1, 0])
             .load(layout=cfg.dot_layout_w)
         )
@@ -1047,6 +1159,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     NUM_BUFFERS: gl.constexpr,
     W_CACHE_MODIFIER: gl.constexpr,
     X_ROWS: gl.constexpr = 16,
+    W_KPLANE_ROWS: gl.constexpr = 0,
 ):
     """Gate/up GEMM of up to X_ROWS (8 or 16) tokens straight from their
     top-k ids.
@@ -1059,6 +1172,9 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     2]``. Rows, weights and numerics are those of the routed launch, so each
     route row has the bits of the expert-sorted row it would write. With
     X_ROWS 8 the ring holds 8 token rows; WMMA rows 8-15 are never stored.
+    With W_KPLANE_ROWS, W is stored one 128-wide K step per plane of that
+    many rows (kplane_mxfp4_weight_gfx1250 with 64-byte planes), and each K
+    tile loads its BLOCK_K // 128 planes as one 3-D TDM tile.
     """
     NUM_WARPS: gl.constexpr = 8
     BLOCK_M: gl.constexpr = 16
@@ -1097,13 +1213,29 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     if (earlier != 0) | (expt_id < 0) | (expt_id >= N_EXPTS_TOT):
         return
 
-    w_desc = tdm.make_tensor_descriptor(
-        base=W + expt_id.to(gl.int64) * stride_w_e + pid_n * BLOCK_N * stride_w_n,
-        shape=(N - pid_n * BLOCK_N, K // cfg.DIV_FACTOR_W),
-        strides=(stride_w_n, stride_w_k),
-        block_shape=(BLOCK_N, BLOCK_K // cfg.DIV_FACTOR_W),
-        layout=cfg.shared_layout_w,
-    )
+    w_tile = W + expt_id.to(gl.int64) * stride_w_e + pid_n * BLOCK_N * stride_w_n
+    W_PLANES: gl.constexpr = BLOCK_K // 128 if W_KPLANE_ROWS else 0
+    if W_KPLANE_ROWS:
+        gl.static_assert(N % BLOCK_N == 0)
+        w_desc = _kplane_w_descriptor(cfg, w_tile, K, W_KPLANE_ROWS * stride_w_n)
+        w_buffer = gl.allocate_shared_memory(
+            W.dtype.element_ty,
+            [NB, W_PLANES, BLOCK_N * 64],
+            _kplane_w_layout(BLOCK_N, W_PLANES),
+        )
+    else:
+        w_desc = tdm.make_tensor_descriptor(
+            base=w_tile,
+            shape=(N - pid_n * BLOCK_N, K // cfg.DIV_FACTOR_W),
+            strides=(stride_w_n, stride_w_k),
+            block_shape=(BLOCK_N, BLOCK_K // cfg.DIV_FACTOR_W),
+            layout=cfg.shared_layout_w,
+        )
+        w_buffer = gl.allocate_shared_memory(
+            W.dtype.element_ty,
+            [NB, BLOCK_N, BLOCK_K // cfg.DIV_FACTOR_W],
+            cfg.shared_layout_w,
+        )
     # The preshuffled scales are padded to whole 128-row groups and to a
     # multiple of four K scales; the descriptor covers that padding.
     k_scale_padded: gl.constexpr = (
@@ -1123,11 +1255,6 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
         block_shape=(cfg.BLOCK_N_PRESHUFFLED, cfg.BLOCK_K_SCALE_PRESHUFFLED),
         layout=cfg.shared_layout_w_scale,
     )
-    w_buffer = gl.allocate_shared_memory(
-        W.dtype.element_ty,
-        [NB, BLOCK_N, BLOCK_K // cfg.DIV_FACTOR_W],
-        cfg.shared_layout_w,
-    )
     w_scale_buffer = gl.allocate_shared_memory(
         gl.uint8,
         [NB, cfg.BLOCK_N_PRESHUFFLED, cfg.BLOCK_K_SCALE_PRESHUFFLED],
@@ -1136,7 +1263,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     # The weights depend only on the expert: start streaming them first.
     for slot in gl.static_range(NB - 1):
         _route_issue_w(
-            cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, slot, slot, 1
+            cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, slot, slot, 1, W_PLANES
         )
 
     # Route slot of each token to this expert.
@@ -1217,6 +1344,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
             k_tiles,
             inv_x_scale,
             acc,
+            W_PLANES,
         )
     for k_tile in range(NB - 2, k_tiles):
         # Two TDM ops per later K tile, predicated-off refills included.
@@ -1235,6 +1363,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
             k_tiles,
             inv_x_scale,
             acc,
+            W_PLANES,
         )
     tdm.async_wait(0)
 

@@ -609,6 +609,16 @@ def launch_gluon_moe_decode_warp_pipelined_gfx1250(
     sub_k = tiles.block_k // tiles.num_k_subtiles
     if sub_k < 128 or tiles.block_k % tiles.num_k_subtiles:
         raise ValueError("decode K subtiles must be at least 128 wide")
+    kplane_rows = int(getattr(w, "kplane_rows", 0))
+    k_subtiles = tiles.num_k_subtiles
+    if kplane_rows:
+        if kplane_rows != n or int(w.kplane_bytes) != 64 or n % block_n:
+            raise ValueError(
+                "K-plane decode weights need 64-byte planes of every N row and "
+                "whole N tiles"
+            )
+        # Each 128-wide K subtile reads one plane.
+        k_subtiles = tiles.block_k // 128
     if triton.cdiv(k, tiles.block_k) < tiles.num_buffers:
         raise ValueError(
             f"K={k} spans fewer than num_buffers={tiles.num_buffers} "
@@ -678,7 +688,7 @@ def launch_gluon_moe_decode_warp_pipelined_gfx1250(
         1,
         1,
         tiles.num_buffers,
-        tiles.num_k_subtiles,
+        k_subtiles,
         tiles.warp_pipeline,
         None,
         tiles.w_partition,
@@ -688,6 +698,7 @@ def launch_gluon_moe_decode_warp_pipelined_gfx1250(
         _tdm_index_type(m + 1 if gate_up else writeback_size),
         should_upcast_indices(x, w, y),
         EXACT_ACTIVATION=exact_activation,
+        W_KPLANE_ROWS=kplane_rows,
         num_warps=8,
     )
     return y
@@ -740,6 +751,9 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
     top_k = int(topk_ids.shape[1])
     if k % block_k or block_k % 128 or k // block_k < num_buffers - 1:
         raise ValueError(f"block_k={block_k} must be a multiple of 128 dividing K={k}")
+    kplane_rows = int(getattr(w, "kplane_rows", 0))
+    if kplane_rows and (kplane_rows != n or int(w.kplane_bytes) != 64):
+        raise ValueError("K-plane gate/up weights need 64-byte planes of every N row")
     y = torch.empty(
         (tokens * top_k, n // 2), device=x.device, dtype=torch.float8_e4m3fn
     )
@@ -775,6 +789,7 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
         W_CACHE_MODIFIER=DECODE_TILES.w_cache_modifier,
         # Eight-row token slots leave LDS for one more ring slot per program.
         X_ROWS=8 if tokens <= 8 else 16,
+        W_KPLANE_ROWS=kplane_rows,
         num_warps=8,
     )
     return y
@@ -792,9 +807,12 @@ def launch_warp_pipelined_gate_up(
     y_global_scale: torch.Tensor | None,
     activation: _Activation,
     decode: bool,
+    exact_activation: bool = False,
 ) -> torch.Tensor:
     """Gate/up GEMM on the decode or prefill kernel with the selected tiles;
-    arguments as ``launch_gluon_moe_gate_up_warp_pipelined_gfx1250``."""
+    arguments as ``launch_gluon_moe_gate_up_warp_pipelined_gfx1250``, and
+    ``exact_activation`` (decode only) as for
+    ``launch_gluon_moe_decode_warp_pipelined_gfx1250``."""
     if decode:
         return launch_gluon_moe_decode_warp_pipelined_gfx1250(
             x,
@@ -809,7 +827,10 @@ def launch_warp_pipelined_gate_up(
             activation=activation,
             out_dtype=torch.float8_e4m3fn,
             tiles=select_decode_tiles(int(x.shape[-1])),
+            exact_activation=exact_activation,
         )
+    if exact_activation:
+        raise ValueError("the prefill gate/up has no exact activation option")
     return launch_gluon_moe_gate_up_warp_pipelined_gfx1250(
         x,
         w,

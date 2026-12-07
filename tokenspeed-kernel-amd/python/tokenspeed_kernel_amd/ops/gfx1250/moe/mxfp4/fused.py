@@ -3380,16 +3380,32 @@ def _launch_decode_routes_down(
 
 # Batch sizes at which the decode MoE ran faster with GEMMs that read each
 # expert's rows straight from the top-k ids, without the routing launch, and
-# the gate/up ring depth and down N tiles of those GEMMs: median of three
-# rounds of graph replays over rotated random weights on MI450. Kimi K3 TP8
-# per layer: 1 token 15.46 -> 12.20 us, 2 15.86 -> 13.20, 4 18.54 -> 17.16,
-# 6 25.62 -> 21.97, 8 27.89 -> 26.47; 12 tokens measured even.
-# Key: (experts, hidden, intermediate per partition, top-k, SiTU activation);
-# entries (first tokens, last tokens, ring slots, down N tiles).
+# the gate/up K tile and ring depth and the down N tiles of those GEMMs:
+# median of three rounds of graph replays over rotated random weights on
+# MI450. Kimi K3 TP8 per layer on N-major gate/up weights: 1 token 15.46 ->
+# 12.20 us, 2 15.86 -> 13.20, 4 18.54 -> 17.16, 6 25.62 -> 21.97, 8 27.89 ->
+# 26.47; 12 tokens measured even. On K-plane gate/up weights, against the
+# routed launch on N-major ones: 1 token 12.29 -> 11.08, 4 17.07 -> 15.36,
+# 8 24.48 -> 22.47, 12 33.36 -> 32.39, 16 41.48 -> 36.97.
+# Key: (experts, hidden, intermediate per partition, top-k, SiTU activation,
+# K-plane gate/up weights); entries (first tokens, last tokens, gate/up K
+# tile, ring slots, down N tiles).
 _ROUTE_FREE_DECODE: dict[
-    tuple[int, int, int, int, bool], tuple[tuple[int, int, int, int], ...]
+    tuple[int, int, int, int, bool, bool], tuple[tuple[int, int, int, int, int], ...]
 ] = {
-    (896, 3584, 384, 16, True): ((1, 4, 4, 1), (5, 6, 4, 2), (7, 8, 3, 2)),
+    (896, 3584, 384, 16, True, False): (
+        (1, 4, 256, 4, 1),
+        (5, 6, 256, 4, 2),
+        (7, 8, 256, 3, 2),
+    ),
+    (896, 3584, 384, 16, True, True): (
+        (1, 1, 512, 4, 1),
+        (2, 5, 512, 3, 1),
+        (6, 8, 256, 4, 2),
+        (9, 10, 256, 3, 2),
+        (11, 12, 256, 4, 4),
+        (13, 16, 256, 3, 4),
+    ),
 }
 
 
@@ -3425,9 +3441,12 @@ def _route_free_decode_moe(
         top_k,
         activation == "situ",
     )
+    kplane = bool(getattr(w13_raw, "kplane_bytes", 0))
     tiles = [
-        (buffers, n_tiles)
-        for lo, hi, buffers, n_tiles in _ROUTE_FREE_DECODE.get(shape, ())
+        (block_k, buffers, n_tiles)
+        for lo, hi, block_k, buffers, n_tiles in _ROUTE_FREE_DECODE.get(
+            (*shape, kplane), ()
+        )
         if lo <= tokens <= hi
     ]
     if (
@@ -3437,7 +3456,7 @@ def _route_free_decode_moe(
         or hidden_states.stride(1) != 1
     ):
         return None
-    num_buffers, n_tiles = tiles[0]
+    block_k, num_buffers, n_tiles = tiles[0]
     # Imported here because warp_pipelined imports this module.
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import warp_pipelined
 
@@ -3461,6 +3480,7 @@ def _route_free_decode_moe(
             situ_linear_beta=situ_linear_beta,
         ),
         exact_activation=not approximate,
+        block_k=block_k,
         num_buffers=num_buffers,
     )
     flat = _launch_decode_routes_down(
@@ -3569,6 +3589,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     num_experts = int(w13_raw.shape[0])
     if num_experts <= 0:
         raise ValueError(f"num_experts must be positive, got {num_experts}")
+    # Set by kplane_mxfp4_weight_gfx1250 on gate/up weights stored in K planes.
+    w13_plane_bytes = int(getattr(w13_raw, "kplane_bytes", 0))
 
     topk_ids = topk_ids.to(device=hidden_states.device, dtype=torch.int32).contiguous()
     topk_weights = topk_weights.to(
@@ -3688,8 +3710,11 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         else:
             gate_up_tiles = _PREFILL_MXFP4_ACTIVATION_GATE_UP_TILES
             down_tiles = _PREFILL_MXFP4_ACTIVATION_DOWN_TILES
+    if w13_plane_bytes:
+        # The A8W4 and A4W4 GEMMs step K-plane weights one plane at a time.
+        gate_up_tiles = {**gate_up_tiles, "block_k": 2 * w13_plane_bytes}
     launch = dict(block_m=block_m, decode=decode, partial_tdm=partial_tdm)
-    use_wp_gate_up = use_wp_down = False
+    use_wp_gate_up = use_wp_down = exact_wp_gate_up = False
     # Pinned tiles or a decode choice other than the measured one select the
     # A8W4 kernels as given.
     tokens, top_k = map(int, topk_ids.shape)
@@ -3711,6 +3736,10 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             activation == "situ",
             tokens,
         )
+        # One plane per K step is slow for a decode gate/up; the
+        # warp-pipelined kernel loads a K tile's planes together and, with
+        # the exact activation, writes the A8W4 kernel's bits.
+        exact_wp_gate_up = decode and bool(w13_plane_bytes) and not use_wp_gate_up
     if activation_dtype == "mxfp4":
         intermediate, intermediate_mx_scale = gluon_mxfp_ragged_matmul(
             x_mxfp4,
@@ -3735,7 +3764,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         # divides by that scale and casts in its epilogue. Quantizing
         # separately would re-read and rewrite the whole intermediate for no
         # other reason.
-        if use_wp_gate_up:
+        if use_wp_gate_up or exact_wp_gate_up:
             intermediate = warp_pipelined.launch_warp_pipelined_gate_up(
                 x_fp8,
                 w13_raw,
@@ -3754,6 +3783,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                     situ_linear_beta=situ_linear_beta,
                 ),
                 decode=decode,
+                exact_activation=exact_wp_gate_up,
             )
         else:
             intermediate = gluon_mxfp_ragged_matmul(
