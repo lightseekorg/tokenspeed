@@ -672,7 +672,7 @@ from the presence of its per-key results, including all-failed results;
 quarantine separately records whether the transport has proved retirement.
 The `backend_calls` event counts adapter invocations; a create-only PUT can
 finish after its existence check without calling the native PUT API.
-[Observing the L3 cache tier](../operations/l3-observability.md) covers
+[L3 cache tier observability](../operations/l3-observability.md) covers
 aggregation, alerts and the difference between degraded and quarantined
 storage.
 

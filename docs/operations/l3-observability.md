@@ -1,4 +1,4 @@
-# Observing the L3 cache tier
+# L3 cache tier observability
 
 With `--enable-metrics`, the `prometheus` reporter and a
 `--kvstore-storage-backend`, every engine rank exports the Mooncake Store L3
@@ -93,7 +93,7 @@ Three quantities are easy to confuse:
   `tokenspeed:prefix_host_hit_tokens_total`, which counts L2 and
   L3-supplied tokens together.
 
-## Degraded, quarantined, and ready
+## L3 health signals and serving readiness
 
 These states are independent, and each needs a different response:
 
@@ -113,7 +113,7 @@ For quarantine, drain traffic and plan a process restart.
 
 ## Alerts
 
-The [example rules](https://github.com/lightseekorg/tokenspeed/blob/main/examples/monitoring/tokenspeed-l3-alerts.yaml)
+The [example L3 alert rules](https://github.com/lightseekorg/tokenspeed/blob/main/examples/monitoring/tokenspeed-l3-alerts.yaml)
 use only the series documented on this page. Their thresholds assume the
 default `async`
 settings; scale them with your `wait_timeout_ms` and watermarks.
@@ -128,7 +128,7 @@ The example rules fire the following alerts:
 | `TokenSpeedL3BackendUnavailable` | The backend stays open while it rejects jobs, without active-namespace blocking, for 10 minutes | warning |
 | `TokenSpeedL3PressureGateClosed` | The pressure gate stays closed while requests bypass L3, for 10 minutes | warning |
 
-`ts-metrics`' tests check that every series, label value, and aggregated
+The `ts-metrics` crate's tests check that every series, label value, and aggregated
 label these rules read is exported.
 
 The Prometheus rule tests check firing delays, the age threshold, idle
