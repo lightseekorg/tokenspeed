@@ -10245,6 +10245,43 @@ fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
 }
 
 #[test]
+fn scheduler_metrics_suppress_physical_host_gauges_for_shared_l2_clients() {
+    interpreter();
+    for (name, tiers, shared) in [
+        ("disabled", Tiers::DeviceOnly, false),
+        ("local", Tiers::HostL2, false),
+        ("shared", Tiers::SharedL2, true),
+    ] {
+        let directory =
+            std::env::temp_dir().join(format!("ts-host-gauges-{}-{name}", std::process::id()));
+        let mut script = vec![Vec::new(); 30];
+        script[0].push(add("host-gauge-request", 1, 32, 2));
+        let ranks = run_scripted(
+            Layout::Single,
+            0,
+            tiers,
+            Setup {
+                metrics_dir: Some(directory.clone()),
+                pool: shared.then(|| Arc::new(Mutex::new(FakePool::default()))),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        assert_eq!(ranks[0].outcome, Ok(()));
+        assert_eq!(ranks[0].released.len(), 1);
+        let gauges = exported_gauges(&directory.join("0"));
+        for metric in [
+            "tokenspeed:host_cache_blocks",
+            "tokenspeed:host_cache_entries",
+        ] {
+            assert_eq!(gauges.contains_key(metric), !shared, "{name}: {metric}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
 fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
     interpreter();
     for (role, deferred_allocation) in [

@@ -190,6 +190,35 @@ impl ActivePages {
     }
 }
 
+const HOST_CACHE_REFRESH: Duration = Duration::from_secs(1);
+
+/// A coherent Host snapshot; never walk pinned entries on every round, even idle.
+#[derive(Default)]
+struct HostCacheSample {
+    taken_at: Option<Instant>,
+}
+
+impl HostCacheSample {
+    fn read(
+        &mut self,
+        now: Instant,
+        shared_l2: bool,
+        take: impl FnOnce() -> [i32; 4],
+    ) -> Option<[i32; 4]> {
+        // Shared clients count proxy reservations, not the physical pool's bytes.
+        if shared_l2
+            || self
+                .taken_at
+                .is_some_and(|at| now.duration_since(at) < HOST_CACHE_REFRESH)
+        {
+            return None;
+        }
+        let snapshot = take();
+        self.taken_at = Some(now);
+        Some(snapshot)
+    }
+}
+
 /// Rooms reserved by admitted PD requests that have not yet reached
 /// [`TransferPeer::register`] (same-round admissions, `grammar_queue`, EPD
 /// `staged`, `withheld`). Dropping a [`RoomLease`] releases its room
@@ -782,6 +811,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     reported_load: Option<Load>,
     /// The scheduler's active page count, reused across rounds.
     active_pages: ActivePages,
+    host_cache_sample: HostCacheSample,
     /// Rounds since the last round in which any rank scheduled prefill work:
     /// the prefill-delay gate's counter. Reset by an all-idle round too, so
     /// a prompt arriving at an idle engine sees an ALL attempt point.
@@ -902,6 +932,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             last_load_report: None,
             reported_load: None,
             active_pages: ActivePages::default(),
+            host_cache_sample: HostCacheSample::default(),
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
@@ -1629,6 +1660,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 total_pages,
                 self.config.kv_token_capacity,
             );
+            if let Some([total, free, cached, pinned]) =
+                self.host_cache_sample
+                    .read(Instant::now(), self.shared_l2.is_some(), || {
+                        [
+                            sizes.host_total_blocks,
+                            sizes.host_free_blocks,
+                            sizes.host_cached_entries,
+                            self.scheduler.host_pinned_entries(),
+                        ]
+                    })
+            {
+                metrics.record_host_cache_blocks(total, free, cached, pinned);
+            }
             match self.outputs.role() {
                 crate::output::Role::Prefill => metrics.record_prefill_queues(
                     sizes.bootstrapping as i64,
@@ -1772,6 +1816,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// every rank, frozen or not: the attention-DP ranks forward in step,
     /// so their counts, and the steps that follow, stay rank-identical.
     fn note_forward(&mut self, forwarded: bool) -> Result<(), LoopError> {
+        if forwarded {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_target_forward_dispatch();
+            }
+        }
         if let Some(controller) = self.eplb.as_mut() {
             let before = controller.recording();
             let due = controller.note_round(forwarded);
@@ -2576,15 +2625,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && self.in_flight.is_empty()
                 && self.copies_confirmed_at.is_none()
             {
-                let reduced = {
-                    let mesh = &mut self.ranks.mesh;
-                    ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                        mesh.all_reduce(world, row, Reduce::Max)
-                    })?
-                };
                 // The registered worker applies pin/release under the same scheduler lock.
                 // Cache transitions additionally require the replica to have no live leases.
-                reduced
+                let mesh = &mut self.ranks.mesh;
+                ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                    mesh.all_reduce(world, row, Reduce::Max)
+                })?
             } else {
                 self.ranks.mesh.all_reduce(world, row, Reduce::Max)?
             };
@@ -4293,6 +4339,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
+            if let Some(metrics) = &self.metrics {
+                let prefill_requests = batch.num_extends;
+                let prefill_tokens = batch.input_lengths[..prefill_requests]
+                    .iter()
+                    .map(|&length| i64::from(length))
+                    .sum();
+                metrics.record_forward_completed(
+                    prefill_requests,
+                    batch.request_ids.len() - prefill_requests,
+                    prefill_tokens,
+                );
+            }
             self.forwards_completed += 1;
             if self
                 .copies_confirmed_at
@@ -4753,6 +4811,39 @@ mod tests {
         };
         assert_eq!(prefix_hit_delta(&mut previous, hits), hits);
         assert_eq!(prefix_hit_delta(&mut previous, hits), Default::default());
+    }
+
+    #[test]
+    fn host_cache_sampling_bounds_walks_and_excludes_shared_proxy_counts() {
+        let mut sample = HostCacheSample::default();
+        let start = Instant::now();
+        let mut walks = 0;
+        let mut take = || {
+            walks += 1;
+            [100, 25, 150, 30]
+        };
+        assert_eq!(
+            sample.read(start, false, &mut take),
+            Some([100, 25, 150, 30])
+        );
+        for millis in 0..1000 {
+            assert_eq!(
+                sample.read(start + Duration::from_millis(millis), false, &mut take),
+                None
+            );
+        }
+        assert_eq!(
+            sample.read(start + HOST_CACHE_REFRESH, false, &mut take),
+            Some([100, 25, 150, 30])
+        );
+        // Suppression applies even when a physical sample would be due.
+        assert_eq!(
+            sample.read(start + 2 * HOST_CACHE_REFRESH, true, &mut take),
+            None
+        );
+        let mut shared = HostCacheSample::default();
+        assert_eq!(shared.read(start, true, &mut take), None);
+        assert_eq!(walks, 2);
     }
 
     #[test]
