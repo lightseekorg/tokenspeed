@@ -487,6 +487,12 @@ multimodal and compressed-KV configurations are outside this recipe's
 validation scope.
 
 
+The validation workflow selects an explicit runner label and verifies the
+runner name before inspecting the host or starting containers. The MI350X
+validation target uses the `mi350x-02` label and an HF cache rooted at
+`/data/hf_cache/hub`; pass the resolved `snapshots/<revision>` directory as
+`model_path` when selecting a cached checkpoint explicitly.
+
 The validation workflow's `paths` task also enables the upstream model-CI
 checks for forward-path host synchronization and JIT specialization after
 startup. These checks must pass before claiming upstream CI compatibility.

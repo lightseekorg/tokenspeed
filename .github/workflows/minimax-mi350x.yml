@@ -7,9 +7,9 @@ on:
       runner_label:
         description: GPU runner
         required: true
-        default: mi350x
+        default: mi350x-02
         type: choice
-        options: [mi350x, mi355x]
+        options: [mi350x-02, mi355x]
       model_cache:
         description: HF cache directory on host (empty uses this runner's model mount)
         required: false
@@ -53,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: minimax-${{ inputs.runner_label || 'mi350x' }}-bringup
+  group: minimax-${{ inputs.runner_label || 'mi350x-02' }}-bringup
   cancel-in-progress: false
 
 jobs:
@@ -64,17 +64,26 @@ jobs:
       - self-hosted
       - linux
       - x64
-      - ${{ inputs.runner_label || 'mi350x' }}
+      - ${{ inputs.runner_label || 'mi350x-02' }}
     timeout-minutes: 210
     env:
-      HF_HUB_CACHE: ${{ inputs.model_cache || (inputs.runner_label == 'mi355x' && '/share_nfs/models' || '/data/ajith/models') }}
+      HF_HUB_CACHE: ${{ inputs.model_cache || (inputs.runner_label == 'mi355x' && '/share_nfs/models' || '/data/hf_cache/hub') }}
       MINIMAX_HARDWARE: ${{ inputs.runner_label == 'mi355x' && 'MI355X' || 'MI350X' }}
-      MINIMAX_RUNNER_LABEL: ${{ inputs.runner_label || 'mi350x' }}
+      MINIMAX_RUNNER_LABEL: ${{ inputs.runner_label || 'mi350x-02' }}
       MINIMAX_MODEL_PATH: ${{ inputs.model_path }}
+      EXPECTED_RUNNER: ${{ inputs.runner_label == 'mi355x' && 'tokenspeed-mi355x-01' || 'tokenspeed-mi350x-02' }}
       MINIMAX_EXECUTION_MODE: ${{ inputs.execution_mode }}
       MINIMAX_TP: ${{ inputs.tp }}
       MINIMAX_BENCHMARK_CONCURRENCIES: ${{ inputs.benchmark_concurrencies }}
     steps:
+      - name: Verify the intended host runner
+        id: verify_runner
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == "$EXPECTED_RUNNER" ]] || {
+            echo "Runner mismatch: $RUNNER_NAME; expected $EXPECTED_RUNNER"
+            exit 1
+          }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -89,8 +98,8 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: minimax-${{ inputs.runner_label || 'mi350x' }}-inventory-${{ github.run_id }}
-          path: ${{ runner.temp }}/minimax-${{ inputs.runner_label || 'mi350x' }}-inventory.json
+          name: minimax-${{ inputs.runner_label || 'mi350x-02' }}-inventory-${{ github.run_id }}
+          path: ${{ runner.temp }}/minimax-${{ inputs.runner_label || 'mi350x-02' }}-inventory.json
           if-no-files-found: error
       - name: Prepare Python dependencies and image stack
         if: inputs.phase != '' && inputs.phase != 'inventory'
@@ -113,7 +122,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: minimax-${{ inputs.runner_label || 'mi350x' }}-${{ inputs.phase }}-${{ github.run_id }}
+          name: minimax-${{ inputs.runner_label || 'mi350x-02' }}-${{ inputs.phase }}-${{ github.run_id }}
           path: ${{ runner.workspace }}/.minimax-results/${{ github.run_id }}
           if-no-files-found: error
           retention-days: 14
@@ -137,7 +146,7 @@ jobs:
           print(f'Full logs and traces remain on the runner at {root}')
           PY
       - name: Remove this run's container after completion or cancellation
-        if: always() && inputs.phase != 'inventory'
+        if: always() && steps.verify_runner.outcome == 'success' && inputs.phase != 'inventory'
         run: |
           set -euo pipefail
           container="ts-minimax-kernels-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -151,8 +160,16 @@ jobs:
     timeout-minutes: 10
     env:
       MINIMAX_IMAGE: ${{ inputs.image }}
-      EXPECTED_RUNNER: tokenspeed-${{ inputs.runner_label }}-01
+      EXPECTED_RUNNER: ${{ inputs.runner_label == 'mi355x' && 'tokenspeed-mi355x-01' || 'tokenspeed-mi350x-02' }}
     steps:
+      - name: Verify the intended host runner
+        id: verify_runner
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == "$EXPECTED_RUNNER" ]] || {
+            echo "Runner mismatch: $RUNNER_NAME; expected $EXPECTED_RUNNER"
+            exit 1
+          }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
