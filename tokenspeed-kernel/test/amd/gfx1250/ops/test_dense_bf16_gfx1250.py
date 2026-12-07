@@ -298,3 +298,21 @@ def test_dense_mid_m_batch_sizes_reuse_compilation():
         for rows in (72, 96, 128):
             actual = gluon_wmma_tdm_dense_gfx1250(a[:rows], b, split_k=None)
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
+
+
+# Past the 16-row tiles the K3.1 TP8 decode projections stream their weights
+# past the cache (".cs") and write the bits of cached weight loads.
+@pytest.mark.parametrize("n,k", [(6288, 7168), (7168, 1536)])
+@pytest.mark.parametrize("m", [16, 17, 288])
+def test_dense_streamed_weights_match_cached(monkeypatch, m, n, k):
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm
+
+    assert ((n, k) in mm._DENSE_STREAMED_WEIGHTS) and mm._DENSE_STREAMED_MIN_ROWS == 17
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    streamed = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None)
+    monkeypatch.setattr(mm, "_DENSE_STREAMED_WEIGHTS", frozenset())
+    cached = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None)
+    assert torch.equal(streamed, cached)
+    torch.testing.assert_close(streamed, a @ b.T, atol=1e-2, rtol=1e-2)
