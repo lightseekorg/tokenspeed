@@ -2366,7 +2366,11 @@ def test_gdn_tree_verify_bf16_state_matches_fp32_state(device: str, T: int, requ
         assert torch.equal(payloads[0], payloads[1])
 
 
-def test_gdn_tree_verify_compiles_once_across_batch_sizes(device: str, require):
+# A bf16 state takes the AMD RAW_DOT path with its own V tile ladder.
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_gdn_tree_verify_compiles_once_across_batch_sizes(
+    device: str, state_dtype: torch.dtype, require
+):
     """Both tree kernels compile once per tree size and V tile width, never per batch."""
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
     from tokenspeed_kernel.ops.attention.gdn.triton import (
@@ -2384,7 +2388,7 @@ def test_gdn_tree_verify_compiles_once_across_batch_sizes(device: str, require):
             batch=batch,
             pool_size=batch + batch * T,
             num_v_heads=num_v_heads,
-            state_dtype=torch.float32,
+            state_dtype=state_dtype,
         )
         gen = torch.Generator().manual_seed(batch)
         parents = [_random_tree(T, gen) for _ in range(batch)]

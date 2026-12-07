@@ -95,7 +95,7 @@ from tokenspeed_kernel.signature import format_signatures
 
 # The payload stores take ptxas to 172 registers, a CTA per SM fewer; 168 keeps three CTAs.
 _TREE_VERIFY_REPLAY_MAX_REGISTERS = 168
-# 16-bit state tree verify on AMD: the whole K row in one chunk, one wave per 64-wide V
+# BF16 state tree verify on AMD: the whole K row in one chunk, one wave per 64-wide V
 # tile, halved while the programs do not yet fill the SMs.
 _TREE_VERIFY_HALF_STATE_BV = 64
 _TREE_VERIFY_HALF_STATE_NUM_WARPS = 1
@@ -725,8 +725,8 @@ def _gdn_tree_verify_chunked_kernel(
     the recurrence along that path, without its serial steps. The pool is left
     untouched. With ``HAS_REPLAY`` it also copies each node's k, v, a and b, as
     loaded, into its ``replay`` row ``[k | v | a | b]`` (the ReplaySSM payload).
-    With ``RAW_DOT`` (a 16-bit state of q's dtype) the four Gram products take
-    the loaded 16-bit q, k and state rows as MMA operands, accumulate in fp32 and
+    With ``RAW_DOT`` (a bf16 state with bf16 q and k) the four Gram products take
+    the loaded bf16 q, k and state rows as MMA operands, accumulate in fp32 and
     apply the l2norm/scale factors to the products, instead of upcasting the
     operands for IEEE fp32 dots.
     """
@@ -1000,15 +1000,16 @@ def _launch_gdn_tree_verify_chunked(
     T_BLOCK = max(16, triton.next_power_of_2(T))
     # gfx950 tiles for 32-row trees; 16-row ones keep the tiles they had.
     amd_32 = current_platform().is_cdna4 and T_BLOCK == 32
-    # A 16-bit state of q's dtype feeds the MMAs directly; that path is bound by
-    # the state rows and fastest with single-wave V tiles.
+    # A bf16 state with bf16 q and k feeds the MMAs directly; that path is bound by
+    # the state rows and fastest with single-wave V tiles. FP16 is not a
+    # --mamba-ssm-dtype choice, so an fp16 state keeps the validated fp32 path.
     # The retained-history verify keeps the IEEE fp32 path: its history projection
     # needs more registers than one wave holds.
     raw_dot = (
         current_platform().is_amd
         and retained is None
         and initial_state.dtype == q.dtype == k.dtype
-        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.dtype == torch.bfloat16
     )
     if raw_dot:
         BV = min(value_tile, _TREE_VERIFY_HALF_STATE_BV)
