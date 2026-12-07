@@ -551,7 +551,7 @@ fn l3_metrics(directory: &Path) -> L3Metrics {
 }
 
 /// An executor snapshot of three kinds, each with one rejected job, where
-/// `get`'s oldest ages are `get_ages` (queued, running, completed) and the
+/// the oldest ages for `get` are `get_ages` (queued, running, completed) and the
 /// other kinds hold no job.
 fn io_snapshot(get_ages: [f64; 3]) -> L3ExecutorSnapshot {
     let states = ["queued", "running", "completed"];
@@ -579,7 +579,7 @@ fn io_snapshot(get_ages: [f64; 3]) -> L3ExecutorSnapshot {
     }
 }
 
-/// `metric`'s rendered samples: their sorted labels and value.
+/// The rendered samples for `metric`: their sorted labels and value.
 fn samples(rendered: &str, metric: &str) -> Vec<(Vec<(String, String)>, f64)> {
     rendered
         .lines()

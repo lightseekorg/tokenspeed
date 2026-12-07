@@ -42,7 +42,7 @@ operations after the executor finished them.
 
 ## Operation age
 
-`tokenspeed:l3_io_oldest_operation_age_seconds{kind, state}` is, for each
+`tokenspeed:l3_io_oldest_operation_age_seconds` is, for each
 operation kind and state, the time since the oldest job now in that state
 was submitted to this rank's executor, on its monotonic clock; it is 0 when
 the state holds no job.
@@ -52,7 +52,8 @@ the state holds no job.
   stays here until the store call returns, because the call still uses its
   Host memory.
 - `completed`: finished, including rejected and cancelled queued jobs, but
-  not yet collected by the event loop. It returns to 0 once collected.
+  not yet collected by the event loop. The gauge returns to 0 when no
+  completed jobs remain.
 
 All three count from submission, not from entering the state. The gauges
 include retained jobs from older cache generations. The scheduler's pressure
@@ -60,7 +61,7 @@ age (`operation_high_age_ms`) instead uses only unfinished jobs in the
 current generation, so an older running job can dominate a gauge without
 closing current-generation pressure admission. A running age
 well past `wait_timeout_ms` means a store call that has not returned: its
-request has already fallen back to recomputation, but the job still holds
+request may already have fallen back to recomputation, but the job still holds
 its operation credit and Host references. A high `completed` age can also
 come from a slow call that has just finished; it is not the time spent
 waiting for collection. Check completed-job counts, request progress and
@@ -68,7 +69,7 @@ event-loop health before attributing persistent old completions to a polling
 backlog.
 
 The age gauge reports the oldest job only. The cumulative
-`tokenspeed:l3_io_seconds_total{stage="queue"|"backend"}` gives mean times
+`tokenspeed:l3_io_seconds_total{stage=~"queue|backend"}` gives mean times
 through `rate()`, such as the mean store call:
 
 ```promql
