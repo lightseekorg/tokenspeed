@@ -1304,7 +1304,7 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         raise ValueError("normalized_dot_gate shapes, mask or epsilon are invalid")
     values = (residual, key_value, query_weight, key_weight)
     if (
-        not residual.is_cuda
+        residual.device.type not in ("cuda", "npu")
         or any(t.dtype != _torch.bfloat16 for t in values)
         or any(
             not t.is_contiguous() or t.device != residual.device
@@ -1312,7 +1312,7 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         )
     ):
         raise ValueError(
-            "normalized_dot_gate requires contiguous colocated GPU BF16 operands"
+            "normalized_dot_gate requires contiguous colocated BF16 accelerator operands"
         )
     kernel = select_kernel(
         "residual",

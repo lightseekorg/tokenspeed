@@ -61,3 +61,10 @@ only for eligible boundaries. Each uses about 4.5 MiB at hidden width 2,048 and
 rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
 The fused reduction changes BF16 rounding and
 can change greedy tokens. Exact-numerics execution retains the standard mixer.
+
+## Engram gate
+
+`normalized_dot_gate` uses a shared Triton kernel on NVIDIA, AMD and Ascend.
+Each program computes one normalized query–key dot product in FP32, applies
+the signed square root and sigmoid, and adds the gated value to its BF16
+residual stream. A false token mask sets the gate to zero.

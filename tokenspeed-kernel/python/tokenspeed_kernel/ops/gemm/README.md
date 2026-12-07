@@ -403,7 +403,20 @@ BF16-rounded result with packed scales in that same layout, which
 `fp8_projection` (a dense E4M3 GEMM, `prepare_fp8_projection` for its weight
 scales) reads directly, so no quantization kernel runs between the two.
 
-DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
+On Ascend 950, DeepGEMM-Ascend reads the grouped and dense weight scales as
+int16 views of the canonical UE8M0 bytes. After inverse RoPE, CANN quantizes
+32-channel activation blocks. The grouped FP8 einsum writes E4M3 output and
+int16 scales directly to the dense FP8 GEMM. The dense projection returns
+BF16. The two projections share the scale layout through
+`prepare_fp8_projection(..., upstream_scales=...)`. This path exercises the
+one-token and maximum-token shapes at warmup. Standalone V4.1 dense
+projections use the same registered operation. A BF16 input is quantized
+in 32-channel groups, while a prequantized input passes its existing scale
+bytes. Main and index Q can share one GEMM when both consume the same
+normalized query rows. The combined operand stores the two canonical
+checkpoint weights and scales in adjacent rows.
+
+On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
 
