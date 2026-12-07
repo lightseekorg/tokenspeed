@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.error import URLError
@@ -24,17 +25,28 @@ from urllib.request import urlopen
 
 from process_group_manager import ProcessGroupManager, make_manager
 
+# runtime_suite.py imports the CI helpers through the ci_system package under
+# test/, as test/runtime/run_ci_suite.py does.
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from ci_system.runtime_suite import (
+    collect_runtime_tests,
+    parse_changed_paths,
+    plan_suite,
+    suite_invocation,
+    tests_reached,
+)
+
 try:
     import yaml
 except ImportError as exc:  # pragma: no cover
     raise SystemExit("PyYAML is required to run test/ci_system/pipeline.py") from exc
 
 
-SUPPORTED_TYPES = {"ut", "server_smoke", "eval", "perf"}
+SUPPORTED_TYPES = {"ut", "eval", "perf"}
 # Task types that start a server. They serve with the JIT compile check armed
 # as an error: a compile-time kernel parameter that keeps taking new values
 # after startup (a per-batch constexpr) fails the run instead of stalling it.
-SERVING_TASK_TYPES = {"server_smoke", "eval", "perf"}
+SERVING_TASK_TYPES = {"eval", "perf"}
 JIT_COMPILE_CHECK_ENV = "TOKENSPEED_JIT_COMPILE_CHECK"
 DATA_PLANE_SYNC_DEBUG_ENV = "TOKENSPEED_DATA_PLANE_SYNC_DEBUG"
 SUPPORTED_TRIGGERS = {
@@ -50,7 +62,7 @@ SUPPORTED_TRIGGERS = {
 SCAN_TRIGGER_TASK_TRIGGERS = {"post-submit": {"per-commit", "post-submit"}}
 WORKFLOW_STAGE_TYPES = {
     "import-check": {"ut"},
-    "unit-test": {"ut", "server_smoke"},
+    "unit-test": {"ut"},
     "kernel-benchmark": {"perf"},
     "model-test": {"eval", "perf"},
 }
@@ -139,7 +151,7 @@ def is_amd_runner(runner: str) -> bool:
 
 
 def is_npu_runner(runner: str) -> bool:
-    return runner == "tokenspeed-npu-arm64"
+    return runner.startswith("tokenspeed-npu-arm64-")
 
 
 def is_cpu_only_runner(runner: str) -> bool:
@@ -865,7 +877,7 @@ def setup_runner(
     if setup_mode != "ci":
         raise ValueError(f"unsupported setup mode: {setup_mode!r}")
     if is_npu_runner(runner):
-        # The existing NPU entry owns its deployed environment and host lock.
+        # The NPU runner image provides its dependencies and device allocation.
         return local_env, pgm
 
     if is_gb200_runner(runner):
@@ -1853,12 +1865,6 @@ def get_stage_commands(task: Dict[str, Any]) -> List[tuple[str, Any]]:
         stages.append(("ut", commands))
         return stages
 
-    if task_type == "server_smoke":
-        smoke = task.get("smoke", {})
-        if smoke.get("command"):
-            stages.append(("smoke", [smoke["command"]]))
-        return stages
-
     if task_type in {"eval", "perf"}:
         server = task.get("server", {})
         if server.get("command"):
@@ -1946,8 +1952,10 @@ def execute_task(
         )
     declared_runner = runner
     runner = apply_slurm_runner_override(declared_runner, runner_override, setup_mode)
-    if is_npu_runner(runner) and (task["type"] != "ut" or setup_mode != "ci"):
-        raise ValueError("NPU operator tasks require type=ut and --setup-mode=ci")
+    if is_npu_runner(runner) and (
+        task["type"] not in {"ut", "eval"} or setup_mode != "ci"
+    ):
+        raise ValueError("NPU tasks require type=ut or eval and --setup-mode=ci")
     targets = summarize_task_targets(task, repo_root)
 
     env = merge_env(task.get("env", {}))
@@ -2525,6 +2533,60 @@ def attach_changed_paths(
             entry["changed_paths"] = paths
 
 
+def drop_tasks_without_tests(
+    include: List[Dict[str, Any]], repo_root: Path
+) -> List[Dict[str, Any]]:
+    """Drop the entries whose runtime suites would run no test file.
+
+    An entry qualifies when it carries the changed paths (``changed_paths``)
+    and every unit-test command of its task is a ``run_ci_suite.py``
+    invocation. ``plan_suite`` names the files each invocation runs on the
+    entry's runner with those paths, as the task would; the entry goes when it
+    names none. Any other command keeps the entry, since the scan cannot tell
+    what it runs.
+    """
+    invocations: Dict[str, List[Optional[argparse.Namespace]]] = {}
+    registered = None
+    reached_by_paths: Dict[str, Optional[set[str]]] = {}
+    kept: List[Dict[str, Any]] = []
+    for entry in include:
+        if "changed_paths" not in entry:
+            kept.append(entry)
+            continue
+        config = entry["config"]
+        if config not in invocations:
+            task = normalize_task(repo_root / config, repo_root)
+            commands = task.get("ut", {}).get("commands", [])
+            invocations[config] = [suite_invocation(command) for command in commands]
+        suites = invocations[config]
+        if not suites or any(args is None for args in suites):
+            kept.append(entry)
+            continue
+        if registered is None:
+            # run_ci_suite.py itself warns about the files without a registration.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                registered = collect_runtime_tests(repo_root)
+        paths = entry["changed_paths"]
+        if paths not in reached_by_paths:
+            reached_by_paths[paths] = tests_reached(
+                registered, parse_changed_paths(paths), repo_root
+            )
+        reached = reached_by_paths[paths]
+        if any(
+            plan_suite(registered, args, entry["runner"], reached, repo_root).tests
+            for args in suites
+        ):
+            kept.append(entry)
+        else:
+            print(
+                f"Dropping {entry['name']} ({entry['runner']}): "
+                "its suites run no test file for these changes",
+                file=sys.stderr,
+            )
+    return kept
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(argv)
     if args.command == "scan":
@@ -2568,6 +2630,9 @@ def main(argv: Iterable[str] | None = None) -> int:
                     matrix["include"], changed, repo_root, root
                 )
                 attach_changed_paths(matrix["include"], changed, repo_root)
+                matrix["include"] = drop_tasks_without_tests(
+                    matrix["include"], repo_root
+                )
         print(json.dumps(matrix, separators=(",", ":")))
         return 0
 

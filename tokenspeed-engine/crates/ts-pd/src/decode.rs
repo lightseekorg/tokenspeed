@@ -32,6 +32,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex, MutexGuard,
@@ -52,6 +53,7 @@ use crate::{
         contract::Contract,
         manifest::{build_manifest, validate_manifest},
         registration::{plan_route, PrefillRoute},
+        LayoutError,
     },
     sleep_or_stop,
     status::{RoomTable, TransferPoll},
@@ -97,6 +99,9 @@ pub struct DecodeConfig {
     /// retirement; a failed receive still unretired after another such wait
     /// revokes the transfer engine (`Shared::revoke`).
     pub waiting_timeout: Duration,
+    /// Optional deadline after a failed receive starts draining. Expiry
+    /// fails the engine; it never authorizes reuse of unfenced destination pages.
+    pub retirement_timeout: Option<Duration>,
     /// How often the Prefill nodes' health is checked.
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
@@ -127,6 +132,7 @@ struct Landed {
     bootstrap_token: Option<i32>,
     spec_candidate_ids: Option<Vec<i32>>,
     bootstrap_logprob: Option<f64>,
+    bootstrap_topk_row: Option<Vec<u8>>,
 }
 
 /// What a route's registered targets are kept by: the bootstrap address,
@@ -279,6 +285,9 @@ impl State {
                 }
                 if let Some(logprob) = message.bootstrap_logprob {
                     pending.bootstrap_logprob.get_or_insert(logprob);
+                }
+                if let Some(row) = message.bootstrap_topk_row {
+                    pending.bootstrap_topk_row.get_or_insert(row);
                 }
                 if arrived.len() < expected.len() {
                     return;
@@ -667,7 +676,7 @@ impl Shared {
     }
 
     /// Revalidate before attaching a new room: a healthy address may be a new P.
-    fn route(&self, addr: &str) -> Result<Arc<PrefillRoute>, String> {
+    fn route(&self, addr: &str, expected: Option<&str>) -> Result<Arc<PrefillRoute>, String> {
         let info = http::get_text(
             &format!("http://{addr}/route?engine_rank=-1&target_dp_group=-1"),
             LOOKUP_TIMEOUT,
@@ -679,6 +688,9 @@ impl Shared {
         let description: serde_json::Value = serde_json::from_str(&info)
             .map_err(|error| format!("invalid prefill route: {error}"))?;
         let version = description["route_version"].as_str().map(str::to_owned);
+        if expected.is_some() && expected != version.as_deref() {
+            return Err("P route changed after embedding admission".into());
+        }
         {
             let state = self.state();
             if let Some((known_version, route)) = state.routes.get(addr) {
@@ -706,7 +718,7 @@ impl Shared {
     /// look up the route, register with its ranks the first time the route
     /// is used (recording the route once every rank acknowledged), and mark
     /// the room bootstrapped.
-    fn connect(&self, room: u64, addr: &str) -> Result<(), String> {
+    fn connect(&self, room: u64, addr: &str, expected: Option<&str>) -> Result<(), String> {
         let started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
         let cache_id = {
             let state = self
@@ -718,7 +730,7 @@ impl Shared {
             }
             state.cache_id.clone()
         };
-        let route = self.route(addr)?;
+        let route = self.route(addr, expected)?;
         if let Some(started) = started {
             tracing::debug!(
                 room,
@@ -734,6 +746,10 @@ impl Shared {
             Some(targets) => targets,
             None => {
                 let mut targets = Vec::with_capacity(route.target_tp_ranks.len());
+                // Bind each lookup to the same generation even if a P rank restarts
+                // between the parallel-info read and the final target lookup.
+                let version_query =
+                    expected.map_or(String::new(), |v| format!("&route_version={v}"));
                 for &rank in &route.target_tp_ranks {
                     // A retired worker only finishes the HTTP call already
                     // in progress; do not start another lookup for an ended room.
@@ -749,7 +765,7 @@ impl Shared {
                     };
                     let body = http::get_text(
                         &format!(
-                            "http://{addr}/route?engine_rank={rank}&target_dp_group={dp_group}"
+                            "http://{addr}/route?engine_rank={rank}&target_dp_group={dp_group}{version_query}"
                         ),
                         LOOKUP_TIMEOUT,
                     )
@@ -784,14 +800,16 @@ impl Shared {
             // The transfer engine is being or was replaced: connect again,
             // registering the new cache.
             drop(state);
-            return self.connect(room, addr);
+            return self.connect(room, addr, expected);
         }
         if !state.connections.contains_key(&key) {
             state = match self.register(state, room, &targets)? {
                 Some(state) => state,
                 // The transfer engine is being or was replaced: a room still
                 // waiting connects again, registering the new cache.
-                None if self.state().awaiting_connection(room) => return self.connect(room, addr),
+                None if self.state().awaiting_connection(room) => {
+                    return self.connect(room, addr, expected)
+                }
                 None => return Ok(()),
             };
             state.connections.insert(key, targets.clone());
@@ -1134,21 +1152,99 @@ impl DecodeOutbox {
         self.staged.is_pending()
     }
 
+    /// Take the staged remote prefill out of the plan for deferred handover.
+    ///
+    /// Returning the guard marks the staged batch as handed over on the plan
+    /// immediately while letting the caller wait for device fences off the
+    /// forward thread before sending manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemotePrefillHandoverError::Staging`] if taking the staged
+    /// batch from the plan fails (for example when no remote prefill is
+    /// currently staged), or [`RemotePrefillHandoverError::MixedBatch`] if the
+    /// staged batch mixes extend and non-extend rows (`num_extends !=
+    /// request_ids.len()`). In the mixed-batch case, every tracked room in the
+    /// batch is failed before returning the error.
+    pub fn take_staged_remote_prefill(
+        &self,
+    ) -> Result<PendingRemotePrefill, RemotePrefillHandoverError> {
+        let rows = self
+            .staged
+            .take()
+            .map_err(RemotePrefillHandoverError::Staging)?;
+        if rows.num_extends != rows.request_ids.len() {
+            let error = RemotePrefillHandoverError::MixedBatch;
+            let reason = error.to_string();
+            fail_rooms(&self.shared, &rows.request_ids, &reason);
+            return Err(error);
+        }
+        Ok(PendingRemotePrefill {
+            shared: Arc::clone(&self.shared),
+            rows: Some(rows),
+        })
+    }
+
     /// The staged remote prefill's pages are sanitized: send each admitted
     /// prompt's manifest to its Prefill ranks (`HostDecodePeer.execute`).
     /// Every row is planned before any goes out.
     pub fn hand_over_remote_prefill(&self) -> Result<(), String> {
-        let rows = self.staged.take()?;
-        if rows.num_extends != rows.request_ids.len() {
-            return Err("CachePD Decode admission does not support mixed batches".to_owned());
-        }
+        self.take_staged_remote_prefill()
+            .and_then(PendingRemotePrefill::hand_over)
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    fn receive(&self, rid: &str, room: u64, request_pool_index: i32, manifest: &[u8]) {
+        receive_manifest(&self.shared, rid, room, request_pool_index, manifest);
+    }
+}
+
+/// Errors returned when taking or handing over a staged Decode remote prefill.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemotePrefillHandoverError {
+    /// Taking the staged batch from the plan failed (for example, when no
+    /// remote prefill is currently staged).
+    #[error("{0}")]
+    Staging(String),
+    /// The staged batch mixes extend and non-extend rows.
+    #[error("CachePD Decode admission does not support mixed batches")]
+    MixedBatch,
+    /// Building, validating, or serializing a row's destination manifest failed.
+    #[error(transparent)]
+    Manifest(#[from] LayoutError),
+}
+
+/// A staged remote prefill taken from [`DecodeOutbox`] awaiting device fences.
+///
+/// Dropping this handle without calling [`PendingRemotePrefill::hand_over`]
+/// fails every tracked room in the batch so requests never wait forever on an
+/// abandoned transfer.
+pub struct PendingRemotePrefill {
+    shared: Arc<Shared>,
+    rows: Option<BatchRows>,
+}
+
+impl PendingRemotePrefill {
+    /// Plan every row's manifest and send them to their Prefill ranks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemotePrefillHandoverError::Manifest`] if building,
+    /// validating, or serializing any row's destination manifest fails. On
+    /// error, no manifests are sent and every tracked room in the batch is
+    /// failed before returning the error.
+    pub fn hand_over(mut self) -> Result<(), RemotePrefillHandoverError> {
+        let Some(rows) = self.rows.as_ref() else {
+            return Ok(());
+        };
         let layout = &self.shared.layout;
         let mut pending = Vec::new();
         for (index, rid) in rows.request_ids.iter().enumerate() {
             let Some(room) = self.shared.state().rooms_by_rid.get(rid).copied() else {
                 continue;
             };
-            let manifest = build_manifest(
+            let manifest = match build_manifest(
                 &rows.tables,
                 layout,
                 index,
@@ -1159,8 +1255,17 @@ impl DecodeOutbox {
             .and_then(|manifest| {
                 validate_manifest(&manifest, layout, "destination")?;
                 manifest.to_wire()
-            })
-            .map_err(|error| error.0)?;
+            }) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let error = RemotePrefillHandoverError::from(error);
+                    let reason = error.to_string();
+                    if let Some(rows) = self.rows.take() {
+                        fail_rooms(&self.shared, &rows.request_ids, &reason);
+                    }
+                    return Err(error);
+                }
+            };
             tracing::debug!(
                 rid,
                 room,
@@ -1169,66 +1274,123 @@ impl DecodeOutbox {
                 request_pool_index = rows.request_pool_indices[index],
                 "decode landing manifest prepared"
             );
-            pending.push((rid, room, rows.request_pool_indices[index], manifest));
+            pending.push((index, room, manifest));
         }
-        for (rid, room, request_pool_index, manifest) in pending {
-            self.receive(rid, room, request_pool_index, &manifest);
+        for (index, room, manifest) in pending {
+            receive_manifest(
+                &self.shared,
+                &rows.request_ids[index],
+                room,
+                rows.request_pool_indices[index],
+                &manifest,
+            );
         }
+        self.rows = None;
         Ok(())
     }
 
-    /// A request's pages are admitted: send its manifest to its Prefill
-    /// ranks; its KV lands at `request_pool_index`.
-    fn receive(&self, rid: &str, room: u64, request_pool_index: i32, manifest: &[u8]) {
-        let mut state = self.shared.state();
-        if !state.tracked.contains(&room)
-            || state.cancellations.contains_key(&room)
-            || state.rooms.get(room) == Some(TransferPoll::Failed)
-        {
-            // The loop ended the request (its transfer failed) after it
-            // planned this admission: its pages go back, so no Prefill
-            // rank may write them.
-            tracing::debug!(rid, room, "not pre-allocating an ended request");
-            return;
+    /// Fail every tracked room in the pending batch (for fence-wait failures).
+    pub fn fail(mut self, reason: &str) {
+        if let Some(rows) = self.rows.take() {
+            fail_rooms(&self.shared, &rows.request_ids, reason);
         }
-        state.admissions.insert(room, request_pool_index);
-        state.waiting_since.insert(room, Instant::now());
-        state.rooms.update(room, TransferPoll::WaitingForInput);
-        let targets = state.targets.get(&room).cloned();
-        let Some(targets) = targets else {
-            tracing::warn!(
-                rid,
-                room,
-                "a request without a route reached its remote prefill"
+    }
+}
+
+impl fmt::Debug for PendingRemotePrefill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRemotePrefill")
+            .field("pending", &self.rows.is_some())
+            .field(
+                "num_requests",
+                &self.rows.as_ref().map_or(0, |rows| rows.request_ids.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PendingRemotePrefill {
+    fn drop(&mut self) {
+        if let Some(rows) = self.rows.take() {
+            fail_rooms(
+                &self.shared,
+                &rows.request_ids,
+                "remote prefill handover abandoned before device fences completed",
             );
-            return;
-        };
-        for target in targets.iter() {
-            if let Err(error) = self.shared.transport.sockets.send(
-                &target.host,
-                target.port,
-                wire::preallocation_frames(
-                    room,
-                    &state.cache_id,
-                    (!target.is_dummy).then_some(manifest),
-                ),
-            ) {
-                // Some targets may already have their manifest: keep the
-                // admission and let the usual cancellation fence retire it.
-                state.fail(room, error.to_string());
-                return;
-            }
         }
-        drop(state);
-        tracing::debug!(
+    }
+}
+
+fn fail_rooms(shared: &Shared, request_ids: &[String], reason: &str) {
+    // Drop-safe: recover even from a poisoned lock instead of aborting during unwind.
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for rid in request_ids {
+        if let Some(room) = state.rooms_by_rid.get(rid).copied() {
+            state.fail(room, reason);
+        }
+    }
+}
+
+/// A request's pages are admitted: send its manifest to its Prefill
+/// ranks; its KV lands at `request_pool_index`.
+fn receive_manifest(
+    shared: &Shared,
+    rid: &str,
+    room: u64,
+    request_pool_index: i32,
+    manifest: &[u8],
+) {
+    let mut state = shared.state();
+    if !state.tracked.contains(&room)
+        || state.cancellations.contains_key(&room)
+        || state.rooms.get(room) == Some(TransferPoll::Failed)
+    {
+        // The loop ended the request (its transfer failed) after it
+        // planned this admission: its pages go back, so no Prefill
+        // rank may write them.
+        tracing::debug!(rid, room, "not pre-allocating an ended request");
+        return;
+    }
+    state.admissions.insert(room, request_pool_index);
+    state.waiting_since.insert(room, Instant::now());
+    state.rooms.update(room, TransferPoll::WaitingForInput);
+    let targets = state.targets.get(&room).cloned();
+    let Some(targets) = targets else {
+        tracing::warn!(
             rid,
             room,
-            request_pool_index,
-            targets = targets.len(),
-            manifest_bytes = manifest.len(),
-            "event=ts_decode_manifest_queued"
+            "a request without a route reached its remote prefill"
         );
+        return;
+    };
+    for target in targets.iter() {
+        if let Err(error) = shared.transport.sockets.send(
+            &target.host,
+            target.port,
+            wire::preallocation_frames(
+                room,
+                &state.cache_id,
+                (!target.is_dummy).then_some(manifest),
+            ),
+        ) {
+            // Some targets may already have their manifest: keep the
+            // admission and let the usual cancellation fence retire it.
+            state.fail(room, error.to_string());
+            return;
+        }
     }
+    drop(state);
+    tracing::debug!(
+        rid,
+        room,
+        request_pool_index,
+        targets = targets.len(),
+        manifest_bytes = manifest.len(),
+        "event=ts_decode_manifest_queued"
+    );
 }
 
 /// One request's transfer as the scheduling loop tracks it.
@@ -1247,10 +1409,11 @@ struct Receiver {
 /// A Decode rank's PD transfer peer.
 pub struct DecodePeer {
     shared: Arc<Shared>,
-    connect: HashMap<String, mpsc::Sender<u64>>,
+    connect: HashMap<String, mpsc::Sender<(u64, Option<String>)>>,
     stop: Arc<AtomicBool>,
     _heartbeat_stop: mpsc::Sender<()>,
     waiting_timeout: Duration,
+    retirement_timeout: Option<Duration>,
     /// Tracked requests, in registration order (every replica member
     /// registers the same requests in the same order).
     order: Vec<String>,
@@ -1352,6 +1515,7 @@ impl DecodePeer {
                 stop,
                 _heartbeat_stop: heartbeat_stop,
                 waiting_timeout: config.waiting_timeout,
+                retirement_timeout: config.retirement_timeout,
                 order: Vec::new(),
                 receivers: HashMap::new(),
                 active_rooms: HashMap::new(),
@@ -1429,7 +1593,7 @@ impl Drop for DecodePeer {
 }
 
 /// `host:port`, with an IPv6 host in brackets (`join_host_port`).
-fn join_host_port(host: &str, port: u16) -> String {
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -1439,6 +1603,15 @@ fn join_host_port(host: &str, port: u16) -> String {
 
 impl TransferPeer for DecodePeer {
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
+        self.register_at_route(rid, bootstrap, None)
+    }
+
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
         let room = bootstrap.room;
         if self.receivers.contains_key(rid) {
             return Err(PdError::Peer(format!(
@@ -1473,14 +1646,14 @@ impl TransferPeer for DecodePeer {
         self.order.push(rid.to_owned());
         self.active_rooms.insert(room, rid.to_owned());
         if !self.connect.contains_key(&addr) {
-            let (sender, rooms) = mpsc::channel();
+            let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
             let shared = self.shared.clone();
             let endpoint = addr.clone();
             thread::Builder::new()
                 .name("ts-pd-connect".to_owned())
                 .spawn(move || {
-                    while let Ok(room) = rooms.recv() {
-                        if let Err(reason) = shared.connect(room, &endpoint) {
+                    while let Ok((room, version)) = rooms.recv() {
+                        if let Err(reason) = shared.connect(room, &endpoint, version.as_deref()) {
                             shared.state().fail(room, reason);
                         }
                     }
@@ -1489,7 +1662,7 @@ impl TransferPeer for DecodePeer {
             self.connect.insert(addr.clone(), sender);
         }
         self.connect[&addr]
-            .send(room)
+            .send((room, version))
             .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
     }
 
@@ -1597,15 +1770,37 @@ impl TransferPeer for DecodePeer {
                 receiver.concluded = Some(TransferPoll::Failed);
                 self.shared.cancel(receiver.room);
             }
-            retired.push(i64::from(
-                !failed || self.shared.state().cancellation_retired(receiver.room),
-            ));
+            let safe = !failed || self.shared.state().cancellation_retired(receiver.room);
+            // Use the existing replica agreement: one rank timing out must
+            // stop every rank before any scheduler recycles these pages.
+            let expired = !safe
+                && self.retirement_timeout.is_some_and(|timeout| {
+                    receiver
+                        .draining
+                        .as_ref()
+                        .is_some_and(|drain| now - drain.since >= timeout)
+                });
+            retired.push(if expired { -1 } else { i64::from(safe) });
         }
         let retired = if replica.size() > 1 && has_failure {
             mesh.all_reduce(replica, &retired, Reduce::Min)?
         } else {
             retired
         };
+
+        if let Some(index) = retired.iter().position(|&status| status < 0) {
+            let rid = &self.order[index];
+            tracing::error!(
+                rid,
+                room = self.receivers[rid].room,
+                rank = self.shared.engine_rank,
+                "event=ts_decode_retirement_timeout destination pages remain pinned; stopping engine"
+            );
+            return Err(PdError::Peer(format!(
+                "Decode cancellation retirement timed out for request {rid}; \
+                 destination pages remain pinned; the engine must be restarted"
+            )));
+        }
 
         let mut events = Vec::new();
         let mut ended = Vec::new();
@@ -1679,6 +1874,7 @@ impl TransferPeer for DecodePeer {
                     bootstrap_token,
                     cached_tokens,
                     bootstrap_logprob: landed.bootstrap_logprob,
+                    bootstrap_topk_row: landed.bootstrap_topk_row,
                     spec_candidate_ids: landed.spec_candidate_ids,
                     request_pool_index,
                     kv_ready_at,
@@ -1701,15 +1897,21 @@ impl TransferPeer for DecodePeer {
             now,
         );
         if !stalled.is_empty() {
-            tracing::warn!(
-                ?stalled,
-                "PD destination pages are waiting for cancellation acknowledgments"
-            );
+            self.shared
+                .transport
+                .report_retirement_stall("pd_receive", &stalled);
         }
         Ok(events)
     }
 
-    fn record_usage(&mut self, _rid: &str, _cached_tokens: i64, _bootstrap_logprob: Option<f64>) {}
+    fn record_usage(
+        &mut self,
+        _rid: &str,
+        _cached_tokens: i64,
+        _bootstrap_logprob: Option<f64>,
+        _bootstrap_topk_row: Option<&[u8]>,
+    ) {
+    }
 
     fn has_in_flight(&self) -> bool {
         !self.order.is_empty()
@@ -1743,6 +1945,7 @@ mod tests {
             spec_candidate_ids: None,
             cached_tokens: 0,
             bootstrap_logprob: None,
+            bootstrap_topk_row: None,
         }
     }
 

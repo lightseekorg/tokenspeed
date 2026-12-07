@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import tokenspeed_kernel.ops.moe._triton.routed_norm  # noqa: F401
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_add_shared
 from tokenspeed_kernel.ops.moe import _bf16_routes_moe_apply, _bf16_routes_moe_warmup
 from tokenspeed_kernel.ops.moe._triton.bf16 import (
     _check_route_tensors as _check_bf16_route_tensors,
@@ -525,6 +527,32 @@ def triton_decode_sigmoid_bias_topk_mapped(
 
 
 # ===-----------------------------------------------------------------------===#
+# Deferred finalize: slot-sum of route rows (portable)
+# ===-----------------------------------------------------------------------===#
+
+
+@register_kernel(
+    "moe",
+    "finalize_add_shared",
+    name="triton_moe_finalize_add_shared",
+    solution="triton",
+    signatures=format_signatures("routes", "dense", {torch.bfloat16}),
+    priority=Priority.PORTABLE,
+)
+def triton_moe_finalize_add_shared(
+    route_outputs: torch.Tensor,
+    row_map: torch.Tensor | None,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Triton kernel of :func:`tokenspeed_kernel.ops.moe.moe_finalize_add_shared`."""
+    return moe_finalize_add_shared(
+        route_outputs, row_map, route_weights, shared_outputs, hidden_size
+    )
+
+
+# ===-----------------------------------------------------------------------===#
 # BF16/FP16 experts (NVIDIA, AMD)
 # ===-----------------------------------------------------------------------===#
 
@@ -652,6 +680,7 @@ def triton_bf16_precomputed_moe_apply(
         "supports_deferred_out": frozenset({True}),
         "supports_ep": frozenset({False, True}),
         "supports_all_to_all_ep": frozenset({False}),
+        "supports_mixed_tp_ep": frozenset({True}),
         "internal_activation_dtype": frozenset({"input"}),
         "supports_bias": frozenset({False}),
     },
@@ -1061,3 +1090,19 @@ register_kernel(
     ),
     priority=Priority.PERFORMANT,
 )(triton_sigmoid_bias_topk_routing)
+
+
+register_kernel(
+    "moe",
+    "mxfp8_quantize_routing",
+    name="triton_mxfp8_quantize_routing",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    signatures=format_signatures("x", "dense", {torch.float16, torch.bfloat16}),
+    priority=Priority.PERFORMANT,
+)(
+    ImportRef(
+        "tokenspeed_kernel.ops.moe._triton.mxfp8_routing",
+        "triton_mxfp8_quantize_routing",
+    )
+)

@@ -205,15 +205,14 @@ def dflash(saver):
     # Only the model/head/process-group environment is absent. Exercise the
     # real lazy allocator, including dtype/capacity replacement and retained views.
     drafter = DFlash.__new__(DFlash)
-    drafter.input_buffers = SimpleNamespace(max_bs=2)
     drafter.logits_processor = SimpleNamespace(tp_size=2)
     drafter.spec_num_tokens = 4
-    drafter.token_to_kv_pool = EmptyPool(Arena(saver))
+    drafter.draft_model_runner = SimpleNamespace(memory_saver_adapter=saver)
     drafter._greedy_gathered_max = drafter._greedy_gathered_ids = None
     drafter._greedy_gather_cap = 0
     retained, captures = [], []
     for bs, dtype in ((2, torch.int32), (4, torch.int64)):
-        drafter.input_buffers.max_bs = bs
+        drafter._head_max_bs = bs
         maximum, ids = drafter._ensure_greedy_gather_buffers(
             torch.float32, dtype, torch.device("cuda")
         )
@@ -322,16 +321,21 @@ def narrowing(saver):
     def run(cycle):
         graph._input_embeds_buf.fill_(cycle + 1)
         results = []
-        for bucket, encoder in graph._encoders.items():
-            ctx = contexts[bucket]
-            with active_forward(ctx):
-                encoder.capture.replay()
-                state = inner.narrowing_forward(encoder.state, ctx)
-                decoder = graph._decoders[graph._decoder_bucket(state.rows)]
-                state.land_into(decoder.statics)
-                decoder.capture.replay(valid_rows=state.rows)
-            output = decoder.output.hidden_states[: state.rows].cpu()
-            expected = 4 * (cycle + 1) + torch.arange(1, state.rows + 1)[:, None] + 4
+        for bucket, ctx in contexts.items():
+            buckets = graph.select_buckets(ctx)
+            assert buckets is not None
+            encoder_bucket, decoder_bucket = buckets
+            assert encoder_bucket == bucket and decoder_bucket is not None
+            output, _ = graph._replay_narrowed(
+                encoder_bucket,
+                ctx,
+                ctx.input_num_tokens,
+                noted_waits_done=False,
+                decoder_bucket=decoder_bucket,
+            )
+            output = output.cpu()
+            rows = inner.decoder_rows(ctx)
+            expected = 4 * (cycle + 1) + torch.arange(1, rows + 1)[:, None] + 4
             assert torch.equal(output, expected.expand_as(output))
             results.append(output)
         return results
@@ -360,6 +364,10 @@ def capacity(saver):
             self._state_group_ids = ("state",)
             self.states = torch.zeros(4, 2, device="cuda")
             self._prefill_metadata = {}
+            self._prefill_uses_state_pages = False
+            self._prefill_takes_plan = True
+            self._prefill_plan_heads = 1
+            self._prefill_plan_rows = {0: 0}
             self.init_prefill_graph_state(8, 2)
 
         def _admits_capacity_prefill(self):
@@ -419,7 +427,10 @@ def capacity(saver):
 
         def forward(self, input_ids, positions, ctx, *, input_embeds):
             metadata = ctx.attn_backend.forward_metadata
-            return input_embeds + metadata.query_start_loc[-1], None
+            result = input_embeds + metadata.query_start_loc[-1]
+            if metadata.prefill_scan_plan is not None:
+                result = result + metadata.prefill_scan_plan.cu_chunks[-1]
+            return result, None
 
     with saver.named_region("runtime_states"):
         backend, inner = Backend(), Inner()
@@ -427,6 +438,7 @@ def capacity(saver):
     graph.capture(entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
     retained = list(backend._prefill_metadata.values())
     assert len(retained) == 2
+    assert all(metadata.prefill_scan_plan is not None for metadata in retained)
     contexts = {
         bucket: graph.make_dummy_batch(bucket, 1) for bucket, _ in graph._captures
     }
@@ -460,7 +472,10 @@ def capacity(saver):
                 capture.replay(valid_rows=bucket)
             result = output.hidden_states.cpu()
             torch.testing.assert_close(
-                result, torch.full_like(result, cycle + 1 + bucket), rtol=0, atol=0
+                result,
+                torch.full_like(result, cycle + 1 + bucket + (bucket + 15) // 16),
+                rtol=0,
+                atol=0,
             )
             results.append(result)
         return results

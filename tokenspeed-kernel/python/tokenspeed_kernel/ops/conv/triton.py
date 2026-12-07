@@ -56,7 +56,11 @@ from tokenspeed_kernel.ops.conv._triton.sconv import (
     select_prefill_config,
 )
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -71,6 +75,7 @@ __all__ = [
     "select_prefill_config",
     "triton_causal_conv1d_prefill",
     "triton_causal_conv1d_prefill_qkv",
+    "triton_causal_conv1d_prefill_qkv_rows",
     "triton_causal_conv1d_update",
 ]
 
@@ -80,6 +85,8 @@ _UPDATE_BLOCK_CHANNELS = 128
 # Channels per program of the varlen prefill.
 _PREFILL_BLOCK_CHANNELS = 256
 PREFILL_QKV_CHANNEL_MULTIPLE = _PREFILL_BLOCK_CHANNELS
+# Channels per program of the gfx950 q/k/v prefill: two per lane of one wave.
+_ROWS_BLOCK_CHANNELS = 128
 
 
 @functools.cache
@@ -320,6 +327,7 @@ def _launch_causal_conv1d_prefill(
     solution="triton",
     signatures=format_signatures("x", "dense", _CONV_DTYPES),
     priority=Priority.PORTABLE,
+    traits={"l2norm_head_dim": frozenset({None})},
 )
 def triton_causal_conv1d_prefill_qkv(
     x: torch.Tensor,
@@ -334,6 +342,7 @@ def triton_causal_conv1d_prefill_qkv(
     *,
     prefill_metadata: CausalConv1dPrefillMetadata,
     key_dim: int,
+    l2norm_head_dim: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``triton_causal_conv1d_prefill`` written straight to contiguous q, k, v rows.
 
@@ -341,8 +350,15 @@ def triton_causal_conv1d_prefill_qkv(
     last) leave as ``[cu_seqlen, key_dim]``, ``[cu_seqlen, key_dim]`` and
     ``[cu_seqlen, dim - 2 * key_dim]`` tensors with the values the packed
     output followed by a q/k/v split would hold. ``key_dim`` and the value
-    width must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``.
+    width must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``. Its trait
+    admits only ``l2norm_head_dim=None``: q and k leave unnormalized, and a
+    head width passed through a kernel override raises.
     """
+    if l2norm_head_dim is not None:
+        raise ValueError(
+            "the Triton q/k/v convolution has no q/k L2 norm "
+            f"(l2norm_head_dim={l2norm_head_dim})"
+        )
     dim, cu_seqlen = x.shape
     value_dim = dim - 2 * key_dim
     if (
@@ -372,6 +388,119 @@ def triton_causal_conv1d_prefill_qkv(
         prefill_metadata,
         q,
         split_out=(k, v, key_dim),
+    )
+    return q, k, v
+
+
+@register_kernel(
+    "conv",
+    "causal_conv1d_prefill_qkv",
+    name="triton_causal_conv1d_prefill_qkv_rows",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={
+        "width": frozenset({4}),
+        "state_layout": frozenset({"channel_major"}),
+        "channel_contiguous": frozenset({True}),
+        "weight_dtype": frozenset({torch.bfloat16}),
+        "bias_dtype": frozenset({None, torch.bfloat16}),
+        "state_dtype": frozenset({torch.bfloat16}),
+        "indexed_state": frozenset({True}),
+        "pad_slot_id": frozenset({-1}),
+        "block_m": frozenset({8}),
+        "l2norm_head_dim": frozenset({None}),
+    },
+    priority=Priority.SPECIALIZED,
+)
+def triton_causal_conv1d_prefill_qkv_rows(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    activation: str | None = "silu",
+    pad_slot_id: int = PAD_SLOT_ID,
+    *,
+    prefill_metadata: CausalConv1dPrefillMetadata,
+    key_dim: int,
+    l2norm_head_dim: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``triton_causal_conv1d_prefill_qkv`` with every row load of a chunk in flight.
+
+    Same values as the portable leaf. Products round through a single fp32 to
+    bf16 conversion, which gfx950 performs in hardware. Like the portable leaf,
+    it admits only ``l2norm_head_dim=None``.
+    """
+    if l2norm_head_dim is not None:
+        raise ValueError(
+            "the Triton q/k/v convolution has no q/k L2 norm "
+            f"(l2norm_head_dim={l2norm_head_dim})"
+        )
+    dim, cu_seqlen = x.shape
+    value_dim = dim - 2 * key_dim
+    if (
+        key_dim <= 0
+        or value_dim <= 0
+        or key_dim % PREFILL_QKV_CHANNEL_MULTIPLE
+        or value_dim % PREFILL_QKV_CHANNEL_MULTIPLE
+    ):
+        raise ValueError(
+            f"q/k/v widths {key_dim}, {key_dim}, {value_dim} must be positive "
+            f"multiples of {PREFILL_QKV_CHANNEL_MULTIPLE}"
+        )
+    batch_indices = prefill_metadata.batch_indices
+    if batch_indices.device != x.device:
+        raise ValueError("convolution metadata must be on the input device")
+    q = x.new_empty((cu_seqlen, key_dim))
+    k = x.new_empty((cu_seqlen, key_dim))
+    v = x.new_empty((cu_seqlen, value_dim))
+    if batch_indices.numel() == 0:
+        return q, k, v
+    if isinstance(activation, bool) and activation:
+        activation = "silu"
+    width = weight.shape[1]
+    from tokenspeed_kernel_amd.ops.gfx950.conv.causal_conv1d_rows import (
+        _causal_conv1d_fwd_rows_kernel,
+    )
+
+    _causal_conv1d_fwd_rows_kernel[
+        (batch_indices.numel(), dim // _ROWS_BLOCK_CHANNELS)
+    ](
+        x,
+        weight,
+        bias,
+        conv_states,
+        cache_indices,
+        has_initial_state,
+        query_start_loc,
+        batch_indices,
+        prefill_metadata.chunk_offsets,
+        q,
+        k,
+        v,
+        x.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        conv_states.stride(0),
+        conv_states.stride(1),
+        conv_states.stride(2),
+        dim=dim,
+        key_dim=key_dim,
+        pad_slot_id=pad_slot_id,
+        HAS_BIAS=bias is not None,
+        KERNEL_WIDTH=width,
+        SILU_ACTIVATION=activation in ("silu", "swish"),
+        NP2_STATELEN=triton.next_power_of_2(width - 1),
+        BLOCK_M=prefill_metadata.block_m,
+        BLOCK_N=_ROWS_BLOCK_CHANNELS,
+        num_warps=1,
     )
     return q, k, v
 

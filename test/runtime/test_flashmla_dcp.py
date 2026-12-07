@@ -804,6 +804,7 @@ def test_pure_dsa_kvp_shards_index_and_latent_capacity(degree):
         index_n_heads=16,
         index_head_dim=128,
         index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
     )
     config = replace(
         base,
@@ -880,7 +881,6 @@ def test_dsa_decode_partitions_candidates_and_merges_gathered_heads(
     backend.spec_num_tokens = query_width
     # configure_runtime's probe verdicts: both need an FP8 cache.
     backend._dcp_decode_records_core = False
-    backend._kvp_decode_solution = None
     backend._dense_backend = SimpleNamespace(
         forward_decode_metadata=SimpleNamespace(
             num_extends=0,
@@ -1223,6 +1223,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         page_size,
         columns,
         index_k_format,
+        logits_dtype,
     ):
         # Decode's metadata plans the table's width.
         assert columns is None
@@ -1273,6 +1274,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         causal_lens,
         placement=placement,
         page_size=page_size,
+        logits_dtype=torch.float32,
     )
     assert len(plans) == 1 and metadata.pages.kernel == "fake"
     assert metadata.local_page_table.dtype == torch.int32
@@ -1339,6 +1341,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
             max_logits_bytes=budget,
             metadata=tile_metadata,
             **kwargs,
+            logits_dtype=torch.float32,
         )
         assert calls == tile_rows
         assert gathers == exchanges
@@ -1356,22 +1359,39 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
             max_logits_bytes=None,
             metadata=metadata,
             **{**kwargs, "placement": CachePlacement(64, 64, (0, 1), 1)},
+            logits_dtype=torch.float32,
         )
 
 
 def test_select_dsa_topk_tiles_stay_within_int32_logits():
     from tokenspeed.runtime.layers.attention.dcp import indexer
 
-    # DeepGEMM pads the 1M table's logits rows to 1048832; 2048 rows would pass 2**31.
-    assert 2047 * 1048832 < 1 << 31 < 2048 * 1048832
-    assert indexer._tile_rows(512, 16386, 64, None) == 512
+    # DeepGEMM aligns these rows to 1049088 elements in either precision.
+    assert 2047 * 1049088 < 1 << 31 < 2048 * 1049088
+    assert indexer._tile_rows(512, 16386, 64, None, logits_dtype=torch.float32) == 512
     for budget in (None, 0):
-        assert indexer._tile_rows(4096, 16386, 64, budget) == 2047
+        assert (
+            indexer._tile_rows(4096, 16386, 64, budget, logits_dtype=torch.float32)
+            == 2047
+        )
     # A budget bounds tiles further, never past the 32-bit limit.
-    assert indexer._tile_rows(4096, 16386, 64, 64 << 20) == 15
-    assert indexer._tile_rows(4096, 16386, 64, 64 << 30) == 2047
-    assert indexer._tile_rows(4096, 128, 64, 512 << 20) == 4096
-    assert indexer._tile_rows(4096, 128, 64, 1) == 1
+    assert (
+        indexer._tile_rows(4096, 16386, 64, 64 << 20, logits_dtype=torch.float32) == 15
+    )
+    assert (
+        indexer._tile_rows(4096, 16386, 64, 64 << 30, logits_dtype=torch.float32)
+        == 2047
+    )
+    assert (
+        indexer._tile_rows(4096, 128, 64, 512 << 20, logits_dtype=torch.float32) == 4096
+    )
+    assert indexer._tile_rows(4096, 128, 64, 1, logits_dtype=torch.float32) == 1
+    assert (
+        indexer._tile_rows(4096, 16386, 64, 64 << 20, logits_dtype=torch.bfloat16) == 31
+    )
+    assert (
+        indexer._tile_rows(4096, 16386, 64, None, logits_dtype=torch.bfloat16) == 2047
+    )
 
 
 def test_select_dsa_topk_exchanges_stay_within_the_budget():
@@ -1421,17 +1441,33 @@ def test_owned_width_tiles_keep_the_table_width_exchange():
     def owned(
         rows, table_columns, columns, max_logits_bytes=budget, *, row_owner=False
     ):
-        full = indexer._tile_rows(rows, table_columns, 64, max_logits_bytes)
+        full = indexer._tile_rows(
+            rows, table_columns, 64, max_logits_bytes, logits_dtype=torch.float32
+        )
         return indexer._owned_tile_rows(
-            rows, columns, full, 64, 8, 2048, max_logits_bytes, row_owner=row_owner
+            rows,
+            columns,
+            full,
+            64,
+            8,
+            2048,
+            max_logits_bytes,
+            row_owner=row_owner,
+            logits_dtype=torch.float32,
         )
 
     # 200K + 16K at KVP 8: 3381 table pages, 432 owned, one exchange holding 2730 rows.
-    assert indexer._tile_rows(16384, 3381, 64, budget) == 620
-    assert indexer._tile_rows(16384, 432, 64, budget) == 4854
+    assert (
+        indexer._tile_rows(16384, 3381, 64, budget, logits_dtype=torch.float32) == 620
+    )
+    assert (
+        indexer._tile_rows(16384, 432, 64, budget, logits_dtype=torch.float32) == 4854
+    )
     assert owned(16384, 3381, 432) == 2730
     # Skewed ownership: owned tiles fit inside one exchange anyway.
-    assert owned(16384, 3381, 2368) == indexer._tile_rows(16384, 2368, 64, budget)
+    assert owned(16384, 3381, 2368) == indexer._tile_rows(
+        16384, 2368, 64, budget, logits_dtype=torch.float32
+    )
     # Cold 16K chunk: the 8192-row table-width tile bounds the owned tile.
     assert owned(16384, 256, 32) == 8192
     # Owned tiles never get narrower than the table-width ones.
@@ -1531,6 +1567,7 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
             max_logits_bytes=budget,
             **kwargs,
             **call,
+            logits_dtype=torch.float32,
         )
 
     expected = select()
@@ -1555,6 +1592,7 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
         placement=placement,
         page_size=page_size,
         columns=2,
+        logits_dtype=torch.float32,
     )
     assert metadata.columns == 2 and plans == [(rows, 2)]
     for actual, want in zip(select(metadata=metadata), expected, strict=True):
@@ -1610,6 +1648,7 @@ def test_dsa_indexer_16_heads_with_padded_quantization_scales():
         initial_tokens=4,
         local_tokens=8,
         max_logits_bytes=4096,
+        logits_dtype=torch.float32,
     )
     assert counts.tolist() == [0, 17, 127]
     assert (indices[0] == -1).all()

@@ -43,9 +43,7 @@ import importlib.metadata as importlib_metadata
 import os
 import threading
 import warnings
-from collections.abc import Callable
 from dataclasses import dataclass
-from importlib import import_module
 
 from tokenspeed.runtime.utils import get_colorful_logger
 
@@ -62,7 +60,6 @@ __all__ = [
     "PLUGIN_API_VERSION",
     "PluginInfo",
     "ensure_loaded",
-    "finish_headless_plugins",
     "list_plugins",
 ]
 
@@ -95,15 +92,7 @@ class PluginInfo:
 
 _loaded_plugins: dict[tuple[str, str, str, str], PluginInfo] = {}
 _loaded = False
-_deferred_longcat: (
-    tuple[importlib_metadata.EntryPoint, list[Callable[[], None]]] | None
-) = None
-# These callbacks have no dependency on LongCat's model or kernel registries.
-_HEADLESS_ENTRY_POINTS = {
-    "longcat": "tokenspeed_longcat:register",
-    "longcat-eval": "tokenspeed_longcat.tracing:register",
-    "pycat": "tokenspeed_metrics_pycat:register",
-}
+
 # Reentrant: a plugin that builds a ModelConfig while registering re-enters
 # ensure_loaded on the same thread and must observe the _loaded flag instead
 # of deadlocking on the loader lock.
@@ -155,74 +144,16 @@ def _activate_plugin(ep: importlib_metadata.EntryPoint) -> bool:
     return True
 
 
-def _prepare_headless_configuration(
-    entries: list[importlib_metadata.EntryPoint],
-) -> None:
-    """Register CLI policies early if all enabled plugins have known dependencies."""
-    global _deferred_longcat
-    names = {ep.name: ep.value for ep in entries}
-    if (
-        len(names) != len(entries)
-        or "longcat" not in names
-        or any(
-            _HEADLESS_ENTRY_POINTS.get(name) != value for name, value in names.items()
-        )
-    ):
-        return
-    kernels = importlib_metadata.entry_points(group="tokenspeed_kernel.plugins")
-    if any(
-        (ep.name, ep.value) != ("longcat", "tokenspeed_longcat.kernels:register")
-        for ep in kernels
-    ):
-        return
-
-    from tokenspeed.runtime.plugins.registry import recording
-
-    entry = next(ep for ep in entries if ep.name == "longcat")
-    try:
-        register_cli_options = getattr(
-            import_module(entry.module), "register_cli_options", None
-        )
-        if register_cli_options is None:
-            return
-        with recording() as record:
-            register_cli_options()
-    except Exception:
-        logger.warning(
-            "LongCat CLI registration failed; loading the full plugin", exc_info=True
-        )
-        return
-    _deferred_longcat = (entry, record.undo)
-
-
-def finish_headless_plugins() -> None:
-    """Complete the supervisor's registration after independently loading ranks."""
-    global _deferred_longcat
-    with _lock:
-        if _deferred_longcat is None:
-            return
-        ep, undo = _deferred_longcat
-        _deferred_longcat = None
-        for unregister in reversed(undo):
-            unregister()
-        _discover_kernel_plugins()
-        if not _activate_plugin(ep):
-            raise RuntimeError(f"Deferred plugin {ep.name!r} failed to load")
-
-
-def ensure_loaded(*, headless_config: bool = False) -> list[PluginInfo]:
+def ensure_loaded() -> list[PluginInfo]:
     """Load kernel and runtime plugins once per process.
 
-    Imports the kernel package (built-in kernels register on import), runs
-    its plugin discovery, then calls each ``tokenspeed.plugins`` entry point
+    Discovers kernel declarations, then calls each ``tokenspeed.plugins`` entry point
     in name order. A plugin whose loading or ``register()`` raises is
     reported with a ``UserWarning``, its partial registrations are undone,
     and startup continues. Each loaded plugin is logged once with what it
-    registered.
-
-    Args:
-        headless_config: Allow CLI preparation to defer a compatible plugin's GPU
-            execution registration until ``finish_headless_plugins``.
+    registered. Registration publishes profiles, policies and implementation
+    references; execution components resolve their implementations at construction
+    or planning. The same lifecycle serves every launcher.
 
     Returns:
         The runtime plugins loaded in this process.
@@ -243,18 +174,12 @@ def ensure_loaded(*, headless_config: bool = False) -> list[PluginInfo]:
             importlib_metadata.entry_points(group=ENTRY_POINT_GROUP),
             key=lambda ep: ep.name,
         )
-        if headless_config:
-            _prepare_headless_configuration(
-                [ep for ep in entry_points if ep.name not in disabled]
-            )
-        if _deferred_longcat is None:
-            _discover_kernel_plugins()
+        _discover_kernel_plugins()
         for ep in entry_points:
             if ep.name in disabled:
                 logger.info(f"Skipping disabled plugin {ep.name!r}")
                 continue
-            if _deferred_longcat is None or ep is not _deferred_longcat[0]:
-                _activate_plugin(ep)
+            _activate_plugin(ep)
     return list_plugins()
 
 

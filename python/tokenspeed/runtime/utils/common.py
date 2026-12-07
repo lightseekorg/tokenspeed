@@ -263,13 +263,26 @@ def prepare_model_and_tokenizer(model_path: str, tokenizer_path: str):
     from tokenspeed.runtime.utils.env import envs
 
     if envs.TOKENSPEED_USE_MODELSCOPE.get():
-        if not os.path.exists(model_path):
-            from modelscope import snapshot_download
+        from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
+        from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
-            from tokenspeed.runtime.model_loader.weight_utils import get_lock
+        # An object-store model is streamed by the loader, never fetched from
+        # ModelScope, but it is still remote: a separate ModelScope tokenizer
+        # id must be downloaded here rather than left to the Hugging Face hub.
+        model_is_remote = is_object_store_uri(model_path)
+        if not model_is_remote and not os.path.exists(model_path):
+            from modelscope import snapshot_download
 
             with get_lock(model_path):
                 model_path = snapshot_download(model_path)
+            model_is_remote = True
+        if (
+            model_is_remote
+            and not is_object_store_uri(tokenizer_path)
+            and not os.path.exists(tokenizer_path)
+        ):
+            from modelscope import snapshot_download
+
             with get_lock(tokenizer_path):
                 tokenizer_path = snapshot_download(
                     tokenizer_path, ignore_patterns=["*.bin", "*.safetensors"]
@@ -413,7 +426,55 @@ def get_amdgpu_memory_capacity():
     return min(memory_values)
 
 
+def _get_nvgpu_memory_capacity_nvml() -> float | None:
+    """Query minimum GPU total memory in MiB via NVML without spawning nvidia-smi.
+
+    Returns ``None`` when ``pynvml`` is unavailable, when any GPU has MIG
+    enabled (preserving the existing ``nvidia-smi`` / ``torch.cuda.mem_get_info``
+    MIG slice capacity path), or when NVML raises ``NVMLError``.
+    """
+    try:
+        import pynvml
+    except ImportError:
+        return None
+    try:
+        pynvml.nvmlInit()
+        try:
+            count = pynvml.nvmlDeviceGetCount()
+            if count <= 0:
+                return None
+            memory_values: list[int] = []
+            for i in range(count):
+                handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+                try:
+                    current_mig_mode, _ = pynvml.nvmlDeviceGetMigMode(handle)
+                except pynvml.NVMLError_NotSupported:
+                    current_mig_mode = pynvml.NVML_DEVICE_MIG_DISABLE
+                if current_mig_mode == pynvml.NVML_DEVICE_MIG_ENABLE:
+                    logger.info(
+                        "MIG mode is enabled on GPU; falling back from NVML "
+                        "to nvidia-smi / torch.cuda.mem_get_info for slice capacity."
+                    )
+                    return None
+                memory_values.append(
+                    pynvml.nvmlDeviceGetMemoryInfo(handle).total // (1024 * 1024)
+                )
+            return float(min(memory_values))
+        finally:
+            pynvml.nvmlShutdown()
+    except pynvml.NVMLError as e:
+        logger.warning(
+            f"Failed to query GPU memory capacity via NVML ({e}); "
+            "falling back to nvidia-smi."
+        )
+        return None
+
+
 def get_nvgpu_memory_capacity():
+    nvml_mem = _get_nvgpu_memory_capacity_nvml()
+    if nvml_mem is not None:
+        return nvml_mem
+
     try:
         # Run nvidia-smi and capture the output
         result = subprocess.run(

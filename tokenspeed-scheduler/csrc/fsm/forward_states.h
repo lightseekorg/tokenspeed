@@ -43,11 +43,18 @@ namespace tokenspeed::fsm {
 
 // Who fills a first chunk's pages: this engine's forward, the PD peer's
 // prefill (the D role), or another replica's cache (a peer prefix landing).
-enum class PrefillSource { kLocal, kRemote, kPeer };
+enum class PrefillSource { kLocal, kRemote };
 
 // A scheduling attempt advances this in place and StagedCacheProgress
 // (scheduler/operations/progress.h) undoes the advance when the attempt
 // fails: a field an attempt changes must be restored there.
+struct MaterializedCheckpoint {
+    std::int32_t tokens;
+    std::int32_t computed_tokens;
+    std::vector<CacheBlockRef> blocks;
+    std::shared_ptr<CheckpointLifecycle> lifecycle;
+};
+
 struct CacheProgress {
     // One source of truth for both the next hash-chain seed and the cumulative
     // history needed to publish a resumable boundary across chunk edges.
@@ -69,6 +76,14 @@ struct CacheProgress {
     // (AdvanceRequestProgress); zero tokens means none is pending.
     std::int32_t state_checkpoint_tokens{0};
     std::vector<CacheBlockRef> state_checkpoint_blocks;
+    std::shared_ptr<CheckpointLifecycle> checkpoint_lifecycle;
+    std::optional<MaterializedCheckpoint> TakeMaterializedCheckpoint(std::int32_t computed_tokens) {
+        if (state_checkpoint_tokens == 0 || computed_tokens < state_checkpoint_tokens) return std::nullopt;
+        if (checkpoint_lifecycle) checkpoint_lifecycle->Materialize();
+        return MaterializedCheckpoint{std::exchange(state_checkpoint_tokens, 0), computed_tokens,
+                                      std::exchange(state_checkpoint_blocks, {}),
+                                      std::exchange(checkpoint_lifecycle, {})};
+    }
     // The blocks of the checkpoint the latest publication point published,
     // held until the next one so the publication's spans stay valid; the
     // index keeps them cached, unless another request published the
@@ -76,6 +91,7 @@ struct CacheProgress {
     // retraction drops them once its publication is applied (a Retracted
     // request holds no Device block).
     std::vector<CacheBlockRef> published_state_checkpoint_blocks;
+    std::shared_ptr<CheckpointLifecycle> published_checkpoint_lifecycle;
     // The boundary of the in-forward State checkpoint the request published
     // -- from its block, or from the live slot of a chunk that ended there --
     // zero without one. Kept after the blocks are let go: the finish reads it
@@ -102,6 +118,11 @@ struct CacheProgress {
     // block no forward wrote: a finish at the prompt end, whose first decode
     // ran as a padding row, publishes slot 0 (CompletedPages::state_slot).
     bool prompt_end_rotated{false};
+    // Leading contiguous full pages of prefix_hashes confirmed to be in the
+    // shared L2 pool at first admission or freshly queued for it by an earlier
+    // streaming publication. Maintained only with a shared L2 pool; finish
+    // skips them so they are not re-queued and pinned as duplicate stores.
+    std::int32_t shared_l2_covered_prefix_pages{0};
 };
 
 inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
@@ -128,7 +149,6 @@ struct StorageReadyHold {
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
-    unsigned source_mask{0};               // Device=1, Host=2, Disk=4; mixed sources combine bits.
     std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
 };
 
@@ -172,6 +192,7 @@ struct AdmissionResources {
     SharedL2LookupState shared_l2_lookup_state{SharedL2LookupState::kNotAsked};
     std::vector<CacheBlockRef> shared_l2_hit_blocks;
     std::int32_t shared_l2_kv_tokens{0};
+    std::int32_t shared_l2_hit_prefix_pages{0};
 };
 
 // Eligible for ordinary admission. A pending L3 dependency is Prefetching.
@@ -216,6 +237,12 @@ struct ForwardResources {
     // still writes KV into this request's tables -- retract it mid-flight
     // and the write lands on pages someone else now owns.
     std::int32_t results_in_flight{0};
+    // A model forward has already run on the request's execution slot
+    // (Request::ExecutionSlot). An admission and a restore build a new
+    // bundle, and the slot is acquired with it (or, for a D-role permit, at
+    // the first decode, the first forward that has one), so the first
+    // forward of each ownership finds this false.
+    bool execution_slot_forwarded{false};
 
     std::int32_t RequestPoolIndex() const { return req_pool_index.valid() ? req_pool_index.slot_ : -1; }
     void TrackScheduledForward() { ++results_in_flight; }

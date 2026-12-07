@@ -15,8 +15,8 @@ env:
   GPU_MAX_HW_QUEUES: "2"
 install:
   - bash test/ci_system/install_deps_rocm.sh
-# The server flags are the Kimi-K3.1 AMD recipe in docs/recipes/models.md plus
-# the CI-only flags listed in test_eval_configs.py; that test checks the match.
+# The server flags are the Kimi-K3.1 AMD recipe in docs/.vitepress/theme/recipes.ts
+# plus the CI-only flags listed in test_eval_configs.py; that test checks the match.
 server:
   command: >-
     ts serve
@@ -34,6 +34,7 @@ server:
     --speculative-algorithm DSPARK
     --speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark
     --speculative-num-steps 5
+    --synthetic-acceptance-length 3.81
     --drafter-attention-backend mha
     --prefill-graph-max-tokens 3072
     --prefill-graph-capture-token-sizes 256 512 1024 1536 2048 3072
@@ -91,5 +92,6 @@ report:
   github_step_summary: true
 perf_threshold: 0.95
 # Values are [Latency (tps/user), Throughput (tps/gpu)]; gate fails any conc whose actual falls below ref * perf_threshold.
+# Synthetic acceptance 3.81, 64 SWE-Smith conversations at concurrency 32.
 perf_reference:
-  32: [24.8, 9400]
+  32: [32.0, 11750]

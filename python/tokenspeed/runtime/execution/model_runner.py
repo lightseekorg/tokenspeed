@@ -139,7 +139,7 @@ class ModelRunner:
             gpu_id: Local device index.
             global_rank: This worker's global rank.
             checkpoint_load_group: Global ranks that load this model together,
-                for a distributed loader's collectives; None means every rank.
+                used to coordinate checkpoint reads; None means every rank.
                 A pipeline stage's draft names its stage, since the other
                 stages may not build it (``create_model_runner``).
             is_draft_worker: Whether this is the speculative draft model.
@@ -155,9 +155,8 @@ class ModelRunner:
         self.is_multimodal = model_config.is_multimodal
         self.is_draft_worker = is_draft_worker
         self.checkpoint_load_group = checkpoint_load_group
-        # Tensor shapes of the checkpoint the last disk reload read; until one
-        # succeeds, update_weights_from_disk reads them from model_path.
-        self._disk_reload_shapes: dict[str, tuple[int, ...]] | None = None
+        # Captured before startup hooks; later disk reloads replace the snapshot.
+        self._disk_reload_shapes: dict[str, tuple[int, ...]] = {}
         self._weight_update_pg: torch.distributed.ProcessGroup | None = None
         self._weight_update_device: torch.device | None = None
         self.dp_linear_max_tokens: int | None = None
@@ -176,9 +175,13 @@ class ModelRunner:
         require_verified_numerics(
             server_args.numerics,
             model_profile=model_config.model_profile,
-            architecture=resolve_architecture(model_config.hf_config),
+            architecture=(
+                model_config.model_profile_architecture
+                or resolve_architecture(model_config.hf_config)
+            ),
             quantization=model_config.quantization,
             vocab_size=model_config.vocab_size,
+            hf_config=model_config.hf_config,
         )
 
         draft_moe_override = (
@@ -209,37 +212,32 @@ class ModelRunner:
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=server_args.enable_memory_saver, device=self.device
         )
-        # The target's expert placement (redundant replicas, load counters) is
-        # process-global so its model picks it up while it is built and loaded.
-        # A draft routes its own experts trivially: the target's placement is
-        # hidden while the draft is built, then restored for serving.
-        # Online rebalancing (--enable-eplb) moves the target's expert weights
-        # between slots: its staging buffer and P2P channels are reserved here,
-        # after the load and before the cache profile sizes the KV arena.
-        self.expert_location_updater: ExpertLocationUpdater | None = None
-        if self.is_draft_worker:
-            target_placement = get_global_expert_location_metadata()
-            set_global_expert_location_metadata(None)
-            try:
-                self.load_model()
-            finally:
-                set_global_expert_location_metadata(target_placement)
-        else:
-            set_global_expert_location_metadata(
-                build_expert_placement(server_args, model_config)
+        # Layers and checkpoint loaders capture their model's placement at construction.
+        # Restore the target global after building a draft; the two banks have different ids.
+        target_placement = get_global_expert_location_metadata()
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            self.expert_placement = build_expert_placement(
+                server_args, model_config, draft=self.is_draft_worker
             )
+        self.expert_location_updater: ExpertLocationUpdater | None = None
+        set_global_expert_location_metadata(self.expert_placement)
+        try:
             self.load_model()
-            if server_args.enable_eplb:
-                self.expert_location_updater = build_expert_location_updater(
-                    self.model, model_config, server_args
-                )
+            if server_args.enable_eplb and self.expert_placement is not None:
+                with self.memory_saver_adapter.named_region("runtime_states"):
+                    self.expert_location_updater = build_expert_location_updater(
+                        self.model, model_config, server_args
+                    )
+        finally:
+            if self.is_draft_worker:
+                set_global_expert_location_metadata(target_placement)
         if draft_moe_override:
             server_args.moe_backend = saved_moe_backend
             global_server_args_dict_update(server_args)
             initialize_moe_config(server_args)
 
     def load_model(self):
-        self.model = WeightLoader.load_model(
+        loaded = WeightLoader.load_model_with_metadata(
             model_config=self.model_config,
             server_args=self.server_args,
             device=self.device,
@@ -248,6 +246,8 @@ class ModelRunner:
             checkpoint_load_group=self.checkpoint_load_group,
             is_draft_worker=self.is_draft_worker,
         )
+        self.model = loaded.model
+        self._disk_reload_shapes = loaded.checkpoint_shapes
         if not self.is_draft_worker:
             validate_output_vocabulary(self.model, self.model_config.vocab_size)
         self._model_forward_accepts_spec_step_idx = self._forward_accepts_kwarg(
@@ -304,15 +304,12 @@ class ModelRunner:
         before the first forward (captured graphs hold its address) and is
         accounted for by the cache profile like the communication buffers.
         """
-        placement = get_global_expert_location_metadata()
-        if (
-            not self.is_draft_worker
-            and placement is not None
-            and placement.load_rows is not None
-        ):
-            placement.reserve_load_rows(
-                self.server_args.mapping.moe.tp_ep_size * max_num_tokens
-            )
+        placement = self.expert_placement
+        if placement is not None and placement.load_rows is not None:
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                placement.reserve_load_rows(
+                    self.server_args.mapping.moe.tp_ep_size * max_num_tokens
+                )
         prepared = self.prepare_dp_linear_communication(max_num_tokens)
         prepare = getattr(self.model, "prepare_communication_runtime", None)
         if prepare is None:
@@ -420,6 +417,15 @@ class ModelRunner:
             world_size = int(obj.world_size)
             group_name = str(getattr(obj, "group_name", "weight_update_group"))
             backend = Backend(str(getattr(obj, "backend", "nccl")))
+            if backend == Backend.NCCL and pg_manager.single_rank_nccl_buffsize:
+                # NCCL fixed this process's staging-buffer size at world init.
+                logger.warning(
+                    f"Joining NCCL weight-update group {group_name!s} with the "
+                    f"one-rank NCCL_BUFFSIZE={pg_manager.single_rank_nccl_buffsize}: "
+                    "weight broadcasts stage through these small buffers. Set "
+                    "NCCL_BUFFSIZE when launching the server (e.g. 4194304, NCCL's "
+                    "default) for full weight-sync bandwidth."
+                )
             device = torch.device(f"cuda:{self.gpu_id}")
             torch.cuda.set_device(device)
 
@@ -496,8 +502,8 @@ class ModelRunner:
 
             # The update loads to completion so the model stays consistent,
             # then fails on a scale. A BaseCausalLM session screens the stream
-            # itself and raises at its end; this wrap covers the models that
-            # take no session (multimodal wrappers).
+            # itself and raises at its end; this wrap covers the loaders no
+            # session screens (a wrapper's own, around its causal LMs).
             rejected: list[str] = []
             with weight_update_session(
                 [self.model], require_complete=False, cpu_group=None
@@ -541,11 +547,6 @@ class ModelRunner:
         Returns:
             ``(ok, message)`` for the control plane.
         """
-        if self.mapping.moe_weight_sharing_size is not None:
-            return (
-                False,
-                "Peer expert weights are immutable; restart to change the checkpoint",
-            )
         if self.model_update is None:
             return False, (
                 "update_weights_from_mooncake requires the server to start with "
@@ -604,18 +605,13 @@ class ModelRunner:
         the model holds would fail partway through the load. A failure after
         tensors have reached the model says the weights may be partial.
         """
-        from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
+        from tokenspeed.runtime.configs.load_config import LoadConfig
         from tokenspeed.runtime.model_loader.loader import (
             DefaultModelLoader,
             get_model_loader,
             post_load_transformed_modules,
         )
 
-        if self.mapping.moe_weight_sharing_size is not None:
-            return (
-                False,
-                "Peer expert weights are immutable; restart to change the checkpoint",
-            )
         model_path = str(obj.model_path)
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
@@ -625,22 +621,23 @@ class ModelRunner:
                 and self.server_args.enable_memory_saver
                 and self.server_args.weight_memory_policy == "discard"
             )
-            coordinated_restore = require_complete
-            with ExitStack() as session:
-                ignored_disk_names: frozenset[str] = frozenset()
-                if coordinated_restore:
-                    # A local preparation or copy error must reach peers before
-                    # any rank enters a post-load collective.
-                    cpu_group = (
-                        pg_manager.get_process_group("gloo", self.mapping.world_group)
-                        if len(self.mapping.world_group) > 1
-                        else None
-                    )
-                    session.enter_context(
-                        weight_update_session(
-                            [self.model], require_complete=True, cpu_group=cpu_group
-                        )
-                    )
+            has_peer_weights = self.mapping.moe_weight_sharing_size is not None
+            coordinated_restore = require_complete or has_peer_weights
+            ignored_disk_names: frozenset[str] = frozenset()
+            shapes = None
+            weights = None
+
+            def _prepare_disk_load(*, fail_by_raising: bool) -> tuple[bool, str] | None:
+                """Validate disk reloadability and open the checkpoint tensor stream.
+
+                Populates the enclosing ``ignored_disk_names``, ``shapes``, and
+                ``weights`` bindings consumed by ``_counted``. When
+                ``fail_by_raising`` is True (used inside a coordinated group
+                preflight), failures raise ``ValueError``; otherwise, returns
+                ``(False, message)`` on validation failure or ``None`` on success.
+                """
+                nonlocal ignored_disk_names, shapes, weights
+                if require_complete:
                     ignored_disk_names = (
                         self.model.weight_discard_ignored_disk_checkpoint_names()
                     )
@@ -656,13 +653,16 @@ class ModelRunner:
                         + "), and a checkpoint holds them untransformed. Nothing was "
                         f"written; restart the engine with {model_path!r} instead"
                     )
-                    if coordinated_restore:
+                    if fail_by_raising:
                         raise ValueError(message)
                     return False, message
                 loader = get_model_loader(
                     LoadConfig(
                         load_format=load_format,
                         download_dir=self.server_args.download_dir,
+                        model_loader_extra_config=(
+                            self.server_args.model_loader_extra_config
+                        ),
                         ext_yaml=self.server_args.ext_yaml,
                         weight_loader_prefetch_checkpoints=(
                             self.server_args.weight_loader_prefetch_checkpoints
@@ -679,37 +679,49 @@ class ModelRunner:
                         f"{type(loader).__name__}, which does not read checkpoint "
                         "files; an in-place reload needs a file-backed format"
                     )
-                    if coordinated_restore:
+                    if fail_by_raising:
                         raise ValueError(message)
                     return False, message
-                if (
-                    self.device == "npu"
-                    and loader.load_config.load_format == LoadFormat.INSTANTTENSOR
-                ):
-                    raise ValueError(
-                        "InstantTensor checkpoint loading uses CUDA/NCCL and is not "
-                        "implemented for NPU"
-                    )
-
                 shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )
                 if problem is not None:
-                    if coordinated_restore:
+                    if fail_by_raising:
                         raise ValueError(f"{problem}; nothing was written")
                     return False, f"{problem}; nothing was written"
                 weights = loader.get_checkpoint_weights(
                     model_path, None, self.model, self.model_config.mapping
                 )
+                return None
 
-                def _counted():
-                    nonlocal consumed
-                    for name, tensor in weights:
-                        consumed += 1
-                        yield name, tensor
+            def _counted():
+                nonlocal consumed
+                assert weights is not None
+                for name, tensor in weights:
+                    consumed += 1
+                    yield name, tensor
 
-                # Ordinary live loads retain the mainline preflight timing.
-                if not coordinated_restore:
+            with ExitStack() as session:
+                if coordinated_restore:
+                    # A local preparation or copy error must reach peers before
+                    # any rank enters peer quiesce or post-load collectives.
+                    cpu_group = (
+                        pg_manager.get_process_group("gloo", self.mapping.world_group)
+                        if len(self.mapping.world_group) > 1
+                        else None
+                    )
+                    session.enter_context(
+                        weight_update_session(
+                            [self.model],
+                            require_complete=require_complete,
+                            cpu_group=cpu_group,
+                            preflight=lambda: _prepare_disk_load(fail_by_raising=True),
+                        )
+                    )
+                else:
+                    failure = _prepare_disk_load(fail_by_raising=False)
+                    if failure is not None:
+                        return failure
                     session.enter_context(
                         weight_update_session(
                             [self.model],
@@ -758,8 +770,7 @@ class ModelRunner:
             )
 
         self.model_config.model_path = model_path
-        if shapes is not None:
-            self._disk_reload_shapes = shapes
+        self._disk_reload_shapes = shapes or {}
         logger.info(f"weights reloaded from {model_path!s} ({consumed:d} tensors)")
         return True, (
             f"Succeeded to update model weights from {model_path} "
@@ -804,22 +815,6 @@ class ModelRunner:
             return None, str(e)
 
         held = self._disk_reload_shapes
-        if held is None:
-            try:
-                _, held_files, held_safetensors = loader._prepare_weights(
-                    self.model_config.model_path,
-                    getattr(self.model_config, "revision", None),
-                    fall_back_to_pt,
-                    weight_files,
-                )
-                held = safetensors_tensor_shapes(held_files) if held_safetensors else {}
-            except Exception as e:  # noqa: BLE001 - only the shape check is lost
-                logger.warning(
-                    "update_weights_from_disk: cannot read the shapes of "
-                    f"{self.model_config.model_path!s} ({e!s}); "
-                    "checking the new checkpoint's shards only"
-                )
-                held = {}
         # The default loader fills a one-element parameter from any
         # one-element tensor, so those match whatever their shapes.
         mismatched = [

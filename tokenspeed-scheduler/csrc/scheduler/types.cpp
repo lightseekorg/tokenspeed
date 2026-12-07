@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "scheduler/types.h"
+#include "cache/coordinator/eviction_policy.h"
 
 #include <algorithm>
 #include <limits>
@@ -58,8 +59,55 @@ void validateGroupCapacityInputs(const SchedulerConfig& config, const CacheGroup
 
 }  // namespace
 
+CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
+    const bool produces = state_checkpoint_in_forward && role != Role::kD && !disable_prefix_cache;
+    return {
+        .production = {.in_forward = produces},
+        .publication = {.filter_covered_endpoints = produces,
+                        .drop_short_prompt_end = drop_short_prompt_end_checkpoints},
+        .retention = {.demote_superseded = demote_superseded_state_checkpoints && role != Role::kD &&
+                                           prefix_cache_evict_policy == "lru"},
+    };
+}
+
+PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
+    std::optional<PrefillCost> cost;
+    if (prefix_cache_gds_prefill_cost) {
+        cost = PrefillCost{(*prefix_cache_gds_prefill_cost)[0], (*prefix_cache_gds_prefill_cost)[1]};
+    }
+    auto eviction = PrefixCacheEvictionConfig::Parse(prefix_cache_evict_policy, cost);
+    eviction.disk_block_costs = prefix_cache_gds_disk_block_costs;
+    eviction.Validate();
+    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+        (HasDiskCache() ? eviction.disk_block_costs.size() != cache_groups.size() : !eviction.disk_block_costs.empty()))
+        throw std::invalid_argument("Scheduler: GDS Disk requires explicit per-group read costs, only with Disk");
+    return eviction;
+}
+
 void SchedulerConfig::Validate() const {
+    const auto eviction = ResolveEvictionConfig();
+    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds && disable_prefix_cache) {
+        throw std::invalid_argument("Scheduler: gds requires prefix caching");
+    }
+    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+        std::ranges::none_of(
+            cache_groups, [](const auto& group) { return group.attn_kind == AttnKind::kState && !group.replayable; })) {
+        throw std::invalid_argument("Scheduler: gds requires a cacheable State group");
+    }
     ValidateCapacityInputs();
+    if (prefill_scheduling_policy) {
+        if (enable_short_prefill_first) {
+            throw std::invalid_argument(
+                "Scheduler: prefill_scheduling_policy conflicts with enable_short_prefill_first");
+        }
+        switch (*prefill_scheduling_policy) {
+            case PrefillSchedulingPolicyKind::kFifo:
+            case PrefillSchedulingPolicyKind::kShortPrefillFirst:
+                break;
+            default:
+                throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
+        }
+    }
     if (max_kv_page_num < 0) {
         throw std::invalid_argument("Scheduler: max_kv_page_num must be >= 0");
     }
@@ -130,6 +178,12 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: prefill_chunk_yield_max_rounds must be positive when prefill_chunk_yield_tokens is positive");
     }
+    if (max_remote_admissions_per_round <= 0) {
+        throw std::invalid_argument("Scheduler: max_remote_admissions_per_round must be positive");
+    }
+    if (max_remote_admissions_per_round > 1 && role != Role::kD) {
+        throw std::invalid_argument("Scheduler: max_remote_admissions_per_round > 1 applies to the D role only");
+    }
     if (!enable_l3_storage && storage_config) {
         throw std::invalid_argument("StorageConfig requires L3 storage to be enabled");
     }
@@ -151,14 +205,14 @@ void SchedulerConfig::Validate() const {
             throw std::invalid_argument("Scheduler: peer prefix sharing needs prefix caching");
         }
         if (std::ranges::any_of(cache_groups, [](const CacheGroupConfig& group) { return group.shard_count != 1; })) {
-            const bool supported = peer_config->versioned_shards && role == Role::kP &&
-                                   peer_config->landing_tier == PeerLandingTier::kDevice &&
-                                   std::ranges::all_of(cache_groups, [](const CacheGroupConfig& group) {
-                                       return (group.attn_kind == AttnKind::kFull && group.shard_count == 8) ||
-                                              (group.attn_kind == AttnKind::kState && group.shard_count == 1);
-                                   });
+            const bool supported =
+                peer_config->versioned_shards && std::ranges::all_of(cache_groups, [](const CacheGroupConfig& group) {
+                    return (group.attn_kind == AttnKind::kFull && group.shard_count >= 1) ||
+                           ((group.attn_kind == AttnKind::kState || group.attn_kind == AttnKind::kSlidingWindow) &&
+                            group.shard_count == 1);
+                });
             if (!supported)
-                throw std::invalid_argument("Scheduler: sharded peer sharing requires the v1 TP8/KVP8 P Device reader");
+                throw std::invalid_argument("Scheduler: unsupported cache group layout for registered peer sharing");
         }
         // A replayable group is never cached, so no holder exports the
         // suffix a landed prefix would have to replay.
@@ -168,14 +222,22 @@ void SchedulerConfig::Validate() const {
         if (enable_l3_storage) {
             throw std::invalid_argument("Scheduler: peer prefix sharing excludes L3 storage");
         }
-        if (peer_config->landing_tier == PeerLandingTier::kHost) {
+        if (role != Role::kD) {
+            if (peer_config->landing_tier != PeerLandingTier::kHost) {
+                throw std::invalid_argument(
+                    "Scheduler: peer prefix readers require Host landing before Device admission");
+            }
             if (!HasHostCache()) {
                 throw std::invalid_argument("Scheduler: peer Host landings need a Host L2 cache");
             }
-            if (peer_config->max_host_landing_blocks > HostBlockCapacity()) {
+            if (peer_config->host_block_bytes.size() != cache_groups.size() || peer_config->host_rank_count <= 0) {
                 throw std::invalid_argument(
-                    "Scheduler: peer Host landing credits must not exceed the usable Host parents times the densest "
-                    "Host packing");
+                    "Scheduler: peer landing requires Host block bytes for every group and a positive rank count");
+            }
+            for (std::size_t i = 0; i < cache_groups.size(); ++i) {
+                const auto shards = cache_groups[i].shard_count;
+                if (peer_config->host_block_bytes[i] <= 0 || shards <= 0 || peer_config->host_rank_count % shards != 0)
+                    throw std::invalid_argument("Scheduler: invalid peer Host block size or shard geometry");
             }
         }
     }

@@ -281,6 +281,8 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
                 break;
             case PeerEventKind::LookupAnswered:
             case PeerEventKind::FetchDone:
+            case PeerEventKind::FetchFrozen:
+            case PeerEventKind::TargetRetired:
                 break;
         }
     }
@@ -291,28 +293,19 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
             case PeerEventKind::Pin:
             case PeerEventKind::Release:
                 break;
-            case PeerEventKind::LookupAnswered: {
-                unsigned tiers = 0;
-                for (const auto& page : event.pages) {
-                    tiers |= 1u << static_cast<unsigned>(FromView(page.tier));
-                }
+            case PeerEventKind::LookupAnswered:
                 execution_event.With(tokenspeed::cache::PeerLookupAnswered{
                     .lease = FromView(event.lease),
                     .num_tokens = event.num_tokens,
-                    .source_mask = tiers,
                     .checkpoint = {event.checkpoint.begin(), event.checkpoint.end()}});
                 break;
-            }
             case PeerEventKind::TargetRetired:
-                scheduler.RetirePeerTarget(FromView(event.lease));
+                execution_event.With(tokenspeed::cache::PeerTargetRetired{.lease = FromView(event.lease)});
                 break;
             case PeerEventKind::FetchFrozen:
             case PeerEventKind::FetchDone:
                 execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
                                                                       .num_tokens = event.num_tokens,
-                                                                      .dispatch_us = event.dispatch_us,
-                                                                      .writable_us = event.writable_us,
-                                                                      .terminal_us = event.terminal_us,
                                                                       .lease = FromView(event.lease),
                                                                       .frozen = event.kind == PeerEventKind::FetchFrozen});
                 break;
@@ -322,8 +315,8 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
 }
 
 PeerAnswerView answer_peer_lookup(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup,
-                                  std::size_t pending_new_leases) {
-    return ToView(scheduler.AnswerPeerLookup(LookupFromView(lookup), pending_new_leases));
+                                  std::size_t pending_new_leases, bool include_disk) {
+    return ToView(scheduler.AnswerPeerLookup(LookupFromView(lookup), pending_new_leases, include_disk));
 }
 
 bool peer_pages_match(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup, std::int32_t num_tokens,
@@ -352,7 +345,8 @@ rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler) {
                                      .holder = rust::String(lookup.holder),
                                      .prefix_hashes = ToRustStrings(lookup.prefix_hashes),
                                      .tokens = ToRustVec(lookup.tokens),
-                                     .max_tokens = lookup.max_tokens});
+                                     .max_tokens = lookup.max_tokens,
+                                     .local_tokens = lookup.local_tokens});
     }
     return out;
 }
@@ -371,9 +365,12 @@ PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler) {
                          .pinned_blocks = stats.pinned_blocks,
                          .looking_requests = stats.looking_requests,
                          .landing_requests = stats.landing_requests,
+                         .frozen_targets = stats.frozen_targets,
+                         .frozen_blocks = stats.frozen_blocks,
                          .landed_tokens = stats.landed_tokens,
                          .failed_landings = stats.failed_landings,
-                         .unused_host_landings = stats.unused_host_landings};
+                         .unused_host_landings = stats.unused_host_landings,
+                         .frozen_landings = stats.frozen_landings};
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler, bool allow_prefill,
@@ -568,8 +565,13 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
         .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .host_total_blocks = scheduler.HostPoolTotalBlocks(),
+        .host_free_blocks = scheduler.HostPoolFreeBlocks(),
+        .host_cached_entries = scheduler.HostPoolCachedBlocks(),
     };
 }
+
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
 
@@ -725,6 +727,56 @@ DiskStatsView disk_stats(const tokenspeed::Scheduler& scheduler) {
     };
 }
 
+rust::Vec<CacheReleaseView> cache_release_stats(const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<CacheReleaseView> result;
+    for (const auto& stats : scheduler.GetCacheReleaseStats()) {
+        result.push_back({stats.group_id, stats.tier == tokenspeed::CacheTier::kHost, stats.child_slots, stats.parents});
+    }
+    return result;
+}
+
+GdsStatsView gds_stats(const tokenspeed::Scheduler& scheduler) {
+    const auto stats = scheduler.GetHostCacheStats().gds_evictions;
+    return GdsStatsView{
+        .evicted_units = stats.evicted_units,
+        .retention_rejections = stats.retention_rejections,
+        .demoted_units = stats.demoted_units,
+        .mixed_tier_units = stats.mixed_tier_units,
+        .orphan_blocks = stats.orphan_blocks,
+        .fallback_blocks = stats.fallback_blocks,
+        .fallback_units = stats.fallback_units,
+        .watermark = stats.watermark,
+        .logical_evictions = stats.logical_evictions,
+        .logical_rejections = stats.logical_rejections,
+        .device_copies_released = stats.device_copies_released,
+        .host_copies_reserved = stats.host_copies_reserved,
+        .host_copy_rejections = stats.host_copy_rejections,
+        .host_clean_copies_released = stats.host_clean_copies_released,
+        .disk_recoverable_units = stats.disk_recoverable_units,
+        .disk_route_losses = stats.disk_route_losses,
+        .checkpoint_planned = stats.checkpoint_planned,
+        .checkpoint_allocated = stats.checkpoint_allocated,
+        .checkpoint_materialized = stats.checkpoint_materialized,
+        .checkpoint_published = stats.checkpoint_published,
+        .checkpoint_cancelled = stats.checkpoint_cancelled,
+        .checkpoint_extra_blocks = stats.checkpoint_extra_blocks,
+        .checkpoint_chunk_end_fallbacks = stats.checkpoint_chunk_end_fallbacks,
+        .checkpoint_fresh_rejected = stats.checkpoint_fresh_rejected,
+        .checkpoint_rejected_extra_blocks = stats.checkpoint_rejected_extra_blocks,
+        .checkpoint_rejected_unmeasured = stats.checkpoint_rejected_unmeasured,
+        .committed_plans = stats.committed_plans,
+        .planning_nanoseconds = stats.planning_nanoseconds,
+        .ready_units = stats.ready_units,
+        .device_ready_units = stats.device_ready_units,
+        .pending_units = stats.pending_units,
+        .broken_units = stats.broken_units,
+        .dependency_points = stats.dependency_points,
+        .dependency_ranges = stats.dependency_ranges,
+        .dependency_leaves = stats.dependency_leaves,
+        .host_watermark = stats.host_watermark,
+    };
+}
+
 PrefixHitView prefix_hit_stats(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::HostCacheStats stats = scheduler.GetHostCacheStats();
     return PrefixHitView{
@@ -732,6 +784,8 @@ PrefixHitView prefix_hit_stats(const tokenspeed::Scheduler& scheduler) {
         .device_hit_tokens = stats.prefix_hits.device_hit_tokens,
         .host_hit_tokens = stats.prefix_hits.host_hit_tokens,
         .peer_hit_tokens = stats.prefix_hits.peer_hit_tokens,
+        .host_gain_tokens = stats.prefix_hits.host_gain_tokens,
+        .unresumable_kv_tokens = stats.prefix_hits.unresumable_kv_tokens,
         .l3_hit_tokens = stats.storage_query_hit_tokens,
     };
 }
@@ -935,14 +989,12 @@ rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& 
 }
 
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
-    // A peer landing's reads start from the fence the data plane reports for
-    // its plan, which may have no other device work: a prefill replica's
-    // landing prepays no decode room, so it zeroes nothing.
     // The commit fence is acknowledged from the device, behind the commit, and
     // a retraction whose image was refused may leave its state folds as the
-    // plan's only device work.
-    if (plan.remote_decode.has_value() || plan.remote_prefill.has_value() || !plan.peer_fetches.empty() ||
-        plan.state_commit_fence.has_value() || !plan.state_folds.empty()) {
+    // plan's only device work. Completed prefill remote decodes publish on the
+    // control thread off the forward queue, so they need no device execution.
+    if (plan.remote_prefill.has_value() || plan.state_commit_fence.has_value() ||
+        !plan.state_folds.empty()) {
         return true;
     }
     for (const auto& [group_id, pages] : plan.pages_to_zero) {
@@ -1292,7 +1344,6 @@ std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Sche
 }
 
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler) { return scheduler.EnableAsyncHostPeer(); }
-bool enable_async_device_peer(tokenspeed::Scheduler& scheduler, bool adaptive) { return scheduler.EnableAsyncDevicePeer(adaptive); }
 
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry) {
     rust::Vec<PeerFetchView> out;

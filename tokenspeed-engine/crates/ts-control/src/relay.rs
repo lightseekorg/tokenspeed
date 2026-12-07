@@ -42,6 +42,14 @@ pub enum RelayError {
 
 /// The relay payload.
 pub fn encode(stop: bool, messages: &[EngineRequest]) -> Vec<u8> {
+    encode_round(stop, messages, &[])
+}
+
+pub(crate) fn encode_round(
+    stop: bool,
+    messages: &[EngineRequest],
+    decisions: &[ts_pd::readiness::Decision],
+) -> Vec<u8> {
     let mut out = Writer::new();
     out.flag(stop);
     out.count(messages.len());
@@ -52,11 +60,32 @@ pub fn encode(stop: bool, messages: &[EngineRequest]) -> Vec<u8> {
             out.bytes(frame);
         }
     }
+    if decisions.is_empty() {
+        return out.finish();
+    }
+    out.count(decisions.len());
+    for (id, room, outcome) in decisions {
+        out.u64(*id);
+        out.u64(*room);
+        out.flag(outcome.is_ok());
+        out.bytes(match outcome {
+            Ok(s) | Err(s) => s.as_bytes(),
+        });
+    }
     out.finish()
 }
 
 /// The first member's stop request and messages.
 pub fn decode(payload: &[u8]) -> Result<(bool, Vec<EngineRequest>), RelayError> {
+    let (stop, messages, decisions) = decode_round(payload)?;
+    if !decisions.is_empty() {
+        return Err(RelayError::Truncated);
+    }
+    Ok((stop, messages))
+}
+
+type RoundPayload = (bool, Vec<EngineRequest>, Vec<ts_pd::readiness::Decision>);
+pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundPayload, RelayError> {
     let mut reader = Reader::new(payload);
     let stop = reader.flag().ok_or(RelayError::Truncated)?;
     let count = reader.count().ok_or(RelayError::Truncated)?;
@@ -69,8 +98,23 @@ pub fn decode(payload: &[u8]) -> Result<(bool, Vec<EngineRequest>), RelayError> 
             .ok_or(RelayError::Truncated)?;
         messages.push(EngineRequest::from_frames(&frames)?);
     }
+    let count = if reader.is_empty() {
+        0
+    } else {
+        reader.count().ok_or(RelayError::Truncated)?
+    };
+    let mut decisions = Vec::with_capacity(count.min(128));
+    for _ in 0..count {
+        let id = reader.u64().ok_or(RelayError::Truncated)?;
+        let room = reader.u64().ok_or(RelayError::Truncated)?;
+        let ready = reader.flag().ok_or(RelayError::Truncated)?;
+        let text = std::str::from_utf8(reader.bytes().ok_or(RelayError::Truncated)?)
+            .map_err(|_| RelayError::Truncated)?
+            .to_owned();
+        decisions.push((id, room, if ready { Ok(text) } else { Err(text) }));
+    }
     reader.finish(()).ok_or(RelayError::Truncated)?;
-    Ok((stop, messages))
+    Ok((stop, messages, decisions))
 }
 
 /// One member's part of a round's exchange: the relay payload (the first
@@ -120,10 +164,16 @@ mod tests {
         }));
         let abort = EngineRequest::Abort(vec!["r0".to_owned()]);
         let messages = vec![add, abort];
-        let (stop, relayed) = decode(&encode(true, &messages)).unwrap();
+        let decisions = vec![(2, 4, Ok("route".into())), (3, 5, Err("failed".into()))];
+        let (stop, relayed, results) =
+            decode_round(&encode_round(true, &messages, &decisions)).unwrap();
+        assert_eq!(decisions, results);
         assert!(stop);
         assert_eq!(relayed, messages);
-        assert_eq!(decode(&encode(false, &[])).unwrap(), (false, Vec::new()));
+        assert_eq!(
+            decode_round(&encode_round(false, &[], &[])).unwrap(),
+            (false, Vec::new(), Vec::new())
+        );
     }
 
     #[test]

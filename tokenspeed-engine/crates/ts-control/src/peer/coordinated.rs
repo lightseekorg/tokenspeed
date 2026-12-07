@@ -18,10 +18,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! V1 control traffic and member votes ride the normal replica collective.
+//! V1 control traffic and votes advance from a common replica report on either CPU mesh.
 use super::{
     attempt::Attempt,
-    offers::{Offers, Vote, CLOSED, DONE, PINNED, READY},
+    offers::{Offers, Vote, CLOSED, DONE, FREEZE, PINNED, READY},
+    push::PagePusher,
     read::Reads,
     registered::Replica,
     servicer::empty_event,
@@ -30,17 +31,20 @@ use super::{
 };
 use crate::codec::{Reader, Writer};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{mpsc, Arc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use ts_scheduler::{PeerEventKind, PeerEventView, PeerFetchView, PeerLookupView, Scheduler};
 
 pub(super) struct Report {
-    legacy: Vec<u8>,
+    pub now_us: i64,
     retirement_bound_ms: u32,
+    quarantine_us: i64,
+    can_serve_disk: bool,
     proposals: Vec<(i64, Message, Message)>,
-    messages: Vec<Message>,
+    messages: Vec<(i64, Message)>,
+    deadlines: Vec<(u64, i64)>,
     votes: Vec<Vote>,
 }
 fn write_msg(w: &mut Writer, m: &Message) {
@@ -54,8 +58,10 @@ fn msg(r: &mut Reader<'_>) -> Option<Message> {
 impl Report {
     fn encode(self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.bytes(&self.legacy);
+        w.i64(self.now_us);
         w.u32(self.retirement_bound_ms);
+        w.i64(self.quarantine_us);
+        w.flag(self.can_serve_disk);
         w.count(self.proposals.len());
         for (issued_at, q, a) in self.proposals {
             w.i64(issued_at);
@@ -63,8 +69,14 @@ impl Report {
             write_msg(&mut w, &a);
         }
         w.count(self.messages.len());
-        for m in self.messages {
+        for (received, m) in self.messages {
+            w.i64(received);
             write_msg(&mut w, &m);
+        }
+        w.count(self.deadlines.len());
+        for (lease, deadline) in self.deadlines {
+            w.u64(lease);
+            w.i64(deadline);
         }
         w.count(self.votes.len());
         for v in self.votes {
@@ -77,13 +89,18 @@ impl Report {
     }
     fn decode(b: &[u8]) -> Option<Self> {
         let mut r = Reader::new(b);
-        let legacy = r.bytes()?.to_vec();
+        let now_us = r.i64()?;
         let retirement_bound_ms = r.u32()?;
+        let quarantine_us = r.i64()?;
+        let can_serve_disk = r.flag()?;
         let proposals = (0..r.count()?)
             .map(|_| Some((r.i64()?, msg(&mut r)?, msg(&mut r)?)))
             .collect::<Option<Vec<_>>>()?;
         let messages = (0..r.count()?)
-            .map(|_| msg(&mut r))
+            .map(|_| Some((r.i64()?, msg(&mut r)?)))
+            .collect::<Option<Vec<_>>>()?;
+        let deadlines = (0..r.count()?)
+            .map(|_| Some((r.u64()?, r.i64()?)))
             .collect::<Option<Vec<_>>>()?;
         let votes = (0..r.count()?)
             .map(|_| {
@@ -96,9 +113,12 @@ impl Report {
             })
             .collect::<Option<Vec<_>>>()?;
         r.finish(Self {
-            legacy,
+            now_us,
             retirement_bound_ms,
+            quarantine_us,
+            can_serve_disk,
             proposals,
+            deadlines,
             messages,
             votes,
         })
@@ -169,13 +189,17 @@ impl PendingReleases {
 }
 
 pub(super) struct Control {
+    origin: Instant,
+    deadlines: Vec<(u64, i64)>,
     pub layout: Arc<Replica>,
     rank: usize,
     gen: Generation,
     ch: Option<VersionedChannel>,
     known: HashMap<String, (Generation, Arc<Replica>)>,
+    rediscover: HashSet<String>,
     attempts: BTreeMap<u64, Attempt>,
     offers: Offers,
+    pusher: Arc<dyn PagePusher>,
     pending_releases: PendingReleases,
     cap_warn_after_us: i64,
     votes: Vec<Vote>,
@@ -183,34 +207,45 @@ pub(super) struct Control {
     fences: VecDeque<Vec<u64>>,
     signaled: mpsc::Receiver<Instant>,
     missing: Vec<PeerEventView>,
+    pub(super) async_host: bool,
     admission: bool,
+    pub(super) require_retirement: bool,
+    replica_can_serve_disk: bool,
     retirement_bound_ms: u32,
+    quarantine_us: i64,
+    push_timeout: Duration,
     pub meter: Option<Arc<ts_metrics::PeerMetrics>>,
+    pub logical_meter: Option<Arc<ts_metrics::PeerMetrics>>,
 }
 impl Control {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        origin: Instant,
         layout: Arc<Replica>,
         rank: usize,
-        name: String,
-        incarnation: u64,
+        gen: Generation,
         ch: Option<VersionedChannel>,
         device_pin_gate: Arc<super::servicer::DevicePinGate>,
+        pusher: Arc<dyn PagePusher>,
         retirement_bound_ms: u32,
+        quarantine_us: i64,
+        push_timeout: Duration,
     ) -> (Self, PeerFence) {
+        let replica_can_serve_disk = layout.can_push_disk();
         let (tx, signaled) = mpsc::channel();
         (
             Self {
+                origin,
+                deadlines: Vec::new(),
                 layout,
                 rank,
-                gen: Generation {
-                    name,
-                    incarnation,
-                    epoch: 1,
-                },
+                gen,
                 ch,
                 known: HashMap::new(),
+                rediscover: HashSet::new(),
                 attempts: BTreeMap::new(),
                 offers: Offers::new(device_pin_gate),
+                pusher,
                 pending_releases: PendingReleases::default(),
                 cap_warn_after_us: 0,
                 votes: Vec::new(),
@@ -218,18 +253,43 @@ impl Control {
                 fences: VecDeque::new(),
                 signaled,
                 missing: Vec::new(),
+                async_host: false,
                 admission: true,
+                require_retirement: false,
+                replica_can_serve_disk,
                 retirement_bound_ms,
+                quarantine_us: quarantine_us.max(0),
+                push_timeout,
                 meter: None,
+                logical_meter: None,
             },
             PeerFence(tx),
         )
     }
     pub fn reader(&self) -> bool {
-        self.layout.members.len() == 8
+        self.layout.accepts_reads
+    }
+    pub fn wake(&self) -> Option<Arc<super::DriverWake>> {
+        self.ch.as_ref().map(|c| c.versioned_wake.clone())
+    }
+    pub fn has_work(&self) -> bool {
+        self.len() != 0
+            || !self.pending_releases.holders.is_empty()
+            || !self.votes.is_empty()
+            || !self.proposals.is_empty()
+            || self.ch.as_ref().is_some_and(|c| !c.inbox.lock().is_empty())
     }
     pub fn len(&self) -> usize {
         self.attempts.len() + self.offers.active_count()
+    }
+    pub fn cancel_request(&mut self, rid: &str) {
+        for attempt in self
+            .attempts
+            .values_mut()
+            .filter(|a| a.lookup.request_id == rid)
+        {
+            attempt.invalidate();
+        }
     }
     pub fn invalidate(&mut self) {
         if self.admission {
@@ -237,12 +297,34 @@ impl Control {
                 "weight generation changed; restart to resume cross-layout peer sharing"
             );
         }
+        self.pause_admission();
+    }
+    pub fn pause_admission(&mut self) {
         self.admission = false;
         self.known.clear();
+        self.rediscover.clear();
         for a in self.attempts.values_mut() {
             a.invalidate();
         }
     }
+    pub fn install_layout(&mut self, layout: Arc<Replica>) {
+        assert!(!self.admission && self.len() == 0);
+        self.gen.epoch = self
+            .gen
+            .epoch
+            .checked_add(1)
+            .expect("peer generation exhausted");
+        self.replica_can_serve_disk = layout.can_push_disk();
+        self.layout = layout;
+        self.known.clear();
+        self.rediscover.clear();
+    }
+
+    pub fn resume_admission(&mut self) -> (Generation, Arc<Replica>) {
+        self.admission = true;
+        (self.gen.clone(), self.layout.clone())
+    }
+
     fn send(&self, m: Message) {
         let Some(ch) = &self.ch else {
             return;
@@ -252,7 +334,10 @@ impl Control {
             Message::Lookup(k, ..) | Message::Pin(k, ..) | Message::Release(k, ..) => {
                 &k.holder.name
             }
-            Message::Offered(k, ..) | Message::Grant(k, ..) | Message::Ack(k, ..) => &k.reader.name,
+            Message::Expired(k, _)
+            | Message::Offered(k, ..)
+            | Message::Grant(k, ..)
+            | Message::Ack(k, ..) => &k.reader.name,
         };
         if let Err(e) = ch.net.versioned(to, &m) {
             tracing::warn!(%e,to,"v1 peer message not queued");
@@ -264,10 +349,6 @@ impl Control {
         lookups: Vec<PeerLookupView>,
         now: i64,
     ) {
-        if !fetches.is_empty() {
-            self.fences
-                .push_back(fetches.iter().map(|f| f.lease.id).collect());
-        }
         for f in fetches {
             let failed = PeerEventView {
                 kind: PeerEventKind::FetchDone,
@@ -275,6 +356,20 @@ impl Control {
                 lease: f.lease.clone(),
                 ..empty_event()
             };
+            if self.admission {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.attempts.entry(f.lease.id)
+                {
+                    if let Some(mut a) = self
+                        .known
+                        .get(&f.holder)
+                        .and_then(|source| Attempt::restore(&f, &self.gen, source))
+                    {
+                        a.require_retirement = self.require_retirement;
+                        entry.insert(a);
+                    }
+                }
+            }
             if let Some(v) = self
                 .attempts
                 .get_mut(&f.lease.id)
@@ -285,21 +380,37 @@ impl Control {
                 self.missing.push(failed);
             }
         }
-        for q in lookups {
+        for mut q in lookups {
             let id = q.lease.id;
-            if !self.admission || self.pending_releases.holders.contains_key(&q.holder) {
-                continue;
-            }
-            if self.attempts.len() >= 4096 {
-                if self.rank == 0 && now >= self.cap_warn_after_us {
+            let suppressed =
+                !self.admission || self.pending_releases.holders.contains_key(&q.holder);
+            if suppressed || self.attempts.len() >= 4096 {
+                if !suppressed && self.rank == 0 && now >= self.cap_warn_after_us {
                     tracing::warn!("peer attempt limit reached; falling back to local prefill");
                     self.cap_warn_after_us = now.saturating_add(60_000_000);
                 }
+                self.missing.push(super::autonomous::fallback(q.lease));
                 continue;
+            }
+            if self.rank == 0 {
+                let budget = q.deadline_us.saturating_sub(now).max(0);
+                q.deadline_us = (self.origin.elapsed().as_micros() as i64).saturating_add(budget);
+                tracing::debug!(
+                    lease = id,
+                    sent_us = q.deadline_us - budget,
+                    deadline_us = q.deadline_us,
+                    "sharded peer lookup dispatched"
+                );
+                self.deadlines.push((id, q.deadline_us));
             }
             let target = q.holder.clone();
             let mut a = Attempt::new(q);
-            if let Some((g, source)) = self.known.get(&target) {
+            a.require_retirement = self.require_retirement;
+            if let Some((g, source)) = self
+                .known
+                .get(&target)
+                .filter(|_| !self.rediscover.contains(&target))
+            {
                 if let Some(m) = a.query(&self.gen, &self.layout, g, source.clone()) {
                     self.send(m);
                 }
@@ -311,43 +422,53 @@ impl Control {
             self.attempts.insert(id, a);
         }
     }
-    pub fn report(&mut self, legacy: Vec<u8>) -> Vec<u8> {
-        let messages = self
+    pub fn report(&mut self) -> Vec<u8> {
+        let inbox = self
             .ch
             .as_ref()
-            .map(|c| c.inbox.lock().drain(..).collect())
+            .map(|c| std::mem::take(&mut *c.inbox.lock()))
             .unwrap_or_default();
+        let messages = inbox
+            .into_iter()
+            .map(|(at, m)| {
+                let received = at.saturating_duration_since(self.origin).as_micros() as i64;
+                (received, m)
+            })
+            .collect();
         Report {
-            legacy,
+            now_us: self.origin.elapsed().as_micros() as i64,
             retirement_bound_ms: self.retirement_bound_ms,
+            quarantine_us: self.quarantine_us,
+            can_serve_disk: self.pusher.can_serve_disk(),
             messages,
             votes: std::mem::take(&mut self.votes),
+            deadlines: std::mem::take(&mut self.deadlines),
             proposals: std::mem::take(&mut self.proposals),
         }
         .encode()
     }
-    pub fn unpack(reports: &[Vec<u8>]) -> Result<(Vec<Vec<u8>>, Vec<Report>), PeerError> {
-        let mut rs = reports
+    pub fn unpack(reports: &[Vec<u8>]) -> Result<Vec<Report>, PeerError> {
+        reports
             .iter()
             .map(|b| Report::decode(b).ok_or(PeerError::Report))
-            .collect::<Result<Vec<_>, _>>()?;
-        let legacy = rs
-            .iter_mut()
-            .map(|r| std::mem::take(&mut r.legacy))
-            .collect();
-        Ok((legacy, rs))
+            .collect()
     }
-    fn receive(&mut self, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
+    fn receive(&mut self, received: i64, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
         let now = round.now_us;
         match &m {
             Message::LayoutReply(id, g, sid, d, wire) => {
                 if !self.admission
-                    || *sid != self.layout.semantic
                     || self
                         .attempts
                         .get(id)
                         .is_none_or(|a| a.lookup.holder != g.name)
                 {
+                    return;
+                }
+                if *sid != self.layout.semantic {
+                    if let Some(attempt) = self.attempts.get_mut(id) {
+                        attempt.reject_discovery(round);
+                    }
                     return;
                 }
                 let Some(source) = Replica::decode(*sid, wire.clone()) else {
@@ -357,6 +478,7 @@ impl Control {
                     return;
                 }
                 let source = Arc::new(source);
+                self.rediscover.remove(&g.name);
                 self.known
                     .insert(g.name.clone(), (g.clone(), source.clone()));
                 if let Some(q) = self
@@ -368,13 +490,23 @@ impl Control {
                 }
             }
             Message::Lookup(k, ..) if self.rank == 0 => {
-                let existing = self.offers.has(k);
+                let previous = self.offers.offer_id(k);
                 let reply = if self.admission {
-                    self.offers.lookup(k, &self.gen, &self.layout, &m, s, now)
+                    self.offers.lookup(
+                        k,
+                        &self.gen,
+                        &self.layout,
+                        self.replica_can_serve_disk,
+                        &m,
+                        s,
+                        self.pusher.as_ref(),
+                        now,
+                    )
                 } else {
                     Message::Offered(k.clone(), None)
                 };
-                if !existing && matches!(reply, Message::Offered(_, Some(_))) {
+                if matches!(&reply, Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous)
+                {
                     self.proposals.push((now, m.clone(), reply.clone()));
                 }
                 self.send(reply);
@@ -384,22 +516,51 @@ impl Control {
                 // generation. Rediscover after a miss, without evicting a newer layout.
                 if offer.is_none()
                     && self
+                        .attempts
+                        .get(&k.lease)
+                        .is_some_and(|a| a.awaiting_answer(k, received))
+                    && self
                         .known
                         .get(&k.holder.name)
                         .is_some_and(|(g, _)| g == &k.holder)
                 {
-                    self.known.remove(&k.holder.name);
+                    self.rediscover.insert(k.holder.name.clone());
                 }
                 if let Some(a) = self.attempts.get_mut(&k.lease) {
-                    a.answer(&m, now, round);
+                    if let Some(pin) = a.renewed_offer(&m, now) {
+                        self.send(pin);
+                        return;
+                    }
+                    let count = round.events.len();
+                    let decisions = round.decisions.len();
+                    a.answer(&m, received, round);
+                    if self.rank == 0 && round.decisions.len() != decisions {
+                        if let Some(meter) = &self.meter {
+                            meter.decision(
+                                round
+                                    .decisions
+                                    .last()
+                                    .expect("an answer recorded a decision")
+                                    .1,
+                            );
+                        }
+                    }
+                    tracing::debug!(
+                        rank = self.rank,
+                        lease = k.lease,
+                        received_us = received,
+                        advanced_us = now,
+                        tokens = round.events.get(count).map(|event| event.num_tokens),
+                        "sharded peer lookup reply"
+                    );
                 }
             }
-            Message::Pin(k, o) if k.holder == self.gen => {
-                if !self.admission {
+            Message::Pin(k, o) => {
+                if !self.admission || k.holder != self.gen {
                     self.send(Message::Grant(k.clone(), o.clone(), false));
                     return;
                 }
-                let (reply, v) = self.offers.pin(k, o, s, now);
+                let (reply, v) = self.offers.pin(k, o, s, self.pusher.as_ref(), now);
                 if let Some(v) = v {
                     self.votes.push(v);
                 }
@@ -407,9 +568,23 @@ impl Control {
                     self.send(r);
                 }
             }
+            Message::Expired(k, o) => {
+                if let Some(q) = self
+                    .attempts
+                    .get_mut(&k.lease)
+                    .and_then(|a| a.expired(k, o, &self.layout, now))
+                {
+                    self.send(q);
+                }
+            }
             Message::Grant(k, o, ok) => {
-                if !*ok {
-                    self.known.remove(&k.holder.name);
+                if !*ok
+                    && self
+                        .known
+                        .get(&k.holder.name)
+                        .is_some_and(|(g, _)| g == &k.holder)
+                {
+                    self.rediscover.insert(k.holder.name.clone());
                 }
                 if let Some(r) = self
                     .attempts
@@ -424,7 +599,7 @@ impl Control {
                     self.send(Message::Ack(k.clone(), *id, *d, Closure::Stale));
                     return;
                 }
-                let (reply, v) = self.offers.close(k, *id, *d, s, now);
+                let (reply, v) = self.offers.close(k, *id, *d, self.pusher.as_ref(), now);
                 if let Some(v) = v {
                     self.votes.push(v);
                 }
@@ -442,7 +617,7 @@ impl Control {
                         .get(&k.holder.name)
                         .is_some_and(|(g, _)| g == &k.holder)
                 {
-                    self.known.remove(&k.holder.name);
+                    self.rediscover.insert(k.holder.name.clone());
                 }
             }
             _ => (),
@@ -458,8 +633,29 @@ impl Control {
         if reports.len() != self.layout.members.len() {
             return Err(PeerError::Report);
         }
+        let all_can_serve_disk = reports.iter().all(|r| r.can_serve_disk);
+        if self.layout.can_push_disk()
+            && self.replica_can_serve_disk
+            && !all_can_serve_disk
+            && self.rank == 0
+        {
+            tracing::error!(
+                holder = %self.gen.name,
+                "holder member quarantined Disk push serving; truncating future peer offers to Device/Host"
+            );
+        }
+        self.replica_can_serve_disk = all_can_serve_disk;
+        if let Some(meter) = &self.logical_meter {
+            if self.rank == 0 {
+                meter.snapshot(
+                    "disk_push_quarantined",
+                    usize::from(self.layout.can_push_disk() && !all_can_serve_disk),
+                );
+            }
+        }
         let first = &mut reports[0];
         let retirement_bound_ms = first.retirement_bound_ms;
+        let quarantine_us = first.quarantine_us.max(0);
         // Coordinated rounds share rank zero's reported clock. Use it for both
         // proposal timestamps and expiry, even if member process origins differ.
         let now = round.now_us;
@@ -475,17 +671,22 @@ impl Control {
                 issued_at,
             );
         }
-        for m in first.messages.drain(..) {
-            self.receive(m, s, round);
+        for (lease, deadline) in first.deadlines.drain(..) {
+            if let Some(a) = self.attempts.get_mut(&lease) {
+                a.set_lookup_deadline(deadline);
+            }
+        }
+        for (received, m) in first.messages.drain(..) {
+            self.receive(received, m, s, round);
         }
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
                 let reply = match v.stage {
-                    PINNED | CLOSED => self.offers.vote(i, v, now),
-                    READY | DONE => self
+                    PINNED | CLOSED => self.offers.vote(i, v, s, now),
+                    READY | DONE | FREEZE => self
                         .attempts
                         .get_mut(&v.key.lease)
-                        .and_then(|a| a.vote(i, v, now, round)),
+                        .and_then(|a| a.vote(i, v, quarantine_us, now, round)),
                     _ => return Err(PeerError::Report),
                 };
                 if let Some(m) = reply {
@@ -493,8 +694,13 @@ impl Control {
                         // Consensus refused this offer. No reader could have
                         // obtained GO, so each holder can roll back its own ticket
                         // even if the reader disappeared before sending RELEASE.
-                        let (_, vote) =
-                            self.offers.close(key, offer.id, Disposition::Abort, s, now);
+                        let (_, vote) = self.offers.close(
+                            key,
+                            offer.id,
+                            Disposition::Abort,
+                            self.pusher.as_ref(),
+                            now,
+                        );
                         self.votes.extend(vote);
                     }
                     self.send(m);
@@ -510,9 +716,16 @@ impl Control {
         }
         let mut outgoing = Vec::new();
         for a in self.attempts.values_mut() {
+            if self.async_host {
+                if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
+                    self.votes.push(v);
+                }
+            }
             let (v, m) = a.tick(
+                self.retirement_bound_ms,
                 reads,
                 self.meter.as_ref().map(|m| (m, self.rank)),
+                self.push_timeout,
                 now,
                 round,
             );
@@ -533,8 +746,17 @@ impl Control {
         for m in outgoing {
             self.send(m);
         }
-        self.votes
-            .extend(self.offers.expire(now, retirement_bound_ms, s));
+        let expired = self.offers.expire(
+            now,
+            if self.require_retirement {
+                0
+            } else {
+                retirement_bound_ms
+            },
+            s,
+            self.pusher.as_ref(),
+        );
+        self.votes.extend(expired);
         round.events.append(&mut self.missing);
         Ok(())
     }
@@ -587,3 +809,7 @@ mod tests {
         assert!(pending.holders.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "forward_test.rs"]
+mod forward_test;

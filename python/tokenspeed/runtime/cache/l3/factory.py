@@ -55,13 +55,14 @@ def model_checkpoint_id(server_args: ServerArgs, model_config: ModelConfig) -> s
         hf_config=model_config.hf_config,
         revision=str(model_config.revision or ""),
         load_format=str(server_args.load_format),
-        # LoadConfig uses this same empty extra-config.
-        model_loader_extra_config={},
+        model_loader_extra_config=server_args.model_loader_extra_config,
         ext_yaml=str(server_args.ext_yaml or ""),
     )
 
 
-def _kv_producer_options(args: ServerArgs, *, draft_dtype: str) -> dict[str, Any]:
+def _kv_producer_options(
+    args: ServerArgs, *, draft_dtype: str, plugin_runtime_config: bool
+) -> dict[str, Any]:
     """Snapshot numerical and partition choices for the deployment identity.
 
     Target dtype is already part of the packed-cache signature. An empty
@@ -73,6 +74,14 @@ def _kv_producer_options(args: ServerArgs, *, draft_dtype: str) -> dict[str, Any
     return {
         "draft_dtype": draft_dtype,
         "numerics": args.numerics,
+        # Runtime-config hooks separate plugin execution policy from HF data.
+        # Keep a marker even with no explicit options so old checkpoint-owned
+        # policies cannot share KV with the new launch-owned policy.
+        **(
+            {"extra_server_args": dict(args.extra_server_args)}
+            if args.extra_server_args or plugin_runtime_config
+            else {}
+        ),
         "yarn_ramp_mask_device": args.yarn_ramp_mask_device,
         "yarn_frequency_device": args.yarn_frequency_device,
         "mla_lora_scale": args.mla_lora_scale,
@@ -118,7 +127,7 @@ def _kv_producer_options(args: ServerArgs, *, draft_dtype: str) -> dict[str, Any
 def mooncake_store_library() -> str:
     """The Mooncake store library the engine host loads:
     ``TOKENSPEED_MOONCAKE_STORE_LIBRARY``, else the store's C ABI the
-    tokenspeed-mooncake wheel installs."""
+    installed Mooncake wheel ships."""
     from tokenspeed.runtime.utils.env import envs
 
     override = envs.TOKENSPEED_MOONCAKE_STORE_LIBRARY.get()
@@ -127,14 +136,13 @@ def mooncake_store_library() -> str:
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
         raise ImportError(
-            "Please install tokenspeed-mooncake to use --kvstore-storage-backend "
-            "mooncake."
+            "Please install Mooncake to use --kvstore-storage-backend mooncake."
         )
     path = os.path.join(spec.submodule_search_locations[0], "libmooncake_store.so")
     if not os.path.exists(path):
         raise RuntimeError(
-            f"{path} is missing: the L3 store needs a tokenspeed-mooncake build "
-            "with the store's C ABI"
+            f"{path} is missing: the L3 store needs a Mooncake build with the "
+            "store's C ABI"
         )
     return path
 
@@ -335,6 +343,11 @@ def cache_layout_deployment_id(
         for_peer=for_peer,
         kv_producer=_kv_producer_options(
             server_args,
+            plugin_runtime_config=(
+                model_config.runtime_config is not None
+                or draft_model_config is not None
+                and draft_model_config.runtime_config is not None
+            ),
             draft_dtype=(
                 str(draft_model_config.dtype) if draft_model_config is not None else ""
             ),

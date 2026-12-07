@@ -959,9 +959,19 @@ class TestGDNStatePagingGPUTest:
                     assert torch.equal(slab[1], saved)
                     assert (slab[0].abs().max().item()) == (0.0)
 
-    def test_prefill_conv_writing_qkv_matches_conv_then_split(self):
+    @pytest.mark.parametrize(
+        "qkv_conv_override", [None, "triton_causal_conv1d_prefill_qkv"]
+    )
+    def test_prefill_conv_writing_qkv_matches_conv_then_split(
+        self, monkeypatch, qkv_conv_override
+    ):
         """Two prefill chunks give the same outputs and states bit for bit
-        whether the convolution writes q, k and v or the split pass does."""
+        whether the split pass or the convolution writes q, k and v, and
+        whether the scan or the convolution L2-normalizes q and k. A kernel
+        override forcing the Triton convolution leaves the norm to the scan."""
+        from tokenspeed_kernel.ops.attention.gdn.triton import (
+            build_causal_conv1d_prefill_metadata,
+        )
         from tokenspeed_kernel.platform import current_platform
 
         import tokenspeed.runtime.layers.attention.backends.state.mamba as mamba
@@ -973,7 +983,28 @@ class TestGDNStatePagingGPUTest:
         assert mamba._prefill_conv_writes_qkv(h * d, h * d) is not (
             current_platform().is_hopper
         )
+        if qkv_conv_override is not None:
+            monkeypatch.setenv(
+                "TOKENSPEED_KERNEL_OVERRIDE_CONV_CAUSAL_CONV1D_PREFILL_QKV",
+                qkv_conv_override,
+            )
         raw = torch.randn(total, channels, device="cuda", dtype=torch.bfloat16)
+        # On NVIDIA the convolution also takes over the scan's q/k L2 norm.
+        folds = mamba.causal_conv1d_qkv_l2norm_supported(
+            raw.T,
+            torch.empty(channels, self.WIDTH, device="cuda", dtype=torch.bfloat16),
+            None,
+            torch.empty(
+                1, channels, self.WIDTH - 1, device="cuda", dtype=torch.bfloat16
+            ),
+            l2norm_head_dim=d,
+            prefill_metadata=build_causal_conv1d_prefill_metadata(
+                torch.tensor([0, total], dtype=torch.int32, device="cuda"),
+                torch.tensor([total]),
+                8,
+            ),
+        )
+        assert folds is (qkv_conv_override is None and current_platform().is_blackwell)
         a = torch.randn(total, h, device="cuda", dtype=torch.float32)
         b = torch.randn_like(a)
         weights = torch.randn(channels, self.WIDTH, device="cuda") * 0.1
@@ -991,7 +1022,15 @@ class TestGDNStatePagingGPUTest:
             layer_id=0,
         )
 
-        def run(direct):
+        scan_l2norms = []
+
+        def recording_scan(*args, **kwargs):
+            scan_l2norms.append(kwargs["qk_l2norm"])
+            return gdn_chunk_prefill(*args, **kwargs)
+
+        gdn_chunk_prefill = mamba.gdn_chunk_prefill
+
+        def run(direct, l2norm_in_conv):
             conv = torch.zeros(
                 5, channels, self.WIDTH - 1, device="cuda", dtype=torch.bfloat16
             )
@@ -1023,7 +1062,15 @@ class TestGDNStatePagingGPUTest:
                         "cuda",
                     ),
                 )
-                with patch.object(mamba, "_prefill_conv_writes_qkv", lambda *_: direct):
+                with (
+                    patch.object(mamba, "_prefill_conv_writes_qkv", lambda *_: direct),
+                    patch.object(
+                        mamba,
+                        "causal_conv1d_qkv_l2norm_supported",
+                        lambda *_, **__: l2norm_in_conv,
+                    ),
+                    patch.object(mamba, "gdn_chunk_prefill", recording_scan),
+                ):
                     outputs.append(
                         backend.forward_extend(
                             None,
@@ -1043,14 +1090,16 @@ class TestGDNStatePagingGPUTest:
                     )
             return outputs, conv, recurrent
 
-        (direct, direct_conv, direct_state), (split, split_conv, split_state) = (
-            run(True),
-            run(False),
-        )
-        for actual, expected in zip(direct, split, strict=True):
-            assert torch.equal(actual, expected)
-        assert torch.equal(direct_conv, split_conv)
-        assert torch.equal(direct_state, split_state)
+        split, split_conv, split_state = run(False, False)
+        for l2norm_in_conv in dict.fromkeys((False, folds)):
+            scan_l2norms.clear()
+            direct, direct_conv, direct_state = run(True, l2norm_in_conv)
+            # The scan skips the q/k L2 norm exactly when the convolution did it.
+            assert scan_l2norms == [not l2norm_in_conv] * 2
+            for actual, expected in zip(direct, split, strict=True):
+                assert torch.equal(actual, expected)
+            assert torch.equal(direct_conv, split_conv)
+            assert torch.equal(direct_state, split_state)
 
     def test_verify_scratch_seeds_conv_but_omits_replayed_ssm_state(self):
         torch = self.torch
@@ -1338,7 +1387,7 @@ def _same_bytes(torch, actual, expected):
     )
 
 
-@pytest.mark.parametrize("family", ["gdn", "kda-fla", "kda-cutedsl"])
+@pytest.mark.parametrize("family", ["gdn", "kda-triton", "kda-cutedsl"])
 class TestPrefillStateGuardPagesGPUTest:
     """GDN and KDA prefill over state slabs fenced by NaN guard blocks.
 
@@ -1433,7 +1482,7 @@ class TestPrefillStateGuardPagesGPUTest:
 
     def _kda(self, solution):
         """KDA: (heads, make_backend(conv, ssm), per-token inputs, kwargs)."""
-        if solution == "fla":
+        if solution == "triton":
             from importlib.util import find_spec
 
             if find_spec("fla") is None:
@@ -1481,8 +1530,10 @@ class TestPrefillStateGuardPagesGPUTest:
             backend.bind_request_stop_flags(
                 torch.zeros(
                     RequestSlotLayout(8).capacity, dtype=torch.bool, device="cuda"
-                ),
-                torch.zeros(8, dtype=torch.int32, device="cuda"),
+                )
+            )
+            backend.bind_execution_slots(
+                torch.arange(1, 9, dtype=torch.int64, device="cuda")
             )
             backend.init_cuda_graph_state(max_bs=8)
             # Serving allocates the request-slot records up front, so the
@@ -1516,7 +1567,9 @@ class TestPrefillStateGuardPagesGPUTest:
         heads, make, tokens, fixed = (
             self._gdn()
             if family == "gdn"
-            else self._kda({"kda-fla": "fla", "kda-cutedsl": "cutedsl_kda"}[family])
+            else self._kda(
+                {"kda-triton": "triton", "kda-cutedsl": "cutedsl_kda"}[family]
+            )
         )
         channels = 3 * heads * 128
         fixed.update(
@@ -1540,6 +1593,8 @@ class TestPrefillStateGuardPagesGPUTest:
         Returns the ``[tokens, -1]`` output and the recurrent inputs and
         history flags the backend staged for the scan.
         """
+        from tokenspeed_kernel.ops.attention.gdn import GdnPrefillStatePages
+
         torch = self.torch
         backend = make(*slabs)
         # A platform without a kernel that stores in-forward checkpoints for
@@ -1584,7 +1639,15 @@ class TestPrefillStateGuardPagesGPUTest:
 
         def record_staging(*args, **kwargs):
             result = prepare(*args, **kwargs)
-            staged.append(tuple(tensor.clone() for tensor in result))
+            state, has_initial_state = result
+            if isinstance(state, GdnPrefillStatePages):
+                reads = state.read_indices
+                present = reads >= 0
+                recurrent = state.pool.new_zeros((reads.numel(), *state.pool.shape[1:]))
+                recurrent[present] = state.pool[reads[present]]
+            else:
+                recurrent = state.clone()
+            staged.append((recurrent, has_initial_state.clone()))
             return result
 
         with patch.object(backend, "_prepare_prefill_state_inputs", record_staging):

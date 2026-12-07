@@ -346,6 +346,7 @@ class KimiMegaMoERunner:
         topk_weights: torch.Tensor,
         weights: object,
         max_tokens: int,
+        live_requests: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the routed experts of this rank's rows.
 
@@ -356,6 +357,8 @@ class KimiMegaMoERunner:
             weights: This rank's ``prepare_kimi_mega_moe_weights`` result.
             max_tokens: Largest local token count over all ranks this step;
                 every rank passes the same value.
+            live_requests: Optional device int32 (live, padded) request pair.
+                None routes every staged row; a pair masks graph filler rows.
 
         Returns:
             BF16 ``[local_tokens, hidden]``, a view of the workspace valid until
@@ -385,7 +388,12 @@ class KimiMegaMoERunner:
                 and target.stride() == source.stride()
             ):
                 target.copy_(source)
-        workspace.ids[tokens:].fill_(-1)
+        if live_requests is None:
+            workspace.ids[tokens:].fill_(-1)
+        else:
+            from tokenspeed_kernel.ops.moe._triton.row_mask import mask_padded_routes
+
+            mask_padded_routes(workspace.ids, tokens, live_requests)
         workspace._compile_quantizer()
         stream = torch.cuda.current_stream()
         if tokens:

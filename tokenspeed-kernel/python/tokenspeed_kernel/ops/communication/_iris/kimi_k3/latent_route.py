@@ -32,11 +32,11 @@ from tokenspeed_kernel.ops.communication._iris.synchronization import wait_vmem
 
 K3_ROUTE_EXPERTS = gl.constexpr(896)
 K3_ROUTE_TOPK = gl.constexpr(16)
-# kimi3_sigmoid_bias_topk_sorted's scratch: [896 * 8] arrival masks and 16
+# kimi3_sigmoid_bias_topk_sorted's scratch: [896 * 16] arrival masks and 16
 # counters, then the self-sorting launches' two [896] mask buffers, their two
 # arrival counters and the launch epoch.
-K3_ROUTE_SELF_MASKS = gl.constexpr(896 * 8 + 16)
-K3_ROUTE_SCRATCH_WORDS = 896 * 8 + 16 + 2 * 896 + 16
+K3_ROUTE_SELF_MASKS = gl.constexpr(896 * 16 + 16)
+K3_ROUTE_SCRATCH_WORDS = 896 * 16 + 16 + 2 * 896 + 16
 
 
 @gluon.jit

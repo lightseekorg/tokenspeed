@@ -160,7 +160,9 @@ def test_qwen4_mxfp4_plan_and_checkpoint(monkeypatch, backend, attn_tp):
                     torch.full((rows, cols // 32), 120 + expert_id, dtype=torch.uint8),
                 ),
             ]
-    load_qwen4_exp_weights(container, config, mapping, weights, include_visual=False)
+    load_qwen4_exp_weights(
+        container, config, mapping, weights, quant_config=None, include_visual=False
+    )
     # Rank 2 owns experts 4 and 5; loading other ranks must not overwrite them.
     for local_id, expert_id in enumerate([4, 5]):
         assert torch.all(experts.w13_weight[local_id] == expert_id + 1)

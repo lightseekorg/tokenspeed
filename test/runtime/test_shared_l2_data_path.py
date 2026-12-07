@@ -722,10 +722,13 @@ def test_a_load_is_refused_during_graph_capture(ranks, monkeypatch):
 
 def test_a_pool_rank_runs_no_other_host_cache_op(ranks):
     reader = ranks()
-    # A scheduler with a local Host L2 plans the write-back of a prompt's
-    # pages in the plan after the one that computes them.
+    # An LRU scheduler with a local Host L2 plans the write-through copy of a
+    # prompt's pages in the plan after the one that computes them.
     scheduler = ts.Scheduler(
         make_config(
+            prefix_cache_evict_policy="lru",
+            prefix_cache_gds_prefill_cost=None,
+            prefix_cache_gds_disk_block_costs=(),
             num_device_pages=32,
             max_scheduled_tokens=64,
             max_batch_size=8,
@@ -1053,3 +1056,18 @@ def test_gpu_a_prefill_graph_replay_waits_for_its_load(writer, ranks):
             capture.replay()
         stream.synchronize()
         assert_loaded(seen, writer)
+
+
+def test_fence_pending_transfers_is_noop_for_shared_l2_loads(ranks):
+    """Shared L2 RDMA reads stay off-SM and never fence the forward stream."""
+    reader = ranks()
+    reader.load(7, LOADED)
+    waited: list[object] = []
+
+    class _RecordingStream:
+        def wait_event(self, event) -> None:
+            waited.append(event)
+
+    reader.executor.fence_pending_transfers(_RecordingStream())
+    assert waited == []
+    reader.run_forward()

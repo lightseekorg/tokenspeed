@@ -130,37 +130,24 @@ def test_kimi3_shared_projection_falls_back_for_noncanonical_shape() -> None:
     torch.testing.assert_close(projected, expected)
 
 
-def test_kimi3_mla_projection_owns_schedule_selection() -> None:
+@pytest.mark.parametrize("is_cdna4", [True, False])
+def test_kimi3_mla_projection_owns_schedule_selection(is_cdna4: bool) -> None:
     weight = torch.randn(10, 5)
     with mock.patch.object(
         kimi3_module.Platform,
         "get",
-        return_value=SimpleNamespace(is_cdna4=True, is_cdna5=False),
+        return_value=SimpleNamespace(is_cdna4=is_cdna4, is_cdna5=False),
     ):
         decode = kimi3_mla_qkv_gate_projection(torch.ones(1, 5), weight, 6)
-        prefill = kimi3_mla_qkv_gate_projection(torch.ones(33, 5), weight, 6)
+        verify = kimi3_mla_qkv_gate_projection(torch.ones(512, 5), weight, 6)
+        prefill = kimi3_mla_qkv_gate_projection(torch.ones(513, 5), weight, 6)
 
     assert decode.packed is not None
+    assert verify.packed is not None
     assert prefill.packed is None
-    expected = torch.nn.functional.linear(torch.ones(33, 5), weight)
+    expected = torch.nn.functional.linear(torch.ones(513, 5), weight)
     torch.testing.assert_close(prefill.qkv, expected[:, :6])
     torch.testing.assert_close(prefill.gate, expected[:, 6:])
-
-
-def test_kimi3_mla_projection_preserves_non_cdna_prefill_schedule() -> None:
-    hidden_states = torch.ones(33, 5)
-    weight = torch.randn(10, 5)
-    with mock.patch.object(
-        kimi3_module.Platform,
-        "get",
-        return_value=SimpleNamespace(is_cdna4=False, is_cdna5=False),
-    ):
-        projection = kimi3_mla_qkv_gate_projection(hidden_states, weight, 6)
-
-    assert projection.packed is None
-    expected = torch.nn.functional.linear(hidden_states, weight)
-    torch.testing.assert_close(projection.qkv, expected[:, :6])
-    torch.testing.assert_close(projection.gate, expected[:, 6:])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

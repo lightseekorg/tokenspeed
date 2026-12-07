@@ -48,7 +48,6 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 FinishLog {
                     enabled: true,
                     request_stats,
-                    ttft_percentage: 0,
                 },
                 false,
                 None,
@@ -61,6 +60,7 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 "ok",
                 7,
                 1,
+                None,
                 None,
                 (std::time::SystemTime::now(), std::time::Instant::now()),
             );
@@ -85,6 +85,7 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 "duplicate",
                 12,
                 0,
+                None,
                 None,
                 (std::time::SystemTime::now(), std::time::Instant::now()),
             );

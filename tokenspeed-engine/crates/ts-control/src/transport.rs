@@ -405,6 +405,7 @@ pub fn output_batch(
         input_top_logprobs_idx: Vec::with_capacity(n),
         output_top_logprobs_val: Vec::with_capacity(n),
         output_top_logprobs_idx: Vec::with_capacity(n),
+        output_full_vocab_topk: Vec::new(),
     };
     for output in outputs {
         batch.request_timing.push(output.request_timing);
@@ -445,6 +446,20 @@ pub fn output_batch(
         let (top_values, top_ids) = output.output_top_logprobs.unwrap_or_default();
         batch.output_top_logprobs_val.push(top_values);
         batch.output_top_logprobs_idx.push(top_ids);
+        if !output.output_full_vocab_topk.is_empty() {
+            if batch.output_full_vocab_topk.is_empty() {
+                // Ordinary-only frames keep this column entirely unallocated.
+                batch.output_full_vocab_topk.reserve(n);
+                batch
+                    .output_full_vocab_topk
+                    .resize_with(batch.output_ids.len() - 1, Bytes::new);
+            }
+            batch
+                .output_full_vocab_topk
+                .push(output.output_full_vocab_topk.into());
+        } else if !batch.output_full_vocab_topk.is_empty() {
+            batch.output_full_vocab_topk.push(Bytes::new());
+        }
     }
     // Each optional column is per request only in a frame where some
     // request has an entry.
@@ -811,6 +826,7 @@ mod tests {
     fn a_round_s_outputs_go_out_with_the_engine_index_and_load() {
         let (mut transport, _requests, mut outputs) = transport(2);
         let output = StreamedOutput {
+            output_full_vocab_topk: Vec::new(),
             rid: "r0".to_owned(),
             request_timing: None,
             output_ids: vec![7, 8],
@@ -839,7 +855,15 @@ mod tests {
         let [EngineOutput::Batch(batch)] = <[_; 1]>::try_from(sent(&mut outputs)).unwrap() else {
             panic!("one output batch");
         };
-        assert_eq!(*batch, output_batch(vec![output], 2, load));
+        assert_eq!(*batch, output_batch(vec![output.clone()], 2, load));
+        assert_eq!(batch.output_full_vocab_topk.capacity(), 0);
+        let mut scored = output.clone();
+        scored.output_full_vocab_topk = vec![1, 2, 3];
+        let mixed = output_batch(vec![output.clone(), scored, output], 2, load);
+        assert_eq!(mixed.output_full_vocab_topk.len(), 3);
+        assert!(mixed.output_full_vocab_topk[0].is_empty());
+        assert_eq!(mixed.output_full_vocab_topk[1].as_ref(), &[1, 2, 3]);
+        assert!(mixed.output_full_vocab_topk[2].is_empty());
         assert_eq!(batch.reasoning_tokens, [1]);
         assert_eq!(batch.num_resident_tokens, Some(5_000_000_000));
         assert_eq!(batch.num_waiting_uncached_tokens, Some(3_000_000_000));

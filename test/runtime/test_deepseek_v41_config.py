@@ -57,7 +57,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41 import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import pack
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
-    _RECIPES,
+    cache_recipe,
     prepare_cache_setup,
 )
 from tokenspeed.runtime.layers.attention.registry import (
@@ -407,8 +407,8 @@ def test_config_selects_flash_recipe_and_checks_geometry(runtime_config, overlap
     profile = _resolve_attn_side(model, requested_backend=args.attention_backend)
     family = _resolve_cache_family(profile, attn)
     assert family == "deepseek_v41"
-    assert _RECIPES[family] is DeepseekV41Recipe
-    recipe = _RECIPES[family](
+    recipe = cache_recipe(
+        family,
         server_args=args,
         model_config=model,
         attn_config=attn,
@@ -419,6 +419,7 @@ def test_config_selects_flash_recipe_and_checks_geometry(runtime_config, overlap
         decode_input_tokens=1,
         overlap_schedule_depth=overlap_depth,
     )
+    assert isinstance(recipe, DeepseekV41Recipe)
     assert recipe.prefix_granularity == 256
     groups = recipe.groups()
     layout = pack(

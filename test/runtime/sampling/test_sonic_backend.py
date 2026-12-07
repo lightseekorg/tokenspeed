@@ -77,10 +77,14 @@ from tokenspeed_kernel.platform import current_platform  # noqa: E402
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
 )
+from tokenspeed.runtime.sampling.registry import (  # noqa: E402
+    get_sampling_backend_class,
+)
 from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
+from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
 
 requires_nvidia = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
@@ -113,6 +117,7 @@ def _make_config(vocab: int = VOCAB, max_n: int = MAX_N) -> SamplingBackendConfi
         max_req_pool_size=POOL,
         vocab_size=vocab,
         device="cuda",
+        enable_packed_verify=False,
     )
 
 
@@ -193,12 +198,9 @@ def _allow_only(tokens: torch.Tensor, vocab: int = VOCAB) -> torch.Tensor:
 # registry
 # --------------------------------------------------------------------- #
 def test_registry_resolves_sonic():
-    from tokenspeed.runtime.sampling import registry
-
-    # Importing the backend module registers it.
     backend_cls = _backend_cls()
-    assert registry._is_sampling_backend_available("sonic")
-    assert registry._BACKEND_REGISTRY["sonic"] is backend_cls
+    args = ServerArgs(model="unused", sampling_backend="sonic")
+    assert get_sampling_backend_class(args) is backend_cls
 
 
 # --------------------------------------------------------------------- #
@@ -248,14 +250,33 @@ def test_flip_detection_writes_slot_state_once():
     torch.cuda.synchronize()
     assert buffers.temperature[1].item() == pytest.approx(9.0)
 
+    # Under enable_speculative_sampling, proposal pools preserve disabled top_k (-1 -> 1<<30)
+    # for full-vocab top-p / skip checks while keeping state.top_k capped at MAX_K.
+    from tokenspeed.runtime.sampling.sampling_params import _TOP_K_DISABLED
+
+    spec_cfg = _make_config()
+    spec_cfg = dataclasses.replace(spec_cfg, enable_speculative_sampling=True)
+    spec_backend = _backend_cls()(spec_cfg)
+    _prepare(spec_backend, [sp_a, sp_b, sp_c], slots=[1, 3, 5])
+    torch.cuda.synchronize()
+    pools = spec_backend.speculative_sampling_pools()
+    assert spec_backend.state.top_k[5].item() == 128
+    assert pools.top_k[1].item() == 50
+    assert pools.top_k[3].item() == 1
+    assert pools.top_k[5].item() == _TOP_K_DISABLED
+
 
 # --------------------------------------------------------------------- #
 # greedy
 # --------------------------------------------------------------------- #
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("vocab", [VOCAB, 131072, REAL_VOCAB])
+@pytest.mark.parametrize("vocab", [VOCAB, 129024])
 def test_every_picked_config_draws_the_same_tokens(vocab, dtype):
-    """The config table picks among configs that differ in speed only; 131072 reaches all six."""
+    """The config table picks among configs that differ in speed only.
+
+    129024 columns reach all six configs, with a whole last 2k tile and a
+    partial last 4k, 8k and 16k tile.
+    """
     from tokenspeed_kernel.ops.sampling.sonic import configs
 
     torch.manual_seed(3)

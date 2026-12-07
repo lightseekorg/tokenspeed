@@ -64,6 +64,7 @@ from tokenspeed.runtime.execution.ascend_memory_saver_device import (  # noqa: E
 )
 from tokenspeed.runtime.execution.device import DeviceHandle  # noqa: E402
 from tokenspeed.runtime.execution.model_runner import ModelRunner  # noqa: E402
+from tokenspeed.runtime.execution.weight_loader import WeightLoader  # noqa: E402
 from tokenspeed.runtime.execution.weight_memory import WeightMemoryState  # noqa: E402
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod  # noqa: E402
 from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
@@ -161,20 +162,23 @@ def _runner(model: torch.nn.Module, booted_from: Path) -> ModelRunner:
     runner.device = "cpu"
     runner.gpu_id = 0
     runner.checkpoint_load_group = None
-    runner._disk_reload_shapes = None
     # Resident weights (no peer sharing), so disk reloads are allowed.
     runner.mapping = Mapping(rank=0)
     runner.model_config = SimpleNamespace(
-        model_path=str(booted_from), mapping=runner.mapping
+        model_path=str(booted_from), mapping=runner.mapping, revision=None
     )
     runner.server_args = SimpleNamespace(
         enable_memory_saver=False,
         weight_memory_policy=None,
         load_format="auto",
         download_dir=None,
+        model_loader_extra_config={},
         ext_yaml=None,
         weight_loader_prefetch_checkpoints=False,
         weight_loader_prefetch_num_threads=1,
+    )
+    runner._disk_reload_shapes = WeightLoader.checkpoint_shapes(
+        runner.model_config, model
     )
     return runner
 
@@ -183,7 +187,10 @@ def _device_handle(runner, drafter=None) -> DeviceHandle:
     handle = DeviceHandle.__new__(DeviceHandle)
     # No drafter round is pending for ``settle`` to finish.
     handle._executor = SimpleNamespace(
-        model_runner=runner, drafter=drafter, complete_pending_drafting=lambda: None
+        model_runner=runner,
+        draft_model_runner=None,
+        drafter=drafter,
+        complete_pending_drafting=lambda: None,
     )
     handle._l2 = None
     # No memory saver: weight loads skip the validity state.
@@ -219,7 +226,15 @@ def _saver_handle(model, startup, policy, monkeypatch, *, device):
     if device == "cuda":
         monkeypatch.setattr(torch.cuda, "synchronize", lambda _: None)
     handle_type = AscendMemorySaverDeviceHandle if device == "npu" else DeviceHandle
-    return handle_type(executor, weight_memory=state), runner, state
+    return (
+        handle_type(
+            executor,
+            weight_memory=state,
+            fence_l2_transfers_before_forward=False,
+        ),
+        runner,
+        state,
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])
@@ -545,6 +560,48 @@ def test_qwen3_update_requires_all_fused_sources(missing):
             model.load_weights(source.items())
 
 
+def test_a_wrapped_causal_lm_derives_once_at_the_session_end():
+    """A multimodal entry class is no BaseCausalLM; the causal LM it holds
+    still defers its derivation to the end of a chunked update."""
+    from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    class _LM(BaseCausalLM):
+        def __init__(self) -> None:
+            super().__init__(
+                config=SimpleNamespace(), mapping=SimpleNamespace(), encoder_only=True
+            )
+            self.proj = torch.nn.Linear(4, 4, bias=False)
+            self.derived: torch.Tensor | None = None
+            self.post_load_calls = 0
+
+        def post_load_weights(self) -> None:
+            self.post_load_calls += 1
+            self.derived = bind_or_copy(self.derived, self.proj.weight.detach() * 2)
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = _LM()
+
+        def load_weights(self, weights) -> None:
+            self.language_model.load_weights(weights)
+
+    wrapper = _Wrapper()
+    lm = wrapper.language_model
+    lm.load_weights([("proj.weight", torch.ones(4, 4))])
+    derived = lm.derived
+    with weight_update_session([wrapper], require_complete=False, cpu_group=None):
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 3.0))])
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 5.0))])
+        assert lm.post_load_calls == 1
+    assert lm.post_load_calls == 2
+    assert lm.derived is derived and torch.equal(derived, torch.full((4, 4), 10.0))
+    with pytest.raises(TypeError, match="complete weight update"):
+        with weight_update_session([wrapper], require_complete=True, cpu_group=None):
+            pass
+
+
 def test_qwen3_weight_discard_preserves_all_registered_buffers():
     model = make_qwen3_model(tied=True)
     rope = model.model.layers[0].self_attn.rotary_emb.cos_sin_cache
@@ -846,6 +903,39 @@ class TestPostLoadTransforms:
                 del module
 
         assert (self._transformed(layer=Repacked())) == (["layer (Repacked)"])
+
+    def test_reloadable_post_load_hooks_exempt_only_declared_hooks(self):
+        from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+        def checked_preprocessor(plan, w):
+            del plan, w
+
+        class Refreshable(torch.nn.Module):
+            def process_weights_after_loading(self, module) -> None:
+                del module
+
+        class Unknown(torch.nn.Module):
+            def process_weights_after_loading(self, module) -> None:
+                del module
+
+        class _ReloadableModel(BaseCausalLM):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.ok = Refreshable()
+                self.experts = _moe(checked_preprocessor)
+                self.other = Unknown()
+
+            def reloadable_post_load_hooks(self):
+                return frozenset(
+                    {
+                        Refreshable.process_weights_after_loading,
+                        checked_preprocessor,
+                    }
+                )
+
+        assert loader_module.post_load_transformed_modules(_ReloadableModel()) == [
+            "other (Unknown)"
+        ]
 
     def test_unquantized_dense_layers_are_not(self):
         layers = {}
@@ -1185,6 +1275,35 @@ def test_ascend_disk_refresh_draft_guard_applies_only_to_discard(
         torch.testing.assert_close(parameter, previous * (2 if ok else 1))
     for parameter, previous in zip(draft.parameters(), draft_before, strict=True):
         torch.testing.assert_close(parameter, previous)
+
+
+def test_non_peer_model_is_not_gated_by_weight_sharing_size(tmp_path, monkeypatch):
+    # `_TinyModel` has no peer controller, so `moe_weight_sharing_size` alone
+    # must not block the runner. A real peer owner is covered by
+    # test_peer_owner_without_owned_updates_is_refused_at_admission; startup
+    # rejects this non-owner configuration, so this only pins the runner path.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args, **_kwargs: None)
+    path = tmp_path / "step-1"
+    expected = _write_checkpoint(path, scale=7.0)
+    model = _TinyModel()
+    runner = _runner(model, path)
+    runner.device = "cuda"
+    runner.model_update = None
+    runner.mapping.moe_weight_sharing_size = 8
+
+    ok_disk, msg_disk = runner.update_weights_from_disk(
+        UpdateWeightFromDiskReqInput(model_path=str(path))
+    )
+    assert ok_disk, msg_disk
+    torch.testing.assert_close(model.w, expected["w"])
+    torch.testing.assert_close(model.b, expected["b"])
+
+    ok_mc, msg_mc = runner.update_weights_from_mooncake(
+        "v1", models=[model], require_complete=False
+    )
+    assert not ok_mc
+    assert "immutable" not in msg_mc
+    assert "--model-update-config" in msg_mc
 
 
 if __name__ == "__main__":

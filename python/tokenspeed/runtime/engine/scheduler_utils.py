@@ -124,6 +124,9 @@ def make_config(
     enable_l3_storage: bool,
     role: str,
     *,
+    prefix_cache_evict_policy: str,
+    prefix_cache_gds_prefill_cost: Sequence[float] | None,
+    prefix_cache_gds_disk_block_costs: Sequence[float],
     max_resident_requests: int,
     num_snapshot_pages: int,
     host_group_packing: Sequence[int],
@@ -146,6 +149,7 @@ def make_config(
     cache_groups: Sequence[CacheGroupConfig] | None = None,
     enable_mixed_prefill_decode: bool = False,
     enable_short_prefill_first: bool = False,
+    prefill_scheduling_policy: str | None = None,
     prefix_replay_tokens: int = 0,
     state_checkpoint_in_forward: bool = False,
     demote_superseded_state_checkpoints: bool = False,
@@ -161,8 +165,14 @@ def make_config(
     Args:
         num_device_pages: Device LCM blocks including the null page.
         max_scheduled_tokens: Per-step prefill token budget.
-        enable_short_prefill_first: Opt in to remaining-work ordering with
-            oldest-request protection; False preserves submission order.
+        enable_short_prefill_first: Legacy selector temporarily retained for
+            compatibility. New callers should select "short-prefill-first"
+            with prefill_scheduling_policy; existing callers should migrate.
+            With no explicit selection, False preserves submission order.
+        prefill_scheduling_policy: Explicit "fifo" or "short-prefill-first"
+            selection. None preserves enable_short_prefill_first and does not
+            require a scheduler wheel that supports the explicit selector.
+            Cannot be combined with enable_short_prefill_first=True.
         max_batch_size: Per-rank batch slots -- the most requests this rank
             runs at once (``--max-num-seqs`` over the attention-DP ranks).
         max_resident_requests: Per-rank requests that may own a request slot,
@@ -287,6 +297,11 @@ def make_config(
             ``SharedL2Config``: the Host pages are then the pool's proxy and
             hold no bytes. None without a pool.
     """
+    if prefill_scheduling_policy is not None and enable_short_prefill_first:
+        raise ValueError(
+            "--prefill-scheduling-policy cannot be combined with "
+            "--enable-short-prefill-first; choose one prefill policy"
+        )
     if not 0 <= prefix_replay_tokens <= (1 << 31) - 1:
         raise ValueError(
             "prefix_replay_tokens must fit a non-negative int32; "
@@ -342,18 +357,20 @@ def make_config(
     cfg.overlap_schedule_depth = overlap_schedule_depth
     cfg.disable_prefix_cache = disable_prefix_cache
     cfg.prefix_replay_tokens = prefix_replay_tokens
+    # Leave optional features at the binding's defaults on older engines.
+    # Explicit opt-ins still raise if the installed binding cannot support them.
     if state_checkpoint_in_forward:
-        # Set only when on: off is the binding's default, so the runtime keeps
-        # working with a scheduler wheel released before this field, where
-        # turning the option on raises AttributeError here instead of being
-        # ignored.
         cfg.state_checkpoint_in_forward = True
     if demote_superseded_state_checkpoints:
-        # Set only when on, as above.
         cfg.demote_superseded_state_checkpoints = True
     if drop_short_prompt_end_checkpoints:
-        # Likewise set only when on.
         cfg.drop_short_prompt_end_checkpoints = True
+    if prefix_cache_evict_policy != "lru":
+        cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
+    if prefix_cache_gds_prefill_cost is not None:
+        cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost
+    if prefix_cache_gds_disk_block_costs:
+        cfg.prefix_cache_gds_disk_block_costs = list(prefix_cache_gds_disk_block_costs)
     if checkpoint_retention_requests is not None:
         # Set only when given, as above: an older scheduler wheel keeps its
         # plain LRU by default and refuses an explicit value.
@@ -383,6 +400,14 @@ def make_config(
     if prefill_interval_min_decoding:
         # Set only when on, for the same reason.
         cfg.prefill_interval_min_decoding = prefill_interval_min_decoding
+    if prefill_scheduling_policy is not None:
+        # Resolve only an explicit selection: older wheels keep their default
+        # and legacy flag behavior, but must reject an unsupported new choice.
+        policies = {
+            "fifo": SchedulerConfig.PrefillSchedulingPolicy.Fifo,
+            "short-prefill-first": SchedulerConfig.PrefillSchedulingPolicy.ShortPrefillFirst,
+        }
+        cfg.prefill_scheduling_policy = policies[prefill_scheduling_policy]
     if enable_short_prefill_first:
         # Older scheduler wheels retain FIFO and reject an explicit opt-in.
         cfg.enable_short_prefill_first = True
@@ -868,10 +893,12 @@ def packed_block_tables_from_forward_op(
     page indices, null hole = 0 preserved, ragged-row padding -1. No
     base-offset companion -- the cache path never compacts.
 
-    All groups ride ONE H2D copy and one kernel rebuilds them into ONE device
-    storage; the returned per-group views share it, which is the
-    precondition of the routers' one-launch fill of every group
-    (``GroupTableStacks.fill``). Per-group uploads would fail its
+    On NPU, upload the absolute pinned host tables directly for both extends
+    and decodes so neither path launches the Ascend compact-row expansion
+    kernel. Otherwise all groups ride one compact H2D copy and one kernel
+    rebuilds them into one device storage; the returned per-group views share
+    it, which is the precondition of the routers' one-launch fill of every
+    group (``GroupTableStacks.fill``). Per-group uploads would fail its
     same-storage check and fall back to one launch per group. The copy
     carries the scheduler's compact row windows (``block_table_windows``)
     and their absolute spans (``block_table_spans``). The expansion fills
@@ -1044,6 +1071,55 @@ def packed_block_tables_from_forward_op(
             out_cpu[key] = torch.empty((rows, 0), dtype=torch.int32)
     if not packable:
         return PackedBlockTables(out, out_cpu)
+    pin_memory = device.type in ("cuda", "npu")
+    if device.type == "npu":
+        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+        # Upload the complete pinned host tables directly on Ascend to
+        # avoid _expand_block_table_rows_kernel on both prefill and decode.
+        packed = staged.to(device, non_blocking=True)
+    else:
+        packed = _expand_packed_windows(packable, total, device, pin_memory)
+        if host_tables:
+            staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+    if host_tables:
+        for key, arr, columns, offset, _ in packable:
+            shape = (arr.shape[0], columns)
+            size = shape[0] * shape[1]
+            out_cpu[key] = staged[offset : offset + size].view(shape)
+    for key, arr, columns, offset, _ in packable:
+        shape = (arr.shape[0], columns)
+        size = shape[0] * shape[1]
+        out[key] = packed[offset : offset + size].view(shape)
+    return PackedBlockTables(out, out_cpu)
+
+
+def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Tensor:
+    staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
+    staged_np = staged.numpy()
+    for _, arr, columns, offset, first in packable:
+        rows, width = arr.shape
+        shape = (rows, columns)
+        size = rows * columns
+        host = staged_np[offset : offset + size].reshape(shape)
+        if width == columns:
+            np.copyto(host, arr)
+        elif rows == 1:
+            start = int(first[0])
+            host[:, :start] = 0
+            host[:, start : start + width] = arr
+            host[:, start + width :] = -1
+        else:
+            # Write each slice once, including long null prefixes, without
+            # broadcasting a table-sized temporary on the decode thread.
+            for destination, source, start_raw in zip(host, arr, first, strict=True):
+                start = int(start_raw)
+                destination[:start] = 0
+                destination[start : start + width] = source
+                destination[start + width :] = -1
+    return staged
+
+
+def _expand_packed_windows(packable, total, device, pin_memory):
     from tokenspeed_kernel.ops.metadata import (
         BLOCK_TABLE_ROW_FIELDS,
         expand_block_table_rows,
@@ -1055,7 +1131,6 @@ def packed_block_tables_from_forward_op(
     # Fresh pinned stages per step (event-fenced; reuse races overlap).
     # arr is a read-only zero-copy view over the C++ buffer; np.copyto
     # reads it into our own writable pinned tensors (never writes back).
-    pin_memory = device.type in ("cuda", "npu")
     upload = torch.empty(fields + num_values, dtype=torch.int32, pin_memory=pin_memory)
     upload_np = upload.numpy()
     row_fields = upload_np[:fields].reshape(num_rows, BLOCK_TABLE_ROW_FIELDS)
@@ -1079,27 +1154,7 @@ def packed_block_tables_from_forward_op(
     expand_block_table_rows(
         upload[:fields].view(num_rows, BLOCK_TABLE_ROW_FIELDS), upload[fields:], packed
     )
-    for key, arr, columns, offset, _ in packable:
-        shape = (arr.shape[0], columns)
-        size = shape[0] * shape[1]
-        out[key] = packed[offset : offset + size].view(shape)
-    if host_tables:
-        staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
-        staged_np = staged.numpy()
-        for key, arr, columns, offset, first in packable:
-            rows, width = arr.shape
-            shape = (rows, columns)
-            size = shape[0] * shape[1]
-            host = staged_np[offset : offset + size].reshape(shape)
-            if width == shape[1]:
-                np.copyto(host, arr)
-            else:
-                for row, start in enumerate(first):
-                    host[row, :start] = 0
-                    host[row, start : start + width] = arr[row]
-                    host[row, start + width :] = -1
-            out_cpu[key] = staged[offset : offset + size].view(shape)
-    return PackedBlockTables(out, out_cpu)
+    return packed
 
 
 def _classify_param(name: str) -> str:
@@ -1180,14 +1235,17 @@ def log_gpu_memory_summary(
     kv_pool=None,
     draft_kv_pool=None,
     device: str = "cuda",
+    *,
+    host_backed_parameter_ids: set[int],
 ) -> None:
     """Log a per-rank accelerator memory breakdown after cache allocation.
 
     Weight groups are summed from the model's parameters and buffers (deduped
-    by storage pointer). A draft model (speculative decoding) is summed
-    separately into its own row. KV cache, graph allocations, and non-torch
-    allocations are derived from the selected device's allocator and driver
-    views. Best-effort: never raises into startup.
+    by storage pointer). host_backed_parameter_ids identifies parameters
+    backed by host memory, including CUDA views into mapped host-NUMA tables.
+    The draft model is summed separately. KV cache, graph allocations, and
+    non-torch allocations are derived from the selected device's allocator
+    and driver views. Best-effort: never raises into startup.
     """
     try:
         GB = 1024**3
@@ -1202,14 +1260,24 @@ def log_gpu_memory_summary(
         }
         seen: set[int] = set()
 
+        vmm_bytes = 0
+
         def _accumulate(name, tensor, sink):
+            nonlocal vmm_bytes
             if tensor is None or tensor.device.type != device_type:
+                return
+            if id(tensor) in host_backed_parameter_ids:
                 return
             ptr = tensor.data_ptr()
             if ptr in seen:
                 return
             seen.add(ptr)
-            sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            physical_bytes = getattr(tensor, "engram_vmm_bytes", None)
+            if physical_bytes is None:
+                sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            else:
+                sink[_classify_param(name)] += physical_bytes
+                vmm_bytes += physical_bytes
 
         for n, p in model.named_parameters():
             _accumulate(n, p, groups)
@@ -1243,10 +1311,10 @@ def log_gpu_memory_summary(
         # Allocated beyond the classified target+draft weights and the KV pool is
         # activations + captured-graph private pools; non-torch is
         # context/NCCL/DeepEP.
-        activations_and_graphs = max(
-            0.0, allocated - weights_total - draft_gb - kv_cache_gb
-        )
-        non_torch = max(0.0, device_used - reserved)
+        vmm_gb = vmm_bytes / GB
+        torch_weights = weights_total + draft_gb - vmm_gb
+        activations_and_graphs = max(0.0, allocated - torch_weights - kv_cache_gb)
+        non_torch = max(0.0, device_used - reserved - vmm_gb)
 
         rows = [
             ("Attention weights", groups["attention_weights"] / GB),

@@ -32,7 +32,10 @@ from tokenspeed_kernel.ops.kvcache.offload import (
     seed_rows,
 )
 
-from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadConfig
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
+    KVOffloadConfig,
+    metadata_element_size,
+)
 
 
 @dataclass
@@ -45,7 +48,7 @@ class OffloadField:
     seeded: torch.Tensor  # Per-request flag preventing repeated history preload.
     miss_ids: torch.Tensor  # Miss history IDs at first occurrences; -1 otherwise.
     miss_dst: torch.Tensor  # GPU destination rows paired with miss_ids.
-    indices: torch.Tensor  # Top-K GPU read rows, preserving order and duplicates.
+    indices: torch.Tensor  # Int32 Top-K read rows; order/duplicates are preserved.
     entry_dest: torch.Tensor  # GPU row per first selection occurrence (scratch).
     hash_keys: torch.Tensor  # Global hash IDs; empty when using a shared table.
     hash_owners: torch.Tensor  # Global hash owner indices; empty for shared tables.
@@ -110,11 +113,13 @@ class SparseKVOffload:
             ):
                 raise ValueError("offloaded fields require contiguous pinned host rows")
 
-            def ints(n, fill=0):
-                return torch.full((n,), fill, dtype=torch.int32, device=arena.device)
+            def ints(name, n, fill):
+                dtype = torch.int64 if metadata_element_size(name) == 8 else torch.int32
+                return torch.full((n,), fill, dtype=dtype, device=arena.device)
 
             metadata = {
                 key: ints(
+                    key,
                     count,
                     (
                         -1

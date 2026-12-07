@@ -31,8 +31,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::runtime::Runtime;
-use zeromq::{PullSocket, PushSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
+use tokio::{net::TcpListener, runtime::Runtime};
+
+use crate::net::zmtp::{Connection, ReceiveLimits};
+
+mod zmtp;
 
 /// A socket failure at startup.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +54,14 @@ pub enum NetError {
 const OUTGOING_CAPACITY: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+// PD/EPD sockets carry metadata, not KV/embedding payloads. Bound both the
+// advertised body and multipart retention before the codec buffers either.
+const CONTROL_RECEIVE_LIMITS: ReceiveLimits = ReceiveLimits {
+    max_frame_bytes: 64 * 1024 * 1024,
+    max_message_bytes: 64 * 1024 * 1024,
+    max_frames: 1024,
+};
 
 /// A control message that could not be queued. Callers must fail the
 /// associated request, or retry an idempotent notification on a later poll.
@@ -149,13 +160,21 @@ async fn send_messages(
     let mut socket = None;
     while let Some(message) = lease.next(&mut queue, idle_timeout).await {
         if socket.is_none() {
-            let mut push = PushSocket::new();
-            match tokio::time::timeout(io_timeout, push.connect(&lease.address)).await {
-                Ok(Ok(())) => socket = Some(push),
-                result => {
+            let connected = tokio::time::timeout(
+                io_timeout,
+                Connection::connect(&lease.address, CONTROL_RECEIVE_LIMITS),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "PD connection timed out")
+            })
+            .and_then(|connected| connected);
+            match connected {
+                Ok(push) => socket = Some(push),
+                Err(error) => {
                     tracing::warn!(
                         endpoint = lease.address,
-                        ?result,
+                        %error,
                         discarded = queue.len(),
                         "cannot reach a PD peer; discarding its control backlog"
                     );
@@ -167,12 +186,18 @@ async fn send_messages(
                 }
             }
         }
-        let Ok(frames) = ZmqMessage::try_from(message.frames.clone()) else {
-            continue;
-        };
         let push = socket.as_mut().expect("connected above");
-        match tokio::time::timeout(io_timeout, push.send(frames)).await {
+        match tokio::time::timeout(io_timeout, push.send(&message.frames)).await {
             Ok(Ok(())) => {}
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                // Validation precedes every write, so the stream and queued
+                // messages are still usable. Drop only the rejected message.
+                tracing::warn!(
+                    endpoint = lease.address,
+                    %error,
+                    "invalid local PD message; skipping it"
+                );
+            }
             result => {
                 tracing::warn!(
                     endpoint = lease.address,
@@ -224,58 +249,21 @@ impl Sockets {
             .worker_threads(1)
             .thread_name("ts-pd-net")
             .enable_all()
-            .build()?;
-        let address = if host.contains(':') {
-            format!("tcp://[{host}]:{port}")
-        } else {
-            format!("tcp://{host}:{port}")
-        };
-        let (pull, port) = runtime.block_on(async {
-            let mut pull = PullSocket::new();
-            let bound = pull.bind(&address).await?.to_string();
-            let port = bound
-                .rsplit(':')
-                .next()
-                .and_then(|port| port.parse().ok())
-                .ok_or(NetError::Port(bound.clone()))?;
-            Ok::<_, NetError>((pull, port))
-        })?;
-        runtime.spawn(async move {
-            let mut pull = pull;
-            let mut consecutive_errors: u32 = 0;
-            loop {
-                match pull.recv().await {
-                    Ok(message) => {
-                        consecutive_errors = 0;
-                        if incoming.send(message.into_vec()).is_err() {
-                            return;
-                        }
-                    }
-                    Err(zeromq::ZmqError::NoMessage) => {
-                        tracing::warn!("PD control socket closed");
-                        return;
-                    }
-                    Err(error) => {
-                        // `PullSocket::recv` already disconnects only the failing
-                        // peer (e.g. a peer whose PUSH timed out and closed mid-frame);
-                        // keep serving the remaining and reconnecting peers. Back off
-                        // briefly on repeated errors so an unexpected non-consuming
-                        // failure cannot spin hot or flood logs.
-                        consecutive_errors = consecutive_errors.saturating_add(1);
-                        tracing::warn!(
-                            %error,
-                            consecutive_errors,
-                            "PD control peer disconnected with error"
-                        );
-                        if consecutive_errors >= 2 {
-                            let delay_ms =
-                                5u64.saturating_mul(1u64 << (consecutive_errors - 2).min(5));
-                            tokio::time::sleep(Duration::from_millis(delay_ms.min(100))).await;
-                        }
-                    }
-                }
-            }
-        });
+            .build()
+            .map_err(NetError::Runtime)?;
+        let (listener, port) = runtime
+            .block_on(async {
+                let listener = TcpListener::bind((host, port)).await?;
+                let port = listener.local_addr()?.port();
+                Ok::<_, std::io::Error>((listener, port))
+            })
+            .map_err(zeromq::ZmqError::from)?;
+        runtime.spawn(zmtp::serve(
+            listener,
+            incoming,
+            CONTROL_RECEIVE_LIMITS,
+            io_timeout,
+        ));
         Ok(Self {
             runtime,
             outgoing: Arc::new(Mutex::new(HashMap::new())),
@@ -402,6 +390,81 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn official_zeromq_push_and_pull_interoperate_with_pd() {
+        use zeromq::{Socket, SocketRecv, SocketSend, ZmqMessage};
+
+        let (incoming, received) = mpsc::channel();
+        let pd = Sockets::start("127.0.0.1", incoming).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let frames = vec![
+            ascii("CancelAck"),
+            ascii(7),
+            Bytes::new(),
+            Bytes::from(vec![42u8; 65537]),
+        ];
+        runtime.block_on(async {
+            let mut push = zeromq::PushSocket::new();
+            push.connect(&format!("tcp://127.0.0.1:{}", pd.port()))
+                .await
+                .unwrap();
+            push.send(ZmqMessage::try_from(frames.clone()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                frames
+            );
+
+            let mut pull = zeromq::PullSocket::new();
+            let endpoint = pull.bind("tcp://127.0.0.1:0").await.unwrap();
+            let port = endpoint
+                .to_string()
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            pd.send("127.0.0.1", port, frames.clone()).unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), pull.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.into_vec(), frames);
+        });
+    }
+
+    #[test]
+    fn an_oversized_outbound_handshake_retires_its_connection() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (incoming, _) = mpsc::channel();
+        let sender = Sockets::start("127.0.0.1", incoming).unwrap();
+        sender
+            .send("127.0.0.1", port, vec![ascii("queued")])
+            .unwrap();
+        let mut stream = accept_with_deadline(&listener);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut greeting = [0u8; 64];
+        stream.read_exact(&mut greeting).unwrap();
+        stream.write_all(&greeting).unwrap();
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).unwrap();
+        let mut ready = vec![0u8; usize::from(header[1])];
+        stream.read_exact(&mut ready).unwrap();
+        stream.write_all(&[0x06]).unwrap();
+        stream.write_all(&65537u64.to_be_bytes()).unwrap();
+        assert_disconnected(&mut stream);
+        wait_until(|| sender.outgoing.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn a_pushed_message_reaches_the_pull_socket() {
@@ -659,9 +722,229 @@ mod tests {
         assert_eq!(parse_uint(b"4a", 100), None);
     }
 
+    fn raw_push(port: u16) -> std::net::TcpStream {
+        let ready_body = b"\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH";
+        let mut ready = vec![0x04, ready_body.len() as u8];
+        ready.extend_from_slice(ready_body);
+        raw_peer(port, &ready)
+    }
+
+    fn raw_peer(port: u16, ready: &[u8]) -> std::net::TcpStream {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        raw_handshake(stream, ready)
+    }
+
+    fn raw_handshake(mut stream: std::net::TcpStream, ready: &[u8]) -> std::net::TcpStream {
+        use std::io::{Read, Write};
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut greeting = [0u8; 64];
+        greeting[0] = 0xff;
+        greeting[9] = 0x7f;
+        greeting[10] = 3;
+        greeting[12..16].copy_from_slice(b"NULL");
+        stream.write_all(&greeting).unwrap();
+        let mut server_greeting = [0u8; 64];
+        stream.read_exact(&mut server_greeting).unwrap();
+
+        stream.write_all(ready).unwrap();
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x04);
+        let mut body = vec![0u8; usize::from(header[1])];
+        stream.read_exact(&mut body).unwrap();
+        stream
+    }
+
+    fn assert_disconnected(stream: &mut std::net::TcpStream) {
+        use std::io::{ErrorKind, Read};
+
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) => {}
+            result => panic!("malformed peer was not disconnected: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_local_messages_preserve_the_connection_and_backlog() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = format!("tcp://127.0.0.1:{port}");
+        let (incoming, _) = mpsc::channel();
+        let sender = Sockets::start("127.0.0.1", incoming).unwrap();
+        sender
+            .send("127.0.0.1", port, vec![ascii("warmup")])
+            .unwrap();
+        let stream = accept_with_deadline(&listener);
+        // Hold the handshake so every message is queued before sending starts.
+        // Shared bodies exceed the byte budgets without allocating 64 MiB.
+        let chunk = Bytes::from(vec![0u8; 1 << 20]);
+        for frames in [
+            vec![],
+            vec![Bytes::new(); CONTROL_RECEIVE_LIMITS.max_frames + 1],
+            vec![chunk; CONTROL_RECEIVE_LIMITS.max_message_bytes / (1 << 20) + 1],
+        ] {
+            sender.send_coalesced("127.0.0.1", port, frames).unwrap();
+        }
+        for message in ["Cancel", "CancelAck"] {
+            sender
+                .send_coalesced("127.0.0.1", port, vec![ascii(message)])
+                .unwrap();
+        }
+        let pending = sender.outgoing.lock().unwrap()[&address].pending.clone();
+        assert_eq!(pending.lock().unwrap().len(), 5);
+
+        let ready = b"\x04\x1a\x05READY\x0bSocket-Type\x00\x00\x00\x04PULL";
+        let mut stream = raw_handshake(stream, ready);
+        let expected = b"\x00\x06warmup\x00\x06Cancel\x00\x09CancelAck";
+        let mut received = vec![0u8; expected.len()];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+        wait_until(|| pending.lock().unwrap().is_empty());
+
+        // A later retry also uses this stream after all reservations are freed.
+        sender
+            .send_coalesced("127.0.0.1", port, vec![ascii("CancelAck")])
+            .unwrap();
+        let mut retried = [0u8; 11];
+        stream.read_exact(&mut retried).unwrap();
+        assert_eq!(&retried, b"\x00\x09CancelAck");
+    }
+
+    #[test]
+    fn a_send_timeout_retires_the_partial_connection_before_retry() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (incoming, _) = mpsc::channel();
+        let sender = Sockets::with_timeouts(
+            "127.0.0.1",
+            0,
+            incoming,
+            Duration::from_secs(1),
+            IDLE_TIMEOUT,
+        )
+        .unwrap();
+        // Stop reading after the handshake to back up the TCP send buffer.
+        sender
+            .send("127.0.0.1", port, vec![Bytes::from(vec![0u8; 8 << 20])])
+            .unwrap();
+        let ready = b"\x04\x1a\x05READY\x0bSocket-Type\x00\x00\x00\x04PULL";
+        let mut stalled = raw_handshake(accept_with_deadline(&listener), ready);
+        let mut header = [0u8; 9];
+        stalled.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x02);
+        assert_eq!(u64::from_be_bytes(header[1..].try_into().unwrap()), 8 << 20);
+        wait_until(|| sender.outgoing.lock().unwrap().is_empty());
+
+        // The next control message must arrive on a new, fully handshaken stream.
+        sender
+            .send("127.0.0.1", port, vec![ascii("CancelAck")])
+            .unwrap();
+        let mut retried = raw_handshake(accept_with_deadline(&listener), ready);
+        let mut bytes = [0u8; 11];
+        retried.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"\x00\x09CancelAck");
+    }
+
+    #[test]
+    fn ready_at_the_handshake_limit_allows_larger_data_frames() {
+        use std::io::Write;
+
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let mut body = b"\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH\x01x".to_vec();
+        let metadata_len = 65536 - body.len() - 4;
+        body.extend_from_slice(&(metadata_len as u32).to_be_bytes());
+        body.resize(65536, b'x');
+        let mut ready = vec![0x06];
+        ready.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        ready.extend_from_slice(&body);
+        let mut stream = raw_peer(receiver.port(), &ready);
+
+        let payload = vec![42u8; 65537];
+        stream.write_all(&[0x02]).unwrap();
+        stream
+            .write_all(&(payload.len() as u64).to_be_bytes())
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![Bytes::from(payload)]
+        );
+    }
+
+    #[test]
+    fn receive_limits_apply_before_the_ready_handshake() {
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let mut header = vec![0x06];
+        header.extend_from_slice(&65537u64.to_be_bytes());
+        let mut stream = raw_peer(receiver.port(), &header);
+        assert_disconnected(&mut stream);
+        let (unused, _) = mpsc::channel();
+        let healthy = Sockets::start("127.0.0.1", unused).unwrap();
+        healthy
+            .send(
+                "127.0.0.1",
+                receiver.port(),
+                vec![ascii("after bad handshake")],
+            )
+            .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![ascii("after bad handshake")]
+        );
+    }
+
+    #[test]
+    fn invalid_frames_disconnect_only_the_offending_peer() {
+        use std::io::Write;
+
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let (unused, _) = mpsc::channel();
+        let healthy = Sockets::start("127.0.0.1", unused).unwrap();
+        let mut attacks = vec![b"CancelAck".to_vec()];
+        for length in [
+            CONTROL_RECEIVE_LIMITS.max_frame_bytes as u64 + 1,
+            u64::from_be_bytes(*b"ancelAck"),
+            u64::MAX,
+        ] {
+            let mut bytes = vec![0x02];
+            bytes.extend_from_slice(&length.to_be_bytes());
+            attacks.push(bytes);
+        }
+        attacks.push([0x01, 0x00].repeat(CONTROL_RECEIVE_LIMITS.max_frames + 1));
+        for (attempt, bytes) in attacks.into_iter().enumerate() {
+            let mut stream = raw_push(receiver.port());
+            stream.write_all(&bytes).unwrap();
+            // EOF/reset, not a timeout: the header is rejected without waiting
+            // for its claimed body and the malformed message is never delivered.
+            assert_disconnected(&mut stream);
+            let ack = crate::wire::cancellation_ack_frames(attempt as u64, "test-cache", 0);
+            healthy
+                .send("127.0.0.1", receiver.port(), ack.clone())
+                .unwrap();
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), ack);
+        }
+    }
+
     #[test]
     fn a_truncated_peer_stream_does_not_close_the_pull_socket() {
-        use std::io::{Read, Write};
+        use std::io::Write;
 
         let (incoming, received) = mpsc::channel();
         let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
@@ -670,32 +953,9 @@ mod tests {
 
         // Complete a ZMTP 3.0 NULL + PUSH READY handshake over raw TCP, then
         // send a truncated message frame and drop the stream so `PullSocket`
-        // observes `Codec Error: bytes remaining in stream`.
+        // observes a truncated frame error.
         {
-            let mut stream = std::net::TcpStream::connect(("127.0.0.1", receiver.port())).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut greeting = [0u8; 64];
-            greeting[0] = 0xff;
-            greeting[9] = 0x7f;
-            greeting[10] = 3; // ZMTP major 3
-            greeting[11] = 0; // ZMTP minor 0
-            greeting[12..16].copy_from_slice(b"NULL");
-            stream.write_all(&greeting).unwrap();
-            let mut server_greeting = [0u8; 64];
-            stream.read_exact(&mut server_greeting).unwrap();
-
-            let ready_body = b"\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH";
-            let mut ready = Vec::with_capacity(2 + ready_body.len());
-            ready.push(0x04); // short command frame
-            ready.push(ready_body.len() as u8);
-            ready.extend_from_slice(ready_body);
-            stream.write_all(&ready).unwrap();
-            let mut hdr = [0u8; 2];
-            stream.read_exact(&mut hdr).unwrap();
-            let mut body = vec![0u8; hdr[1] as usize];
-            stream.read_exact(&mut body).unwrap();
+            let mut stream = raw_push(receiver.port());
 
             // Claim a 10-byte message frame but only transmit 2 bytes before EOF.
             stream.write_all(&[0x00, 10, b'h', b'i']).unwrap();

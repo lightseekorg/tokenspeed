@@ -297,13 +297,38 @@ def test_mha_prefill_token_stride_and_request_count(window):
         run([1], views=False)
 
 
-# FP8 caches run the products on the F8F6F4 MFMA, a separate set of variants.
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("window", [-1, 127, 2047])
-# Head dim 256 (24 query heads over 4 KV heads) runs single-buffered.
-@pytest.mark.parametrize(
-    "heads,kv_heads,dim", [(16, 2, 64), (24, 4, 256)], ids=["hd64", "hd256"]
-)
+def _extend_warmup_cases():
+    """Full attention, which adds the split and reduce variants, in every
+    dtype and head dim; each sliding window in both dtypes and both head
+    dims, one dtype per head dim.
+
+    FP8 caches run the products on the F8F6F4 MFMA, a separate set of
+    variants. Head dim 256 (24 query heads over 4 KV heads) runs
+    single-buffered."""
+    bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
+    heads = {"hd64": (16, 2, 64), "hd256": (24, 4, 256)}
+    cases = [
+        ("hd64", -1, bf16),
+        ("hd64", -1, fp8),
+        ("hd256", -1, bf16),
+        ("hd256", -1, fp8),
+        ("hd64", 127, fp8),
+        ("hd256", 127, bf16),
+        ("hd64", 2047, bf16),
+        ("hd256", 2047, fp8),
+    ]
+    return [
+        pytest.param(
+            window,
+            dtype,
+            *heads[head],
+            id=f"{head}-{window}-dtype{0 if dtype == bf16 else 1}",
+        )
+        for head, window, dtype in cases
+    ]
+
+
+@pytest.mark.parametrize("window,dtype,heads,kv_heads,dim", _extend_warmup_cases())
 def test_mha_extend_startup_warmup_covers_every_variant(
     window, dtype, heads, kv_heads, dim
 ):
@@ -752,6 +777,70 @@ def test_iris_lamport_allreduce_row_count(moe):
             )
 
     assert_warmup_covers((kernel,), lambda: compile_for(1), compile_for, (5, 16, 63))
+
+
+# The plain reduction, the one that folds GLM-5's TP8 MoE finalize (top-8
+# routes and a shared expert) into its read of the partial, and the one that
+# also writes the norm as FP8 codes and per-128 group scales.
+@pytest.mark.parametrize(
+    "moe_combine,fp8_out",
+    [(None, False), ((8, True), False), (None, True)],
+    ids=["plain", "moe_combine", "fp8_out"],
+)
+def test_iris_lamport_residual_rmsnorm_row_count(moe_combine, fp8_out):
+    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_arch_policy,
+    )
+    from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
+        LamportResidualRMSNorm,
+        iris_lamport_residual_rmsnorm,
+    )
+
+    width = 6144
+    data = torch.empty(width, device=DEVICE, dtype=torch.bfloat16)
+    heaps = tuple((1 << 40) + rank * (1 << 24) for rank in range(4))
+    policy = iris_arch_policy()
+
+    # Compile only, as above. The fused all-reduce + RMSNorm takes each
+    # window's row count, which follows the batch.
+    top_k, has_shared = moe_combine or (1, False)
+    # Without FP8 outputs the launch passes the norm output in their place.
+    codes = torch.empty(width, device=DEVICE, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(width // 128, device=DEVICE, dtype=torch.float32)
+    fp8_outputs = (codes, scales) if fp8_out else (data, data)
+
+    def compile_for(rows):
+        iris_lamport_residual_rmsnorm.warmup(
+            *(data,) * 7,
+            heaps,
+            rows,
+            data,
+            data,
+            *fp8_outputs,
+            RANK=0,
+            WIDTH=width,
+            MAX_LOCAL_ROWS=LamportResidualRMSNorm.MAX_ROWS // len(heaps),
+            EPS=1e-5,
+            CHUNKS=LamportResidualRMSNorm.CHUNKS,
+            ELEMENTS_PER_THREAD=8,
+            NUM_WARPS=LamportResidualRMSNorm.NUM_WARPS,
+            PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
+            WAIT_STORES=policy.wait_stores,
+            MOE_COMBINE=moe_combine is not None,
+            TOP_K=top_k,
+            HAS_SHARED=has_shared,
+            FP8_OUT=fp8_out,
+            num_warps=LamportResidualRMSNorm.NUM_WARPS,
+            grid=(1,),
+        )
+
+    assert_warmup_covers(
+        (iris_lamport_residual_rmsnorm,),
+        lambda: compile_for(1),
+        compile_for,
+        (4, 5, 16, 63, 128),
+    )
 
 
 def test_dsa_decode_scorer_table_width():

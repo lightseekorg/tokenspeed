@@ -181,6 +181,7 @@ def test_small_fp8_grids_with_padded_heads_match_reference(q_heads, kv_heads, ro
         k_scale=0.5,
         v_scale=1.0,
         enable_pdl=False,
+        prefill=False,
     )
     expected = torch_qsa_selected_attention(
         query, keys, values, selected, 1 / 16, 0.5, 1.0
@@ -201,7 +202,9 @@ def test_large_fp8_grids_refresh_across_split_boundary(enable_pdl):
     sm_count = torch.cuda.get_device_properties(0).multi_processor_count
 
     def kv_splits(rows):
-        return qsa_sparse._configuration(rows, 24, 2, 1, False, sm_count, 0)[2]
+        return qsa_sparse._configuration(
+            rows, 24, 2, 1, False, sm_count, 0, prefill=False
+        )[2]
 
     # Past 128 rows the wave model drops from two KV splits to one where a
     # second split would add a CTA wave; replay graphs on both sides of it.
@@ -227,6 +230,7 @@ def test_large_fp8_grids_refresh_across_split_boundary(enable_pdl):
             k_scale=0.5,
             v_scale=0.25,
             enable_pdl=enable_pdl,
+            prefill=False,
         )
 
     with assert_no_cute_compile():
@@ -290,6 +294,7 @@ def test_fp8_short_prefixes_and_private_tails_refresh_in_graph(rows, enable_pdl)
             k_scale=0.5,
             v_scale=0.25,
             enable_pdl=enable_pdl,
+            prefill=False,
         )
 
     graph = torch.cuda.CUDAGraph()
@@ -363,6 +368,7 @@ def test_fp8_pipeline_retirement_and_reuse_across_graph_replays(
         query_group=1,
         prefix_shared=prefix_shared,
         distinct_bf16_smem_slots=1,
+        prefill=False,
     )
 
     def run():
@@ -437,6 +443,7 @@ def test_fp8_copy_pipelines_preserve_identical_head_bits(enable_pdl, k_scale, v_
             k_scale=k_scale,
             v_scale=v_scale,
             enable_pdl=enable_pdl,
+            prefill=False,
         )
 
     graphs, outputs = [], []

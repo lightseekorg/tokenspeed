@@ -27,10 +27,9 @@ scheduler -- must see the request end exactly where the control plane ends
 it, so the accepted width is cut on the device, in place, before any of them
 reads it. A request that ends this round is marked stopped; the forward the
 overlap schedule already dispatched behind it then keeps nothing. Each row
-also reports to the control plane whether the device ended its request, so
-the control plane publishes a deferred decode state only on the device's
-word: ``REQUEST_ENDED``, which a deferred-state commit that could not
-complete the row's state raises to ``REQUEST_ENDED_INCOMPLETE``.
+also reports to the control plane whether the device ended its request
+(``REQUEST_ENDED``), so the control plane publishes a deferred decode state
+only on the device's word.
 """
 
 from __future__ import annotations
@@ -46,11 +45,10 @@ from tokenspeed_kernel.signature import (
     format_signatures,
 )
 
-__all__ = ["REQUEST_ENDED", "REQUEST_ENDED_INCOMPLETE", "apply_stop_conditions"]
+__all__ = ["REQUEST_ENDED", "apply_stop_conditions"]
 
 # A row's ``request_ends`` entry: 0 while its request runs on the device.
 REQUEST_ENDED = 1
-REQUEST_ENDED_INCOMPLETE = 2
 
 _BLOCK = 64
 
@@ -81,9 +79,11 @@ def _apply_stop_conditions_kernel(
     row_mask = rows < batch_size
     slots = tl.load(req_pool_indices_ptr + rows, mask=row_mask, other=padding_index)
     live = row_mask & (slots != padding_index)
+    # Keep masked gather addresses in bounds for Ascend's memory lowering.
+    safe_slots = tl.where(live, slots, 0)
     is_extend = rows < num_extends
-    valid = tl.load(valid_cache_lengths_ptr + slots, mask=live, other=0)
-    limits = tl.load(token_limits_ptr + slots, mask=live, other=0)
+    valid = tl.load(valid_cache_lengths_ptr + safe_slots, mask=live, other=0)
+    limits = tl.load(token_limits_ptr + safe_slots, mask=live, other=0)
 
     # Every output token of the row: the prefill sample at its request index,
     # a decode row's verify window at its fixed offset.
@@ -91,27 +91,26 @@ def _apply_stop_conditions_kernel(
     width = tl.where(is_extend, 1, DECODE_WIDTH)
     first_token = tl.where(
         is_extend,
-        rows,
-        num_prefill_outputs + (rows - num_extends) * DECODE_WIDTH,
+        rows.to(tl.int64),
+        num_prefill_outputs + (rows.to(tl.int64) - num_extends) * DECODE_WIDTH,
     )
     has_output = live & (~is_extend | (rows < num_prefill_outputs))
     token_mask = has_output[:, None] & (columns[None, :] < width[:, None])
-    tokens = tl.load(
-        output_tokens_ptr + first_token[:, None] + columns[None, :],
-        mask=token_mask,
-        other=-1,
-    )
+    token_offsets = tl.where(token_mask, first_token[:, None] + columns[None, :], 0)
+    tokens = tl.load(output_tokens_ptr + token_offsets, mask=token_mask, other=-1)
     is_stop = tl.zeros((BLOCK, WIDTH_PAD), dtype=tl.int1)
     for k in tl.static_range(NUM_STOP_IDS):
         stop_id = tl.load(
-            stop_token_ids_ptr + slots * NUM_STOP_IDS + k, mask=live, other=-1
+            stop_token_ids_ptr + safe_slots * NUM_STOP_IDS + k, mask=live, other=-1
         )
         is_stop = is_stop | ((tokens == stop_id[:, None]) & (stop_id[:, None] >= 0))
 
     # Extend rows: only the chunk that completes the prompt owes a token.
     input_lengths = tl.load(input_lengths_ptr + rows, mask=row_mask, other=0)
+    prompt_mask = row_mask & is_extend
+    prompt_rows = tl.where(prompt_mask, rows, 0)
     prompt_lengths = tl.load(
-        prompt_lengths_ptr + rows, mask=row_mask & is_extend, other=-1
+        prompt_lengths_ptr + prompt_rows, mask=prompt_mask, other=-1
     )
     completes_prompt = valid + input_lengths == prompt_lengths
     extend_stops = (
@@ -135,13 +134,15 @@ def _apply_stop_conditions_kernel(
     # broken invariant from walking the cache length backwards.
     budget = tl.maximum(limits - valid - 1, 0)
     kept = tl.minimum(tl.minimum(accepted, first_stop + 1), budget)
-    already_stopped = tl.load(stopped_ptr + slots, mask=live, other=0) != 0
+    already_stopped = tl.load(stopped_ptr + safe_slots, mask=live, other=0) != 0
     decode_stops = already_stopped | (first_stop < kept) | (kept >= budget)
     kept = tl.where(already_stopped, 0, kept)
 
     decode = live & ~is_extend
     tl.store(accept_lengths_ptr + rows, kept, mask=decode)
     stops = tl.where(is_extend, extend_stops, decode_stops)
+    # Use the original slots for the predicated write. The gather-only
+    # substitute at slot zero may belong to a live request.
     tl.store(stopped_ptr + slots, stops.to(tl.int1), mask=live)
     tl.store(request_ends_ptr + rows, tl.where(live & stops, ENDED, 0), mask=row_mask)
 
@@ -251,8 +252,7 @@ def apply_stop_conditions(
             live request.
         request_ends: ``[batch]`` int32, written for every row:
             ``REQUEST_ENDED`` when the device ended the row's request, in
-            this forward or an earlier one, else 0. A later commit that
-            defers decode state may raise it to ``REQUEST_ENDED_INCOMPLETE``.
+            this forward or an earlier one, else 0.
         num_extends: Leading requests that are extends.
         num_prefill_outputs: Leading extend requests that sampled a token.
         decode_width: Output tokens per decode request.

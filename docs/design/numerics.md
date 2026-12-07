@@ -20,8 +20,8 @@ deployment (fixed world size, parallel layout, model, kernels):
    operation order wherever the two engines are known to differ, so that a
    teacher-forced pass over a trainer-generated sequence reproduces the
    trainer's per-token logprobs bitwise. The switches this tightens are
-   listed under `alignment.trainer` below; each exists individually for
-   `auto`.
+   listed in the [Trainer alignment](#alignmenttrainer) section; each exists
+   individually for `auto`.
 
 It deliberately does **not** promise (yet — the layer exists in the
 hierarchy, unimplemented):
@@ -30,11 +30,13 @@ hierarchy, unimplemented):
    factorization (needs TP-invariant projection layouts on top of the
    vocab-block log-softmax of `alignment.trainer`).
 
-Two consequences of 3 are enforced at startup, so a model that cannot meet
-them is refused under rl-bitwise with the reason: MoE TP must be 1 (the
-slot-order MoE combine folds over the EP group inside the leaf), and the
-vocabulary must be a whole number of `BLOCKWISE_VOCAB_BLOCK`-wide blocks (the
-trainer's log-softmax folds fixed blocks). Switches that trade batch
+The standard RL policy enforces two consequences of 3 at startup: MoE TP
+must be 1 (the slot-order MoE combine folds over the EP group inside the
+leaf), and the vocabulary must be a whole number of
+`BLOCKWISE_VOCAB_BLOCK`-wide blocks (the trainer's log-softmax folds fixed
+blocks). Registered model policies define their own checkpoint storage and
+vocabulary requirements, while shared launch checks still apply to the
+resolved choices. Switches that trade batch
 invariance for speed are refused too: `--dense-fp8-small-m` (only batches
 inside the FP8 row windows project in FP8, so a row's bits follow the batch's
 row count) under rl-bitwise or `--batch-invariant-collectives`.
@@ -47,7 +49,7 @@ never reach it: `MuseSparkDecoderLayer.forward` raises on them.
 
 ## The hierarchy
 
-```
+```text
 numerics.mode                       --numerics {auto, rl-bitwise}
 ├── kernels.deterministic           fixed-reduction-order compute
 │   ├── no autotune                 disable_autotune (tactic choice is shape-
@@ -88,8 +90,9 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │   │                               so its per-element order is run-stable
 │   │                               but not batch-size-invariant; the NVLS
 │   │                               in-switch reduction's order follows the
-│   │                               row's offset in the buffer (section
-│   │                               below). MAX/MIN all-reduces are exact
+│   │                               row's offset in the buffer (see the
+│   │                               in-switch reduction section). MAX/MIN
+│   │                               all-reduces are exact
 │   │                               in any order and stay on NCCL. Gathers
 │   │                               move data and keep the multicast
 │   │                               kernels. The route reads only static
@@ -165,12 +168,13 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │   │                               attention require batch-invariant leaves;
 │   │                               physical cache addresses never determine
 │   │                               the reduction order
-│   └── per-row GEMMs               fixed-order GEMM leaves (see plans below)
+│   └── per-row GEMMs               fixed-order GEMM leaves (see kernel plans)
 ├── logprob.topology-invariant      (deferred) TP-invariant projection
 │                                   layouts on top of the vocab-block
 │                                   log-softmax of alignment.trainer
-└── alignment.trainer               the trainer's operation order (section
-                                    below); rl-bitwise folds every switch
+└── alignment.trainer               the trainer's operation order (see
+                                    trainer alignment); rl-bitwise folds every
+                                    switch
 ```
 
 Precedence: the envelope only ever tightens. It sets every switch it governs
@@ -191,7 +195,9 @@ expert combine. `--no-moe-cutlass-fused-finalize` selects a separate finalize
 reduction for both target and draft; `rl-bitwise` forces fusion off. The
 setting is fixed in each expert plan before warmup and CUDA graph capture.
 
-## alignment.trainer
+<a id="alignmenttrainer"></a>
+<a id="alignment-trainer"></a>
+## Trainer alignment (`alignment.trainer`)
 
 `--logprob-order blockwise-16384` and `blockwise-direct-16384` select
 16384-wide sum-exp blocks with the same subtraction forms as `blockwise`
@@ -200,20 +206,22 @@ the trainer's vocabulary-shard width independently of serving TP: folding
 eight narrow partials is not the same FP32 arithmetic as folding four wide
 partials. Prompt and output logprobs share the selected operation; logits
 and sampled tokens are unchanged. The model's existing rl-bitwise vocabulary
-eligibility remains a multiple of 32768.
+eligibility under the standard policy remains a multiple of 32768. Registered
+model policies apply their own checkpoint vocabulary requirements.
 
 The invariance layers make a deployment agree with itself. Trainer alignment
 makes it agree with a different program: the training framework's forward,
 whose arithmetic was never written to match an inference engine. Each switch
-below replaces one operation the engine performs differently from the trainer
-with the trainer's form. The table says what each switch changes: **forward
+in the following table replaces one operation the engine performs differently
+from the trainer with the trainer's form. The table says what each switch
+changes: **forward
 values** means every activation downstream moves (tokens can flip at ties,
 logprobs change); **logprobs only** means the sampled tokens are untouched
 and only the reported log-probabilities change.
 
 | Switch | Trainer form | Changes |
 | --- | --- | --- |
-| `--sampling-stream per-request` | Non-greedy rows draw from a Philox stream keyed by `(request seed, position)` only (`sampling.deterministic` above); the trainer plays back the sampled ids, so this is an invariance switch rather than an alignment one — T>0 rollouts need it | tokens at T>0 (not logprobs) |
+| `--sampling-stream per-request` | Non-greedy rows draw from a Philox stream keyed by `(request seed, position)` only (`sampling.deterministic` in the [numerics hierarchy](#the-hierarchy)); the trainer plays back the sampled ids, so this is an invariance switch rather than an alignment one — T>0 rollouts need it | tokens at T>0 (not logprobs) |
 | `--yarn-ramp-mask-device cpu` | Compute the `deepseek_yarn` linear ramp on CPU; `rl-bitwise` pins this choice. The computed ramp is transferred to the frequency device before interpolation | forward values |
 | `--yarn-frequency-device cuda` | Compute YaRN powers, divisions and interpolation on CUDA after transferring the CPU-built ramp; `rl-bitwise` pins this choice, overriding an explicit `cpu`. CPU and CUDA arithmetic can round differently | forward values |
 | `--mla-lora-scale runtime` | The `sqrt(hidden / lora_rank)` norm scales of LongCat-style MLA stay out of the `q_a_layernorm` / `kv_a_layernorm` weights and multiply `q` after `q_b_proj` and the latent after `kv_a_layernorm` in bf16, as the trainer does; the DSA indexer reads the unscaled `q_lora` | forward values |
@@ -262,7 +270,7 @@ rows and refuses any other plane. `candidate_lens_cpu` reaches every top-k
 leaf registered with the `candidate_lens_cpu` feature and no other. Index
 keys handed to `dsa_prefill_topk` as rows in workspace-row order (the
 query-context-parallel history gather over page-sharded caches,
-`docs/design/unified_path.md`) keep the plane's format -- `index_k_fp8` +
+[unified decode path](unified_path.md)) keep the plane's format -- `index_k_fp8` +
 `index_k_scale`, or `index_k_bf16` -- and reach only leaves declaring the
 `index_k_workspace_rows` feature for it (selection requires the feature,
 overrides included, and the keywords are routed by it), so a bf16 leaf that
@@ -288,7 +296,8 @@ or numerical path.
 Trainer alignment is a stronger claim than invariance and cannot be checked
 by the engine alone: a model earns `rl-bitwise` in
 `ModelProfile.numerics_envelopes` through the invariance harness *and* the
-teacher-forced comparison against a trainer dump described under Acceptance.
+teacher-forced comparison against a trainer dump described in the
+[Acceptance criteria](#acceptance) section.
 In-tree models do not declare it; the out-of-tree LongCat 2.0 plugin is the
 first candidate.
 
@@ -319,14 +328,15 @@ unequal between two prefills of different batches, and tokens diverging
 between two machines; with the fold all of them were bitwise equal. Every batch-invariant reduction therefore takes the
 fold (`AutoBackend.route`), the in-switch kernels serve only the performance
 routes, and a deployment that cannot afford the fold's traffic removes the
-reduction instead: `--tp-batch-invariant` (below) leaves the decode layer no
-cross-rank sum outside MoE.
+reduction instead: the
+[`--tp-batch-invariant` option](#parallel-layouts-and-the-envelope) leaves the
+decode layer no cross-rank sum outside MoE.
 
 ## Parallel layouts and the envelope
 
 The decode-side TP layouts under attention DP (`--attn-head-tp-size`,
 `--lm-head-tp-size`, `--dense-tp-size`, `--tp-batch-invariant`; see
-[Parallelism](../serving/parallelism.md#decode-side-tp-layouts-under-attention-dp))
+[Decode-side TP layouts under attention DP](../serving/parallelism.md#decode-side-tp-layouts-under-attention-dp))
 are explicit deployment choices. The envelope does not fold them in: a
 layout is part of the deployment the contract is stated for, not a switch
 the contract tightens, and `rl-bitwise` neither selects nor refuses one.
@@ -349,14 +359,21 @@ Within one deployment they keep the contract as follows.
   `o_proj` / `down_proj` run replicated or at TP1. `resolve_numerics`
   therefore warns when head TP runs under `rl-bitwise` without
   `--tp-batch-invariant attn`.
+- Weight-only block FP8 supports the batch-invariant dense layout: the
+  column-parallel `down_proj` retains codes/scales and computes with BF16
+  activations over the full intermediate dimension. Its FP32 scale multiply
+  rounds weights to BF16 before multiplication. This does not relax the
+  unquantized attention-output requirement or admit activation-quantized dense
+  layouts.
 - Topology invariance across layouts is not promised beyond that: the
   vocab-sharded log-softmax and the trainer-aligned fold remain the deferred
-  layers above, and a deployment advertising `rl-bitwise` with one of these
-  layouts must pass the invariance harness with that layout.
+  layers in the [numerics hierarchy](#the-hierarchy), and a deployment
+  advertising `rl-bitwise` with one of these layouts must pass the invariance
+  harness with that layout.
 
 ## Layout invariance of query context parallelism
 
-Every collective query context parallelism adds (`docs/design/unified_path.md`)
+Every collective query context parallelism adds ([unified decode path](unified_path.md))
 is data movement: row selection, the all-gather of rotated latent rows, index-K
 rows, gathered history rows, sampled rows and the planned prompt-logprob rows'
 activations, and the permutations between gather order and span order. The
@@ -371,8 +388,8 @@ different kernel tactics. The
 prompt logprobs in particular are the tensor-parallel path's bit for bit:
 once the planned rows are gathered, every rank runs the same chunk loop over
 the same rows against the same vocab-sharded head
-(`test/runtime/distributed/test_qcp_prompt_logprobs.py` asserts
-`torch.equal` against that path). Head TP over the query shards
+([QCP prompt-logprob tests](https://github.com/lightseekorg/tokenspeed/blob/main/test/runtime/distributed/test_qcp_prompt_logprobs.py)
+assert `torch.equal` against that path). Head TP over the query shards
 (`--attn-head-tp-size` equal to the shard group) adds the head exchanges —
 all-to-all transposes, permutations of bytes — and the `o_proj` tail. What
 can differ from the TP8 prefill baseline is therefore the output projection
@@ -383,7 +400,8 @@ Head TP with the row-parallel `o_proj` computes the same per-rank partials
 TP8 does, but reduce-scatters them to the shard rows where TP8 all-reduces.
 Under rl-bitwise (`--batch-invariant-collectives`) both collectives are the
 ordered fold (ranks 0..W-1 left to right in fp32, one rounding;
-`comm_backend/auto.py: route`), so **QCP with head TP sums `o_proj` exactly as
+[`AutoBackend.route`](https://github.com/lightseekorg/tokenspeed/blob/main/python/tokenspeed/runtime/distributed/comm_backend/auto.py)),
+so **QCP with head TP sums `o_proj` exactly as
 the TP8 engine does**, on any GPU set, and within the QCP engine the sharded
 extend (reduce-scatter) and the drafter's replicated decode steps
 (all-reduce) agree likewise. Known gap: the
@@ -391,7 +409,7 @@ GPU validation of this layout against a plain TP4 prefill engine matched
 tokens and logprobs bitwise on prompts within `index_topk`, while one
 prompt whose context exceeded it — the indexer's top-k selecting a strict
 subset of the history — kept the tokens but diverged in logprobs from
-position 0 (max |Δ| 3.96e-2); unresolved, so the statement above is
+position 0 (max |Δ| 3.96e-2); unresolved, so the preceding statement is
 validated within `index_topk` only.
 
 The head-replicated default (one GEMM over every head, the TP1 / trainer
@@ -453,10 +471,83 @@ vary without provider selection. These operators run inside the model, so the
 model builds their plans and passes them in (`kernel_plan=` on
 `dsa_prefill_topk` / `dsa_decode_topk`, `plan=` on `mla_project_value`). No
 in-tree model plans them yet, since none is verified under `rl-bitwise` (see
-the per-model verification below); out-of-tree models that are verified are
-the current callers.
+the [per-model verification criteria](#acceptance)); out-of-tree models that
+are verified are the current callers.
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
+
+<a id="draft-forward-batch-invariance---enable-draft-forward-batch-invariant"></a>
+### Draft forward batch invariance (`--enable-draft-forward-batch-invariant`)
+
+Under `--enable-speculative-sampling` a DFLASH draft's tokens enter the served
+trajectory, so the draft's rows must not move with the batch. Two of its
+operators do, and the flag replaces them. It is off by default, also under
+`rl-bitwise`; with it off the draft keeps the adaptive attention leaf and the
+library GEMM.
+
+**The flag needs a bitwise envelope** (`--numerics rl-bitwise`) and is refused
+under `auto`. It replaces those two operators only. The draft's other GEMMs
+(`fc`, the query side of `qkv_proj`, `o_proj`, the MLP, the head projection)
+plan batch-invariantly under a bitwise envelope alone; under `auto` they use
+the library GEMM, whose row bits follow the batch's row count, so the drafted
+tokens would still depend on the co-batch.
+
+**A batch-invariant `gemm.mm` leaf must exist for the draft's dtype.** The
+per-layer K|V slice is planned at construction with
+`plan_dense_gemm(batch_invariant=True)`, which selects a leaf that
+declares the `batch_invariant` feature and produces BF16 output from BF16
+inputs. The kernel tree registers none: its only such leaf, on gfx950, writes
+FP32 output, so it cannot serve a BF16 draft. On every platform a provider
+comes from outside the tree; without one the planning fails when the draft
+model is built and the launch stops, as for any other missing provider (see
+[Initialization-time kernel plans](#initialization-time-kernel-plans)).
+
+**Supported and verified: a DFLASH GQA draft whose layers all use a sliding
+window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
+window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops
+the launch when the draft model is built: another speculative algorithm, a
+DFlash2 or DSpark draft, an MLA draft, a draft with a full-attention layer, a
+quantized draft. None of these is verified.
+
+**The drafter attention backend must serve the flag.** Only `mha` and `triton`
+do. The MHA leaf reads the flag and passes it to every decode call, but the one
+decode kernel declaring `batch_invariant` is registered under the Triton
+solution, so a leaf pinned to `fa3`, `fa4` or `flashinfer` would fail kernel
+selection at its first draft decode. The leaf declares this as
+`supports_draft_forward_batch_invariance`, narrowed by its pinned solution as
+`supports_layer_window_sink` is, and `DFlash` checks it when it is built.
+`trtllm` and QSA do not read the flag, so their decode would stay
+batch-dependent while the K|V plan and the per-layer write follow it. In each
+case the launch stops. The check names the cause when the drafter's backend came
+from the target's `--attention-backend`, which the drafter takes only when
+`--drafter-attention-backend` is unset.
+
+* **Attention.** `mha_decode_with_kvcache` takes a required `batch_invariant`
+  argument, which the draft's `MHAAttnBackend` sets from the flag (the target's
+  backend does not). It selects the `triton_invariant_mha_decode_with_kvcache`
+  leaf, which folds each row's keys in index order in one program, in place of
+  the adaptive leaf whose key-split count follows the batch and SM count;
+  selection fails rather than falling back, and no split schedule is passed.
+  The leaf has no split dimension, so it costs time where the batch leaves the
+  device underfilled: a windowed block draft takes 1.75x the adaptive leaf's
+  time at batch 1 and matches it from batch 8, and an unwindowed row over 4K to
+  128K keys takes 5x to 12x at batch 1 (the
+  [invariant decode implementation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/mha/_triton/invariant_decode.py)
+  lists the measurements). It takes no logit cap and no q/k/v scales.
+* **Context K|V write.** The write multiplies the round's context rows, a count
+  the accepted lengths and the co-batch decide, by the draft's `qkv_proj`.
+  `DFlashAttention` plans the per-layer slice through
+  `plan_dense_gemm(batch_invariant=True)` at construction, so an unmet flag stops
+  the launch. Every round writes through the per-layer path: the stacked fused
+  write is off under the flag. Without the flag a round takes the fused write
+  when no prefill shares it, and that write rounds K once where the per-layer
+  write rounds it after the norm and again after the rotation. Left on, a
+  request's cache rows would follow whether another request prefills in its
+  round. The fused write needs one GEMM and one kernel launch for all layers;
+  the per-layer write needs a GEMM, a norm, a rotation and a scatter per layer.
+
+The flag changes these two operators only. The draft's other operators get
+their batch invariance from the numerics envelope.
 
 A planned attention leaf that can be recorded into a CUDA graph also declares
 the `cuda_graph` feature. `MLAAttnBackend` and `DSABackend` derive their graph
@@ -499,8 +590,9 @@ surface. A policy supplies its name, bitwise classification, launch resolver
 and checkpoint validator. Plugin discovery precedes CLI choices and launch
 validation; registrations update shared containers and roll back together if
 plugin loading fails. Every policy still passes the model profile gate.
-Only `rl-bitwise` inherits the RL switches and unquantized/vocab-block limits;
-a plugin owns its own policy without changing individual execution entry points.
+`rl-bitwise` uses the registered model policy when one exists, otherwise the
+standard RL switches and unquantized/vocab-block limits. A plugin owns its
+policy without changing individual execution entry points.
 
 The existing `gemm/mm` plan also accepts already quantized FP8 operands and
 canonical scales. Quantization stays in the caller's existing quantization
@@ -530,7 +622,7 @@ A returned logprob is the launch's `--logprob-order` applied to the row --
 `gather_token_logprobs` in `sampling/utils.py`, the one function both
 consumers call: `log_softmax(logits, -1, dtype=float32)` gathered at the token
 under `torch`, fixed-width blockwise reduction under `blockwise`
-(alignment.trainer above) -- with the logits produced by the same LM-head
+([trainer alignment](#alignmenttrainer)) -- with the logits produced by the same LM-head
 route the sampler takes (`LogitsProcessor._get_logits`: quantized or dense
 GEMM, the planned batch-invariant GEMM under rl-bitwise, the TP gather, softcap). The sampler's
 output logprobs and the prompt (input) logprobs of the SGLang dialect
@@ -552,7 +644,8 @@ its shard -- a block running into the next shard reads that shard's leading
 columns, gathered with the candidates -- and every rank adds the gathered
 block sums in block order. A block sum is the whole-row kernel's own
 reduction over rows of the same stride, so the logprob is the whole-row one
-bit for bit (`tokenspeed-kernel/test/ops/test_vocab_shard_logprobs.py`).
+bit for bit (see the
+[vocabulary-shard logprob tests](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/test/ops/test_vocab_shard_logprobs.py)).
 
 This comparison requires identical logits. With an ordinary unplanned GEMM,
 changing the prompt chunk size can change projection rounding; selecting a
@@ -565,7 +658,8 @@ an int64 key, reduced with MAX over the vocabulary group. This portable Triton
 kernel runs on CUDA, ROCm and Ascend; signed zeros have one canonical key so
 ties select the lowest global index. Ascend prepares this state before graph
 capture and uses HCCL for the reduction. Full-vocabulary callers retain the
-ordinary gather, dtype and sampling arithmetic above.
+ordinary gather, dtype, and sampling arithmetic described in the preceding
+paragraphs.
 
 Accepted stop tokens and length limits are applied on the device before
 recurrent-state commit and accepted-frontier updates. Ascend uses the same
@@ -597,7 +691,8 @@ large a chunk, a position landed in. The same holds across prefill chunks:
 positions are scored by the chunk that feeds them and assembled per request
 afterwards, so chunked prefill and prefix-cache hits do not change a prompt
 logprob either -- the admission probe is capped at `logprob_start_len`
-(`scheduler.md` §1) so every scored position is actually recomputed.
+([Scheduler admission](scheduler.md#1-admission-is-per-chunk)) so every scored
+position is actually recomputed.
 
 The current trainer defaults to negative cross-entropy, `-(log(sum_exp) - target)`,
 yielding `-0.0` for a certain token; `rl-bitwise` folds `torch` to `blockwise` to
@@ -612,7 +707,7 @@ so programmatic callers cannot silently switch arithmetic after the rename.
 
 A prefix hit resumes a prompt at the token count a previous request stopped
 at -- its prompt end, its finish, or a chunk end -- not at a page boundary
-(`docs/design/cache-concepts.md`, "Token-level prefix hits"). For attention
+(see [Cache concepts](cache-concepts.md), "Token-level prefix hits"). For attention
 layers this changes nothing: a query row depends only on the K/V rows it
 attends to, and chunked prefill already starts forwards at arbitrary
 positions, so a KV-only model produces the same tokens and logprobs with a
@@ -642,7 +737,8 @@ A capacity retraction suspends a request with its image -- every cache
 group's data blocks, the partial last page included, and the slot-state
 blob: the next step's inputs and draft candidates, the verifier's recorded
 draft distributions `q`, the drafter's stash, the sampling backend's
-per-request state (`docs/design/cache-concepts.md`, "Retraction image") --
+per-request state (see
+[Retraction image](cache-concepts.md#retraction-image-two-host-tiers-one-executor-one-ownership-translation)) --
 and the restore copies those bytes back into fresh Device pages and a fresh
 request-pool slot. Nothing is recomputed and no forward runs in between for
 that request; its continuation reads only the restored bytes, its tokens and
@@ -684,13 +780,57 @@ exactly one rank by a row-invariant leaf and the routes of a token folded in
 slot order (`--moe-combine-order slot`), which makes each route's value a
 pure function of the token and its logical expert's weights — replicas are
 byte-identical copies — and the output bitwise identical across rebalances.
-The envelope folds that combine in (alignment.trainer above), so the
+The envelope folds that combine in ([trainer alignment](#alignmenttrainer)), so the
 combination is accepted; `--enable-eplb` with the rank-order combine stays an
 `auto` launch. The load counters, the CPU-side algorithm and the P2P copies
 never enter the arithmetic; the dispatch algorithm stays static (required
-under rl-bitwise already) and drafts stay trivially placed.
+under rl-bitwise already). Drafts that opt in use their own placement and counters.
 
-## Acceptance
+## Model-owned RL arithmetic
+
+The public contract remains `--numerics rl-bitwise`. A model can implement it
+with a checkpoint-aware `RLNumericsPolicy`, registered through
+`register_model_rl_numerics(architecture, factory)`. The factory receives the
+checkpoint config, including explicit overrides, and returns a launch resolver
+and a checkpoint validator. Different architectures need not use identical
+rounding, precision, or logprob formulas to implement the same contract against
+their respective training references.
+
+The launch resolves the same registered architecture that the model loader
+uses, before worker environment export and process-group creation. This lets
+the model select its verified arithmetic and parallel mapping before those
+choices become fixed. Standard models retain the existing RL resolver.
+Plugins publish model policies and lightweight profile factories during the
+same registration pass used by every launcher. Both `auto` and `rl-bitwise`
+resolve checkpoint facts from those declarations without importing execution
+classes or replaying registration. Implementation imports remain owned by model
+construction and kernel planning.
+
+Consumers with a narrower qualification scope can inspect the selected policy
+with `launch_rl_numerics(server_args)` without applying the resolver again.
+
+Only the target's resolver runs: its choices apply to the shared launch. A
+draft policy contributes a checkpoint validator, not another launch rewrite.
+Validators must stand alone from their paired resolver. Draft models enforce
+launch- and role-dependent restrictions in their `configure_attention` hook,
+and each target/draft combination needs end-to-end qualification.
+
+The target and draft still independently pass `ModelProfile.numerics_envelopes`
+admission. Their actual checkpoint quantization and vocabulary then pass the
+selected model validator; omitting the checkpoint context for a registered
+policy is an error. Support for quantized checkpoints is opt-in per model,
+not a blanket relaxation of the standard unquantized gate. Plugin-load rollback
+removes model-policy registrations too.
+
+Registration does not establish numerical correctness. Each declared precision,
+layout, and execution scope needs the
+[invariance and independent trainer comparison](#acceptance). Unsupported
+combinations must fail explicitly. Policy
+selection must preserve explicitly supplied launch choices or reject them;
+it must not silently switch a deployment to a different numerical reference.
+
+<a id="acceptance"></a>
+## Acceptance criteria
 
 An envelope is verified end to end, not per switch, and `rl-bitwise` has two
 harnesses, both run against a deployment launched with `--numerics
@@ -718,7 +858,7 @@ set (the invariance prompts plus longer, chat-formatted ones), the trainer
 runs its forward over each `prompt + response` sequence and records, per
 sequence:
 
-```
+```text
 ids          int64[T]       prompt followed by response token ids
 logprob      float32[T-1]   log p(ids[t+1] | ids[:t+1]) at every position,
                             from the trainer's own log-softmax
@@ -755,10 +895,10 @@ the vendor leaf registers above it (any higher band), so plain selection
 takes it wherever it is installed and no host code names the vendor.
 The final subtraction follows the explicit form: `blockwise` negates the NLL
 and `blockwise-direct` subtracts `log(sum_exp)` from the target. Their signed-zero
-contract is described in the logprobs section above.
+contract is described in
+[Logprobs: one arithmetic for prompt and output](#logprobs-one-arithmetic-for-prompt-and-output).
 
-
-The pins above cover only the paths a verified model takes, so the
+The preceding pins cover only the paths a verified model takes, so the
 verification is recorded per model and enforced at startup
 (`require_verified_numerics`): a model profile lists the envelopes its model
 passes in `ModelProfile.numerics_envelopes`, and launching an envelope other
@@ -766,12 +906,13 @@ than `auto` refuses any target or draft model that does not list it — every
 in-tree model included, since none has a profile. The declaration is the
 model's promise and the harnesses are what keep it honest: a model declares
 `rl-bitwise` when it is ready to run them, and a declared model that fails
-either has a bug to fix, not a flag to set. Two incompatibilities are refused
-regardless of the declaration: quantized checkpoints (no batch-invariant
-quantized GEMM leaf exists, so their linears would select shape-dependent
-ones) and a vocabulary that is not a multiple of `BLOCKWISE_VOCAB_BLOCK`
-(the envelope's logprob order folds fixed blocks of it; MoE TP other than 1
-is refused by `resolve_numerics` for the same reason on the MoE side).
+either has a bug to fix, not a flag to set. The standard RL policy additionally
+refuses quantized checkpoints and a vocabulary that is not a multiple of
+`BLOCKWISE_VOCAB_BLOCK`. A registered model policy may admit other separately
+qualified precision and vocabulary configurations through its checkpoint
+validator; it still passes profile admission and the same acceptance harnesses.
+Shared launch constraints remain in force: for example, slot-order MoE combine
+requires MoE TP1 even when a model owns checkpoint validation.
 
 ### Shared torch-order correction-bias routing
 
@@ -823,3 +964,17 @@ vocabulary; the prompt and the first (verified) decode token retain input bounds
 The existing defensive clamp still prevents a stale proposal from indexing
 outside output probability tensors. This extra clamp only runs for split
 vocabularies, stays on the device and is shared by eager and graph execution.
+
+
+## Dummy checkpoint initialization
+
+The dummy loader fills ordinary floating weights before post-processing and
+again afterwards to cover replacement layouts and dtypes. A parameter with
+`dummy_initializer(param, generator)` owns its dummy values: generic fills skip
+it, and the loader invokes its initializer once before post-processing. This
+keeps derived copies consistent and lets quantized weights initialize codes and
+scales together. Every parameter in a coupled pair must have an initializer;
+the companion may use a no-op when the primary initializer writes both.
+Post-processing that replaces a custom-owned parameter must preserve the
+initializer attribute if its result must survive the final fill. Checkpoint
+loads and weight updates do not invoke dummy initializers.

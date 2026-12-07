@@ -24,6 +24,11 @@ import math
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_blocks,
+    dequantize_fp8_groups,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     ScaleFormat,
@@ -74,19 +79,6 @@ _FP8_SCALED_BMM_FORMAT_SIGNATURES = _FP8_TENSOR_FORMAT_SIGNATURES | format_signa
 _DENSE_GEMM_FORMAT_SIGNATURES = format_signatures(
     ("a", "b"), "dense", {torch.bfloat16, torch.float16, torch.float32}
 )
-
-
-def _dequant_scales(scales: torch.Tensor) -> torch.Tensor:
-    if scales.dtype == torch.uint8:
-        # ue8m0: biased power-of-two exponent bytes.
-        return torch.exp2(scales.float() - 127.0)
-    return scales.float()
-
-
-def _unpack_ue8m0_scales(scales: torch.Tensor, k_tiles: int) -> torch.Tensor:
-    shifts = torch.arange(0, 32, 8, dtype=torch.int32, device=scales.device)
-    exponents = ((scales.unsqueeze(-1) >> shifts) & 0xFF).flatten(1)[:, :k_tiles]
-    return exponents.to(torch.uint8)
 
 
 def _as_baddbmm_alpha(alpha: torch.Tensor | float | int | None) -> float | int:
@@ -158,9 +150,9 @@ def torch_mm_fp8_blockscale(
     block_n, block_k = block_size
     k_tiles = math.ceil(K / block_k)
     if A_scales.dtype == torch.int32:
-        A_scales = _unpack_ue8m0_scales(A_scales, k_tiles)
+        A_scales = unpack_ue8m0_words(A_scales, k_tiles)
     if B_scales.dtype == torch.int32:
-        B_scales = _unpack_ue8m0_scales(B_scales, k_tiles)
+        B_scales = unpack_ue8m0_words(B_scales, k_tiles)
         block_n = 1
     n_tiles = math.ceil(N / block_n)
     assert A_scales.shape == (M, k_tiles), (
@@ -172,13 +164,10 @@ def torch_mm_fp8_blockscale(
         f"got {tuple(B_scales.shape)}"
     )
 
-    A_scaled = _dequant_scales(A_scales).repeat_interleave(block_k, dim=1)[:, :K]
-    B_scaled = (
-        _dequant_scales(B_scales)
-        .repeat_interleave(block_n, dim=0)
-        .repeat_interleave(block_k, dim=1)[:N, :K]
+    output = (
+        dequantize_fp8_groups(A, A_scales, block_k)
+        @ dequantize_fp8_blocks(B, B_scales, block_n, block_k).T
     )
-    output = (A.float() * A_scaled) @ (B.float() * B_scaled).T
 
     if alpha is not None:
         output = output * alpha.float()

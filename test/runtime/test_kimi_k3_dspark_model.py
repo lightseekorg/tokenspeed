@@ -606,9 +606,10 @@ def test_k3_per_tap_projection_uses_local_checkpoint_columns(capture_idx, with_n
         model.project_target_tap(1, hidden)
 
 
-def _tiny_draft(mapping) -> K3DSparkModel:
+def _tiny_draft(mapping, **overrides) -> K3DSparkModel:
     """A small real draft in bf16 on the GPU, with K3's 512 + 64 latent rows."""
     config = make_config(
+        **overrides,
         hidden_size=256,
         intermediate_size=256,
         num_hidden_layers=2,
@@ -834,6 +835,21 @@ def test_context_kv_write_respects_dcp_ownership(seed):
         owned_rows += int(actual[0].abs().sum(dim=(1, 2)).gt(0).sum())
     # Rows 128..896 are owned by exactly one rank each; 0, 1024 and -1 by none.
     assert owned_rows == 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernels")
+def test_stacked_fc_norm_weights_follow_each_weight_load():
+    """The stacked fc_norm weights the context projection reads are refreshed
+    in place on reload, so captured graphs read the new weights."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    model = _tiny_draft(Mapping(rank=0, world_size=1), fc_norm=True)
+    stacked = model._fc_norm_weight
+    for norm in model.fc_norm:
+        norm.weight.data.mul_(2.0)
+    model.post_load_weights()
+    assert model._fc_norm_weight is stacked
+    assert torch.equal(stacked, torch.stack([norm.weight for norm in model.fc_norm]))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernels")

@@ -34,6 +34,17 @@ def tensor(value, align=16):
     return to_cute(value.reshape(-1), align)
 
 
+def sm_count(device: torch.device | int) -> int:
+    """SMs of ``device``: CTAs the workspace keeps counters for, the largest grid."""
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def experts_grid(sms: int, spare: int) -> int:
+    """CTAs on ``sms`` SMs for a batch that leaves ``spare`` SMs beside the experts."""
+    # The GB300 (160-SM) grid is the floor, capped at the SM count: larger GPUs grow.
+    return min(sms, max(160, sms) - spare)
+
+
 def streamed(batch):
     """B<=8 on the incremental producer: ~1-1.5% at B4-8, neutral at B1-2, which keep
     the previous producer."""
@@ -97,8 +108,8 @@ def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
     stream, grouped, steal, listed, ahead, walk, claims = knobs + defaults[len(knobs) :]
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
-        tp, capacity, experts, grid, publish, stream, grouped, steal, listed, ahead,
-        walk, claims,
+        tp, capacity, experts, grid, sm_count(device), publish, stream, grouped, steal,
+        listed, ahead, walk, claims,
     )  # fmt: skip
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -123,7 +134,8 @@ def compile_group(tp, experts, batch, grid, device, early=False):
     """The pregrouped experts' unit-table kernel: (ids, workspace, batch); ``early``:
     it releases the experts at entry."""
     capacity = 1 << (batch - 1).bit_length()
-    kernel = ExpertsGroupKernel(tp, capacity, experts, grid, early=early)
+    sms = sm_count(device)
+    kernel = ExpertsGroupKernel(tp, capacity, experts, grid, sms, early=early)
     flat = lambda n, dtype=c.Uint8: fake((n,), (1,), dtype, 16)
     args = (flat(batch * 16, c.Int32), flat(kernel.workspace_bytes), c.Int32(batch))
     with torch.accelerator.device_index(device):
@@ -143,7 +155,7 @@ def scratch(tp, device, wide=False):
     """Model-owned expert buffers: the workspace and the grouped plan (MXFP8 x, written
     by the routing kernel or ``compile_plan``). ``wide``: the wide engines' own
     workspace and plan (B > 64), never shared with the B <= 64 engines."""
-    geometry = ExpertsGeometry(tp, WIDE_ROWS if wide else 8)
+    geometry = ExpertsGeometry(tp, WIDE_ROWS if wide else 8, sm_count(device))
     size, u8 = (geometry.workspace_bytes, torch.uint8)
     workspace = torch.full((size,), 255, device=device, dtype=u8)
     plan = torch.empty(plan_bytes(geometry.plan_rows), device=device, dtype=u8)
@@ -156,17 +168,16 @@ def scratch(tp, device, wide=False):
 class PersistentExperts:
     def __init__(self, w13, s13, w2, s2, *, beta=4.0, linear_beta=25.0):
         experts, rows, _ = w13.shape
-        self.tp, self.grid = (8, 136) if rows == 768 else (16, 152)
+        self.tp, spare = (8, 24) if rows == 768 else (16, 8)
         self.device, self.experts = w13.device, experts
         self.weights = (w13, s13, w2, s2)
-        # TP8: B3-4 on 148 CTAs; B5-8 publish on 128-136 CTAs, leaving SMs for the
-        # one-wave tail; grouped B9-64 on 152.
-        grids = "3-4:148,5-6:128,7:132,9-64:152" if self.tp == 8 else ""
-        grids += f",65-{WIDE_ROWS}:152"  # wide: every SM
+        # SMs each batch leaves to the kernels beside it (GB300 sweeps; B5-8: the tail).
+        spares = "3-4:12,5-6:32,7:28,9-64:8" if self.tp == 8 else ""
+        spares += f",65-{WIDE_ROWS}:8"
         # Cap at the SM count (148 on B200): the whole grid must be co-resident.
-        sms = torch.cuda.get_device_properties(self.device).multi_processor_count
-        self.grid = min(self.grid, sms)
-        self.grids = {b: min(grid, sms) for b, grid in batch_table(grids).items()}
+        sms = sm_count(self.device)
+        self.grid = experts_grid(sms, spare)
+        self.grids = {b: experts_grid(sms, n) for b, n in batch_table(spares).items()}
         scalars = (beta * linear_beta, 1 / beta, 1 / linear_beta)
         self.scalars = tuple(map(c.Float32, scalars))
         # The experts kernel uses maps 0-1 (L2 promotion on w13); the TP8 B1 cluster
@@ -206,8 +217,6 @@ class PersistentExperts:
         grouped = pregrouped(self.tp, batch)
         listed = listed and batch > 64
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
-        if args[1] < 80:  # each CTA re-arms two of the 160 grid counters
-            raise RuntimeError(f"B{batch}: {args[1]} CTAs cannot re-arm 160 counters")
         ahead = ahead and (batch > 8 or streamed(batch))  # the stream() producer
         args += (streamed(batch), grouped, stealing(batch), listed, ahead)
         args += (static(batch), dynamic(batch))

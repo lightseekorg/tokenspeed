@@ -63,6 +63,8 @@ struct SharedL2CheckpointView;
 struct SharedL2OpView;
 struct SharedL2ReservationView;
 struct SharedL2PoolStatsView;
+struct GdsStatsView;
+struct CacheReleaseView;
 struct PeerEventView;
 struct PeerAnswerView;
 struct PeerLookupView;
@@ -88,14 +90,13 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
 bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle);
 std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler);
-bool enable_async_device_peer(tokenspeed::Scheduler& scheduler, bool adaptive);
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry);
 bool apply_peer_export(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool pin_peer_offer(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool close_peer_offer(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int64_t now_us);
 rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler);
 PeerAnswerView answer_peer_lookup(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup,
-                                  std::size_t pending_new_leases);
+                                  std::size_t pending_new_leases, bool include_disk);
 bool peer_pages_match(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup, std::int32_t num_tokens,
                       rust::Slice<const PeerPageView> pages);
 bool peer_lease_can_pin(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
@@ -112,6 +113,7 @@ SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& s
                                                   rust::Slice<const std::int32_t> input_ids,
                                                   std::int32_t max_prefix_tokens);
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);
 CacheGroupPages cache_group_pages(const tokenspeed::Scheduler& scheduler, rust::Str group_id);
@@ -140,6 +142,8 @@ bool can_prepare_storage_clear(const tokenspeed::Scheduler& scheduler);
 StorageStatsView storage_stats(const tokenspeed::Scheduler& scheduler);
 DiskStatsView disk_stats(const tokenspeed::Scheduler& scheduler);
 PrefixHitView prefix_hit_stats(const tokenspeed::Scheduler& scheduler);
+GdsStatsView gds_stats(const tokenspeed::Scheduler& scheduler);
+rust::Vec<CacheReleaseView> cache_release_stats(const tokenspeed::Scheduler& scheduler);
 bool clear_cache(tokenspeed::Scheduler& scheduler);
 void cancel_storage_backups(tokenspeed::Scheduler& scheduler);
 void cancel_storage_for_clear(tokenspeed::Scheduler& scheduler);

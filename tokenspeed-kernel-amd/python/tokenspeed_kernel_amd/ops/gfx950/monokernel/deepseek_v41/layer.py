@@ -1,0 +1,398 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The FFN launch of a DeepSeek V4.1 decode layer: from the attention's
+unreduced output to the MoE output, all-reduced, as one persistent launch
+a TP rank.
+
+Stages in plan order (each module's docstring gives the math):
+
+* ``seam.py``: aput, seam, mix: the attention all-reduce, the attention
+  sublayer's post, the FFN sublayer's mixes and input collapse.
+* ``moe_input.py``: nrm, xq: the FFN norm and the MoE input's encodings.
+* ``router.py``: router, topk: the router logits and the expert selection.
+* ``shared.py``: shu, sha, shd: the shared expert.
+* ``experts.py``: up, down, red: the routed experts, the MoE output and its
+  all-reduce (the launch's output).
+
+A launch with the next layer's boundary (``tail``) replaces red with the
+join (``seam.py``: the MoE all-reduce, the FFN sublayer's post and the next
+attention input's collapse), xa (``moe_input.py``: the next attention input)
+and amix (``seam.py``: the next layer's attention mixes).
+Its outputs are the next layer's attention inputs; the MoE output is not.
+
+The peer regions' copy of a launch is ``parity``, which alternates from one
+launch to the next on every rank.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    experts,
+    moe_input,
+    router,
+    seam,
+    shared,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import Dims
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
+
+GRID = 256
+NUM_WARPS = 8
+# Token rows of a launch at most: 8 requests of a DSpark verify of 5 drafts.
+MAX_ROWS = 48
+RMS_EPS = 1e-20  # the checkpoint's rms_norm_eps
+HC_EPS = 1e-6
+
+# The stages in plan order: every CTA walks them in this order, so a stage
+# that waits on a late input must not come before work its CTAs could run
+# sooner. The shared expert's projection streams while the router and top-k
+# run; the expert stages come before the shared expert's down projection,
+# which waits on its SiLU stage; the mixes (an output only) come last.
+ORDER = (
+    "aput",
+    "seam",
+    "nrm",
+    "xq",
+    "router",
+    "shu",
+    "topk",
+    "sha",
+    "up",
+    "shd",
+    "down",
+    "red",
+    "mix",
+)
+
+# A launch with the next layer's boundary: mix runs while the CTAs wait on
+# the routes (the join reads its outputs), and the tail replaces red.
+ORDER_TAIL = (
+    "aput",
+    "seam",
+    "nrm",
+    "xq",
+    "router",
+    "shu",
+    "topk",
+    "mix",
+    "sha",
+    "up",
+    "shd",
+    "down",
+    "join",
+    "xa",
+    "amix",
+)
+
+BASES = {
+    "aput": 0,
+    "seam": 96,
+    "nrm": 0,
+    "xq": 200,
+    "router": 0,
+    "shu": 211,
+    # On CTAs that run no shu task before it: the routes are on the
+    # experts' critical path.
+    "topk": 140,
+    "sha": 160,
+    "up": 0,
+    "shd": 0,
+    "down": 0,
+    "red": 96,
+    "mix": 200,
+    # A join task on its seam task's CTA (it reads back that task's res').
+    "join": 96,
+    "xa": 40,
+    "amix": 80,
+}
+
+
+@functools.cache
+def ffn_plan(dims: Dims, rows: int, chain: int, tail: bool) -> Plan:
+    """The FFN launch's plan for ``rows`` token rows of requests of
+    ``chain`` tokens (1 for decode, ``k + 1`` for a verify of ``k``), with
+    the next layer's boundary when ``tail``."""
+    if not 1 <= rows <= MAX_ROWS or rows % chain:
+        raise ValueError(
+            f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
+        )
+    H = dims.hidden
+    regions = (
+        seam.regions(H)
+        + moe_input.regions(H)
+        + router.regions(H)
+        + shared.regions(H, dims.inter)
+        + experts.regions(H, dims.inter)
+    )
+
+    def bases(*names):
+        return {k: BASES[k] for k in names}
+
+    by_name = {
+        stage.name: stage
+        for stage in (
+            seam.stages(bases("aput", "seam", "mix"), rows, H)
+            + moe_input.stages(bases("nrm", "xq"), rows, H)
+            + router.stages(bases("router", "topk"), rows, H)
+            + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
+            + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
+            + seam.tail_stages(bases("join", "amix"), rows, H)
+            + moe_input.tail_stages(bases("xa"), rows, H)
+        )
+    }
+    stages = tuple(by_name[name] for name in (ORDER_TAIL if tail else ORDER))
+    return Plan(
+        grid=GRID,
+        stages=stages,
+        regions=regions,
+        rows=rows,
+        chain=chain,
+        world=dims.world,
+        peers=seam.PEERS + experts.PEERS,
+        flags=seam.FLAGS + experts.FLAGS,
+        dims=dims,
+    )
+
+
+# ``layer`` and ``parity`` are runtime values: one binary serves every layer
+# and both peer copies (an integer argument of 1 would otherwise specialize).
+@gluon.jit(do_not_specialize=["layer", "parity"])
+def gluon_deepseek_v41_ffn_gfx950(
+    scratch,
+    step,
+    layer,
+    bases,
+    parity,
+    seam_ops,
+    norm_ops,
+    router_ops,
+    shared_ops,
+    expert_ops,
+    tail_ops,
+    trace_buf,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+    RMS_EPS_C: gl.constexpr,
+    HC_EPS_C: gl.constexpr,
+):
+    """One rank's FFN launch: every CTA runs its tasks of each stage in
+    plan order, and the stages pass data through the mailbox.
+
+    Args:
+        scratch: int64 mailbox pairs on the group's symmetric heap. Peer
+            ranks write their partials into it; nothing clears it.
+        step: int32 [1] device step counter; with layer, it tags this
+            launch's mailbox flags.
+        layer: The layer slot of the launch tag.
+        bases: int64 [world] symmetric heap bases of the group.
+        parity: The peer regions' copy of this launch (0 or 1).
+        seam_ops, norm_ops, router_ops, shared_ops, expert_ops: The fields of
+            seam.SeamOps, moe_input.NormOps, router.RouterOps,
+            shared.SharedOps and experts.ExpertOps in order. The launch
+            writes the seam outputs (the streams after the attention post
+            and the FFN mixes) and the experts' output (the MoE output,
+            all-reduced).
+        trace_buf: None, or int64 [grid, trace.EVENTS, num_warps] stage
+            timestamps.
+        PLAN: The plan key (ffn_plan(...).key): the stages, their tasks
+            and the mailbox layout.
+        RANK: This rank in the group.
+        RMS_EPS_C: The RMSNorm epsilon.
+        HC_EPS_C: The mHC epsilon.
+    """
+    D: gl.constexpr = schedule.dims(PLAN)
+    H: gl.constexpr = D.hidden
+    W: gl.constexpr = schedule.world(PLAN)
+    table = trace.allocate(trace_buf)
+    peers = mailbox.load_peers(bases, RANK, parity, W)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, table, peers)
+    ops = seam.SeamOps(*seam_ops)
+    nops = moe_input.NormOps(*norm_ops)
+    rops = router.RouterOps(*router_ops)
+    sops = shared.SharedOps(*shared_ops)
+    eops = experts.ExpertOps(*expert_ops)
+    tops = seam.TailOps(*tail_ops)
+    G: gl.constexpr = schedule.grid(PLAN)
+    # A scheduling barrier between stages keeps each stage's loads and
+    # registers in its own region: without them the scheduler interleaved
+    # stages' code and the whole kernel spilled.
+    INTER: gl.constexpr = D.inter
+    if schedule.has_stage(PLAN, "aput"):
+        task, active = schedule.stage_task(PLAN, "aput")
+        if active:
+            seam.aput_stage(mb, task, ops, H, RANK, "aput")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "seam"):
+        task, active = schedule.stage_task(PLAN, "seam")
+        if active:
+            seam.seam_stage(mb, task, ops, H, "seam")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "nrm"):
+        task, active = schedule.stage_task(PLAN, "nrm")
+        if active:
+            moe_input.nrm_stage(mb.row(task), H, RMS_EPS_C, "nrm")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "xq"):
+        task, active = schedule.stage_task(PLAN, "xq")
+        if active:
+            moe_input.xq_stage(mb, task, nops, H, "xq")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "router"):
+        task, active = schedule.stage_task(PLAN, "router")
+        if active:
+            router.router_stage(mb, task, rops, H, "router")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "shu"):
+        task, rounds = schedule.stage_rounds(PLAN, "shu")
+        for i in range(rounds):
+            shared.shu_stage(mb, task + i * G, sops, H, INTER, "shu")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "topk"):
+        task, active = schedule.stage_task(PLAN, "topk")
+        if active:
+            router.topk_stage(mb.row(task), rops, H, "topk")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "join"):
+        # A tail plan runs mix here (ORDER_TAIL), publishing for the join.
+        if schedule.has_stage(PLAN, "mix"):
+            task, active = schedule.stage_task(PLAN, "mix")
+            if active:
+                seam.mix_stage(
+                    mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix", "sp", True
+                )
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "sha"):
+        task, active = schedule.stage_task(PLAN, "sha")
+        if active:
+            shared.sha_stage(mb, task, INTER, "sha")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "up"):
+        task, rounds = schedule.stage_rounds(PLAN, "up")
+        for i in range(rounds):
+            experts.up_stage(mb, task + i * G, eops, H, INTER, "up")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "shd"):
+        task, active = schedule.stage_task(PLAN, "shd")
+        if active:
+            shared.shd_stage(mb, task, sops, H, INTER, "shd")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "down"):
+        task, rounds = schedule.stage_rounds(PLAN, "down")
+        for i in range(rounds):
+            experts.down_stage(mb, task + i * G, eops, H, INTER, RANK, "down")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "red"):
+        task, active = schedule.stage_task(PLAN, "red")
+        if active:
+            experts.red_stage(mb, task, eops, H, "red")
+    gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "join"):
+        task, active = schedule.stage_task(PLAN, "join")
+        if active:
+            seam.seam_stage(mb, task, tops, H, "join", True)
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "xa")
+        if active:
+            moe_input.xa_stage(mb, task, tops, H, RMS_EPS_C, "xa")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "amix")
+        if active:
+            seam.mix_stage(
+                mb.row(task), task, tops, H, RMS_EPS_C, HC_EPS_C, "amix", "sp2"
+            )
+    elif schedule.has_stage(PLAN, "mix"):
+        task, active = schedule.stage_task(PLAN, "mix")
+        if active:
+            seam.mix_stage(mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix")
+    trace.flush(table, trace_buf)
+
+
+def unread_tail_ops(seam_ops: tuple, norm_ops: tuple) -> tuple:
+    """``tail_ops`` for a plan without the next layer's boundary (unread)."""
+    res, fn, scale, base = seam_ops[1], seam_ops[5], seam_ops[6], seam_ops[7]
+    return (res, fn, scale, base, norm_ops[0], res, *seam_ops[9:], res, res, res)
+
+
+def launch_gluon_deepseek_v41_ffn_gfx950(
+    plan: Plan,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    layer: int,
+    bases: torch.Tensor,
+    parity: int,
+    rank: int,
+    seam_ops: tuple,
+    norm_ops: tuple,
+    router_ops: tuple,
+    shared_ops: tuple,
+    expert_ops: tuple,
+    trace_buf: torch.Tensor | None,
+    tail_ops: tuple | None = None,
+) -> None:
+    """Run one FFN launch of ``plan`` on this rank.
+
+    Args:
+        plan: The FFN launch plan returned by ``ffn_plan``.
+        scratch: int64 mailbox pairs on the group's symmetric heap, at least
+            ``plan.scratch_pairs``.
+        step: int32 ``[1]`` device step counter.
+        layer: The layer slot of the launch tag (``< plan.LAYER_SLOTS``).
+        bases: int64 ``[world]`` symmetric heap bases (``IrisGroup.bases``).
+        parity: The peer regions' copy of this launch (0 or 1); it alternates
+            from one launch to the next on every rank.
+        rank: This rank in the TP group.
+        seam_ops: ``seam.SeamOps``'s fields in order.
+        norm_ops: ``moe_input.NormOps``'s fields in order.
+        router_ops: ``router.RouterOps``'s fields in order.
+        shared_ops: ``shared.SharedOps``'s fields in order.
+        expert_ops: ``experts.ExpertOps``'s fields in order.
+        trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
+        tail_ops: ``seam.TailOps``'s fields in order, for a plan with the
+            next layer's boundary; None for another plan.
+    """
+    if tail_ops is None:
+        tail_ops = unread_tail_ops(seam_ops, norm_ops)
+    gluon_deepseek_v41_ffn_gfx950[(plan.grid,)](
+        scratch,
+        step,
+        layer,
+        bases,
+        parity,
+        seam_ops,
+        norm_ops,
+        router_ops,
+        shared_ops,
+        expert_ops,
+        tail_ops,
+        trace_buf,
+        plan.key,
+        rank,
+        RMS_EPS,
+        HC_EPS,
+        num_warps=NUM_WARPS,
+        **extern_compile_options(),
+    )

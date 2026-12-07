@@ -9,6 +9,7 @@ import torch
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+from tokenspeed.runtime.layers.attention.kv_cache.mla import MLATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
@@ -18,6 +19,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes import spec
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    FLAT_KV_PLANE,
     CacheFieldSpec,
     cache_dtype_name,
     mxfp8_kv_scale_fields,
@@ -384,6 +386,38 @@ def make_mha_memory_plan(
         max_padding_fraction=1.0,
     )
     return layout.bind(size // prefix_granularity)
+
+
+def make_mla_pool_at_read_limit(degree: int, *, overflow: bool) -> MLATokenToKVPool:
+    """A meta pool with 128-token blocks, 64-token subpages and 2x physical stride."""
+    grain, width = 128, 576
+    group = spec.CacheGroupSpec(
+        "history", "full_history", grain, 1, shard_count=degree, replayable=False
+    )
+    state = spec.CacheGroupSpec("state", "state", None, None, replayable=False)
+    kv = CacheFieldSpec(
+        "layer.0.latent_kv",
+        FLAT_KV_PLANE,
+        (grain, 1, width),
+        "bfloat16",
+        exact_page_stride=False,
+    )
+    padding = CacheFieldSpec(
+        "layer.1.ssm", FLAT_KV_PLANE, (2 * grain, width), "bfloat16"
+    )
+    layout = pack(
+        ((group, (kv,)), (state, (padding,))),
+        prefix_granularity=grain,
+        cache_blocks_per_lcm_block={"history": 1, "state": 1},
+        alignment=1,
+        max_padding_fraction=float("inf"),
+    )
+    # The last token of a real block is at block_id * 2 * grain + grain - 1.
+    parents = ((1 << 31) - grain) // (2 * grain * degree) + int(overflow)
+    arena = CacheArena(layout.bind(parents), "meta", cache_group_specs=(group, state))
+    return MLATokenToKVPool(
+        arena, torch.bfloat16, torch.bfloat16, "none", 512, 64, 1, 0
+    )
 
 
 def make_mla_memory_plan(

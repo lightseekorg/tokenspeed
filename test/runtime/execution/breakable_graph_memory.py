@@ -29,6 +29,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     break_point,
 )
+from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
@@ -58,7 +59,10 @@ def main():
         forward()
         torch.cuda.synchronize()
         cap = BreakableCapture(
-            pool=pool, handoff_storage=storage, memory_saver_adapter=saver
+            pool=pool,
+            handoff_storage=storage,
+            run_segments_while_capturing=True,
+            memory_saver_adapter=saver,
         )
         with cap:
             output = forward()
@@ -146,20 +150,14 @@ class ToyRunner:
     is_generation: bool = True
 
 
-class NoAttention:
+class NoAttention(AttentionBackend):
     """The weight stub has no attention or KV payload to initialize."""
 
-    def init_prefill_graph_state(self, **kwargs):
-        pass
+    def __init__(self):
+        self._init_pool_binding()
 
     def init_forward_metadata(self, **kwargs):
         pass
-
-    def admits_prefill_graph(self, *args):
-        return False
-
-    def prepare_prefill_metadata(self, *args, capture):
-        return False
 
 
 @dataclass(frozen=True)
@@ -204,6 +202,8 @@ def prefill_config():
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=[1],
         input_logprob_chunk_tokens=32,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
         enable_speculative_sampling=False,
         query_shard_size=2,
         query_shard_rank=0,

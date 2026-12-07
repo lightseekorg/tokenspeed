@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.dsa import dsa_pack_fp8_sparse_kv
 from tokenspeed_kernel.ops.attention.dsa import (
     deep_gemm,
     dsa_decode,
@@ -30,7 +31,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
 )
 from tokenspeed_kernel.ops.attention.dsa._triton import index_candidates
 from tokenspeed_kernel.ops.attention.dsa.cuda import has_ragged_decode_topk
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     combine_dcp_attention_partials,
     dispatch_dcp_attention_partials,
 )
@@ -41,28 +42,6 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
 from tokenspeed_kernel.platform import current_platform
 
 platform = current_platform()
-
-
-def _pack_sparse_kv(
-    latent: torch.Tensor,
-    rope: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    kv_lora_rank = latent.shape[1]
-    qk_rope_head_dim = rope.shape[1]
-    scale = latent.float().abs().amax(dim=1, keepdim=True).clamp_min(1.0e-6) / 448.0
-    latent_fp8 = (latent.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    row_bytes = kv_lora_rank + kv_lora_rank // 128 * 4 + qk_rope_head_dim * 2
-    sparse = torch.empty(
-        (latent.shape[0], row_bytes),
-        dtype=torch.uint8,
-        device=latent.device,
-    )
-    sparse[:, :kv_lora_rank].copy_(latent_fp8.view(torch.uint8))
-    scale_start = kv_lora_rank
-    scale_end = scale_start + kv_lora_rank // 128 * 4
-    sparse[:, scale_start:scale_end].view(torch.float32).copy_(scale)
-    sparse[:, scale_end:].view(torch.bfloat16).copy_(rope)
-    return sparse, latent_fp8.float() * scale
 
 
 @pytest.mark.skipif(
@@ -80,7 +59,7 @@ def test_flashmla_dsa_dcp_partials(phase, q_len, degree):
     query = torch.randn((3, max(4, degree), 576), device="cuda", dtype=torch.bfloat16)
     dense = torch.cat((latent, rope), dim=-1)
     sparse, reference_latent = (
-        _pack_sparse_kv(latent, rope) if packed else (None, latent)
+        dsa_pack_fp8_sparse_kv(latent, rope) if packed else (None, latent)
     )
     slots = torch.full((3, 512), -1, device="cuda", dtype=torch.int32)
     slots[0, :4] = torch.tensor([64, 65, 128, 193], device="cuda")
@@ -595,6 +574,7 @@ def test_deep_gemm_facade_selects_with_original_empty_lengths(monkeypatch, deep_
         initial_tokens=INITIAL_TOKENS,
         local_tokens=LOCAL_TOKENS,
         solution="deep_gemm",
+        logits_dtype=torch.float32,
     )
     assert calls == [True]
     assert set(logical[0, logical[0] >= 0].tolist()) == set(range(64)) | set(
@@ -662,15 +642,19 @@ def test_deep_gemm_leaf_fills_a_send_buffer_from_strided_queries(monkeypatch):
 
     args = (weights.to(torch.bfloat16), cache, table, requests, causal)
     logical, values = by_position(
-        *dsa_index_candidates(strided.contiguous(), *args, **kwargs)
+        *dsa_index_candidates(
+            strided.contiguous(), *args, **kwargs, logits_dtype=torch.float32
+        )
     )
     assert (logical >= 0).any() and (logical < 0).any()
-    from_columns = by_position(*dsa_index_candidates(strided, *args, **kwargs))
+    from_columns = by_position(
+        *dsa_index_candidates(strided, *args, **kwargs, logits_dtype=torch.float32)
+    )
     assert torch.equal(from_columns[0], logical)
     assert torch.equal(from_columns[1].view(torch.int32), values.view(torch.int32))
     buffer = torch.full((rows, topk + 2), 11.0, device="cuda")
     positions, sent = dsa_index_candidates(
-        strided, *args, scores_out=buffer[:, 1:-1], **kwargs
+        strided, *args, scores_out=buffer[:, 1:-1], **kwargs, logits_dtype=torch.float32
     )
     assert sent.data_ptr() == buffer[:, 1:-1].data_ptr()
     assert positions.is_contiguous()
@@ -684,8 +668,10 @@ def test_deep_gemm_leaf_fills_a_send_buffer_from_strided_queries(monkeypatch):
 
 
 def _record_ragged_calls(monkeypatch):
-    # Disable DeepSelect so Hopper also exercises the ragged selector.
+    # Disable DeepSelect and GVR so Hopper and Blackwell also exercise the
+    # ragged selector.
     monkeypatch.setattr(deep_gemm, "_dcp_deep_select", None)
+    monkeypatch.setattr(deep_gemm, "has_gvr_topk", lambda: False)
     select = deep_gemm.ragged_decode_topk
     calls = []
 
@@ -771,6 +757,7 @@ def test_dcp_mask_and_gather_rows_past_int32_offsets(monkeypatch):
     # This layout falls back to torch.topk, whose gather also reads past 2**31.
     monkeypatch.setattr(deep_gemm, "_dcp_deep_select", None)
     assert deep_gemm._dcp_ragged_rows(scores, topk) is None
+    assert deep_gemm._dcp_gvr_rows(scores) is None
     scores.copy_(raw)
     logical, values = _select_candidates(scores, positions, lengths, causal, topk)
     _check_candidates(raw, positions, lengths, causal, topk, logical, values)
@@ -824,6 +811,9 @@ def test_dcp_ragged_selector_fallbacks(unsupported, monkeypatch):
 
     monkeypatch.setattr(deep_gemm, "ragged_decode_topk", unexpected)
     assert deep_gemm._dcp_ragged_rows(scores, topk) is None
+    if unsupported in ("column_stride", "base_alignment"):
+        # GVR reads neither layout in place, so these also skip it.
+        assert deep_gemm._dcp_gvr_rows(scores) is None
     raw = scores.clone()
     positions, lengths, causal = _metadata(
         scores.shape[1], [scores.shape[1]] * scores.shape[0]
@@ -1157,6 +1147,7 @@ def test_owned_width_candidates_match_full_width():
             page_size=PAGE_SIZE,
             solution="deep_gemm",
             columns=columns,
+            logits_dtype=torch.float32,
         )
 
     def candidates(start, end, pages):
@@ -1174,6 +1165,7 @@ def test_owned_width_candidates_match_full_width():
             local_tokens=LOCAL_TOKENS,
             solution="deep_gemm",
             pages=pages.rows(start, end),
+            logits_dtype=torch.float32,
         )
 
     full = plan()

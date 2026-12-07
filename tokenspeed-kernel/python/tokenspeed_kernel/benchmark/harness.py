@@ -176,14 +176,19 @@ def set_benchmark_generator(
 def _load_builtin_generators() -> None:
     from tokenspeed_kernel.benchmark.generators.dsa import (
         prepare_dsa_decode,
+        prepare_dsa_decode_dcp_records,
+        prepare_dsa_decode_projected_value,
+        prepare_dsa_decode_topk,
+        prepare_dsa_index_candidates,
         prepare_dsa_prefill,
+        prepare_dsa_select_owned_candidates,
         prepare_kpool_decode_append,
         prepare_kpool_decode_topk,
         prepare_kpool_prefill_topk,
         prepare_kpool_prefill_write,
     )
     from tokenspeed_kernel.benchmark.generators.dsv41 import (
-        prepare_dsv4_prefill,
+        prepare_dsv41_dense_prefill,
         prepare_dsv41_index_topk,
         prepare_dsv41_selected_attention,
     )
@@ -198,6 +203,7 @@ def _load_builtin_generators() -> None:
         prepare_linear_attnres_partials,
         prepare_mm,
         prepare_mv,
+        prepare_mxfp4_linear,
         prepare_prepared_fp32_router_gemv,
     )
     from tokenspeed_kernel.benchmark.generators.kda import (
@@ -282,6 +288,23 @@ def _load_builtin_generators() -> None:
     )
     _BENCHMARK_GENERATORS.setdefault(("attention", "dsa_decode"), prepare_dsa_decode)
     _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsa_decode_topk"), prepare_dsa_decode_topk
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsa_decode_projected_value"),
+        prepare_dsa_decode_projected_value,
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsa_index_candidates"), prepare_dsa_index_candidates
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsa_select_owned_candidates"),
+        prepare_dsa_select_owned_candidates,
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsa_decode_dcp_records"), prepare_dsa_decode_dcp_records
+    )
+    _BENCHMARK_GENERATORS.setdefault(
         ("attention", "mha_decode_with_kvcache"), prepare_mha_decode
     )
     _BENCHMARK_GENERATORS.setdefault(("attention", "mha_prefill"), prepare_mha_prefill)
@@ -302,7 +325,7 @@ def _load_builtin_generators() -> None:
         ("attention", "dsv41_index_topk"), prepare_dsv41_index_topk
     )
     _BENCHMARK_GENERATORS.setdefault(
-        ("attention", "dsv4_prefill"), prepare_dsv4_prefill
+        ("attention", "dsv41_dense_prefill"), prepare_dsv41_dense_prefill
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "mla_normalize_project_query"),
@@ -336,6 +359,7 @@ def _load_builtin_generators() -> None:
     _BENCHMARK_GENERATORS.setdefault(("gemm", "bmm"), prepare_dense_bmm)
     _BENCHMARK_GENERATORS.setdefault(("gemm", "mm"), prepare_mm)
     _BENCHMARK_GENERATORS.setdefault(("gemm", "mv"), prepare_mv)
+    _BENCHMARK_GENERATORS.setdefault(("gemm", "mxfp4_linear"), prepare_mxfp4_linear)
     _BENCHMARK_GENERATORS.setdefault(
         ("gemm", "prepared_fp32_router_gemv"), prepare_prepared_fp32_router_gemv
     )

@@ -20,6 +20,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/map.h>
@@ -82,6 +83,15 @@ void BindForwardCommonFields(Cls& cls) {
         .def_prop_ro(
             "request_pool_indices",
             [](const Op& op) -> const std::vector<std::int32_t>& { return op.request_pool_indices; },
+            nb::rv_policy::reference_internal)
+        // Parallel to request_pool_indices: each row's execution slot
+        // (1..max_batch_size, -1 for a row the transfer peer runs) and
+        // whether this is the request's first forward on it.
+        .def_prop_ro(
+            "execution_slots", [](const Op& op) -> const std::vector<std::int32_t>& { return op.execution_slots; },
+            nb::rv_policy::reference_internal)
+        .def_prop_ro(
+            "execution_slot_fresh", [](const Op& op) -> const std::vector<bool>& { return op.execution_slot_fresh; },
             nb::rv_policy::reference_internal)
         .def_prop_ro(
             "input_lengths", [](const Op& op) -> const std::vector<std::int32_t>& { return op.input_lengths; },
@@ -183,6 +193,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("D", tokenspeed::Role::kD)
         .value("Fused", tokenspeed::Role::kFused);
 
+    nb::enum_<tokenspeed::PrefillSchedulingPolicyKind>(scheduler_config, "PrefillSchedulingPolicy")
+        .value("Fifo", tokenspeed::PrefillSchedulingPolicyKind::kFifo)
+        .value("ShortPrefillFirst", tokenspeed::PrefillSchedulingPolicyKind::kShortPrefillFirst);
+
     nb::enum_<tokenspeed::SchedulerConfig::HostWritePolicy>(scheduler_config, "HostWritePolicy")
         .value("Unspecified", tokenspeed::SchedulerConfig::HostWritePolicy::kUnspecified)
         .value("WriteThrough", tokenspeed::SchedulerConfig::HostWritePolicy::kWriteThrough)
@@ -246,6 +260,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
     scheduler_config.def(nb::init<>())
         .def_rw("prefix_granularity", &tokenspeed::SchedulerConfig::prefix_granularity)
         .def_rw("max_scheduled_tokens", &tokenspeed::SchedulerConfig::max_scheduled_tokens)
+        .def_rw("prefill_scheduling_policy", &tokenspeed::SchedulerConfig::prefill_scheduling_policy)
         .def_rw("enable_short_prefill_first", &tokenspeed::SchedulerConfig::enable_short_prefill_first)
         .def_rw("max_kv_page_num", &tokenspeed::SchedulerConfig::max_kv_page_num)
         .def_rw("max_batch_size", &tokenspeed::SchedulerConfig::max_batch_size)
@@ -295,6 +310,9 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("drop_short_prompt_end_checkpoints", &tokenspeed::SchedulerConfig::drop_short_prompt_end_checkpoints)
         .def_rw("demote_superseded_state_checkpoints",
                 &tokenspeed::SchedulerConfig::demote_superseded_state_checkpoints)
+        .def_rw("prefix_cache_evict_policy", &tokenspeed::SchedulerConfig::prefix_cache_evict_policy)
+        .def_rw("prefix_cache_gds_prefill_cost", &tokenspeed::SchedulerConfig::prefix_cache_gds_prefill_cost)
+        .def_rw("prefix_cache_gds_disk_block_costs", &tokenspeed::SchedulerConfig::prefix_cache_gds_disk_block_costs)
         .def_rw("checkpoint_retention_requests", &tokenspeed::SchedulerConfig::checkpoint_retention_requests)
         .def_rw("checkpoint_retention_leaf_distance", &tokenspeed::SchedulerConfig::checkpoint_retention_leaf_distance)
         // P role: the most tokens a prefill chunk that cannot finish gives up
@@ -302,7 +320,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         // max_scheduled_tokens), and the most rounds one prompt gives way
         // (unbounded by default; positive while the yield is on).
         .def_rw("prefill_chunk_yield_tokens", &tokenspeed::SchedulerConfig::prefill_chunk_yield_tokens)
-        .def_rw("prefill_chunk_yield_max_rounds", &tokenspeed::SchedulerConfig::prefill_chunk_yield_max_rounds);
+        .def_rw("prefill_chunk_yield_max_rounds", &tokenspeed::SchedulerConfig::prefill_chunk_yield_max_rounds)
+        .def_rw("max_remote_admissions_per_round", &tokenspeed::SchedulerConfig::max_remote_admissions_per_round);
 
     // The config-only sizing model. Python builds it from a SchedulerConfig
     // whose page counts are still zero, sizes the pool from its answers, and
@@ -422,10 +441,12 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("Host", tokenspeed::PeerLandingTier::kHost);
     nb::class_<tokenspeed::PeerConfig>(m, "PeerConfig")
         .def(nb::init<std::string, std::uint64_t, std::int32_t, std::int64_t, std::int64_t, std::int64_t, std::int32_t,
-                      tokenspeed::PeerLandingTier, std::int32_t, std::int64_t, bool>(),
+                      tokenspeed::PeerLandingTier, std::int64_t, std::int64_t, bool, std::vector<std::int64_t>,
+                      std::int32_t>(),
              nb::arg("name"), nb::arg("incarnation"), nb::arg("max_leases"), nb::arg("soft_pin_us"),
              nb::arg("hard_pin_us"), nb::arg("lookup_timeout_us"), nb::arg("min_fetch_tokens"), nb::arg("landing_tier"),
-             nb::arg("max_host_landing_blocks"), nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"))
+             nb::arg("max_host_landing_bytes"), nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"),
+             nb::arg("host_block_bytes"), nb::arg("host_rank_count"))
         .def_ro("name", &tokenspeed::PeerConfig::name)
         .def_ro("incarnation", &tokenspeed::PeerConfig::incarnation)
         .def_ro("max_leases", &tokenspeed::PeerConfig::max_leases)
@@ -434,7 +455,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("lookup_timeout_us", &tokenspeed::PeerConfig::lookup_timeout_us)
         .def_ro("min_fetch_tokens", &tokenspeed::PeerConfig::min_fetch_tokens)
         .def_ro("landing_tier", &tokenspeed::PeerConfig::landing_tier)
-        .def_ro("max_host_landing_blocks", &tokenspeed::PeerConfig::max_host_landing_blocks)
+        .def_ro("max_host_landing_bytes", &tokenspeed::PeerConfig::max_host_landing_bytes)
         .def_ro("host_ready_timeout_us", &tokenspeed::PeerConfig::host_ready_timeout_us);
     scheduler_config.def_rw("peer_config", &tokenspeed::SchedulerConfig::peer_config);
     nb::enum_<tokenspeed::StorageKind>(m, "StorageKind")
@@ -510,6 +531,50 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("host_hit_tokens", &tokenspeed::PrefixHitStats::host_hit_tokens)
         .def_ro("host_gain_tokens", &tokenspeed::PrefixHitStats::host_gain_tokens)
         .def_ro("unresumable_kv_tokens", &tokenspeed::PrefixHitStats::unresumable_kv_tokens);
+    nb::class_<tokenspeed::CacheReleaseStats>(m, "CacheReleaseStats")
+        .def_ro("group_id", &tokenspeed::CacheReleaseStats::group_id)
+        .def_ro("tier", &tokenspeed::CacheReleaseStats::tier)
+        .def_ro("child_slots", &tokenspeed::CacheReleaseStats::child_slots)
+        .def_ro("parents", &tokenspeed::CacheReleaseStats::parents);
+
+    nb::class_<tokenspeed::GdsEvictionStats>(m, "GdsEvictionStats")
+        .def_ro("evicted_units", &tokenspeed::GdsEvictionStats::evicted_units)
+        .def_ro("retention_rejections", &tokenspeed::GdsEvictionStats::retention_rejections)
+        .def_ro("demoted_units", &tokenspeed::GdsEvictionStats::demoted_units)
+        .def_ro("mixed_tier_units", &tokenspeed::GdsEvictionStats::mixed_tier_units)
+        .def_ro("orphan_blocks", &tokenspeed::GdsEvictionStats::orphan_blocks)
+        .def_ro("fallback_blocks", &tokenspeed::GdsEvictionStats::fallback_blocks)
+        .def_ro("fallback_units", &tokenspeed::GdsEvictionStats::fallback_units)
+        .def_ro("logical_evictions", &tokenspeed::GdsEvictionStats::logical_evictions)
+        .def_ro("logical_rejections", &tokenspeed::GdsEvictionStats::logical_rejections)
+        .def_ro("device_copies_released", &tokenspeed::GdsEvictionStats::device_copies_released)
+        .def_ro("host_copies_reserved", &tokenspeed::GdsEvictionStats::host_copies_reserved)
+        .def_ro("host_copy_rejections", &tokenspeed::GdsEvictionStats::host_copy_rejections)
+        .def_ro("host_clean_copies_released", &tokenspeed::GdsEvictionStats::host_clean_copies_released)
+        .def_ro("disk_recoverable_units", &tokenspeed::GdsEvictionStats::disk_recoverable_units)
+        .def_ro("disk_route_losses", &tokenspeed::GdsEvictionStats::disk_route_losses)
+        .def_ro("checkpoint_planned", &tokenspeed::GdsEvictionStats::checkpoint_planned)
+        .def_ro("checkpoint_allocated", &tokenspeed::GdsEvictionStats::checkpoint_allocated)
+        .def_ro("checkpoint_materialized", &tokenspeed::GdsEvictionStats::checkpoint_materialized)
+        .def_ro("checkpoint_published", &tokenspeed::GdsEvictionStats::checkpoint_published)
+        .def_ro("checkpoint_cancelled", &tokenspeed::GdsEvictionStats::checkpoint_cancelled)
+        .def_ro("checkpoint_extra_blocks", &tokenspeed::GdsEvictionStats::checkpoint_extra_blocks)
+        .def_ro("checkpoint_chunk_end_fallbacks", &tokenspeed::GdsEvictionStats::checkpoint_chunk_end_fallbacks)
+        .def_ro("checkpoint_fresh_rejected", &tokenspeed::GdsEvictionStats::checkpoint_fresh_rejected)
+        .def_ro("checkpoint_rejected_extra_blocks", &tokenspeed::GdsEvictionStats::checkpoint_rejected_extra_blocks)
+        .def_ro("checkpoint_rejected_unmeasured", &tokenspeed::GdsEvictionStats::checkpoint_rejected_unmeasured)
+        .def_ro("committed_plans", &tokenspeed::GdsEvictionStats::committed_plans)
+        .def_ro("planning_nanoseconds", &tokenspeed::GdsEvictionStats::planning_nanoseconds)
+        .def_ro("ready_units", &tokenspeed::GdsEvictionStats::ready_units)
+        .def_ro("device_ready_units", &tokenspeed::GdsEvictionStats::device_ready_units)
+        .def_ro("pending_units", &tokenspeed::GdsEvictionStats::pending_units)
+        .def_ro("broken_units", &tokenspeed::GdsEvictionStats::broken_units)
+        .def_ro("dependency_points", &tokenspeed::GdsEvictionStats::dependency_points)
+        .def_ro("dependency_ranges", &tokenspeed::GdsEvictionStats::dependency_ranges)
+        .def_ro("dependency_leaves", &tokenspeed::GdsEvictionStats::dependency_leaves)
+        .def_ro("host_watermark", &tokenspeed::GdsEvictionStats::host_watermark)
+        .def_ro("watermark", &tokenspeed::GdsEvictionStats::watermark);
+
     nb::class_<tokenspeed::HostCacheStats>(m, "HostCacheStats")
         .def_ro("prefix_hits", &tokenspeed::HostCacheStats::prefix_hits)
         .def_ro("publication_stores", &tokenspeed::HostCacheStats::publication_stores)
@@ -523,6 +588,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("dead_entries_not_written_back", &tokenspeed::HostCacheStats::dead_entries_not_written_back)
         .def_ro("demoted_entries_not_written_back", &tokenspeed::HostCacheStats::demoted_entries_not_written_back)
         .def_ro("device_evictions", &tokenspeed::HostCacheStats::device_evictions)
+        .def_ro("gds_evictions", &tokenspeed::HostCacheStats::gds_evictions)
         .def_ro("lone_compactions", &tokenspeed::HostCacheStats::lone_compactions)
         .def_ro("lone_compaction_moves", &tokenspeed::HostCacheStats::lone_compaction_moves)
         .def_ro("checkpoint_resume_gaps", &tokenspeed::HostCacheStats::checkpoint_resume_gaps);
@@ -878,6 +944,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("reason", &tokenspeed::SchedulerAbort::reason)
         .def_ro("detail", &tokenspeed::SchedulerAbort::detail);
 
+    nb::class_<tokenspeed::StateFold>(m, "StateFold")
+        .def_ro("page", &tokenspeed::StateFold::page)
+        .def_ro("execution_slot", &tokenspeed::StateFold::execution_slot);
+
     nb::class_<tokenspeed::ExecutionPlan>(m, "ExecutionPlan")
         .def(nb::init<>())
         .def_prop_ro("forward", collect_forward)
@@ -943,20 +1013,20 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                  return out;
              })
         // The live State blocks of this plan's retraction victims, per
-        // deferred-decode-state group, as (request pool index, page id): the
-        // runtime folds each slot's accepted decode records into its block on
-        // the execution stream before the plan's stores, copies, zeroing and
-        // forward. No ACK.
+        // deferred-decode-state group (tokenspeed::StateFold): the runtime
+        // folds each victim's accepted decode records, kept in its execution
+        // slot's workspace, into its block on the execution stream before the
+        // plan's stores, copies, zeroing and forward. No ACK.
         .def_ro("state_folds", &tokenspeed::ExecutionPlan::state_folds)
         .def("state_folds_arrays", [](nb::handle self) {
             // Zero-copy (n, 2) int32 views of state_folds, one per listed
-            // group: column 0 the request pool index, column 1 the page id.
+            // group: column 0 the page id, column 1 the execution slot.
             auto& plan = nb::cast<tokenspeed::ExecutionPlan&>(self);
             nb::dict out;
-            for (auto& [gid, pairs] : plan.state_folds) {
-                const auto* data = pairs.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(pairs.data());
+            for (auto& [gid, folds] : plan.state_folds) {
+                const auto* data = folds.empty() ? nullptr : reinterpret_cast<const std::int32_t*>(folds.data());
                 out[nb::str(gid.c_str())] =
-                    nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {pairs.size(), 2}, self);
+                    nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<2>>(data, {folds.size(), 2}, self);
             }
             return out;
         });
@@ -1085,7 +1155,9 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("host_cache_stats", &tokenspeed::Scheduler::GetHostCacheStats,
              "Host L2 counters and the Device evictions they are read against, cumulative since start. "
              "Accounting only, for tests and inspection: no scheduling decision reads them, the runtime "
-             "exports none, and reading them changes nothing.")
+             "exports selected counters, and reading them changes nothing.")
+        .def("cache_release_stats", &tokenspeed::Scheduler::GetCacheReleaseStats,
+             "Actual last-owner child-slot and parent releases by group and tier, cumulative since start.")
         .def("storage_pending", &tokenspeed::Scheduler::StoragePending)
         .def("storage_stats", &tokenspeed::Scheduler::GetStorageStats)
         .def("disk_stats", &tokenspeed::Scheduler::GetDiskStats)

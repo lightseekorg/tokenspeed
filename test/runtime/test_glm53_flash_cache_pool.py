@@ -76,6 +76,7 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         index_n_heads=text_config.index_n_heads,
         index_k_format="fp8_scaled",
         index_kpool=text_config.index_kpool,
+        indexer_logits_dtype=torch.float32,
     )
     linear = LinearAttnConfig(
         num_k_heads=text_config.linear_num_heads,
