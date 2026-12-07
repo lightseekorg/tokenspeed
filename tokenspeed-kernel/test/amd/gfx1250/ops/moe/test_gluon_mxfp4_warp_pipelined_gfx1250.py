@@ -42,6 +42,7 @@ if not is_cdna5():
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import (  # noqa: E402
     decode_warp_pipelined,
     down_warp_pipelined,
+    fused,
     gate_up_warp_pipelined,
     warp_pipelined,
 )
@@ -49,6 +50,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (  # noqa: E402
     gluon_mxfp_precomputed_mxfp4_fused_moe,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
+    kplane_mxfp4_weight_gfx1250,
     preprocess_gluon_mxfp4_gfx1250_moe_weights,
 )
 
@@ -409,6 +411,214 @@ def test_decode_short_down_k_matches_reference_gfx1250() -> None:
     _assert_matches(actual, layer, case)
 
 
+def _decode_gate_up_pair(layer: Layer, case: Case):
+    """The decode gate/up on the warp-pipelined kernel with exact activation
+    divisions, and on the A8W4 kernel, over the same routed FP8 rows."""
+    module = layer.module
+    w13 = module.w13_weight_triton_tensor
+    w2 = module.w2_weight_triton_tensor
+    bias = getattr(module, "w13_weight_bias", None)
+    meta, gather, _, _, x_fp8 = fused._precomputed_topk_route_fp8(
+        layer.topk_weights.float(),
+        layer.topk_ids,
+        case.experts,
+        layer.hidden_states,
+        w13.act_scale,
+    )
+    exact = warp_pipelined.launch_gluon_moe_decode_warp_pipelined_gfx1250(
+        x_fp8,
+        w13,
+        fused._raw(module.w13_precision_config.b_mx_scale),
+        bias,
+        meta,
+        gather,
+        None,
+        x_global_scale=w13.act_scale,
+        y_global_scale=w2.act_scale,
+        activation=_activation(case),
+        out_dtype=torch.float8_e4m3fn,
+        tiles=warp_pipelined.DECODE_TILES,
+        exact_activation=True,
+    )
+    if case.activation == "situ":
+        fn = fused.FnSpecs("situ", None, ("beta", "linear_beta"), reduction_n=2)
+        args = (_SITU["situ_beta"], _SITU["situ_linear_beta"])
+    else:
+        fn = fused.FnSpecs(
+            "swiglu", fused.swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2
+        )
+        args = (
+            _SWIGLU["swiglu_alpha"],
+            _SWIGLU["swiglu_limit"],
+            _SWIGLU["swiglu_beta"],
+        )
+    a8w4 = fused.gluon_mxfp_ragged_matmul(
+        x_fp8,
+        w13,
+        bias,
+        w_mx_scale=module.w13_precision_config.b_mx_scale,
+        x_format="e4m3",
+        x_global_scale=w13.act_scale,
+        y_global_scale=w2.act_scale,
+        a_ragged_metadata=meta,
+        gather_indx=gather,
+        out_dtype=torch.float8_e4m3fn,
+        fused_activation=fused.FusedActivation(fn, args),
+        scale_preshuffle=True,
+        decode=True,
+        partial_tdm=False,
+        **fused.decode_tile_config(case.hidden),
+    )
+    return exact, a8w4
+
+
+# With the A8W4 kernel's epilogue the decode kernel writes its output bits:
+# few and many rows per expert, a partial last K tile, bias and static scales.
+@pytest.mark.parametrize(
+    "case",
+    [
+        Case(4, 32, 2048, 768, 8, "situ", False, False),
+        Case(64, 32, 2304, 768, 8, "situ", True, True),
+        Case(6, 16, 2048, 1536, 4, "swiglu", True, True),
+    ],
+    ids=str,
+)
+def test_decode_exact_activation_matches_a8w4_bits_gfx1250(case: Case) -> None:
+    layer = _make_layer(case, seed=17 + case.tokens)
+    exact, a8w4 = _decode_gate_up_pair(layer, case)
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(a8w4.view(torch.uint8)).item() > 0
+    assert torch.equal(exact.view(torch.uint8), a8w4.view(torch.uint8))
+
+
+def _routed_and_route_free(layer: Layer, case: Case, exact: bool, n_tiles: int):
+    """The routed decode gate/up and down rows, scattered to route order, and
+    the rows of the route-free kernels that read the top-k ids directly."""
+    module = layer.module
+    w13 = module.w13_weight_triton_tensor
+    w2 = module.w2_weight_triton_tensor
+    w13_bias = getattr(module, "w13_weight_bias", None)
+    w2_bias = getattr(module, "w2_weight_bias", None)
+    meta, gather, scatter, _, x_fp8 = fused._precomputed_topk_route_fp8(
+        layer.topk_weights.float(),
+        layer.topk_ids,
+        case.experts,
+        layer.hidden_states,
+        w13.act_scale,
+    )
+    routed = warp_pipelined.launch_gluon_moe_decode_warp_pipelined_gfx1250(
+        x_fp8,
+        w13,
+        fused._raw(module.w13_precision_config.b_mx_scale),
+        w13_bias,
+        meta,
+        gather,
+        None,
+        x_global_scale=w13.act_scale,
+        y_global_scale=w2.act_scale,
+        activation=_activation(case),
+        out_dtype=torch.float8_e4m3fn,
+        tiles=warp_pipelined.DECODE_TILES,
+        exact_activation=exact,
+    )
+    routed_down = fused.gluon_mxfp_combine(
+        routed,
+        w2,
+        module.w2_precision_config.b_mx_scale,
+        x_format="e4m3",
+        x_global_scale=w2.act_scale,
+        bias=w2_bias,
+        a_ragged_metadata=meta,
+        scatter_indx=scatter,
+        out_dtype=torch.bfloat16,
+        scale_load_mode="swizzle",
+        decode=True,
+        partial_tdm=False,
+        **fused.decode_tile_config(case.intermediate),
+    )
+    by_route = torch.empty_like(routed)
+    by_route[scatter.long()] = routed
+    free = warp_pipelined.launch_gluon_moe_decode_routes_gate_up_gfx1250(
+        layer.hidden_states,
+        w13,
+        fused._raw(module.w13_precision_config.b_mx_scale),
+        w13_bias,
+        layer.topk_ids,
+        x_global_scale=w13.act_scale,
+        y_global_scale=w2.act_scale,
+        activation=_activation(case),
+        exact_activation=exact,
+    )
+    free_down = fused._launch_decode_routes_down(
+        by_route,
+        w2,
+        module.w2_precision_config.b_mx_scale,
+        w2_bias,
+        layer.topk_ids,
+        x_global_scale=w2.act_scale,
+        out_dtype=torch.bfloat16,
+        n_tiles=n_tiles,
+    )
+    return by_route, routed_down, free, free_down
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.uint8)
+
+
+# Up to 16 tokens; K-plane and N-major down weights, static scales, bias, a
+# partial last group of down N tiles (10 tiles of 128 by 4) and several routes
+# of one token to the same expert.
+@pytest.mark.parametrize(
+    "case,exact,n_tiles,kplane,repeat",
+    [
+        (Case(1, 32, 2048, 384, 8, "situ", False, False), True, 1, True, False),
+        (Case(8, 32, 2048, 384, 8, "situ", False, True), False, 2, True, False),
+        (Case(16, 16, 2304, 384, 8, "situ", False, True), True, 4, False, False),
+        (Case(5, 16, 1280, 512, 4, "swiglu", True, True), True, 4, False, True),
+    ],
+    ids=str,
+)
+def test_decode_route_free_gemms_match_routed_bits_gfx1250(
+    case: Case, exact: bool, n_tiles: int, kplane: bool, repeat: bool
+) -> None:
+    layer = _make_layer(case, seed=41 + case.tokens)
+    if kplane:
+        module = layer.module
+        module.w2_weight_triton_tensor = kplane_mxfp4_weight_gfx1250(
+            module.w2_weight_triton_tensor, 64
+        )
+    if repeat:
+        ids = layer.topk_ids.clone()
+        ids[:, 1] = ids[:, 0]
+        layer = layer._replace(topk_ids=ids)
+    by_route, routed_down, free, free_down = _routed_and_route_free(
+        layer, case, exact, n_tiles
+    )
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(_bits(by_route)).item() > 0
+    assert torch.equal(_bits(free), _bits(by_route))
+    assert torch.equal(_bits(free_down), _bits(routed_down))
+
+
+def test_decode_route_free_token_count_does_not_recompile_gfx1250() -> None:
+    case = Case(0, 16, 2048, 384, 8, "situ", False, False)
+
+    def run(tokens: int) -> None:
+        layer = _make_layer(case._replace(tokens=tokens), seed=tokens)
+        _routed_and_route_free(layer, case._replace(tokens=tokens), True, 2)
+
+    # Up to 8 tokens the gate/up ring holds 8-row token slots.
+    for tokens in (16, 8):
+        run(tokens)
+    with assert_no_triton_compile(
+        decode_warp_pipelined.gluon_moe_decode_routes_gate_up_gfx1250,
+        fused._matmul_decode_routes,
+    ):
+        for tokens in (1, 3, 5, 13):
+            run(tokens)
+
+
 def test_prefill_wide_gather_indices_match_reference_gfx1250() -> None:
     # More tokens than 16-bit gather indices address: tiles index relative to
     # their lowest row.
@@ -523,8 +733,8 @@ def _launched_kernels(fn) -> set[str]:
     return result, {event.key for event in prof.key_averages()}
 
 
-# 16 tokens run the warp-pipelined gate/up and the A8W4 down; 4 tokens run
-# A8W4 for both.
+# 4 tokens run the GEMMs that read the top-k ids without a routing launch; 16
+# tokens run the warp-pipelined gate/up and the A8W4 down.
 @pytest.mark.parametrize("tokens", [4, 16])
 def test_kimi_k3_tp8_apply_uses_measured_kernels_gfx1250(tokens: int) -> None:
     from tokenspeed_kernel.numerics.torch.moe import mxfp4_situ_moe_experts
@@ -585,10 +795,14 @@ def test_kimi_k3_tp8_apply_uses_measured_kernels_gfx1250(tokens: int) -> None:
             topk_ids=topk_ids,
         )
     )
-    warp_pipelined_ran = any(
-        "gluon_moe_decode_warp_pipelined_gfx1250" in name for name in kernels
-    )
-    assert warp_pipelined_ran == (tokens == 16)
+
+    def ran(kernel: str) -> bool:
+        return any(kernel in name for name in kernels)
+
+    assert ran("gluon_moe_decode_routes_gate_up_gfx1250") == (tokens == 4)
+    assert ran("_matmul_decode_routes") == (tokens == 4)
+    assert ran("_precomputed_topk_route") == (tokens == 16)
+    assert ran("gluon_moe_decode_warp_pipelined_gfx1250") == (tokens == 16)
 
     expected = mxfp4_situ_moe_experts(
         hidden_states,
