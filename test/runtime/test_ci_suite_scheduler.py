@@ -39,6 +39,7 @@ from ci_system.ci_register import (  # noqa: E402
 )
 from ci_system.ci_utils import (  # noqa: E402
     TEST_FILE_CPU_THREADS,
+    host_resources,
     run_unittest_files,
 )
 from ci_system.runtime_suite import (  # noqa: E402
@@ -394,3 +395,39 @@ def test_runner_limits_replace_the_file_limit_on_matching_runners():
 def test_runner_limits_reject_malformed_items(limits):
     with pytest.raises(SystemExit):
         _suite_args("--runner-max-parallel-files", limits)
+
+
+def _cgroup_tree(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, text in {
+        "proc/meminfo": "MemTotal:       67108864 kB\nMemFree:  1 kB\n",
+        "proc/self/cgroup": "0::/job/step\n",
+        **files,
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return tmp_path
+
+
+def test_host_resources_apply_the_tightest_cgroup_limits(tmp_path):
+    root = _cgroup_tree(
+        tmp_path,
+        {
+            "sys/fs/cgroup/memory.max": "max\n",
+            "sys/fs/cgroup/job/memory.max": f"{8 << 30}\n",
+            "sys/fs/cgroup/job/step/memory.max": "max\n",
+            "sys/fs/cgroup/job/step/cpu.max": "350000 100000\n",
+        },
+    )
+
+    cpus, memory = host_resources(root)
+    assert cpus == min(len(os.sched_getaffinity(0)), 4)
+    assert memory == 8 << 30
+
+
+def test_host_resources_without_limits_report_the_machine(tmp_path):
+    root = _cgroup_tree(tmp_path, {"sys/fs/cgroup/job/step/cpu.max": "max 100000\n"})
+
+    cpus, memory = host_resources(root)
+    assert cpus == len(os.sched_getaffinity(0))
+    assert memory == 64 << 30

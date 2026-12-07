@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import IO, List, Mapping
 
 from ci_system import cuda_coredump
@@ -51,6 +52,41 @@ NON_RETRIABLE_PATTERNS = [
     r"ConnectionRefusedError",
     r"FileNotFoundError",
 ]
+
+
+def host_resources(root: Path = Path("/")) -> tuple[int, int]:
+    """CPUs and bytes of memory this process may use.
+
+    Starts from its CPU affinity and the machine's memory, then applies the
+    cgroup v2 limits of its own group and every ancestor, so a Slurm step or
+    a container reports its share rather than the node.
+
+    Args:
+        root: Filesystem root holding ``proc`` and ``sys/fs/cgroup``; the
+            default reads this host's.
+
+    Returns:
+        The CPU count and the memory in bytes.
+    """
+    cpus = len(os.sched_getaffinity(0))
+    meminfo = (root / "proc/meminfo").read_text()
+    memory = int(re.search(r"^MemTotal:\s+(\d+) kB$", meminfo, re.M).group(1)) << 10
+    entry = re.search(r"^0::(\S*)$", (root / "proc/self/cgroup").read_text(), re.M)
+    if entry is None:
+        return cpus, memory
+    top = root / "sys/fs/cgroup"
+    group = top / entry.group(1).lstrip("/")
+    for level in (group, *[p for p in group.parents if p.is_relative_to(top)]):
+        memory_max = level / "memory.max"
+        limit = memory_max.read_text().strip() if memory_max.exists() else "max"
+        if limit != "max":
+            memory = min(memory, int(limit))
+        cpu_max = level / "cpu.max"
+        if cpu_max.exists():
+            quota, period = cpu_max.read_text().split()
+            if quota != "max":
+                cpus = min(cpus, -(-int(quota) // int(period)))
+    return cpus, memory
 
 
 def is_retriable_failure(output: str) -> tuple[bool, str]:

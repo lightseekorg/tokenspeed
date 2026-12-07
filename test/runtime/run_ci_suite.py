@@ -21,7 +21,7 @@ from typing import List
 # Add test directory to path for importing CI system helpers.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import CIRegistry
-from ci_system.ci_utils import run_unittest_files
+from ci_system.ci_utils import host_resources, run_unittest_files
 from ci_system.runtime_suite import (
     DEVICE_MAPPING,
     collect_runtime_tests,
@@ -49,9 +49,10 @@ def pretty_print_tests(
         partition_info = "full"
 
     parallel = max_parallel_files(args, os.environ.get("CI_RUNNER_LABEL", ""))
+    cpus, memory = host_resources()
     msg = (
         f"[Device={device.name}] [Suite={suite}] [Partition={partition_info}] "
-        f"[Parallel files={parallel}]\n"
+        f"[Parallel files={parallel}] [CPUs={cpus}] [Memory={memory >> 30} GiB]\n"
     )
 
     if skipped_tests:
