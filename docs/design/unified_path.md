@@ -221,6 +221,12 @@ the prepared state matching `logits.dtype`, with the portable packed-key
 all-reduce prepared as the fallback for any other dtype. They never construct,
 rendezvous or allocate communication state.
 
+The same startup pass prepares the vocabulary-to-request exchange for shared
+attention-DP heads, sized by the per-rank decode token capacity. Draft and
+target heads reuse the backend-owned exchange for a shared vocabulary width.
+Prepared even BF16 exchanges write caller-owned full-vocabulary rows directly,
+without a separate receive-layout copy; other layouts keep the generic collective.
+
 ### Ascend context-parallel decode
 
 Ascend DSA context-parallel decode uses one prepared communicator for fused
