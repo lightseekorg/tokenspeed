@@ -401,6 +401,38 @@ def test_kimi_k3_tp_situ_paired_down_tiles_match_gfx1250(
     torch.testing.assert_close(paired, single, atol=0, rtol=0)
 
 
+def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The 16-expert module stands in for Kimi K3's 896 experts; its 65 rows
+    # per expert take the 32-row down tiles under the forced threshold.
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(65)
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+
+    def apply() -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        ).clone()
+
+    monkeypatch.setattr(fused, "_PREFILL_FP8_SHAPE_TILES", {})
+    default = apply()
+    monkeypatch.setattr(
+        fused,
+        "_PREFILL_FP8_SHAPE_TILES",
+        {(16, 3584, 384, 16, True): ({"group_m": 1}, {"group_m": 1}, 1 << 20)},
+    )
+    updated = apply()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(default).item() > 0
+    torch.testing.assert_close(updated, default, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("scaled", [False, True], ids=["unscaled", "scaled"])
 @pytest.mark.parametrize("num_tokens", [4, 64])
 def test_gfx1250_small_route_fp8_quantize_matches_standalone(
