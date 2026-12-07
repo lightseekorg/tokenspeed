@@ -389,8 +389,9 @@ from one first bound to that pool:
   pool's specs, page counts, and request-slot capacity), `init_cuda_graph_state`,
   `init_prefill_graph_state` and `preallocate_verify_workspace` again after
   a rebind, as after a first bind. A probe pool must still hold `max_bs`
-  state rows for live dense checkpoints. KDA stores its FP32 records and one
-  accepted count per request slot in a separate allocation. The backend tree
+  state rows for live dense checkpoints. KDA stores its FP32 records,
+  pre-convolution rings and `retained_slot_state` (one accepted count and one ring
+  state) per request slot in a separate allocation. The backend tree
   covers only itself: the executor's own pool references
   (`token_to_kv_pool`, its cache runtime contract, the drafter's
   pool) and the layer-to-group stamps `bind_cache_groups` writes on the
@@ -574,12 +575,14 @@ reads those buffers before the next refresh rewrites them. KDA's refresh then
 readies every layer's retained history in one launch, outside the graph and
 ahead of the replay, the eager forward or a mixed forward's decode rows: a
 request whose accepted count would overflow the history capacity folds its
-records into its live blocks, and one that moves to a live block gets its
-dense base copied there, so verify only reads live blocks
-(`KdaAttnBackend._prepare_retained_history`). An extend clears its rows'
-counts once, after the last KDA layer's gather, eager or replayed.
+records into its live blocks, a moved request gets its dense base copied, and
+an unseeded slot has its pre-convolution rings seeded from the input block's
+convolution taps (`KdaAttnBackend._prepare_retained_history`). The launch also
+snapshots each row's `(eff, head)` for verify and commit. An extend
+materializes any seeded ring into its live blocks before prefill convolution
+and clears `(count, qkv_ring_state)` once after the last KDA layer's gather.
 
-After verification, GDN, KDA, and PLE resolve the accepted state's destination
+After verification, GDN and PLE resolve the accepted state's destination
 with `commit_state_pages`, once per state group and only for live requests:
 the live slot, with the acceptance clamped, in one launch.
 `state_verify_commit_rows` maps those blocks to layers and computes
@@ -588,9 +591,10 @@ Its inputs and outputs are contiguous: blocks are `[groups, batch_size]` for
 grouped state or `[batch_size]` for PLE, so no explicit strides are needed.
 Non-positive blocks resolve to row -1 so copies skip the null page. Keep this
 arithmetic in the kernels, without eager casts, gathers, `index_select` or
-`repeat`. GDN and KDA share their backend block resolver; PLE uses its own
-group's block vector and copies the shared context once and local convolution
-states in one batched launch.
+`repeat`. PLE uses its own group's block vector and copies the shared context
+once and local convolution states in one batched launch; KDA instead reuses
+the refreshed `[groups, bs]` page bank directly in its single retained commit
+launch.
 
 GDN (prefill, decode, and verify), QSA, and gated residual kernels follow
 `pdl_enabled()`, passed explicitly to QSA indexing kernels. Waits precede
@@ -1816,12 +1820,14 @@ the arena. Replay capability determines this reservation even without a drafter;
 prefill-only engines do not reserve decode records. NVIDIA target verification and
 commit use saved corrections for both BF16 and FP16 activations; the same
 batched recovery also handles a layer subset. AMD uses its registered
-batched recovery over saved records. Fused convolution verification retains
-original QKV in its records workspace. The registered backend owns the gate
+batched recovery over saved records. Fused convolution verification reads
+its convolution history from, and writes its candidates' raw QKV rows to, the
+request slot's pre-convolution ring. The registered backend owns the gate
 projection when the model does not supply a gate. Split convolution producers
-retain original QKV in the same launch that computes convolved rows. Both
-arrangements write the existing replay workspace; commit reads that workspace
-after acceptance. A missing batched binding is an error,
+do both in the same launch. After acceptance, KDA reuses the refreshed page
+bank in a single cross-layer retained commit (`commit_verified_state`) that
+updates `(count, qkv_ring_state)` for continuing requests and materializes
+records and ring taps only for requests ending in that forward. A missing batched binding is an error,
 not a reason to recompute each layer through a second commit path. Since forward
 mode is derived from the extend count, zero means decode at this entry. Hybrid
 delegates to the recurrent child.
