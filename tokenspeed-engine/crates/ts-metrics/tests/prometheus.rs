@@ -29,13 +29,14 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
 use ts_metrics::{
     DiskExecutorStats, DiskMetrics, DiskSchedulerStats, EngineLabels, EngineMetrics, Exporter,
     KvTransferMetrics, L3ExecutorSnapshot, L3Labels, L3Metrics, L3OperationSnapshot,
-    L3SchedulerStats, MetricEvent, MetricsConfig, PdPhase,
+    L3SchedulerStats, Metric, MetricEvent, MetricsConfig, PdPhase,
 };
 
 fn fixtures() -> PathBuf {
@@ -56,7 +57,7 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 /// `generate.py`'s `_run_scenario`, through the Rust metrics.
-fn run_scenario(directory: &Path) {
+fn run_scenario(directory: &Path) -> Arc<Exporter> {
     let exporter = Exporter::new(&MetricsConfig {
         prometheus_dir: Some(directory.to_owned()),
         relay_endpoint: None,
@@ -104,12 +105,13 @@ fn run_scenario(directory: &Path) {
     transfer.record_timeout("waiting_for_input");
     transfer.record_failure();
     transfer.record_size(4096);
+    exporter
 }
 
 #[test]
 fn the_multiprocess_files_read_back_as_the_python_exposition() {
     let directory = scratch_dir("exposition");
-    run_scenario(&directory);
+    let _producer = run_scenario(&directory);
     let rendered = Command::new(python())
         .arg(fixtures().join("generate.py"))
         .arg("--render")
@@ -160,6 +162,56 @@ fn render(directory: &Path) -> Option<String> {
         panic!("rendering failed:\n{stderr}");
     }
     Some(String::from_utf8(rendered.stdout).unwrap())
+}
+
+#[test]
+fn independent_exporters_aggregate_and_retire_without_losing_history() {
+    let directory = scratch_dir("independent-exporters");
+    let config = MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    };
+    let first = Exporter::new(&config).unwrap();
+    let second = Exporter::new(&config).unwrap();
+    let first_counter = Metric::counter(&first, "tokenspeed:test_count", "Count", &[]);
+    let second_counter = Metric::counter(&second, "tokenspeed:test_count", "Count", &[]);
+    let first_gauge = Metric::gauge(&first, "tokenspeed:test_live", "Live", &[]);
+    let second_gauge = Metric::gauge(&second, "tokenspeed:test_live", "Live", &[]);
+    let first_histogram = Metric::histogram(&first, "tokenspeed:test_time", "Time", &[], &[1.0]);
+    let second_histogram = Metric::histogram(&second, "tokenspeed:test_time", "Time", &[], &[1.0]);
+    first_counter.inc(&[], 2.0);
+    second_counter.inc(&[], 7.0);
+    first_counter.inc(&[], 3.0);
+    second_counter.inc(&[], 11.0);
+    first_gauge.set(&[], 17.0);
+    second_gauge.set(&[], 3.0);
+    first_histogram.observe(&[], 0.2);
+    second_histogram.observe(&[], 0.3);
+    first_histogram.observe(&[], 0.4);
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    let sample = |text: &str, name: &str| -> Option<f64> {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then(|| value.parse().unwrap())
+        })
+    };
+    assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
+    assert_eq!(sample(&text, "tokenspeed:test_live"), Some(17.0));
+    assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    assert!((sample(&text, "tokenspeed:test_time_sum").unwrap() - 0.9).abs() < 1e-12);
+    drop((first_counter, first_gauge, first_histogram, first));
+    let text = render(&directory).unwrap();
+    assert_eq!(sample(&text, "tokenspeed:test_live"), Some(3.0));
+    assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
+    assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    drop((second_counter, second_gauge, second_histogram, second));
+    let text = render(&directory).unwrap();
+    assert_eq!(sample(&text, "tokenspeed:test_live"), None);
+    assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
+    assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

@@ -33,7 +33,9 @@ import stat
 import sys
 import textwrap
 import threading
+import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import msgspec
 import pytest
@@ -358,6 +360,94 @@ def test_a_host_that_dies_before_ready_fails_the_launch(tmp_path):
         receive_ready_messages([reader], [proc])
     proc.join(timeout=10)
     assert proc.exitcode == 3
+
+
+@pytest.mark.parametrize("completion", ["join", "exitcode"])
+def test_confirmed_host_exit_retires_live_gauges_and_keeps_counters(
+    tmp_path, monkeypatch, completion
+):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(metrics))
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        from pathlib import Path
+        connection.recv()
+        leaf = Path(os.environ['PROMETHEUS_MULTIPROC_DIR']) / 'rust' / f'{os.getpid()}-0'
+        leaf.mkdir(parents=True)
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = str(leaf)
+        from prometheus_client import Counter, Gauge
+        Counter('host_lifetime_probe', 'Lifetime counter').inc(4)
+        Gauge('host_live_probe', 'Live gauge', multiprocess_mode='livemax').set(7)
+        connection.send({'status': 'ready', 'leaf': str(leaf)})
+        connection.recv()
+        """,
+    )
+    proc, reader = start_rust_host(binary, *_rank_args(0), nullcontext(), None, False)
+    try:
+        ready = reader.recv()
+        leaf = Path(ready["leaf"])
+        gauge = leaf / f"gauge_livemax_{proc.pid}.db"
+        counter = leaf / f"counter_{proc.pid}.db"
+        assert gauge.exists() and counter.exists()
+        proc.join(timeout=0)
+        assert proc.is_alive() and gauge.exists()
+        # Cleanup belongs to the captured child directory, not a later parent
+        # environment change or the moment terminate/kill sends a signal.
+        other = tmp_path / "another-launch"
+        other.mkdir()
+        monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(other))
+        if completion == "join":
+            reader.send("exit")
+            proc.join(timeout=10)
+            assert proc.exitcode == 0
+        else:
+            proc.kill()
+            deadline = time.monotonic() + 10
+            while proc.is_alive():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            # is_alive is also called from a signal handler; it must not do I/O.
+            assert gauge.exists()
+            assert proc.exitcode == -signal.SIGKILL
+        assert not gauge.exists()
+        assert counter.exists()
+        proc.join(timeout=0)
+        assert counter.exists()
+    finally:
+        reader.close()
+        proc.kill()
+        proc.join(timeout=10)
+
+
+def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypatch):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(metrics))
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        from pathlib import Path
+        leaf = Path(os.environ['PROMETHEUS_MULTIPROC_DIR']) / 'rust' / f'{os.getpid()}-0'
+        leaf.mkdir(parents=True)
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = str(leaf)
+        from prometheus_client import Counter, Gauge
+        Counter('early_host_lifetime', 'Lifetime counter').inc(2)
+        Gauge('early_host_live', 'Live gauge', multiprocess_mode='livemax').set(3)
+        connection.close()
+        """,
+    )
+    args, ports = _rank_args(0)
+    # Exceed the pipe buffer so a host closing it before reading cannot look
+    # like a completed bootstrap send. All process and metric I/O is real.
+    args.model = "x" * (4 << 20)
+    with pytest.raises((BrokenPipeError, ConnectionResetError)):
+        start_rust_host(binary, args, ports, nullcontext(), None, False)
+    assert list((metrics / "rust").glob("*/counter_*.db"))
+    assert not list((metrics / "rust").glob("*/gauge_livemax_*.db"))
 
 
 def test_request_length_limits_reserve_the_first_decode_window():

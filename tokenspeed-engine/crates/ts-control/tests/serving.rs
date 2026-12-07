@@ -1965,6 +1965,8 @@ struct Pd {
 struct Setup {
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
+    /// Keep test producers alive through post-run gauge assertions.
+    metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Resident slots; decode can hold more requests than it forwards.
     resident_requests: Option<usize>,
     /// The fake device exposes the collective NCCL sleep region.
@@ -2313,6 +2315,11 @@ fn run_rank<F: Frontend>(
                     relay_endpoint: None,
                 })
                 .unwrap();
+                setup
+                    .metrics_exporters
+                    .lock()
+                    .unwrap()
+                    .push(exporter.clone());
                 EngineMetrics::new(
                     &exporter,
                     &EngineLabels {
@@ -2604,6 +2611,7 @@ impl Frontend for ScriptedFrontend {
 /// What a scripted run reads back from one rank.
 struct ScriptedRank {
     outcome: Result<(), String>,
+    _metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Its engine's control replies, on the engine's first rank.
     replies: Vec<ControlOutput>,
     finished: Vec<(String, String)>,
@@ -2783,6 +2791,7 @@ fn run_scripted_live(
                 let plans = plans.lock().unwrap();
                 ScriptedRank {
                     outcome,
+                    _metrics_exporters: setup.metrics_exporters.clone(),
                     replies: replies.lock().unwrap().clone(),
                     finished: finished.lock().unwrap().clone(),
                     outputs: outputs.lock().unwrap().clone(),
@@ -10217,7 +10226,13 @@ fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
         globals
             .set_item("directory", directory.to_str().unwrap())
             .unwrap();
-        py.run(c"import glob, json\nfrom prometheus_client.mmap_dict import MmapedDict\nvalues = {json.loads(key)[1]: value for path in glob.glob(directory + '/gauge_*.db') for key, value, *_ in MmapedDict.read_all_values_from_file(path)}", Some(&globals), None).unwrap();
+        globals
+            .set_item(
+                "helper_path",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/prometheus.py"),
+            )
+            .unwrap();
+        py.run(c"import importlib.util\nspec = importlib.util.spec_from_file_location('ts_test_metrics', helper_path)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nvalues = {sample['name']: sample['value'] for sample in module.collect_samples(directory) if sample['kind'] == 'gauge'}", Some(&globals), None).unwrap();
         globals
             .get_item("values")
             .unwrap()
