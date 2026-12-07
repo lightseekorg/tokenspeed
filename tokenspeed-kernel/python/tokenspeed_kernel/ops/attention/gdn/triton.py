@@ -95,6 +95,10 @@ from tokenspeed_kernel.signature import format_signatures
 
 # The payload stores take ptxas to 172 registers, a CTA per SM fewer; 168 keeps three CTAs.
 _TREE_VERIFY_REPLAY_MAX_REGISTERS = 168
+# 16-bit state tree verify on AMD: the whole K row in one chunk, one wave per 64-wide V
+# tile, halved while the programs do not yet fill the SMs.
+_TREE_VERIFY_HALF_STATE_BV = 64
+_TREE_VERIFY_HALF_STATE_NUM_WARPS = 1
 
 
 # Process-wide cache of the constant chain ancestor bitmasks, keyed by device
@@ -707,6 +711,7 @@ def _gdn_tree_verify_chunked_kernel(
     A_STRIDES: tl.constexpr,
     B_STRIDES: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    RAW_DOT: tl.constexpr,
 ):
     """ReplaySSM draft-tree GDN verify of up to ``T_BLOCK`` nodes at once, in the chunked form.
 
@@ -720,7 +725,13 @@ def _gdn_tree_verify_chunked_kernel(
     the recurrence along that path, without its serial steps. The pool is left
     untouched. With ``HAS_REPLAY`` it also copies each node's k, v, a and b, as
     loaded, into its ``replay`` row ``[k | v | a | b]`` (the ReplaySSM payload).
+    With ``RAW_DOT`` (a 16-bit state of q's dtype) the four Gram products take
+    the loaded 16-bit q, k and state rows as MMA operands, accumulate in fp32 and
+    apply the l2norm/scale factors to the products, instead of upcasting the
+    operands for IEEE fp32 dots.
     """
+    # The retained records store normalized fp32 keys, which RAW_DOT never forms.
+    tl.static_assert(not (RAW_DOT and HAS_RETAINED))
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = (i_nh // HV).to(tl.int64), i_nh % HV
     i_h = i_hv // (HV // H)
@@ -810,19 +821,30 @@ def _gdn_tree_verify_chunked_kernel(
         o_k = kc + tl.arange(0, BK)
         mask_qk = valid[:, None] & (o_k < K)[None, :]
         c_q = tl.load(p_q + o_k[None, :] * Q_STRIDES[3], mask=mask_qk, other=0)
-        c_q = c_q.to(tl.float32) * r_q[:, None]
         c_k = tl.load(p_k + o_k[None, :] * K_STRIDES[3], mask=mask_qk, other=0)
         if HAS_REPLAY:
             tl.store(
                 p_replay[:, None] + i_h * K + o_k[None, :], c_k, mask=mask_qk & writes_k
             )
-        c_k = c_k.to(tl.float32) * r_k[:, None]
         # The K-last pool row loads as [BV, BK] with K contiguous.
         c_h = tl.load(
             p_h0 + o_k[None, :],
             mask=(idx >= 0) & mask_v[:, None] & (o_k < K)[None, :],
             other=0,
-        ).to(tl.float32)
+        )
+        if RAW_DOT:
+            kk += tl.dot(c_k, tl.trans(c_k))
+            qk += tl.dot(c_q, tl.trans(c_k))
+            kh += tl.dot(c_k, tl.trans(c_h))
+            qh += tl.dot(c_q, tl.trans(c_h))
+        else:
+            c_q = c_q.to(tl.float32) * r_q[:, None]
+            c_k = c_k.to(tl.float32) * r_k[:, None]
+            c_h = c_h.to(tl.float32)
+            kk += tl.dot(c_k, tl.trans(c_k), input_precision=DOT_PRECISION)
+            qk += tl.dot(c_q, tl.trans(c_k), input_precision=DOT_PRECISION)
+            kh += tl.dot(c_k, tl.trans(c_h), input_precision=DOT_PRECISION)
+            qh += tl.dot(c_q, tl.trans(c_h), input_precision=DOT_PRECISION)
         if HAS_RETAINED:
             # Each key is shared by a group of value heads and all its tiles.
             store_key = live_slot & (i_v == 0) & (i_hv % (HV // H) == 0)
@@ -831,10 +853,11 @@ def _gdn_tree_verify_chunked_kernel(
                 c_k,
                 mask=mask_qk & store_key,
             )
-        kk += tl.dot(c_k, tl.trans(c_k), input_precision=DOT_PRECISION)
-        qk += tl.dot(c_q, tl.trans(c_k), input_precision=DOT_PRECISION)
-        kh += tl.dot(c_k, tl.trans(c_h), input_precision=DOT_PRECISION)
-        qh += tl.dot(c_q, tl.trans(c_h), input_precision=DOT_PRECISION)
+    if RAW_DOT:
+        kk = kk * r_k[:, None] * tl.reshape(r_k, (1, T_BLOCK))
+        qk = qk * r_q[:, None] * tl.reshape(r_k, (1, T_BLOCK))
+        kh = kh * r_k[:, None]
+        qh = qh * r_q[:, None]
 
     if HAS_RETAINED:
         qhT, khT = project_gdn_history(
@@ -962,6 +985,7 @@ def _launch_gdn_tree_verify_chunked(
     o = q.new_empty(B, T, HV, V)
     # Once the (request, head) programs outnumber the SMs, fewer and wider V tiles are faster.
     wide = B * HV > current_platform().sm_count
+    key_tile = max(16, triton.next_power_of_2(K))
     value_tile = max(16, triton.next_power_of_2(V))
     BV = min(value_tile, 128 if wide else 64)
     # Half-width V tiles (>= 16 for tl.dot) fill the SMs at a few requests, up to two programs per SM.
@@ -976,6 +1000,20 @@ def _launch_gdn_tree_verify_chunked(
     T_BLOCK = max(16, triton.next_power_of_2(T))
     # gfx950 tiles for 32-row trees; 16-row ones keep the tiles they had.
     amd_32 = current_platform().is_cdna4 and T_BLOCK == 32
+    # A 16-bit state of q's dtype feeds the MMAs directly; that path is bound by
+    # the state rows and fastest with single-wave V tiles.
+    # The retained-history verify keeps the IEEE fp32 path: its history projection
+    # needs more registers than one wave holds.
+    raw_dot = (
+        current_platform().is_amd
+        and retained is None
+        and initial_state.dtype == q.dtype == k.dtype
+        and q.dtype in (torch.bfloat16, torch.float16)
+    )
+    if raw_dot:
+        BV = min(value_tile, _TREE_VERIFY_HALF_STATE_BV)
+        if BV >= 32 and triton.cdiv(V, BV) * B * HV <= current_platform().sm_count:
+            BV //= 2
     arguments = dict(
         A_log=A_log,
         a=a,
@@ -1005,7 +1043,7 @@ def _launch_gdn_tree_verify_chunked(
         K=K,
         V=V,
         # Half as many K steps, in the same K order for every V tile.
-        BK=max(16, min(triton.next_power_of_2(K), 64 if amd_32 else 32)),
+        BK=key_tile if raw_dot else max(16, min(key_tile, 64 if amd_32 else 32)),
         BV=BV,
         T_BLOCK=T_BLOCK,
         HAS_REPLAY=replay_payload is not None,
@@ -1020,9 +1058,12 @@ def _launch_gdn_tree_verify_chunked(
         A_STRIDES=a.stride(),
         B_STRIDES=b.stride(),
         ENABLE_PDL=enable_pdl,
-        num_warps=4,
+        RAW_DOT=raw_dot,
+        num_warps=_TREE_VERIFY_HALF_STATE_NUM_WARPS if raw_dot else 4,
+        **({"num_stages": 1} if raw_dot else {}),
         # 16x16 MFMA tiles: the 32x32 ones the compiler picks take 1.6x as long.
-        **({"matrix_instr_nonkdim": 16} if amd_32 else {}),
+        # The raw-MMA path keeps the compiler's pick, 1.25x faster there at 32 requests.
+        **({"matrix_instr_nonkdim": 16} if amd_32 and not raw_dot else {}),
         **({"launch_pdl": True} if enable_pdl else {}),
         **(
             {"maxnreg": _TREE_VERIFY_REPLAY_MAX_REGISTERS}
@@ -1034,6 +1075,9 @@ def _launch_gdn_tree_verify_chunked(
         # Include the wide and half-width tiles reachable at later batches.
         tiles = {min(value_tile, width) for width in (64, 128)}
         tiles |= {tile // 2 for tile in tiles if tile >= 32}
+        if raw_dot:
+            tiles = {min(value_tile, _TREE_VERIFY_HALF_STATE_BV)}
+            tiles |= {tile // 2 for tile in tiles if tile >= 32}
         for tile in sorted(tiles):
             _gdn_tree_verify_chunked_kernel.warmup(
                 **{**arguments, "BV": tile},

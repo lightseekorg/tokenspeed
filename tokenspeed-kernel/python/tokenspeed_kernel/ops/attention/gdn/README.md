@@ -284,6 +284,14 @@ one-path mask for 13–16-token chains with at least 24 states. This policy and
 the constant masks belong to the kernel package. The direct `gdn_chain_verify`
 API remains available for callers explicitly requesting its chain contract.
 
+On AMD, the tree-chunked kernel takes a BF16/FP16 state of q's dtype as raw
+MMA operands: q, k and the state rows enter the four Gram and state products
+unconverted with fp32 accumulation, and the l2norm and scale factors multiply
+the fp32 products. The whole K row loads in one chunk, with one wave per
+64-wide value tile (32-wide while the programs do not fill the CUs). FP32
+states, the retained-history verify and other platforms keep the IEEE fp32
+products.
+
 The chain form computes a request's whole window from the committed state in
 one program per (value tile, request, value head), without materializing a
 state: the chain case of the tree-chunked kernel. With

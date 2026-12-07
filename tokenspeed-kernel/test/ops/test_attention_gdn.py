@@ -2320,6 +2320,52 @@ def test_gdn_tree_verify_wide_tiles_match_narrow_bit_for_bit(device: str, requir
     assert torch.equal(wide[:2], narrow)
 
 
+@pytest.mark.parametrize(
+    "T", [8, 14, 16, *((17, 32) if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32 else ())]
+)
+def test_gdn_tree_verify_bf16_state_matches_fp32_state(device: str, T: int, require):
+    """A bf16 state pool (16-bit MMA operands on AMD) gives the outputs of the
+    same state values held in fp32, at every V tile tier, and the same replay
+    payload bit for bit."""
+    require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
+    num_v_heads = 24
+    for batch in (1, 3, current_platform().sm_count // num_v_heads + 1):
+        q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+            device=device,
+            dtype=torch.bfloat16,
+            T=T,
+            batch=batch,
+            num_q_heads=8,
+            num_v_heads=num_v_heads,
+            pool_size=batch + 2,
+            state_dtype=torch.bfloat16,
+        )
+        a, b = a.bfloat16(), b.bfloat16()
+        gen = torch.Generator().manual_seed(T * batch)
+        parents = [_random_tree(T, gen) for _ in range(batch)]
+        indices = torch.randperm(batch + 2, device=device)[:batch].int()
+        width = k[0, 0].numel() + v[0, 0].numel() + 2 * num_v_heads
+        common = dict(
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state_indices=indices,
+            use_qk_l2norm=True,
+            solution="triton",
+        )
+        outs, payloads = [], []
+        for state in (pool, pool.float()):
+            payload = q.new_empty(batch * T, width)
+            out, _ = _tree_verify(
+                q, k, v, state, parents, rows=False, replay_payload=payload, **common
+            )
+            outs.append(out)
+            payloads.append(payload)
+        torch.testing.assert_close(outs[0], outs[1], rtol=2**-7, atol=1e-4)
+        assert torch.equal(payloads[0], payloads[1])
+
+
 def test_gdn_tree_verify_compiles_once_across_batch_sizes(device: str, require):
     """Both tree kernels compile once per tree size and V tile width, never per batch."""
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
