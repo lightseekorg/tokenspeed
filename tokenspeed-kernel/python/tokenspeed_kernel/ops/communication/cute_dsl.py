@@ -658,9 +658,13 @@ def create_ll_broadcast_state(
         with torch.cuda.device(device):
             multicast = multimem_available()
         # Imported before the vote: a rank failing after it would strand its peers.
-        from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
-            LLBroadcastState,
-        )
+        try:
+            from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
+                LLBroadcastState,
+            )
+        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+            logger.warning(f"ll_broadcast: kernel module import failed: {exc!r}")
+            local_ok = False
     # MIN over the group; a negated value gives its MAX.
     votes = torch.tensor(
         [int(local_ok), int(multicast), cap_bytes, -cap_bytes, root, -root],

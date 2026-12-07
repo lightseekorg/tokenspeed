@@ -60,9 +60,11 @@ SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0
 
 
 def verify_outputs_words(max_rows: int, max_n: int) -> int:
-    """Int32 words of the packed verify outputs ``broadcast_verify_outputs``
-    sends: predict and accept_index, ``max_rows * max_n`` each, and
-    ``max_rows`` accept lengths."""
+    """Return the int32 word count of the packed verify outputs.
+
+    ``broadcast_verify_outputs`` sends predict and accept_index,
+    ``max_rows * max_n`` words each, then ``max_rows`` accept lengths.
+    """
     return 2 * max_rows * max_n + max_rows
 
 

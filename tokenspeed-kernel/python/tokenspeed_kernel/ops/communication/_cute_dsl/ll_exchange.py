@@ -18,9 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""One-hop all-gather, all-to-all and broadcast of small payloads over symmetric memory.
+"""One-hop all-gather, all-to-all and broadcast over symmetric memory.
 
-Every rank owns a receive workspace ``[2 parities][ranks][cap units][32 B]``
+The payloads are small. Every rank owns a receive workspace ``[2 parities][ranks][cap units][32 B]``
 mapped by every peer. A 16-byte payload unit travels as four 64-bit LL
 elements, each holding one payload word in its low half and the call's epoch
 in its high half, in one 32-byte relaxed system-scope store into the
@@ -100,7 +100,10 @@ def _push_unit(src, dst, epoch, *, loc=None, ip=None):
 
 @dsl_user_op
 def _push_words(src, dst, epoch, words, *, loc=None, ip=None):
-    """Store the first ``words`` (1 to 3) payload words at ``src`` as an LL unit at ``dst``."""
+    """Store the first ``words`` (1 to 3) words at ``src`` as an LL unit.
+
+    The unit lands at ``dst``.
+    """
     code = (
         "{ .reg .b32 w0, w1, w2, z; .reg .b64 a, b, c, d; .reg .pred p;\n"
         "mov.b32 w1, 0; mov.b32 w2, 0; mov.b32 z, 0;\n"
@@ -521,8 +524,9 @@ def _broadcast_slots(ranks: int) -> int:
 
 
 class LLBroadcast:
-    """One call: the root pushes its words into every peer's slot; each peer polls its own.
+    """One call: the root pushes its words; each peer polls its own slot.
 
+    The root stores into every peer's slot.
     Words travel as LL units like the exchange's, in the call's parity slot;
     a final unit with fewer than four words carries zeros past them. A peer
     acks the call into the root's head after all its CTAs read their units,
