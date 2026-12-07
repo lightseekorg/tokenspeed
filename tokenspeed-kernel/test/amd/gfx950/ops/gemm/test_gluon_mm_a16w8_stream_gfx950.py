@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.gemm.native import (  # noqa: E402
     mv_fp8_weight_signature,
 )
 from tokenspeed_kernel.selection import select_kernel  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import stream_a16w8  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     launch_gluon_gemv_a16w8_gfx950,
 )
@@ -106,6 +107,37 @@ def test_stream_matches_the_gemv_bitwise():
     stream = x.new_empty(m, n)
     launch_gluon_mm_a16w8_stream_gfx950(x, q, scale, stream)
     assert torch.equal(stream, gemv)
+
+
+@pytest.mark.parametrize(
+    "m,row_loads", [(1, False), (16, False), (17, True), (64, True), (130, True)]
+)
+def test_stream_activation_load_order_follows_the_row_tile(m: int, row_loads: bool):
+    # Row-contiguous activation loads from 32-row tiles.
+    options = stream_a16w8._options(m, 65600, 2048, torch.cuda.current_device())
+    assert options["A_ROW_LOADS"] is row_loads
+
+
+@pytest.mark.parametrize("m", [9, 24, 64])
+def test_stream_activation_load_orders_give_the_same_bits(m: int):
+    """Both load orders put the same values in the same operand registers."""
+    n, k = 8200, 2048
+    torch.manual_seed(m)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    options = stream_a16w8._options(m, n, k, x.device.index)
+    grid = (options["NUM_PROGRAMS"] * -(-m // options["BLOCK_M"]),)
+    outs = []
+    for row_loads in (False, True):
+        out = torch.full((m, n), float("nan"), device="cuda", dtype=x.dtype)
+        gluon_mm_a16w8_stream_gfx950[grid](
+            x, q, scale, out, m, **{**options, "A_ROW_LOADS": row_loads}
+        )
+        outs.append(out.view(torch.int16))
+    assert torch.equal(outs[0], outs[1])
+    launched = x.new_empty(m, n)
+    launch_gluon_mm_a16w8_stream_gfx950(x, q, scale, launched)
+    assert torch.equal(outs[0], launched.view(torch.int16))
 
 
 def test_stream_rows_do_not_depend_on_the_other_rows():

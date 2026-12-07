@@ -407,6 +407,51 @@ def test_stream_matches_fp64_reference_on_the_lm_head(m: int):
         _close(actual[:, cols], a.double() @ weight[cols].double().T)
 
 
+# (N, K, M) -> whether the stream GEMM loads the activation in
+# row-contiguous lanes: a cached weight from two K iterations (K >= 2048), a
+# weight past the cache size from 32-row tiles.
+_STREAM_A_ROW_LOADS = [
+    (*_O_PROJ, 17, True),
+    (*_O_PROJ, 32, True),
+    (*_INDEXER, 64, True),
+    (*_STREAM_W, 100, True),
+    (2048, 1024, 32, False),
+    (1000, 512, 17, False),
+    (*_LM_HEAD, 5, False),
+    (*_LM_HEAD, 16, False),
+    (*_LM_HEAD, 17, True),
+    (*_LM_HEAD, 64, True),
+    (49152, 768, 16, False),
+    (49152, 768, 40, True),
+]
+
+
+@pytest.mark.parametrize("n,k,m,row_loads", _STREAM_A_ROW_LOADS)
+def test_stream_activation_load_order_follows_the_launch_shape(n, k, m, row_loads):
+    options = stream._options(m, n, k, torch.cuda.current_device())
+    assert options["A_ROW_LOADS"] is row_loads
+
+
+@pytest.mark.parametrize(
+    "n,k,m",
+    [(*_O_PROJ, 32), (2048, 1024, 20), (49152, 768, 16), (49152, 768, 40)],
+)
+def test_stream_activation_load_orders_give_the_same_bits(n: int, k: int, m: int):
+    """Both load orders put the same values in the same operand registers."""
+    a, weight = _problem(n, k, m)
+    options = stream._options(m, n, k, a.device.index)
+    grid = (options["NUM_PROGRAMS"] * -(-m // options["BLOCK_M"]),)
+    outs = []
+    for row_loads in (False, True):
+        out = torch.full((m, n), float("nan"), dtype=a.dtype, device=a.device)
+        stream.gluon_mm_a16w16_stream_gfx950[grid](
+            a, weight, out, m, **{**options, "A_ROW_LOADS": row_loads}
+        )
+        outs.append(_bits(out))
+    assert torch.equal(outs[0], outs[1])
+    assert torch.equal(outs[0], _bits(_GEMMS["stream"].launch(a, weight)))
+
+
 @pytest.mark.parametrize("name,n,k,full_rows,counts", _cases("batch"))
 def test_rows_do_not_depend_on_the_batch(name, n, k, full_rows, counts):
     """Every output accumulates the same K order in the same chain whatever the

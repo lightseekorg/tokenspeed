@@ -330,6 +330,8 @@ counters or reduce kernel.
   Rows past M and columns past N clamp onto the last valid one; the store
   masks them. The last `NUM_STAGES - 1` iterations reload the last K tile
   into a buffer no MFMA reads, keeping the wait counts uniform.
+- The weight copies are non-temporal (`nt`): 9-16% faster on both
+  registered shapes than with the default policy (MI350X).
 - It is selected where it beat hipBLASLt on MI350X: the Qwen3.8 MoE router
   (512 x 2560) at 65-320 rows, where hipBLASLt splits K, and the Qwen3.8 LM
   head (248320 x 2560) at 49-64 rows.
@@ -571,6 +573,25 @@ weight small enough to stay in the last-level cache that 16-row tiles re-read
   share of `A` (`BLOCK_M * K / waves` values, 256 VGPRs at 64 rows, 4 waves and
   K = 2048) and runs its own MFMA chain. One cross-wave sum per slab adds the
   K partials in a fixed order.
+- The activation is loaded in row-contiguous lanes (16 bytes a lane, the
+  weight's layout) and moved to the operand registers through LDS where
+  `_a_row_loads` says so, and straight into the operand layout elsewhere. In
+  the operand layout the four lanes that share a 64-byte line of a row are 16
+  lanes apart, and that spacing is what costs: an ablation that kept the
+  instruction's 16-line footprint and only made those lanes neighbours
+  recovered as much as one contiguous kilobyte per instruction (o_proj at 32
+  rows, cold cache: 9.1 us operand layout, 7.1 neighbours, 7.1 contiguous, 7.4
+  row-contiguous lanes plus the LDS pass). Both orders put the same values in
+  the same registers, so the bits do not change. Graph replay on MI350X, mean
+  of three alternating runs, cold cache / warm: o_proj (2048 x 4096) 17 rows
+  7.9 -> 7.2 / 8.3 -> 6.3 us, 32 rows 9.2 -> 7.5 / 8.5 -> 6.6; MTP fc (2048 x
+  2048) 32 rows 5.0 -> 4.5 / 4.6 -> 4.1; indexer (640 x 2048) 32 rows 4.7 ->
+  3.9 / 4.3 -> 3.5, 64 rows 4.7 -> 4.0 / 4.4 -> 3.5; LM head 32 rows 186.1 ->
+  184.7 / 186.3 -> 185.1, 64 rows 192.2 -> 189.1 / 192.3 -> 189.1. A cached
+  weight with one K iteration (K 512 and 1024: launches at the launch floor)
+  ties, and a big weight's 16-row tile loses up to 2%, so those keep the
+  operand layout. The conversion's LDS is free before the output staging is
+  live; the program's LDS size is unchanged.
 - The weight streams through registers in row-contiguous loads (16 bytes a
   lane, 256 contiguous bytes of a row per 16 lanes), one slab ahead of the
   MFMAs, and reaches the operand layout through a wave-local LDS
@@ -1021,9 +1042,18 @@ to 64 rows in one pass over the weight.
   alone 75.3, its MFMAs alone 15.7; at 64 rows (128-wide K step) 291.9 /
   119.3 / 142.8 / 28.6.
 - One persistent program per CU owns a contiguous range of 16-column weight
-  slabs. The activation is loaded once into registers in the MFMA operand
-  layout; the four waves split every 512-wide K iteration into 128-wide
-  slices, wave `w` keeping slice `w` of every row (256 VGPRs at 64 rows).
+  slabs. The activation is loaded once into registers; the four waves split
+  every 512-wide K iteration into 128-wide slices, wave `w` keeping slice `w`
+  of every row (256 VGPRs at 64 rows). With 32- and 64-row tiles the loads are
+  row-contiguous lanes that reach the operand registers through LDS (see the
+  BF16 stream GEMM: in the operand layout the lanes that share a 64-byte line
+  are 16 apart, which loads slower); a 16-row tile loads the operand layout
+  directly. Draft LM head, graph replay, mean of three alternating runs, cold
+  cache / warm: 32 rows 106.5 -> 105.3 / 103.4 -> 102.3 us, 64 rows 126.2 ->
+  122.7 / 125.9 -> 123.9; a 16-row tile measured 1-2% slower with
+  row-contiguous loads. Same values in the same registers: the bits do not
+  change, and the LDS size is unchanged (the conversion uses the space the
+  output staging takes later).
 - Slabs go global -> LDS through non-temporal buffer copies in a two-slab
   ring; the slab's 16 scales ride in the same commit group. A slab sits in
   LDS as rows of 128 contiguous bytes per wave whose 16-byte units are

@@ -63,6 +63,11 @@ _MAX_A_BYTES_PER_LANE = 1024
 # LDS that collects a program's outputs before they are written out; the
 # compiler's operand and cross-wave scratch take the rest of the 160 KB.
 _STAGING_BYTES = 128 * 1024
+# Where the activation is loaded in row-contiguous lanes (see
+# ``_a_row_loads``): from this row tile of a big weight and from this many K
+# iterations of a cached one.
+_A_ROW_LOADS_MIN_BIG_TILE = 32
+_A_ROW_LOADS_MIN_CACHED_K_ITERS = 2
 # Base-address alignment the loads and stores assume (the launcher checks).
 _ALIGN = gl.constexpr(16)
 
@@ -124,6 +129,7 @@ def gluon_mm_a16w16_stream_gfx950(
     BLOCK_K: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     STAGED_SLABS: gl.constexpr,
+    A_ROW_LOADS: gl.constexpr,
 ):
     """Program ``p`` computes slabs ``[q * S // P, (q + 1) * S // P)`` of
     row tile ``p // P``, ``q = p % P``.
@@ -131,7 +137,9 @@ def gluon_mm_a16w16_stream_gfx950(
     ``S = cdiv(N, 16)`` slabs of 16 output columns, ``P = NUM_PROGRAMS``.
     Wave ``w`` covers ``K[i * 4 * BLOCK_K + w * BLOCK_K :][:BLOCK_K]`` of
     every K iteration ``i``; ``STAGED_SLABS`` is the LDS output buffer's
-    capacity in slabs.
+    capacity in slabs. ``A_ROW_LOADS`` loads the activation in
+    row-contiguous lanes and moves it to the operand registers through LDS
+    (``_config`` says when that pays).
     """
     KS: gl.constexpr = gl.num_warps()
     BLOCK_N: gl.constexpr = 16
@@ -172,17 +180,26 @@ def gluon_mm_a16w16_stream_gfx950(
     w_k = ws[:, None, None] * BLOCK_K + wk[None, :, None]
     w_offs = w_k + wn[None, None, :] * K
 
-    # The activation, once, in the operand layout; rows past M clamp onto
-    # the last row (their outputs are not stored).
-    a_s = gl.arange(0, KS, gl.SliceLayout(1, gl.SliceLayout(2, dot_a)))
-    a_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, dot_a)))
-    a_k = gl.arange(0, BLOCK_K, gl.SliceLayout(0, gl.SliceLayout(1, dot_a)))
+    # The activation, once; rows past M clamp onto the last row (their
+    # outputs are not stored). In the operand layout the four lanes that
+    # share a 64-byte line of a row are 16 lanes apart, which measured as
+    # slow as a request per lane (see the README); row-contiguous
+    # lanes (the weight's layout) fetch each line once and reach the operand
+    # registers through LDS.
+    a_rows: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 8], [1, 64 // LANES_K, LANES_K], [KS, 1, 1], [2, 1, 0]
+    )
+    a_load: gl.constexpr = a_rows if A_ROW_LOADS else dot_a
+    a_s = gl.arange(0, KS, gl.SliceLayout(1, gl.SliceLayout(2, a_load)))
+    a_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, a_load)))
+    a_k = gl.arange(0, BLOCK_K, gl.SliceLayout(0, gl.SliceLayout(1, a_load)))
     a_offs = gl.minimum(a_m, rows - 1)[None, :, None] * K + (
         a_s[:, None, None] * BLOCK_K + a_k[None, None, :]
     )
     a_regs = ()
     for it in gl.static_range(ITERS):
-        a_regs = a_regs + (cdna4.buffer_load(ptr=a_base, offsets=a_offs + it * K_ITER),)
+        a_it = cdna4.buffer_load(ptr=a_base, offsets=a_offs + it * K_ITER)
+        a_regs = a_regs + (gl.convert_layout(a_it, dot_a),)
 
     w_regs = ()
     for it in gl.static_range(ITERS):
@@ -247,6 +264,7 @@ class _StreamConfig(NamedTuple):
     block_k: int
     num_programs: int
     staged_slabs: int
+    a_row_loads: bool
 
 
 def _waves(N: int, K: int) -> int:
@@ -268,6 +286,24 @@ def _row_tile(M: int, N: int, K: int) -> int:
     return min(max(16, triton.next_power_of_2(M)), _max_row_tile(N, K))
 
 
+def _a_row_loads(waves: int, block_m: int, k_iters: int) -> bool:
+    """Whether the activation is loaded in row-contiguous lanes.
+
+    In the operand layout the four lanes that share a 64-byte line are 16
+    lanes apart, which loads slower than neighbouring lanes (README);
+    row-contiguous lanes avoid that and pay an LDS pass to reach the operand
+    registers. Cold-cache and warm graph replay on MI350X: a cached weight's
+    eight-wave programs gain 5-24% of the launch at 17-64 rows from two K
+    iterations (K >= 2048) and tie with one (K 512 and 1024, launches at the
+    launch floor); a big weight's four-wave programs gain 1-2% with 32- and
+    64-row tiles (LM head) and lose up to 2% with a 16-row tile, whose
+    activation is too small to repay the LDS pass.
+    """
+    if waves == _K_SLICES_SMALL_WEIGHT:
+        return k_iters >= _A_ROW_LOADS_MIN_CACHED_K_ITERS
+    return block_m >= _A_ROW_LOADS_MIN_BIG_TILE
+
+
 def _config(M: int, N: int, K: int, cus: int) -> _StreamConfig:
     waves = _waves(N, K)
     block_m = _row_tile(M, N, K)
@@ -287,7 +323,8 @@ def _config(M: int, N: int, K: int, cus: int) -> _StreamConfig:
     per_program = triton.cdiv(slabs, programs)
     capacity = _STAGING_BYTES // (block_m * _BLOCK_N * 2)
     staged = min(triton.next_power_of_2(per_program), 1 << (capacity.bit_length() - 1))
-    return _StreamConfig(waves, block_m, block_k, programs, staged)
+    a_row_loads = _a_row_loads(waves, block_m, K // (waves * block_k))
+    return _StreamConfig(waves, block_m, block_k, programs, staged, a_row_loads)
 
 
 def supports_gluon_mm_a16w16_stream_gfx950(M: int, N: int, K: int) -> bool:
@@ -393,6 +430,7 @@ def _options(M: int, N: int, K: int, device_index: int) -> dict[str, int]:
         BLOCK_K=config.block_k,
         NUM_PROGRAMS=config.num_programs,
         STAGED_SLABS=config.staged_slabs,
+        A_ROW_LOADS=config.a_row_loads,
         num_warps=config.waves,
     )
 

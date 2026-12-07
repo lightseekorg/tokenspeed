@@ -79,6 +79,9 @@ _MAX_A_BYTES_PER_LANE = 1024
 # cross-wave sums and the compiler's scratch take besides the output staging.
 _LDS_BYTES = 160 * 1024
 _LDS_SCRATCH_BYTES = 4 * 1024
+# Smallest row tile whose activation is loaded in row-contiguous lanes (see
+# ``_a_row_loads``).
+_A_ROW_LOADS_MIN_TILE = 32
 # Base-address alignment the copies and stores assume (the launcher checks).
 _ALIGN = gl.constexpr(16)
 
@@ -170,6 +173,7 @@ def gluon_mm_a16w8_stream_gfx950(
     BLOCK_M: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
     STAGED_SLABS: gl.constexpr,
+    A_ROW_LOADS: gl.constexpr,
 ):
     """Program ``p`` computes slabs ``[q * S // P, (q + 1) * S // P)`` of row
     tile ``p // P``, ``q = p % P``.
@@ -177,6 +181,8 @@ def gluon_mm_a16w8_stream_gfx950(
     ``S = cdiv(N, 16)`` slabs of 16 output columns, ``P = NUM_PROGRAMS``.
     Wave ``w`` covers ``K[i * 512 + w * 128 :][:128]`` of every K iteration
     ``i``. ``STAGED_SLABS`` slabs of output wait in LDS between flushes.
+    ``A_ROW_LOADS`` loads the activation in row-contiguous lanes and moves
+    it to the operand registers through LDS (``_a_row_loads``).
 
     Args:
         a_ptr: Contiguous ``[M, K]`` BF16 or FP16 activation, 16-byte
@@ -244,18 +250,28 @@ def gluon_mm_a16w8_stream_gfx950(
     s_mask = s_offs < _BLOCK_N
     _copy_slab(smem_w, smem_s, w_desc, s_desc, w_offs, s_offs, s_mask, 0, 0, K)
 
-    # The activation, once, in the operand layout; rows past M clamp onto
-    # the last row (their outputs are not stored).
+    # The activation, once; rows past M clamp onto the last row (their
+    # outputs are not stored). In the operand layout the four lanes that
+    # share a 64-byte line of a row are 16 lanes apart, which measured as
+    # slow as a request per lane (see the README); row-contiguous
+    # lanes (16 lanes a row's 256 bytes) fetch each line once and reach the
+    # operand registers through LDS.
     a_base = gl.multiple_of(a_ptr + row0.to(gl.int64) * K, _ALIGN)
-    a_s = gl.arange(0, KS, gl.SliceLayout(1, gl.SliceLayout(2, dot_a)))
-    a_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, dot_a)))
-    a_k = gl.arange(0, _BLOCK_K, gl.SliceLayout(0, gl.SliceLayout(1, dot_a)))
+    LANES_K: gl.constexpr = _BLOCK_K // 8
+    a_rows: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 8], [1, _WAVE // LANES_K, LANES_K], [KS, 1, 1], [2, 1, 0]
+    )
+    a_load: gl.constexpr = a_rows if A_ROW_LOADS else dot_a
+    a_s = gl.arange(0, KS, gl.SliceLayout(1, gl.SliceLayout(2, a_load)))
+    a_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, a_load)))
+    a_k = gl.arange(0, _BLOCK_K, gl.SliceLayout(0, gl.SliceLayout(1, a_load)))
     a_offs = gl.minimum(a_m, rows - 1)[None, :, None] * K + (
         a_s[:, None, None] * _BLOCK_K + a_k[None, None, :]
     )
     a_regs = ()
     for it in gl.static_range(ITERS):
-        a_regs = a_regs + (cdna4.buffer_load(ptr=a_base, offsets=a_offs + it * K_ITER),)
+        a_it = cdna4.buffer_load(ptr=a_base, offsets=a_offs + it * K_ITER)
+        a_regs = a_regs + (gl.convert_layout(a_it, dot_a),)
 
     # Cross-wave sums: each wave's FP32 partials, read back with the four
     # partials of an output in one lane.
@@ -333,12 +349,26 @@ class _StreamA16W8Config(NamedTuple):
     block_m: int
     num_programs: int
     staged_slabs: int
+    a_row_loads: bool
 
 
 def _max_row_tile(K: int) -> int:
     # Largest power-of-2 row tile whose activation slice fits a lane's budget.
     rows = _MAX_A_BYTES_PER_LANE * _WAVE.value * _WAVES // (2 * K)
     return 1 << (rows.bit_length() - 1) if rows else 0
+
+
+def _a_row_loads(block_m: int) -> bool:
+    """Whether the activation is loaded in row-contiguous lanes.
+
+    In the operand layout the four lanes that share a 64-byte line are 16
+    lanes apart, which loads slower than neighbouring lanes (README);
+    row-contiguous lanes avoid that and pay an LDS
+    pass to reach the operand registers. On the draft LM head (cold-cache
+    graph replay) that is 1-3% of the launch at 32 and 64 rows and a 1-2%
+    loss with a 16-row tile, whose activation is too small to repay the pass.
+    """
+    return block_m >= _A_ROW_LOADS_MIN_TILE
 
 
 def _config(M: int, N: int, K: int, cus: int) -> _StreamA16W8Config:
@@ -356,7 +386,12 @@ def _config(M: int, N: int, K: int, cus: int) -> _StreamA16W8Config:
     )
     capacity = (_LDS_BYTES - used) // (block_m * _BLOCK_N.value * 2)
     flushes = triton.cdiv(per_program, capacity)
-    return _StreamA16W8Config(block_m, programs, triton.cdiv(per_program, flushes))
+    return _StreamA16W8Config(
+        block_m,
+        programs,
+        triton.cdiv(per_program, flushes),
+        _a_row_loads(block_m),
+    )
 
 
 def supports_gluon_mm_a16w8_stream_gfx950(M: int, N: int, K: int) -> bool:
@@ -446,6 +481,7 @@ def _options(M: int, N: int, K: int, device_index: int) -> dict[str, int]:
         BLOCK_M=config.block_m,
         NUM_PROGRAMS=config.num_programs,
         STAGED_SLABS=config.staged_slabs,
+        A_ROW_LOADS=config.a_row_loads,
         num_warps=_WAVES,
     )
 
