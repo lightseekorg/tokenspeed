@@ -413,6 +413,12 @@ def test_the_last_layer_has_no_tap(model_cls):
 
     with pytest.raises(ValueError, match=r"got ids \[3\]"):
         target.set_dflash_layers_to_capture([1, 3])
+    with pytest.raises(ValueError, match=r"got ids \[3\]"):
+        target.set_eagle3_layers_to_capture([1, 3])
+
+    # Valid explicit EAGLE3 ids still shift onto the next layer's input.
+    target.set_eagle3_layers_to_capture([0, 2])
+    assert target.model.layers_to_capture == [1, 3]
 
 
 @pytest.mark.parametrize(

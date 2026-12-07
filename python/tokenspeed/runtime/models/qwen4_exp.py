@@ -966,7 +966,7 @@ class _Qwen4ExpAuxCaptureMixin:
                 "support --decode-monokernel"
             )
 
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+    def _refuse_untappable_ids(self, layer_ids: list[int]) -> None:
         num_layers = len(self.model.layers)
         invalid = [val for val in layer_ids if val + 1 >= num_layers]
         if invalid:
@@ -974,6 +974,14 @@ class _Qwen4ExpAuxCaptureMixin:
                 "Qwen4-Exp taps layer i + 1's attention input for target layer "
                 f"i; got ids {invalid} for {num_layers} target layers."
             )
+
+    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
+        if layer_ids is not None:
+            self._refuse_untappable_ids(layer_ids)
+        super().set_eagle3_layers_to_capture(layer_ids)
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self._refuse_untappable_ids(layer_ids)
         super().set_dflash_layers_to_capture(layer_ids)
 
 
