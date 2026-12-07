@@ -863,6 +863,11 @@ def _check_nvlink_available() -> bool:
 def _get_hip_runtime():
     lib_name = "libamdhip64.so"
     candidates = []
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if lib_name in line:
+                candidates.append(line.split()[-1])
+                break
     torch_hip_path = Path(torch.__file__).resolve().parent / "lib" / lib_name
     if torch_hip_path.exists():
         candidates.append(str(torch_hip_path))
