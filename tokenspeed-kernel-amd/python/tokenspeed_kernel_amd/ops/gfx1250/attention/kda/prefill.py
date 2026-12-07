@@ -311,8 +311,6 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         + gl.arange(0, D, layout=gl.SliceLayout(0, band_layout)),
         gl.exp2(last),
     )
-    rise = gl.exp2(in_band)
-    fall = gl.exp2(-in_band)
     to_pivot = gl.convert_layout(gl.exp2(pivot), gl.SliceLayout(1, mf))[:, None, :]
     to_last = gl.convert_layout(gl.exp2(last[None, :] - pivot), gl.SliceLayout(1, mf))[
         :, None, :
@@ -320,6 +318,9 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
 
     # Rows decayed to their band's pivot (lhs) and columns lifted from it; a
     # bridge exp(pivot_b - pivot_J) on row band b's rows meets column band J.
+    # Q's rows, K's rows and K's columns are formed one after the other:
+    # letting the scheduler interleave them made the kernel 10-15% slower.
+    rise = gl.exp2(in_band)
     q_f = q_smem.reshape([NB, BC, D]).load(mf).to(gl.float32)
     q_f = q_f * gl.rsqrt(gl.sum(q_f * q_f, axis=2) + 1e-6)[:, :, None]
     q_rows = q_f * rise * SCALE
@@ -330,8 +331,17 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         mask=tile_mask,
     )
     q_lhs = gl.convert_layout(q_rows.to(gl.bfloat16), a3)
+    gl.amd.hint.sched_barrier()
     k_f = k_smem.reshape([NB, BC, D]).load(mf).to(gl.float32)
     k_f = k_f * gl.rsqrt(gl.sum(k_f * k_f, axis=2) + 1e-6)[:, :, None]
+    k_rows = k_f * rise
+    # Q and K are in registers now, so their LDS holds W's right-hand side and
+    # the lifted columns, as bf16 whatever the 16-bit input type.
+    key_rhs = q_smem.reinterpret(gl.bfloat16)
+    key_rhs.store(gl.reshape((k_rows * to_pivot).to(gl.bfloat16), [BT, D]))
+    k_lhs = gl.convert_layout(k_rows.to(gl.bfloat16), a3)
+    gl.amd.hint.sched_barrier()
+    fall = gl.exp2(-in_band)
     k_cols = k_f * fall
     cdna5.buffer_store(
         (k_cols * to_last).to(kg.dtype.element_ty),
@@ -339,14 +349,8 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         tile_offsets,
         mask=tile_mask,
     )
-    # Q and K are in registers now, so their LDS holds the lifted columns and
-    # W's right-hand side, as bf16 whatever the 16-bit input type.
     lifted = k_smem.reinterpret(gl.bfloat16)
     lifted.store(gl.reshape(k_cols.to(gl.bfloat16), [BT, D]))
-    k_rows = k_f * rise
-    key_rhs = q_smem.reinterpret(gl.bfloat16)
-    key_rhs.store(gl.reshape((k_rows * to_pivot).to(gl.bfloat16), [BT, D]))
-    k_lhs = gl.convert_layout(k_rows.to(gl.bfloat16), a3)
 
     block_row = _band_index(NB, 0, mb) * BC + _band_index(BC, 1, mb)
     block_col = _band_index(BC, 2, mb)
