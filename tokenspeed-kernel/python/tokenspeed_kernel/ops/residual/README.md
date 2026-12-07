@@ -74,8 +74,16 @@ is bitwise `moe_finalize_gate_add` followed by `gated_residual_combine_norm`.
 `triton_hyperconnection_finalize_combine_norm` (gfx950) does both in one
 launch: each program finalizes its token's output row with the finalize
 kernel's code, then combines and normalizes one, two or four branches with
-the combine-norm kernel's code (`moe_finalize_gate_add_columns` and
-`gated_residual_combine_norm_store`). Both separate kernels reduce a row with
+the combine-norm kernel's code (`moe_finalize_gate_add_load` /
+`moe_finalize_gate_add_reduce`, the two halves of
+`moe_finalize_gate_add_columns`, and `gated_residual_combine_norm_store`).
+A program issues every load first (the finalize's operands, then its
+branches' streams, norm weights and logits) and reduces afterwards: the loads
+are independent, and a launch in a decode graph finds most of their lines
+out of the caches, so each load left behind a reduction's barrier costs it
+one more memory round trip (MI350X, H2048 / HC4, launches arriving after 64
+MiB of other traffic: 0.4-0.6 us of a 3.5-7 us launch at 8-64 and 256 rows,
+0-0.2 us at 96-192 rows). Both separate kernels reduce a row with
 four warps up to 2048 columns, so one launch reproduces both reductions there;
 wider rows and other platforms run the two kernels. Every program repeats its
 token's finalize, so programs take more branches as the rows grow (one up to

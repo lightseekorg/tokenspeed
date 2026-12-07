@@ -30,7 +30,8 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.activation.triton import (
-    moe_finalize_gate_add_columns,
+    moe_finalize_gate_add_load,
+    moe_finalize_gate_add_reduce,
     moe_finalize_num_warps,
 )
 from tokenspeed_kernel.ops.layernorm.triton import gated_residual_combine_norm_store
@@ -396,7 +397,11 @@ def _hyperconnection_finalize_combine_norm_kernel(
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < HIDDEN
-    block_output = moe_finalize_gate_add_columns(
+    # Every load is issued before the first reduction: the finalize's, then
+    # the branches' streams, norm weights and logits, which do not depend on
+    # it, so their memory latencies overlap instead of following the
+    # finalize's reductions.
+    h, w, s, scales, valids, xs = moe_finalize_gate_add_load(
         route_outputs_ptr,
         route_rows_ptr,
         route_weights_ptr,
@@ -412,24 +417,35 @@ def _hyperconnection_finalize_combine_norm_kernel(
         TOKEN_ORDER,
         True,
         True,
+    )
+    residuals = ()
+    weights = ()
+    logits = ()
+    for i in tl.static_range(GROUPS):
+        group = tl.program_id(1) * GROUPS + i
+        positions = row * (HC_COUNT * HIDDEN) + group * HIDDEN + offsets
+        residuals = residuals + (
+            tl.load(residual_ptr + positions, mask=mask, other=0.0).to(tl.float32),
+        )
+        weights = weights + (
+            tl.load(
+                norm_weight_ptr + group * norm_weight_group_stride + offsets,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32),
+        )
+        logits = logits + (tl.load(inject_ptr + row * HC_COUNT + group).to(tl.float32),)
+    block_output = moe_finalize_gate_add_reduce(
+        h, w, s, scales, valids, xs, offsets, TOPK, BLOCK, True, True
     ).to(tl.float32)
     for i in tl.static_range(GROUPS):
         group = tl.program_id(1) * GROUPS + i
         positions = row * (HC_COUNT * HIDDEN) + group * HIDDEN + offsets
-        residual = tl.load(residual_ptr + positions, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        weight = tl.load(
-            norm_weight_ptr + group * norm_weight_group_stride + offsets,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        logit = tl.load(inject_ptr + row * HC_COUNT + group).to(tl.float32)
         gated_residual_combine_norm_store(
-            residual,
-            weight,
+            residuals[i],
+            weights[i],
             block_output,
-            logit,
+            logits[i],
             positions,
             mask,
             residual_out_ptr,

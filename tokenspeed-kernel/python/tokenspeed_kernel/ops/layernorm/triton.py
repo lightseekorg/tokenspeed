@@ -419,10 +419,12 @@ def _grouped_gemma_rmsnorm_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    variance = tl.sum(x * x, axis=0) / GROUP_SIZE
+    # Loaded before the reduction, whose barrier would otherwise put the
+    # weight's memory latency after the input's.
     weight = tl.load(weight_ptr + group_offset + offsets, mask=mask, other=0.0).to(
         tl.float32
     )
+    variance = tl.sum(x * x, axis=0) / GROUP_SIZE
     normalized = x * tl.rsqrt(variance + eps) * (1.0 + weight)
     tl.store(
         out_ptr + row * out_row_stride + group_offset + offsets,

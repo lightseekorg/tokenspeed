@@ -169,6 +169,110 @@ def fused_gate_sigmoid_mul_add(
 
 
 @triton.jit
+def moe_finalize_gate_add_load(
+    gemm2_out,
+    permuted_idx,
+    expert_weights,
+    hidden_states_ptr,
+    gate_weight_ptr,
+    shared_output_ptr,
+    token_id,
+    ccols,
+    hidden_dim: tl.constexpr,
+    gemm2_row_stride: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOKEN_ORDER: tl.constexpr,
+    GATED: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+):
+    """Issue every load of one token's finalize at columns ``ccols`` (int64
+    token id) and return the operands for ``moe_finalize_gate_add_reduce``.
+
+    The loads are independent of each other, so issuing them before the
+    first reduction lets their memory latencies overlap; a caller with more
+    independent operands loads them right after this call for the same
+    reason.
+    """
+    row_offset = token_id * hidden_dim
+    cols = tl.arange(0, BLOCK)
+    mask = cols < hidden_dim
+    cmask = ccols < hidden_dim
+    h = 0.0
+    w = 0.0
+    if GATED:
+        h = tl.load(hidden_states_ptr + row_offset + cols, mask=mask, other=0.0)
+        w = tl.load(gate_weight_ptr + cols, mask=mask, other=0.0)
+    s = 0.0
+    if HAS_SHARED:
+        s = tl.load(shared_output_ptr + row_offset + ccols, mask=cmask)
+    scales = ()
+    valids = ()
+    xs = ()
+    for k in tl.static_range(TOPK):
+        if TOKEN_ORDER:
+            # Every route row is defined, at token * TOPK + k.
+            row = token_id * TOPK + k
+        else:
+            row = tl.load(permuted_idx + token_id * TOPK + k).to(tl.int64)
+        scales = scales + (
+            tl.load(expert_weights + token_id * TOPK + k).to(tl.float32),
+        )
+        valid = row >= 0
+        valids = valids + (valid,)
+        xs = xs + (
+            tl.load(
+                gemm2_out + tl.maximum(row, 0) * gemm2_row_stride + ccols,
+                mask=cmask & valid,
+                other=0.0,
+            ).to(tl.float32),
+        )
+    return h, w, s, scales, valids, xs
+
+
+@triton.jit
+def moe_finalize_gate_add_reduce(
+    h,
+    w,
+    s,
+    scales,
+    valids,
+    xs,
+    ccols,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GATED: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+):
+    """One token's finalized BF16 values at columns ``ccols`` from the
+    operands ``moe_finalize_gate_add_load`` returned."""
+    if GATED:
+        # Same code as _fused_gate_sigmoid_mul_add_kernel, so the same
+        # reduction and rounding. Every program of a token recomputes this
+        # 1-row dot.
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        acc += h.to(tl.float32) * w.to(tl.float32)
+        gate_val = tl.sigmoid(tl.sum(acc, axis=0))
+
+    # The TRT-LLM finalize's arithmetic: fp32 sum over k in order, one bf16
+    # rounding.
+    routed = tl.zeros(ccols.shape, dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        # An explicit FMA: contraction left to the compiler varied between
+        # code layouts on gfx950, and kernels that finalize themselves
+        # (gfx950 A4W4) issue the same FMA to match this one bit for bit.
+        routed = tl.where(valids[k], tl.fma(scales[k], xs[k], routed), routed)
+    routed = routed.to(tl.bfloat16)
+    if HAS_SHARED:
+        if GATED:
+            result = routed.to(tl.float32) + gate_val * s.to(tl.float32)
+        else:
+            result = routed.to(tl.float32) + s.to(tl.float32)
+        return result.to(tl.bfloat16)
+    return routed
+
+
+@triton.jit
 def moe_finalize_gate_add_columns(
     gemm2_out,
     permuted_idx,
@@ -189,52 +293,29 @@ def moe_finalize_gate_add_columns(
     """One token's finalized BF16 values at columns ``ccols`` (int64 token id).
 
     The arithmetic of ``moe_finalize_gate_add``; kernels that fuse the
-    finalize with a consumer call this to reproduce it bit for bit.
+    finalize with a consumer call this, or its load and reduce halves, to
+    reproduce it bit for bit.
     """
-    row_offset = token_id * hidden_dim
-    cols = tl.arange(0, BLOCK)
-    mask = cols < hidden_dim
-
-    if GATED:
-        # Same code as _fused_gate_sigmoid_mul_add_kernel, so the same
-        # reduction and rounding. Every program of a token recomputes this
-        # 1-row dot.
-        acc = tl.zeros([BLOCK], dtype=tl.float32)
-        h = tl.load(hidden_states_ptr + row_offset + cols, mask=mask, other=0.0)
-        w = tl.load(gate_weight_ptr + cols, mask=mask, other=0.0)
-        acc += h.to(tl.float32) * w.to(tl.float32)
-        gate_val = tl.sigmoid(tl.sum(acc, axis=0))
-
-    # The TRT-LLM finalize's arithmetic: fp32 sum over k in order, one bf16
-    # rounding; every gather of a chunk of columns is issued at once.
-    cmask = ccols < hidden_dim
-    routed = tl.zeros(ccols.shape, dtype=tl.float32)
-    for k in tl.static_range(TOPK):
-        if TOKEN_ORDER:
-            # Every route row is defined, at token * TOPK + k.
-            row = token_id * TOPK + k
-        else:
-            row = tl.load(permuted_idx + token_id * TOPK + k).to(tl.int64)
-        scale = tl.load(expert_weights + token_id * TOPK + k).to(tl.float32)
-        valid = row >= 0
-        x = tl.load(
-            gemm2_out + tl.maximum(row, 0) * gemm2_row_stride + ccols,
-            mask=cmask & valid,
-            other=0.0,
-        ).to(tl.float32)
-        # An explicit FMA: contraction left to the compiler varied between
-        # code layouts on gfx950, and kernels that finalize themselves
-        # (gfx950 A4W4) issue the same FMA to match this one bit for bit.
-        routed = tl.where(valid, tl.fma(scale, x, routed), routed)
-    routed = routed.to(tl.bfloat16)
-    if HAS_SHARED:
-        s = tl.load(shared_output_ptr + row_offset + ccols, mask=cmask)
-        if GATED:
-            result = routed.to(tl.float32) + gate_val * s.to(tl.float32)
-        else:
-            result = routed.to(tl.float32) + s.to(tl.float32)
-        return result.to(tl.bfloat16)
-    return routed
+    h, w, s, scales, valids, xs = moe_finalize_gate_add_load(
+        gemm2_out,
+        permuted_idx,
+        expert_weights,
+        hidden_states_ptr,
+        gate_weight_ptr,
+        shared_output_ptr,
+        token_id,
+        ccols,
+        hidden_dim,
+        gemm2_row_stride,
+        TOPK,
+        BLOCK,
+        TOKEN_ORDER,
+        GATED,
+        HAS_SHARED,
+    )
+    return moe_finalize_gate_add_reduce(
+        h, w, s, scales, valids, xs, ccols, TOPK, BLOCK, GATED, HAS_SHARED
+    )
 
 
 @triton.jit
