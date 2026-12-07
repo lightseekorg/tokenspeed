@@ -51,6 +51,7 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
     AttnKind,
     Cache,
     CacheGroupConfig,
+    CacheTransferPolicy,
     ExecutionEvent,
     ForwardEvent,
     RequestSpec,
@@ -166,7 +167,6 @@ def test_unsupported_subsystems_are_named():
         ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 0, True, 1, False),
         ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 1, True, 1, False),
         ('{"enable_kv_cache_events": true, "publisher": "null"}', 0, False, 0, False),
-        ('{"enable_kv_cache_events": true, "publisher": "custom"}', 0, False, 0, False),
     ],
 )
 def test_resolve_rank_kv_events_enables_only_publishing_replica_leader(
@@ -232,7 +232,17 @@ def test_resolve_rank_kv_events_tracks_dp_and_pp_mappings():
     assert pp_tp_leaders == [0]
 
 
-@pytest.mark.parametrize("bad_cli", ["{not-valid-json", "   "])
+@pytest.mark.parametrize(
+    "bad_cli",
+    [
+        "{not-valid-json",
+        "   ",
+        '{"enable_kv_cache_events": true, "publisher": "custom"}',
+        '{"enable_kv_cache_events": true, "buffer_steps": -1}',
+        '{"enable_kv_cache_events": true, "max_queue_size": -1}',
+        '{"enable_kv_cache_events": true, "hwm": -1}',
+    ],
+)
 def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_cli):
     with pytest.raises(ValueError):
         resolve_rank_kv_events(
@@ -240,6 +250,111 @@ def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_
             attn_tp_rank=1,
             has_pp=True,
             pp_rank=1,
+        )
+
+
+def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
+    from types import SimpleNamespace
+
+    class _FakeModelConfig:
+        context_len = 256
+        vocab_size = 1024
+        hidden_size = 64
+        dtype = torch.bfloat16
+        is_multimodal_active = False
+        requires_request_token_history = False
+        hf_eos_token_id = (2,)
+        hf_config = SimpleNamespace(
+            model_type="llama", architectures=["LlamaForCausalLM"]
+        )
+        hf_text_config = SimpleNamespace()
+        model_profile = None
+
+        def __init__(self):
+            self.tokenizer_kwargs = {}
+
+    class _FakeGeometry:
+        prefix_granularity = 16
+        num_device_pages = 33
+        num_usable_pages = 32
+        token_capacity = 512
+
+    fake_specs = SimpleNamespace(
+        cache_geometry=_FakeGeometry(),
+        cache_groups=tuple(cache_groups),
+        num_host_pages=0,
+        num_snapshot_pages=1,
+        host_group_packing=(),
+        max_retracted_requests=0,
+        multimodal_encoder_dtype=None,
+        cache_storage={},
+        supports_prompt_logprobs=False,
+        expert_rebalance=None,
+        draft_expert_rebalance=None,
+        requires_forward_coordination=False,
+        spec_num_steps=0,
+        cache_state_group_ids=(),
+        uses_eager_grammar=False,
+        host_cache_block_bytes=0,
+        cache_observation_capacity=0,
+    )
+    fake_device = SimpleNamespace(
+        specs=fake_specs,
+        handle=SimpleNamespace(),
+        transfer=None,
+        host_cache=None,
+        peer_geometry=None,
+        peer_deployment_id=None,
+        shared_l2_client_config=None,
+        encoder_model_facts=None,
+    )
+
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.configure_logger", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.install_jit_compile_check", lambda: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.maybe_warm_cupti_for_graph_capture",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.load_model_config",
+        lambda *a, **k: _FakeModelConfig(),
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.get_tokenizer",
+        lambda *a, **k: SimpleNamespace(eos_token_id=2),
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.build_device_side",
+        lambda *a, **k: fake_device,
+    )
+    if scheduler_cls is not None:
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.l3_settings", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.memory_regions", lambda *a, **k: []
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.build_epd_receive",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.HostDataPlane",
+            lambda *a, **k: SimpleNamespace(),
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.Scheduler", scheduler_cls
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.pg_manager",
+            SimpleNamespace(get_process_group=lambda *a, **k: None),
         )
 
 
@@ -335,34 +450,11 @@ def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_
 def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
     monkeypatch, server_kwargs, rank, expected_enabled
 ):
-    from types import SimpleNamespace
-
     args = ServerArgs(model="fake", enable_memory_saver=False, **server_kwargs)
     args.mapping.rank = rank
     port_args = PortArgs.init_new(args)
 
     captured: dict[str, object] = {}
-
-    class _FakeModelConfig:
-        context_len = 256
-        vocab_size = 1024
-        hidden_size = 64
-        dtype = torch.bfloat16
-        is_multimodal_active = False
-        requires_request_token_history = False
-        hf_eos_token_id = [2]
-        hf_config = SimpleNamespace(
-            model_type="llama", architectures=["LlamaForCausalLM"]
-        )
-        hf_text_config = SimpleNamespace()
-        tokenizer_kwargs = {}
-        model_profile = None
-
-    class _FakeGeometry:
-        prefix_granularity = 16
-        num_device_pages = 33
-        num_usable_pages = 32
-        token_capacity = 512
 
     class _FakeScheduler:
         def __init__(self, cfg):
@@ -371,8 +463,8 @@ def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
         def max_single_request_tokens(self):
             return 256
 
-    fake_specs = SimpleNamespace(
-        cache_geometry=_FakeGeometry(),
+    _patch_bootstrap(
+        monkeypatch,
         cache_groups=(
             CacheGroupConfig(
                 group_id="full_attention",
@@ -381,75 +473,7 @@ def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
                 attn_kind=AttnKind.Full,
             ),
         ),
-        num_host_pages=0,
-        num_snapshot_pages=1,
-        host_group_packing=(),
-        max_retracted_requests=0,
-        multimodal_encoder_dtype=None,
-        cache_storage={},
-        supports_prompt_logprobs=False,
-        expert_rebalance=None,
-        draft_expert_rebalance=None,
-        requires_forward_coordination=False,
-        spec_num_steps=0,
-        cache_state_group_ids=(),
-        uses_eager_grammar=False,
-        host_cache_block_bytes=0,
-        cache_observation_capacity=0,
-    )
-    fake_device = SimpleNamespace(
-        specs=fake_specs,
-        handle=SimpleNamespace(),
-        transfer=None,
-        host_cache=None,
-        peer_geometry=None,
-        peer_deployment_id=None,
-        shared_l2_client_config=None,
-        encoder_model_facts=None,
-    )
-
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.configure_logger", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.install_jit_compile_check", lambda: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.maybe_warm_cupti_for_graph_capture",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.load_model_config",
-        lambda *a, **k: _FakeModelConfig(),
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.get_tokenizer",
-        lambda *a, **k: SimpleNamespace(eos_token_id=2),
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.build_device_side",
-        lambda *a, **k: fake_device,
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.l3_settings", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.memory_regions", lambda *a, **k: []
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.build_epd_receive", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.HostDataPlane",
-        lambda *a, **k: SimpleNamespace(),
-    )
-    monkeypatch.setattr("tokenspeed.runtime.engine.rust_host.Scheduler", _FakeScheduler)
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.pg_manager",
-        SimpleNamespace(get_process_group=lambda *a, **k: None),
+        scheduler_cls=_FakeScheduler,
     )
 
     host = HostBootstrap(
@@ -477,7 +501,7 @@ def test_validate_kv_events_cache_groups_rejects_non_full_layouts():
     )
     state = CacheGroupConfig(
         group_id="state",
-        block_granularity=16,
+        block_granularity=0,
         total_pages=33,
         attn_kind=AttnKind.State,
     )
@@ -486,10 +510,12 @@ def test_validate_kv_events_cache_groups_rejects_non_full_layouts():
         block_granularity=16,
         total_pages=33,
         attn_kind=AttnKind.SlidingWindow,
+        sliding_window_tokens=16,
     )
     zmq_cfg = '{"enable_kv_cache_events": true, "publisher": "zmq"}'
     default_pub_cfg = '{"enable_kv_cache_events": true}'
     null_cfg = '{"enable_kv_cache_events": true, "publisher": "null"}'
+    custom_cfg = '{"enable_kv_cache_events": true, "publisher": "custom"}'
     off_cfg = '{"enable_kv_cache_events": false, "publisher": "zmq"}'
 
     for bad_groups in ([state], [swa], [state, swa]):
@@ -500,7 +526,11 @@ def test_validate_kv_events_cache_groups_rejects_non_full_layouts():
         validate_kv_events_cache_groups(null_cfg, bad_groups)
         validate_kv_events_cache_groups(off_cfg, bad_groups)
         validate_kv_events_cache_groups(None, bad_groups)
+        with pytest.raises(ValueError, match="Unsupported KV event publisher"):
+            validate_kv_events_cache_groups(custom_cfg, bad_groups)
 
+    # Empty cache_groups is deferred to C++ capacity validation on every rank.
+    validate_kv_events_cache_groups(zmq_cfg, [])
     # Layouts with at least one Full group remain valid.
     validate_kv_events_cache_groups(zmq_cfg, [full])
     validate_kv_events_cache_groups(zmq_cfg, [full, state, swa])
@@ -537,107 +567,27 @@ def test_validate_kv_events_cache_groups_rejects_non_full_layouts():
 def test_bootstrap_rejects_non_full_cache_groups_symmetrically_on_followers(
     monkeypatch, server_kwargs, rank
 ):
-    from types import SimpleNamespace
-
-    args = ServerArgs(model="fake", enable_memory_saver=False, **server_kwargs)
+    args = ServerArgs(
+        model="fake",
+        enable_memory_saver=False,
+        enable_kvstore=False,
+        **server_kwargs,
+    )
     args.mapping.rank = rank
     port_args = PortArgs.init_new(args)
 
-    class _FakeModelConfig:
-        context_len = 256
-        vocab_size = 1024
-        hidden_size = 64
-        dtype = torch.bfloat16
-        is_multimodal_active = False
-        requires_request_token_history = False
-        hf_eos_token_id = [2]
-        hf_config = SimpleNamespace(
-            model_type="llama", architectures=["LlamaForCausalLM"]
-        )
-        hf_text_config = SimpleNamespace()
-        tokenizer_kwargs = {}
-        model_profile = None
+    state_kwargs = {
+        "group_id": "state",
+        "block_granularity": 0,
+        "total_pages": 33,
+        "attn_kind": AttnKind.State,
+    }
+    if server_kwargs.get("disaggregation_mode") == "prefill":
+        state_kwargs["transfer_policy"] = CacheTransferPolicy.LatestSnapshot
 
-    class _FakeGeometry:
-        prefix_granularity = 16
-        num_device_pages = 33
-        num_usable_pages = 32
-        token_capacity = 512
-
-    fake_specs = SimpleNamespace(
-        cache_geometry=_FakeGeometry(),
-        cache_groups=(
-            CacheGroupConfig(
-                group_id="state",
-                block_granularity=16,
-                total_pages=33,
-                attn_kind=AttnKind.State,
-            ),
-        ),
-        num_host_pages=0,
-        num_snapshot_pages=1,
-        host_group_packing=(),
-        max_retracted_requests=0,
-        multimodal_encoder_dtype=None,
-        cache_storage={},
-        supports_prompt_logprobs=False,
-        expert_rebalance=None,
-        draft_expert_rebalance=None,
-        requires_forward_coordination=False,
-        spec_num_steps=0,
-        cache_state_group_ids=(),
-        uses_eager_grammar=False,
-        host_cache_block_bytes=0,
-        cache_observation_capacity=0,
-    )
-    fake_device = SimpleNamespace(
-        specs=fake_specs,
-        handle=SimpleNamespace(),
-        transfer=None,
-        host_cache=None,
-        peer_geometry=None,
-        peer_deployment_id=None,
-        shared_l2_client_config=None,
-        encoder_model_facts=None,
-    )
-
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.configure_logger", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.install_jit_compile_check", lambda: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.maybe_warm_cupti_for_graph_capture",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.load_model_config",
-        lambda *a, **k: _FakeModelConfig(),
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.get_tokenizer",
-        lambda *a, **k: SimpleNamespace(eos_token_id=2),
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.build_device_side",
-        lambda *a, **k: fake_device,
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.l3_settings", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.memory_regions", lambda *a, **k: []
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.build_epd_receive", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.pg_manager",
-        SimpleNamespace(get_process_group=lambda *a, **k: None),
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(CacheGroupConfig(**state_kwargs),),
     )
 
     with pytest.raises(ValueError, match="continuous Full/history cache group"):

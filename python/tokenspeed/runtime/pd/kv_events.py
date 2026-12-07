@@ -34,7 +34,7 @@ decodes it with msgspec; the publisher's encoding matches them byte for byte.
 from typing import Any
 
 import msgspec
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class EventBatch(
@@ -104,17 +104,17 @@ class KVEventsConfig(BaseModel):
     """The zmq endpoint to use for replaying kv events.
     """
 
-    buffer_steps: int = 10_000
+    buffer_steps: int = Field(default=10_000, ge=0)
     """The number of steps to cache for replay endpoint. Will only save
     events from the last N steps for the replay endpoint.
     """
 
-    hwm: int = 100_000
+    hwm: int = Field(default=100_000, ge=0)
     """The zmq high water mark for the event publisher. After queueing N events,
     events will start dropping if the consumer is not keeping up.
     """
 
-    max_queue_size: int = 100_000
+    max_queue_size: int = Field(default=100_000, ge=0)
     """The maximum number of events to queue while waiting for publishing.
     """
 
@@ -130,10 +130,3 @@ class KVEventsConfig(BaseModel):
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":
         """Parse the CLI value for the event publisher config."""
         return KVEventsConfig.model_validate_json(cli_value)
-
-
-def kv_events_enabled(config: str | None) -> bool:
-    """Whether ``--kv-events-config`` sets ``enable_kv_cache_events``."""
-    if not config:
-        return False
-    return KVEventsConfig.from_cli(config).enable_kv_cache_events

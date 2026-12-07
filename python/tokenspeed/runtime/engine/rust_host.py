@@ -62,12 +62,16 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
-from typing import Any
 
 import msgspec
 import torch
 import torch.distributed as dist
-from tokenspeed_engine.scheduler import AttnKind, Scheduler, SharedL2Config
+from tokenspeed_engine.scheduler import (
+    AttnKind,
+    CacheGroupConfig,
+    Scheduler,
+    SharedL2Config,
+)
 from tokenspeed_kernel.compile_monitor import compile_stats
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 
@@ -239,14 +243,24 @@ def host_binary() -> str:
 
 
 def _publishing_kv_events_config(config_cli: str | None) -> KVEventsConfig | None:
-    """Parse ``--kv-events-config`` and return it when a publishing backend is active."""
+    """Parse ``--kv-events-config`` and return it when a publishing backend is active.
+
+    Raises:
+        ValueError: if an enabled config requests a publisher outside
+            ``(None, "null", "zmq")`` (``rust_host_refusals`` also rejects
+            unknown publishers before launch).
+    """
     if not config_cli:
         return None
     kv_events_config = KVEventsConfig.from_cli(config_cli)
     if not kv_events_config.enable_kv_cache_events:
         return None
-    if kv_events_config.publisher not in (None, "zmq"):
+    if kv_events_config.publisher == "null":
         return None
+    if kv_events_config.publisher not in (None, "zmq"):
+        raise ValueError(
+            f"Unsupported KV event publisher: {kv_events_config.publisher!r}"
+        )
     return kv_events_config
 
 
@@ -275,7 +289,7 @@ def resolve_rank_kv_events(
 
 def validate_kv_events_cache_groups(
     config_cli: str | None,
-    cache_groups: Sequence[Any],
+    cache_groups: Sequence[CacheGroupConfig],
 ) -> None:
     """Reject unsupported cache layouts symmetrically on every rank.
 
@@ -1692,6 +1706,9 @@ class HostBootstrap:
                 ),
                 shared_l2_handle=shared_l2_handle,
             )
+            validate_kv_events_cache_groups(
+                server_args.kv_events_config, device.specs.cache_groups
+            )
             # The L3 tier the host runs over the shared Host pool; None
             # without a storage backend.
             l3 = l3_settings(
@@ -1760,9 +1777,6 @@ class HostBootstrap:
                     host_rank_count=server_args.mapping.attn.tp_size,
                 )
             specs = device.specs
-            validate_kv_events_cache_groups(
-                server_args.kv_events_config, specs.cache_groups
-            )
             geometry = specs.cache_geometry
             # With --shared-l2-config, the config of the pool the device
             # build joined; else None.

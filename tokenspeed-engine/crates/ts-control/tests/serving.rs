@@ -27,17 +27,19 @@
 //! connected by a real collective mesh.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     ffi::CString,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, Once, PoisonError,
     },
     thread,
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use pyo3::{prelude::*, types::PyDict};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, LoadBalance, OutputChunk, RequestStream, Routing,
@@ -87,6 +89,7 @@ use ts_wire::{
     ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineRequest, SamplingParams,
     TokenizedGenerateReqInput, Value,
 };
+use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 // The EPD tests' CPU stand-in for the transfer engine, shared so the serving
 // binary compiles it once.
@@ -2091,6 +2094,8 @@ struct Setup {
     /// When set, enable KV event recording, draining, and ZMQ publishing on
     /// each replica leader only (leaving TP/PP followers disabled).
     kv_events_endpoint: Option<String>,
+    /// Optional ROUTER replay endpoint paired with `kv_events_endpoint`.
+    kv_events_replay_endpoint: Option<String>,
 }
 
 type SharedScheduler = Arc<parking_lot::Mutex<Scheduler>>;
@@ -2254,6 +2259,7 @@ fn run_rank<F: Frontend>(
         scheduler: scheduler_handle,
         deferred_allocation,
         kv_events_endpoint,
+        kv_events_replay_endpoint,
         ..
     } = setup;
     let kv_events = kv_events_active.then(|| {
@@ -2261,7 +2267,7 @@ fn run_rank<F: Frontend>(
         KvEventPublisher::start(
             &KvEventsConfig {
                 endpoint: endpoint.clone(),
-                replay_endpoint: None,
+                replay_endpoint: kv_events_replay_endpoint.clone(),
                 buffer_steps: 100,
                 max_queue_size: 64,
                 topic: "kv-events".to_owned(),
@@ -2667,6 +2673,7 @@ struct ScriptedRank {
     weight_commits: Vec<bool>,
     kv_events_progress: Option<KvEventProgress>,
     remaining_kv_events: usize,
+    profile_marker: String,
 }
 
 /// Run `layout`'s ranks, one script per engine (its first rank's frontend
@@ -2698,6 +2705,8 @@ struct LiveObservation {
     replies: Arc<Mutex<Vec<ControlOutput>>>,
     outputs: Arc<Mutex<Vec<StreamedOutput>>>,
     device_ops: Arc<Mutex<Vec<String>>>,
+    released: Arc<Mutex<Vec<(String, i32)>>>,
+    kv_events_progress: Arc<Mutex<Option<KvEventProgress>>>,
 }
 
 struct LiveRun<F> {
@@ -2731,6 +2740,8 @@ fn run_scripted_live(
     let (mesh_listeners, addresses) = mesh_listeners(world);
     let mut scripts = scripts.into_iter();
     let (done, outcomes) = std::sync::mpsc::channel();
+    static PROFILE_RUN: AtomicU64 = AtomicU64::new(0);
+    let profile_run = PROFILE_RUN.fetch_add(1, Ordering::Relaxed);
     let ranks: Vec<_> = mesh_listeners
         .into_iter()
         .enumerate()
@@ -2745,10 +2756,13 @@ fn run_scripted_live(
             let finished = Arc::new(Mutex::new(Vec::new()));
             let outputs = Arc::new(Mutex::new(Vec::new()));
             let released = device.released.clone();
+            let kv_events_progress = Arc::new(Mutex::new(None));
             observed.push(LiveObservation {
                 replies: replies.clone(),
                 outputs: outputs.clone(),
                 device_ops: device_ops.clone(),
+                released: released.clone(),
+                kv_events_progress: kv_events_progress.clone(),
             });
             let store = matches!(tiers, Tiers::L3).then(|| ScriptedStore {
                 landed: setup.l3_landed_keys.map(|landed| landed(rank)),
@@ -2771,7 +2785,7 @@ fn run_scripted_live(
                 outputs: outputs.clone(),
             });
             let scheduler_observer = Arc::new(Mutex::new(None));
-            let kv_events_progress = Arc::new(Mutex::new(None));
+            let profile_marker = format!("scripted-rank:{profile_run}:{rank}");
             let spec = RankSpec {
                 rank,
                 layout,
@@ -2784,7 +2798,10 @@ fn run_scripted_live(
                 kv_events_progress: Some(kv_events_progress.clone()),
             };
             let (stop, done) = (stop.clone(), done.clone());
+            let marker = profile_marker.clone();
             let thread = thread::spawn(move || {
+                let now = profile::now_ns();
+                profile::record(profile::HOST, Cow::Owned(marker), now, now);
                 let outcome = run_rank(spec, device, store, || frontend, &stop)
                     .map_err(|error| error.to_string());
                 done.send(rank).unwrap();
@@ -2805,6 +2822,7 @@ fn run_scripted_live(
                 weight_commits,
                 scheduler_observer,
                 kv_events_progress,
+                profile_marker,
             )
         })
         .collect();
@@ -2833,6 +2851,7 @@ fn run_scripted_live(
                 weight_commits,
                 scheduler_observer,
                 kv_events_progress,
+                profile_marker,
             )| {
                 let outcome = thread.join().unwrap();
                 let remaining_kv_events = scheduler_observer
@@ -2861,6 +2880,7 @@ fn run_scripted_live(
                     weight_commits: weight_commits.lock().unwrap().clone(),
                     kv_events_progress,
                     remaining_kv_events,
+                    profile_marker,
                 }
             },
         )
@@ -11672,7 +11692,51 @@ fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
     }
 }
 
+struct TempSocketDir(PathBuf);
+
+impl TempSocketDir {
+    fn new(prefix: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ts-control-{}-{prefix}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn ipc(&self, name: &str) -> String {
+        format!("ipc://{}", self.0.join(format!("{name}.sock")).display())
+    }
+}
+
+impl Drop for TempSocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Find two consecutive free TCP ports outside Linux's default ephemeral range
+/// (`32768..=60999`) so concurrent `bind(..., 0)` calls in parallel tests do
+/// not reclaim the ports before `KvEventPublisher::start` binds them.
 fn free_consecutive_tcp_ports() -> u16 {
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 10_000;
+    static CURSOR: AtomicU16 = AtomicU16::new(0);
+    let pid_offset = ((std::process::id() as u16).wrapping_mul(137)) % (SPAN - 2);
+    for _ in 0..(SPAN / 2) {
+        let step = CURSOR.fetch_add(2, Ordering::Relaxed) % (SPAN - 2);
+        let port = BASE + ((pid_offset + step) % (SPAN - 2));
+        if let (Ok(first), Ok(second)) = (
+            std::net::TcpListener::bind(("0.0.0.0", port)),
+            std::net::TcpListener::bind(("0.0.0.0", port + 1)),
+        ) {
+            drop(second);
+            drop(first);
+            return port;
+        }
+    }
     for _ in 0..64 {
         let first = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
         let port = first.local_addr().unwrap().port();
@@ -11687,48 +11751,328 @@ fn free_consecutive_tcp_ports() -> u16 {
     panic!("could not find two consecutive free TCP ports");
 }
 
+#[derive(Debug)]
+enum WireKvEvent {
+    Stored {
+        hashes: Vec<u64>,
+        block_size: i32,
+        medium: Option<String>,
+    },
+    Removed {
+        hashes: Vec<u64>,
+        medium: Option<String>,
+    },
+}
+
+fn decode_kv_event_batch(bytes: &[u8]) -> (Vec<WireKvEvent>, i64) {
+    let frames = [Bytes::copy_from_slice(bytes)];
+    let mut dec = ts_wire::msgpack::Decoder::new(&frames);
+    assert_eq!(dec.array_len().unwrap(), 3);
+    let _ts = dec.float().unwrap();
+    let count = dec.array_len().unwrap();
+    let mut events = Vec::with_capacity(count);
+    for _ in 0..count {
+        let fields = dec.array_len().unwrap();
+        let tag = dec.str().unwrap();
+        match tag {
+            "BlockStored" => {
+                assert_eq!(fields, 7);
+                let hash_len = dec.array_len().unwrap();
+                let mut hashes = Vec::with_capacity(hash_len);
+                for _ in 0..hash_len {
+                    hashes.push(dec.integer().unwrap().narrow::<u64>("hash").unwrap());
+                }
+                if !dec.take_nil().unwrap() {
+                    let _ = dec.integer().unwrap().narrow::<u64>("parent").unwrap();
+                }
+                let tok_len = dec.array_len().unwrap();
+                for _ in 0..tok_len {
+                    let _ = dec.int32().unwrap();
+                }
+                let block_size = dec.int32().unwrap();
+                assert!(dec.take_nil().unwrap(), "lora_id must be nil");
+                let medium = if dec.take_nil().unwrap() {
+                    None
+                } else {
+                    Some(dec.str().unwrap().to_owned())
+                };
+                events.push(WireKvEvent::Stored {
+                    hashes,
+                    block_size,
+                    medium,
+                });
+            }
+            "BlockRemoved" => {
+                assert_eq!(fields, 3);
+                let hash_len = dec.array_len().unwrap();
+                let mut hashes = Vec::with_capacity(hash_len);
+                for _ in 0..hash_len {
+                    hashes.push(dec.integer().unwrap().narrow::<u64>("hash").unwrap());
+                }
+                let medium = if dec.take_nil().unwrap() {
+                    None
+                } else {
+                    Some(dec.str().unwrap().to_owned())
+                };
+                events.push(WireKvEvent::Removed { hashes, medium });
+            }
+            other => panic!("unexpected wire KV event tag: {other}"),
+        }
+    }
+    let dp_rank = dec.integer().unwrap().narrow::<i64>("dp_rank").unwrap();
+    dec.finish().unwrap();
+    (events, dp_rank)
+}
+
+fn replay_kv_event_batches(replay_addr: &str) -> Vec<(u64, Vec<WireKvEvent>, i64)> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = DealerSocket::new();
+        client.connect(replay_addr).await.unwrap();
+        let mut request = ZmqMessage::from(Bytes::new());
+        request.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+        client.send(request).await.unwrap();
+        let mut batches = Vec::new();
+        loop {
+            let frames = tokio::time::timeout(Duration::from_secs(10), client.recv())
+                .await
+                .expect("timed out waiting for KV event replay frame")
+                .unwrap()
+                .into_vec();
+            assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
+            let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+            if seq == -1 {
+                return batches;
+            }
+            let (events, dp_rank) = decode_kv_event_batch(&frames[2]);
+            batches.push((seq as u64, events, dp_rank));
+        }
+    })
+}
+
+struct ProfileRecordingGuard(bool);
+
+impl ProfileRecordingGuard {
+    fn start() -> Self {
+        profile::start();
+        Self(true)
+    }
+
+    fn stop(mut self) -> profile::Recording {
+        self.0 = false;
+        profile::stop()
+    }
+}
+
+impl Drop for ProfileRecordingGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = profile::stop();
+        }
+    }
+}
+
 #[test]
 fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
-    let make_script = || {
-        // Tight Device capacity (12 usable pages, 16 tokens/page) with HostL2:
-        // "first" caches 4 pages on Device and backs them up to Host L2;
-        // "second" hits the 48-token prefix on Device; "evict-a"/"evict-b"
-        // (distinct prefixes, 6 pages each) evict "first"'s pages from Device
-        // (triggering BlockRemoved + Host L2 residency mutations); "reload"
-        // re-hits "first"'s prefix from Host L2 back onto Device.
-        let mut script: Script = vec![Vec::new(); 56];
-        script[0] = vec![add("first", 1, 64, 2)];
-        script[10] = vec![add("second", 1, 64, 2)];
-        script[20] = vec![add("evict-a", 10_000, 96, 2)];
-        script[30] = vec![add("evict-b", 20_000, 96, 2)];
-        script[40] = vec![add("reload", 1, 64, 2)];
-        script
-    };
+    // Tight Device capacity (12 usable pages, 16 tokens/page) with HostL2:
+    // "first" caches 4 pages on Device and backs them up to Host L2;
+    // "second" hits the 48-token prefix on Device; "evict-a"/"evict-b"
+    // (distinct prefixes, 6 pages each) evict "first"'s pages from Device
+    // (triggering BlockRemoved + Host L2 residency mutations); "reload"
+    // re-hits "first"'s prefix from Host L2 back onto Device.
+    let workload: [(&str, i32, i32, i64); 5] = [
+        ("first", 1, 64, 2),
+        ("second", 1, 64, 2),
+        ("evict-a", 10_000, 96, 2),
+        ("evict-b", 20_000, 96, 2),
+        ("reload", 1, 64, 2),
+    ];
 
-    for (layout, in_flight_depth, endpoint, scripts) in [
-        (Layout::Tp(2), 1, ipc("kv-events"), vec![make_script()]),
-        (Layout::Pp(2), 2, ipc("kv-events"), vec![make_script()]),
-        (
-            Layout::TpDp { tp: 2, dp: 2 },
-            1,
-            format!("tcp://*:{}", free_consecutive_tcp_ports()),
-            vec![make_script(), make_script()],
-        ),
+    for (layout, in_flight_depth) in [
+        (Layout::Tp(2), 1),
+        (Layout::Pp(2), 2),
+        (Layout::TpDp { tp: 2, dp: 2 }, 1),
     ] {
         let (world, tp_size, num_engines) = layout.sizes();
-        let ranks = run_scripted(
+        let sockets = TempSocketDir::new("kv-events");
+        let (endpoint, replay_endpoint, replay_connect_addrs): (String, String, Vec<String>) =
+            if num_engines == 1 {
+                let pub_ep = sockets.ipc("pub");
+                let rep_ep = sockets.ipc("replay");
+                (pub_ep, rep_ep.clone(), vec![rep_ep])
+            } else {
+                // Allocate lazily right before starting TpDp so the ports stay
+                // untouched by earlier layouts.
+                let pub_port = free_consecutive_tcp_ports();
+                let rep_port = free_consecutive_tcp_ports();
+                let connect = (0..num_engines)
+                    .map(|engine| format!("tcp://127.0.0.1:{}", rep_port + engine as u16))
+                    .collect();
+                (
+                    format!("tcp://*:{pub_port}"),
+                    format!("tcp://*:{rep_port}"),
+                    connect,
+                )
+            };
+
+        let mut txs = Vec::with_capacity(num_engines);
+        let mut rxs = Vec::with_capacity(num_engines);
+        for _ in 0..num_engines {
+            let (tx, rx) = std::sync::mpsc::channel();
+            txs.push(tx);
+            rxs.push(rx);
+        }
+
+        let _profile_lock = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
+        let profile_guard = ProfileRecordingGuard::start();
+        let mut replayed_by_engine: Vec<Vec<(u64, Vec<WireKvEvent>, i64)>> = Vec::new();
+        let ranks = run_scripted_live(
             layout,
             in_flight_depth,
             Tiers::HostL2,
             Setup {
                 device_pages: Some(13),
                 kv_events_endpoint: Some(endpoint),
+                kv_events_replay_endpoint: Some(replay_endpoint),
                 ..Setup::default()
             },
-            scripts,
+            vec![Vec::new(); num_engines],
             no_reaction,
+            LiveRun {
+                inputs: rxs,
+                drive: |observed: &[LiveObservation], stop: &AtomicBool| {
+                    for &(rid, start_token, prompt_len, decode_tokens) in &workload {
+                        let mut acks = Vec::with_capacity(txs.len());
+                        for tx in &txs {
+                            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+                            tx.send((
+                                vec![add(rid, start_token, prompt_len, decode_tokens)],
+                                ack_tx,
+                            ))
+                            .unwrap();
+                            acks.push(ack_rx);
+                        }
+                        for ack_rx in acks {
+                            ack_rx
+                                .recv_timeout(Duration::from_secs(20))
+                                .unwrap_or_else(|_| {
+                                    panic!("{layout:?}: engine did not receive {rid}")
+                                });
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        while !observed.iter().all(|obs| {
+                            obs.released
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|(released_rid, _)| released_rid == rid)
+                        }) {
+                            assert!(
+                                Instant::now() < deadline,
+                                "{layout:?}: timed out waiting for {rid} to release on all ranks"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+
+                    // While the leaders' publishers are still live, wait for
+                    // queued batches to finish encoding and replay every batch
+                    // from sequence 0 over the real ZMQ ROUTER socket.
+                    for (engine, replay_addr) in replay_connect_addrs.iter().enumerate() {
+                        let leader_idx = engine * tp_size;
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        let batches = loop {
+                            let settled = observed[leader_idx]
+                                .kv_events_progress
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|progress| {
+                                    let stats = progress.snapshot();
+                                    stats.completed_batches >= 3 && stats.pending_batches == 0
+                                });
+                            if settled {
+                                let batches = replay_kv_event_batches(replay_addr);
+                                let has_gpu_store = batches.iter().any(|(_, evs, _)| {
+                                    evs.iter().any(|ev| {
+                                        matches!(
+                                            ev,
+                                            WireKvEvent::Stored {
+                                                hashes,
+                                                block_size: 16,
+                                                medium: None,
+                                            } if !hashes.is_empty()
+                                        )
+                                    })
+                                });
+                                let has_gpu_remove = batches.iter().any(|(_, evs, _)| {
+                                    evs.iter().any(|ev| {
+                                        matches!(
+                                            ev,
+                                            WireKvEvent::Removed {
+                                                hashes,
+                                                medium: None,
+                                            } if !hashes.is_empty()
+                                        )
+                                    })
+                                });
+                                let has_host_store = batches.iter().any(|(_, evs, _)| {
+                                    evs.iter().any(|ev| {
+                                        matches!(
+                                            ev,
+                                            WireKvEvent::Stored {
+                                                hashes,
+                                                block_size: 16,
+                                                medium: Some(medium),
+                                            } if medium == "CPU_PINNED" && !hashes.is_empty()
+                                        )
+                                    })
+                                });
+                                if has_gpu_store && has_gpu_remove && has_host_store {
+                                    break batches;
+                                }
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "{layout:?} engine {engine}: missing expected wire KV events \
+                                     (gpu_store={has_gpu_store}, gpu_remove={has_gpu_remove}, \
+                                     host_store={has_host_store}) in {batches:?}"
+                                );
+                            } else {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "{layout:?} engine {engine}: publisher did not settle"
+                                );
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        };
+                        replayed_by_engine.push(batches);
+                    }
+
+                    drop(txs);
+                    stop.store(true, Ordering::Relaxed);
+                },
+            },
         );
+        let recording = profile_guard.stop();
         assert_eq!(ranks.len(), world);
+
+        for (engine, batches) in replayed_by_engine.iter().enumerate() {
+            let seqs: Vec<u64> = batches.iter().map(|(seq, _, _)| *seq).collect();
+            let expected_seqs: Vec<u64> = (0..batches.len() as u64).collect();
+            assert_eq!(
+                seqs, expected_seqs,
+                "{layout:?} engine {engine}: replay sequence gap"
+            );
+            for (seq, _, dp_rank) in batches {
+                assert_eq!(
+                    *dp_rank, engine as i64,
+                    "{layout:?} engine {engine} seq {seq}: wrong dp_rank on wire"
+                );
+            }
+        }
 
         for engine in 0..num_engines {
             let leader_idx = engine * tp_size;
@@ -11792,7 +12136,34 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
                     rank.remaining_kv_events, 0,
                     "{layout:?} rank {idx} left undrained KV events"
                 );
+
+                // Verify via host profile spans that only replica leaders
+                // invoked Scheduler::drain_kv_events inside EventLoop::round.
+                let tid = recording
+                    .spans
+                    .iter()
+                    .find(|span| span.name == rank.profile_marker)
+                    .unwrap_or_else(|| panic!("{layout:?} rank {idx}: missing profile marker"))
+                    .tid;
+                let round_spans = recording
+                    .spans
+                    .iter()
+                    .filter(|span| span.tid == tid && span.name == "EventLoop::round")
+                    .count();
+                assert!(
+                    round_spans > 0,
+                    "{layout:?} rank {idx}: expected recorded EventLoop::round spans"
+                );
+                let drain_spans = recording
+                    .spans
+                    .iter()
+                    .filter(|span| span.tid == tid && span.name == "Scheduler::drain_kv_events")
+                    .count();
                 if offset == 0 {
+                    assert!(
+                        drain_spans > 0,
+                        "{layout:?} leader rank {idx}: expected Scheduler::drain_kv_events spans"
+                    );
                     let leader_stats = rank
                         .kv_events_progress
                         .as_ref()
@@ -11803,6 +12174,10 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
                         "{layout:?} leader rank {idx} published too few KV event batches: {leader_stats:?}"
                     );
                 } else {
+                    assert_eq!(
+                        drain_spans, 0,
+                        "{layout:?} follower rank {idx} unexpectedly called Scheduler::drain_kv_events"
+                    );
                     assert!(
                         rank.kv_events_progress.is_none(),
                         "{layout:?} follower rank {idx} should not run a KV event publisher"
@@ -11816,6 +12191,7 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
 #[test]
 #[should_panic(expected = "a KV event publisher requires LoopConfig.kv_events = true")]
 fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
+    let sockets = TempSocketDir::new("kv-events-miswired");
     let setup = Setup::default();
     let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
         Tiers::DeviceOnly,
@@ -11830,7 +12206,7 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
     let replica = Group::new(1, vec![0], 0).unwrap();
     let publisher = KvEventPublisher::start(
         &KvEventsConfig {
-            endpoint: ipc("kv-events-miswired"),
+            endpoint: sockets.ipc("pub"),
             replay_endpoint: None,
             buffer_steps: 10,
             max_queue_size: 8,
