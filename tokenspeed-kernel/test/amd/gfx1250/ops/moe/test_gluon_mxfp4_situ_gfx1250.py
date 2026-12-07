@@ -439,6 +439,40 @@ def test_kimi_k3_tp_situ_four_down_tiles_match_gfx1250(
     torch.testing.assert_close(four, single, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("num_tokens", [4, 48])
+def test_kimi_k3_tp_situ_streamed_decode_weights_match_gfx1250(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    assert fused._decode_w_cache_modifier(896, 3584, 768, 16) == ".cs"
+    assert fused._decode_w_cache_modifier(896, 384, 3584, 6 * 16) == ""
+    assert fused._decode_w_cache_modifier(896, 384, 3584, 7 * 16) == ".cs"
+    assert fused._decode_w_cache_modifier(16, 384, 3584, 288 * 16) == ""
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
+        num_tokens
+    )
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+
+    def apply() -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        ).clone()
+
+    cached = apply()
+    monkeypatch.setattr(
+        fused, "_DECODE_STREAMED_WEIGHTS", {(16, 3584, 768): 1, (16, 384, 3584): 1}
+    )
+    streamed = apply()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(cached).item() > 0
+    torch.testing.assert_close(streamed, cached, atol=0, rtol=0)
+
+
 def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
