@@ -6271,8 +6271,8 @@ class KimiLinearForCausalLM(BaseCausalLM):
         ):
             return False
         from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
-            BATCHES,
             attention_supports,
+            served_rows,
             supports,
         )
 
@@ -6302,7 +6302,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             for moe in moes
         ):
             return False
-        batches = tuple(sorted(_decode_graph_rows() & set(BATCHES)))
+        batches = served_rows(_decode_graph_rows())
         if not batches:
             return False
         from tokenspeed.runtime.distributed.process_group_manager import (

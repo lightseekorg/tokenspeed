@@ -57,10 +57,10 @@ from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_prefetch import (
     weight_ranges,
 )
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
-    BATCHES,
     EXPERTS,
     HIDDEN,
     LATENT,
+    MAX_ROWS,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.attn_res.prepared import (
     PreparedAttnRes,
@@ -311,7 +311,7 @@ class KimiK3DecodeMoE:
 
         Args:
             group: The MoE TP8 process group the mailboxes span.
-            batches: The token row counts the chain serves (from ``BATCHES``).
+            batches: The token row counts the chain serves (``served_rows``).
             verify_width: Rows per request of every decode forward (1 without
                 speculative decoding); picks the shared expert's splits.
             moe_layers: The model's MoE layer count; the tail rotates its
@@ -322,7 +322,7 @@ class KimiK3DecodeMoE:
         tp = dist.get_world_size(group)
         if tp != 8:
             raise ValueError(f"the K3 decode MoE chain serves TP8, got TP{tp}")
-        unsupported = set(batches) - set(BATCHES)
+        unsupported = {b for b in batches if not 0 < b <= MAX_ROWS}
         if unsupported:
             raise ValueError(
                 f"no K3 decode MoE chain for batches {sorted(unsupported)}"
