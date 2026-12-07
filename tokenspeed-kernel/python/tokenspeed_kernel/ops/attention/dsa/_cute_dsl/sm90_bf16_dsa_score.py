@@ -28,16 +28,58 @@ import cutlass.utils as utils
 import cutlass.utils.hopper_helpers as sm90
 import torch
 from cuda.bindings.driver import CUstream
+from cutlass import Uint64
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.tensor_utils import LayoutEnum
 from tokenspeed_kernel._triton import triton
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
+from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 SM90_WGMMA_M = 64
 SM90_WGMMA_K = 16  # BF16
 _QUERY_GROUPS = (1, 4, 8)
+_TMA_EVICT_FIRST = 0x12F0000000000000
+
+
+@dsl_user_op
+def _evict_last_policy(*, loc=None, ip=None):
+    # Scalar L2::evict_last cache policy is not exposed by CUTLASS DSL 4.8.
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_last.b64 $0,1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _store_f32_evict_last(address, value, policy, *, loc=None, ip=None):
+    # Scalar L2::evict_last store hint is not exposed by CUTLASS DSL 4.8.
+    llvm.inline_asm(
+        None,
+        [
+            address.ir_value(loc=loc, ip=ip),
+            value.ir_value(loc=loc, ip=ip),
+            policy.ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.wb.L2::cache_hint.f32 [$0],$1,$2;",
+        "l,f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 def _query_group_size(q, q_len_per_req):
@@ -160,7 +202,7 @@ def cute_dsl_dsa_paged_score_sm90(
 
     with torch.cuda.device(q.device):
         packed_q = q.view(groups, group_size * heads, dim)
-        _compile_score(heads, page_size, q.device.index)(
+        _compile_score(heads, page_size, q.device.index, pdl_enabled())(
             *_tensors(index_k_cache, packed_q, weights, block_table, context_lens, out),
             cutlass.Int32(q_len_per_req),
             cutlass.Int32(partitions),
@@ -180,7 +222,7 @@ def _tensors(key, query, weights, page_table, context_lens, output):
 
 
 @cache
-def _compile_score(heads, page_size, device_index):
+def _compile_score(heads, page_size, device_index, enable_pdl: bool):
     device = torch.device("cuda", device_index)
     key = torch.empty((page_size, 128), device=device, dtype=torch.bfloat16)
     query = torch.empty((2, heads, 128), device=device, dtype=torch.bfloat16)
@@ -192,6 +234,7 @@ def _compile_score(heads, page_size, device_index):
         _launch_paged_score,
         heads,
         page_size,
+        enable_pdl,
         *_tensors(key, query, weights, page_table, context_lens, output),
         cutlass.Int32(1),
         cutlass.Int32(1),
@@ -203,6 +246,7 @@ def _compile_score(heads, page_size, device_index):
 def _launch_paged_score(
     heads: cutlass.Constexpr,
     page_size: cutlass.Constexpr,
+    enable_pdl: cutlass.Constexpr,
     key: cute.Tensor,
     query: cute.Tensor,
     weights: cute.Tensor,
@@ -218,7 +262,7 @@ def _launch_paged_score(
     for i in cutlass.range_constexpr(len(_QUERY_GROUPS)):
         size = _QUERY_GROUPS[i]
         if query.shape[1] == size * heads:
-            PagedDSAScore(heads, page_size, size)(
+            PagedDSAScore(heads, page_size, size, enable_pdl=enable_pdl)(
                 key,
                 query,
                 weights,
@@ -239,6 +283,7 @@ class PagedDSAScore:
         heads: int,
         page_size: int,
         group_size: int,
+        enable_pdl: bool = False,
     ):
         self.heads = heads
         self.dim = 128  # Index head dimension supported by this kernel.
@@ -250,6 +295,7 @@ class PagedDSAScore:
         self.stages = 4
         self.compute_warps = 4 * self.compute_wgs
         self.inner_loop = self.dim // SM90_WGMMA_K
+        self.enable_pdl = enable_pdl
 
         self.page_size = page_size
 
@@ -367,6 +413,10 @@ class PagedDSAScore:
         qolen: cutlass.Int32,
         partitions: cutlass.Int32,
     ):
+        # Signal even CTAs with no assigned tiles; PDL eligibility requires
+        # every CTA in the grid to signal or retire.
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
         group, part, _ = cute.arch.block_idx()
         width = output.shape[1]
         tiles = self.group_tiles(group, width, context_lens)
@@ -743,6 +793,7 @@ class PagedDSAScore:
             k_tma_src_hbm[None, phy_begin // SM90_WGMMA_M],
             k_tma_dst_smem[None, slot],
             tma_bar_ptr=full_barriers + slot,
+            cache_policy=cutlass.Int64(_TMA_EVICT_FIRST),
         )
 
     # ========================================================================
@@ -793,6 +844,7 @@ class PagedDSAScore:
         for q in cutlass.range_constexpr(self.queries_per_wg):
             contexts[q] = context_lens[first_row + q]
         head_weights = self.load_weights(weights, first_row, tid)
+        store_policy = _evict_last_policy()
 
         # each cta trigger 2 wgmma for overlapping
         for pair in cutlass.range(cute.ceil_div(count, 2), unroll=1):
@@ -847,6 +899,7 @@ class PagedDSAScore:
                 self.release_stage(mapped_pages, empty_barriers, slot0),
                 first_row,
                 contexts,
+                store_policy,
             )
 
             if is_double:
@@ -859,6 +912,7 @@ class PagedDSAScore:
                     self.release_stage(mapped_pages, empty_barriers, slot1),
                     first_row,
                     contexts,
+                    store_policy,
                 )
         cute.nvgpu.warpgroup.wait_group(0)
 
@@ -885,6 +939,7 @@ class PagedDSAScore:
         mapped: cutlass.Int32,
         first_row: cutlass.Int64,
         contexts: cute.Tensor,
+        store_policy: Uint64,
     ):
         tid, _, _ = cute.arch.thread_idx()
         lane_id = tid % 32
@@ -894,6 +949,8 @@ class PagedDSAScore:
         flat = cute.make_tensor(acc.iterator, cute.make_layout(self.n // 2))
         r = lane_id % 4
         col = tile * SM90_WGMMA_M + warp_id * 16 + lane_id // 4 + r * 8
+        row_stride = cutlass.Int64(output.stride[0])
+        col_i64 = cutlass.Int64(col)
         for q in cutlass.range_constexpr(self.queries_per_wg):
             v0 = cutlass.Float32(0)
             v1 = cutlass.Float32(0)
@@ -918,5 +975,8 @@ class PagedDSAScore:
             if r < 2 and col < output.shape[1]:
                 value = v0 if r == 0 else v1
                 if mapped == 0 or col >= contexts[q]:
-                    value = -float("inf")
-                output[first_row + q, cutlass.Int64(col)] = value
+                    value = cutlass.Float32(-float("inf"))
+                offset = (first_row + q) * row_stride + col_i64
+                _store_f32_evict_last(
+                    (output.iterator + offset).toint(), value, store_policy
+                )

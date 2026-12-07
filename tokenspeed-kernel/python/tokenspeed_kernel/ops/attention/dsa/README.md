@@ -467,7 +467,10 @@ is at most 8,192 tiles. Larger estimates use the default partition policy.
 For grouped queries with different visible K tile counts, each group receives
 one CTA and shares the remaining CTAs in proportion to its tile count. Equal
 tile counts retain the rectangular assignment. The original grid fills masked
-output tails independently, including rows with zero visible tokens.
+output tails independently, including rows with zero visible tokens. Streaming
+K TMA loads use `L2::evict_first`, epilogue FP32 score writes use
+`L2::evict_last` to keep scores warm for downstream top-k selection, and CTAs
+signal `griddepcontrol.launch_dependents` when PDL is enabled.
 
 ## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
 
