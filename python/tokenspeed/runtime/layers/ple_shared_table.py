@@ -30,7 +30,12 @@ import torch.distributed as dist
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.cache.host_allocation import prefer_numa_nodes
+from tokenspeed.runtime.cache.host_allocation import (
+    advise_and_populate_shmem,
+    advise_hugepages_vma,
+    prefer_numa_nodes,
+    smaps_shmem_hugepages_bytes,
+)
 from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 
 logger = logging.getLogger(__name__)
@@ -103,7 +108,7 @@ class PLESharedTable:
                         with mmap.mmap(f.fileno(), nbytes) as region:
                             addr = ctypes.addressof(ctypes.c_char.from_buffer(region))
                             _prefer_local_numa(addr, nbytes, nodes)
-                        os.posix_fallocate(f.fileno(), 0, nbytes)
+                            advise_and_populate_shmem(region, f.fileno(), nbytes)
                 except OSError as exc:
                     error = str(exc)
             locations = self._exchange((path, error), len(ranks))
@@ -117,8 +122,18 @@ class PLESharedTable:
                 for owner in owners:
                     with open(locations[ranks.index(owner)][0], "r+b") as f:
                         backing = mmap.mmap(f.fileno(), nbytes)
+                    advise_hugepages_vma(backing, nbytes)
                     rows = torch.frombuffer(backing, dtype=torch.uint8)
                     platform.register_host_tensor_for_gpu_access(rows)
+                    if self.is_writer and owner == owners[0]:
+                        huge_bytes = smaps_shmem_hugepages_bytes(
+                            rows.data_ptr(), nbytes
+                        )
+                        if huge_bytes:
+                            logger.info(
+                                f"PLE shared host table ({nbytes / (1 << 30):.2f} GiB) "
+                                f"ShmemPmdMapped: {huge_bytes / (1 << 30):.2f} GiB"
+                            )
                     finalizer = weakref.finalize(
                         self, platform.unregister_host_tensor_for_gpu_access, rows
                     )

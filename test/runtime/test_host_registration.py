@@ -364,3 +364,73 @@ def test_exact_pinned_tensor_fallback_clears_cuda_last_error(monkeypatch):
     probe = torch.ones(16, device="cuda") + 1
     torch.cuda.synchronize()
     assert int(probe.sum().item()) == 32
+
+
+def test_hugepage_size_prefers_thp_pmd_over_meminfo(monkeypatch):
+    from tokenspeed.runtime.cache import host_allocation
+
+    monkeypatch.setattr(host_allocation.sys, "platform", "linux")
+    monkeypatch.setattr(host_allocation, "_thp_pmd_size_bytes", lambda: 2 << 20)
+    monkeypatch.setattr(host_allocation, "_active_mthp_size_bytes", lambda _pmd: None)
+    assert host_allocation.hugepage_size_bytes() == 2 << 20
+
+    # When PMD THP is disabled (e.g. 512 MiB on aarch64+64k), prefer active mTHP.
+    monkeypatch.setattr(host_allocation, "_thp_pmd_size_bytes", lambda: 512 << 20)
+    monkeypatch.setattr(
+        host_allocation, "_active_mthp_size_bytes", lambda _pmd: 2 << 20
+    )
+    assert host_allocation.hugepage_size_bytes() == 2 << 20
+
+
+def test_advise_and_populate_shmem_populates_and_falls_back(monkeypatch, tmp_path):
+    import ctypes
+    import errno
+    import os
+
+    from tokenspeed.runtime.cache import host_allocation
+
+    nbytes = 4 << 20
+    backing_dir = "/dev/shm" if os.path.isdir("/dev/shm") else str(tmp_path)
+    shm_path = os.path.join(backing_dir, f"ts-ple-test-{os.getpid()}.bin")
+    try:
+        with open(shm_path, "w+b") as handle:
+            os.ftruncate(handle.fileno(), nbytes)
+            with mmap.mmap(handle.fileno(), nbytes) as region:
+                host_allocation.advise_and_populate_shmem(
+                    region, handle.fileno(), nbytes
+                )
+                region[0:4] = b"abcd"
+                assert region[0:4] == b"abcd"
+                if sys.platform == "linux":
+                    addr = ctypes.addressof(ctypes.c_char.from_buffer(region))
+                    assert (
+                        host_allocation.smaps_shmem_hugepages_bytes(addr, nbytes)
+                        is not None
+                    )
+    finally:
+        if os.path.exists(shm_path):
+            os.unlink(shm_path)
+
+    # Verify EINVAL on MADV_POPULATE_WRITE falls back to posix_fallocate, while
+    # ENOSPC is re-raised directly.
+    fallocate_calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(
+        host_allocation.os,
+        "posix_fallocate",
+        lambda fd, off, length: fallocate_calls.append((fd, off, length)),
+    )
+    monkeypatch.setattr(host_allocation, "advise_hugepages_vma", lambda _r, _n: True)
+
+    class _FakeRegion:
+        def __init__(self, err: int):
+            self.err = err
+
+        def madvise(self, _opt: int) -> None:
+            raise OSError(self.err, os.strerror(self.err))
+
+    host_allocation.advise_and_populate_shmem(_FakeRegion(errno.EINVAL), 7, nbytes)
+    assert fallocate_calls == [(7, 0, nbytes)]
+
+    with pytest.raises(OSError) as exc_info:
+        host_allocation.advise_and_populate_shmem(_FakeRegion(errno.ENOSPC), 7, nbytes)
+    assert exc_info.value.errno == errno.ENOSPC

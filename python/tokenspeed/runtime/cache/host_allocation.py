@@ -22,6 +22,7 @@
 
 import ctypes
 import ctypes.util
+import errno
 import logging
 import math
 import mmap
@@ -38,6 +39,8 @@ _MPOL_PREFERRED = 1
 _MPOL_BIND = 2
 _MPOL_INTERLEAVE = 3
 _MPOL_LOCAL = 4
+# Linux madvise(2) MADV_POPULATE_WRITE (since Linux 5.14).
+_MADV_POPULATE_WRITE = 23
 # Node mask width passed to the memory-policy calls; covers any host's node ids.
 _NODE_MASK_BITS = 1024
 _THP_COVERAGE_WARN_RATIO = 0.90
@@ -162,8 +165,8 @@ def hugepage_size_bytes() -> int | None:
     return None
 
 
-def smaps_anon_hugepages_bytes(address: int, nbytes: int) -> int | None:
-    """Return ``AnonHugePages`` in bytes for VMAs overlapping ``[address, address + nbytes)``."""
+def _smaps_field_bytes(address: int, nbytes: int, field_prefix: str) -> int | None:
+    """Return ``field_prefix`` sum in bytes for VMAs overlapping ``[address, address + nbytes)``."""
     if sys.platform != "linux" or nbytes <= 0:
         return None
     target_end = address + nbytes
@@ -181,13 +184,67 @@ def smaps_anon_hugepages_bytes(address: int, nbytes: int) -> int | None:
                     in_range = lo < target_end and hi > address
                     if in_range:
                         matched_any = True
-                elif in_range and line.startswith("AnonHugePages:"):
+                elif in_range and line.startswith(field_prefix):
                     parts = line.split()
                     if len(parts) >= 2:
                         total_kib += int(parts[1])
     except (OSError, ValueError):
         return None
     return total_kib * 1024 if matched_any else None
+
+
+def smaps_anon_hugepages_bytes(address: int, nbytes: int) -> int | None:
+    """Return ``AnonHugePages`` in bytes for VMAs overlapping ``[address, address + nbytes)``."""
+    return _smaps_field_bytes(address, nbytes, "AnonHugePages:")
+
+
+def smaps_shmem_hugepages_bytes(address: int, nbytes: int) -> int | None:
+    """Return ``ShmemPmdMapped`` in bytes for VMAs overlapping ``[address, address + nbytes)``."""
+    return _smaps_field_bytes(address, nbytes, "ShmemPmdMapped:")
+
+
+def advise_hugepages_vma(region: mmap.mmap, nbytes: int) -> bool:
+    """Best-effort ``MADV_HUGEPAGE`` on a whole mapping when large enough for THP."""
+    if (
+        sys.platform != "linux"
+        or nbytes <= 0
+        or not hasattr(region, "madvise")
+        or not hasattr(mmap, "MADV_HUGEPAGE")
+    ):
+        return False
+    hp_size = hugepage_size_bytes()
+    if hp_size is None or hp_size <= mmap.PAGESIZE or nbytes < hp_size:
+        return False
+    try:
+        region.madvise(mmap.MADV_HUGEPAGE)
+        return True
+    except OSError as exc:
+        logger.debug(f"madvise(MADV_HUGEPAGE) skipped: {exc}")
+        return False
+
+
+def advise_and_populate_shmem(region: mmap.mmap, fd: int, nbytes: int) -> None:
+    """Request THP and fault shared-memory pages through the live VMA.
+
+    On Linux, ``posix_fallocate`` allocates tmpfs pages without a VMA, so it
+    cannot see ``VM_HUGEPAGE`` when ``shmem_enabled=advise``. Faulting via
+    ``MADV_POPULATE_WRITE`` while ``region`` carries ``MADV_HUGEPAGE`` lets the
+    kernel allocate huge pages directly while preserving pre-allocation
+    out-of-space checks (falling back to ``posix_fallocate`` on older kernels).
+    """
+    advised = advise_hugepages_vma(region, nbytes)
+    if advised and hasattr(region, "madvise"):
+        try:
+            region.madvise(_MADV_POPULATE_WRITE)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EPERM):
+                raise
+            logger.debug(
+                f"madvise(MADV_POPULATE_WRITE) unavailable ({exc}); "
+                "falling back to posix_fallocate"
+            )
+    os.posix_fallocate(fd, 0, nbytes)
 
 
 def prefer_numa_nodes(
