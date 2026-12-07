@@ -26,11 +26,6 @@ Before you begin, make sure you have:
   TokenSpeed environment that provides the `ts serve` command.
 - `curl` for the readiness checks.
 
-<a id="pull-the-docker-image"></a>
-<a id="nvidia"></a>
-<a id="nvidia-1"></a>
-<a id="amd"></a>
-<a id="amd-1"></a>
 ## Launch the server
 
 Select your hardware. To run in the published container instead of an

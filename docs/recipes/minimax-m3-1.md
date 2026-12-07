@@ -22,7 +22,6 @@ For checkpoints that declare `quant_method: mxfp8` with
 Projections use MXFP8, and routed experts use NVFP4. This quantization requires
 Blackwell.
 
-<a id="start-the-server"></a>
 ## Launch the server
 
 Select your hardware. The builder prints the commands to download the

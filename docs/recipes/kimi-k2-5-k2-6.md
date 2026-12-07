@@ -17,7 +17,6 @@ a compatible DFlash draft to Kimi K2.6.
 Validate exact model IDs, checkpoint formats, and backend choices against the
 build you deploy.
 
-<a id="start-the-target-model"></a>
 ## Launch the server
 
 Select the model and your hardware. The builder prints the launch command and the request that verifies the
@@ -30,7 +29,6 @@ expert parallelism, and the `kimi_k25` reasoning and `kimik2` tool-call
 parsers. They serve the model as `kimi-k2.5` or `kimi-k2.6` on all interfaces
 at TCP port `8000`.
 
-<a id="optional-add-a-dflash-draft-to-kimi-k2-6"></a>
 ## Optional: Add a DFlash draft to Kimi K2.6
 
 To enable a compatible DFlash draft model, select Kimi K2.6 and turn on

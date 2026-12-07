@@ -16,8 +16,6 @@ also supports Gluon Petit MegaMoE.
   GPUs for the 120B tensor-parallel example, or one node with eight gfx950 GPUs
   for the Gluon Petit MegaMoE example.
 
-<a id="start-gpt-oss-20b"></a>
-<a id="start-gpt-oss-120b"></a>
 ## Launch the server
 
 Select the model and your hardware. The builder prints the launch command and the request that verifies the

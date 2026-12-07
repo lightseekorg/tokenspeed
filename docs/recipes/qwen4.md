@@ -19,7 +19,6 @@ on AMD.
 
 TokenSpeed enables Host KVStore by default.
 
-<a id="serve-on-nvidia"></a>
 ## Launch the server
 
 Select your hardware and a configuration. The builder prints the launch

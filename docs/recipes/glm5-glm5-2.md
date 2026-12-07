@@ -16,7 +16,6 @@ Before you start the server, prepare the following:
 - Eight NVIDIA GPUs of one supported platform.
 - The `curl` command to verify the running server.
 
-<a id="start-and-verify-the-server"></a>
 ## Launch the server
 
 Select your hardware. The builder prints the launch command and the request

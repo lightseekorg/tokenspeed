@@ -16,8 +16,6 @@ draft checkpoint.
   [AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/GLM-5.3-Quark-MXFP4-AttnFP8)
   on AMD.
 
-<a id="serve-on-nvidia"></a>
-<a id="serve-on-amd"></a>
 ## Launch the server
 
 Select your hardware. The builder prints the launch command and the request

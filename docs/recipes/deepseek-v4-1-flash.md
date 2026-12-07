@@ -16,7 +16,6 @@ decoding, and Engram table configuration for your deployment.
   checkpoint. The 1P1D CI tasks set `MODEL` explicitly so both serving roles
   and the evaluation client select the same checkpoint.
 
-<a id="start-the-server"></a>
 ## Launch the server
 
 Select your hardware, a checkpoint, and the features you need. The builder

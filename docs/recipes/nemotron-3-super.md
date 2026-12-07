@@ -16,7 +16,6 @@ Before you start, complete the following setup:
   available to the server.
 - Provide one NVIDIA GPU of a supported platform.
 
-<a id="start-the-server"></a>
 ## Launch the server
 
 Select your hardware, and turn on **MTP speculative decoding** if you want it.

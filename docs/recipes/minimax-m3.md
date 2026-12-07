@@ -21,8 +21,6 @@ backend with `--attention-backend` and run with `--disable-kvstore`.
   `--trust-remote-code`.
 - Make TCP port `8000` available and install `curl` for the verification steps.
 
-<a id="serve-with-an-eagle3-draft"></a>
-<a id="serve-with-a-dspark-draft"></a>
 ## Launch the server
 
 Select your hardware and a draft model. The builder prints the launch command
