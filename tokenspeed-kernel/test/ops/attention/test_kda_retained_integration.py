@@ -21,12 +21,18 @@
 """Retained serving contract: batched prepare, public verify, gathered endpoints,
 batched commit."""
 
+from dataclasses import replace
+
 import pytest
 import torch
-from kda_retained_reference import prepare_history
+from kda_retained_reference import (
+    make_qkv_ring,
+    prepare_history,
+    retained_slot_state,
+    snapshot,
+)
 from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
 from tokenspeed_kernel.ops.attention import kda
-from tokenspeed_kernel.ops.metadata import REQUEST_ENDED, REQUEST_ENDED_INCOMPLETE
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -44,7 +50,7 @@ def _history(heads=2, capacity=8, dim=128, values=128):
     decay = (torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7)[
         ..., ::2
     ]
-    # One strided accepted count per request slot.
+    # One strided accepted count per request slot, beside its ring state.
     length = torch.zeros(3, 7, device="cuda", dtype=torch.int32)[:, 2:3]
     live = torch.tensor([3, 4, 5, 0], device="cuda", dtype=torch.int32)
     slots = torch.tensor([2, -1, 0, -1, 1, -1, -1, -1], device="cuda")[::2]
@@ -90,6 +96,20 @@ def _reference_tokens(running, taps, raw, weights, gate, beta, begin, end):
     return outputs, corrections, keys, decays, states[-1]
 
 
+def _ring(slots, window, channels, *, dtype=torch.bfloat16):
+    """Create a padded [slots, window + 3, channels] ring and a tap-slice helper."""
+    rows = window + 3
+    ring = torch.randn(slots + 1, rows, channels + 5, device="cuda").to(dtype)[
+        1:, :, :channels
+    ]
+
+    def taps(slot, state):
+        head = state - 1
+        return ring[slot, [(head - 3 + i) % rows for i in range(3)]].T
+
+    return ring, taps
+
+
 @pytest.mark.parametrize("layout", ["v_major", "k_major"])
 def test_materialize_shared_source_and_reset_private_lengths(layout):
     history = _history()
@@ -97,7 +117,7 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
     # pending records.
     history.length[1] = 1
     reads = torch.tensor([1, 1, 2, 0], device="cuda", dtype=torch.int32)
-    base = torch.randn(8, 2, 128, 128, device="cuda")
+    base = torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32)
     gathered = base[reads.long()].clone()
     gathered[-1].zero_()
     expected = gathered.clone()
@@ -105,64 +125,269 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
     if layout == "k_major":
         gathered = gathered.transpose(-1, -2).contiguous()
         expected = expected.transpose(-1, -2)
+    # Rows own slots 2, 0, 1 and -1 and live pages 3, 4, 5 and 0. Slot 2's
+    # ring wraps (its next input goes to row 1), slot 0's is not seeded and
+    # slot 1's holds the window before row 5: the gather copied each source
+    # page's taps into its live page, and a seeded ring's window replaces
+    # them; the unseeded slot's and the padding row's pages keep theirs.
+    ring, taps = _ring(3, 4, 768)
+    conv = torch.randn(8, 768, 3, device="cuda").to(torch.bfloat16)
+    expected_conv = conv.clone()
+    expected_conv[3] = taps(2, 2)
+    expected_conv[5] = taps(1, 6)
+    retained_slot_state(history)[:, 1] = torch.tensor([0, 6, 2], device="cuda")
     before = [
         x.clone()
-        for x in (base, history.correction, history.key, history.decay, history.length)
+        for x in (
+            base,
+            history.correction,
+            history.key,
+            history.decay,
+            retained_slot_state(history),
+            ring,
+        )
     ]
     kda.kda_materialize_retained_state(
-        gathered, history=history, source_indices=reads, recurrent_layout=layout
+        gathered,
+        history=history,
+        source_indices=reads,
+        recurrent_layout=layout,
+        conv_pool=conv,
+        qkv_ring=ring,
+        retained_slot_state=retained_slot_state(history),
     )
     torch.testing.assert_close(gathered, expected, atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
     for value, original in zip(
-        (base, history.correction, history.key, history.decay, history.length), before
+        (
+            base,
+            history.correction,
+            history.key,
+            history.decay,
+            retained_slot_state(history),
+            ring,
+        ),
+        before,
     ):
         torch.testing.assert_close(value, original, atol=0, rtol=0)
-    history.length[:, 0] = torch.tensor([5, 6, 7], device="cuda")
-    # Rows own slots 2, 0, 1 and -1. A nonpositive page keeps slot 0's count,
-    # and a page past the pool keeps slot 1's, as materialization skips both
-    # rows; the invalid slot is ignored.
+    state = retained_slot_state(history)
+    state.copy_(torch.tensor([[5, 2], [6, 3], [7, 4]], device="cuda"))
+    # Rows own slots 2, 0, 1 and -1. A nonpositive page keeps slot 0's count
+    # and ring state, and a page past the pool keeps slot 1's, as
+    # materialization skips both rows; the invalid slot is ignored.
     pages = torch.tensor([3, 0, 5, 4], device="cuda", dtype=torch.int32)
     kda.kda_reset_retained_length(
-        history.length,
+        state,
         write_indices=pages,
         record_slots=history.record_slots,
         page_count=5,
     )
-    assert history.length[:, 0].tolist() == [5, 6, 0]
+    assert state.tolist() == [[5, 2], [6, 3], [0, 0]]
     kda.kda_reset_retained_length(
-        history.length,
+        state,
         write_indices=pages,
         record_slots=history.record_slots,
         page_count=6,
     )
-    assert history.length[:, 0].tolist() == [5, 0, 0]
+    assert state.tolist() == [[5, 2], [0, 0], [0, 0]]
 
 
-@pytest.mark.parametrize("layout", ["v_major", "k_major"])
-def test_materialize_private_pages_uses_request_slots_and_keeps_counts(layout):
-    history = _history(dim=19, values=37)
+def _resolve_fold():
+    kernel = kda.resolve_kda_batched_retained_materialize(
+        torch.bfloat16, num_heads=2, head_dim=128, recurrent_layout="v_major"
+    )
+    assert kernel is not None
+    return kernel
+
+
+def _fold_descriptor_row(pages, state_ptr, state_strides, *, qkv_ring=None, conv=None):
+    """One layer's descriptor row; ring and conv columns stay zero when omitted."""
+    row = [0] * kda.KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS
+    if qkv_ring is not None and conv is not None:
+        row[0] = qkv_ring.data_ptr()
+        row[1] = conv.data_ptr()
+        row[3] = qkv_ring.stride(1)
+        row[4:7] = conv.stride()
+        row[12] = qkv_ring.stride(0)
+    row[2] = pages
+    row[7:12] = state_ptr, *state_strides
+    return row
+
+
+def _fold_descriptors(states, *, qkv_rings=None, convs=None):
+    """The descriptor table of a batched fold over v-major states, one per layer."""
+    qkv_rings = [None] * len(states) if qkv_rings is None else qkv_rings
+    convs = [None] * len(states) if convs is None else convs
+    rows = [
+        _fold_descriptor_row(x.shape[0], x.data_ptr(), x.stride(), qkv_ring=r, conv=c)
+        for x, r, c in zip(states, qkv_rings, convs, strict=True)
+    ]
+    return torch.tensor(rows, dtype=torch.uint64, device="cuda")
+
+
+def _fold_records(slots, layers, *, scale, decay=None):
+    """FP32 (correction, key, decay) records [slots, layers, 2, 16, 128].
+
+    Decays lie in [0.5, 0.9), or all equal ``decay`` when it is given.
+    """
+    shape = (slots, layers, 2, 16, 128)
+    correction, key = (
+        torch.randn(shape, device="cuda", dtype=torch.float32) * scale for _ in range(2)
+    )
+    if decay is None:
+        decays = torch.rand(shape, device="cuda", dtype=torch.float32) * 0.4 + 0.5
+    else:
+        decays = torch.full(shape, decay, device="cuda", dtype=torch.float32)
+    return correction, key, decays
+
+
+def _launch_fold(
+    descriptors,
+    groups,
+    group_starts,
+    pages,
+    record_slots,
+    records,
+    state_rows,
+    *,
+    draft_token_num=4,
+    conv_state_dtype=torch.bfloat16,
+    state_dtype=torch.float32,
+):
+    """Run one batched fold over INT32 CSR routing lists."""
+    slots, _, heads, capacity, dim = records[0].shape
+
+    def vector(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    _resolve_fold()(
+        descriptors=descriptors,
+        group_indices=vector(groups),
+        group_starts=vector(group_starts),
+        pages=vector(pages),
+        record_slots=vector(record_slots),
+        max_group_rows=max(b - a for a, b in zip(group_starts, group_starts[1:])),
+        record_slot_count=slots,
+        retained_correction=records[0],
+        retained_key=records[1],
+        retained_decay=records[2],
+        retained_slot_state=state_rows,
+        draft_token_num=draft_token_num,
+        history_capacity=capacity,
+        num_heads=heads,
+        head_dim=dim,
+        conv_state_dtype=conv_state_dtype,
+        recurrent_state_dtype=state_dtype,
+    )
+
+
+def _fold_page_args(
+    state, history, pages, *, qkv_ring=None, conv=None, draft_token_num=1
+):
+    """One-layer batched fold of history's slots into pages of a v-major state."""
+    _, heads, capacity, dim = history.key.shape
+    return dict(
+        descriptors=_fold_descriptors(
+            [state],
+            qkv_rings=None if qkv_ring is None else [qkv_ring],
+            convs=None if conv is None else [conv],
+        ),
+        group_indices=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        group_starts=torch.tensor([0, pages.numel()], dtype=torch.int32, device="cuda"),
+        pages=pages,
+        record_slots=history.record_slots,
+        max_group_rows=pages.numel(),
+        record_slot_count=history.length.shape[0],
+        retained_correction=history.correction.unsqueeze(1),
+        retained_key=history.key.unsqueeze(1),
+        retained_decay=history.decay.unsqueeze(1),
+        retained_slot_state=retained_slot_state(history),
+        draft_token_num=draft_token_num,
+        history_capacity=capacity,
+        num_heads=heads,
+        head_dim=dim,
+        conv_state_dtype=torch.bfloat16 if conv is None else conv.dtype,
+        recurrent_state_dtype=state.dtype,
+    )
+
+
+def test_materialize_private_pages_uses_request_slots_and_keeps_counts():
+    history = _history()
     pages = torch.tensor([3, 4, 5, 6], device="cuda", dtype=torch.int32)
+    history = kda.KdaRetainedHistory(
+        history.correction,
+        history.key,
+        history.decay,
+        history.length,
+        pages,
+        history.record_slots,
+    )
     # Rows own slots 2, 0, 1 and -1; the invalid slot's row is skipped.
     history.length[:, 0] = torch.tensor([1, 0, 3], device="cuda")
-    state = torch.randn(8, 2, 37, 19, device="cuda")
+    state = torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32)
     expected = state.clone()
     expected[3] = _endpoint(state[3], history, 2, 3)
     expected[4] = _endpoint(state[4], history, 0, 1)
-    if layout == "k_major":
-        state = state.transpose(-1, -2).contiguous()
-        expected = expected.transpose(-1, -2)
-    kda.kda_materialize_retained_pages(
-        state, history=history, source_indices=pages, recurrent_layout=layout
+    # Slot 1 (page 5) holds no record but a seeded ring: its window still
+    # goes into its page. Slot 0's ring is not seeded, so page 4 keeps its
+    # taps while its record folds; slot 2's head is row 3.
+    ring, taps = _ring(3, 1, 768, dtype=torch.float16)
+    conv = torch.randn(8, 768, 3, device="cuda").to(torch.float16)
+    expected_conv = conv.clone()
+    expected_conv[3] = taps(2, 4)
+    expected_conv[5] = taps(1, 2)
+    retained_slot_state(history)[:, 1] = torch.tensor([0, 2, 4], device="cuda")
+    _resolve_fold()(
+        **_fold_page_args(
+            state, history, pages, qkv_ring=ring, conv=conv, draft_token_num=1
+        )
     )
     torch.testing.assert_close(state, expected, atol=2e-6, rtol=2e-6)
-    # Every layer folds from the counts its request shares, so a fold keeps
-    # them; one reset after the last layer clears them.
-    assert history.length[:, 0].tolist() == [1, 0, 3]
+    torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
+    # Every layer folds from the counts and ring states its request shares,
+    # so a fold keeps them; one reset after the last layer clears both.
+    assert retained_slot_state(history).tolist() == [[1, 0], [0, 2], [3, 4]]
     kda.kda_reset_retained_length(
-        history.length,
+        retained_slot_state(history),
         write_indices=pages,
         record_slots=history.record_slots,
         page_count=state.shape[0],
+    )
+    assert retained_slot_state(history).tolist() == [[0, 0], [0, 0], [0, 0]]
+
+
+@pytest.mark.parametrize("layout", ["v_major", "k_major"])
+def test_materialize_rectangular_rows_use_request_slots_and_keep_counts(layout):
+    history = _history(dim=19, values=37)
+    sources = torch.tensor([3, 4, 5, 6], device="cuda", dtype=torch.int32)
+    # Rows own slots 2, 0, 1 and -1; the invalid slot's row is skipped.
+    history.length[:, 0] = torch.tensor([1, 0, 3], device="cuda")
+    gathered = torch.randn(4, 2, 37, 19, device="cuda", dtype=torch.float32)
+    expected = gathered.clone()
+    expected[0] = _endpoint(gathered[0], history, 2, 3)
+    expected[1] = _endpoint(gathered[1], history, 0, 1)
+    if layout == "k_major":
+        gathered = gathered.transpose(-1, -2).contiguous()
+        expected = expected.transpose(-1, -2)
+    channels = 2 * (19 + 19 + 37)
+    conv_pool = torch.zeros(8, channels, 3, device="cuda", dtype=torch.bfloat16)
+    qkv_ring = torch.zeros(3, 4, channels, device="cuda", dtype=torch.bfloat16)
+    kda.kda_materialize_retained_state(
+        gathered,
+        history=history,
+        source_indices=sources,
+        recurrent_layout=layout,
+        conv_pool=conv_pool,
+        qkv_ring=qkv_ring,
+        retained_slot_state=retained_slot_state(history),
+    )
+    torch.testing.assert_close(gathered, expected, atol=2e-6, rtol=2e-6)
+    assert history.length[:, 0].tolist() == [1, 0, 3]
+    kda.kda_reset_retained_length(
+        retained_slot_state(history),
+        write_indices=sources,
+        record_slots=history.record_slots,
+        page_count=8,
     )
     assert history.length[:, 0].tolist() == [0, 0, 0]
 
@@ -179,14 +404,15 @@ def _fold(base, records, slot, layer, count):
     return state
 
 
-def _commit_case(window, *, stale=False, stopped_slots=(), state_dtype=torch.float32):
-    """Three layers in two State groups commit four rows; row 3 is padding.
-
-    Every layer of a request shares its count: the rows' slots hold 2, the
-    records their verify read, and slot 2, which has no row, holds 7. The
-    commit writes each row's count once, from that and its acceptance. With
-    ``stale``, layer 1 rejects row 1's commit and leaves its window alone.
-    """
+def _commit_case(
+    window,
+    *,
+    stopped_slots=(),
+    state_dtype=torch.float32,
+    request_slots=(1, 3, 0, -1),
+    request_slot_dtype=torch.int32,
+):
+    """Build a 3-layer, 2-group retained commit test case with 3 active rows and 1 padding row."""
     heads, dim, channels, layers, capacity = 2, 128, 768, 3, 8
     reads = torch.tensor(
         [[1, 1, 2, 0], [5, 1, 2, -1]], device="cuda", dtype=torch.int32
@@ -207,49 +433,44 @@ def _commit_case(window, *, stale=False, stopped_slots=(), state_dtype=torch.flo
         dtype=torch.int32,
     )
     accepted = torch.tensor(
-        [0, max(1, window - 1), window, 0], device="cuda", dtype=torch.int32
+        [1, max(1, window - 1), window, 1], device="cuda", dtype=torch.int32
     )
-    metadata = torch.tensor(
-        [[2, 9, 5], [0, 8, 11], [1, 7, 2], [-1, -1, -1]],
-        device="cuda",
-        dtype=torch.int64,
-    )
-    # Accepted counts live in request slots, independent of the stamp slots.
     record_slots = torch.tensor([1, 3, 0, -1], device="cuda", dtype=torch.int64)
-    stamps = torch.full((layers, 3, 7, 2), -1, device="cuda", dtype=torch.int64)
-    for row, (slot, generation, start) in enumerate(metadata[:3].tolist()):
-        for token in range(window):
-            stamps[:, slot, (start + token) % 7] = torch.tensor(
-                [start + token, generation], device="cuda"
-            )
-    if stale:
-        stamps[1, 0, 11 % 7, 1] = -1
     # FP32 records per request slot and layer; no axis is contiguous.
     shape = (4, layers + 1, heads, capacity, dim * 2)
     records = tuple(
         field[:, :layers, ..., ::2]
         for field in (
-            torch.randn(shape, device="cuda") * 0.03,
-            torch.randn(shape, device="cuda") * 0.03,
-            torch.rand(shape, device="cuda") * 0.2 + 0.7,
+            torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+            torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+            torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
         )
     )
-    # One more flag than request slots; slot 2 ends without a row here.
+    # One more flag than record slots; slot 2 ends without a row here.
     request_stopped = torch.zeros(5, device="cuda", dtype=torch.bool)
     request_stopped[list(stopped_slots)] = True
-    # Each row's report as the stop conditions leave it.
-    request_ends = torch.tensor(
-        [REQUEST_ENDED if slot in stopped_slots else 0 for slot in (1, 3, 0, -1)],
-        device="cuda",
-        dtype=torch.int32,
+    # A row's request ended when its request slot's flag is set.
+    ended = [0 <= slot < 5 and slot in stopped_slots for slot in request_slots]
+    # Strided counts and ring states the layers share; slot 2 has no row.
+    replay = torch.full((4, 5), 2, device="cuda", dtype=torch.int32)[:, 1:3]
+    replay[:, 1] = 5
+    replay[2] = torch.tensor([7, 6])
+    qkv_ring_rows = window + 3
+    # Each row's verify started its window at this ring row; row 3 is padding.
+    qkv_ring_heads = [(window + 3 * row) % qkv_ring_rows for row in range(4)]
+    snapshot_rows = torch.tensor(
+        [[2, head] for head in qkv_ring_heads], device="cuda", dtype=torch.int32
     )
-    # Strided counts the layers share.
-    length = torch.full((4, 5), 2, device="cuda", dtype=torch.int32)[:, 1:2]
-    length[2] = 7
-    expected_length = length.clone()
+    expected_replay = replay.clone()
     for row in range(3):
-        slot = int(record_slots[row])
-        expected_length[slot] = 0 if slot in stopped_slots else 2 + int(accepted[row])
+        slot, take = int(record_slots[row]), int(accepted[row])
+        expected_replay[slot] = (
+            torch.tensor([0, 0])
+            if ended[row]
+            else torch.tensor(
+                [2 + take, (qkv_ring_heads[row] + take) % qkv_ring_rows + 1]
+            )
+        )
     originals, convs, states, descriptors = [], [], [], []
     expected_convs, expected_states = [], []
     for layer in range(layers):
@@ -260,39 +481,61 @@ def _commit_case(window, *, stale=False, stopped_slots=(), state_dtype=torch.flo
         conv = torch.randn(
             pages, channels + layer * 3, 8, device="cuda", dtype=torch.float32
         )[:, :channels, 1:7:2]
-        state = (torch.randn(pages, heads + 1, dim, dim, device="cuda") * 0.05).to(
-            state_dtype
-        )[:, :heads]
-        expected_conv = conv.clone()
-        expected_state = state.to(torch.float32, copy=True)
+        # The verify read each row's taps from its slot's ring rows
+        # (head - 3 + i) mod (window + 3) and wrote its raw candidates to
+        # rows (head + t) mod (window + 3), in the convolution state's dtype;
+        # the ring rows and slots are padded.
+        ring = torch.full(
+            (5, qkv_ring_rows + 1, channels + 2 + layer),
+            float("nan"),
+            device="cuda",
+            dtype=torch.float32,
+        )[1:, :qkv_ring_rows, :channels]
         group = int(groups[layer])
         for row in range(3):
-            if stale and layer == 1 and row == 1:
+            slot, start = int(record_slots[row]), int(starts[row])
+            source = int(reads[group, row])
+            for tap in range(3):
+                ring[slot, (qkv_ring_heads[row] - 3 + tap) % qkv_ring_rows] = conv[
+                    source, :, tap
+                ]
+            for token in range(int(starts[row + 1]) - start):
+                ring[slot, (qkv_ring_heads[row] + token) % qkv_ring_rows] = qkv[
+                    start + token
+                ]
+        state = (
+            torch.randn(pages, heads + 1, dim, dim, device="cuda", dtype=torch.float32)
+            * 0.05
+        ).to(state_dtype)[:, :heads]
+        expected_conv = conv.clone()
+        expected_state = state.to(torch.float32, copy=True)
+        for row in range(3):
+            if not ended[row]:
                 continue
+            slot = int(record_slots[row])
             source, target = int(reads[group, row]), int(writes[group, row])
             take, start = int(accepted[row]), int(starts[row])
             expected_conv[target] = torch.cat(
                 (conv[source], qkv[start : start + take].float().T), dim=-1
             )[:, -3:]
-            slot = int(record_slots[row])
-            if slot in stopped_slots:
-                expected_state[target] = _fold(
-                    state[target], records, slot, layer, 2 + take
-                )
+            expected_state[target] = _fold(
+                state[target], records, slot, layer, 2 + take
+            )
         descriptors.append(
             [
-                qkv.data_ptr(),
+                ring.data_ptr(),
                 conv.data_ptr(),
                 pages,
-                qkv.stride(0),
+                ring.stride(1),
                 conv.stride(0),
                 conv.stride(1),
                 conv.stride(2),
                 state.data_ptr(),
                 *state.stride(),
+                ring.stride(0),
             ]
         )
-        originals.append(qkv)
+        originals.append(ring)
         convs.append(conv)
         states.append(state)
         expected_convs.append(expected_conv)
@@ -306,25 +549,26 @@ def _commit_case(window, *, stale=False, stopped_slots=(), state_dtype=torch.flo
         query_start_loc=starts,
         record_slots=record_slots,
         record_slot_count=4,
-        record_metadata=metadata,
-        record_stamps=stamps,
         retained_correction=records[0],
         retained_key=records[1],
         retained_decay=records[2],
-        replay_length=length,
+        retained_slot_state=replay,
+        prepared_round_state=snapshot_rows,
+        # Serving passes the rows' request-pool rows, a contiguous INT32 vector.
+        request_slots=torch.tensor(
+            request_slots, device="cuda", dtype=request_slot_dtype
+        ),
         request_stopped=request_stopped,
-        request_ends=request_ends,
         draft_token_num=window,
         history_capacity=capacity,
         num_heads=heads,
         head_dim=dim,
         conv_width=4,
-        activation_dtype=torch.bfloat16,
         conv_state_dtype=torch.float32,
         recurrent_state_dtype=state_dtype,
     )
-    expected = (expected_convs, expected_length, expected_states)
-    return kwargs, originals, (convs, length, states), expected
+    expected = (expected_convs, expected_replay, expected_states)
+    return kwargs, originals, (convs, replay, states), expected
 
 
 def _resolve_commit():
@@ -336,46 +580,59 @@ def _resolve_commit():
 
 
 @pytest.mark.parametrize("window", [1, 4])
-@pytest.mark.parametrize("stale", [False, True])
-def test_batched_retained_commit_packed_groups_and_stamps(window, stale):
-    args, keepalive, actual, expected = _commit_case(window, stale=stale)
+@pytest.mark.parametrize("padded", [False, True])
+def test_batched_retained_commit_packed_groups_and_padding(window, padded):
+    args, keepalive, actual, expected = _commit_case(window)
+    if not padded:
+        # Trim the trailing padding row when testing an unpadded batch.
+        args["read_indices"] = args["read_indices"][:, :3].contiguous()
+        args["write_indices"] = args["write_indices"][:, :3].contiguous()
+        args["accepted_length"] = args["accepted_length"][:3].contiguous()
+        args["query_start_loc"] = args["query_start_loc"][:4].contiguous()
+        args["record_slots"] = args["record_slots"][:3].contiguous()
+        args["request_slots"] = args["request_slots"][:3].contiguous()
+        args["prepared_round_state"] = args["prepared_round_state"][:3].contiguous()
     states_before = [state.clone() for state in actual[2]]
+    convs_before = [conv.clone() for conv in actual[0]]
     _resolve_commit()(**args)
-    # No request ended, so a stale layer reports nothing.
-    assert args["request_ends"].tolist() == [0, 0, 0, 0]
-    for value, expected_value in zip(actual[0], expected[0]):
+    # No request ended, so the rings keep every request's window and no layer
+    # writes a page.
+    for value, expected_value, before in zip(actual[0], expected[0], convs_before):
         torch.testing.assert_close(value, expected_value, atol=0, rtol=0)
-    # One count per request: the records its verify read plus its acceptance.
-    # Slot 2 has no row and keeps its count.
+        torch.testing.assert_close(value, before, atol=0, rtol=0)
+    # One count per request: the records its verify read plus its acceptance,
+    # and the ring state past its accepted candidates. Slot 2 has no row and
+    # keeps both.
     torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)
-    assert actual[1][:, 0].tolist() == [2 + window, 2, 7, 2 + max(1, window - 1)]
+    assert actual[1][:, 0].tolist() == [2 + window, 3, 7, 2 + max(1, window - 1)]
     # Without an ended request the commit writes no dense state.
     for state, before in zip(actual[2], states_before):
         torch.testing.assert_close(state, before, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("window", [1, 4])
-@pytest.mark.parametrize("stale", [False, True])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_batched_retained_commit_folds_ended_requests(window, stale, state_dtype):
+def test_batched_retained_commit_folds_ended_requests(window, state_dtype):
     """A request that ended in this forward leaves a dense live page.
 
     Slots 3 and 0 (rows 1 and 2) ended, so their records through this
     round's acceptance fold into their live pages and their count clears.
-    Slot 2 ended earlier and has no row. A stale layer folds nothing.
+    Slot 2 ended earlier and has no row.
     """
+    from torch.autograd import DeviceType
+    from torch.profiler import ProfilerActivity, profile
+
     args, keepalive, actual, expected = _commit_case(
-        window, stale=stale, stopped_slots=(3, 0, 2), state_dtype=state_dtype
+        window, stopped_slots=(3, 0, 2), state_dtype=state_dtype
     )
-    _resolve_commit()(**args)
-    # Row 1's request ended, but its stale layer kept its records outside the
-    # live page: its report says the state is incomplete.
-    assert args["request_ends"].tolist() == [
-        0,
-        REQUEST_ENDED_INCOMPLETE if stale else REQUEST_ENDED,
-        REQUEST_ENDED,
-        0,
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as trace:
+        _resolve_commit()(**args)
+        torch.cuda.synchronize()
+    launched = [
+        event.name for event in trace.events() if event.device_type == DeviceType.CUDA
     ]
+    assert len(launched) == 1 and "retained_batched_commit" in launched[0]
     convs, length, states = actual
     expected_convs, expected_length, expected_states = expected
     for conv, expected_conv in zip(convs, expected_convs):
@@ -390,21 +647,87 @@ def test_batched_retained_commit_folds_ended_requests(window, stale, state_dtype
         torch.testing.assert_close(state, expected_state, **tolerance)
 
 
+@pytest.mark.parametrize("window", [1, 4])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_batched_retained_commit_reads_stop_flags_by_request_slot(window, dtype):
+    """Stop flags follow request slots; records and counts follow record slots.
+
+    Rows 0-2 hold record slots 1, 3 and 0 and request slots 4, 1 and one
+    outside the five flags; request slots 0, 1 and 3 ended. Row 1's request
+    ended: its record slot 3's records fold into its live page and that count
+    clears. Row 0's request did not end, though its record slot 1 is row 1's
+    ended request slot, and row 2's out-of-range request slot reads as not
+    ended, though its record slot 0 is an ended request slot: both advance
+    their counts and fold nothing. Padding row 3's request slot 3 ended, but
+    no layer carries the row. The request slots are a strided view.
+    """
+    far = 2**32 if dtype == torch.int64 else 2**31 - 1
+    tolerance = dict(atol=2e-6, rtol=2e-6)
+    for outside in (-1, 5, far):
+        args, keepalive, actual, expected = _commit_case(
+            window,
+            stopped_slots=(0, 1, 3),
+            request_slots=(4, 1, outside, 3),
+            request_slot_dtype=dtype,
+        )
+        slots = args["request_slots"]
+        args["request_slots"] = torch.stack((slots, slots), 1)[:, 0]
+        assert args["request_slots"].stride(0) == 2
+        states_before = [state.clone() for state in actual[2]]
+        _resolve_commit()(**args)
+        convs, length, states = actual
+        expected_convs, expected_length, expected_states = expected
+        for conv, expected_conv in zip(convs, expected_convs):
+            torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
+        torch.testing.assert_close(length, expected_length, atol=0, rtol=0)
+        assert length[:, 0].tolist() == [2 + window, 3, 7, 0]
+        for layer, (state, expected_state) in enumerate(zip(states, expected_states)):
+            torch.testing.assert_close(state, expected_state, **tolerance)
+            group = int(args["group_indices"][layer])
+            # Only row 1's live page changed.
+            for row in (0, 2):
+                target = int(args["write_indices"][group, row])
+                torch.testing.assert_close(
+                    state[target], states_before[layer][target], atol=0, rtol=0
+                )
+            target = int(args["write_indices"][group, 1])
+            assert not torch.equal(state[target], states_before[layer][target])
+
+
+def test_batched_retained_commit_validates_request_slots():
+    """A request slot vector of the wrong shape, dtype or device launches
+    nothing; one per row of any stride is accepted."""
+    args, keepalive, actual, _ = _commit_case(4)
+    commit = _resolve_commit()
+    length_before = actual[1].clone()
+    slots = args["request_slots"]
+    for bad, match in (
+        (slots[:3], "one record and request slot per request"),
+        (slots[None], "one record and request slot per request"),
+        (slots.float(), "must be integer tensors"),
+        (slots.bool(), "must be integer tensors"),
+        (slots.cpu(), "must share a device"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            commit(**dict(args, request_slots=bad))
+    torch.testing.assert_close(actual[1], length_before, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("count", [-1, 8 - 4 + 1, 8, 9])
 def test_a_commit_applies_no_record_of_an_overflowing_count(count):
-    """A count outside [0, capacity - window] overflowed: the round's prepare
-    folded its records into the live page, and its verify read none. The
-    commit starts that request from zero records, so an ended request folds
-    only this round's, and a decoding one counts only its acceptance."""
+    """Overflowing counts rely on prepare's fold and apply no stale records in commit."""
     for stopped in ((), (3,)):
         args, keepalive, actual, expected = _commit_case(4, stopped_slots=stopped)
-        convs, length, states = actual
-        length[3] = count
+        convs, replay, states = actual
+        replay[3, 0] = count
+        # The prepare's snapshot applies none of an overflowing count.
+        args["prepared_round_state"][1, 0] = 0
         before = [state.clone() for state in states]
         _resolve_commit()(**args)
         take = 3
-        assert int(length[3]) == (0 if stopped else take)
-        # Row 1's commit still shifts every layer's window.
+        assert int(replay[3, 0]) == (0 if stopped else take)
+        # The ring's window after the acceptance becomes row 1's live page's
+        # convolution state only when its request ended.
         for conv, expected_conv in zip(convs, expected[0]):
             torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
         if stopped:
@@ -434,12 +757,11 @@ def test_rows_no_layer_carries_keep_their_count(stopped):
     whose request ended earlier, or graph padding. No layer carries it, so
     it reports nothing new and its slot keeps its count."""
     args, keepalive, actual, _ = _commit_case(4, stopped_slots=(3,) if stopped else ())
-    length = actual[1]
+    replay = actual[1]
     args["read_indices"][:, 1] = -1
     args["write_indices"][:, 1] = -1
     _resolve_commit()(**args)
-    assert args["request_ends"].tolist()[1] == (REQUEST_ENDED if stopped else 0)
-    assert int(length[3]) == 2
+    assert replay[3].tolist() == [2, 5]
 
 
 @pytest.mark.parametrize(
@@ -450,16 +772,29 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
 ):
     torch.manual_seed(42)
     history = _history()
+    qkv_ring = make_qkv_ring(history, 4, 768, width=window)
     if far_slot:
         # Two request strides fit individually in int32. The last slot's
-        # element offset exceeds 2**31. Only the three short rows are touched.
+        # element offset exceeds 2**31, in the records and in the ring. Only
+        # the three short rows are touched.
         sources = (history.correction, history.key, history.decay)
         slots, heads, capacity, dim = history.correction.shape
         row_size = heads * capacity * dim
         stride = (1 << 30) + 3 * row_size
-        if torch.cuda.mem_get_info()[0] < 10 << 30:
-            pytest.skip("large request-slot offset needs 10 GiB free")
-        storage = torch.empty(2 * stride + 3 * row_size, device="cuda")
+        ring_size = (window + 3) * 768
+        ring_stride = (1 << 30) + 3 * ring_size
+        if torch.cuda.mem_get_info()[0] < 16 << 30:
+            pytest.skip("large request-slot offsets need 16 GiB free")
+        ring = torch.zeros(
+            2 * ring_stride + ring_size, device="cuda", dtype=torch.bfloat16
+        )
+        qkv_ring = kda.KdaQkvRing(
+            ring.as_strided((slots, window + 3, 768), (ring_stride, 768, 1)),
+            qkv_ring.heads,
+        )
+        storage = torch.empty(
+            2 * stride + 3 * row_size, device="cuda", dtype=torch.float32
+        )
         payload = [
             storage.as_strided(
                 (slots, heads, capacity, dim),
@@ -482,45 +817,20 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
         device="cuda",
         dtype=torch.int32,
     )
-    metadata = torch.tensor(
-        [[0, 3, 5], [1, 4, 7], [2, 5, 9], [-1, -1, -1]],
-        device="cuda",
-        dtype=torch.int64,
-    )
-    stamps = torch.full((3, 7, 2), -1, device="cuda", dtype=torch.int64)
     raw = torch.randn(total, 768, device="cuda", dtype=torch.bfloat16) * 0.2
-    original = torch.empty_like(raw)
     conv = torch.randn(8, 768, 3, device="cuda", dtype=torch.bfloat16) * 0.1
     weights = torch.randn(768, 4, device="cuda", dtype=torch.bfloat16) * 0.1
     gate = torch.randn(total, 256, device="cuda", dtype=torch.bfloat16)
     beta = torch.randn(total, 2, device="cuda", dtype=torch.bfloat16)
-    a = torch.zeros(2, device="cuda")
-    bias = torch.zeros(256, device="cuda")
-    state = torch.randn(8, 2, 128, 128, device="cuda") * 0.1
+    a = torch.zeros(2, device="cuda", dtype=torch.float32)
+    bias = torch.zeros(256, device="cuda", dtype=torch.float32)
+    state = torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32) * 0.1
     saved = state[1].clone()
     records = kda.KdaRetainedRecords(
         history=history,
-        original_qkv=original,
-        metadata=metadata,
-        stamps=stamps,
+        qkv_ring=qkv_ring,
         query_start_loc=starts,
     )
-    producer = {}
-    # The split producer consumes the same packed boundaries as verification.
-    if current_platform().is_nvidia:
-        producer["conv_qkv"] = kda.kda_verify_conv_update(
-            raw,
-            weights,
-            conv,
-            reads,
-            num_heads=2,
-            head_dim=128,
-            query_start_loc=starts,
-            draft_token_num=window,
-            original_qkv=None,
-            bias=None,
-            recurrent_layout="v_major",
-        )
     expected_out = torch.empty(total, 2, 128, device="cuda", dtype=torch.float32)
     expected_final = []
     expected_u, expected_key, expected_decay = (
@@ -541,16 +851,44 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
         )
         expected_final.append(running)
     # Every row moves to a private live page, so the prepare copies them all;
-    # row 2's two records stay valid on top of its copied base.
+    # row 2's two records stay valid on top of its copied base. No ring holds
+    # rows yet, so the prepare seeds each from its source page's taps.
     counts = history.length[:, 0].tolist()
     source_2 = state[2].clone()
-    prepare_history(state, history, reads, starts, draft_token_num=window)
+    prepare_history(
+        state,
+        history,
+        reads,
+        starts,
+        draft_token_num=window,
+        conv=conv,
+        qkv_ring=qkv_ring,
+    )
+    assert snapshot(history, 4)[:3].tolist() == [[0, 3], [0, 3], [2, 3]]
+    producer = {}
+    # The split producer consumes the same packed boundaries as verification.
+    if current_platform().is_nvidia:
+        producer["conv_qkv"] = kda.kda_verify_conv_update(
+            raw,
+            weights,
+            reads,
+            live_indices=history.live_state_indices,
+            qkv_ring=qkv_ring,
+            record_slots=history.record_slots,
+            page_count=state.shape[0],
+            num_heads=2,
+            head_dim=128,
+            query_start_loc=starts,
+            draft_token_num=window,
+            bias=None,
+            recurrent_layout="v_major",
+        )
+        records = replace(records, qkv_ring=None)
     out = kda.kda_fused_paged_verify(
         raw,
         weights,
-        conv,
-        torch.empty(0, device="cuda"),
-        torch.empty(0, device="cuda"),
+        torch.empty(0, device="cuda", dtype=torch.float32),
+        torch.empty(0, device="cuda", dtype=torch.float32),
         beta,
         a,
         bias,
@@ -569,7 +907,18 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
         solution=None,
     )
     assert out is not None
-    torch.testing.assert_close(original, raw, atol=0, rtol=0)
+    # Each request's ring holds its source taps before row 3 and its window's
+    # raw rows from row 3; the padding row's slot keeps its ring.
+    for row in range(3):
+        slot = int(history.record_slots[row])
+        begin, end = int(starts[row]), int(starts[row + 1])
+        torch.testing.assert_close(
+            qkv_ring.rows[slot, :3].T, conv[int(reads[row])], atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            qkv_ring.rows[slot, 3 : 3 + end - begin], raw[begin:end], atol=0, rtol=0
+        )
+    assert retained_slot_state(history)[:, 1].tolist() == [0, 0, 0]
     torch.testing.assert_close(state[1], saved, atol=0, rtol=0)
     torch.testing.assert_close(state[3], saved, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(state[4], saved, atol=2e-6, rtol=2e-6)
@@ -609,6 +958,9 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
         history=history,
         source_indices=history.live_state_indices[:3],
         recurrent_layout="v_major",
+        conv_pool=conv,
+        qkv_ring=qkv_ring.rows,
+        retained_slot_state=retained_slot_state(history),
     )
     torch.testing.assert_close(
         endpoint, torch.stack(expected_final), atol=2e-4, rtol=1e-2
@@ -619,13 +971,7 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
     "window,capacity,count", [(8, 24, 20), (16, 16, 5)], ids=["rows16", "rows0"]
 )
 def test_a_short_window_folds_the_records_verify_cannot_read(window, capacity, count):
-    """A request shorter than the verify's window folds as a full one would.
-
-    The window kernels read at most capacity - window records (16 when the
-    capacity is 24 and the window 8; none when both are 16). A 2-token request
-    holding more fits its own window, yet the prepare must fold it, or verify
-    would leave records out of its outputs.
-    """
+    """Short-window requests fold overflowing records identically to full-window requests."""
     torch.manual_seed(11)
     history = _history(capacity=capacity)
     # Row 0 continues its own page 3 with two tokens; rows 1-3 are empty.
@@ -633,53 +979,67 @@ def test_a_short_window_folds_the_records_verify_cannot_read(window, capacity, c
     history.length[slot] = count
     reads = torch.tensor([3, 0, 0, 0], device="cuda", dtype=torch.int32)
     starts = torch.tensor([0, 2, 2, 2, 2], device="cuda", dtype=torch.int32)
-    metadata = torch.tensor(
-        [[0, 3, 5], [1, 4, 7], [2, 5, 9], [-1, -1, -1]],
-        device="cuda",
-        dtype=torch.int64,
-    )
-    stamps = torch.full((3, window, 2), -1, device="cuda", dtype=torch.int64)
     raw = torch.randn(2, 768, device="cuda", dtype=torch.bfloat16) * 0.2
-    original = torch.empty_like(raw)
+    qkv_ring = make_qkv_ring(history, 4, 768, width=window)
     conv = torch.randn(8, 768, 3, device="cuda", dtype=torch.bfloat16) * 0.1
     weights = torch.randn(768, 4, device="cuda", dtype=torch.bfloat16) * 0.1
     gate = torch.randn(2, 256, device="cuda", dtype=torch.bfloat16)
     beta = torch.randn(2, 2, device="cuda", dtype=torch.bfloat16)
-    state = torch.randn(8, 2, 128, 128, device="cuda") * 0.1
+    state = torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32) * 0.1
     endpoint = _endpoint(state[3], history, slot, count)
     expected_out, *_ = _reference_tokens(
         endpoint, conv[3].float(), raw, weights, gate, beta, 0, 2
     )
 
-    prepare_history(state, history, reads, starts, draft_token_num=window)
-    # The count stays; past capacity - window, the verify applies none of it.
+    prepare_history(
+        state,
+        history,
+        reads,
+        starts,
+        draft_token_num=window,
+        conv=conv,
+        qkv_ring=qkv_ring,
+    )
+    # The count stays; past capacity - window, the verify applies none of it,
+    # as the snapshot says.
     assert int(history.length[slot]) == count
+    assert snapshot(history, 4)[0].tolist() == [
+        count if count <= capacity - window else 0,
+        3,
+    ]
     torch.testing.assert_close(state[3], endpoint, atol=2e-6, rtol=2e-5)
 
     producer = {}
+    records = kda.KdaRetainedRecords(
+        history=history,
+        qkv_ring=qkv_ring,
+        query_start_loc=starts,
+    )
     if current_platform().is_nvidia:
         producer["conv_qkv"] = kda.kda_verify_conv_update(
             raw,
             weights,
-            conv,
             reads,
+            live_indices=history.live_state_indices,
+            qkv_ring=qkv_ring,
+            record_slots=history.record_slots,
+            page_count=state.shape[0],
             num_heads=2,
             head_dim=128,
             query_start_loc=starts,
             draft_token_num=window,
-            original_qkv=None,
             bias=None,
             recurrent_layout="v_major",
         )
+        records = replace(records, qkv_ring=None)
     out = kda.kda_fused_paged_verify(
         raw,
         weights,
-        conv,
-        torch.empty(0, device="cuda"),
-        torch.empty(0, device="cuda"),
+        torch.empty(0, device="cuda", dtype=torch.float32),
+        torch.empty(0, device="cuda", dtype=torch.float32),
         beta,
-        torch.zeros(2, device="cuda"),
-        torch.zeros(256, device="cuda"),
+        torch.zeros(2, device="cuda", dtype=torch.float32),
+        torch.zeros(256, device="cuda", dtype=torch.float32),
         state_pool=state,
         read_indices=reads,
         num_heads=2,
@@ -687,13 +1047,7 @@ def test_a_short_window_folds_the_records_verify_cannot_read(window, capacity, c
         draft_token_num=window,
         lower_bound=-5.0,
         recurrent_layout="v_major",
-        retained_records=kda.KdaRetainedRecords(
-            history=history,
-            original_qkv=original,
-            metadata=metadata,
-            stamps=stamps,
-            query_start_loc=starts,
-        ),
+        retained_records=records,
         output_norm=None,
         g_raw=gate,
         **producer,
@@ -707,78 +1061,111 @@ def test_a_short_window_folds_the_records_verify_cannot_read(window, capacity, c
 
 
 def test_packed_verify_convolution_uses_request_boundaries():
+    """Split conv producer wraps ring indices per request and honors query_start_loc boundaries."""
     if not current_platform().is_nvidia:
         pytest.skip("NVIDIA split producer; AMD verifies packed convolution in fusion")
     torch.manual_seed(7)
+    window, rows = 4, 7
     raw = torch.randn(7, 768, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(768, 4, device="cuda", dtype=torch.bfloat16) * 0.1
-    conv = torch.randn(6, 768, 3, device="cuda", dtype=torch.bfloat16)
+    taps = torch.randn(4, 768, 3, device="cuda", dtype=torch.bfloat16)
     reads = torch.tensor([1, 2, 3, 0], device="cuda", dtype=torch.int32)
     starts = torch.tensor([0, 4, 5, 7, 7], device="cuda", dtype=torch.int32)
+    slots = torch.tensor([3, 2, 1, 0], device="cuda", dtype=torch.int64)
+    heads = torch.tensor([5, 3, 1, 6], device="cuda", dtype=torch.int32)
+    ring = torch.full((4, rows, 768), 9.0, device="cuda", dtype=torch.bfloat16)
+    for row in range(3):
+        for i in range(3):
+            ring[int(slots[row]), (int(heads[row]) - 3 + i) % rows] = taps[row, :, i]
+    before = ring.clone()
     expected = torch.empty_like(raw)
     for row, (begin, end) in enumerate(zip(starts[:-1].tolist(), starts[1:].tolist())):
-        history = conv[int(reads[row])].float()
+        history = taps[row].float()
         for token in range(begin, end):
-            taps = torch.cat([history, raw[token, :, None].float()], dim=-1)
-            expected[token] = torch.nn.functional.silu((taps * weights.float()).sum(-1))
-            history = taps[:, 1:]
+            joined = torch.cat([history, raw[token, :, None].float()], dim=-1)
+            expected[token] = torch.nn.functional.silu(
+                (joined * weights.float()).sum(-1)
+            )
+            history = joined[:, 1:]
     output = kda.kda_verify_conv_update(
         raw,
         weights,
-        conv,
         reads,
+        live_indices=reads,
+        qkv_ring=kda.KdaQkvRing(ring, heads),
+        record_slots=slots,
+        page_count=6,
         num_heads=2,
         head_dim=128,
-        draft_token_num=4,
+        draft_token_num=window,
         query_start_loc=starts,
         recurrent_layout="v_major",
         bias=None,
-        original_qkv=None,
     )
     torch.testing.assert_close(output, expected, atol=0.003, rtol=0.005)
+    # Each window's raw rows follow the head, wrapping; nothing else changes.
+    for row, (begin, end) in enumerate(zip(starts[:-1].tolist(), starts[1:].tolist())):
+        for token in range(begin, end):
+            before[int(slots[row]), (int(heads[row]) + token - begin) % rows] = raw[
+                token
+            ]
+    torch.testing.assert_close(ring, before, atol=0, rtol=0)
 
 
 def test_retained_commit_graph_refresh_and_layer_subset():
-    args, keepalive, (convs, length, _), _ = _commit_case(4)
+    """Captured commit over a layer subset materializes only ended rows in those layers."""
+    args, keepalive, (convs, length, states), _ = _commit_case(4, stopped_slots=(3,))
     commit = _resolve_commit()
-    # Noncontiguous stamp and record layer views must retain their parent
-    # strides; record layers follow the descriptor rows. The layers a commit
-    # lists are the request's: their counts advance together.
+    # Noncontiguous record layer views must retain their parent strides;
+    # record layers follow the descriptor rows. The layers a commit lists
+    # are the request's: their counts advance together.
     subset = dict(
         args,
         descriptors=args["descriptors"][::2].contiguous(),
         group_indices=args["group_indices"][::2].contiguous(),
-        record_stamps=args["record_stamps"][::2],
         retained_correction=args["retained_correction"][:, ::2],
         retained_key=args["retained_key"][:, ::2],
         retained_decay=args["retained_decay"][:, ::2],
     )
-    before_conv = [x.clone() for x in convs]
+    before = [[x.clone() for x in values] for values in (convs, states)]
     before_length = length.clone()
+
+    def restore():
+        for values, saved in zip((convs, states), before):
+            for actual, initial in zip(values, saved):
+                actual.copy_(initial)
+        length.copy_(before_length)
+
     commit(**subset)
-    for actual, initial in zip(convs, before_conv):
-        actual.copy_(initial)
-    length.copy_(before_length)
+    restore()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         commit(**subset)
-    for actual, initial in zip(convs, before_conv):
-        actual.copy_(initial)
-    length.copy_(before_length)
-    subset["accepted_length"].zero_()
+    restore()
+    subset["accepted_length"].fill_(1)
     graph.replay()
+    before_conv = before[0]
+    qkv_ring_rows = args["draft_token_num"] + 3
     for layer in (0, 2):
+        group = int(subset["group_indices"][layer // 2])
+        ring = keepalive[layer]
         for row in range(3):
-            group = int(subset["group_indices"][layer // 2])
-            source = int(args["read_indices"][group, row])
+            slot = int(args["record_slots"][row])
             target = int(args["write_indices"][group, row])
+            head = int(args["prepared_round_state"][row, 1]) + 1
+            expected_conv = (
+                ring[slot, [(head - 3 + i) % qkv_ring_rows for i in range(3)]].T
+                if row == 1
+                else before_conv[layer][target]
+            )
             torch.testing.assert_close(
-                convs[layer][target], before_conv[layer][source], atol=0, rtol=0
+                convs[layer][target], expected_conv, atol=0, rtol=0
             )
     torch.testing.assert_close(convs[1], before_conv[1], atol=0, rtol=0)
-    # The replay accepted nothing, so each row's count stays the records its
-    # verify read; slot 2 has no row and keeps its count.
-    assert length[:, 0].tolist() == [2, 2, 7, 2]
+    torch.testing.assert_close(states[1], before[1][1], atol=0, rtol=0)
+    # The replay accepted one token per carried decoding row; the ended row's
+    # slot clears and slot 2 has no row and keeps its count.
+    assert length[:, 0].tolist() == [3, 3, 7, 0]
 
     # Rows paged only in group 0, which no launched layer lists, are carried
     # by no layer: their counts stay, whether the request continues (row 1,
@@ -791,14 +1178,12 @@ def test_retained_commit_graph_refresh_and_layer_subset():
         args,
         descriptors=args["descriptors"][::2].contiguous(),
         group_indices=args["group_indices"][::2].contiguous(),
-        record_stamps=args["record_stamps"][::2],
         retained_correction=args["retained_correction"][:, ::2],
         retained_key=args["retained_key"][:, ::2],
         retained_decay=args["retained_decay"][:, ::2],
     )
     assert subset["group_indices"].tolist() == [1, 1]
     before_conv = [x.clone() for x in convs]
-    before_ends = args["request_ends"].clone()
     commit(**subset)
     assert length[:, 0].tolist() == [2 + int(args["accepted_length"][2]), 2, 7, 2]
     for layer in (0, 2):
@@ -808,7 +1193,6 @@ def test_retained_commit_graph_refresh_and_layer_subset():
                 convs[layer][target], before_conv[layer][target], atol=0, rtol=0
             )
     torch.testing.assert_close(convs[1], before_conv[1], atol=0, rtol=0)
-    torch.testing.assert_close(args["request_ends"], before_ends, atol=0, rtol=0)
 
 
 def test_retained_commit_does_not_specialize_dynamic_metadata():
@@ -816,15 +1200,23 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
 
     args, keepalive, _, _ = _commit_case(4)
     commit = _resolve_commit()
-    args["accepted_length"].zero_()
-    assert args["request_ends"].data_ptr() % 16 == 0
+    args["accepted_length"].fill_(1)
     commit(**args)
     kernels, _ = _kernels()
-    # A mixed forward's decode rows follow its extend rows in the stop
-    # report: their contiguous view starts one INT32 past a 16-byte boundary.
-    ends = torch.zeros(5, device="cuda", dtype=torch.int32)[1:]
-    assert ends.is_contiguous() and ends.data_ptr() % 16 != 0
-    offset = dict(args, request_ends=ends)
+    # A mixed forward's decode rows follow its extend rows in both request_slots
+    # and accepted_length: their contiguous views start one INT32 past a 16-byte
+    # boundary.
+    rows = torch.zeros(5, device="cuda", dtype=torch.int32)[1:]
+    rows.copy_(args["request_slots"])
+    assert rows.data_ptr() % 16 != 0
+    accepted_offset = torch.ones(5, device="cuda", dtype=torch.int32)[1:]
+    accepted_offset.copy_(args["accepted_length"])
+    assert accepted_offset.data_ptr() % 16 != 0
+    offset_slots = dict(args, request_slots=rows)
+    offset_accepted = dict(args, accepted_length=accepted_offset)
+    offset_both = dict(args, accepted_length=accepted_offset, request_slots=rows)
+    slots = args["request_slots"]
+    strided = dict(args, request_slots=torch.stack((slots, slots), 1)[:, 0])
     shorter = dict(
         args,
         read_indices=args["read_indices"][:, :2],
@@ -832,15 +1224,19 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
         accepted_length=args["accepted_length"][:2],
         query_start_loc=args["query_start_loc"][:3],
         record_slots=args["record_slots"][:2],
-        record_metadata=args["record_metadata"][:2],
-        record_stamps=torch.full((3, 5, 11, 2), -1, device="cuda", dtype=torch.int64),
-        request_ends=args["request_ends"][:2],
+        request_slots=args["request_slots"][:2],
+        prepared_round_state=args["prepared_round_state"][:2],
     )
-    with assert_no_triton_compile(
-        kernels.retained_batched_conv_kernel, kernels.retained_batched_publish_kernel
-    ):
-        commit(**offset)
+    with assert_no_triton_compile(kernels.retained_batched_commit_kernel):
+        commit(**offset_slots)
+        commit(**offset_accepted)
+        commit(**offset_both)
+        commit(**strided)
         commit(**shorter)
+        # The stop flags' element stride is a runtime scalar too.
+        for step in (2, 3):
+            flags = torch.zeros(5 * step, device="cuda", dtype=torch.bool)[::step]
+            commit(**dict(args, request_stopped=flags))
         # Serving packs each [groups, batch] page table contiguously at the
         # start of its buffer, so its row stride is the batch size: 1,
         # multiples of 16 and the rest.
@@ -854,37 +1250,23 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
                     args,
                     read_indices=reads,
                     write_indices=writes,
-                    accepted_length=torch.zeros(
-                        batch, device="cuda", dtype=torch.int32
-                    ),
+                    accepted_length=torch.ones(batch, device="cuda", dtype=torch.int32),
                     query_start_loc=torch.arange(
                         batch + 1, device="cuda", dtype=torch.int32
                     ),
                     record_slots=torch.zeros(batch, device="cuda", dtype=torch.int64),
-                    record_metadata=torch.full(
-                        (batch, 3), -1, device="cuda", dtype=torch.int64
+                    request_slots=torch.zeros(batch, device="cuda", dtype=torch.int32),
+                    prepared_round_state=torch.zeros(
+                        batch, 2, device="cuda", dtype=torch.int32
                     ),
-                    request_ends=torch.zeros(batch, device="cuda", dtype=torch.int32),
                 )
             )
 
 
 def _prepare_case(window, *, state_dtype=torch.float32):
-    """Three layers in two State groups, each layer with its own arena strides.
-
-    Every layer of a request reads the count its slot keeps, and a count
-    past capacity - window overflows. Row 0 moves from a shared source page
-    to its private live page in both groups and fits: its live pages get the
-    source state, with no record applied. Row 1 continues its own pages and
-    overflows the capacity by one record: it folds in place. Row 2 continues
-    its own pages and fits exactly. Rows 3-6 are padding -- an empty window,
-    a source one past the pool, a slot past the record slots, the null page
-    -- and keep their pages. Row 7 continues its own pages with fewer tokens
-    than the window: its own tokens fit, but it folds whenever a full window
-    would overflow. Row 8 moves to a private page in group 0 only and fits:
-    the group-0 layer copies its source, and the group-1 layers leave it.
-    """
+    """Build a 3-layer, 2-group retained prepare case with strided arenas and ring seeding."""
     heads, dim, layers, capacity, slots, pages, rows = 2, 128, 3, 8, 8, 10, 9
+    channels, qkv_ring_rows = 3 * heads * dim, window + 3
     groups = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
     # [groups, rows] views of 16-row tables, like serving's padded per-batch
     # tables: every row starts on a 16-byte boundary.
@@ -917,21 +1299,45 @@ def _prepare_case(window, *, state_dtype=torch.float32):
     records = tuple(
         field[:, :layers, ..., ::2]
         for field in (
-            torch.randn(shape, device="cuda") * 0.03,
-            torch.randn(shape, device="cuda") * 0.03,
-            torch.rand(shape, device="cuda") * 0.2 + 0.7,
+            torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+            torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+            torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
         )
     )
-    # Strided counts the layers share.
-    length = torch.zeros(slots, 5, device="cuda", dtype=torch.int32)[:, 1:2]
+    # Strided counts and ring states the layers share.
+    replay = torch.zeros(slots, 5, device="cuda", dtype=torch.int32)[:, 1:3]
     for slot, count in counts.items():
-        length[slot] = count
+        replay[slot] = torch.tensor(
+            [count, 0 if slot % 2 == 0 else slot % qkv_ring_rows + 1]
+        )
+    expected_snapshot = torch.zeros(rows, 2, device="cuda", dtype=torch.int32)
+    for row in range(rows):
+        slot = int(record_slots[row])
+        count, qkv_ring_state = replay[slot].tolist() if slot < slots else (0, 0)
+        expected_snapshot[row, 0] = count if 0 <= count <= capacity - window else 0
+        expected_snapshot[row, 1] = qkv_ring_state - 1 if qkv_ring_state else 3
     states, descriptors, expected_states = [], [], []
+    convs, rings, expected_rings = [], [], []
     for layer in range(layers):
         state = (
-            torch.randn(pages, heads + 1 + layer, dim, dim, device="cuda") * 0.05
+            torch.randn(
+                pages,
+                heads + 1 + layer,
+                dim,
+                dim,
+                device="cuda",
+                dtype=torch.float32,
+            )
+            * 0.05
         ).to(state_dtype)[:, :heads]
         expected_state = state.clone()
+        conv = torch.randn(
+            pages, channels + 2 * layer, 3, device="cuda", dtype=torch.bfloat16
+        )[:, :channels]
+        ring = torch.full(
+            (slots, qkv_ring_rows + 1, channels + 3), -3.0, device="cuda"
+        ).bfloat16()[:, 1:, :channels]
+        expected_ring = ring.clone()
         group = int(groups[layer])
         for row in range(rows):
             source, live = int(sources[group, row]), int(lives[group, row])
@@ -940,18 +1346,33 @@ def _prepare_case(window, *, state_dtype=torch.float32):
                 0 < source < pages and 0 < live < pages and tokens and slot < slots
             ):
                 continue
+            if slot % 2 == 0:
+                expected_ring[slot, :3] = conv[source].T
             if counts[slot] > capacity - window:
                 expected_state[live] = _fold(
                     state[source], records, slot, layer, counts[slot]
                 ).to(state_dtype)
             elif source != live:
                 expected_state[live] = state[source]
-        row = [0] * kda.KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS
-        row[2] = pages
-        row[7:12] = state.data_ptr(), *state.stride()
-        descriptors.append(row)
+        descriptors.append(
+            [
+                ring.data_ptr(),
+                conv.data_ptr(),
+                pages,
+                ring.stride(1),
+                conv.stride(0),
+                conv.stride(1),
+                conv.stride(2),
+                state.data_ptr(),
+                *state.stride(),
+                ring.stride(0),
+            ]
+        )
         states.append(state)
+        convs.append(conv)
         expected_states.append(expected_state)
+        rings.append(ring)
+        expected_rings.append(expected_ring)
     args = dict(
         descriptors=torch.tensor(descriptors, device="cuda", dtype=torch.uint64),
         group_indices=groups,
@@ -963,14 +1384,20 @@ def _prepare_case(window, *, state_dtype=torch.float32):
         retained_correction=records[0],
         retained_key=records[1],
         retained_decay=records[2],
-        replay_length=length,
+        retained_slot_state=replay,
+        prepared_round_state=torch.full(
+            (rows, 2), -9, device="cuda", dtype=torch.int32
+        ),
         history_capacity=capacity,
         draft_token_num=window,
         num_heads=heads,
         head_dim=dim,
+        conv_state_dtype=torch.bfloat16,
         recurrent_state_dtype=state_dtype,
     )
-    return args, states, expected_states
+    # The descriptors address the convolution pools and rings: keep them alive.
+    seeding = (rings, expected_rings, expected_snapshot, convs)
+    return args, states, expected_states, seeding
 
 
 def _resolve_prepare():
@@ -987,10 +1414,13 @@ def _resolve_prepare():
 def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     window, state_dtype, captured
 ):
-    args, states, expected_states = _prepare_case(window, state_dtype=state_dtype)
+    args, states, expected_states, seeding = _prepare_case(
+        window, state_dtype=state_dtype
+    )
+    rings, expected_rings, expected_snapshot, _ = seeding
     fields = ("retained_correction", "retained_key", "retained_decay")
     records = [args[name].clone() for name in fields]
-    counts = args["replay_length"].clone()
+    replay = args["retained_slot_state"].clone()
     initial = [x.clone() for x in states]
     prepare = _resolve_prepare()
     prepare(**args)
@@ -1020,10 +1450,16 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
         torch.testing.assert_close(states[layer][9], initial[layer][2], atol=0, rtol=0)
         # Row 8 did not move in group 1, so its layers leave its page.
         torch.testing.assert_close(states[layer][3], initial[layer][3], atol=0, rtol=0)
-    # The commit writes the counts; a prepare only reads them.
-    torch.testing.assert_close(args["replay_length"], counts, atol=0, rtol=0)
+    # The commit writes the counts and ring states; a prepare only reads them.
+    torch.testing.assert_close(args["retained_slot_state"], replay, atol=0, rtol=0)
     for name, before in zip(fields, records):
         torch.testing.assert_close(args[name], before, atol=0, rtol=0)
+    # Unseeded rings of carried rows hold their source taps; others are kept.
+    for ring, expected_ring in zip(rings, expected_rings):
+        torch.testing.assert_close(ring, expected_ring, atol=0, rtol=0)
+    torch.testing.assert_close(
+        args["prepared_round_state"], expected_snapshot, atol=0, rtol=0
+    )
 
 
 def test_batched_retained_prepare_does_not_specialize_dynamic_metadata():
@@ -1031,7 +1467,7 @@ def test_batched_retained_prepare_does_not_specialize_dynamic_metadata():
         retained_batched_prepare_kernel,
     )
 
-    args, _, _ = _prepare_case(4)
+    args, _, _, keepalive = _prepare_case(4)
     prepare = _resolve_prepare()
     prepare(**args)
     with assert_no_triton_compile(retained_batched_prepare_kernel):
@@ -1049,6 +1485,9 @@ def test_batched_retained_prepare_does_not_specialize_dynamic_metadata():
                         batch + 1, device="cuda", dtype=torch.int32
                     ),
                     record_slots=torch.zeros(batch, device="cuda", dtype=torch.int64),
+                    prepared_round_state=torch.zeros(
+                        batch, 2, device="cuda", dtype=torch.int32
+                    ),
                 )
             )
 
@@ -1058,12 +1497,14 @@ def test_a_count_outside_the_history_applies_no_record(count):
     """A count below 0 or past the capacity overflows, so the verify applies
     no record, but the prepare has no records to fold: a row that keeps its
     page leaves it as it is, and a row that moves gets its source copied."""
-    args, states, _ = _prepare_case(4)
+    args, states, _, keepalive = _prepare_case(4)
     # Row 2 (slot 0) keeps its pages; row 0 (slot 2) moves in both groups.
-    args["replay_length"][[0, 2]] = count
+    args["retained_slot_state"][[0, 2], 0] = count
     before = [state.clone() for state in states]
     _resolve_prepare()(**args)
-    assert args["replay_length"][[0, 2], 0].tolist() == [count, count]
+    assert args["retained_slot_state"][[0, 2], 0].tolist() == [count, count]
+    # Their verifies apply none of the count.
+    assert args["prepared_round_state"][[0, 2], 0].tolist() == [0, 0]
     for layer, state in enumerate(states):
         kept = 3 if layer == 1 else 7
         torch.testing.assert_close(state[kept], before[layer][kept], atol=0, rtol=0)
@@ -1141,57 +1582,229 @@ def test_retained_capability_requires_every_explicit_contract():
     )
 
 
-def test_invalid_checkpoint_verify_raises_without_mutation():
-    """A conv/state page-count mismatch fails before touching any page or record."""
-    history = _history(heads=1, dim=128)
-    reads = torch.tensor([1, 1, 2, 0], device="cuda", dtype=torch.int32)
-    starts = torch.tensor([0, 1, 2, 3, 3], device="cuda", dtype=torch.int32)
-    raw = torch.randn(3, 384, device="cuda", dtype=torch.bfloat16)
-    conv = torch.randn(8, 384, 3, device="cuda", dtype=torch.bfloat16)
-    state = torch.randn(7, 1, 128, 128, device="cuda")
-    original = torch.full_like(raw, 7)
-    metadata = torch.tensor(
-        [[0, 1, 0], [1, 1, 0], [2, 1, 0], [-1, -1, -1]],
-        device="cuda",
-        dtype=torch.int64,
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_batched_materialize_multi_group_varied_victims_matches_reference(state_dtype):
+    """Batched retraction fold handles unequal group victim lists, empty groups, padding and seeded rings."""
+    torch.manual_seed(31)
+    states = [
+        torch.randn(10, 2, 128, 128, device="cuda", dtype=state_dtype) for _ in range(4)
+    ]
+    rings_and_taps = [_ring(5, 4, 768, dtype=torch.bfloat16) for _ in range(4)]
+    rings = [r for r, _ in rings_and_taps]
+    convs = [
+        torch.randn(10, 768, 3, device="cuda", dtype=torch.bfloat16) for _ in range(4)
+    ]
+    records = _fold_records(5, 4, scale=0.2)
+    # Slot 0: count=0, seeded ring=3 (conv-only); slot 2: count=9, seeded ring=5;
+    # slot 3: count=16, unseeded ring=0 (state-only).
+    replay = torch.tensor(
+        [[0, 3], [3, 0], [9, 5], [16, 0], [5, 0]], dtype=torch.int32, device="cuda"
     )
-    stamps = torch.full((3, 8, 2), -1, device="cuda", dtype=torch.int64)
-    records = kda.KdaRetainedRecords(original, history, metadata, stamps, starts)
-    mutable = (
-        raw,
-        conv,
-        state,
-        original,
+    expected = [s.clone() for s in states]
+    expected_convs = [c.clone() for c in convs]
+    for layer in (0, 2):
+        expected[layer][2] = _fold(states[layer][2], records, 2, layer, 9).to(
+            state_dtype
+        )
+        expected_convs[layer][2] = rings_and_taps[layer][1](2, 5)
+        expected_convs[layer][4] = rings_and_taps[layer][1](0, 3)
+    expected[3][5] = _fold(states[3][5], records, 3, 3, 16).to(state_dtype)
+
+    # Layer -> group: group 0 (layers 0, 2), group 1 (layer 1), group 2 (layer 3).
+    # Group 0: 3 entries (including a padding page=0 and a count=0 seeded slot=0);
+    # Group 1: empty; Group 2: 2 entries (including an out-of-range slot=-1).
+    _launch_fold(
+        _fold_descriptors(states, qkv_rings=rings, convs=convs),
+        [0, 1, 0, 2],
+        [0, 3, 3, 5],
+        [2, 0, 4, 5, 6],
+        [2, 1, 0, 3, -1],
+        records,
+        replay,
+        draft_token_num=4,
+        conv_state_dtype=torch.bfloat16,
+        state_dtype=state_dtype,
+    )
+
+    tol = 2e-6 if state_dtype == torch.float32 else 1e-2
+    for actual, ref in zip(states, expected):
+        torch.testing.assert_close(actual, ref, atol=tol, rtol=tol)
+    for actual_c, ref_c in zip(convs, expected_convs):
+        torch.testing.assert_close(actual_c, ref_c, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("bad_count", [-1, 17])
+def test_materialize_invalid_count_leaves_state_untouched(bad_count):
+    """Out-of-range retained_slot_state count leaves dense state untouched without failing."""
+    capacity = 16
+    history = _history(capacity=capacity)
+    history.length[:, 0] = torch.tensor(
+        [0, bad_count, 2], dtype=torch.int32, device="cuda"
+    )
+
+    # 1. Single-layer gathered materialize skips out-of-range counts cleanly.
+    reads = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    history_sub = kda.KdaRetainedHistory(
         history.correction,
         history.key,
         history.decay,
         history.length,
-        stamps,
+        reads,
+        torch.tensor([1, 0], device="cuda", dtype=torch.int64),
     )
-    before = [value.clone() for value in mutable]
-    with pytest.raises(ValueError):
-        kda.kda_fused_paged_verify(
-            raw,
-            torch.ones(384, 4, device="cuda", dtype=torch.bfloat16),
-            conv,
-            torch.empty(0, device="cuda"),
-            torch.empty(0, device="cuda"),
-            torch.zeros(3, 1, device="cuda", dtype=torch.bfloat16),
-            torch.zeros(1, device="cuda"),
-            torch.zeros(128, device="cuda"),
-            state_pool=state,
-            read_indices=reads,
-            num_heads=1,
-            head_dim=128,
-            draft_token_num=1,
-            recurrent_layout="v_major",
-            retained_records=records,
-            output_norm=None,
-            g_raw=torch.zeros(3, 128, device="cuda", dtype=torch.bfloat16),
-            conv_qkv=raw if current_platform().is_nvidia else None,
-            lower_bound=-5.0,
-            override=None,
-            solution=None,
+    gathered = torch.randn(2, 2, 128, 128, device="cuda", dtype=torch.float32)
+    before = gathered.clone()
+    conv_pool = torch.zeros(6, 768, 3, device="cuda", dtype=torch.bfloat16)
+    qkv_ring = torch.zeros(3, 4, 768, device="cuda", dtype=torch.bfloat16)
+    kda.kda_materialize_retained_state(
+        gathered,
+        history=history_sub,
+        source_indices=reads,
+        recurrent_layout="v_major",
+        conv_pool=conv_pool,
+        qkv_ring=qkv_ring,
+        retained_slot_state=retained_slot_state(history_sub),
+    )
+    torch.testing.assert_close(gathered[0], before[0], atol=0, rtol=0)
+
+    # 2. Batched materialize skips out-of-range counts cleanly.
+    state = torch.randn(6, 2, 128, 128, device="cuda", dtype=torch.float32)
+    state_before = state.clone()
+    records = tuple(
+        x.unsqueeze(1).contiguous()
+        for x in (history.correction, history.key, history.decay)
+    )
+
+    def fold():
+        _launch_fold(
+            _fold_descriptors([state]),
+            [0],
+            [0, 1],
+            [2],
+            [1],
+            records,
+            retained_slot_state(history),
         )
-    for actual, expected in zip(mutable, before):
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    fold()
+    torch.testing.assert_close(state, state_before, atol=0, rtol=0)
+
+    # A valid count folds normally afterward.
+    history.length[1] = 2
+    expected = _fold(state[2], records, 1, 0, 2)
+    fold()
+    torch.testing.assert_close(state[2], expected, atol=2e-6, rtol=2e-6)
+
+
+def test_batched_materialize_reuses_compilation_across_group_sizes():
+    """Varying group counts, victim counts and packed-slice alignments reuse one compile."""
+    from tokenspeed_kernel.ops.attention.kda import _retained
+
+    kernels, _ = _retained._kernels()
+    fold = _resolve_fold()
+    states = [
+        torch.randn(8, 2, 128, 128, device="cuda", dtype=torch.float32)
+        for _ in range(3)
+    ]
+    descriptors = _fold_descriptors(states)
+    records = _fold_records(6, 3, scale=0.1, decay=0.9)
+    slots_n, _, heads, capacity, dim = records[0].shape
+    replay = torch.tensor(
+        [[1, 0], [2, 0], [3, 0], [4, 0], [0, 0], [2, 0]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    # Warm once with freshly allocated, 16-byte-aligned tensors (as startup
+    # warmup does) for both batched materialize and length reset.
+    _launch_fold(descriptors, [0, 1, 0], [0, 1, 2], [1, 2], [0, 1], records, replay)
+    kda.kda_reset_retained_length(
+        replay,
+        write_indices=torch.tensor([0], dtype=torch.int32, device="cuda"),
+        record_slots=torch.tensor([0], dtype=torch.int32, device="cuda"),
+        page_count=states[0].shape[0],
+    )
+
+    # Re-run with varied group counts, victim counts, and the packed CSR buffer
+    # slices fold_deferred_state produces (where pages and record_slots start
+    # at 4-byte offsets that shift with group count and victim count).
+    packed_cases = [
+        ([0, 0, 0], [0, 1], [1], [0]),
+        ([0, 1, 0], [0, 1, 3], [1, 2, 3], [0, 1, 2]),
+        ([0, 1, 2], [0, 3, 3, 5], [3, 4, 5, 6, 7], [2, 3, 4, 5, 0]),
+    ]
+    saw_unaligned_pages = False
+    saw_unaligned_slots = False
+    with assert_no_triton_compile(
+        kernels.retained_batched_materialize_kernel,
+        kernels.retained_reset_length_kernel,
+    ):
+        for groups, group_starts, pages_list, slots_list in packed_cases:
+            num_starts = len(group_starts)
+            total_rows = len(pages_list)
+            packed = torch.tensor(
+                [*group_starts, *pages_list, *slots_list],
+                dtype=torch.int32,
+                device="cuda",
+            )
+            starts_t = packed[:num_starts]
+            pages_t = packed[num_starts : num_starts + total_rows]
+            slots_t = packed[num_starts + total_rows :]
+            saw_unaligned_pages |= pages_t.data_ptr() % 16 != 0
+            saw_unaligned_slots |= slots_t.data_ptr() % 16 != 0
+            fold(
+                descriptors=descriptors,
+                group_indices=torch.tensor(groups, dtype=torch.int32, device="cuda"),
+                group_starts=starts_t,
+                pages=pages_t,
+                record_slots=slots_t,
+                max_group_rows=max(
+                    b - a for a, b in zip(group_starts, group_starts[1:])
+                ),
+                record_slot_count=slots_n,
+                retained_correction=records[0],
+                retained_key=records[1],
+                retained_decay=records[2],
+                retained_slot_state=replay,
+                draft_token_num=4,
+                history_capacity=capacity,
+                num_heads=heads,
+                head_dim=dim,
+                conv_state_dtype=torch.bfloat16,
+                recurrent_state_dtype=torch.float32,
+            )
+            kda.kda_reset_retained_length(
+                replay,
+                write_indices=pages_t,
+                record_slots=slots_t,
+                page_count=states[0].shape[0],
+            )
+    assert saw_unaligned_pages and saw_unaligned_slots
+
+
+def test_batched_materialize_handles_large_64bit_state_offsets():
+    """64-bit page-stride addressing works when page * state_page_stride exceeds 2**31 elements."""
+    torch.manual_seed(41)
+    # Allocate one valid state page and synthesize a virtual descriptor base whose
+    # page=1 offset exceeds 2**31 elements while landing back on state[0].
+    state = torch.randn(1, 2, 128, 128, device="cuda", dtype=torch.float32)
+    large_page_stride = (1 << 31) + 16384
+    byte_offset = large_page_stride * state.element_size()
+    assert state.data_ptr() > byte_offset
+    descriptors = torch.tensor(
+        [
+            _fold_descriptor_row(
+                3,
+                state.data_ptr() - byte_offset,
+                (large_page_stride, *state.stride()[1:]),
+            )
+        ],
+        dtype=torch.uint64,
+        device="cuda",
+    )
+    records = _fold_records(2, 1, scale=0.2, decay=0.85)
+    replay = torch.tensor([[0, 0], [5, 0]], dtype=torch.int32, device="cuda")
+    expected = _fold(state[0], records, 1, 0, 5)
+
+    _launch_fold(descriptors, [0], [0, 1], [1], [1], records, replay)
+    torch.testing.assert_close(state[0], expected, atol=2e-6, rtol=2e-6)

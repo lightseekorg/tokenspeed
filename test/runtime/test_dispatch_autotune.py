@@ -82,6 +82,9 @@ from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
 from tokenspeed.runtime.utils import env as env_module  # noqa: E402
 from tokenspeed.runtime.utils import server_args as server_args_module  # noqa: E402
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 
 def _tap(monkeypatch, module, name, record):
@@ -242,6 +245,19 @@ class _AutotuneConfig:
     model_is_mrope: bool = False
     prefill_only: bool = False
     decode_only_attention: bool = False
+    query_shard_size: int = 1
+    disable_prefill_graph: bool = False
+    prefill_graph_max_tokens: int = 0
+    prefill_graph_capture_sizes: list[int] | None = None
+
+
+def _eager_extend_events(span, speculative):
+    """The kernel platform's extra eager extends below ``span``."""
+    return [
+        event
+        for n in executor_module.extra_warmup_forward_rows(span)
+        for event in (("target", n), *([("draft_extend", n)] if speculative else []))
+    ]
 
 
 class _ModelRunnerDouble:
@@ -317,6 +333,7 @@ class _AutotuneExecutor:
 
     # autotune() and warm_kernels() both run the real traversal.
     _warm_kernels = ModelExecutor._warm_kernels
+    _warm_extend = ModelExecutor._warm_extend
 
     def _model_input_kwargs(self, num_tokens, bs, rows):
         return self._model_input_kwargs_hook(num_tokens, bs, rows)
@@ -486,6 +503,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
                 if speculative
                 else []
             ),
+            *_eager_extend_events(32 if chunk_size < 0 else chunk_size, speculative),
             *(["draft"] if speculative and not prefill_only else []),
             ("group", None),
             *(["save"] if not disabled else []),
@@ -496,7 +514,10 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         tensor.fill_(1)  # Capture must be able to mutate warmup metadata later.
 
 
-def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(monkeypatch, tmp_path):
+@pytest.mark.parametrize("prefill_graph_max_tokens", [0, 64])
+def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
+    monkeypatch, tmp_path, prefill_graph_max_tokens
+):
     # The post-rebind warm-up runs the same forwards under kernel warmup, but
     # with profiling off and no cache load or save, so it allocates no tuning
     # workspace outside the rebind's reserve.
@@ -519,6 +540,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(monkeypatch, tmp_path)
             autotune_cache_key={},
             disable_autotune=False,
             prefill_only=False,
+            prefill_graph_max_tokens=prefill_graph_max_tokens,
         ),
         forward=forward,
         input_buffers=_InputBuffersDouble(
@@ -557,6 +579,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(monkeypatch, tmp_path)
         ("target", 16),
         ("draft_extend", 16),
         ("draft_experts", 16),
+        *([] if prefill_graph_max_tokens else _eager_extend_events(16, True)),
         "draft",
     ]
     assert not tuning_module.is_warming_up()
@@ -587,6 +610,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
             world_group=(0, 1, 2, 3),
             global_rank=2,
             prefill_only=True,
+            query_shard_size=4,
         ),
         forward=forward,
         input_buffers=_InputBuffersDouble(
@@ -855,6 +879,9 @@ class _CaptureExecutor:
     def __init__(self, *, forward_step, prefill_graph, drafter, enable_cudagraph_gc):
         self.config = _CaptureConfig(enable_cudagraph_gc=enable_cudagraph_gc)
         self.device = "cpu"
+        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            False, device=self.device
+        )
         self.forward_step = forward_step
         self.prefill_graph = prefill_graph
         self.drafter = drafter
@@ -1222,7 +1249,9 @@ class _SituLaunchDouble:
         output,
         enable_pdl,
         do_finalize,
+        routing_metadata,
     ):
+        assert routing_metadata is None
         assert x is self.prepared_x
         assert hidden_states_scale.data_ptr() == self.prepared_scales.data_ptr()
         mode = "kernel_routing" if topk_ids is None else "precomputed_topk"
@@ -1265,6 +1294,8 @@ def _situ_backend(monkeypatch, calls, fail, tuning):
     monkeypatch.setattr(mxfp4_module, "_call_mxfp4_situ_moe", launch)
     monkeypatch.setattr(mxfp4_module, "mxfp8_quantize", quantizer)
     monkeypatch.setattr(mxfp4_module, "is_autotuning", lambda: tuning)
+    # The doubles keep routing inside the launch, as FlashInfer does without a tile.
+    monkeypatch.setattr(mxfp4_module, "_mxfp4_situ_routing_slot", lambda *args: None)
     return quantizer
 
 
@@ -1278,14 +1309,12 @@ class _SituWeightsDouble:
         hidden_size_original,
         top_k=2,
         num_experts=4,
-        situ_output_buffer=None,
     ):
         self.hidden_size_padded = hidden_size_padded
         self.hidden_size_original = hidden_size_original
         self.w2_weight_scale = torch.empty(num_experts, hidden_size_padded)
         self.top_k = top_k
         self.num_experts = num_experts
-        self._situ_output_buffer = situ_output_buffer
 
 
 def _situ_plan(routing_mode):
@@ -1340,9 +1369,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
     inputs = [t for t in (x, logits, ids, weights) if t is not None]
     before = [t.clone() for t in inputs]
     out = torch.full((3, 8), -1, dtype=torch.bfloat16)
-    w = _SituWeightsDouble(
-        hidden_size_padded=8, hidden_size_original=6, situ_output_buffer=out
-    )
+    w = _SituWeightsDouble(hidden_size_padded=8, hidden_size_original=6)
     result = moe_module.moe_apply(
         plan=plan,
         x=x,
@@ -1358,6 +1385,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
         shared_input=None,
         shared_weight=None,
         shared_out=None,
+        out=out if do_finalize else None,
     )
     actual = ("kernel_routing" if ids is None else "precomputed_topk", do_finalize)
     modes = (
@@ -1418,9 +1446,7 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
     _pin_situ_selection(monkeypatch)
     plan = _situ_plan(None)
     out = torch.full((3, 8), -1, dtype=torch.bfloat16)
-    w = _SituWeightsDouble(
-        hidden_size_padded=8, hidden_size_original=8, situ_output_buffer=out
-    )
+    w = _SituWeightsDouble(hidden_size_padded=8, hidden_size_original=8)
     with pytest.raises(RuntimeError, match="profiling failed"):
         moe_module.moe_apply(
             plan=plan,
@@ -1437,8 +1463,41 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            out=out,
         )
     assert len(calls) == 1
+    assert torch.all(out == -1)
+
+
+@requires_situ_apply
+@pytest.mark.parametrize("case", ["out_without_finalize", "defer_without_support"])
+def test_moe_apply_rejects_output_requests_the_plan_cannot_honor(monkeypatch, case):
+    calls = []
+    _situ_backend(monkeypatch, calls, False, False)
+    _pin_situ_selection(monkeypatch)
+    plan = _situ_plan(None)
+    assert plan["supports_out"] and not plan["supports_defer_topk_reduce"]
+    out = torch.full((3, 8), -1, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="selected MoE plan cannot"):
+        moe_module.moe_apply(
+            plan=plan,
+            x=torch.ones(3, 6, dtype=torch.bfloat16),
+            w=_SituWeightsDouble(hidden_size_padded=8, hidden_size_original=6),
+            router_logits=torch.ones(3, 4),
+            topk_weights=None,
+            topk_ids=None,
+            num_tokens_global=3,
+            max_num_tokens_per_gpu=3,
+            do_finalize=case != "out_without_finalize",
+            low_latency=False,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+            out=out if case == "out_without_finalize" else None,
+            defer_topk_reduce=case == "defer_without_support",
+        )
+    assert calls == []
     assert torch.all(out == -1)
 
 
@@ -1513,6 +1572,7 @@ def test_situ_shared_launcher_preserves_ep_routing_and_return_contract(
         output=output,
         enable_pdl=True,
         do_finalize=finalize,
+        routing_metadata=None,
     )
     assert len(fi.calls) == 1
     args = fi.calls[0]
@@ -2179,6 +2239,39 @@ def test_mm_runs_the_pinned_tgv_tile_only_before_serving(
     assert len(generic_calls) == int(not routed)
 
 
+@pytest.mark.parametrize("tactic", [None, 21])
+@pytest.mark.parametrize("serving", [False, True])
+def test_qkvfab_projection_runs_the_pinned_tgv_tile_only_before_serving(
+    monkeypatch, tactic, serving
+):
+    """K3's KDA input projection asks the TGV policy about the rows its own
+    dispatch leaves to torch.mm, only before serving, and runs the tactic
+    the adapter picks."""
+    decisions, tgv_calls = [], []
+    monkeypatch.setattr(gemm_module, "autotune_bf16_gemm", lambda *args: None)
+    monkeypatch.setattr(
+        gemm_module,
+        "flashinfer_tgv_decode_tactic",
+        lambda a, b, out: decisions.append((a, b, out)) or tactic,
+    )
+    monkeypatch.setattr(
+        gemm_module,
+        "flashinfer_tgv_decode_gemm",
+        lambda a, b, out, chosen: tgv_calls.append(chosen) or a @ b.T,
+    )
+    monkeypatch.setattr(gemm_module, "is_serving", lambda: serving)
+    x = torch.randn(48, 16, dtype=torch.bfloat16)
+    w = torch.randn(24, 16, dtype=torch.bfloat16)
+    result = gemm_module.kimi3_qkvfab_projection(x, w)
+    torch.testing.assert_close(result, x @ w.T)
+    if serving:
+        assert decisions == []
+    else:
+        ((a, weight, destination),) = decisions
+        assert a is x and weight is w and destination is None
+    assert tgv_calls == ([tactic] if not serving and tactic is not None else [])
+
+
 # ---------------------------------------------------------------------------
 # Dense unquantized apply
 # ---------------------------------------------------------------------------
@@ -2281,8 +2374,9 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
     )
     executor.device_module = device_module
     executor.execution_stream = _StreamDouble("serving", log)
-    platform = type("_Platform", (), {"is_npu": is_npu})()
+    platform = type("_Platform", (), {"is_npu": is_npu, "is_cdna4": False})()
     monkeypatch.setattr(executor_module, "current_platform", lambda: platform)
+    monkeypatch.setattr(executor_module, "extra_warmup_forward_rows", lambda _: ())
     for name in ("load_autotune_cache", "save_autotune_cache"):
         monkeypatch.setattr(executor_module, name, lambda *args: None)
     monkeypatch.setattr(executor_module, "set_autotune_process_group", lambda g: None)

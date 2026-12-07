@@ -48,8 +48,7 @@ namespace {
 
 static_assert(
     std::is_same_v<decltype(std::declval<fsm::SchedulePrefillFirstChunkEvent&>()(std::declval<fsm::Submitted&&>())),
-                   std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling, fsm::RemotePrefilling,
-                                fsm::PeerLanding>>);
+                   std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling, fsm::RemotePrefilling>>);
 static_assert(std::is_same_v<decltype(std::declval<fsm::SchedulePrefillEvent&>()(std::declval<fsm::Prefilling&&>())),
                              std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling>>);
 
@@ -5391,9 +5390,9 @@ TEST_F(JunctionCutSuite, CutsTheFirstChunkAtTheJunctionAndPublishesTheCheckpoint
     EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{6}) << "the chunk ends at the junction";
     const std::vector<std::int32_t> state_row = batch->BlockTables().at("state").at(0);
     ASSERT_EQ(state_row.size(), 2u);
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("state"), state_row[0]), 1)
-        << "no checkpoint: the chunk starts from a zeroed block";
+    EXPECT_EQ(state_row[0], 0) << "no checkpoint: a cold-start chunk leaves slot 0 null";
     EXPECT_NE(state_row[1], 0);
+    EXPECT_EQ(plan.pages_to_zero.at("state"), std::vector<std::int32_t>{state_row[1]});
     SendForwardDone("first");
     const PrefixHitStats at_first = scheduler_->GetHostCacheStats().prefix_hits;
     EXPECT_EQ(at_first.unresumable_kv_tokens, 6u) << "first's six cached KV tokens are recomputed";
@@ -8372,10 +8371,12 @@ TEST_F(BoundedReplaySuite, FirstChunkAfterHitReplaysWindow) {
         EXPECT_EQ(full_row[slot], r1_rows.at("full").at(slot)) << "full slot " << slot;
     }
     EXPECT_GT(full_row[4], 0);
-    // Replayable groups: holes below s=16, private pages from there through
-    // the 40 computed tokens plus the decode slot.
-    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/16 / 4, /*min_pages=*/41 / 4 + 1, "swa");
-    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/16 / 2, /*min_pages=*/41 / 2 + 1, "tail");
+    // Replayable groups: each materializes only its trailing retention window
+    // (swa window 16 -> from token 25, page 6; tail window 2 -> from token 39,
+    // page 19) through the 40 computed tokens plus the decode slot; interior
+    // slots below stay null holes.
+    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/25 / 4, /*min_pages=*/41 / 4 + 1, "swa");
+    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/39 / 2, /*min_pages=*/41 / 2 + 1, "tail");
 
     // Progress is the chunk, not the replay: r2 decodes from position 40 and
     // frees everything on finish.
@@ -8621,8 +8622,10 @@ TEST_F(BoundedReplayPrefillRoleSuite, LocalHitReplaysAndTheTailIsWhatTransfers) 
     EXPECT_EQ(op->extend_replay_lens.at(0), kReplayWindow);
     EXPECT_EQ(op->input_lengths.at(0), kReplayWindow + 8);
     EXPECT_EQ(op->input_ids, Slice(tokens, 16, 40));
-    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/16 / 4, /*min_pages=*/40 / 4, "swa");
-    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/16 / 2, /*min_pages=*/40 / 2, "tail");
+    // The replayable groups materialize only their trailing retention windows
+    // (matching the tail the decode peer lands below).
+    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/25 / 4, /*min_pages=*/40 / 4, "swa");
+    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/39 / 2, /*min_pages=*/40 / 2, "tail");
 }
 
 class BoundedReplayDecodeRoleSuite : public BoundedReplayPrefillRoleSuite {

@@ -180,23 +180,17 @@ def _normalize_kv_cache(kv_cache: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"unsupported kv_cache shape {tuple(kv_cache.shape)}")
 
 
-def mla_decode_fwd(
+def _check_decode_args(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
     out: torch.Tensor,
-    page_table: torch.Tensor,
-    cache_seqlens: torch.Tensor,
-    max_seqlen_k: int,
-    qk_nope_head_dim: int,
+    lse: torch.Tensor | None,
     kv_lora_rank: int,
     qk_rope_head_dim: int,
-    softmax_scale: float,
-    *,
-    logit_cap: float = 0.0,
-    lse: torch.Tensor | None = None,
-    window_left: int = -1,
-    noncausal_block_size: int = 1,
-) -> None:
+    window_left: int,
+    noncausal_block_size: int,
+) -> torch.Tensor:
+    """Validate a decode launch; return the cache as [pages, page, 1, dim]."""
     if q.dim() != 4:
         raise ValueError(
             f"q must have shape [B, q_len, H, R + rope], got {tuple(q.shape)}"
@@ -244,6 +238,36 @@ def mla_decode_fwd(
         )
     if kv_cache.stride(-1) != 1:
         raise ValueError("kv_cache must have contiguous last dimension")
+    return kv_cache
+
+
+def mla_decode_fwd(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    out: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_k: int,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    softmax_scale: float,
+    *,
+    logit_cap: float = 0.0,
+    lse: torch.Tensor | None = None,
+    window_left: int = -1,
+    noncausal_block_size: int = 1,
+) -> None:
+    kv_cache = _check_decode_args(
+        q,
+        kv_cache,
+        out,
+        lse,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        window_left,
+        noncausal_block_size,
+    )
 
     block_n = 16
     block_r = triton.next_power_of_2(kv_lora_rank)

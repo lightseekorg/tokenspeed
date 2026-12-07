@@ -87,7 +87,7 @@ def load_peer_copy_module():
     from tokenspeed_kernel.thirdparty.flashinfer.jit import build_cuda_module
 
     return build_cuda_module(
-        "tokenspeed_peer_copy_v3", [Path(__file__).with_name("peer_copy.cu")]
+        "tokenspeed_peer_copy_v5", [Path(__file__).with_name("peer_copy.cu")]
     )
 
 
@@ -113,7 +113,7 @@ class CopyEngineWorker:
     def __init__(
         self, device: torch.device, stream: torch.cuda.Stream, batch_copies: int
     ) -> None:
-        """Start the worker thread.
+        """Attach to the copy stream's ordered submitter.
 
         Args:
             device: GPU the copies run on.
@@ -160,8 +160,13 @@ class CopyEngineWorker:
         """Block, without the GIL, until ``job``'s ready-flag write is enqueued."""
         self._module.wait_submitted(self._handle, job)
 
+    def drain(self) -> None:
+        """Block until this handle's queued fetches have been submitted."""
+        if self._handle is not None:
+            self._module.drain(self._handle)
+
     def close(self) -> None:
-        """Submit the queued fetches and stop the worker thread."""
+        """Submit this handle's queued fetches and release its worker reference."""
         if self._handle is not None:
             self._module.destroy_worker(self._handle)
             self._handle = None

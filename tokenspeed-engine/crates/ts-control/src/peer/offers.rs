@@ -542,8 +542,8 @@ impl Offers {
                 Some(Message::Grant(v.key.clone(), r.offer.clone(), ok))
             }
             Phase::Closing(d) if ok => {
-                // Unanimous drain consensus: every member has zero in-flight
-                // Disk pushes for this offer. Release scheduler pins in lockstep
+                // Every member has drained or crossed the bound for its revoked
+                // Disk pushes. Release scheduler pins in lockstep
                 // on the exact same round across all mirrored members. If
                 // `close_peer_offer` unexpectedly fails, retain `held = true`
                 // so the record stays unpruned and `expire()` retries release.
@@ -575,7 +575,14 @@ mod verification {
 
     struct DummyPusher;
     impl PagePusher for DummyPusher {
-        fn push(&self, _: &str, _: &str, _: Duration, _: Vec<PushItem>) -> Result<(), String> {
+        fn push(
+            &self,
+            _: (u64, u64),
+            _: &str,
+            _: &str,
+            _: Duration,
+            _: Vec<PushItem>,
+        ) -> Result<(), String> {
             Ok(())
         }
     }

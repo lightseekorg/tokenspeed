@@ -12,19 +12,37 @@ bias of a shard column lands on the rank that owns that column's base logit.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 import torch
+from tokenspeed_kernel.ops.sampling import (
+    DsparkMarkovSampleWorkspace,
+    dspark_markov_sample_workspace,
+    dspark_markov_softmax,
+    dspark_probs_scatter_and_sample,
+)
+from tokenspeed_kernel.ops.sampling.packed_verify import (
+    DRAFT_POS_HASH_MUL,
+    RNG_TAG_DRAFT,
+)
 from tokenspeed_kernel.ops.sampling.triton import (
     dspark_block_candidate_tiles,
     dspark_block_greedy_resolve,
     dspark_block_greedy_step,
 )
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
-from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_exchange_input,
+    all_gather_single,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 
 
 class DSparkVanillaMarkov(nn.Module):
@@ -60,9 +78,13 @@ def dspark_greedy_workspace(
         candidates they are still resolving -- and, when the head spans
         several ranks, the ``[max_rows, tiles]`` buffer this rank scores into
         before the gather. A single rank scores straight into its slot, so
-        ``partials`` is None.
+        ``partials`` is None. ``max_rows`` is rounded up to an even count, so
+        an odd batch's gather can carry a padding row (see
+        ``sample_dspark_block_greedy``).
     """
     tiles = dspark_block_candidate_tiles(local_vocab)
+    if tp_size > 1:
+        max_rows += max_rows % 2
     candidates = torch.empty(
         (2, tp_size, max_rows, tiles), dtype=torch.int64, device=device
     )
@@ -124,17 +146,29 @@ def sample_dspark_block_greedy(
         raise ValueError("DSpark greedy workspace does not cover the batch")
     if partials is not None and partials.shape != (capacity, tiles):
         raise ValueError("DSpark greedy workspace does not cover the batch")
-    slots = [
-        candidates[slot].view(-1)[: tp_size * rows * tiles].view(tp_size, rows, tiles)
+    gathered_rows = rows
+    sent = None
+    if partials is not None and current_platform().is_cdna4:
+        # Score into the group's Iris pull exchange input, which the gather
+        # then pulls in place instead of through RCCL. It takes 16-byte rank
+        # shares: an odd ``rows * tiles`` sends one padding row, which the
+        # kernels step over.
+        gathered_rows = min(capacity, rows + rows * tiles % 2)
+        sent = acquire_exchange_input(
+            gathered_rows * tiles * partials.element_size(), partials, tp_group
+        ).view(torch.int64)
+    elif partials is not None:
+        sent = partials.view(-1)[: rows * tiles]
+    gathered = [
+        candidates[slot]
+        .view(-1)[: tp_size * gathered_rows * tiles]
+        .view(tp_size, gathered_rows, tiles)
         for slot in range(2)
     ]
+    slots = [buffer[:, :rows] for buffer in gathered]
     for step in range(block):
         previous, current = slots[(step - 1) % 2], slots[step % 2]
-        scored = (
-            current[0]
-            if partials is None
-            else partials.view(-1)[: rows * tiles].view(rows, tiles)
-        )
+        scored = current[0] if sent is None else sent[: rows * tiles].view(rows, tiles)
         dspark_block_greedy_step(
             local_base_logits,
             step,
@@ -147,7 +181,126 @@ def sample_dspark_block_greedy(
             scored,
             output,
         )
-        if partials is not None:
-            all_gather_single(current.view(-1), scored.view(-1), tp_group)
+        if sent is not None:
+            all_gather_single(gathered[step % 2].view(-1), sent, tp_group)
     dspark_block_greedy_resolve(slots[(block - 1) % 2], output, block - 1)
+    return output
+
+
+@dataclass(frozen=True)
+class DsparkSampledWorkspace:
+    """Static CUDA-graph-safe workspace for fused sampled DSpark Markov walks."""
+
+    kernel_ws: DsparkMarkovSampleWorkspace
+    topk_topp_ws: torch.Tensor | None
+    pools: SpeculativeSamplingPools
+    renorm_probs: Callable[..., torch.Tensor]
+
+
+def dspark_sampled_workspace(
+    *,
+    max_rows: int,
+    vocab_size: int,
+    rank: int,
+    embed_dtype: torch.dtype,
+    pools: SpeculativeSamplingPools,
+    topk_topp_workspace_bytes: int,
+    renorm_probs: Callable[..., torch.Tensor],
+    device: torch.device | str,
+) -> DsparkSampledWorkspace:
+    """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`."""
+    kernel_ws = dspark_markov_sample_workspace(
+        max_rows=max_rows,
+        vocab_size=vocab_size,
+        rank=rank,
+        embed_dtype=embed_dtype,
+        device=device,
+    )
+    topk_topp_ws = (
+        torch.empty((topk_topp_workspace_bytes,), dtype=torch.uint8, device=device)
+        if topk_topp_workspace_bytes > 0
+        else None
+    )
+    return DsparkSampledWorkspace(
+        kernel_ws=kernel_ws,
+        topk_topp_ws=topk_topp_ws,
+        pools=pools,
+        renorm_probs=renorm_probs,
+    )
+
+
+def sample_dspark_block_sampled(
+    local_base_logits: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    markov_head: DSparkVanillaMarkov,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    start_pos: torch.Tensor,
+    draft_probs: torch.Tensor,
+    workspace: DsparkSampledWorkspace,
+    vocab_size: int,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
+
+    Args:
+        local_base_logits: ``[rows, block, local_vocab]`` FP32 base logits on rank.
+        bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
+        markov_head: Bigram table and unsharded projection (TP1).
+        slots: ``[rows]`` request pool indices reading scalars and Philox seeds.
+        write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
+        start_pos: ``[rows]`` base token positions for Philox proposal keying.
+        draft_probs: ``[pool_rows, width, vocab_size]`` verifier proposal table.
+        workspace: Static sampled workspace from :func:`dspark_sampled_workspace`.
+        vocab_size: Real vocabulary width clipped from ``local_base_logits``.
+        output: ``[rows, block]`` int32 destination filled in place.
+
+    Returns:
+        ``output``, filled in place.
+    """
+    rows, block, _ = local_base_logits.shape
+    if rows == 0:
+        return output
+    embedding_weight = markov_head.embedding.weight
+    projection_weight = markov_head.projection.weight
+    pools = workspace.pools
+    kernel_ws = workspace.kernel_ws
+    base_positions = start_pos.to(torch.int64)
+    for step in range(block):
+        probs = dspark_markov_softmax(
+            local_base_logits,
+            step,
+            bonus_token_ids,
+            embedding_weight,
+            projection_weight,
+            slots,
+            pools.temperature,
+            pools.top_k,
+            pools.top_p,
+            pools.seed,
+            kernel_ws,
+            vocab_size,
+            prepare_step_inputs=(step == 0),
+        )
+        filtered = workspace.renorm_probs(
+            probs,
+            kernel_ws.top_ks[:rows],
+            kernel_ws.top_ps[:rows],
+            workspace=workspace.topk_topp_ws,
+        )
+        dspark_probs_scatter_and_sample(
+            filtered,
+            write_slots,
+            draft_probs,
+            step,
+            kernel_ws.seeds[:rows],
+            base_positions,
+            1 + (step + 1) * DRAFT_POS_HASH_MUL,
+            RNG_TAG_DRAFT,
+            embedding_weight,
+            output,
+            kernel_ws,
+            vocab_size,
+            gather_next_embed=(step + 1 < block),
+        )
     return output

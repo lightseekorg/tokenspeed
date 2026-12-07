@@ -1,5 +1,18 @@
 # GDN kernels
 
+## Indexed prefill state
+
+`gdn_chunk_prefill` accepts `GdnPrefillStatePages` when the selected scan
+supports separate read and write indices. It reads the K-last state pool and
+writes final states back through those indices. A read index of `-1` starts
+from zero and a write index of `-1` skips the store. Several sequences can
+read the same prefix page. Each working page that is written belongs to one
+sequence in the scan. CUDA Graph replay refreshes the indices at fixed
+addresses. An unused request slot repeats the preceding token offset and
+sets both indices to `-1`. The scan skips the slot, so a full token bucket
+can be replayed with fewer active requests. The indexed checkpoint scratch
+uses the pool dtype.
+
 ## Triton prefill KKT
 
 Accumulate `K @ K.T` before applying the row-wise beta scaling. This avoids

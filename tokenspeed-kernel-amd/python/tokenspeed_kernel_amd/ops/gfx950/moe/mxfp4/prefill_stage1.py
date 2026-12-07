@@ -32,10 +32,11 @@ by walking the ``sorted_token_ids`` / ``sorted_expert_ids`` arrays
 produced by the upstream routing kernel.
 
 Kernel shape:
-  BLOCK_M in {32, 64, 128}, BLOCK_N = 128, BLOCK_K = 256, with one
-  accumulator group per 32-row quarter. The 32-row variant is limited to
-  E4M3 activations. Interleaved W13 weights are consumed as one contiguous
-  128-column MFMA tile and split into 64 gate/up outputs in the epilogue.
+  BLOCK_M in {32, 64, 128}, normally BLOCK_N = 128, and BLOCK_K = 256,
+  with one accumulator group per 32-row quarter. Four-wave 64-row E2M1 N16
+  tiles instead use BLOCK_N = 256. The 32-row variant is limited to E4M3
+  activations. Interleaved W13 weights are consumed as one contiguous MFMA
+  tile and split into gate/up outputs in the epilogue.
   K-loop pipelining: 2-slot LDS ping-pong for A data, direct VGPR loads
   for A scales, and 2-slot VGPR ping-pong for B data and B scales;
   B[k+1] is issued at the top of tile k so its VMEM latency hides behind
@@ -104,6 +105,7 @@ _NUM_XCDS = 8
 B_LAYOUT_MFMA16 = gl.constexpr(0)
 B_LAYOUT_GDOT128 = gl.constexpr(1)
 B_LAYOUT_N16 = gl.constexpr(2)
+_LOG2_E = gl.constexpr(1.4426950408889634)
 
 
 def _b_preshuffle_3d(b: torch.Tensor) -> torch.Tensor:
@@ -167,6 +169,21 @@ def _cdna4_scale_row_part(rows, K_PACKED_TOTAL: gl.constexpr):
 
 
 @gluon.jit
+def _finish_a_scale(scale, SCALE_LAYOUT: gl.constexpr):
+    scale = gl.permute(gl.reshape(scale, [16, 4, 2, 2]), [3, 0, 2, 1])
+    return gl.convert_layout(gl.reshape(scale, [32, 8]), SCALE_LAYOUT)
+
+
+@gluon.jit
+def _finish_b_scale(scale, b_scale_shift, SCALE_LAYOUT: gl.constexpr):
+    scale = scale.to(gl.uint32, bitcast=True) >> b_scale_shift
+    scale = gl.join(scale.to(gl.uint8), (scale >> 16).to(gl.uint8))
+    scale = gl.permute(scale, [0, 1, 2, 4, 3])
+    scale = gl.reshape(scale, [scale.shape[0] * 32, 8])
+    return gl.convert_layout(scale, SCALE_LAYOUT)
+
+
+@gluon.jit
 def _load_a_scale_vgpr(
     a_scales_ptr,
     a_scale_base_offsets,
@@ -176,6 +193,7 @@ def _load_a_scale_vgpr(
     A_SCALE_K_STEP: gl.constexpr,
     SCALE_LAYOUT: gl.constexpr,
     DWORD: gl.constexpr,
+    RAW: gl.constexpr = False,
 ):
     # Direct-to-VGPR A-scale load in the same CDNA4-swizzled scale contract
     # used by decode. ``a_scale_base_offsets`` is group-0, current pid_m,
@@ -188,8 +206,8 @@ def _load_a_scale_vgpr(
             ptr=a_scales_ptr + (GROUP_IDX * group_stride + tile_k * A_SCALE_K_STEP),
             offsets=a_scale_base_offsets,
         )
-        scale = gl.permute(gl.reshape(scale, [16, 4, 2, 2]), [3, 0, 2, 1])
-        scale = gl.convert_layout(gl.reshape(scale, [32, 8]), SCALE_LAYOUT)
+        if not RAW:
+            scale = _finish_a_scale(scale, SCALE_LAYOUT)
     else:
         scale = gl.amd.cdna4.buffer_load(
             ptr=a_scales_ptr,
@@ -277,6 +295,7 @@ def _load_b_scale_dword(
     k,
     b_scale_k_step: gl.constexpr,
     SCALE_LAYOUT: gl.constexpr,
+    RAW: gl.constexpr = False,
 ):
     # ``b_scale_offs`` is [G, 2, 16, 4] dwords over 32-row group g, row half
     # h, row r and K group kk. Dword (g, r, kk) holds rows r and r + 16 for K
@@ -285,11 +304,9 @@ def _load_b_scale_dword(
     scale = gl.amd.cdna4.buffer_load(
         ptr=b_scales_dword_ptr + k * (b_scale_k_step // 4), offsets=b_scale_offs
     )
-    scale = scale.to(gl.uint32, bitcast=True) >> b_scale_shift
-    scale = gl.join(scale.to(gl.uint8), (scale >> 16).to(gl.uint8))
-    scale = gl.permute(scale, [0, 1, 2, 4, 3])
-    scale = gl.reshape(scale, [scale.shape[0] * 32, 8])
-    return gl.convert_layout(scale, SCALE_LAYOUT)
+    if not RAW:
+        scale = _finish_b_scale(scale, b_scale_shift, SCALE_LAYOUT)
+    return scale
 
 
 @gluon.jit
@@ -307,6 +324,7 @@ def _load_b_pair_vgpr(
     b_scale_shift,
     SCALE_LAYOUT: gl.constexpr,
     SCALE_DWORD: gl.constexpr,
+    RAW_SCALE: gl.constexpr = False,
 ):
     primary = _load_b_data_vgpr(b_base_ptr, offs_b_primary, b_data_k_off)
     if INTERLEAVED:
@@ -318,6 +336,7 @@ def _load_b_pair_vgpr(
                 tile_k,
                 b_scale_k_step,
                 SCALE_LAYOUT,
+                RAW_SCALE,
             )
         else:
             primary_scale = _load_b_scale_vgpr(
@@ -425,9 +444,19 @@ def _apply_gate_activation(
     if DO_SITU:
         gate = gate.to(gl.bfloat16).to(gl.float32)
         up = up.to(gl.bfloat16).to(gl.float32)
-        gate = ALPHA * gl.extra.libdevice.tanh(gate / ALPHA) / (1.0 + gl.exp(-gate))
-        up = LINEAR_BETA * gl.extra.libdevice.tanh(up / LINEAR_BETA)
-        return gate * up
+        # Fast-math evaluation of the same SiTU formula, using
+        # tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|)).
+        # Hardware exp2 and fast_dividef change FP32 rounding; libdevice tanh
+        # and IEEE divisions made this epilogue cost about as much as the K loop.
+        # If exp(-gate) overflows, the infinite denominator gives the correct zero.
+        t_gate = gl.exp2((-2.0 * _LOG2_E / ALPHA) * gl.abs(gate))
+        t_up = gl.exp2((-2.0 * _LOG2_E / LINEAR_BETA) * gl.abs(up))
+        e_gate = gl.exp2(-_LOG2_E * gate)
+        out = (ALPHA * LINEAR_BETA) * gl.extra.libdevice.fast_dividef(
+            (1.0 - t_gate) * (1.0 - t_up),
+            (1.0 + t_gate) * (1.0 + t_up) * (1.0 + e_gate),
+        )
+        return gl.where((gate < 0.0) != (up < 0.0), -out, out)
     if LIMIT > 0.0:
         gate = gl.minimum(gate, LIMIT)
         up = gl.minimum(gl.maximum(up, -LIMIT), LIMIT)
@@ -1029,8 +1058,9 @@ def gluon_mxfp4_moe_stage1_kernel(
 ):
     """Stage 1 kernel with per-token A gather and fused SwiGLU.
 
-    Tile config: ``BLOCK_M x 128 x 256`` (M x N x K), with ``BLOCK_M``
-    in ``{16, 32, 64, 128}``; 16-row tiles use E2M1 activations. MFMA target:
+    Tile config: ``BLOCK_M x BLOCK_N x 256`` (M x N x K), with ``BLOCK_M``
+    in ``{16, 32, 64, 128}``. ``BLOCK_N`` is normally 128; it is 256 only
+    for four-wave, 64-row E2M1 N16 tiles. Sixteen-row tiles use E2M1. MFMA target:
     ``v_mfma_scale_f32_16x16x128_f8f6f4`` (gfx950, AMDMFMALayout
     version=4). Each CTA owns ``BLOCK_N / 2`` output columns for interleaved
     W13 (gdot128 or N16 banks) or ``BLOCK_N`` columns for the separate gate/up
@@ -1052,7 +1082,17 @@ def gluon_mxfp4_moe_stage1_kernel(
         or (BLOCK_M == 16 and A_FORMAT == "e2m1"),
         "stage1 kernel requires BLOCK_M in {32, 64, 128}, or 16 for E2M1",
     )
-    gl.static_assert(BLOCK_N == 128, "stage1 kernel requires BLOCK_N=128")
+    gl.static_assert(
+        BLOCK_N == 128
+        or (
+            BLOCK_N == 256
+            and BLOCK_M == 64
+            and NUM_WARPS == 4
+            and A_FORMAT == "e2m1"
+            and B_LAYOUT == B_LAYOUT_N16
+        ),
+        "stage1 kernel requires BLOCK_N=128, or 256 for 4-wave 64-row E2M1 N16 tiles",
+    )
     gl.static_assert(BLOCK_K == 256, "stage1 kernel requires BLOCK_K=256")
     gl.static_assert(
         NUM_WARPS == max(1, BLOCK_M // 32)
@@ -1546,9 +1586,25 @@ def gluon_mxfp4_moe_stage1_kernel(
     smem_a_slot0 = smem_a.index(0)
     smem_a_slot1 = smem_a.index(1)
 
+    # K is 2 * K_PACKED_TOTAL, so the K loop's trip count is static.
+    num_k_iter: gl.constexpr = (2 * K_PACKED_TOTAL + BLOCK_K - 1) // BLOCK_K
+    # Steady tiles: 0 .. num_k_iter-2 (last tile handled in drain).
+    steady_iters: gl.constexpr = num_k_iter - 1
+    unrolled_iters: gl.constexpr = steady_iters // 2
+    peel_iters: gl.constexpr = steady_iters % 2
+
+    # 256-column narrow tiles run two waves per SIMD with registers to spare,
+    # so B[k+2] can be pinned ahead of the MFMAs: scheduling barriers keep the
+    # A[k+1] scale loads ahead of B[k+2] (the end-of-tile wait then leaves
+    # B[k+2] in flight) and keep the scale unpacking after the MFMAs, so the
+    # scales are loaded raw and unpacked at the slot swap.
+    RAW_SCALES: gl.constexpr = (
+        BLOCK_N == 256 and EARLY_A and INTERLEAVED and A_SCALE_DWORD and B_SCALE_DWORD
+    )
     # ---- 1-tile prologue ------------------------------------------------
-    # Prefetch A[0] data into LDS slot 0, load B[0] into VGPRs. A-scale is
-    # direct-to-VGPR in the decode/CDNA4-swizzled layout.
+    # Prefetch A[0] data into LDS slot 0, load B[0] (and B[1] for narrow
+    # tiles) into VGPRs. A-scale is direct-to-VGPR in the decode/CDNA4-swizzled
+    # layout.
     _prefetch_a_data_lds(
         smem_a_slot0,
         a_base_ptr,
@@ -1574,6 +1630,23 @@ def gluon_mxfp4_moe_stage1_kernel(
         b_scale_layout,
         B_SCALE_DWORD,
     )
+    if EARLY_A and num_k_iter > 1:
+        next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
+            b_base_ptr,
+            b_scales_ptr_e,
+            offs_b_gate,
+            offs_b_up,
+            b_off_gate,
+            b_off_up,
+            B_DATA_K_STEP,
+            1,
+            B_SCALE_K_STEP,
+            INTERLEAVED,
+            b_scale_shift,
+            b_scale_layout,
+            B_SCALE_DWORD,
+            RAW_SCALES,
+        )
 
     cdna4_async_copy.wait_group(0)
     cur_a_group0 = _read_a_lds_group(
@@ -1638,16 +1711,14 @@ def gluon_mxfp4_moe_stage1_kernel(
             (GROUP_MFMA_M, BLOCK_N), dtype=gl.float32, layout=mfma_layout
         )
 
-    num_k_iter = gl.cdiv(K, BLOCK_K)
-    # Steady tiles: 0 .. num_k_iter-2 (last tile handled in drain).
-    steady_iters = num_k_iter - 1
-    unrolled_iters = steady_iters // 2
-    peel_iters = steady_iters % 2
-
     # ---- 2x-unrolled steady-state K-loop with B VGPR ping-pong -------
     # Per tile body: issue B[k+1] loads FIRST (overlap with MFMA),
     # then compute with A[k]+B[k], prefetch A[k+1] to LDS, swap slots.
-    for unrolled_k in range(unrolled_iters):
+    # Narrow tiles (EARLY_A) instead issue A[k+1] first and B[k+2] after it,
+    # so the end-of-tile wait for A[k+1] leaves B[k+2] in flight. The tile
+    # indices below are tensors, so the static B[k+2] guards use the loop
+    # variables.
+    for unrolled_k in gl.static_range(unrolled_iters):
         tile0_k = unrolled_k * 2
         tile1_k = tile0_k + 1
 
@@ -1658,21 +1729,22 @@ def gluon_mxfp4_moe_stage1_kernel(
         nxt_b_scale_k = tile0_k + 1
 
         # Issue B[k+1] loads early for overlap with MFMA below.
-        next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
-            b_base_ptr,
-            b_scales_ptr_e,
-            offs_b_gate,
-            offs_b_up,
-            b_off_gate,
-            b_off_up,
-            nxt_b_data_off,
-            nxt_b_scale_k,
-            B_SCALE_K_STEP,
-            INTERLEAVED,
-            b_scale_shift,
-            b_scale_layout,
-            B_SCALE_DWORD,
-        )
+        if not EARLY_A:
+            next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
+                b_base_ptr,
+                b_scales_ptr_e,
+                offs_b_gate,
+                offs_b_up,
+                b_off_gate,
+                b_off_up,
+                nxt_b_data_off,
+                nxt_b_scale_k,
+                B_SCALE_K_STEP,
+                INTERLEAVED,
+                b_scale_shift,
+                b_scale_layout,
+                B_SCALE_DWORD,
+            )
         if EARLY_A:
             _prefetch_a_data_lds(
                 smem_a_slot1,
@@ -1692,6 +1764,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 A_SCALE_K_STEP,
                 a_scale_group_layout,
                 A_SCALE_DWORD,
+                RAW_SCALES,
             )
             if BLOCK_M >= 64:
                 nxt_a_scale_group1 = _load_a_scale_vgpr(
@@ -1703,7 +1776,27 @@ def gluon_mxfp4_moe_stage1_kernel(
                     A_SCALE_K_STEP,
                     a_scale_group_layout,
                     A_SCALE_DWORD,
+                    RAW_SCALES,
                 )
+        if RAW_SCALES:
+            gl.amd.hint.sched_barrier()
+        if EARLY_A and unrolled_k * 2 + 2 < num_k_iter:
+            ahead_b_gate, ahead_b_up, ahead_bsc_gate, ahead_bsc_up = _load_b_pair_vgpr(
+                b_base_ptr,
+                b_scales_ptr_e,
+                offs_b_gate,
+                offs_b_up,
+                b_off_gate,
+                b_off_up,
+                (tile0_k + 2) * B_DATA_K_STEP,
+                tile0_k + 2,
+                B_SCALE_K_STEP,
+                INTERLEAVED,
+                b_scale_shift,
+                b_scale_layout,
+                B_SCALE_DWORD,
+                RAW_SCALES,
+            )
         # MFMA groups 0,1 with current A[k] + current B[k].
         gate_acc_group0, up_acc_group0 = _compute_gate_up_group(
             cur_a_group0,
@@ -1855,6 +1948,18 @@ def gluon_mxfp4_moe_stage1_kernel(
         b_scale_gate = next_bsc_gate
         cur_b_up = next_b_up
         b_scale_up = next_bsc_up
+        if EARLY_A and unrolled_k * 2 + 2 < num_k_iter:
+            next_b_gate = ahead_b_gate
+            next_bsc_gate = ahead_bsc_gate
+            next_b_up = ahead_b_up
+            next_bsc_up = ahead_bsc_up
+        if RAW_SCALES:
+            gl.amd.hint.sched_barrier()
+            a_scale_group0 = _finish_a_scale(a_scale_group0, a_scale_group_layout)
+            if BLOCK_M >= 64:
+                a_scale_group1 = _finish_a_scale(a_scale_group1, a_scale_group_layout)
+            b_scale_gate = _finish_b_scale(b_scale_gate, b_scale_shift, b_scale_layout)
+            b_scale_up = b_scale_gate
 
         # Swap A LDS slots.
         smem_a_slot0, smem_a_slot1 = smem_a_slot1, smem_a_slot0
@@ -1865,21 +1970,22 @@ def gluon_mxfp4_moe_stage1_kernel(
         nxt_b_data_off = (tile1_k + 1) * B_DATA_K_STEP
         nxt_b_scale_k = tile1_k + 1
 
-        next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
-            b_base_ptr,
-            b_scales_ptr_e,
-            offs_b_gate,
-            offs_b_up,
-            b_off_gate,
-            b_off_up,
-            nxt_b_data_off,
-            nxt_b_scale_k,
-            B_SCALE_K_STEP,
-            INTERLEAVED,
-            b_scale_shift,
-            b_scale_layout,
-            B_SCALE_DWORD,
-        )
+        if not EARLY_A:
+            next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
+                b_base_ptr,
+                b_scales_ptr_e,
+                offs_b_gate,
+                offs_b_up,
+                b_off_gate,
+                b_off_up,
+                nxt_b_data_off,
+                nxt_b_scale_k,
+                B_SCALE_K_STEP,
+                INTERLEAVED,
+                b_scale_shift,
+                b_scale_layout,
+                B_SCALE_DWORD,
+            )
         if EARLY_A:
             _prefetch_a_data_lds(
                 smem_a_slot1,
@@ -1899,6 +2005,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 A_SCALE_K_STEP,
                 a_scale_group_layout,
                 A_SCALE_DWORD,
+                RAW_SCALES,
             )
             if BLOCK_M >= 64:
                 nxt_a_scale_group1 = _load_a_scale_vgpr(
@@ -1910,7 +2017,27 @@ def gluon_mxfp4_moe_stage1_kernel(
                     A_SCALE_K_STEP,
                     a_scale_group_layout,
                     A_SCALE_DWORD,
+                    RAW_SCALES,
                 )
+        if RAW_SCALES:
+            gl.amd.hint.sched_barrier()
+        if EARLY_A and unrolled_k * 2 + 3 < num_k_iter:
+            ahead_b_gate, ahead_b_up, ahead_bsc_gate, ahead_bsc_up = _load_b_pair_vgpr(
+                b_base_ptr,
+                b_scales_ptr_e,
+                offs_b_gate,
+                offs_b_up,
+                b_off_gate,
+                b_off_up,
+                (tile1_k + 2) * B_DATA_K_STEP,
+                tile1_k + 2,
+                B_SCALE_K_STEP,
+                INTERLEAVED,
+                b_scale_shift,
+                b_scale_layout,
+                B_SCALE_DWORD,
+                RAW_SCALES,
+            )
         gate_acc_group0, up_acc_group0 = _compute_gate_up_group(
             cur_a_group0,
             a_scale_group0,
@@ -2055,31 +2182,44 @@ def gluon_mxfp4_moe_stage1_kernel(
         b_scale_gate = next_bsc_gate
         cur_b_up = next_b_up
         b_scale_up = next_bsc_up
+        if EARLY_A and unrolled_k * 2 + 3 < num_k_iter:
+            next_b_gate = ahead_b_gate
+            next_bsc_gate = ahead_bsc_gate
+            next_b_up = ahead_b_up
+            next_bsc_up = ahead_bsc_up
+        if RAW_SCALES:
+            gl.amd.hint.sched_barrier()
+            a_scale_group0 = _finish_a_scale(a_scale_group0, a_scale_group_layout)
+            if BLOCK_M >= 64:
+                a_scale_group1 = _finish_a_scale(a_scale_group1, a_scale_group_layout)
+            b_scale_gate = _finish_b_scale(b_scale_gate, b_scale_shift, b_scale_layout)
+            b_scale_up = b_scale_gate
 
         smem_a_slot0, smem_a_slot1 = smem_a_slot1, smem_a_slot0
 
     # ---- Peel loop (0 or 1 single-tile advance) ----------------------
-    peel_base = unrolled_iters * 2
-    for peel_k_offset in range(peel_iters):
+    peel_base: gl.constexpr = unrolled_iters * 2
+    for peel_k_offset in gl.static_range(peel_iters):
         pk = peel_base + peel_k_offset
         nxt_b_data_off = (pk + 1) * B_DATA_K_STEP
         nxt_b_scale_k = pk + 1
 
-        next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
-            b_base_ptr,
-            b_scales_ptr_e,
-            offs_b_gate,
-            offs_b_up,
-            b_off_gate,
-            b_off_up,
-            nxt_b_data_off,
-            nxt_b_scale_k,
-            B_SCALE_K_STEP,
-            INTERLEAVED,
-            b_scale_shift,
-            b_scale_layout,
-            B_SCALE_DWORD,
-        )
+        if not EARLY_A:
+            next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
+                b_base_ptr,
+                b_scales_ptr_e,
+                offs_b_gate,
+                offs_b_up,
+                b_off_gate,
+                b_off_up,
+                nxt_b_data_off,
+                nxt_b_scale_k,
+                B_SCALE_K_STEP,
+                INTERLEAVED,
+                b_scale_shift,
+                b_scale_layout,
+                B_SCALE_DWORD,
+            )
         if EARLY_A:
             _prefetch_a_data_lds(
                 smem_a_slot1,
@@ -2099,6 +2239,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 A_SCALE_K_STEP,
                 a_scale_group_layout,
                 A_SCALE_DWORD,
+                RAW_SCALES,
             )
             if BLOCK_M >= 64:
                 nxt_a_scale_group1 = _load_a_scale_vgpr(
@@ -2110,7 +2251,27 @@ def gluon_mxfp4_moe_stage1_kernel(
                     A_SCALE_K_STEP,
                     a_scale_group_layout,
                     A_SCALE_DWORD,
+                    RAW_SCALES,
                 )
+        if RAW_SCALES:
+            gl.amd.hint.sched_barrier()
+        if EARLY_A and peel_base + peel_k_offset + 2 < num_k_iter:
+            ahead_b_gate, ahead_b_up, ahead_bsc_gate, ahead_bsc_up = _load_b_pair_vgpr(
+                b_base_ptr,
+                b_scales_ptr_e,
+                offs_b_gate,
+                offs_b_up,
+                b_off_gate,
+                b_off_up,
+                (pk + 2) * B_DATA_K_STEP,
+                pk + 2,
+                B_SCALE_K_STEP,
+                INTERLEAVED,
+                b_scale_shift,
+                b_scale_layout,
+                B_SCALE_DWORD,
+                RAW_SCALES,
+            )
         gate_acc_group0, up_acc_group0 = _compute_gate_up_group(
             cur_a_group0,
             a_scale_group0,
@@ -2255,6 +2416,18 @@ def gluon_mxfp4_moe_stage1_kernel(
         b_scale_gate = next_bsc_gate
         cur_b_up = next_b_up
         b_scale_up = next_bsc_up
+        if EARLY_A and peel_base + peel_k_offset + 2 < num_k_iter:
+            next_b_gate = ahead_b_gate
+            next_bsc_gate = ahead_bsc_gate
+            next_b_up = ahead_b_up
+            next_bsc_up = ahead_bsc_up
+        if RAW_SCALES:
+            gl.amd.hint.sched_barrier()
+            a_scale_group0 = _finish_a_scale(a_scale_group0, a_scale_group_layout)
+            if BLOCK_M >= 64:
+                a_scale_group1 = _finish_a_scale(a_scale_group1, a_scale_group_layout)
+            b_scale_gate = _finish_b_scale(b_scale_gate, b_scale_shift, b_scale_layout)
+            b_scale_up = b_scale_gate
 
         smem_a_slot0, smem_a_slot1 = smem_a_slot1, smem_a_slot0
 
@@ -3526,10 +3699,18 @@ def invoke_gluon_mxfp4_moe_stage1(
             "stage1 block_m must be 32, 64 or 128, or 16 for E2M1; "
             f"got block_m={BLOCK_M}, a_format={a_format}"
         )
-    BLOCK_N = 128
+    NUM_WARPS = num_warps
+    # Four-wave 64-row E2M1 tiles over N16 weights cover 256 weight columns at
+    # two waves per SIMD (see RAW_SCALES in the kernel).
+    WIDE_N = (
+        BLOCK_M == 64
+        and NUM_WARPS == 4
+        and a_format == "e2m1"
+        and b_layout == B_LAYOUT_N16.value
+    )
+    BLOCK_N = 256 if WIDE_N else 128
     BLOCK_K = 256
     GROUP_SIZE_M = 1
-    NUM_WARPS = num_warps
     num_pid_m = triton.cdiv(EM, BLOCK_M)
     output_block_n = BLOCK_N // 2 if b_layout != B_LAYOUT_MFMA16.value else BLOCK_N
     num_pid_n = triton.cdiv(I_r, output_block_n)
@@ -3704,6 +3885,7 @@ def invoke_gluon_mxfp4_moe_stage1(
         # already overlaps it with its second half.
         EARLY_A=BLOCK_M <= 64,
         num_warps=NUM_WARPS,
+        **({"waves_per_eu": 2} if WIDE_N else {}),
         # Interleaving the MFMAs with the next K tile's loads makes the 128-row
         # E2M1 tile faster. Narrower tiles lose occupancy to the extra registers
         # and do not gain.

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -59,6 +60,14 @@ def test_kv_pool_bytes_dedupes_views_of_one_arena():
     assert _kv_pool_bytes(target, draft, None) == 1 << 20
 
 
+def _summary_rows(message):
+    return {
+        line.split("|")[1].strip(): float(line.split("|")[2])
+        for line in message.splitlines()
+        if line.startswith("| ") and not line.startswith("| Component")
+    }
+
+
 class _Model(nn.Module):
     def __init__(self, device):
         super().__init__()
@@ -88,21 +97,78 @@ def test_summary_lists_engram_tables_and_kv_pool_bytes(caplog):
     logger = logging.getLogger("tokenspeed.test_gpu_memory_summary")
     logger.propagate = True
     with caplog.at_level(logging.INFO, logger=logger.name):
-        log_gpu_memory_summary(model, 0, 0, logger, kv_pool=pool, device="cuda")
+        log_gpu_memory_summary(
+            model,
+            0,
+            0,
+            logger,
+            kv_pool=pool,
+            device="cuda",
+            host_backed_parameter_ids=set(),
+        )
     assert len(caplog.records) == 1, "the summary must be one record"
-    table = {
-        line.split("|")[1].strip(): float(line.split("|")[2])
-        for line in caplog.records[0].getMessage().splitlines()
-        if line.startswith("| ") and not line.startswith("| Component")
-    }
+    table = _summary_rows(caplog.records[0].getMessage())
     gb = 1024**3
     engram_bytes = model.layers[0].engram.embed.weight.nbytes
     assert table["Engram weights (tables/wkv)"] == round(engram_bytes / gb, 2) > 0
     assert table["KV cache"] == round(kv.nbytes / gb, 2) > 0
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        log_gpu_memory_summary(
+            model,
+            0,
+            0,
+            logger,
+            kv_pool=pool,
+            device="cuda",
+            host_backed_parameter_ids={id(model.layers[0].engram.embed.weight)},
+        )
+    assert "Engram weights" not in caplog.records[0].getMessage()
     # No Engram parameters on the device: the row is omitted, not printed as 0.
     caplog.clear()
     with caplog.at_level(logging.INFO, logger=logger.name):
         log_gpu_memory_summary(
-            nn.Embedding(4, 4, device=device), 0, 0, logger, device="cuda"
+            nn.Embedding(4, 4, device=device),
+            0,
+            0,
+            logger,
+            device="cuda",
+            host_backed_parameter_ids=set(),
         )
     assert "Engram weights" not in caplog.records[0].getMessage()
+
+
+def test_summary_counts_local_vmm_allocation_once(caplog, monkeypatch):
+    from tokenspeed.runtime.models.deepseek_v41_engram import (
+        EngramGroup,
+        RowShardedEngramEmbedding,
+    )
+
+    gb = 1 << 30
+    group = Mock(spec=EngramGroup, host=False)
+    group.allocate.return_value = (torch.empty(8, 33, dtype=torch.uint8), 0, 4, gb)
+    model = nn.Module()
+    model.layer = nn.Module()
+    model.layer.engram = RowShardedEngramEmbedding(
+        8,
+        32,
+        SimpleNamespace(attn=SimpleNamespace(tp_size=1, tp_group=[0])),
+        "cpu",
+        group,
+        1,
+    )
+    counters = SimpleNamespace(
+        memory_allocated=lambda _: 2 * gb,
+        memory_reserved=lambda _: 3 * gb,
+        mem_get_info=lambda _: (3 * gb, 8 * gb),
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda _: counters)
+    logger = logging.getLogger(__name__)
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        log_gpu_memory_summary(
+            model, 0, 0, logger, device="cpu", host_backed_parameter_ids=set()
+        )
+    rows = _summary_rows(caplog.records[-1].getMessage())
+    assert rows["Engram weights (tables/wkv)"] == 1
+    assert rows["Activations + device graphs"] == 2
+    assert rows["Non-torch (context/collectives)"] == 1

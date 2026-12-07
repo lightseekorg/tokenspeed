@@ -18,41 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""One-token KDA verify with its convolution and gate producers, in CuTe DSL.
-
-Contract: the split producers (the gate projection ``f_a @ f_b.T`` and
-``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for windows
-of one token, in one launch. Outputs and records match theirs, the
-pre-convolution rows are retained for commit, and the checkpoint and the
-convolution state are read only.
-
-For one request and head, let S0 be the [V, K] state after the accepted prefix:
-
-    q, k, v = silu(conv(history, row))      rounded to BF16, as the producer stores them
-    g       = f_a @ f_b[head].T             rounded to BF16
-    e^G     = decay(g)                      one value per key
-    rk = rsqrt(|k|^2 + 1e-6), rq = rsqrt(|q|^2 + 1e-6) / sqrt(K)
-    c   = beta (v - rk S0 (k e^G))          the correction record
-    out = rq S0 (q e^G) + rq rk (q . k) c
-
-With the layer's output norm the kernel stores, instead of ``out``, its gated
-RMSNorm ``rmsnorm(bf16(out)) * w * sigmoid(gate)`` over the head (the
-o-projection input), as the separate norm kernel computes it from the stored
-BF16 output; only the order of the sum of squares differs.
-
-For an accepted prefix, write each retained update as U times a transposed
-key. Both checkpoint products then use the base with the cumulative decay.
-Each accepted U contributes its key's dot product with the new k or q,
-weighted by subsequent decays. Up to 16 accepted tokens use this projection.
-For longer prefixes the kernel replays into a private shared-memory tile.
-
-One CTA of eight warps covers a request and head, and two CTAs share an SM.
-Four warps convolve the incoming row; the other four project the gate, from
-weights they hold as packed BF16 pairs, and then weigh the retained keys by
-their later decays. Once these operands are ready, the convolution warps
-project the checkpoint while the other four project the retained updates.
-The output warps combine the two contributions and apply the optional gated
-RMSNorm.
+"""CuTe DSL fused KDA single-token verify kernel (SM100/SM103/SM107).
+Fuses pre-convolution ring read/write, conv1d + SiLU, gate projection, retained
+history replay, recurrence step, and optional gated RMSNorm.
 """
 
 from __future__ import annotations
@@ -66,7 +34,11 @@ from cutlass import BFloat16, Boolean, Float16, Float32, Int32, Int64, const_exp
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
-from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm, KdaRetainedHistory
+from tokenspeed_kernel.ops.attention.kda import (
+    KdaOutputNorm,
+    KdaQkvRing,
+    KdaRetainedHistory,
+)
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     GATE_FLOOR,
     _asm,
@@ -81,12 +53,16 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _store_if,
     _unpack_bf16x4,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 
 __all__ = ["fused_verify_step", "fused_verify_step_supported"]
 
 THREADS = 128
 WARPS = THREADS // 32
 CONV_TAPS = 4
+# Ring rows a slot keeps per layer: the 3 previous inputs and the one-token
+# window.
+QKV_RING_ROWS = CONV_TAPS
 _MAX_PROJECTED_HISTORY = 16
 _DTYPES = {
     torch.bfloat16: BFloat16,
@@ -141,9 +117,40 @@ def _prefetch_l2(byte_addr: Int64, size: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _store_bf16_if(live: Int32, byte_addr: Int64, value: Float32, *, loc=None, ip=None):
-    """Store an FP32 value that is already a BF16 number as BF16, when live."""
-    _store_if(live, byte_addr, value, True, loc=loc, ip=ip)
+def _ldg_bf16_if(present: Int32, byte_addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Predicated BF16 load returning 0 when ``present`` is false."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Int32(present), Int64(byte_addr)],
+            "{ .reg .pred p; .reg .b16 x, z; setp.ne.b32 p, $1, 0; "
+            "mov.b16 x, 0; mov.b16 z, 0; @p ld.global.b16 x, [$2]; "
+            "mov.b32 $0, {z, x}; }",
+            "=f,r,l",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _store_ring_bf16_if(
+    live: Int32, byte_addr: Int64, value: Float32, *, loc=None, ip=None
+):
+    """Predicated BF16 store to the pre-convolution ring with L2 ``evict_last`` hint."""
+    _asm(
+        None,
+        [Int32(live), Int64(byte_addr), Float32(value)],
+        "{ .reg .pred p; .reg .b16 x; .reg .b64 q; setp.ne.b32 p, $0, 0; "
+        "cvt.rn.bf16.f32 x, $2; "
+        "createpolicy.fractional.L2::evict_last.b64 q, 1.0; "
+        "@p st.global.L2::cache_hint.b16 [$1], x, q; }",
+        "r,l,f",
+        True,
+        loc,
+        ip,
+    )
 
 
 @cute.jit
@@ -194,20 +201,24 @@ class FusedVerifyStep:
         heads: int,
         capacity: int,
         bounded_gate: bool,
-        has_metadata: bool,
         gated_norm: bool,
         fp32_checkpoint: bool,
         packed_history: bool,
+        enable_pdl: bool,
+        contiguous_rows: bool = False,
     ) -> None:
         self.key_dim = self.value_dim = self.gate_rank = THREADS
+        self.enable_pdl = enable_pdl
         self.heads = heads
         self.capacity = capacity
         self.bounded_gate = bounded_gate
-        self.has_metadata = has_metadata
         self.gated_norm = gated_norm
         self.fp32_checkpoint = fp32_checkpoint
         self.packed_history = packed_history
         self.width = heads * THREADS
+        # Compile contiguous row pitch as an INT32 constant to avoid INT64 stride math
+        # on tap/ring addresses (row < QKV_RING_ROWS cannot overflow).
+        self.row_pitch = 3 * self.width if contiguous_rows else None
         # Checkpoint, convolution and gate vectors, reduction partials and copy barriers.
         self.smem_bytes = 4 * (THREADS * THREADS + 4 * THREADS + 4 * WARPS) + 128
         # U, K and decay prefixes, cumulative decay, and the two dot products
@@ -224,12 +235,19 @@ class FusedVerifyStep:
             + 384
         )
 
+    def _ring_row_offset(self, row: Int32, qkv_ring_row_stride: Int64):
+        """Elements from a slot's first ring row to its row ``row``."""
+        if self.row_pitch is not None:
+            return row * Int32(self.row_pitch)
+        return Int64(row) * qkv_ring_row_stride
+
     @cute.jit
     def __call__(
         self,
         qkv: cute.Tensor,
         conv_weights: cute.Tensor,
-        conv_states: cute.Tensor,
+        qkv_ring: cute.Tensor,
+        qkv_ring_heads: cute.Tensor,
         f_a: cute.Tensor,
         f_b: cute.Tensor,
         beta: cute.Tensor,
@@ -237,25 +255,16 @@ class FusedVerifyStep:
         dt_bias: cute.Tensor,
         state: cute.Tensor,
         retained: tuple,
-        ring_capacity: Int64,
         correction: cute.Tensor,
-        original: cute.Tensor,
         out: cute.Tensor,
         query_start_loc: cute.Tensor,
         state_indices: cute.Tensor,
-        metadata: cute.Tensor | None,
-        stamps: cute.Tensor | None,
         gate: cute.Tensor | None,
         norm_weight: cute.Tensor | None,
         lower_bound: Float32,
         norm_eps: Float32,
         stream: CUstream,
     ):
-        metadata_ptr = None
-        stamps_ptr = None
-        if const_expr(self.has_metadata):
-            metadata_ptr = metadata.iterator
-            stamps_ptr = stamps.iterator
         gate_ptr = None
         norm_weight_ptr = None
         gate_token_stride = Int64(0)
@@ -266,7 +275,8 @@ class FusedVerifyStep:
         self.kernel(
             qkv.iterator,
             conv_weights.iterator,
-            conv_states.iterator,
+            qkv_ring.iterator,
+            qkv_ring_heads,
             f_a.iterator,
             f_b.iterator,
             beta.iterator,
@@ -274,20 +284,17 @@ class FusedVerifyStep:
             dt_bias.iterator,
             state.iterator,
             retained,
-            ring_capacity,
             correction.iterator,
-            original.iterator,
             out.iterator,
             query_start_loc.iterator,
             state_indices.iterator,
-            metadata_ptr,
-            stamps_ptr,
             gate_ptr,
             norm_weight_ptr,
             lower_bound,
             norm_eps,
             qkv.stride[0],
-            conv_states.stride[0],
+            qkv_ring.stride[0],
+            qkv_ring.stride[1],
             f_a.stride[0],
             beta.stride[0],
             state.stride[0],
@@ -295,7 +302,6 @@ class FusedVerifyStep:
             correction.stride[0],
             correction.stride[1],
             correction.stride[2],
-            original.stride[0],
             out.stride[0],
             gate_token_stride,
         ).launch(
@@ -303,7 +309,7 @@ class FusedVerifyStep:
             block=[2 * THREADS, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
             # Two CTAs per SM, which caps a thread at 128 registers.
             min_blocks_per_mp=2,
         )
@@ -313,7 +319,8 @@ class FusedVerifyStep:
         self,
         qkv,
         conv_weights,
-        conv_states,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
@@ -321,20 +328,17 @@ class FusedVerifyStep:
         dt_bias,
         state,
         retained: tuple,
-        ring_capacity: Int64,
         correction,
-        original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         norm_gate,
         norm_weight,
         lower_bound: Float32,
         norm_eps: Float32,
         qkv_token_stride: Int64,
-        conv_page_stride: Int64,
+        qkv_ring_slot_stride: Int64,
+        qkv_ring_row_stride: Int64,
         f_a_token_stride: Int64,
         beta_token_stride: Int64,
         state_page_stride: Int64,
@@ -342,7 +346,6 @@ class FusedVerifyStep:
         correction_slot_stride: Int64,
         correction_head_stride: Int64,
         correction_position_stride: Int64,
-        original_token_stride: Int64,
         out_token_stride: Int64,
         gate_token_stride: Int64,
     ):
@@ -428,6 +431,8 @@ class FusedVerifyStep:
         valid = Int32(Int64(_load(query_start_loc, request + 1)) - token_start)
         page = Int64(_load(state_indices, request))
         live_page, slot = retained_row(retained, request)
+        # The prepare's snapshot: the ring row of this request's candidate.
+        qkv_ring_head = Int32(qkv_ring_heads[Int64(request)])
         # A page past the checkpoint pool is padding, like a nonpositive one.
         live = (
             (page > 0)
@@ -579,16 +584,31 @@ class FusedVerifyStep:
                 q_taps = _ldg_bf16x4((conv_weights + q_channel * CONV_TAPS).toint())
                 k_taps = _ldg_bf16x4((conv_weights + k_channel * CONV_TAPS).toint())
                 v_taps = _ldg_bf16x4((conv_weights + v_channel * CONV_TAPS).toint())
-                history = conv_states + page * conv_page_stride
+                # Slot ring layout: 3 prior taps at (head - 3 + i) mod QKV_RING_ROWS.
+                # Predicated loads keep tap fetches pipelined with weight loads while
+                # preventing padding rows from touching live slots; clamping bounds any head.
+                history = qkv_ring + Int64(slot) * qkv_ring_slot_stride
+                first_row = cutlass.min(
+                    cutlass.max(qkv_ring_head, Int32(0)), Int32(QKV_RING_ROWS - 1)
+                )
+                past_offsets = []
+                for i in cutlass.range_constexpr(CONV_TAPS - 1):
+                    past_row = first_row + Int32(i - (CONV_TAPS - 1))
+                    past_row = past_row + Int32(QKV_RING_ROWS) * Int32(past_row < 0)
+                    past_offsets.append(
+                        self._ring_row_offset(past_row, qkv_ring_row_stride)
+                    )
                 channels = [q_channel, k_channel, v_channel]
                 pasts = []
                 for c in cutlass.range_constexpr(3):
                     for i in cutlass.range_constexpr(CONV_TAPS - 1):
-                        past = Float32(0.0)
-                        if (valid > 0) & (page >= 0) & (page < retained[0].shape[0]):
-                            past = _load(history, channels[c] * 3 + i).to(Float32)
-                        pasts.append(past)
-                # Convolution over the committed window and this row.
+                        pasts.append(
+                            _ldg_bf16_if(
+                                Int32(live),
+                                (history + (past_offsets[i] + channels[c])).toint(),
+                            )
+                        )
+                # Convolution over the ring's history and this row.
                 row = qkv + token_start * qkv_token_stride
                 raw = [_load(row, channel) for channel in channels]
                 taps = [q_taps, k_taps, v_taps]
@@ -600,10 +620,11 @@ class FusedVerifyStep:
                     acc = acc + raw[c].to(Float32) * taps[c][CONV_TAPS - 1]
                     convolved.append(_bf16(_silu(acc)))
                 query, key_value, value = convolved
-                kept = original + token_start * original_token_stride
+                # The candidate's ring row: head itself, the window being one row.
+                kept = history + self._ring_row_offset(first_row, qkv_ring_row_stride)
                 for c in cutlass.range_constexpr(3):
-                    _store_bf16_if(
-                        Int32(1), (kept + channels[c]).toint(), raw[c].to(Float32)
+                    _store_ring_bf16_if(
+                        Int32(live), (kept + channels[c]).toint(), raw[c].to(Float32)
                     )
                 if live:
                     raw_keys[tidx] = key_value
@@ -640,23 +661,6 @@ class FusedVerifyStep:
                     dst = out + (token_start * out_token_stride + head * V + tidx)
                     _store_if(Int32(1), dst.toint(), Float32(0.0), True)
             if live:
-                if const_expr(self.has_metadata):
-                    if (head == 0) & (thread == 2 * THREADS - 1):
-                        meta = metadata + Int64(request) * 3
-                        stamp_slot = Int64(_load(meta, 0))
-                        generation = Int64(_load(meta, 1))
-                        start = Int64(_load(meta, 2))
-                        position = Int64(0)
-                        if ring_capacity == self.capacity:
-                            position = start % Int64(self.capacity)
-                        else:
-                            position = start % ring_capacity
-                        tag = cute.make_tensor(
-                            stamps + (stamp_slot * ring_capacity + position) * 2,
-                            cute.make_layout((2,)),
-                        )
-                        tag[0] = start
-                        tag[1] = generation
                 projected_history = (accepted > 0) & (
                     accepted <= _MAX_PROJECTED_HISTORY
                 )
@@ -1033,13 +1037,14 @@ def _compile(
     slot_dtype: torch.dtype,
     packed_history: bool,
     bounded_gate: bool,
-    has_metadata: bool,
     norm_dtype: torch.dtype | None,
     beta_dtype: torch.dtype,
     param_dtype: torch.dtype,
     bias_dtype: torch.dtype,
     start_dtype: torch.dtype,
     index_dtype: torch.dtype,
+    enable_pdl: bool,
+    contiguous_rows: bool,
 ):
     key_dim = value_dim = gate_rank = THREADS
     tokens = cute.sym_int()
@@ -1048,9 +1053,10 @@ def _compile(
     width = heads * key_dim
     qkv = make_fake_tensor(BFloat16, (tokens, 3 * width), divisibility=8)
     conv_weights = make_fake_tensor(BFloat16, (3 * width, 4), divisibility=4)
-    conv_states = make_fake_tensor(
-        BFloat16, (cute.sym_int(), cute.sym_int(), 3), divisibility=1
+    qkv_ring = make_fake_tensor(
+        BFloat16, (slots, QKV_RING_ROWS, 3 * width), divisibility=1
     )
+    qkv_ring_heads = make_fake_tensor(Int32, (batch,), leading_dim=None)
     f_a = make_fake_tensor(BFloat16, (tokens, gate_rank), divisibility=8)
     f_b = make_fake_tensor(BFloat16, (width, gate_rank), divisibility=8)
     beta = make_fake_tensor(_DTYPES[beta_dtype], (tokens, heads))
@@ -1065,14 +1071,9 @@ def _compile(
     normalized_key = make_fake_tensor(
         Float32, (slots, heads, capacity, key_dim), leading_dim=None
     )
-    original = make_fake_tensor(BFloat16, (tokens, 3 * width))
     out = make_fake_tensor(BFloat16, (tokens, heads * value_dim))
     query_start_loc = make_fake_tensor(_DTYPES[start_dtype], (cute.sym_int(),))
     state_indices = make_fake_tensor(_DTYPES[index_dtype], (batch,))
-    metadata = stamps = None
-    if has_metadata:
-        metadata = make_fake_tensor(Int64, (batch, 3))
-        stamps = make_fake_tensor(Int64, (cute.sym_int(), cute.sym_int(), 2))
     gate = norm_weight = None
     if norm_dtype is not None:
         gate = make_fake_tensor(BFloat16, (tokens, heads * value_dim))
@@ -1089,16 +1090,18 @@ def _compile(
         heads,
         capacity,
         bounded_gate,
-        has_metadata,
         norm_dtype is not None,
         state_dtype == torch.float32,
         packed_history,
+        enable_pdl,
+        contiguous_rows,
     )
     return cute.compile(
         kernel,
         qkv,
         conv_weights,
-        conv_states,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
@@ -1106,14 +1109,10 @@ def _compile(
         dt_bias,
         state,
         retained,
-        Int64(0),
         correction,
-        original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         gate,
         norm_weight,
         Float32(0.0),
@@ -1123,10 +1122,13 @@ def _compile(
     )
 
 
+_INDEX_DTYPES = (torch.int32, torch.int64)
+
+
 def fused_verify_step_supported(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1146,7 +1148,9 @@ def fused_verify_step_supported(
         mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
             before the convolution.
         conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        conv_states: ``[pages, channels, 3]`` BF16 convolution history.
+        qkv_ring: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring and each request's ring head; the caller
+            checks the window.
         f_a_out: ``[tokens, rank]`` BF16 gate projection input.
         f_b_weight: ``[num_heads * head_dim, rank]`` BF16 gate projection.
         beta_logits: ``[tokens, num_heads]`` beta logits.
@@ -1165,23 +1169,34 @@ def fused_verify_step_supported(
     Returns:
         True when the shapes, dtypes, strides and base alignments fit the
         kernel: head width and gate rank 128, BF16 activations, 16-byte aligned
-        projection rows, dense request vectors and unit-stride correction channels.
+        projection rows, dense request vectors and unit-stride correction
+        channels, with a gate input and beta logit row for every token, the
+        ``[num_heads]`` A_log and ``num_heads * head_dim`` dt_bias values the
+        gate loads, a boundary at ``request`` and ``request + 1`` for every
+        request, and every operand on the projection's device.
     """
     width = num_heads * head_dim
+    tokens = mixed_qkv.shape[0]
     rank = f_a_out.shape[-1]
     return (
         head_dim == THREADS
+        # The kernel reads a gate input and num_heads beta logits per token.
+        and mixed_qkv.ndim == f_a_out.ndim == beta_logits.ndim == 2
+        and f_a_out.shape[0] == tokens
+        and beta_logits.shape[0] == tokens
+        and beta_logits.shape[1] >= num_heads
         and mixed_qkv.dtype == torch.bfloat16
         and conv_weights.dtype == torch.bfloat16
-        and conv_states.dtype == torch.bfloat16
+        and qkv_ring.rows.dtype == torch.bfloat16
         and f_a_out.dtype == f_b_weight.dtype == torch.bfloat16
         and checkpoint_state.dtype in (torch.float32, torch.bfloat16)
         and mixed_qkv.shape[-1] == 3 * width
         and conv_weights.shape == (3 * width, CONV_TAPS)
         and conv_weights.is_contiguous()
-        and conv_states.ndim == 3
-        and conv_states.shape[1] >= 3 * width
-        and conv_states.stride()[1:] == (3, 1)
+        and qkv_ring.rows.shape[2] == 3 * width
+        # The kernel bounds ring slots by the records' slot count.
+        and qkv_ring.rows.shape[0] == retained_history.correction.shape[0]
+        and qkv_ring.heads.shape == state_indices.shape
         and f_b_weight.shape == (width, rank)
         and f_b_weight.is_contiguous()
         and rank == 128
@@ -1194,11 +1209,12 @@ def fused_verify_step_supported(
         and f_a_out.data_ptr() % 16 == 0
         and f_b_weight.data_ptr() % 16 == 0
         and beta_logits.stride(-1) == 1
+        # The kernel loads A_log[head] and dt_bias[head * head_dim + k].
+        and A_log.shape == (num_heads,)
         and A_log.stride(0) == 1
+        and dt_bias.numel() == width
         and dt_bias.is_contiguous()
         and checkpoint_state.shape[1:] == (num_heads, head_dim, head_dim)
-        # The kernel bounds convolution pages by the checkpoint pool's count.
-        and conv_states.shape[0] == checkpoint_state.shape[0]
         and retained_history.correction.shape[1] == num_heads
         and retained_history.correction.shape[3]
         == retained_history.key.shape[3]
@@ -1209,48 +1225,60 @@ def fused_verify_step_supported(
         and checkpoint_state.stride(1) % 4 == 0
         and checkpoint_state.data_ptr() % 16 == 0
         and retained_history.correction.stride(-1) == 1
-        and all(
-            x.ndim == 1 and x.dtype in (torch.int32, torch.int64) and x.stride(0) == 1
-            for x in (
-                query_start_loc,
-                state_indices,
-                retained_history.live_state_indices,
-            )
+        and _dense_index_vector(query_start_loc)
+        and _dense_index_vector(state_indices)
+        and _dense_index_vector(retained_history.live_state_indices)
+        # Request r reads boundaries r and r + 1.
+        and query_start_loc.shape[0] >= state_indices.shape[0] + 1
+        and _on_device(
+            mixed_qkv.device,
+            conv_weights,
+            qkv_ring.rows,
+            f_a_out,
+            f_b_weight,
+            beta_logits,
+            A_log,
+            dt_bias,
+            checkpoint_state,
+            retained_history.correction,
+            query_start_loc,
+            state_indices,
         )
     )
 
 
-def _check_records(
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
-    batch: int,
-    correction_cache: torch.Tensor,
-) -> None:
-    """Raise ValueError unless the replay records are laid out as the kernel reads them.
+def _dense_index_vector(x: torch.Tensor) -> bool:
+    """Whether ``x`` is a unit-stride INT32 or INT64 vector."""
+    return x.ndim == 1 and x.dtype in _INDEX_DTYPES and x.stride(0) == 1
 
-    The metadata must be dense INT64 ``[batch, 3]`` and the stamps dense INT64
-    ``[slots, capacity, 2]``, both on the cache's device.
-    """
-    if (record_metadata is None) != (record_stamps is None):
-        raise ValueError("record metadata and stamps must be supplied together")
-    if record_metadata is None:
+
+def _on_device(device: torch.device, *tensors: torch.Tensor) -> bool:
+    """Whether every one of ``tensors`` is on ``device``."""
+    for tensor in tensors:
+        if tensor.device != device:
+            return False
+    return True
+
+
+def _check_output(
+    out: torch.Tensor, tokens: int, width: int, device: torch.device
+) -> None:
+    """Validate BF16 ``[tokens, width]`` output has unit channel stride and non-overlapping rows."""
+    if out.ndim != 2 or out.shape[0] < tokens or out.shape[1] != width:
+        raise ValueError(
+            "the verify output needs a [tokens, num_heads * head_dim] row per token"
+        )
+    if tokens == 0:
         return
     if (
-        record_metadata.shape != (batch, 3)
-        or record_stamps.ndim != 3
-        or record_stamps.shape[-1] != 2
+        out.dtype != torch.bfloat16
+        or out.device != device
+        or out.stride(1) != 1
+        or (tokens > 1 and out.stride(0) < width)
     ):
         raise ValueError(
-            "retained metadata needs [batch,3] and stamps [slots,capacity,2]"
-        )
-    if any(
-        x.dtype != torch.int64
-        or not x.is_contiguous()
-        or x.device != correction_cache.device
-        for x in (record_metadata, record_stamps)
-    ):
-        raise ValueError(
-            "replay metadata and stamps must be contiguous INT64 on the input device"
+            "the verify output needs BF16 rows on the input device with unit "
+            "channel stride, no two tokens sharing an element"
         )
 
 
@@ -1285,7 +1313,7 @@ def _check_output_norm(
 def fused_verify_step(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1294,15 +1322,14 @@ def fused_verify_step(
     lower_bound: float | None,
     checkpoint_state: torch.Tensor,
     retained_history,
-    original_qkv: torch.Tensor,
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     num_heads: int,
     head_dim: int,
     out: torch.Tensor,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     output_norm: KdaOutputNorm | None,
+    *,
+    _validated: bool = False,
 ) -> torch.Tensor:
     """Run one-token record verify with the gate and convolution producers fused.
 
@@ -1310,8 +1337,11 @@ def fused_verify_step(
         mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
             before the convolution, one token per request.
         conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        conv_states: ``[pages, channels, 3]`` BF16 committed convolution
-            history; read only.
+        qkv_ring: ``[slots, 4, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring of the layer and each request's ring head
+            (the prepare's snapshot). A request's 3 previous inputs are rows
+            ``(head - 3 + i) mod 4``; its incoming row is written to row
+            ``head`` for commit.
         f_a_out: ``[tokens, 128]`` BF16 gate projection input.
         f_b_weight: ``[num_heads * head_dim, 128]`` BF16 gate projection.
         beta_logits: ``[tokens, num_heads]`` beta logits.
@@ -1322,40 +1352,34 @@ def fused_verify_step(
             committed checkpoint in value-major layout; read only.
         retained_history: Request-slot FP32 U/normalized-K/decay and accepted
             lengths. Candidates append after each slot's accepted prefix.
-        original_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16; receives
-            the pre-convolution rows for commit.
         query_start_loc: ``[batch + 1]`` token offset of each request.
-        state_indices: ``[batch]`` checkpoint and convolution page of each
-            request. Pages at or below 0, or past the checkpoint pool, are
-            padding: zero outputs and no records, though their
-            pre-convolution rows are still retained.
+        state_indices: ``[batch]`` source checkpoint page of each request.
+            Pages at or below 0, or past the checkpoint pool, are padding:
+            zero outputs, no records and no ring row.
         num_heads: Per-rank head count.
         head_dim: Head width; 128.
         out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
             ``output_norm`` its gated RMSNorm; written.
-        record_metadata: ``[batch, 3]`` int64 record slot, generation and
-            start position per request, or None to record request r at slot
-            r, position 0.
-        record_stamps: ``[slots, capacity, 2]`` int64 start and generation of
-            each record position, written with ``record_metadata``; else None.
         output_norm: The layer's gated output RMSNorm to apply before the
             store, or None to store the verify output.
+        _validated: Internal. Set by the registered wrapper after
+            ``fused_verify_step_supported`` passes so the predicate is not
+            evaluated twice; direct callers leave it False.
 
     Returns:
         ``out``.
 
     Raises:
-        ValueError: If ``fused_verify_step_supported`` rejects the inputs, the
-            record metadata and stamps are not dense INT64 views of the record
-            layout, or the output norm's gate or weight are laid out otherwise.
+        ValueError: If ``fused_verify_step_supported`` rejects the inputs or
+            the output norm's gate or weight are laid out otherwise.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:
         return out
-    if not fused_verify_step_supported(
+    if not _validated and not fused_verify_step_supported(
         mixed_qkv,
         conv_weights,
-        conv_states,
+        qkv_ring,
         f_a_out,
         f_b_weight,
         beta_logits,
@@ -1370,9 +1394,11 @@ def fused_verify_step(
         lower_bound,
     ):
         raise ValueError("CuTe DSL fused KDA verify step cannot address these inputs")
-    _check_records(
-        record_metadata, record_stamps, state_indices.shape[0], correction_cache
-    )
+    if qkv_ring.rows.shape[1] != QKV_RING_ROWS:
+        raise ValueError(
+            f"the one-token verify needs a {QKV_RING_ROWS}-row pre-convolution ring"
+        )
+    _check_output(out, mixed_qkv.shape[0], num_heads * head_dim, mixed_qkv.device)
     _check_output_norm(output_norm, out, head_dim)
     bounded = lower_bound is not None
     kernel = _compile(
@@ -1383,18 +1409,20 @@ def fused_verify_step(
         retained_history.record_slots.dtype,
         retained_history.packed_record_width == head_dim,
         bounded,
-        record_metadata is not None,
         None if output_norm is None else output_norm.weight.dtype,
         beta_logits.dtype,
         A_log.dtype,
         dt_bias.dtype,
         query_start_loc.dtype,
         state_indices.dtype,
+        pdl_enabled(),
+        qkv_ring.rows.stride(1) == qkv_ring.rows.shape[2],
     )
     kernel(
         mixed_qkv,
         conv_weights,
-        conv_states,
+        qkv_ring.rows,
+        qkv_ring.heads,
         f_a_out,
         f_b_weight,
         beta_logits,
@@ -1402,18 +1430,10 @@ def fused_verify_step(
         dt_bias.reshape(-1),
         checkpoint_state,
         retained_arguments(checkpoint_state, retained_history),
-        (
-            record_stamps.shape[1]
-            if record_stamps is not None
-            else correction_cache.shape[2]
-        ),
         correction_cache,
-        original_qkv,
         out,
         query_start_loc,
         state_indices,
-        record_metadata,
-        record_stamps,
         None if output_norm is None else output_norm.gate,
         None if output_norm is None else output_norm.weight,
         float(lower_bound) if bounded else 0.0,

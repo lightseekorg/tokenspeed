@@ -25,16 +25,15 @@ import inspect
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
-    _CLUSTER_POLICY_TAG,
     _clone,
-    _cluster_persistent_configs,
     _entrypoints,
-    _prefer_tile_32,
+    _kimi_k3_decode_tile,
+    _prefer_tile,
     _register_private,
     _require_runner_rebinding,
     _require_tactic_hooks,
-    _without_cluster_persistent,
 )
 
 _CLONE_VALUE = object()
@@ -65,7 +64,7 @@ def test_operator_names_are_private():
         _register_private(register, "another::moe", mutates_args=())
 
 
-def test_tile_32_filter_accepts_ffi_arrays():
+def test_tile_filter_accepts_ffi_arrays():
     tvm_ffi = pytest.importorskip("tvm_ffi")
     tactics = [
         tvm_ffi.Array([8, 1]),
@@ -73,32 +72,49 @@ def test_tile_32_filter_accepts_ffi_arrays():
         tvm_ffi.Array([16, 3]),
         tvm_ffi.Array([32, 4]),
     ]
-    assert _prefer_tile_32(tactics) == [tactics[1], tactics[3]]
+    assert _prefer_tile(tactics, 32) == [tactics[1], tactics[3]]
+    assert _prefer_tile(tactics, 16) == [tactics[2]]
     without_tile_32 = [tactics[0], tactics[2]]
-    assert _prefer_tile_32(without_tile_32) is without_tile_32
+    assert _prefer_tile(without_tile_32, 32) is without_tile_32
 
 
 _QWEN38 = dict(top_k=10, num_local_experts=128, intermediate_size=640, num_experts=512)
 _QWEN38_TP1 = {**_QWEN38, "num_local_experts": 512}
 _KIMI_K3 = dict(top_k=16, num_local_experts=896, intermediate_size=384, num_experts=896)
+_SM107 = current_platform().arch_version == ArchVersion(10, 7)
 
 
-def _moe_runner_and_inputs(
-    num_tokens, hidden_size, weight_dtype, geometry=_QWEN38, *, device="cpu"
-):
+@pytest.mark.parametrize(
+    ("num_tokens", "sm107", "tile"),
+    [
+        (64, True, None),
+        (65, True, 16),
+        (128, True, 16),
+        (256, True, 16),
+        (257, True, 32),
+        (512, True, 32),
+        (768, True, None),
+        (128, False, None),
+        (256, False, 32),
+        (512, False, 32),
+    ],
+)
+def test_kimi_k3_decode_tile_by_bucket_and_arch(num_tokens, sm107, tile):
+    shape = dict(num_tokens=num_tokens, hidden_size=3584, **_KIMI_K3)
+    assert _kimi_k3_decode_tile(**shape, mxfp4=True, sm107=sm107) == tile
+    assert _kimi_k3_decode_tile(**shape, mxfp4=False, sm107=sm107) is None
+
+
+def _moe_runner_and_inputs(num_tokens, hidden_size, weight_dtype, geometry=_QWEN38):
     core = pytest.importorskip("flashinfer.fused_moe.core")
     inputs_module = pytest.importorskip("flashinfer.fused_moe.shared.inputs")
     enums = pytest.importorskip("flashinfer.tllm_enums")
     tvm_ffi = pytest.importorskip("tvm_ffi")
-    tactics = [tvm_ffi.Array([8, 1]), tvm_ffi.Array([32, 2])]
+    tactics = [tvm_ffi.Array([8, 1]), tvm_ffi.Array([32, 2]), tvm_ffi.Array([16, 3])]
 
     class MoeOp:
         def trtllm_get_valid_moe_configs(self, *query_key):
             return tactics
-
-        def trtllm_get_valid_moe_factorizations(self, *query_key):
-            # No batched-GEMM config has index -1, so the cluster filter keeps all.
-            return [[int(t[0]), int(t[1]), -1, -1, 1] for t in tactics]
 
     runner = _entrypoints()["TrtllmMoERunner"](
         MoeOp(),
@@ -113,7 +129,7 @@ def _moe_runner_and_inputs(
     )
     inputs = [None] * len(inputs_module.MoeRunnerInputs._FIELDS)
     hidden_index = inputs_module.MoeRunnerInputs._FIELDS.index("hidden_states")
-    inputs[hidden_index] = torch.empty((num_tokens, hidden_size), device=device)
+    inputs[hidden_index] = torch.empty((num_tokens, hidden_size))
     return core, runner, inputs, tactics, hidden_index
 
 
@@ -149,11 +165,10 @@ def test_tactic_cache_key_changes_only_for_target_shape(
         autotuner.TuningConfig(),
         upstream_extras,
     )
-    policy = (*upstream_extras, _CLUSTER_POLICY_TAG)
     if targeted:
-        assert key.extras == (*policy, "tokenspeed-qwen38-tile32-v1")
+        assert key.extras == (*upstream_extras, "tokenspeed-qwen38-tile32-v1")
     else:
-        assert key.extras == policy
+        assert key.extras == upstream_extras
 
 
 @pytest.mark.parametrize(
@@ -183,26 +198,28 @@ def test_qwen38_tp1_decode_policy_tags_only_its_buckets(
     key = core.AutoTuner._get_cache_key(
         "test_moe", runner, _input_shapes(inputs), autotuner.TuningConfig(), extras
     )
-    policy = (*extras, _CLUSTER_POLICY_TAG)
     if targeted:
-        assert key.extras == (*policy, "tokenspeed-qwen38-tile32-v1")
+        assert key.extras == (*extras, "tokenspeed-qwen38-tile32-v1")
     else:
-        assert key.extras == policy
+        assert key.extras == extras
 
 
+# Tile on SM107, tile elsewhere (None: no policy tag).
 @pytest.mark.parametrize(
-    ("num_tokens", "weight_dtype", "geometry", "targeted"),
+    ("num_tokens", "weight_dtype", "geometry", "sm107_tile", "tile"),
     [
-        (256, "MxE2m1", _KIMI_K3, True),
-        (512, "MxE2m1", _KIMI_K3, True),
-        (128, "MxE2m1", _KIMI_K3, False),
-        (768, "MxE2m1", _KIMI_K3, False),
-        (256, "E2m1", _KIMI_K3, False),
-        (256, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, False),
+        (128, "MxE2m1", _KIMI_K3, 16, None),
+        (256, "MxE2m1", _KIMI_K3, 16, 32),
+        (512, "MxE2m1", _KIMI_K3, 32, 32),
+        (64, "MxE2m1", _KIMI_K3, None, None),
+        (768, "MxE2m1", _KIMI_K3, None, None),
+        (256, "E2m1", _KIMI_K3, None, None),
+        (128, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, None, None),
+        (256, "MxE2m1", {**_KIMI_K3, "num_local_experts": 112}, None, None),
     ],
 )
 def test_kimi_k3_decode_policy_tags_only_its_buckets(
-    num_tokens, weight_dtype, geometry, targeted
+    num_tokens, weight_dtype, geometry, sm107_tile, tile
 ):
     core, runner, inputs, _, _ = _moe_runner_and_inputs(
         num_tokens, 3584, weight_dtype, geometry
@@ -212,117 +229,54 @@ def test_kimi_k3_decode_policy_tags_only_its_buckets(
     key = core.AutoTuner._get_cache_key(
         "test_moe", runner, _input_shapes(inputs), autotuner.TuningConfig(), extras
     )
-    policy = (*extras, _CLUSTER_POLICY_TAG)
-    if targeted:
-        assert key.extras == (*policy, "tokenspeed-kimi-k3-tile32-v1")
-    else:
-        assert key.extras == policy
+    tile = sm107_tile if _SM107 else tile
+    tag = () if tile is None else (f"tokenspeed-kimi-k3-tile{tile}-v1",)
+    assert key.extras == (*extras, *tag)
 
 
-def _is_blackwell():
-    from tokenspeed_kernel.platform import current_platform
-
-    platform = current_platform()
-    return platform.is_nvidia and platform.arch_version.major == 10
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _is_blackwell(),
-    reason="the cluster filter reads the Blackwell TRT-LLM MoE module's kernel list",
-)
 @pytest.mark.parametrize(
     ("num_tokens", "hidden_size", "targeted"),
     [(4, 2560, True), (33, 2560, False), (4, 4096, False)],
 )
 def test_valid_tactics_apply_the_target_policy(num_tokens, hidden_size, targeted):
     _, runner, inputs, tactics, _ = _moe_runner_and_inputs(
-        num_tokens, hidden_size, "E2m1", device="cuda"
+        num_tokens, hidden_size, "E2m1"
     )
     expected = [tactics[1]] if targeted else tactics
     assert runner.get_valid_tactics(inputs, None) == expected
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _is_blackwell(),
-    reason="the cluster filter reads the Blackwell TRT-LLM MoE module's kernel list",
-)
 @pytest.mark.parametrize(
     ("num_tokens", "targeted"), [(64, False), (128, True), (1024, False)]
 )
 def test_qwen38_tp1_decode_valid_tactics_keep_tile_32(num_tokens, targeted):
     _, runner, inputs, tactics, _ = _moe_runner_and_inputs(
-        num_tokens, 2560, "E2m1", _QWEN38_TP1, device="cuda"
+        num_tokens, 2560, "E2m1", _QWEN38_TP1
     )
     expected = [tactics[1]] if targeted else tactics
     assert runner.get_valid_tactics(inputs, None) == expected
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _is_blackwell(),
-    reason="the cluster filter reads the Blackwell TRT-LLM MoE module's kernel list",
+# Tile on SM107, tile elsewhere (None: every tactic).
+@pytest.mark.parametrize(
+    ("num_tokens", "sm107_tile", "tile"),
+    [
+        (64, None, None),
+        (128, 16, None),
+        (256, 16, 32),
+        (512, 32, 32),
+        (768, None, None),
+    ],
 )
-@pytest.mark.parametrize(("num_tokens", "targeted"), [(256, True), (128, False)])
-def test_kimi_k3_decode_valid_tactics_keep_tile_32(num_tokens, targeted):
+def test_kimi_k3_decode_valid_tactics_keep_the_bucket_tile(
+    num_tokens, sm107_tile, tile
+):
     _, runner, inputs, tactics, _ = _moe_runner_and_inputs(
-        num_tokens, 3584, "MxE2m1", _KIMI_K3, device="cuda"
+        num_tokens, 3584, "MxE2m1", _KIMI_K3
     )
-    expected = [tactics[1]] if targeted else tactics
+    tile = sm107_tile if _SM107 else tile
+    expected = tactics if tile is None else [t for t in tactics if int(t[0]) == tile]
     assert runner.get_valid_tactics(inputs, None) == expected
-
-
-def _metainfo(*entries, length=None):
-    body = "".join(
-        '{nullptr, 0, 1, "bmm", 512, "hash", 0\n'
-        f", /* mClusterDimX */ {x}\n, /* mClusterDimY */ {y}\n"
-        f", /* mClusterDimZ */ {z}\n, /* mFallbackClusterDimX */ 1\n"
-        f", /* mTileScheduler */ gemm::TileScheduler({scheduler})\n"
-        " }, gemm::SmVersion::Sm100f},\n"
-        for x, y, z, scheduler in entries
-    )
-    count = len(entries) if length is None else length
-    return (
-        f"static constexpr size_t tllmGenBatchedGemmListLen = {count};\n"
-        "static const batchedGemm::BatchedGemmConfig tllmGenBatchedGemmList[] = {\n"
-        f"{body}}};\n"
-    )
-
-
-def test_cluster_persistent_configs_need_a_cluster_and_the_dynamic_scheduler():
-    header = _metainfo(
-        (1, 1, 1, 1),  # one CTA, dynamic persistent
-        (2, 1, 1, 0),  # 2-CTA cluster, static
-        (2, 1, 1, 1),  # 2-CTA cluster, dynamic persistent
-        (1, 1, 4, 1),  # cluster along z, dynamic persistent
-    )
-    assert _cluster_persistent_configs(header) == {2, 3}
-    with pytest.raises(RuntimeError, match="list"):
-        _cluster_persistent_configs(_metainfo((2, 1, 1, 1), length=2))
-    with pytest.raises(RuntimeError, match="entry"):
-        _cluster_persistent_configs(
-            _metainfo((2, 1, 1, 1)).replace("mTileScheduler", "mOther")
-        )
-
-
-def test_cluster_filter_drops_tactics_with_either_gemm_in_the_set():
-    da_tuner = pytest.importorskip("flashinfer.fused_moe.da_tuner")
-    tvm_ffi = pytest.importorskip("tvm_ffi")
-
-    def tactic(tile, config, fc1, fc2):
-        return da_tuner.FactorizedTactic((tile, config), tile, fc1, fc2)
-
-    space = da_tuner.FactorizedTacticSpace(
-        [
-            tactic(8, 0, 10, 20),
-            tactic(8, 1, 11, 20),
-            tactic(8, 2, 10, 21),
-            tactic(32, 3, 12, 22),
-        ],
-        {8: (8, 0), 32: (32, 3)},
-    )
-    tactics = [tvm_ffi.Array([8, 0]), tvm_ffi.Array([8, 1]), tvm_ffi.Array([8, 2])]
-    kept = _without_cluster_persistent(tactics, space, frozenset({11, 21}))
-    assert kept == [tactics[0]]
-    assert _without_cluster_persistent(tactics, space, frozenset()) == tactics
 
 
 @pytest.mark.parametrize(

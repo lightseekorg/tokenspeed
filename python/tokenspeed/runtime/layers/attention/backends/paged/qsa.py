@@ -32,6 +32,8 @@ from tokenspeed_kernel.ops.attention.qsa import (
     QSAWorkspace,
     qsa_sparse_attention,
 )
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.registry import KernelRegistry
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_valid_rows,
@@ -55,6 +57,7 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -72,6 +75,11 @@ class QSAAttnBackend(MHAAttnBackend):
     MHA supplies the unified metadata path. The indexer owns cross-group
     indexing; the root backend's side state owns verify commits outside this leaf.
     """
+
+    # Its sparse decode does not take the call sites that read
+    # --enable-draft-forward-batch-invariant; only the dense fallback does.
+    supports_draft_forward_batch_invariance: bool = False
+    _fp8_query: bool = False
 
     @classmethod
     def resolve_kernel_page_size(
@@ -93,6 +101,21 @@ class QSAAttnBackend(MHAAttnBackend):
         )
         self._metadata_capacity_rows = 0
         self._qsa_workspace = QSAWorkspace()
+        self._fp8_query = (
+            envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY.get() and not self.is_draft
+        )
+        if self._fp8_query:
+            if self.dtype is not torch.bfloat16:
+                raise ValueError("QSA FP8 queries require BF16 activations")
+            if self.kv_cache_dtype is not torch.float8_e4m3fn or self.is_mxfp8:
+                raise ValueError("QSA FP8 queries require E4M3 FP8 KV cache")
+            # Init-time capability probe so unsupported GPUs fail at startup,
+            # not at the first sparse attention dispatch.
+            primts = KernelRegistry.get().get_by_name(
+                "flashinfer_prims_qsa_sparse_attention"
+            )
+            if primts is None or not primts.capability.satisfied_by(current_platform()):
+                raise ValueError("QSA FP8 queries require PrimTS on SM100 or SM103")
         # The target's BF16 copy of large FP8 prefill calls, allocated from
         # the plan the cache recipe reserved (preallocate_bf16_scratch).
         self._bf16_scratch: QSABf16PrefillScratch | None = None
@@ -281,32 +304,15 @@ class QSAAttnBackend(MHAAttnBackend):
                 query_positions = draft_rows.query_positions
             elif selection.selected_slots.shape[0] != rows:
                 raise RuntimeError("QSA selection must have one row per query")
-            if (
-                self._bf16_scratch is not None
-                and max_seqlen_q is None
-                and ctx.draft_narrowing is None
-            ):
-                # A large target extend attends a BF16 copy of its pages;
-                # None keeps the FP8 path below.
-                output = self._bf16_scratch.attention(
-                    q,
-                    k_cache,
-                    v_cache,
-                    topk_indices,
-                    page_table=layout.full_page_table,
-                    seq_lens=layout.seq_lens,
-                    lengths=self._extend_lengths,
-                    scale=layer.scaling,
-                )
-                if output is not None:
-                    return output.reshape(rows, -1)
             if max_seqlen_q is None:
                 metadata = self.forward_extend_metadata
                 if metadata is None:
                     raise RuntimeError("QSA ragged queries require extend metadata")
-                offsets = tuple(metadata.cu_extend_seq_lens_cpu)
+                offsets = tuple(metadata.cu_extend_seq_lens_cpu[: ctx.bs + 1])
+                cu_query_lens = metadata.cu_extend_seq_lens[: ctx.bs + 1]
             else:
                 offsets = tuple(range(0, rows + 1, max_seqlen_q))
+                cu_query_lens = None
             # Graph breaks may copy physical slots into a stable buffer;
             # logical candidates stay in the indexer's per-forward memo.
             sparse_metadata = QSASparseMetadata(
@@ -319,7 +325,40 @@ class QSAAttnBackend(MHAAttnBackend):
                 block_size=selection.block_size,
                 workspace=self._qsa_workspace,
                 seq_lens=layout.seq_lens,
+                decode_warmup_shape=(
+                    self._metadata_capacity_rows // self.spec_num_tokens,
+                    self.spec_num_tokens,
+                ),
+                cu_query_lens=cu_query_lens,
             )
+            if (
+                self._bf16_scratch is not None
+                and max_seqlen_q is None
+                and ctx.draft_narrowing is None
+            ):
+                output = self._bf16_scratch.attention(
+                    q,
+                    k_cache,
+                    v_cache,
+                    topk_indices,
+                    page_table=layout.full_page_table,
+                    seq_lens=layout.seq_lens,
+                    lengths=self._extend_lengths,
+                    scale=layer.scaling,
+                    sparse_metadata=sparse_metadata,
+                )
+                if output is not None:
+                    return output.reshape(rows, -1)
+        if k_cache.dtype == torch.uint8:
+            # Inline FP4 carries the E4M3 bytes in the payload rows.
+            k_scale, v_scale = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+        elif k_cache.dtype == torch.float8_e4m3fn:
+            k_scale = v_scale = 1.0
+        else:
+            k_scale = v_scale = None
+        fp8_query = self._fp8_query and sparse_metadata is not None
+        if fp8_query:
+            q = q.to(torch.float8_e4m3fn)
         output = qsa_sparse_attention(
             q,
             k_cache,
@@ -328,11 +367,12 @@ class QSAAttnBackend(MHAAttnBackend):
             scale=layer.scaling,
             max_seqlen_q=max_seqlen_q,
             metadata_capacity_rows=max(q.shape[0], self._metadata_capacity_rows),
-            k_scale=1.0 if k_cache.dtype == torch.float8_e4m3fn else None,
-            v_scale=1.0 if v_cache.dtype == torch.float8_e4m3fn else None,
+            k_scale=k_scale,
+            v_scale=v_scale,
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
+            q_scale=1.0 if fp8_query else None,
         )
         return output.reshape(q.shape[0], -1)
 
@@ -352,6 +392,7 @@ class QSAAttnBackend(MHAAttnBackend):
         **kwargs,
     ):
         if topk_indices is None:
+            self._reject_dense_fp4()
             return super().forward_decode(
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
@@ -373,7 +414,15 @@ class QSAAttnBackend(MHAAttnBackend):
         **kwargs,
     ):
         if topk_indices is None:
+            self._reject_dense_fp4()
             return super().forward_extend(
                 q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
             )
         return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
+
+    def _reject_dense_fp4(self) -> None:
+        if self.kv_cache_dtype is torch.float4_e2m1fn_x2:
+            raise NotImplementedError(
+                "FP4 KV cache reads through QSA sparse selection; dense MHA "
+                "attention cannot decode it"
+            )

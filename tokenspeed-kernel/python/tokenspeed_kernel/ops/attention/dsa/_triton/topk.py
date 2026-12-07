@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
@@ -31,6 +33,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     _index_k_layernorm_fp8_scatter_row,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 _is_nvidia = current_platform().is_nvidia
 
@@ -338,17 +341,69 @@ def _workspace_topk_to_global_slots_kernel(
     tl.store(out_ptr + offsets, tl.where(valid, slots, -1), mask=mask)
 
 
+@triton.jit(do_not_specialize=["page_table_stride"])
+def _workspace_topk_to_paged_slots_kernel(
+    out_ptr,
+    workspace_indices_ptr,
+    row_starts_ptr,
+    row_requests_ptr,
+    page_table_ptr,
+    page_table_stride,
+    TOPK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    U16_INDICES: tl.constexpr,
+):
+    # BLOCK divides TOPK: a program's indices share a row.
+    pid = tl.program_id(0)
+    row = pid // (TOPK // BLOCK)
+    start = tl.load(row_starts_ptr + row)
+    pages = page_table_ptr + tl.load(row_requests_ptr + row).to(tl.int64) * (
+        page_table_stride
+    )
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    workspace_idx = tl.load(workspace_indices_ptr + offsets)
+    if U16_INDICES:
+        workspace_idx = workspace_idx.to(tl.int32)
+        valid = workspace_idx != -1
+        workspace_idx = workspace_idx & 0xFFFF
+    else:
+        valid = workspace_idx >= 0
+    position = workspace_idx - start
+    page = tl.load(pages + position // PAGE_SIZE, mask=valid, other=0)
+    slots = page * PAGE_SIZE + position % PAGE_SIZE
+    tl.store(out_ptr + offsets, tl.where(valid, slots, -1))
+
+
+# Workspaces of either index width reach the same launch.
+register_triton_warmup(
+    _workspace_topk_to_paged_slots_kernel, variants=({"U16_INDICES": (False, True)},)
+)
+
+
 def workspace_topk_to_global_slots(
     *,
     workspace_indices: torch.Tensor,
     kv_workspace_slots: torch.Tensor,
     out: torch.Tensor | None = None,
+    page_table: torch.Tensor | None = None,
+    page_size: int = 0,
+    row_starts: torch.Tensor | None = None,
+    row_requests: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Map workspace top-k indices to int32 global KV slots, -1 where empty.
 
     int16 ``workspace_indices`` hold unsigned 16-bit indices with ``-1``
     (0xFFFF) as the empty marker, so the workspace must have fewer than 65535
     rows; int32 indices mark empty entries with any negative value.
+
+    With ``page_table`` and ``gcd(topk, 1024) >= 64``, the slots come from the
+    page table rather than from ``kv_workspace_slots``: workspace row
+    ``row_starts[i] + p`` of top-k row ``i`` holds slot
+    ``page_table[row_requests[i], p // page_size] * page_size + p % page_size``.
+    The page table's few bytes stay cached where the per-row map's do not.
+    Other top-k widths still read ``kv_workspace_slots``, which must reproduce
+    the same mapping and remains authoritative on that fallback.
     """
     if workspace_indices.dtype not in (torch.int32, torch.int16):
         raise TypeError(
@@ -386,23 +441,54 @@ def workspace_topk_to_global_slots(
         raise RuntimeError("DSA workspace top-k slot conversion requires CUDA tensors.")
 
     workspace_indices = workspace_indices.contiguous()
-    kv_workspace_slots = kv_workspace_slots.to(
-        device=workspace_indices.device,
-        dtype=torch.int64,
-    ).contiguous()
     out_view = out.contiguous() if not out.is_contiguous() else out
-    total = int(workspace_indices.numel())
-    block = 256
-    _workspace_topk_to_global_slots_kernel[(triton.cdiv(total, block),)](
-        out_view,
-        workspace_indices,
-        kv_workspace_slots,
-        total=total,
-        BLOCK=block,
-        U16_INDICES=workspace_indices.dtype == torch.int16,
-        num_warps=4,
-        num_stages=1,
-    )
+    rows, topk = workspace_indices.shape
+    paged_block = math.gcd(topk, 1024)
+    if page_table is not None and paged_block >= 64:
+        if page_table.dim() != 2 or page_table.stride(1) != 1:
+            raise ValueError("page_table must be 2-D with contiguous rows")
+        if page_size <= 0:
+            raise ValueError(f"page_table needs a positive page_size, got {page_size}")
+        if row_starts is None or row_requests is None:
+            raise ValueError("page_table needs row_starts and row_requests")
+        if row_starts.shape != (rows,) or row_requests.shape != (rows,):
+            raise ValueError(
+                f"row_starts and row_requests must be [{rows}], got "
+                f"{tuple(row_starts.shape)} and {tuple(row_requests.shape)}"
+            )
+        kernel_launcher(
+            _workspace_topk_to_paged_slots_kernel, (rows * (topk // paged_block),)
+        )(
+            out_view,
+            workspace_indices,
+            row_starts.to(torch.int32).contiguous(),
+            row_requests.to(torch.int32).contiguous(),
+            page_table,
+            page_table.stride(0),
+            TOPK=topk,
+            PAGE_SIZE=page_size,
+            BLOCK=paged_block,
+            U16_INDICES=workspace_indices.dtype == torch.int16,
+            num_warps=4,
+            num_stages=1,
+        )
+    else:
+        kv_workspace_slots = kv_workspace_slots.to(
+            device=workspace_indices.device,
+            dtype=torch.int64,
+        ).contiguous()
+        total = int(workspace_indices.numel())
+        block = 256
+        _workspace_topk_to_global_slots_kernel[(triton.cdiv(total, block),)](
+            out_view,
+            workspace_indices,
+            kv_workspace_slots,
+            total=total,
+            BLOCK=block,
+            U16_INDICES=workspace_indices.dtype == torch.int16,
+            num_warps=4,
+            num_stages=1,
+        )
     if out_view.data_ptr() != out.data_ptr():
         out.copy_(out_view)
     return out
@@ -485,7 +571,10 @@ def _quantize_index_query_weights_kernel(
 
 
 def _quantize_index_query_weights_args(
-    q: torch.Tensor, weights: torch.Tensor, softmax_scale: float
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[tuple, torch.Tensor, torch.Tensor]:
     """Validate :func:`quantize_index_query_weights`' inputs (same arguments).
 
@@ -500,7 +589,11 @@ def _quantize_index_query_weights_args(
     q_fp8 = torch.empty(
         (tokens, heads, dim), dtype=torch.float8_e4m3fn, device=q.device
     )
-    folded = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+    folded = (
+        torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+        if weights_out is None
+        else weights_out
+    )
     args = (
         q,
         weights,
@@ -518,7 +611,11 @@ def _quantize_index_query_weights_args(
 
 
 def quantize_index_query_weights(
-    q: torch.Tensor, weights: torch.Tensor, softmax_scale: float
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    *,
+    weights_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize index queries to E4M3 with one scale per (token, head) and fold
     that scale and ``softmax_scale`` into the head weights, in one launch.
@@ -530,12 +627,15 @@ def quantize_index_query_weights(
         q: ``[tokens, heads, 128]`` BF16 index queries, unit stride on the last dim.
         weights: ``[tokens, heads]`` head weights, unit stride on the last dim.
         softmax_scale: Constant score scale folded into the weights.
+        weights_out: Optional contiguous combined-weight output; otherwise FP32.
 
     Returns:
         ``[tokens, heads, 128]`` contiguous E4M3 queries and ``[tokens, heads]``
-        contiguous FP32 combined weights.
+        contiguous combined weights in ``weights_out``'s dtype, or FP32.
     """
-    args, q_fp8, folded = _quantize_index_query_weights_args(q, weights, softmax_scale)
+    args, q_fp8, folded = _quantize_index_query_weights_args(
+        q, weights, softmax_scale, weights_out
+    )
     tokens, heads = q.shape[:2]
     if tokens:
         # One head per program while the grid is small, eight once rows fill the GPU.
@@ -729,19 +829,23 @@ def _combine_topk_weights_kernel(
     numel,
     BLOCK: tl.constexpr,
 ):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     t = offs // heads
     h = offs % heads
     w = tl.load(weights_ptr + t * weights_row_stride + h, mask=mask).to(tl.float32)
-    q_scale = tl.load(q_scale_ptr + offs, mask=mask)
+    q_scale = 1.0
+    if q_scale_ptr is not None:
+        q_scale = tl.load(q_scale_ptr + offs, mask=mask)
     tl.store(out_ptr + offs, w * q_scale * softmax_scale, mask=mask)
 
 
 def combine_topk_weights(
     weights: torch.Tensor,
-    q_scale: torch.Tensor,
+    q_scale: torch.Tensor | None,
     softmax_scale: float,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build the combined per-(token, head) weights for DSA logits scoring.
 
@@ -756,27 +860,31 @@ def combine_topk_weights(
             is required.
         q_scale: fp32 per-``(token, head)`` dequant scales with
             ``tokens * heads`` elements in row-major order (any unit-trailing
-            shape such as ``[tokens * heads, 1]`` or ``[tokens, heads, 1]``).
+            shape such as ``[tokens * heads, 1]`` or ``[tokens, heads, 1]``),
+            or None for unit query scales.
         softmax_scale: Constant score scale folded into the weights.
+        out: Optional contiguous combined-weight output; otherwise FP32.
 
     Returns:
-        ``[tokens, heads]`` contiguous fp32 combined weights.
+        ``[tokens, heads]`` contiguous combined weights in ``out``'s dtype, or FP32.
     """
     tokens, heads = weights.shape
     if weights.stride(-1) != 1:
         raise ValueError("combine_topk_weights expects unit-stride weights rows")
-    if q_scale.dtype != torch.float32:
+    if q_scale is not None and q_scale.dtype != torch.float32:
         raise TypeError(f"q_scale must be fp32, got {q_scale.dtype}")
     # The quantizer may pad the per-row scale vector (an alignment multiple of
     # its launch width); real rows lead, padding trails. 16-head indexers hit
     # this on every odd token count.
-    q_scale = q_scale.reshape(-1)
-    if q_scale.numel() < tokens * heads:
-        raise ValueError(
-            f"q_scale has {q_scale.numel()} entries for {tokens * heads} rows"
-        )
-    q_scale = q_scale[: tokens * heads]
-    out = torch.empty(tokens, heads, dtype=torch.float32, device=weights.device)
+    if q_scale is not None:
+        q_scale = q_scale.reshape(-1)
+        if q_scale.numel() < tokens * heads:
+            raise ValueError(
+                f"q_scale has {q_scale.numel()} entries for {tokens * heads} rows"
+            )
+        q_scale = q_scale[: tokens * heads]
+    if out is None:
+        out = torch.empty(tokens, heads, dtype=torch.float32, device=weights.device)
     numel = tokens * heads
     if numel == 0:
         return out

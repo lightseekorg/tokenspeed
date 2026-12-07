@@ -38,9 +38,10 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 
 
 def test_kimi_k3_draft_mla_cache_retains_full_history() -> None:
-    """DFlash2 SWA changes compute visibility, never draft KV retention."""
+    """An MLA draft that drafts no block keeps its whole history, even when
+    its layers slide: there the window only masks what it computes."""
     num_draft_layers = 6
-    recipe = kimi_recipe(draft_layers=num_draft_layers)
+    recipe = kimi_recipe(draft_layers=num_draft_layers, draft_window=1024)
 
     assert recipe.group_ids[-num_draft_layers:] == (FULL_ATTENTION,) * num_draft_layers
     assert (
@@ -498,6 +499,176 @@ def test_kimi_k3_sliding_gqa_block_draft_owns_an_unsharded_window_group() -> Non
         registry._validate_unsharded_draft_storage(
             shared_spec, num_target_layers=num_target_layers
         )
+
+
+@pytest.mark.parametrize("dsa_index_k_format", (None, "fp8_scaled"))
+def test_kimi_k3_sliding_mla_block_draft_owns_an_unsharded_window_group(
+    dsa_index_k_format,
+) -> None:
+    """A DFlash2 MLA block draft whose every layer slides keeps one latent per
+    layer in a window group of its own, in the target's MLA planes at the
+    target's packing, and KVP shards the MLA group but not that window."""
+    from tokenspeed.runtime.layers.attention import registry
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.kimi_k3 import (
+        DRAFT_SLIDING_ATTENTION,
+    )
+
+    num_target_layers = KimiLinearConfig().num_hidden_layers
+    num_draft_layers = 5
+    _, _, target = kimi_tp8_layout(dsa_index_k_format=dsa_index_k_format)
+    recipe, groups, layout = kimi_tp8_layout(
+        dsa_index_k_format=dsa_index_k_format,
+        draft_layers=num_draft_layers,
+        draft_attn="mla_block",
+        draft_window=1024,
+    )
+
+    window = next(
+        spec for spec, _ in groups if spec.group_id == DRAFT_SLIDING_ATTENTION
+    )
+    assert window.attn_kind == "sliding_window"
+    assert window.sliding_window_tokens == 1024
+    draft_fields = next(
+        fields for spec, fields in groups if spec.group_id == DRAFT_SLIDING_ATTENTION
+    )
+    assert [(field.field_id, field.plane_id) for field in draft_fields] == [
+        (f"layer.{num_target_layers + index}.latent_kv", f"slot.{index}")
+        for index in range(num_draft_layers)
+    ]
+    # The draft adds no bytes, and its latent pages pack as the target's do:
+    # at the payload stride the MLA kernels walk.
+    assert layout.plane_bytes == target.plane_bytes
+    assert layout.lcm_block_bytes == target.lcm_block_bytes
+    packing = dict(layout.group_packing)
+    assert packing.pop(DRAFT_SLIDING_ATTENTION) == packing[FULL_ATTENTION]
+    assert packing == dict(target.group_packing)
+    plan = layout.bind(1)
+    draft_plan_fields = [
+        field for field in plan.fields if field.group_id == DRAFT_SLIDING_ATTENTION
+    ]
+    assert len(draft_plan_fields) == num_draft_layers
+    assert all(
+        field.page_stride_bytes == field.payload_bytes for field in draft_plan_fields
+    )
+
+    spec = _pool_spec(_kvp8(recipe))
+    shard_counts = {
+        group.group_id: group.shard_count for group in spec.cache_group_specs
+    }
+    assert shard_counts[FULL_ATTENTION] == 8
+    assert shard_counts[DRAFT_SLIDING_ATTENTION] == 1
+    registry._validate_hybrid_kvp_cache(
+        spec, kvp_size=8, num_target_layers=num_target_layers
+    )
+    registry._validate_unsharded_draft_storage(
+        spec, num_target_layers=num_target_layers
+    )
+
+    # Without a window the draft stays in the MLA group, which KVP shards.
+    shared_spec = _pool_spec(
+        _kvp8(
+            kimi_recipe(
+                dsa_index_k_format=dsa_index_k_format,
+                draft_layers=num_draft_layers,
+                draft_attn="mla_block",
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="page-shards cache group 'full_attention'"):
+        registry._validate_unsharded_draft_storage(
+            shared_spec, num_target_layers=num_target_layers
+        )
+
+
+def test_dflash_window_tokens_need_every_layer_to_slide_without_a_sink() -> None:
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models.dflash import get_dflash_window_tokens
+
+    def config(*layer_types, **fields):
+        return SimpleNamespace(
+            layer_types=list(layer_types), sliding_window=1024, **fields
+        )
+
+    sliding = ("sliding_attention",) * 5
+    assert get_dflash_window_tokens(config(*sliding), 5) == 1024
+    assert get_dflash_window_tokens(config(*sliding[:4], "full_attention"), 5) is None
+    assert get_dflash_window_tokens(config(*sliding, sliding_window_sink=4), 5) is None
+
+
+def _dflash2_mla_attn_config(layer_types, *, is_draft=True):
+    """``MLAConfig.generate`` for a DFlash2 MLA draft, or its target, at
+    attention TP 8 with eight-way KVP."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
+
+    ranks = tuple(range(8))
+    server_args = SimpleNamespace(
+        speculative_algorithm="DFLASH",
+        speculative_num_steps=7,
+        speculative_num_draft_tokens=8,
+        attention_backend="mla",
+        drafter_attention_backend="mla",
+        attn_tp_size=8,
+        mapping=SimpleNamespace(
+            attn=SimpleNamespace(
+                tp_size=8,
+                tp_rank=0,
+                tp_group=ranks,
+                dp_size=1,
+                kvp_size=8,
+                kvp_rank=0,
+                kvp_group=ranks,
+                qcp_size=1,
+                qcp_rank=0,
+                qcp_group=(0,),
+            )
+        ),
+        min_kv_split=None,
+        max_num_seqs=8,
+        data_parallel_size=1,
+        device="cpu",
+        kv_cache_dtype="fp8_e4m3",
+        kv_cache_quant_method="none",
+        spec_context_pad=0,
+        disaggregation_decode_extra_slots=0,
+        disaggregation_mode="null",
+    )
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            layer_types=list(layer_types),
+            sliding_window=1024,
+            dflash_config={"attention_mode": "mla"},
+        ),
+        num_attention_layers=len(layer_types),
+        num_attention_heads=96,
+        num_key_value_heads=96,
+        head_dim=192,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        scaling=192**-0.5,
+        dtype=torch.bfloat16,
+        context_len=4096,
+        draft_sample_from_anchor=False,
+    )
+    return MLAConfig.generate(server_args, model_config, is_draft=is_draft)
+
+
+def test_a_sliding_mla_block_draft_is_configured_without_kvp() -> None:
+    """MLA DCP decode reads no window, so a non-causal MLA block draft whose
+    every layer slides takes no KVP shard; its recipe keeps the window whole.
+    A draft that also reads a whole history stays refused under KVP."""
+    sliding = ("sliding_attention",) * 5
+    draft = _dflash2_mla_attn_config(sliding)
+    assert (draft.kvp_size, draft.kvp_rank, draft.kvp_group) == (1, 0, (0,))
+    assert draft.draft_block_decode and not draft.draft_block_causal
+    assert _dflash2_mla_attn_config(sliding, is_draft=False).kvp_size == 8
+
+    with pytest.raises(ValueError, match="non-causal block drafts"):
+        _dflash2_mla_attn_config(sliding[:4] + ("full_attention",))
 
 
 def test_kimi_k31_sliding_gqa_block_draft_pads_kv_pages_inside_mla_planes() -> None:

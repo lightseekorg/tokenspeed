@@ -1,20 +1,22 @@
 # RFC 0006: A local SSD tier below the Host cache
 
-Status: In progress. Builds on RFC 0004 (peer prefix sharing) and RFC 0005
-(runtime P/D roles).
+Status: In progress. Builds on
+[RFC 0004 (peer prefix sharing)](0004-peer-prefix-sharing.md) and
+[RFC 0005 (runtime P/D roles)](0005-runtime-pd-roles.md).
 
 ## Summary
 
 Add the node's local NVMe as a third prefix-cache tier, `kDisk`, below the
 Device and Host tiers. The tier lives in the same coordinator, the same
-`BoundaryTree` and the same prefix indexes as the other two, so a page still
+`BoundaryTree`, and the same prefix indexes as the other two, so a page still
 has exactly one owner and hybrid models (sliding windows, State checkpoints)
 need no special case. The Host tier writes back to the Disk tier in the
 background; a request whose prefix sits on Disk has it read into Host before
 admission and then admits as an ordinary Host hit. Peer prefix sharing
 extends to Disk: a holder pushes Disk pages straight into the reader's memory,
-reading them with io_uring into a fixed staging ring and writing each chunk
-over RDMA as soon as it is read.
+reading them with io_uring into a staging ring and writing each chunk over
+RDMA as soon as it is read. Staging and Host pool pieces are probed
+individually for fixed-buffer registration when needed.
 
 The Disk tier never outlives its process: a restart reuses the file and
 ignores its contents.
@@ -31,9 +33,10 @@ from one drive takes about two.
 Two properties make an external store a poor fit:
 
 - **Dependencies.** A hybrid model resumes at a boundary only with the KV
-  pages, the sliding window behind the boundary and every State checkpoint
+  pages, the sliding window behind the boundary, and every State checkpoint
   at it. Only the owner's `BoundaryTree` knows these dependencies; a flat
-  key-value store evicts them independently (`cache-concepts.md`).
+  key-value store evicts them independently (see
+  [Cache concepts](../design/cache-concepts.md)).
 - **Write-back.** The Host tier already runs write-back; the coordinator's
   write-back and peer sharing are both incompatible with L3 storage
   (`SchedulerConfig::Validate`).
@@ -67,7 +70,7 @@ Two properties make an external store a poor fit:
 
 1. **One owner, one tree.** Disk entries are registered in the owner's prefix
    indexes and hold `BoundaryTree` nodes like Device and Host entries. Gaps,
-   dead entries and checkpoint dependencies are judged across all three
+   dead entries, and checkpoint dependencies are judged across all three
    tiers.
 2. **The forward never waits for the SSD.** Disk feeds only Host. A request
    waits for its prefetch before admission, holding no Device pages and no
@@ -84,17 +87,18 @@ Two properties make an external store a poor fit:
 
 ### Tier model
 
-```
+The following diagram shows how data moves among the three tiers.
+
+```text
  Device ──stream-ordered write-back──▶ Host ──cleaning (io_uring writes)──▶ Disk
    ▲                                     │  ▲                                │
    └──────layerwise H2D (Host hit)───────┘  └───prefetch (io_uring reads)────┘
 ```
 
 The Disk tier requires Host write-back (`host_write_policy = kWriteBack`) and
-excludes L3. Its `BlockPool` uses the Host packing, so a Disk block id maps to
-a file offset exactly as a Host block id maps to a Host pool offset
-(`parent * parent_bytes + child * block_bytes`): one block is one I/O and
-nothing is repacked.
+excludes L3. Its `BlockPool` uses the Host packing. Each logical block maps to
+a contiguous file range starting at `parent * parent_bytes + child * block_bytes`,
+the same offset it occupies in the Host pool.
 
 ### Storage and I/O
 
@@ -105,18 +109,36 @@ Host layout rounds every group's block and the parent up to 4 KiB, the
 direct-I/O alignment.
 
 The engine host's Rust executor (`ts-disk`) moves aligned ranges between the
-file and registered memory. It has two backends, chosen explicitly:
+file and registered memory. With either backend, it can split a range at
+memory piece boundaries or at the configured `max_io_bytes` limit. Both
+backends reject an empty piece table, more than 16,384 pieces, or any piece
+with an unmapped address or a hole in its mapping. The backend is chosen
+explicitly.
 
-- **io_uring**: one thread owns a ring with the Host pool (and the push ring)
-  registered as fixed buffers, in pieces of at most 1 GiB; no request crosses
-  a piece. When a platform disallows `O_DIRECT` DMA directly against device-pinned
-  host memory (`EFAULT`), `ts-disk` falls back to registered bounce buffers for
-  those chunks. If the bounce pool itself cannot be registered (for example a
-  low `RLIMIT_MEMLOCK`), it is still used, with non-fixed reads and writes, and
-  a warning names the error. The file is not registered and SQPOLL is not used: the kernels and
-  container policies in use refuse fixed files and unprivileged SQPOLL.
-- **psync**: a pool of threads calling `pread`/`pwrite`, for hosts whose
-  policy refuses io_uring.
+- **io_uring** uses one thread and registers the Host pool and peer push ring
+  as fixed buffers in pieces of at most 1 GiB. Each request stays within one
+  piece. If bulk registration fails with a policy or mapping error (`EFAULT`,
+  `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or `EOPNOTSUPP`), the executor probes
+  the first 4 KiB of each piece, routes `EFAULT` pieces through a shared
+  `memfd`-backed bounce pool (`queue_depth × max_io_bytes`), probes the bounce
+  pool independently (so kernels rejecting `MAP_SHARED` fixed registration keep
+  direct pieces fixed), re-probes partially checked pieces on combined mapping
+  errors, and falls back to the largest size-ordered prefix the kernel accepts
+  (with remaining direct pieces using non-fixed `O_DIRECT`). Transient `EINTR`
+  on register/unregister is retried up to a bounded limit. The ring uses an
+  ordinary file descriptor and a dedicated submission thread without SQPOLL.
+- **psync** uses a pool of threads calling `pread`/`pwrite` for hosts whose
+  policy refuses io_uring, allocating a per-worker `memfd` bounce buffer on
+  demand when needed.
+
+Registered pieces must stay mapped with stable permissions until `close`
+confirms retirement. For non-fixed direct I/O on either backend, if `O_DIRECT`
+returns `EFAULT` on a CPU-accessible range (for example, device-pinned memory
+or a mid-piece VMA boundary), the backend checks VMA coverage and permissions
+via `/proc/self/maps` (with `msync` fallback), switches the piece to bounce
+I/O, and retries from the completed offset. Bounce transfers copy through
+kernel `pread`/`pwrite` on the backing `memfd`, so inaccessible caller ranges
+propagate `IoError::Os(EFAULT)` without `SIGSEGV`.
 
 Reads go ahead of writes; on `io_uring`, read SQEs are tagged best-effort
 priority 0 (`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7
@@ -125,7 +147,39 @@ mq-deadline). Writes pass a token bucket set to the configured byte budget,
 which protects the drive's endurance, and take at most a bounded share of the
 requests in flight. A job reports once, after every request it issued retired;
 neither backend can stop a request the kernel already has, so a job's blocks
-stay held until it reports.
+stay held until it reports. Cancellation drops queued chunks, and io_uring
+skips further attempts once an issued request completes.
+
+`Executor::close(timeout)` immediately closes queue admission, cancels queued
+work, delivers cancellation callbacks, and waits up to `timeout` for worker
+threads and active callbacks to retire (worker joins run on a background reaper
+thread). A close from a worker or active cancellation callback returns
+`CalledFromWorker` / `CalledFromCallback` (unless `Unretired` or `ReaperFailed`
+is already known); an expired deadline returns retryable `TimedOut`. Once all
+workers and callbacks finish and kernel I/O retires, any recorded fault returns
+a drained error (`BackendBreakdown`, `WorkerPanic`, or `CallbackPanic`, for
+which `is_memory_safe_to_unmap()` is true) and attached memory leases
+(`Executor::retain_until_retired`, such as the peer staging ring and Host pool
+reference) are released.
+
+On `io_uring`, teardown retires any armed wake `PollAdd` before
+`IORING_UNREGISTER_BUFFERS` (preventing Linux 5.10 stalls) and retries
+transient `EINTR` (treating `ENXIO` as already unregistered). If a ring breaks
+down or a callback panics while data SQEs remain in flight, or if wake-poll
+retirement, buffer unregistration, or reaper startup fails, the ring, bounce
+pool, file descriptor, and attached memory leases are retained for the life of
+the process and `close` returns `Unretired` or `ReaperFailed`. On retryable
+`Executor::drop` outcomes, attached leases remain held until retirement
+completes (or permanently on `Unretired`). If `Executor::start` fails after
+spawning earlier threads, it joins them directly without spawning a reaper.
+Active psync workers hold their bounce buffers until their transfers return.
+Callers pass buffer addresses as integers and keep the registered regions
+mapped until `close` returns `Ok(())` or an error with
+`is_memory_safe_to_unmap() == true`, or for the life of the process otherwise.
+From submission until the job's completion callback runs or shutdown confirms
+retirement, a disk read requires a writable buffer with exclusive access for
+the executor. A disk write requires readable memory whose contents stay
+unchanged and can be shared with other readers.
 
 ### Cleaning
 
@@ -190,10 +244,10 @@ slot is overwritten later.
 
 ### Peer sharing
 
-**Holder.** A lookup probes Device, Host and Disk, and lists each page from
+**Holder.** A lookup probes Device, Host, and Disk, and lists each page from
 the fastest tier that holds it; `PeerPage::tier` may now be `kDisk`. A hard pin
 holds Disk entries like the others. RFC 0004's argument that answers hold
-until the next head applies unchanged: Disk entries are placed, evicted and
+until the next head applies unchanged: Disk entries are placed, evicted, and
 published only in plans.
 
 Every rank runs a push endpoint (`peer::push`), named in its layout beside its
@@ -210,22 +264,13 @@ applies backpressure. The member reports its part of the landing once its
 reads and the push both ended. Neither the holder's scheduler nor its forward
 thread takes part.
 
-**Reader and landing tier.** `--peer-prefix-landing-tier` selects where a peer
-prefix lands, with no default:
-
-- `device`: RFC 0004's landing. Pages from the holder's Device or Host are
-  read with one-sided reads; Disk pages are pushed into the same Device
-  pages. The PUSH leaves at the point the reads start (after the plan's
-  device work). The Device pages wait an SSD read longer.
-- `host`: the whole peer span lands in Host blocks the plan allocates, as an
-  L3 GET's destinations: Device and Host pages by one-sided reads, Disk pages
-  by push. After the release vouches for them, they are published as Host
-  entries under a Ready hold and the request admits as an ordinary Host hit.
-  No Device pages wait for the transfer; the cost is Host capacity and one
-  H2D copy.
-
-Both share RFC 0004's lookup, pin and release, the whole-or-nothing landing
-and the holder's vouching at release.
+**Reader and landing tier.** Readers select `--peer-prefix-landing-tier host`.
+The reader reserves Host blocks for the missing prefix. It fetches Device and
+Host pages by one-sided reads and accepts a push for Disk pages. Once release
+confirms the entire transfer, the reader publishes the Host entries under a
+Ready hold. Ordinary prefill admission can then load the prefix onto Device.
+A decode-only holder can export with or without Host L2 and can omit the
+landing tier.
 
 **Write fence.** A push makes the holder a remote writer into the reader's
 memory, so a landing the reader gave up must not take late writes into pages
@@ -234,8 +279,9 @@ stops waiting at the budget sends CANCEL on the PUSH's channel, and the holder
 acknowledges once every write of the job retired, or at once when none runs;
 only then, or after a bounded wait for that, does the member report its part
 failed, and the landing's pages are then held for the read quarantine, which
-outlasts the transfer engine's own timeout, as for a failed read (RFC 0004,
-Faults). The transfer engine's registration is not revoked: late writes are
+outlasts the transfer engine's own timeout, as for a failed read (see
+[RFC 0004 fault handling](0004-peer-prefix-sharing.md#faults)). The transfer
+engine's registration is not revoked: late writes are
 bounded by the holder's budget and the engine's timeout, as late reads
 already are.
 
@@ -270,7 +316,7 @@ the Device-plus-Host contract.
 - `--disk-tier-size-gb`: Disk capacity per rank.
 - `--disk-tier-io io_uring|psync`: the backend; required.
 - `--disk-tier-write-mbps`: the write budget per rank; required.
-- `--peer-prefix-landing-tier device|host`: required with peer sharing.
+- `--peer-prefix-landing-tier host` selects Host landing for readers. Decode-only exporters can omit this flag with or without L2.
 
 ### Observability
 
@@ -300,7 +346,7 @@ counts.
   bounds checks, write pacing, cancellation, close with queued and running
   work; push pipelining, backpressure, deadlines and CANCEL acknowledgments.
 - GPU: outputs identical to recomputation with Disk hits, and with peer reads
-  from Disk in both landing tiers; holder or reader killed mid-push.
+  from Disk into Host; holder or reader killed mid-push.
 
 ## Open questions
 

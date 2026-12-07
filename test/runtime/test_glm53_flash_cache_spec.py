@@ -69,6 +69,7 @@ def _recipe(
         index_n_heads=32,
         index_k_format=index_k_format,
         index_kpool=4,
+        indexer_logits_dtype=torch.float32,
     )
     linear = LinearAttnConfig(
         num_k_heads=64,
@@ -349,7 +350,7 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
         )
     )
     # Full history reserves an unaligned tail, prefix handover, and prompt-end
-    # copy-in page per resident request. State keeps its checkpoint and live page.
+    # copy-in page per resident request. State keeps its live page.
     resident_requests = recipe.scheduler_limits.max_resident_requests
     assert (
         pages[FULL_ATTENTION]
@@ -358,7 +359,7 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
     state_ids = [
         spec.group_id for spec in recipe._group_specs if spec.attn_kind == "state"
     ]
-    assert state_ids and all(pages[gid] == 2 * resident_requests for gid in state_ids)
+    assert state_ids and all(pages[gid] == resident_requests for gid in state_ids)
     expected = sum(-(-pages[gid] // packing[gid]) for gid in pages)
     assert expected == recipe.parents_needed(layout, token_capacity)
     assert expected != sum(pages.values()) // max(packing.values())
@@ -401,20 +402,26 @@ def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
     recipe.attn_config = replace(
         recipe.attn_config, speculative_num_draft_tokens=width, max_resident_requests=24
     )
-    layers, groups, batch, heads, dim = 34, 3, 16, 8, 128
+    layers, batch, heads, dim = 34, 16, 8, 128
     conv_channels = 3 * heads * dim
-    # 24 resident requests plus the two reserved request slots each hold FP32
-    # U/K/decay records per layer, plus one INT32 accepted count every layer
-    # shares.
-    slots = 26
+    # The 16 execution slots plus the null and graph-padding rows each hold
+    # FP32 U/K/decay records and a width + 3 row BF16 pre-convolution ring per
+    # layer, plus one INT32 accepted count and ring state every layer shares.
+    # Each batch row keeps its execution slot and the prepare's (count, ring
+    # head) snapshot. The 8 resident requests past max_bs hold none; the
+    # request-keyed KPool tail still has a row for each of the 26.
+    slots = 18
+    assert recipe.pool_options().num_request_slots == 26
     expected = (
-        layers * batch * width * conv_channels * 2
-        + slots * (layers * 3 * heads * capacity * dim * 4 + 4)
-        + layers * (12 * 8 + 4)
-        + groups * 4 * 8
-        + (2 * groups + 1) * batch * 4
-        + batch * 4 * 8
-        + layers * batch * width * 2 * 8
+        slots
+        * (
+            layers * 3 * heads * capacity * dim * 4
+            + layers * (width + 3) * conv_channels * 2
+            + 2 * 4
+        )
+        + layers * (13 * 8 + 4)
+        + batch * 8
+        + batch * 2 * 4
     )
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
     recipe.server_args.disaggregation_mode = "prefill"

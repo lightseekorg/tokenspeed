@@ -58,6 +58,9 @@ from tokenspeed.runtime.layers.attention import utils as attn_utils  # noqa: E40
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
     CacheGroupSpec,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 MIB = 1 << 20
 GIB = 1 << 30
@@ -563,6 +566,7 @@ def test_the_drafter_extend_graphs_are_declared_captured_and_labelled() -> None:
     executor.config = SimpleNamespace(enable_cudagraph_gc=False)
     executor.drafter = Drafter()
     executor.draft_attn_backend = "draft backend"
+    executor.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     executor.forward_step = SimpleNamespace(
         disable=True, capture_ladders=lambda entries: {}, stream="stream"
     )

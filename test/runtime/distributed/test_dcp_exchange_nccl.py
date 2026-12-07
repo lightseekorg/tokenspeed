@@ -288,6 +288,7 @@ def _row_owner_worker(rank, degree, rendezvous):
                 local_tokens=0,
                 max_logits_bytes=budget,
                 row_owner=row_owner,
+                logits_dtype=torch.float32,
             )
 
         def check(result, count, budget, active_ranks):
@@ -305,7 +306,9 @@ def _row_owner_worker(rank, degree, rendezvous):
             _check_candidates(*result, parts, _OWNER_TOPK)
 
         # Budgeted: exchanges of 6, 6, 5 rows; else 17 padded, 16 even, 1 (rank 1 pads).
-        tile_rows = indexer._tile_rows(rows, _OWNER_COLUMNS, 64, _OWNER_BUDGET)
+        tile_rows = indexer._tile_rows(
+            rows, _OWNER_COLUMNS, 64, _OWNER_BUDGET, logits_dtype=torch.float32
+        )
         exchange_rows = indexer._exchange_rows(
             rows, tile_rows, degree, _OWNER_TOPK, _OWNER_BUDGET, row_owner=True
         )
@@ -781,8 +784,6 @@ def _decode_records_leaf(dsa, group, rank, requests, records_core):
     # (test_dcp_decode_records_core_on_the_real_k31_selection), or its
     # verdict where another core decodes.
     leaf._dcp_decode_records_core = records_core
-    # The leaf's own decode selection, as where Prims-TS does not serve.
-    leaf._kvp_decode_solution = None
     leaf._owned_decode_topk = True
     leaf._dense_backend = SimpleNamespace(
         forward_decode_metadata=SimpleNamespace(
@@ -826,6 +827,9 @@ def _decode_records_worker(rank, degree, rendezvous):
     )
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
+        attention as gfx950_attention,
     )
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
@@ -884,13 +888,21 @@ def _decode_records_worker(rank, degree, rendezvous):
             logit_cap=0.0,
         )
         with context:
-            # Every launch reaches the records core. 4 requests' rows split
-            # by their live keys, which rounds the FP8 probabilities against
-            # other running maxima than the token-major decode, so they are
-            # held to FP32 attention; 128 requests' rows fill the gfx950
-            # core's grid in one split, as the token-major decode's do.
-            for requests, exact in ((4, False), (128, True)):
+            # Every launch reaches the records core. It rounds the FP8
+            # probabilities as the token-major decode does only where its dense
+            # core fills the grid in one split (128 requests' rows); rows split
+            # by their live keys (4 requests') or served by the row kernel (8
+            # ranks' 96 heads, from 64 rows) are held to FP32 attention.
+            for requests in (4, 128):
                 tokens = requests * 4
+                exact = requests == 128 and not gfx950_attention._use_row_records(
+                    tokens=tokens,
+                    heads=degree * _RECORDS_HEADS,
+                    q_dtype=torch.float8_e4m3fn,
+                    kv_dtype=torch.float8_e4m3fn,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                )
                 slots, lengths = _records_selection(degree, tokens, device)
                 generator = torch.Generator().manual_seed(900 + rank)
                 q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)

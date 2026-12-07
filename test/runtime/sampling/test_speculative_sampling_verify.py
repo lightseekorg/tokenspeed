@@ -57,6 +57,7 @@ def _config(enable: bool) -> SamplingBackendConfig:
         vocab_size=VOCAB,
         device="cpu",
         spec_reject_draft_prob_threshold=1.5,
+        enable_packed_verify=False,
     )
 
 

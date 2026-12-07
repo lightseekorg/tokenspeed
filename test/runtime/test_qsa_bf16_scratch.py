@@ -31,10 +31,12 @@ from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
 from types import SimpleNamespace
 
 import pytest
+import tokenspeed_kernel.ops.attention.qsa as qsa_ops
 import torch
 from tokenspeed_kernel.numerics.torch.attention.qsa import torch_qsa_bf16_kv_scratch
+from tokenspeed_kernel.ops.attention.qsa import qsa_prefill_reads_fp8_cache
 from tokenspeed_kernel.ops.tuning import kernel_warmup
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -106,7 +108,8 @@ requires_cute_qsa = pytest.mark.skipif(
 # ---------------------------------------------------------------------------
 
 
-def test_plan_holds_one_context_and_one_chunk_of_pages():
+@pytest.mark.parametrize("reads_fp8_cache", [False, True])
+def test_plan_holds_one_context_and_one_chunk_of_pages(reads_fp8_cache):
     plan = plan_qsa_bf16_scratch(
         context_len=262_156,
         max_rows=16_384,
@@ -114,6 +117,7 @@ def test_plan_holds_one_context_and_one_chunk_of_pages():
         kv_heads=2,
         head_dim=256,
         q_heads=24,
+        reads_fp8_cache=reads_fp8_cache,
     )
     # Reserved page 0, ceil((262156 + 16384) / 256) = 1089 pages and 64 partial
     # last pages.
@@ -121,7 +125,10 @@ def test_plan_holds_one_context_and_one_chunk_of_pages():
     kv_bytes = 2 * 1154 * 256 * 2 * 256 * 2
     slot_bytes = 16_384 * 2051 * 4
     output_bytes = 16_384 * 24 * 256 * 2
-    assert plan.nbytes == kv_bytes + slot_bytes + output_bytes
+    # Reading the FP8 cache directly reserves the output only (192 of 897.2 MiB).
+    assert plan.nbytes == output_bytes + (
+        0 if reads_fp8_cache else kv_bytes + slot_bytes
+    )
 
 
 def test_plan_never_holds_more_pages_than_a_chunk_may_copy():
@@ -132,6 +139,7 @@ def test_plan_never_holds_more_pages_than_a_chunk_may_copy():
         kv_heads=1,
         head_dim=256,
         q_heads=12,
+        reads_fp8_cache=False,
     )
     assert plan.capacity_pages == 1 + MIN_ROWS * TOKENS_PER_ROW // 256
 
@@ -152,6 +160,7 @@ def test_plan_rejects_geometry_the_scratch_cannot_serve(overrides, message):
         "kv_heads": 2,
         "head_dim": 256,
         "q_heads": 24,
+        "reads_fp8_cache": False,
         **overrides,
     }
     with pytest.raises(ValueError, match=message):
@@ -277,6 +286,7 @@ def test_recipe_reserves_the_scratch_before_sizing_the_pool(role, speculative):
         kv_heads=2,
         head_dim=256,
         q_heads=24,
+        reads_fp8_cache=qsa_prefill_reads_fp8_cache(24, 2),
     )
     with_scratch = setup(enabled=True, budget=budget)
     without = setup(enabled=False, budget=budget)
@@ -291,6 +301,43 @@ def test_recipe_reserves_the_scratch_before_sizing_the_pool(role, speculative):
     assert plan_with.num_lcm_blocks == smaller_budget.spec.memory_plan.num_lcm_blocks
     assert plan_with.num_lcm_blocks < without.spec.memory_plan.num_lcm_blocks
     assert plan_with.arena_bytes + with_scratch.fixed_workspace_bytes <= budget
+
+
+@pytest.mark.parametrize(
+    "arch,reads_fp8_cache", [(ArchVersion(10, 7), True), (ArchVersion(10, 0), False)]
+)
+def test_recipe_plans_the_route_the_kernel_package_picks(
+    monkeypatch, arch, reads_fp8_cache
+):
+    platform = replace(current_platform(), vendor="nvidia", arch_version=arch)
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    recipe = _recipe(enabled=True)
+    plan = recipe.qsa_bf16_scratch_plan
+    assert plan.reads_fp8_cache is reads_fp8_cache
+    output_bytes = 2048 * 24 * 256 * 2
+    assert (plan.nbytes == output_bytes) is reads_fp8_cache
+    assert recipe.setup().fixed_workspace_bytes == plan.nbytes
+
+
+@pytest.mark.parametrize(
+    "arch,heads,reads",
+    [
+        (ArchVersion(10, 7), (24, 2), True),
+        (ArchVersion(10, 7), (16, 2), True),
+        # Other GPUs keep the scratch.
+        (ArchVersion(10, 3), (24, 2), False),
+        (ArchVersion(10, 0), (16, 2), False),
+        # The grouped kernel requires two KV heads.
+        (ArchVersion(10, 7), (12, 1), False),
+        (ArchVersion(10, 7), (6, 1), False),
+    ],
+)
+def test_only_sm107_two_kv_head_prefill_reads_the_fp8_cache(
+    monkeypatch, arch, heads, reads
+):
+    platform = replace(current_platform(), vendor="nvidia", arch_version=arch)
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    assert qsa_ops.qsa_prefill_reads_fp8_cache(*heads) is reads
 
 
 def test_recipe_reserves_nothing_on_the_decode_role_or_when_off():
@@ -417,11 +464,11 @@ class _Calls:
             return self.fn(*args, **kwargs)
 
 
-def _config(*, is_draft=False, kv_cache_dtype=FP8):
+def _config(*, is_draft=False, kv_cache_dtype=FP8, heads=(2, 1)):
     spec = MHAConfig(
         backend_name="mha",
-        num_attention_heads=2,
-        num_kv_heads=1,
+        num_attention_heads=heads[0],
+        num_kv_heads=heads[1],
         head_dim=256,
         attn_tp_size=1,
     )
@@ -444,14 +491,15 @@ def _config(*, is_draft=False, kv_cache_dtype=FP8):
     )
 
 
-def _plan(*, max_rows=4096, context_len=CONTEXT_LEN):
+def _plan(*, reads_fp8_cache, max_rows=4096, context_len=CONTEXT_LEN, heads=(2, 1)):
     return plan_qsa_bf16_scratch(
         context_len=context_len,
         max_rows=max_rows,
         page_size=PAGE,
-        kv_heads=1,
+        kv_heads=heads[1],
         head_dim=256,
-        q_heads=2,
+        q_heads=heads[0],
+        reads_fp8_cache=reads_fp8_cache,
     )
 
 
@@ -480,13 +528,14 @@ def _reference_copy(*args, override, solution, **kwargs):
 @pytest.fixture
 def kernels(monkeypatch):
     """Stand-ins for the GPU kernels on CPU tensors: the BF16 copy, the CuTe
-    attention it feeds and the FP8 path, each counting its calls."""
+    attention it feeds, the CuTe FP8 prefill tactic and the FP8 path, each
+    counting its calls."""
     fp8_path = _Calls(_reference_attention)
     monkeypatch.setattr(
         qsa_leaf,
         "qsa_sparse_attention",
-        lambda *args, override, solution, sparse_metadata, **kwargs: fp8_path(
-            *args, **kwargs
+        lambda *args, override, solution, sparse_metadata, q_scale=None, **kwargs: (
+            fp8_path(*args, **kwargs)
         ),
     )
     attention = _Calls(_reference_attention)
@@ -495,15 +544,21 @@ def kernels(monkeypatch):
         "select_qsa_sparse_attention_kernel",
         lambda *args, **kwargs: attention,
     )
+    direct = _Calls(_reference_attention)
+    monkeypatch.setattr(
+        bf16_scratch, "cute_dsl_blackwell_qsa_sparse_attention_prefill", direct
+    )
     copy = _Calls(_reference_copy)
     monkeypatch.setattr(bf16_scratch, "qsa_bf16_kv_scratch", copy)
-    return SimpleNamespace(fp8_path=fp8_path, attention=attention, copy=copy)
+    return SimpleNamespace(
+        fp8_path=fp8_path, attention=attention, direct=direct, copy=copy
+    )
 
 
 def test_leaf_allocates_the_reserved_plan_once(kernels):
     root, router = _root(_config())
     leaf = router.leaves[FULL_ATTENTION]
-    plan = _plan()
+    plan = _plan(reads_fp8_cache=False)
     # Exactly the reserved bytes: the page map takes none of its own.
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes
     scratch = leaf._bf16_scratch
@@ -515,12 +570,12 @@ def test_leaf_allocates_the_reserved_plan_once(kernels):
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes
     assert leaf._bf16_scratch is scratch and scratch.k.data_ptr() == k_address
     with pytest.raises(RuntimeError, match="planned differently"):
-        root.preallocate_qsa_bf16_scratch(_plan(max_rows=2048))
+        root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=False, max_rows=2048))
 
 
 def test_startup_checks_the_planned_bytes_against_the_allocation(kernels):
     root, _ = _root(_config())
-    plan = _plan()
+    plan = _plan(reads_fp8_cache=False)
     kwargs = dict(
         server_args=SimpleNamespace(speculative_num_draft_tokens=1),
         config=SimpleNamespace(
@@ -556,6 +611,7 @@ def test_leaf_refuses_a_plan_it_cannot_serve(kernels, config, plan_page, message
         kv_heads=1,
         head_dim=256,
         q_heads=2,
+        reads_fp8_cache=False,
     )
     with pytest.raises((RuntimeError, ValueError), match=message):
         root.preallocate_qsa_bf16_scratch(plan)
@@ -568,7 +624,7 @@ def test_full_attention_without_a_qsa_leaf_refuses_the_scratch(kernels):
         isinstance(leaf, qsa_leaf.QSAAttnBackend) for leaf in router.leaves.values()
     )
     with pytest.raises(RuntimeError, match="needs one QSA attention leaf, found 0"):
-        root.preallocate_qsa_bf16_scratch(_plan())
+        root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=False))
 
 
 @pytest.mark.skipif(
@@ -576,7 +632,7 @@ def test_full_attention_without_a_qsa_leaf_refuses_the_scratch(kernels):
 )
 def test_a_platform_without_the_cute_kernel_refuses_the_scratch():
     with pytest.raises(ValueError, match="needs the CuTe DSL QSA sparse-attention"):
-        QSABf16PrefillScratch(_plan(), device="cpu")
+        QSABf16PrefillScratch(_plan(reads_fp8_cache=False), device="cpu")
 
 
 class _Forward:
@@ -595,8 +651,10 @@ class _Forward:
         seed=0,
         mode=ForwardMode.EXTEND,
         num_extends=None,
+        heads=(2, 1),
     ):
         generator = torch.Generator().manual_seed(seed)
+        self.heads, kv_heads = heads
         self.router = router
         self.leaf = router.leaves[FULL_ATTENTION]
         self.requests = requests
@@ -604,7 +662,7 @@ class _Forward:
         lengths = [prefix + new for prefix, new in requests]
         self.rows = sum(new for _, new in requests)
         slots = pool_pages * PAGE
-        values = torch.rand((2, slots, 1, 256), generator=generator) * 8 - 4
+        values = torch.rand((2, slots, kv_heads, 256), generator=generator) * 8 - 4
         self.k, self.v = values.to(FP8).unbind(0)
         widths = [-(-length // PAGE) for length in lengths]
         free = (torch.randperm(pool_pages - 1, generator=generator) + 1).tolist()
@@ -652,7 +710,7 @@ class _Forward:
         )
         owners = torch.repeat_interleave(torch.arange(bs), new_tokens.long())
         self.topk = self._selection(positions, owners, table, generator)
-        self.q = torch.randn((self.rows, 2 * 256), generator=generator).to(
+        self.q = torch.randn((self.rows, self.heads * 256), generator=generator).to(
             torch.bfloat16
         )
         self.layout = QSALayout(
@@ -672,10 +730,10 @@ class _Forward:
             self.topk, torch.full((self.rows, 512), -1, dtype=torch.int32), 4
         )
         self.layer = PagedAttention(
-            num_heads=2,
+            num_heads=self.heads,
             head_dim=256,
             scaling=0.0625,
-            num_kv_heads=1,
+            num_kv_heads=kv_heads,
             layer_id=1,
             logit_cap=0.0,
             v_head_dim=256,
@@ -737,7 +795,7 @@ class _Forward:
 
     def fp8_reference(self):
         return _reference_attention(
-            self.q.view(self.rows, 2, 256),
+            self.q.view(self.rows, self.heads, 256),
             self.k,
             self.v,
             self.topk,
@@ -751,7 +809,7 @@ class _Forward:
 
 def test_large_extend_attends_the_bf16_copy_with_the_same_values(kernels):
     root, router = _root(_config())
-    root.preallocate_qsa_bf16_scratch(_plan())
+    root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=False))
     scratch = router.leaves[FULL_ATTENTION]._bf16_scratch
     # Several requests in one chunk, rows at request starts and positions
     # below 2048 (mostly padding), a shared tail and padding flavours.
@@ -763,9 +821,51 @@ def test_large_extend_attends_the_bf16_copy_with_the_same_values(kernels):
     assert torch.equal(output, forward.fp8_reference())
 
 
+def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
+    # Only 24 query and two KV heads have the physical-slot tactic.
+    heads = (24, 2)
+    root, router = _root(_config(heads=heads))
+    plan = _plan(reads_fp8_cache=True, heads=heads)
+    # Only the output is reserved.
+    assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 24 * 256 * 2
+    scratch = router.leaves[FULL_ATTENTION]._bf16_scratch
+    forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1, heads=heads)
+    output = forward.run(root)
+    assert kernels.copy.count == 0 and kernels.fp8_path.count == 0
+    assert kernels.attention.count == 0 and kernels.direct.count == 1
+    assert output.data_ptr() == scratch.output.data_ptr()
+    assert torch.equal(output, forward.fp8_reference())
+
+
+def test_direct_route_has_no_context_limit(kernels):
+    # Past the scratch capacity and TOKENS_PER_ROW: nothing is copied.
+    plan = replace(
+        _plan(reads_fp8_cache=True, heads=(24, 2)), capacity_pages=2, max_rows=MIN_ROWS
+    )
+    scratch = QSABf16PrefillScratch(plan, device="cpu")
+    lengths = QSAExtendLengths(seq_lens=(CONTEXT_LEN,) * 65, rows=MIN_ROWS)
+    q = torch.zeros((MIN_ROWS, 24, 256), dtype=torch.bfloat16)
+    cache = torch.zeros((PAGE, 2, 256), dtype=FP8)
+    slots = torch.full((MIN_ROWS, 2051), -1, dtype=torch.int32)
+    unused = torch.zeros(1)
+    output = scratch.attention(
+        q,
+        cache,
+        cache,
+        slots,
+        page_table=unused,
+        seq_lens=unused,
+        lengths=lengths,
+        scale=1.0,
+        sparse_metadata=None,
+    )
+    assert output is not None and kernels.direct.count == 1
+    assert kernels.copy.count == 0
+
+
 def test_serving_takes_views_of_the_reservation_only(kernels):
     root, router = _root(_config())
-    root.preallocate_qsa_bf16_scratch(_plan())
+    root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=False))
     forward = _Forward(router, [(500, 2100)], seed=2)
     recorder = _OpRecorder()
     kernels.copy.recorder = recorder
@@ -795,6 +895,7 @@ def test_long_contexts_for_few_rows_keep_the_fp8_path(kernels):
         q_heads=2,
         capacity_pages=1100,
         max_rows=MIN_ROWS,
+        reads_fp8_cache=False,
     )
     scratch = QSABf16PrefillScratch(plan, device="cpu")
     lengths = QSAExtendLengths(seq_lens=(CONTEXT_LEN,) * 65, rows=MIN_ROWS)
@@ -810,6 +911,7 @@ def test_long_contexts_for_few_rows_keep_the_fp8_path(kernels):
         seq_lens=unused,
         lengths=lengths,
         scale=1.0,
+        sparse_metadata=None,
     )
     assert output is None and kernels.copy.count == 0
 
@@ -825,12 +927,14 @@ def test_long_contexts_for_few_rows_keep_the_fp8_path(kernels):
         ([(3000, 1)] * 4, ForwardMode.DECODE),
     ],
 )
-def test_other_calls_keep_the_fp8_path(kernels, requests, mode):
+@pytest.mark.parametrize("reads_fp8_cache", [False, True])
+def test_other_calls_keep_the_fp8_path(kernels, requests, mode, reads_fp8_cache):
     root, router = _root(_config())
-    root.preallocate_qsa_bf16_scratch(_plan())
+    root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=reads_fp8_cache))
     forward = _Forward(router, requests, seed=3, mode=mode)
     output = forward.run(root)
     assert kernels.copy.count == 0 and kernels.fp8_path.count == 1
+    assert kernels.attention.count == 0 and kernels.direct.count == 0
     if not mode.is_decode():
         assert torch.equal(output, forward.fp8_reference())
 
@@ -838,7 +942,7 @@ def test_other_calls_keep_the_fp8_path(kernels, requests, mode):
 def test_contexts_at_and_past_the_capacity(kernels):
     root, router = _root(_config())
     # 1 + ceil((1024 + 4096) / 256) + 64 = 85 pages.
-    plan = _plan(context_len=1024)
+    plan = _plan(reads_fp8_cache=False, context_len=1024)
     root.preallocate_qsa_bf16_scratch(plan)
     assert plan.capacity_pages == 85
     # 84 context pages: four 4096-token requests (64 pages), then 16 and 4.
@@ -856,7 +960,7 @@ def test_contexts_at_and_past_the_capacity(kernels):
 
 def test_mixed_batches_keep_the_fp8_path(kernels):
     root, router = _root(_config())
-    root.preallocate_qsa_bf16_scratch(_plan())
+    root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=False))
     # The prefill's 2500 rows would qualify alone, but the decode request in
     # the same forward has no host lengths to size a copy by.
     mixed = _Forward(
@@ -874,7 +978,7 @@ def test_mixed_batches_keep_the_fp8_path(kernels):
 
 def test_warmup_runs_both_paths_on_one_call(kernels):
     root, router = _root(_config())
-    root.preallocate_qsa_bf16_scratch(_plan())
+    root.preallocate_qsa_bf16_scratch(_plan(reads_fp8_cache=False))
     forward = _Forward(router, [(0, 3000)], seed=7)
     with kernel_warmup(enabled=True):
         output = forward.run(root)
@@ -1005,6 +1109,7 @@ class _GpuCall:
             seq_lens=self.seq_lens,
             lengths=self.lengths,
             scale=0.0625,
+            sparse_metadata=None,
         )
 
     def fp8_prefill(self, override):
@@ -1060,7 +1165,11 @@ class _GpuCall:
         )
 
 
-def _gpu_plan(heads=(24, 2)):
+def _bits(tensor):
+    return tensor.view(torch.int16)
+
+
+def _gpu_plan(heads=(24, 2), *, reads_fp8_cache):
     # 1 + ceil((8192 + 4096) / 64) + 64 = 257 pages of 64 tokens.
     q_heads, kv_heads = heads
     return plan_qsa_bf16_scratch(
@@ -1070,6 +1179,7 @@ def _gpu_plan(heads=(24, 2)):
         kv_heads=kv_heads,
         head_dim=256,
         q_heads=q_heads,
+        reads_fp8_cache=reads_fp8_cache,
     )
 
 
@@ -1087,7 +1197,9 @@ _HEADS = [(24, 2), (12, 1), (6, 1)]
 @pytest.mark.parametrize("override", [None, "cute_dsl_blackwell_qsa_sparse_attention"])
 @pytest.mark.parametrize("heads", _HEADS)
 def test_scratch_matches_the_fp8_prefill_path(heads, override):
-    scratch = QSABf16PrefillScratch(_gpu_plan(heads), device="cuda")
+    scratch = QSABf16PrefillScratch(
+        _gpu_plan(heads, reads_fp8_cache=False), device="cuda"
+    )
     call = _GpuCall(
         _SEVERAL_REQUESTS, page_size=64, pool_pages=320, seed=11, heads=heads
     )
@@ -1116,7 +1228,9 @@ def test_scratch_matches_the_fp8_prefill_path(heads, override):
 def test_scratch_matches_the_bf16_kernel_on_the_dequantized_cache(
     requests, heads, shared
 ):
-    scratch = QSABf16PrefillScratch(_gpu_plan(heads), device="cuda")
+    scratch = QSABf16PrefillScratch(
+        _gpu_plan(heads, reads_fp8_cache=False), device="cuda"
+    )
     call = _GpuCall(
         requests,
         page_size=64,
@@ -1131,8 +1245,161 @@ def test_scratch_matches_the_bf16_kernel_on_the_dequantized_cache(
 
 
 @requires_cute_qsa
+@pytest.mark.parametrize(
+    "requests,shared",
+    [
+        (_SEVERAL_REQUESTS, 0),
+        # One request whose rows all sit below 2048 (mostly padding).
+        ([(0, 2048)], 0),
+        ([(4096 - 512, 512)] * 4, 0),
+        ([(3000, 900), (1500, 1300)], 20),
+    ],
+)
+def test_direct_route_matches_the_scratch_route_bitwise(requests, shared):
+    direct = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=True), device="cuda")
+    scratch = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=False), device="cuda")
+    call = _GpuCall(
+        requests, page_size=64, pool_pages=320, seed=len(requests), shared=shared
+    )
+    output = call.scratch(direct)
+    assert output is not None
+    assert torch.equal(_bits(output), _bits(call.scratch(scratch)))
+    assert torch.equal(_bits(output), _bits(call.bf16_reference()))
+
+
+@pytest.mark.skipif(
+    not qsa_prefill_reads_fp8_cache(24, 2), reason="grouped FP8 prefill requires SM107"
+)
+@pytest.mark.parametrize("heads", [(16, 2), (24, 2)])
+def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output(heads):
+    from tokenspeed_kernel.ops.attention.qsa import QSASparseMetadata, QSAWorkspace
+
+    call = _GpuCall(
+        _SEVERAL_REQUESTS, page_size=64, pool_pages=320, heads=heads, shared=7, seed=31
+    )
+    scratch = QSABf16PrefillScratch(
+        _gpu_plan(heads, reads_fp8_cache=True), device="cuda"
+    )
+    # A service page table reserves its full context. Only the live columns
+    # fit in the union builder's bitmap for this call.
+    reserved = torch.nn.functional.pad(call.table, (0, 131072))
+    logical = QSASparseMetadata(
+        selected_blocks=call.selected_blocks,
+        block_table=reserved,
+        token_to_request=call.owners,
+        query_positions=call.positions,
+        query_start_loc=call.offsets,
+        page_size=call.page_size,
+        block_size=4,
+        workspace=QSAWorkspace(),
+        seq_lens=call.seq_lens,
+        cu_query_lens=torch.tensor(call.offsets, dtype=torch.int32, device="cuda"),
+    )
+
+    def attend(metadata):
+        return scratch.attention(
+            call.q,
+            call.k,
+            call.v,
+            call.selected,
+            page_table=reserved,
+            seq_lens=call.seq_lens,
+            lengths=call.lengths,
+            scale=0.0625,
+            sparse_metadata=metadata,
+        )
+
+    with kernel_warmup(enabled=True):
+        assert attend(logical) is None
+    torch.cuda.synchronize()
+    live_bytes = torch.cuda.memory_allocated()
+    with (
+        _kernel_test_utils().assert_no_cute_compile(),
+        torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profile,
+    ):
+        output = attend(logical)
+        torch.cuda.synchronize()
+    assert output is not None and output.data_ptr() == scratch.output.data_ptr()
+    assert torch.cuda.memory_allocated() == live_bytes
+    assert any(
+        "_qsa_build_byte_union_kernel" in event.name for event in profile.events()
+    )
+    expected = call.bf16_reference()
+    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
+    # Without logical offsets only 24 query heads have a physical-slot tactic.
+    with _kernel_test_utils().assert_no_cute_compile():
+        physical = attend(replace(logical, cu_query_lens=None))
+    if heads == (24, 2):
+        assert torch.equal(_bits(physical), _bits(expected))
+    else:
+        assert physical is None
+
+
+@requires_cute_qsa
+def test_direct_route_serves_past_the_scratch_capacity_and_compiles_nothing():
+    utils = _kernel_test_utils()
+    direct = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=True), device="cuda")
+    # One pool, as in serving: the compiled kernel keys on the cache shape.
+    calls = [
+        _GpuCall(requests, page_size=64, pool_pages=400, seed=seed)
+        for seed, requests in enumerate(
+            [
+                [(100, 2048)],
+                [(0, 3000), (2000, 1000)],
+                [(5, 600)] * 4 + [(0, 1600)],
+                # 320 context pages: more than the 257 a scratch would hold.
+                [(10240, 2048), (6144, 2048)],
+            ]
+        )
+    ]
+    with kernel_warmup(enabled=True):
+        assert calls[0].scratch(direct) is None
+    torch.cuda.synchronize()
+    allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
+    outputs = []
+    with utils.assert_no_cute_compile():
+        for call in calls:
+            outputs.append(call.scratch(direct).clone())
+        torch.cuda.synchronize()
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations + len(
+        calls
+    )
+    for call, output in zip(calls, outputs, strict=True):
+        assert torch.equal(_bits(output), _bits(call.bf16_reference()))
+
+
+@requires_cute_qsa
+def test_direct_route_serves_calls_past_the_scratch_gates():
+    # Eight requests span 289 pages, more than the 257 a scratch holds.
+    call = _GpuCall([(2000, 256)] * 8, page_size=64, pool_pages=320, seed=21)
+    assert (
+        call.scratch(
+            QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=False), device="cuda")
+        )
+        is None
+    )
+    direct = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=True), device="cuda")
+    output = call.scratch(direct)
+    assert output is not None
+    reference = _reference_attention(
+        call.q,
+        call.k,
+        call.v,
+        call.selected,
+        scale=0.0625,
+        max_seqlen_q=1,
+        metadata_capacity_rows=None,
+        k_scale=None,
+        v_scale=None,
+    )
+    torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
+
+
+@requires_cute_qsa
 def test_scratch_returns_none_past_its_capacity():
-    scratch = QSABf16PrefillScratch(_gpu_plan(), device="cuda")
+    scratch = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=False), device="cuda")
     call = _GpuCall(
         [(4096 - 512, 512)] * 4 + [(0, 1)], page_size=64, pool_pages=320, seed=9
     )
@@ -1147,7 +1414,7 @@ def test_scratch_serving_allocates_and_compiles_nothing_after_warmup():
     )
 
     utils = _kernel_test_utils()
-    scratch = QSABf16PrefillScratch(_gpu_plan(), device="cuda")
+    scratch = QSABf16PrefillScratch(_gpu_plan(reads_fp8_cache=False), device="cuda")
     calls = [
         _GpuCall(requests, page_size=64, pool_pages=pool_pages, seed=seed)
         for seed, (requests, pool_pages) in enumerate(

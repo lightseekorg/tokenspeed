@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_config import (
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -298,9 +299,7 @@ _HYBRID_GDN_ARCHITECTURES = {
     "Qwen3_5ForConditionalGenerationNextN",
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5MoeForCausalLMNextN",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForCausalLMNextN",
+    *QWEN4_ARCHITECTURES,
 }
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
@@ -408,7 +407,7 @@ def _resolve_attn_side(
             is_qwen4_exp=False,
             is_qsa=False,
             is_inkling=False,
-            is_dspark=False,
+            is_dspark=any(a in _DSPARK_DRAFT_ARCHITECTURES for a in architectures),
             model_profile=model_config.model_profile,
         )
     text_config = getattr(hf_config, "text_config", hf_config)
@@ -434,6 +433,11 @@ def _resolve_attn_side(
         is_dspark=is_dspark,
         model_profile=None,
     )
+
+
+def resolve_model_linear_attention(model_config: ModelConfig) -> str | None:
+    """Resolve the linear-attention backend name from a profile or architecture."""
+    return _resolve_attn_side(model_config, requested_backend=None).linear_attention
 
 
 def _check_pd_support(
@@ -1339,8 +1343,9 @@ def _validate_unsharded_draft_storage(
 ) -> None:
     """A draft configured without KVP must not land in a page-sharded group.
 
-    Its K/V head rows cannot be transferred out of one by PD (ts-pd
-    layout/route.rs), and its attention reads every page as local.
+    Its attention reads every page as local. PD cannot transfer a GQA draft's
+    K/V head rows out of one (ts-pd layout/route.rs), and MLA DCP decode reads
+    no sliding window.
     """
     shard_counts = {
         group.group_id: group.shard_count for group in spec.cache_group_specs
@@ -1351,11 +1356,11 @@ def _validate_unsharded_draft_storage(
         if shard_counts[field.group_id] > 1:
             raise ValueError(
                 "--kv-parallel-size > 1 page-shards cache group "
-                f"{field.group_id!r}, which holds this draft's K/V head rows; "
-                "PD cannot transfer those from a page-sharded group. Launch "
-                "with --kv-parallel-size 1, or use a draft its recipe hosts "
-                "in an unsharded group (Kimi-K3: a GQA block draft whose every "
-                "layer slides)"
+                f"{field.group_id!r}, which holds the cache of a draft "
+                "configured without KVP (K/V head rows, or a sliding-window "
+                "MLA latent). Launch with --kv-parallel-size 1, or use a draft "
+                "its recipe hosts in an unsharded group (Kimi-K3: a block "
+                "draft whose every layer slides)"
             )
 
 

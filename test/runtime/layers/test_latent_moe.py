@@ -111,6 +111,7 @@ class _TopK(nn.Module):
 
 class _Experts(nn.Module):
     hidden_size = 2
+    supports_out = True
 
     def forward(
         self,
@@ -118,15 +119,15 @@ class _Experts(nn.Module):
         topk_output: StandardTopKOutput,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
         assert topk_output.topk_ids.shape == (hidden_states.shape[0], 1)
         assert num_global_tokens == hidden_states.shape[0]
         assert max_num_tokens_per_gpu == hidden_states.shape[0]
         result = hidden_states + 1
-        output = getattr(self, "_situ_output_buffer", None)
-        if output is not None:
-            output.copy_(result)
-            return output
+        if out is not None:
+            out.copy_(result)
+            return out
         return result
 
 

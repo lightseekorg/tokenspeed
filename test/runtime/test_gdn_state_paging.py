@@ -45,7 +45,14 @@ class _ContractPool:
                 )
             ),
         )
-        self.arena = SimpleNamespace(runtime_contract=contract)
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
+        self.arena = SimpleNamespace(
+            runtime_contract=contract,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         self._components = components
         self.state_group_by_layer = {
             layer_id: group_id for layer_id, (group_id, _, _) in components.items()
@@ -952,7 +959,9 @@ class TestGDNStatePagingGPUTest:
                     assert torch.equal(slab[1], saved)
                     assert (slab[0].abs().max().item()) == (0.0)
 
-    @pytest.mark.parametrize("qkv_conv_override", [None, "triton"])
+    @pytest.mark.parametrize(
+        "qkv_conv_override", [None, "triton_causal_conv1d_prefill_qkv"]
+    )
     def test_prefill_conv_writing_qkv_matches_conv_then_split(
         self, monkeypatch, qkv_conv_override
     ):
@@ -1378,7 +1387,7 @@ def _same_bytes(torch, actual, expected):
     )
 
 
-@pytest.mark.parametrize("family", ["gdn", "kda-fla", "kda-cutedsl"])
+@pytest.mark.parametrize("family", ["gdn", "kda-triton", "kda-cutedsl"])
 class TestPrefillStateGuardPagesGPUTest:
     """GDN and KDA prefill over state slabs fenced by NaN guard blocks.
 
@@ -1473,7 +1482,7 @@ class TestPrefillStateGuardPagesGPUTest:
 
     def _kda(self, solution):
         """KDA: (heads, make_backend(conv, ssm), per-token inputs, kwargs)."""
-        if solution == "fla":
+        if solution == "triton":
             from importlib.util import find_spec
 
             if find_spec("fla") is None:
@@ -1521,8 +1530,10 @@ class TestPrefillStateGuardPagesGPUTest:
             backend.bind_request_stop_flags(
                 torch.zeros(
                     RequestSlotLayout(8).capacity, dtype=torch.bool, device="cuda"
-                ),
-                torch.zeros(8, dtype=torch.int32, device="cuda"),
+                )
+            )
+            backend.bind_execution_slots(
+                torch.arange(1, 9, dtype=torch.int64, device="cuda")
             )
             backend.init_cuda_graph_state(max_bs=8)
             # Serving allocates the request-slot records up front, so the
@@ -1556,7 +1567,9 @@ class TestPrefillStateGuardPagesGPUTest:
         heads, make, tokens, fixed = (
             self._gdn()
             if family == "gdn"
-            else self._kda({"kda-fla": "fla", "kda-cutedsl": "cutedsl_kda"}[family])
+            else self._kda(
+                {"kda-triton": "triton", "kda-cutedsl": "cutedsl_kda"}[family]
+            )
         )
         channels = 3 * heads * 128
         fixed.update(
@@ -1580,6 +1593,8 @@ class TestPrefillStateGuardPagesGPUTest:
         Returns the ``[tokens, -1]`` output and the recurrent inputs and
         history flags the backend staged for the scan.
         """
+        from tokenspeed_kernel.ops.attention.gdn import GdnPrefillStatePages
+
         torch = self.torch
         backend = make(*slabs)
         # A platform without a kernel that stores in-forward checkpoints for
@@ -1624,7 +1639,15 @@ class TestPrefillStateGuardPagesGPUTest:
 
         def record_staging(*args, **kwargs):
             result = prepare(*args, **kwargs)
-            staged.append(tuple(tensor.clone() for tensor in result))
+            state, has_initial_state = result
+            if isinstance(state, GdnPrefillStatePages):
+                reads = state.read_indices
+                present = reads >= 0
+                recurrent = state.pool.new_zeros((reads.numel(), *state.pool.shape[1:]))
+                recurrent[present] = state.pool[reads[present]]
+            else:
+                recurrent = state.clone()
+            staged.append((recurrent, has_initial_state.clone()))
             return result
 
         with patch.object(backend, "_prepare_prefill_state_inputs", record_staging):

@@ -243,8 +243,9 @@ class EncodeSettings:
         local_ip: Where prefill ranks reach this rank.
         protocol: The Mooncake transport selected for this rank's device.
         ib_device: The RDMA devices to use, comma-separated; empty for all.
-        bootstrap_timeout_s: How long a handed-over item waits for its
-            prefill ranks to ask (``TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT``).
+        bootstrap_timeout_s: How long an item waits for its prefill ranks to
+            ask before it fails
+            (``TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT``).
         transfer_workers: Rooms written concurrently
             (``TOKENSPEED_DISAGGREGATION_QUEUE_SIZE``).
         ring_slots: The send ring's slots.

@@ -30,6 +30,9 @@ CUDA-graph replays. One rank's TP8 expert shards run on one GPU, unpublished.
 
 from __future__ import annotations
 
+import pathlib
+import subprocess
+import sys
 import types
 
 import pytest
@@ -53,6 +56,10 @@ BETA, LINEAR_BETA = 4.0, 25.0
 
 @pytest.fixture(scope="module")
 def experts_weights():
+    return _serving_weights()
+
+
+def _serving_weights():
     """One TP8 rank's MXFP4 experts in the serving layout the decode chain reads."""
     from tokenspeed_kernel.ops.moe import flashinfer
 
@@ -167,13 +174,73 @@ def test_run_refuses_a_prefetch_table_the_batch_was_not_prepared_for(
         static.run(x, ids, ahead=table)
 
 
-def test_grids_too_small_to_rearm_every_counter_are_rejected(
-    experts_weights, monkeypatch
-):
+def _share_workspaces_across_grids():
+    """Alternate row counts on different grids over shared workspaces.
+
+    Row counts on 40-CTA, 64-CTA and full-device grids share one workspace per
+    regime, as the chain shares it, and match an engine whose row counts each keep
+    their own: every call advances every SM's counters.
+    """
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import experts_runtime
 
+    device = torch.device("cuda")
+    sms = experts_runtime.sm_count(device)
+    grids = {4: 40, 8: sms, 16: 40, 32: 64, 64: sms}
+    weights, monkeypatch = _serving_weights(), pytest.MonkeyPatch()
+    shared, shared_out = _engine(weights, (), monkeypatch, scheduled=True)
+    alone, alone_out = _engine(weights, (), monkeypatch, scheduled=True)
+    small, grouped = (experts_runtime.scratch(8, device) for _ in range(2))
+    for b, grid in grids.items():
+        for engine, outputs in ((shared, shared_out), (alone, alone_out)):
+            engine.grids[b] = grid
+            outputs[b] = torch.empty(
+                b * TOP_K, LATENT, dtype=torch.bfloat16, device=device
+            )
+        shared.prepare(b, small if b <= 8 else grouped, shared_out[b])
+        alone.prepare(b, experts_runtime.scratch(8, device), alone_out[b])
+    sequence = (4, 8, 4, 16, 64, 8, 16, 32, 16, 32, 64, 4, 16, 64, 8, 32)
+    for step, b in enumerate(sequence):
+        x, ids = _routing(b, 700 + step)
+        actual = shared.run(x, ids).clone()
+        expected = alone.run(x, ids).clone()
+        torch.cuda.synchronize()
+        assert actual.abs().amax() > 0, (step, b)
+        assert torch.equal(actual, expected), (step, b)
+
+
+def test_row_counts_on_different_grids_share_a_workspace():
+    # A stale counter stalls the experts: run them apart so a hang fails on the timeout.
+    result = subprocess.run(
+        [sys.executable, str(pathlib.Path(__file__).resolve())],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+# Grids at 1/3/5/7/8/16/64/128 rows: GB300's (capped at 148 SMs), then the extra SMs.
+GRIDS = {
+    148: (136, 148, 128, 132, 136, 148, 148, 148),
+    160: (136, 148, 128, 132, 136, 152, 152, 152),
+    212: (188, 200, 180, 184, 188, 204, 204, 204),
+}
+
+
+@pytest.mark.parametrize("sms", sorted(GRIDS))
+def test_grids_follow_the_sm_count(experts_weights, monkeypatch, sms):
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import experts_runtime
+
+    monkeypatch.setattr(experts_runtime, "sm_count", lambda device: sms)
     engine, _ = _engine(experts_weights, (), monkeypatch, scheduled=True)
-    engine.grids[4] = 79
-    out = torch.empty(4 * TOP_K, LATENT, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(RuntimeError, match="cannot re-arm 160 counters"):
-        engine.prepare(4, experts_runtime.scratch(8, torch.device("cuda")), out)
+    grids = tuple(engine.grid_for(b) for b in (1, 3, 5, 7, 8, 16, 64, 128))
+    assert grids == GRIDS[sms]
+
+
+def main() -> None:
+    _share_workspaces_across_grids()
+
+
+if __name__ == "__main__":
+    main()

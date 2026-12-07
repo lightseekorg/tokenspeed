@@ -121,7 +121,8 @@ TEST(ReservePrefillDemandsTest, SlidingWindowPrepaysUnrecycledGrowthUpToItsLookb
         {"capped by the prompt headroom", false, false, 4, 20, 10, 0, 4},
         {"never below the decode slot", false, true, 30, 1, 10, 0, 2},
         {"hit slides out within the prompt", false, false, 30, 20, 11, 5, 5},
-        {"replayable hit pages are private", true, false, 30, 20, 10, 5, 5},
+        {"replayable intermediate chunk skips prepay", true, false, 30, 20, 10, 5, 0},
+        {"replayable completing chunk keeps decode slot", true, true, 30, 20, 10, 0, 2},
     };
     std::vector<BlockTable> tables(1);
     for (const auto& c : cases) {
@@ -156,6 +157,32 @@ TEST(ReservePrefillDemandsTest, AWindowNearInt32MaxStillCountsTheHit) {
                                          .swa_hit_tokens = 20,
                                          .swa_prompt_after_hit_tokens = 10});
     EXPECT_EQ(demands[0].reserve_tokens, 20);
+}
+
+TEST(ShapeReplayablePrefillDemandsTest, ShapesOnlyReplayableGroupsPastExistingTable) {
+    CacheGroupConfig full = Group("full", AttnKind::kFull);
+    CacheGroupConfig swa = Group("swa", AttnKind::kSlidingWindow);
+    CacheGroupConfig replayable = Group("replayable", AttnKind::kSlidingWindow);
+    replayable.replayable = true;
+    CacheGroupConfig state = Group("state", AttnKind::kState);
+    const std::vector<CacheGroupConfig> groups = {full, swa, replayable, state};
+
+    // Empty tables, extent=20 with window=8, grain=4 -> retained [13, 20), first_block=3 > 0.
+    std::vector<BlockTable> tables(groups.size());
+    std::vector<GroupDemand> demands =
+        MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{20}}, StateStep{StateStep::Kind::kRotate});
+    ShapeReplayablePrefillDemands(demands, groups, 20);
+    EXPECT_EQ(demands[0].extent, (GroupExtent{DenseGrowth{20}}));
+    EXPECT_EQ(demands[1].extent, (GroupExtent{DenseGrowth{20}}));
+    EXPECT_EQ(demands[2].extent, (GroupExtent{SparseSuffix{.extent_tokens = 20, .first_block = 3, .head_blocks = 0}}));
+    EXPECT_EQ(demands[3].extent, (GroupExtent{StateStep{StateStep::Kind::kRotate}}));
+
+    // When the suffix starts at block 0 (extent=10 -> retained [3, 10), first_block=0 == NumBlocks),
+    // the demand stays dense so ReplayedDemands / dense placement handle it without overlap.
+    demands =
+        MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{10}}, StateStep{StateStep::Kind::kRotate});
+    ShapeReplayablePrefillDemands(demands, groups, 10);
+    EXPECT_EQ(demands[2].extent, (GroupExtent{DenseGrowth{10}}));
 }
 
 }  // namespace

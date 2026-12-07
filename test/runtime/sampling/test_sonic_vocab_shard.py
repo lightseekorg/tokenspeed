@@ -109,6 +109,7 @@ def _config(**overrides) -> SamplingBackendConfig:
         enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
+        enable_packed_verify=False,
         max_bs=BS,
         max_draft_tokens_per_req=N,
         max_req_pool_size=POOL,

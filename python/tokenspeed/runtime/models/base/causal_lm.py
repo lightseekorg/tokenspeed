@@ -115,6 +115,44 @@ def _derive_once(post_load_weights: Callable) -> Callable:
     return wrapper
 
 
+def tied_lm_head_logits_processor(
+    processor_cls: type[LogitsProcessor],
+    config: PretrainedConfig,
+    mapping: Mapping,
+    *,
+    do_argmax: bool,
+) -> LogitsProcessor:
+    """The logits processor of an LM head tied to the vocab-parallel embedding.
+
+    The head is the embedding, vocab-sharded over attention TP, and the ranks
+    of that group hold the same rows with or without attention DP, so the
+    vocabulary is gathered over it as without DP. ``mapping.lm_head``
+    (replicated under attention DP by default) does not describe this head.
+
+    Raises:
+        ValueError: ``mapping.lm_head`` is vocab-sharded over a group other
+            than attention TP (``--lm-head-tp-size``), which cannot reshard
+            the embedding.
+    """
+    attn, lm_head = mapping.attn, mapping.lm_head
+    if lm_head.has_tp and lm_head.tp_group != attn.tp_group:
+        raise ValueError(
+            "a tied LM head is the embedding, sharded over the attention TP "
+            f"group; --lm-head-tp-size {lm_head.tp_size} cannot reshard it "
+            f"(attention TP {attn.tp_size})"
+        )
+    return processor_cls(
+        config,
+        skip_all_gather=False,
+        do_argmax=do_argmax,
+        tp_rank=attn.tp_rank,
+        tp_size=attn.tp_size,
+        tp_group=attn.tp_group,
+        attn_tp_size=attn.tp_size,
+        dp_lm_head_tp=False,
+    )
+
+
 class BaseCausalLM(nn.Module):
     """Model + lm_head + logits_processor, plus the live weight-update session.
 
@@ -168,6 +206,10 @@ class BaseCausalLM(nn.Module):
     # refuses the placement flags for a model that does not, so a placement
     # is never installed only to be ignored.
     supports_expert_placement: ClassVar[bool] = False
+    # Whether the placed layers route rank-local rows through their own EP transport.
+    expert_placement_local_rows: ClassVar[bool] = False
+    # A heterogeneous draft that handles placement, load counters and weight moves.
+    supports_draft_eplb: ClassVar[bool] = False
     # Opt in only when complete checkpoint loading and non-parameter state
     # restoration are both defined for this model.
     supports_weight_discard: ClassVar[bool] = False
@@ -314,6 +356,10 @@ class BaseCausalLM(nn.Module):
 
     def resolve_logits_processor(self, config: PretrainedConfig) -> LogitsProcessor:
 
+        if getattr(config, "tie_word_embeddings", False):
+            return tied_lm_head_logits_processor(
+                self.logits_processor_cls, config, self.mapping, do_argmax=False
+            )
         return self.logits_processor_cls(
             config,
             skip_all_gather=self.mapping.attn.has_dp,
@@ -717,10 +763,8 @@ class BaseCausalLM(nn.Module):
                 f"{type(self).__name__} shares the target embedding and cannot "
                 "keep its own; it is not a pipeline-capable draft."
             )
-        del self.model.embed_tokens.weight
         del self.lm_head.weight
-
-        self.model.embed_tokens.weight = embed
+        self.model.embed_tokens.alias_weight(embed)
         self.lm_head.weight = head
 
         if embed.device.type == "npu":

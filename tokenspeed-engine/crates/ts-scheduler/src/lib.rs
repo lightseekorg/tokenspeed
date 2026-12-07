@@ -659,6 +659,12 @@ mod ffi {
         prefill_inflight: usize,
         /// Cache blocks holding nothing.
         empty_lcm_blocks: i32,
+        /// Host physical LCM parent-pool capacity.
+        host_total_blocks: i32,
+        /// Unallocated Host LCM blocks.
+        host_free_blocks: i32,
+        /// Reusable per-group Host cache entries; not physical LCM parents.
+        host_cached_entries: i32,
     }
 
     /// A prefix-cache mutation (`KvBlockStoredEvent` / `KvBlockRemovedEvent`).
@@ -822,7 +828,7 @@ mod ffi {
     struct PeerEventView {
         /// What happened.
         kind: PeerEventKind,
-        /// The lease it concerns (all but FetchDone).
+        /// The lease identifying the lookup or transfer attempt.
         lease: PeerLeaseView,
         /// Lookup: the prompt's full-page chain hashes.
         prefix_hashes: Vec<String>,
@@ -837,13 +843,7 @@ mod ffi {
         /// Pin: the boundary the holder's answer named; LookupAnswered: the
         /// holder's boundary; FetchDone: the boundary confirmed.
         num_tokens: i32,
-        /// Reader-local monotonic times for adaptive Device feedback (zero when absent).
-        dispatch_us: i64,
-        /// First instant when the device fence and the fetch plan are both ready.
-        writable_us: i64,
-        /// RELEASE arrival on success, or protocol retirement on failure.
-        terminal_us: i64,
-        /// Reader-local original lookup answer.
+        /// LookupAnswered: the encoded offer, including its source pages, for later pinning.
         checkpoint: Vec<u8>,
         /// FetchDone: the landing request.
         request_id: String,
@@ -873,7 +873,7 @@ mod ffi {
         landing_requests: usize,
         /// Reader: landings currently frozen pending DMA retirement.
         frozen_targets: usize,
-        /// Reader: Device blocks currently held by frozen landings.
+        /// Reader: Host blocks currently held by frozen landings.
         frozen_blocks: usize,
         /// Reader: tokens landed so far.
         landed_tokens: u64,
@@ -1066,7 +1066,6 @@ mod ffi {
         ) -> SharedPtr<PeerPinRelease>;
         fn release_peer_pin(handle: &SharedPtr<PeerPinRelease>) -> bool;
         fn enable_async_host_peer(scheduler: Pin<&mut Scheduler>) -> bool;
-        fn enable_async_device_peer(scheduler: Pin<&mut Scheduler>, adaptive: bool) -> bool;
         fn reserve_peer_host(
             scheduler: Pin<&mut Scheduler>,
             lease: &PeerLeaseView,
@@ -1125,6 +1124,7 @@ mod ffi {
             max_prefix_tokens: i32,
         ) -> Result<SharedPrefixPublication>;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
+        fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
@@ -1493,10 +1493,6 @@ impl Scheduler {
         ffi::advance_peer(self.pinned(), now_us, events)
     }
 
-    /// Enable independent Device reads with the supplied admission behavior.
-    pub fn enable_async_device_peer(&mut self, adaptive: bool) -> bool {
-        ffi::enable_async_device_peer(self.pinned(), adaptive)
-    }
     /// Enable independent reservations into the Host landing tier.
     pub fn enable_async_host_peer(&mut self) -> bool {
         ffi::enable_async_host_peer(self.pinned())
@@ -1642,6 +1638,11 @@ impl Scheduler {
     pub fn sizes(&self) -> SchedulerSizes {
         let _span = profile::span("Scheduler::sizes");
         ffi::sizes(self.get())
+    }
+
+    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    pub fn host_pinned_entries(&self) -> i32 {
+        ffi::host_pinned_entries(self.get())
     }
 
     /// Distinct LCM blocks held by running requests' block tables. The

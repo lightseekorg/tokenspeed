@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Fused Kimi K3 AttnRes mixing and output RMSNorm for gfx950."""
+"""Fused Kimi K3 AttnRes mixing and optional output RMSNorm for gfx950."""
 
 from __future__ import annotations
 
@@ -28,6 +28,13 @@ from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl
 cdna4 = gl.amd.cdna4
 _BLOCK_H = gl.constexpr(8192)
 _LOAD_ELEMS = gl.constexpr(2)
+# Through decode batches a row's serial snapshot chain, not bandwidth, bounds the mix,
+# so from this many snapshots decode folds two per reduction round. Wider batches
+# fill the CUs, where the single-snapshot loop streams faster.
+_DECODE_CHUNK = 2
+_DECODE_CHUNK_WARPS = 4
+_DECODE_CHUNK_MIN_BLOCKS = 5
+_DECODE_CHUNK_MAX_TOKENS = 192
 
 
 @gluon.jit
@@ -73,6 +80,41 @@ def _attn_res_mix_gfx950(
     OUTPUT_EPS: gl.constexpr,
 ):
     """Mix candidates and normalize, retaining both existing BF16 boundaries."""
+    mixed = _attn_res_blend_gfx950(
+        prefix,
+        block_residual,
+        res_weight,
+        score_rms_weight,
+        token,
+        hidden,
+        hidden_mask,
+        stride_block_t,
+        stride_block_n,
+        H,
+        N,
+        SCORE_EPS,
+    )
+    return _attn_res_output_norm(
+        mixed, output_rms_weight, hidden, hidden_mask, H, OUTPUT_EPS
+    )
+
+
+@gluon.jit
+def _attn_res_blend_gfx950(
+    prefix,
+    block_residual,
+    res_weight,
+    score_rms_weight,
+    token,
+    hidden,
+    hidden_mask,
+    stride_block_t: gl.constexpr,
+    stride_block_n: tl.int64,
+    H: gl.constexpr,
+    N: gl.constexpr,
+    SCORE_EPS: gl.constexpr,
+):
+    """The FP32 softmax mixture of the candidates."""
     prefix = prefix.to(gl.float32)
     if N == 1:
         mixed = prefix
@@ -115,12 +157,158 @@ def _attn_res_mix_gfx950(
         max_logit, denominator, mixed = _attn_res_accumulate(
             value.to(gl.float32), scorer, max_logit, denominator, mixed, H, SCORE_EPS
         )
+    return mixed
+
+
+@gluon.jit
+def _attn_res_output_norm(
+    mixed, output_rms_weight, hidden, hidden_mask, H: gl.constexpr, OUTPUT_EPS
+):
     mixed = mixed.to(gl.bfloat16).to(gl.float32)
     inverse_rms = gl.rsqrt(gl.sum(mixed * mixed, axis=0) / H + OUTPUT_EPS)
     output_weight = cdna4.buffer_load(
         output_rms_weight, hidden.to(gl.int32), mask=hidden_mask, other=0.0
     ).to(gl.float32)
     return (mixed * inverse_rms * output_weight).to(gl.bfloat16)
+
+
+@gluon.jit
+def _attn_res_load_chunk(
+    block_residual,
+    offsets,
+    hidden_mask,
+    chunk,
+    candidate,
+    stride_block_n,
+    BLOCKS: gl.constexpr,
+    CHUNK: gl.constexpr,
+):
+    index = chunk * CHUNK + candidate
+    rows = block_residual + index.to(gl.int64)[:, None] * stride_block_n
+    return gl.load(
+        rows + offsets[None, :],
+        mask=(index < BLOCKS)[:, None] & hidden_mask[None, :],
+        other=0.0,
+    )
+
+
+@gluon.jit
+def _attn_res_fold_chunk(
+    value,
+    chunk,
+    candidate,
+    scorer,
+    max_logit,
+    denominator,
+    weighted,
+    H: gl.constexpr,
+    BLOCKS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    SCORE_EPS: gl.constexpr,
+):
+    """Fold CHUNK snapshots into an unnormalized online softmax sum at once."""
+    value = value.to(gl.float32)
+    square_sum = gl.sum(value * value, axis=1)
+    dot = gl.sum(value * scorer[None, :], axis=1)
+    score = dot * gl.rsqrt(square_sum / H + SCORE_EPS)
+    score = gl.where(chunk * CHUNK + candidate < BLOCKS, score, float("-inf"))
+    new_max = gl.maximum(max_logit, gl.max(score, axis=0))
+    old_scale = gl.exp2((max_logit - new_max) * 1.4426950408889634)
+    scale = gl.exp2((score - new_max) * 1.4426950408889634)
+    denominator = denominator * old_scale + gl.sum(scale, axis=0)
+    weighted = weighted * old_scale + gl.sum(scale[:, None] * value, axis=0)
+    return new_max, denominator, weighted
+
+
+@gluon.jit
+def _attn_res_blend_chunked_gfx950(
+    prefix,
+    block_residual,
+    res_weight,
+    score_rms_weight,
+    token,
+    hidden,
+    hidden_mask,
+    stride_block_t: gl.constexpr,
+    stride_block_n: tl.int64,
+    H: gl.constexpr,
+    N: gl.constexpr,
+    SCORE_EPS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):
+    """``_attn_res_blend_gfx950`` folding CHUNK snapshots per reduction round.
+
+    Each round's loads and score reductions are shared by CHUNK candidates and
+    the next round's snapshots are in flight while one folds, so a decode row
+    waits on N / CHUNK rounds rather than N. The softmax sum is unnormalized
+    until the end, so results match the per-candidate fold to FP32 rounding.
+    """
+    BLOCKS: gl.constexpr = N - 1
+    CHUNKS: gl.constexpr = (BLOCKS + CHUNK - 1) // CHUNK
+    candidate = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, LAYOUT))
+    prefix = prefix.to(gl.float32)
+    scorer = cdna4.buffer_load(
+        res_weight, hidden.to(gl.int32), mask=hidden_mask, other=0.0
+    ).to(gl.float32)
+    scorer *= cdna4.buffer_load(
+        score_rms_weight, hidden.to(gl.int32), mask=hidden_mask, other=0.0
+    ).to(gl.float32)
+    square_sum = gl.sum(prefix * prefix, axis=0)
+    max_logit = gl.sum(prefix * scorer, axis=0) * gl.rsqrt(square_sum / H + SCORE_EPS)
+    gl.static_assert(N > 1)
+    denominator = 1.0
+    weighted = prefix
+    offsets = token * stride_block_t + hidden
+    value = _attn_res_load_chunk(
+        block_residual,
+        offsets,
+        hidden_mask,
+        0,
+        candidate,
+        stride_block_n,
+        BLOCKS,
+        CHUNK,
+    )
+    for chunk in range(1, CHUNKS):
+        following = _attn_res_load_chunk(
+            block_residual,
+            offsets,
+            hidden_mask,
+            chunk,
+            candidate,
+            stride_block_n,
+            BLOCKS,
+            CHUNK,
+        )
+        max_logit, denominator, weighted = _attn_res_fold_chunk(
+            value,
+            chunk - 1,
+            candidate,
+            scorer,
+            max_logit,
+            denominator,
+            weighted,
+            H,
+            BLOCKS,
+            CHUNK,
+            SCORE_EPS,
+        )
+        value = following
+    max_logit, denominator, weighted = _attn_res_fold_chunk(
+        value,
+        CHUNKS - 1,
+        candidate,
+        scorer,
+        max_logit,
+        denominator,
+        weighted,
+        H,
+        BLOCKS,
+        CHUNK,
+        SCORE_EPS,
+    )
+    return weighted / denominator
 
 
 def _attn_res_launch_metadata(grid, kernel, args):
@@ -154,14 +342,23 @@ def gluon_attn_res_fwd_gfx950(
     HAS_DELTA: gl.constexpr,
     WRITE_BLOCK: gl.constexpr,
     SCORE_EPS: gl.constexpr,
+    OUTPUT_NORM: gl.constexpr,
     OUTPUT_EPS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    CHUNK: gl.constexpr,
 ):
     token = gl.program_id(0)
-    hidden_layout: gl.constexpr = gl.BlockedLayout(
-        [_LOAD_ELEMS], [64], [NUM_WARPS], [0]
+    chunk_layout: gl.constexpr = gl.BlockedLayout(
+        [1, _LOAD_ELEMS], [1, 64], [1, NUM_WARPS], [1, 0]
     )
-    hidden = gl.arange(0, _BLOCK_H, layout=hidden_layout)
+    if CHUNK == 1:
+        hidden = gl.arange(
+            0,
+            _BLOCK_H,
+            layout=gl.BlockedLayout([_LOAD_ELEMS], [64], [NUM_WARPS], [0]),
+        )
+    else:
+        hidden = gl.arange(0, _BLOCK_H, layout=gl.SliceLayout(0, chunk_layout))
     hidden_mask = hidden < H
 
     prefix = cdna4.buffer_load(
@@ -193,22 +390,42 @@ def gluon_attn_res_fwd_gfx950(
             mask=hidden_mask,
         )
 
-    mixed = _attn_res_mix_gfx950(
-        prefix,
-        block_residual,
-        res_weight,
-        score_rms_weight,
-        output_rms_weight,
-        token,
-        hidden,
-        hidden_mask,
-        stride_block_t,
-        stride_block_n,
-        H,
-        N,
-        SCORE_EPS,
-        OUTPUT_EPS,
-    )
+    if CHUNK == 1:
+        mixed = _attn_res_blend_gfx950(
+            prefix,
+            block_residual,
+            res_weight,
+            score_rms_weight,
+            token,
+            hidden,
+            hidden_mask,
+            stride_block_t,
+            stride_block_n,
+            H,
+            N,
+            SCORE_EPS,
+        )
+    else:
+        mixed = _attn_res_blend_chunked_gfx950(
+            prefix,
+            block_residual,
+            res_weight,
+            score_rms_weight,
+            token,
+            hidden,
+            hidden_mask,
+            stride_block_t,
+            stride_block_n,
+            H,
+            N,
+            SCORE_EPS,
+            CHUNK,
+            chunk_layout,
+        )
+    if OUTPUT_NORM:
+        mixed = _attn_res_output_norm(
+            mixed, output_rms_weight, hidden, hidden_mask, H, OUTPUT_EPS
+        )
     cdna4.buffer_store(
         mixed.to(output.dtype.element_ty),
         output,
@@ -224,7 +441,7 @@ def attn_res_rmsnorm_gfx950(
     res_weight: torch.Tensor,
     score_rms_weight: torch.Tensor,
     score_eps: float,
-    output_rms_weight: torch.Tensor,
+    output_rms_weight: torch.Tensor | None,
     output_eps: float,
     num_valid_blocks: int,
     warmup: bool,
@@ -233,7 +450,8 @@ def attn_res_rmsnorm_gfx950(
 ) -> torch.Tensor:
     """Mix AttnRes candidates and apply the following RMSNorm in one launch.
 
-    ``warmup`` prepares both prefill and small-batch warp counts without
+    Without ``output_rms_weight`` the mixture itself is returned, rounded to
+    BF16. ``warmup`` prepares both prefill and small-batch warp counts without
     executing additional residual updates.
     """
     tokens, hidden = layer_residual.shape
@@ -276,7 +494,16 @@ def attn_res_rmsnorm_gfx950(
         raise ValueError("gfx950 AttnRes requires a contiguous hidden dimension")
 
     output = torch.empty_like(layer_residual)
-    num_warps = 4 if tokens >= 256 or num_valid_blocks <= 1 else 8
+    chunked = (
+        tokens <= _DECODE_CHUNK_MAX_TOKENS
+        and num_valid_blocks >= _DECODE_CHUNK_MIN_BLOCKS
+    )
+    chunk = _DECODE_CHUNK if chunked else 1
+    num_warps = (
+        _DECODE_CHUNK_WARPS
+        if chunk > 1
+        else (4 if tokens >= 256 or num_valid_blocks <= 1 else 8)
+    )
     delta_tensor = layer_residual if delta is None else delta
     launch_args = (
         layer_residual,
@@ -284,7 +511,7 @@ def attn_res_rmsnorm_gfx950(
         block_residual,
         res_weight,
         score_rms_weight,
-        output_rms_weight,
+        res_weight if output_rms_weight is None else output_rms_weight,
         output,
     )
     launch_kwargs = dict(
@@ -299,19 +526,26 @@ def attn_res_rmsnorm_gfx950(
         HAS_DELTA=delta is not None,
         WRITE_BLOCK=block_write_idx >= 0,
         SCORE_EPS=score_eps,
+        OUTPUT_NORM=output_rms_weight is not None,
         OUTPUT_EPS=output_eps,
         NUM_WARPS=num_warps,
+        CHUNK=chunk,
         num_warps=num_warps,
     )
     if warmup:
         # Graph capture can fuse this layer, so it need not visit the ordinary
         # small-batch kernel that an eager serving tail reaches later.
-        warp_counts = (4,) if num_valid_blocks <= 1 else (4, 8)
-        for warps in warp_counts:
+        variants = [(1, 4)] if num_valid_blocks <= 1 else [(1, 4), (1, 8)]
+        if num_valid_blocks >= _DECODE_CHUNK_MIN_BLOCKS:
+            variants.append((_DECODE_CHUNK, _DECODE_CHUNK_WARPS))
+        for variant_chunk, warps in variants:
             compile_ahead(
                 gluon_attn_res_fwd_gfx950,
                 *launch_args,
-                **(launch_kwargs | {"NUM_WARPS": warps, "num_warps": warps}),
+                **(
+                    launch_kwargs
+                    | {"NUM_WARPS": warps, "num_warps": warps, "CHUNK": variant_chunk}
+                ),
             )
     gluon_attn_res_fwd_gfx950[(tokens,)](*launch_args, **launch_kwargs)
     return output

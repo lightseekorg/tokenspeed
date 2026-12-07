@@ -128,10 +128,9 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
                                              : nullptr},
       shared_l2_proxy_{config_.shared_l2_config ? std::make_unique<SharedL2Proxy>(coordinator_) : nullptr},
       peer_exports_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
-      peer_host_landings_{
-          config_.peer_config && config_.peer_config->landing_tier == PeerLandingTier::kHost
-              ? std::make_unique<PeerHostLandings>(coordinator_, config_.peer_config->max_host_landing_blocks)
-              : nullptr} {
+      peer_host_landings_{config_.peer_config && config_.role != Role::kD
+                              ? std::make_unique<PeerHostLandings>(coordinator_, *config_.peer_config)
+                              : nullptr} {
     coordinator_.ConfigureEviction(config_.ResolveEvictionConfig());
     if (!prefill_policy_) throw std::invalid_argument("Scheduler: prefill policy must not be null");
     // config_.Validate() already ran; the body only derives state from it.
@@ -604,8 +603,6 @@ std::int64_t Scheduler::PendingPrefillTokens() const {
     for (const auto& request : requests_) {
         if (const auto* admission = request->AdmissionResourcesPtr()) {
             tokens += std::int64_t{request->PrefillSize()} - admission->cached_prefix_tokens;
-        } else if (const auto* landing = request->GetIf<fsm::PeerLanding>()) {
-            tokens += std::int64_t{request->PrefillSize()} - (landing->window.begin + landing->window.size);
         } else if (request->Is<fsm::Prefilling>()) {
             tokens += std::int64_t{request->PrefillSize()} - request->NumComputedTokens();
         }
@@ -629,7 +626,7 @@ std::size_t Scheduler::ReadyWaitingSize() const {
 
 std::size_t Scheduler::PrefillSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Prefilling, fsm::RemotePrefilling, fsm::PeerLanding, fsm::PrefillAwaitingResult,
+        return request->IsAnyOf<fsm::Prefilling, fsm::RemotePrefilling, fsm::PrefillAwaitingResult,
                                 fsm::PrefillAwaitingDestination, fsm::PrefillDone>();
     }));
 }
@@ -920,10 +917,15 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // longer hold: the lookups they consumed, and the load-backs that
         // landed since the last plan.
         shared_l2_operations = shared_l2_proxy_->NextOperations(coordinator_.TakeDeviceHits());
+        // The writes the finishes started pin their sources already: every
+        // plan carries them, as it does a finish's Host store, so a round
+        // without forwards does not hold them back.
+        for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
+            shared_l2_operations.emplace_back(std::move(write));
+        }
         if (forward_allowed_ && config_.StreamsDeviceCacheToHost()) {
-            // The Host tier is the pool's proxy: the queued publications,
-            // finishes included, are written to the pool, a bounded number at
-            // a time.
+            // The Host tier is the pool's proxy: the queued publications are
+            // written to the pool, a bounded number at a time.
             for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
                 shared_l2_operations.emplace_back(std::move(write));
             }

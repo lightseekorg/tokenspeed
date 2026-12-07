@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 from collections import Counter
 from pathlib import Path
@@ -47,7 +48,7 @@ DATASETS = {
         "dataset_args": {"dataset_id": "math-ai/aime25"},
     },
     "aime26": {
-        "count": 15,
+        "count": 16,
         "dataset_args": {"dataset_id": "math-ai/aime26"},
     },
     "gpqa_diamond": {
@@ -55,7 +56,7 @@ DATASETS = {
         "dataset_args": json.loads(GPQA_HUGGINGFACE_DATASET_ARGS)["gpqa_diamond"],
     },
     "gsm8k": {
-        "count": 8,
+        "count": 10,
         "dataset_args": {"dataset_id": "openai/gsm8k"},
     },
     "mmlu": {
@@ -275,17 +276,17 @@ def test_qwen38_flash_next_runs_gsm8k_with_kvstore_enabled():
     assert task["score_threshold"] == 0.96
 
 
-def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp2():
+def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp1():
     path = EVAL_CONFIG_DIR / "qwen3.8-flash-next-mxfp4-evalscope-gsm8k-amd.yaml"
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
     server_tokens = shlex.split(task["server"]["command"])
     eval_tokens = shlex.split(task["eval"]["command"])
 
-    assert task["runner"]["labels"] == ["amd-mi35x-2gpu-test"]
+    assert task["runner"]["labels"] == ["amd-mi35x-1gpu-test"]
     assert task["install"] == ["bash test/ci_system/install_deps_rocm.sh"]
     model = "amd/Qwen3.8-Flash-Next-Quark-MXFP4"
     assert flag_value(server_tokens, "--model") == model
-    assert flag_value(server_tokens, "--tensor-parallel-size") == "2"
+    assert flag_value(server_tokens, "--tensor-parallel-size") == "1"
     assert flag_value(server_tokens, "--quantization") == "mxfp4"
     assert flag_value(server_tokens, "--speculative-algorithm") == "MTP"
     assert flag_value(server_tokens, "--speculative-num-steps") == "3"
@@ -362,6 +363,7 @@ KIMI_K31_AMD_RECIPE_CONFIGS = (
 # the runners) and that only the doc sets (a public bind address).
 KIMI_K31_CI_ONLY_FLAGS = {
     "--tokenizer",
+    "--synthetic-acceptance-length",
     "--host",
     "--port",
     "--policy",
@@ -386,21 +388,25 @@ def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
 
 
 def kimi_k31_amd_doc_recipe() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    text = (REPO_ROOT / "docs" / "recipes" / "models.md").read_text(encoding="utf-8")
-    section = text.split("## Kimi K3.1 Pro {#kimi-k3-1-pro}", 1)[1]
-    section = section.split("\n## ", 1)[0].split("\n### AMD\n", 1)[1]
-    section = section.split("\n### ", 1)[0]
-    blocks = section.split("```bash\n")
-    assert len(blocks) == 2, "expected one bash block in the Kimi-K3.1 AMD recipe"
-    tokens = shlex.split(blocks[1].split("```", 1)[0].replace("\\\n", " "))
-    env = {}
-    while "=" in tokens[0] and not tokens[0].startswith("-"):
-        key, value = tokens.pop(0).split("=", 1)
-        env[key] = value
-    assert tokens[:2] == ["tokenspeed", "serve"]
-    model = tokens[2]
-    flags = serve_flags(tokens[3:])
-    flags["--model"] = (model,)
+    # The recipe page renders its launch commands from the builder's data file.
+    text = (REPO_ROOT / "docs" / ".vitepress" / "theme" / "recipes.ts").read_text(
+        encoding="utf-8"
+    )
+    recipe = text.split('    id: "kimi-k3-1-pro",\n', 1)[1]
+    variant = recipe.split('        id: "mi355x",\n', 1)[1].split("\n      }", 1)[0]
+
+    def strings(field: str) -> list[str]:
+        values = re.search(rf"^ {{8}}{field}: \[(.*?)\]", variant, re.M | re.S)
+        assert values is not None, f"no {field} in the Kimi-K3.1 MI355X recipe"
+        return re.findall(r'"([^"]*)"', values.group(1))
+
+    bin_match = re.search(r'^ {8}bin: "([^"]*)"', variant, re.M)
+    model_match = re.search(r'^ {8}model: "([^"]*)"', variant, re.M)
+    assert bin_match is not None and model_match is not None
+    assert bin_match.group(1) == "tokenspeed serve"
+    env = dict(item.split("=", 1) for item in strings("env"))
+    flags = serve_flags(shlex.split(" ".join(strings("args"))))
+    flags["--model"] = (model_match.group(1),)
     return env, flags
 
 
@@ -408,10 +414,6 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     configs = (
         *KIMI_K31_AMD_RECIPE_CONFIGS,
         (EVAL_CONFIG_DIR, "kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-aime26-amd.yaml"),
-        (
-            PERF_CONFIG_DIR,
-            "kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-random-4k-1k-mi35x.yaml",
-        ),
     )
     tasks = {}
     for config_dir, filename in configs:
@@ -448,7 +450,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
             assert task["score_threshold"] == 0.90
         elif is_recipe:
             assert task["perf_threshold"] == 0.95
-            assert task["perf_reference"] == {32: [24.8, 9400]}
+            assert task["perf_reference"] == {32: [32.0, 11750]}
         else:
             assert "perf_reference" not in task
             assert "perf_threshold" not in task
@@ -457,6 +459,25 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     eval_task, agentic_task = (
         tasks[filename] for _, filename in KIMI_K31_AMD_RECIPE_CONFIGS
     )
+    tp8ep1_task = tasks["kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-aime26-amd.yaml"]
+    tp8ep1_server_tokens = shlex.split(tp8ep1_task["server"]["command"])
+    tp8ep1_server_flags = serve_flags(tp8ep1_server_tokens[2:])
+    assert flag_value(tp8ep1_server_tokens, "--max-num-seqs") == "32"
+    assert flag_value(tp8ep1_server_tokens, "--max-cudagraph-capture-size") == "32"
+    assert tp8ep1_server_flags["--cudagraph-capture-sizes"] == (
+        "1",
+        "2",
+        "4",
+        "8",
+        "16",
+        "32",
+    )
+    tp8ep1_eval_tokens = shlex.split(tp8ep1_task["eval"]["command"])
+    assert flag_value(tp8ep1_eval_tokens, "--eval-batch-size") == "32"
+    eval_server_tokens = shlex.split(eval_task["server"]["command"])
+    agentic_server_tokens = shlex.split(agentic_task["server"]["command"])
+    assert "--synthetic-acceptance-length" not in eval_server_tokens
+    assert flag_value(agentic_server_tokens, "--synthetic-acceptance-length") == "3.81"
     for task in (eval_task, agentic_task):
         server_tokens = shlex.split(task["server"]["command"])
         assert flag_value(server_tokens, "--speculative-algorithm") == "DSPARK"
