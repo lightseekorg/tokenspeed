@@ -1439,8 +1439,9 @@ mod tests {
             Err(IoError::Cancelled)
         );
         // Caught panic payload is dropped inside an unwind guard so a
-        // panicking payload destructor is contained without aborting.
-        assert_eq!(dropped.try_recv(), Ok(()));
+        // panicking payload destructor is contained without aborting. The
+        // closer drops it only after every cancellation callback has run.
+        assert_eq!(dropped.recv_timeout(timeout), Ok(()));
         assert_eq!(
             closed.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
