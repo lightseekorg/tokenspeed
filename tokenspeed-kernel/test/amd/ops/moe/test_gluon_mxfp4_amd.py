@@ -728,17 +728,17 @@ def test_gfx1250_small_m_route_ignores_invalid_experts() -> None:
             (40, 48, 57, 64),
             id="one_launch",
         ),
-        # 129 to 250 tokens keep 32-gate chunks and a 128-chunk scan.
+        # The chunk count, gate count and schedule extent are runtime values,
+        # from a single chunk up to prefill batches past one scan step.
         pytest.param(
             gfx1250_fused._precomputed_topk_route_large_m_gfx1250,
             (
-                gfx1250_fused._precomputed_topk_route_large_stage1_gfx1250_kernel,
-                gfx1250_fused._precomputed_topk_route_large_stage2_gfx1250_kernel,
-                gfx1250_fused._precomputed_topk_route_large_stage3_gfx1250_kernel,
-                gfx1250_fused._precomputed_topk_route_large_stage4_gfx1250_kernel,
+                gfx1250_fused._precomputed_topk_route_large_count_gfx1250_kernel,
+                gfx1250_fused._precomputed_topk_route_large_scan_gfx1250_kernel,
+                gfx1250_fused._precomputed_topk_route_large_place_gfx1250_kernel,
             ),
             129,
-            (130, 160, 200, 250),
+            (130, 160, 200, 250, 3072, 4200),
             id="staged",
         ),
     ],
@@ -901,16 +901,17 @@ def test_gfx1250_large_m_route_handles_duplicates_invalid_ids_and_block64(
 
 
 @pytest.mark.parametrize(
-    ("experts", "topk", "tokens", "chunk"),
-    [(896, 16, 300, 64), (896, 16, 1200, 128)],
+    ("experts", "topk", "tokens"),
+    # Partial last chunks and placing programs, and a count table deeper than
+    # one scan step.
+    [(896, 16, 300), (896, 16, 1200), (896, 16, 4100), (384, 6, 1500)],
 )
-def test_gfx1250_staged_route_handles_every_chunk_length(
-    experts: int, topk: int, tokens: int, chunk: int
+def test_gfx1250_staged_route_handles_partial_chunks(
+    experts: int, topk: int, tokens: int
 ) -> None:
     if not is_cdna5():
         pytest.skip("gfx1250 is required for the CDNA5 fused route")
 
-    assert gfx1250_fused._large_route_chunk(experts, tokens * topk) == chunk
     generator = torch.Generator(device="cuda").manual_seed(tokens)
     ids = torch.randint(
         0,
@@ -928,6 +929,35 @@ def test_gfx1250_staged_route_handles_every_chunk_length(
     torch.cuda.synchronize()
 
     _assert_gfx1250_large_route(ids, weights, experts, route)
+    # Rows of an expert keep gate order, and the invalid tail is inert.
+    _, gather, scatter, gate = route
+    flat_ids = ids.reshape(-1)
+    valid_count = int(((flat_ids >= 0) & (flat_ids < experts)).sum())
+    routed = scatter[:valid_count].long()
+    same_expert = flat_ids[routed[1:]] == flat_ids[routed[:-1]]
+    assert torch.all(routed[1:][same_expert] > routed[:-1][same_expert])
+    tail = torch.arange(valid_count, ids.numel(), device="cuda", dtype=torch.int32)
+    assert torch.equal(scatter[valid_count:], tail)
+    assert torch.count_nonzero(gather[valid_count:]) == 0
+
+
+def test_gfx1250_staged_route_can_skip_gate_scale() -> None:
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 fused route")
+
+    tokens, topk, experts = 3072, 16, 896
+    weights, ids = make_round_robin_topk(tokens, experts, topk)
+    full = gfx1250_fused._precomputed_topk_route_large_m_gfx1250(weights, ids, experts)
+    lean = gfx1250_fused._precomputed_topk_route_large_m_gfx1250(
+        weights, ids, experts, gate_scale=False
+    )
+    torch.cuda.synchronize()
+
+    assert lean[3] is None
+    for name in ("slice_sizes", "slice_offs", "block_offs_data", "block_schedule_data"):
+        assert torch.equal(getattr(lean[0], name), getattr(full[0], name)), name
+    assert torch.equal(lean[1], full[1])
+    assert torch.equal(lean[2], full[2])
 
 
 def test_gfx1250_weighted_topk_reduce_masks_invalid_rows() -> None:

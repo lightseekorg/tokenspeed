@@ -51,6 +51,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import (
     _enforce_wave_uniform_i32,
     _situ_gfx1250,
     _swiglu_gfx1250,
+    _xcd_swizzle,
     composition,
     compute_offsets,
     compute_pids,
@@ -2335,212 +2336,41 @@ def _precomputed_topk_route_small_m_gfx1250(
     return ragged_metadata, gather_indices, scatter_indices, gate_scale
 
 
+# The staged route counts each chunk of gates into one row of a per-chunk
+# expert histogram, scans the rows per expert, then places every gate at
+# (rows of lower experts) + (same-expert rows in earlier chunks) +
+# (same-expert rows earlier in its chunk). 1024-gate chunks keep the table a
+# few dozen rows deep at prefill batches, so one scan step covers it, while
+# 128-gate placing programs rank their gates in one compare tile. Placing
+# costs little besides its scattered output stores, about 3 us per output at
+# 3072 tokens; walking more 128-gate steps per program only measured slower.
+_LARGE_ROUTE_CHUNK = 1024
+_LARGE_ROUTE_PLACE_CHUNK = 128
+_LARGE_ROUTE_PLACE_STEPS = 1
 _LARGE_ROUTE_NUM_WARPS = 8
-_LARGE_ROUTE_HISTOGRAM_NUM_WARPS = 4
-_LARGE_ROUTE_SCAN_EXPERTS = 8
+_LARGE_ROUTE_SCAN_EXPERTS = 32
+_LARGE_ROUTE_SCAN_ROWS = 128
 _LARGE_ROUTE_SCAN_NUM_WARPS = 4
-# MoE-input tile per quantize program riding on the staged route's stage 4.
+# Programs per block size writing the schedule, and the XCDs whose L2s the
+# placing programs' contiguous segment runs are spread over.
+_LARGE_ROUTE_SCHEDULE_PROGRAMS = 8
+_LARGE_ROUTE_XCD_SWIZZLE = 8
+# MoE-input tile per quantize program riding on the staged route's count launch.
 _LARGE_ROUTE_QUANT_BLOCK_M = 8
 _LARGE_ROUTE_QUANT_BLOCK_K = 512
 
 
-def _large_route_chunk(num_experts: int, gates: int) -> int:
-    # Every chunk stores one count per expert, and stage 4 ranks a chunk's
-    # gates pairwise. Longer chunks shrink that table but lengthen the ranking
-    # loop, so the best length grows with sqrt(experts * gates).
-    work = num_experts * gates
-    if work < 1 << 22:
-        return 32
-    return 64 if work < 1 << 24 else 128
-
-
-@gluon.jit(
-    do_not_specialize=[
-        "G",
-        "NUM_PROGRAMS",
-        "TOKENS_PER_PROGRAM",
-        "MAX_BLOCKS",
-        "stride_bs",
-    ]
-)
-def _precomputed_topk_route_large_stage1_gfx1250_kernel(
+@gluon.jit(do_not_specialize=["G", "NUM_CHUNKS", "M"])
+def _precomputed_topk_route_large_count_gfx1250_kernel(
     topk_ids_ptr,
-    chunk_offsets_ptr,
-    block_schedule_ptr,
-    gather_indices_ptr,
-    scatter_indices_ptr,
-    gate_scale_ptr,
-    E: gl.constexpr,
+    chunk_counts_ptr,
     G,
-    EP: gl.constexpr,
-    NUM_PROGRAMS,
-    TOKENS_PER_PROGRAM,
-    ROUTE_BLOCK: gl.constexpr,
-    MAX_BLOCKS,
-    NB: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-    stride_bs,
-):
-    """Count one bounded route chunk and initialize all output capacity.
-
-    The gate count, chunking and schedule extent follow the batch, so they stay
-    runtime values; only the power-of-two chunk extent selects a binary.
-    """
-    pid = gl.program_id(0)
-    route_layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    expert_layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    route = gl.arange(0, ROUTE_BLOCK, layout=route_layout)
-    idx = pid * TOKENS_PER_PROGRAM + route
-    route_mask = (route < TOKENS_PER_PROGRAM) & (idx < G)
-    expert = gl.load(topk_ids_ptr + idx, mask=route_mask, other=0).to(gl.int32)
-    valid = route_mask & (expert >= 0) & (expert < E)
-    # The 1024-bin lowering gives atomic updates a 128-byte lane stride,
-    # aliasing LDS atomic resources. Smaller histograms reduce that contention.
-    HISTOGRAM_BINS: gl.constexpr = min(EP, 256)
-    for first_expert in gl.static_range(0, EP, HISTOGRAM_BINS):
-        local_expert = expert - first_expert
-        local_valid = valid & (local_expert >= 0) & (local_expert < HISTOGRAM_BINS)
-        histogram = gl.histogram(
-            gl.where(local_valid, local_expert, 0),
-            HISTOGRAM_BINS,
-            mask=local_valid,
-            layout=expert_layout,
-        ).to(gl.int32)
-        expert_offset = first_expert + gl.arange(
-            0, HISTOGRAM_BINS, layout=expert_layout
-        )
-        gl.store(
-            chunk_offsets_ptr + pid * E + expert_offset,
-            histogram,
-            mask=expert_offset < E,
-        )
-
-    # Stage 4 overwrites the compact valid prefix. The remaining capacity is
-    # deliberately safe and zero weighted.
-    gl.store(gather_indices_ptr + idx, 0, mask=route_mask)
-    gl.store(scatter_indices_ptr + idx, idx.to(gl.int32), mask=route_mask)
-    gl.store(gate_scale_ptr + idx, 0.0, mask=route_mask)
-
-    # max_n_blocks(E, G) is at most G, so five passes cover all five rows.
-    schedule_stride = NUM_PROGRAMS * ROUTE_BLOCK
-    schedule_idx = pid * ROUTE_BLOCK + route
-    for schedule_pass in gl.static_range(NB):
-        schedule_offset = schedule_idx + schedule_pass * schedule_stride
-        schedule_row = schedule_offset // MAX_BLOCKS
-        schedule_col = schedule_offset % MAX_BLOCKS
-        gl.store(
-            block_schedule_ptr + schedule_row * stride_bs + schedule_col,
-            -1,
-            mask=(schedule_offset < NB * MAX_BLOCKS) & (schedule_row < NB),
-        )
-
-
-@gluon.jit(do_not_specialize=["NUM_PROGRAMS"])
-def _precomputed_topk_route_large_stage2_gfx1250_kernel(
-    chunk_offsets_ptr,
-    expert_totals_ptr,
-    E: gl.constexpr,
-    NUM_PROGRAMS,
-    SCAN_BLOCK: gl.constexpr,
-    EXPERT_BLOCK: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-):
-    """Turn per-chunk counts into exclusive per-expert chunk offsets."""
-    # Adjacent lanes cover adjacent experts in the row-major count buffer.
-    # Scan only the row axis so each expert retains its independent prefix.
-    layout: gl.constexpr = gl.BlockedLayout(
-        [1, 1], [32 // EXPERT_BLOCK, EXPERT_BLOCK], [NUM_WARPS, 1], [1, 0]
-    )
-    rows = gl.arange(0, SCAN_BLOCK, layout=gl.SliceLayout(1, layout))
-    experts = gl.program_id(0) * EXPERT_BLOCK + gl.arange(
-        0, EXPERT_BLOCK, layout=gl.SliceLayout(0, layout)
-    )
-    mask = (rows[:, None] < NUM_PROGRAMS) & (experts[None, :] < E)
-    offsets = rows[:, None] * E + experts[None, :]
-    counts = gl.load(chunk_offsets_ptr + offsets, mask=mask, other=0)
-    inclusive = gl.cumsum(counts, 0)
-    gl.store(chunk_offsets_ptr + offsets, inclusive - counts, mask=mask)
-    gl.store(expert_totals_ptr + experts, gl.sum(counts, 0), mask=experts < E)
-
-
-@gluon.jit
-def _precomputed_topk_route_large_stage3_gfx1250_kernel(
-    expert_totals_ptr,
-    slice_sizes_ptr,
-    slice_offsets_ptr,
-    block_offsets_ptr,
+    NUM_CHUNKS,
     E: gl.constexpr,
     EP: gl.constexpr,
-    NB: gl.constexpr,
+    CH: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    stride_bo: gl.constexpr,
-):
-    """Build compact slice and per-block-size expert prefix metadata."""
-    layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    expert = gl.arange(0, EP, layout=layout)
-    expert_mask = expert < E
-    counts = gl.load(expert_totals_ptr + expert, mask=expert_mask, other=0)
-    inclusive = gl.cumsum(counts, 0)
-    exclusive = inclusive - counts
-    last_expert = expert == (E - 1)
-    gl.store(slice_sizes_ptr + expert, counts, mask=expert_mask)
-    gl.store(slice_offsets_ptr + expert, exclusive, mask=expert_mask)
-    gl.store(
-        slice_offsets_ptr + expert + 1,
-        inclusive,
-        mask=expert_mask & last_expert,
-    )
-
-    for block_size_index in gl.static_range(NB):
-        expert_blocks = (counts + (16 << block_size_index) - 1) // (
-            16 << block_size_index
-        )
-        block_inclusive = gl.cumsum(expert_blocks, 0)
-        block_exclusive = block_inclusive - expert_blocks
-        gl.store(
-            block_offsets_ptr + block_size_index * stride_bo + expert,
-            block_exclusive,
-            mask=expert_mask,
-        )
-        gl.store(
-            block_offsets_ptr + block_size_index * stride_bo + expert + 1,
-            block_inclusive,
-            mask=expert_mask & last_expert,
-        )
-
-
-@gluon.jit(
-    do_not_specialize=[
-        "G",
-        "NUM_PROGRAMS",
-        "TOKENS_PER_PROGRAM",
-        "stride_bs",
-        "ROUTE_PROGRAMS",
-    ]
-)
-def _precomputed_topk_route_large_stage4_gfx1250_kernel(
-    topk_ids_ptr,
-    topk_weights_ptr,
-    chunk_offsets_ptr,
-    expert_totals_ptr,
-    slice_offsets_ptr,
-    block_offsets_ptr,
-    block_schedule_ptr,
-    gather_indices_ptr,
-    scatter_indices_ptr,
-    gate_scale_ptr,
-    E: gl.constexpr,
-    G,
-    TOPK: gl.constexpr,
-    NUM_PROGRAMS,
-    TOKENS_PER_PROGRAM,
-    ROUTE_BLOCK: gl.constexpr,
-    NB: gl.constexpr,
-    OUTPUT_DTYPE: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-    stride_bo: gl.constexpr,
-    stride_bs,
-    ROUTE_PROGRAMS=0,
+    M=0,
     x_ptr=None,
     stride_x=0,
     q_ptr=None,
@@ -2550,107 +2380,311 @@ def _precomputed_topk_route_large_stage4_gfx1250_kernel(
     QUANT_K: gl.constexpr = 0,
     QUANT_BLOCK_M: gl.constexpr = 8,
     QUANT_BLOCK_K: gl.constexpr = 512,
+    QUANT_FP8: gl.constexpr = False,
+    fp8_scale_ptr=None,
 ):
-    """Materialize schedules and scatter valid routes into compact slices.
+    """Count each ``CH``-gate chunk's routes per expert into one table row.
 
-    With ``x_ptr``, programs from ``ROUTE_PROGRAMS`` on quantize the MoE
-    input, ``G // TOPK`` rows of ``QUANT_K`` values, to MXFP4, one
-    ``QUANT_BLOCK_M x QUANT_BLOCK_K`` tile each, beside the latency-bound
-    routing programs.
+    Row ``c`` of ``chunk_counts`` has ``E + 1`` columns: chunk ``c``'s count
+    of each expert, then of its invalid ids. With ``x_ptr``, programs past
+    the chunks quantize the ``[M, QUANT_K]`` MoE input to MXFP4, or with
+    ``QUANT_FP8`` to FP8 divided by the scalar at ``fp8_scale_ptr`` (one when
+    absent), one ``QUANT_BLOCK_M x QUANT_BLOCK_K`` tile each.
     """
     pid = gl.program_id(0)
     if x_ptr is not None:
-        quant_tile = pid - ROUTE_PROGRAMS
+        quant_tile = pid - NUM_CHUNKS
         if quant_tile >= 0:
-            quantize_mxfp4_rows_tile_gfx1250(
-                x_ptr,
-                stride_x,
-                q_ptr,
-                stride_q,
-                q_scale_ptr,
-                stride_q_scale,
-                G // TOPK,
-                quant_tile,
-                QUANT_K,
-                QUANT_BLOCK_M,
-                QUANT_BLOCK_K,
-                NUM_WARPS,
-            )
+            if QUANT_FP8:
+                if fp8_scale_ptr is not None:
+                    inv_scale = 1.0 / gl.load(fp8_scale_ptr).to(gl.float32)
+                else:
+                    inv_scale = gl.to_tensor(1.0)
+                quantize_fp8_rows_tile_gfx1250(
+                    x_ptr,
+                    stride_x,
+                    q_ptr,
+                    stride_q,
+                    inv_scale,
+                    M,
+                    quant_tile,
+                    QUANT_K,
+                    QUANT_BLOCK_M,
+                    QUANT_BLOCK_K,
+                    NUM_WARPS,
+                )
+            else:
+                quantize_mxfp4_rows_tile_gfx1250(
+                    x_ptr,
+                    stride_x,
+                    q_ptr,
+                    stride_q,
+                    q_scale_ptr,
+                    stride_q_scale,
+                    M,
+                    quant_tile,
+                    QUANT_K,
+                    QUANT_BLOCK_M,
+                    QUANT_BLOCK_K,
+                    NUM_WARPS,
+                )
             return
-    layout: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
-    offset = gl.arange(0, ROUTE_BLOCK, layout=layout)
+    gate_layout: gl.constexpr = gl.BlockedLayout(
+        [CH // (32 * NUM_WARPS)], [32], [NUM_WARPS], [0]
+    )
+    expert_layout: gl.constexpr = gl.BlockedLayout(
+        [EP // (32 * NUM_WARPS)], [32], [NUM_WARPS], [0]
+    )
+    shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    gate = pid * CH + gl.arange(0, CH, layout=gate_layout)
+    gate_mask = gate < G
+    ids = gl.load(topk_ids_ptr + gate, mask=gate_mask, other=E)
+    key = gl.where((ids >= 0) & (ids < E), ids, E)
+    counts_smem = gl.allocate_shared_memory(
+        gl.int32,
+        [EP],
+        shared_layout,
+        gl.zeros([EP], gl.int32, layout=expert_layout),
+    )
+    counts_smem.atomic_scatter_add(
+        gl.full([CH], 1, gl.int32, layout=gate_layout), key, axis=0, mask=gate_mask
+    )
+    expert = gl.arange(0, EP, layout=expert_layout)
+    gl.store(
+        chunk_counts_ptr + pid * (E + 1) + expert,
+        counts_smem.load(expert_layout),
+        mask=expert <= E,
+    )
 
-    if pid < E:
-        count = gl.load(expert_totals_ptr + pid)
-        for block_size_index in gl.static_range(NB):
-            num_blocks = (count + (16 << block_size_index) - 1) // (
-                16 << block_size_index
+
+@gluon.jit(do_not_specialize=["NUM_CHUNKS"])
+def _precomputed_topk_route_large_scan_gfx1250_kernel(
+    chunk_counts_ptr,
+    expert_totals_ptr,
+    NUM_CHUNKS,
+    E: gl.constexpr,
+    ROWS: gl.constexpr,
+    EXPERT_BLOCK: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Turn the chunk counts into exclusive per-expert chunk offsets in place
+    and total each column over all chunks."""
+    # Adjacent lanes cover adjacent columns of the row-major count table.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1], [32 // EXPERT_BLOCK, EXPERT_BLOCK], [NUM_WARPS, 1], [1, 0]
+    )
+    rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, layout))
+    experts = gl.program_id(0) * EXPERT_BLOCK + gl.arange(
+        0, EXPERT_BLOCK, layout=gl.SliceLayout(0, layout)
+    )
+    expert_mask = experts <= E
+    carry = gl.zeros([EXPERT_BLOCK], gl.int32, layout=gl.SliceLayout(0, layout))
+    for row_start in range(0, NUM_CHUNKS, ROWS):
+        row = row_start + rows
+        mask = (row < NUM_CHUNKS)[:, None] & expert_mask[None, :]
+        offsets = row[:, None] * (E + 1) + experts[None, :]
+        counts = gl.load(chunk_counts_ptr + offsets, mask=mask, other=0)
+        exclusive = gl.cumsum(counts, 0) - counts + carry[None, :]
+        gl.store(chunk_counts_ptr + offsets, exclusive, mask=mask)
+        carry += gl.sum(counts, 0)
+    gl.store(expert_totals_ptr + experts, carry, mask=expert_mask)
+
+
+@gluon.jit(do_not_specialize=["G", "MAX_BLOCKS", "stride_bs"])
+def _precomputed_topk_route_large_place_gfx1250_kernel(
+    topk_ids_ptr,
+    topk_weights_ptr,
+    chunk_counts_ptr,
+    expert_totals_ptr,
+    slice_sizes_ptr,
+    slice_offsets_ptr,
+    block_offsets_ptr,
+    block_schedule_ptr,
+    gather_indices_ptr,
+    scatter_indices_ptr,
+    gate_scale_ptr,
+    G,
+    MAX_BLOCKS,
+    stride_bs,
+    E: gl.constexpr,
+    TOPK: gl.constexpr,
+    EP: gl.constexpr,
+    LOG2_EP: gl.constexpr,
+    CH: gl.constexpr,
+    PCH: gl.constexpr,
+    STEPS: gl.constexpr,
+    NB: gl.constexpr,
+    SCHEDULE_PROGRAMS: gl.constexpr,
+    XCD_SWIZZLE: gl.constexpr,
+    OUTPUT_DTYPE: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    stride_bo: gl.constexpr,
+):
+    """Place every gate at its expert-sorted row and write the slice metadata.
+
+    Each of the ``cdiv(G, STEPS * PCH)`` placing programs takes ``STEPS``
+    steps of ``PCH`` consecutive gates and puts each gate at (rows of lower
+    experts) + (same-expert rows in earlier chunks) + (same-expert rows
+    earlier in its chunk), so rows of an expert keep gate order. Invalid ids
+    count in column E and fill the rows after every expert; tail row ``r``
+    gets gather 0, scatter ``r`` and weight 0. Without ``gate_scale_ptr`` no
+    weights are written. The ``NB * SCHEDULE_PROGRAMS`` trailing programs
+    write the slice and block metadata, each a contiguous share of one block
+    size's schedule.
+    """
+    SEG: gl.constexpr = STEPS * PCH
+    gl.static_assert(CH % SEG == 0)
+    pid = gl.program_id(0)
+    n_place = gl.cdiv(G, SEG)
+    expert_layout: gl.constexpr = gl.BlockedLayout(
+        [EP // (32 * NUM_WARPS)], [32], [NUM_WARPS], [0]
+    )
+    gate_layout: gl.constexpr = gl.BlockedLayout(
+        [CH // (32 * NUM_WARPS)], [32], [NUM_WARPS], [0]
+    )
+    # [PCH, PCH] rank tile: rows across lanes, columns split across warps.
+    rank_layout: gl.constexpr = gl.BlockedLayout(
+        [PCH // 32, PCH // NUM_WARPS], [32, 1], [1, NUM_WARPS], [1, 0]
+    )
+    row_layout: gl.constexpr = gl.SliceLayout(1, rank_layout)
+    col_layout: gl.constexpr = gl.SliceLayout(0, rank_layout)
+    FILL: gl.constexpr = 4 * 32 * NUM_WARPS
+    fill_layout: gl.constexpr = gl.BlockedLayout([4], [32], [NUM_WARPS], [0])
+    shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    expert = gl.arange(0, EP, layout=expert_layout)
+    totals = gl.load(expert_totals_ptr + expert, mask=expert <= E, other=0)
+    exclusive = gl.cumsum(totals, 0) - totals
+    if pid < n_place:
+        # Consecutive segments on one XCD write neighbouring rows of each
+        # expert, so the scattered stores fill whole lines of one L2.
+        start = _xcd_swizzle(pid, n_place, XCD_SWIZZLE) * SEG
+        chunk = start // CH
+        chunk_offset = gl.load(
+            chunk_counts_ptr + chunk * (E + 1) + expert, mask=expert <= E, other=0
+        )
+        if SEG < CH:
+            prior = chunk * CH + gl.arange(0, CH, layout=gate_layout)
+            prior_mask = prior < start
+            prior_ids = gl.load(topk_ids_ptr + prior, mask=prior_mask, other=E)
+        # One row of keys and weights per step. Rows past G carry key E and
+        # sort after every real row, so they need no mask in the rank.
+        local_row = gl.arange(0, PCH, layout=row_layout)
+        key_smem = gl.allocate_shared_memory(gl.int32, [STEPS, PCH], shared_layout)
+        if gate_scale_ptr is not None:
+            weight_smem = gl.allocate_shared_memory(
+                topk_weights_ptr.dtype.element_ty, [STEPS, PCH], shared_layout
             )
-            schedule_start = gl.load(
-                block_offsets_ptr + block_size_index * stride_bo + pid
-            )
-            for block_start in range(0, num_blocks, ROUTE_BLOCK):
-                block_id = block_start + offset
-                packed = (block_id << 16) | pid
-                gl.store(
-                    block_schedule_ptr
-                    + block_size_index * stride_bs
-                    + schedule_start
-                    + block_id,
-                    packed,
-                    mask=block_id < num_blocks,
+        for step in gl.static_range(STEPS):
+            row = start + step * PCH + local_row
+            ids = gl.load(topk_ids_ptr + row, mask=row < G, other=E)
+            key_smem.index(step).store(gl.where((ids >= 0) & (ids < E), ids, E))
+            if gate_scale_ptr is not None:
+                weight_smem.index(step).store(
+                    gl.load(topk_weights_ptr + row, mask=row < G, other=0.0)
                 )
 
-    if pid < NUM_PROGRAMS:
-        idx = pid * TOKENS_PER_PROGRAM + offset
-        route_mask = (offset < TOKENS_PER_PROGRAM) & (idx < G)
-        expert = gl.load(topk_ids_ptr + idx, mask=route_mask, other=0).to(gl.int32)
-        valid = route_mask & (expert >= 0) & (expert < E)
-        safe_expert = gl.where(valid, expert, 0)
-        # Vector atomics do not provide distinct return ranks when lanes alias
-        # on every supported backend. Count predecessors within this bounded
-        # chunk instead; stage 2 already assigned disjoint inter-chunk ranges.
-        chunk_rank = gl.zeros([ROUTE_BLOCK], gl.int32, layout=layout)
-        for candidate in gl.static_range(ROUTE_BLOCK):
-            candidate_idx = pid * TOKENS_PER_PROGRAM + candidate
-            candidate_valid = (candidate < TOKENS_PER_PROGRAM) & (candidate_idx < G)
-            candidate_expert = gl.load(
-                topk_ids_ptr + candidate_idx,
-                mask=candidate_valid,
-                other=-1,
-            ).to(gl.int32)
-            candidate_valid &= (candidate_expert >= 0) & (candidate_expert < E)
-            chunk_rank += (
-                valid
-                & candidate_valid
-                & (offset > candidate)
-                & (expert == candidate_expert)
-            ).to(gl.int32)
-        position = (
-            gl.load(slice_offsets_ptr + safe_expert, mask=valid, other=0)
-            + gl.load(
-                chunk_offsets_ptr + pid * E + safe_expert,
-                mask=valid,
-                other=0,
+        # Each expert's first row for this program: its slice start, the rows
+        # of earlier chunks, then those of earlier gates in this chunk.
+        base_smem = gl.allocate_shared_memory(
+            gl.int32, [EP], shared_layout, exclusive + chunk_offset
+        )
+        if SEG < CH:
+            prior_key = gl.where((prior_ids >= 0) & (prior_ids < E), prior_ids, E)
+            base_smem.atomic_scatter_add(
+                gl.full([CH], 1, gl.int32, layout=gate_layout),
+                prior_key,
+                axis=0,
+                mask=prior_mask,
             )
-            + chunk_rank
+        # Positions stay in LDS until every step is ranked: a barrier after a
+        # global store would wait for the store to complete.
+        position_smem = gl.allocate_shared_memory(gl.int32, [STEPS, PCH], shared_layout)
+        earlier = gl.expand_dims(gl.arange(0, PCH, layout=col_layout), 0) < (
+            gl.expand_dims(local_row, 1)
         )
-        gl.store(
-            gather_indices_ptr + position,
-            (idx // TOPK).to(gl.int32),
-            mask=valid,
+        for step in range(STEPS):
+            row_key = key_smem.index(step).load(row_layout)
+            col_key = key_smem.index(step).load(col_layout)
+            same = gl.expand_dims(col_key, 0) == gl.expand_dims(row_key, 1)
+            rank = gl.sum((same & earlier).to(gl.int32), axis=1)
+            position_smem.index(step).store(base_smem.gather(row_key, axis=0) + rank)
+            base_smem.atomic_scatter_add(
+                gl.full([PCH], 1, gl.int32, layout=row_layout),
+                row_key,
+                axis=0,
+                mask=start + step * PCH + local_row < G,
+            )
+        for step in range(STEPS):
+            row = start + step * PCH + local_row
+            row_mask = row < G
+            row_key = key_smem.index(step).load(row_layout)
+            position = position_smem.index(step).load(row_layout)
+            valid = row_key < E
+            gl.store(
+                gather_indices_ptr + position,
+                gl.where(valid, row // TOPK, 0),
+                mask=row_mask,
+            )
+            gl.store(
+                scatter_indices_ptr + position,
+                gl.where(valid, row, position),
+                mask=row_mask,
+            )
+            if gate_scale_ptr is not None:
+                gl.store(
+                    gate_scale_ptr + position,
+                    gl.where(valid, weight_smem.index(step).load(row_layout), 0.0).to(
+                        OUTPUT_DTYPE
+                    ),
+                    mask=row_mask,
+                )
+    else:
+        block_size_index = (pid - n_place) // SCHEDULE_PROGRAMS
+        share = (pid - n_place) % SCHEDULE_PROGRAMS
+        log2_block = 4 + block_size_index
+        expert_blocks = gl.where(
+            expert < E, (totals + ((1 << log2_block) - 1)) >> log2_block, 0
         )
-        gl.store(
-            scatter_indices_ptr + position,
-            idx.to(gl.int32),
-            mask=valid,
+        block_exclusive = gl.cumsum(expert_blocks, 0) - expert_blocks
+        if share == 0:
+            if block_size_index == 0:
+                gl.store(slice_sizes_ptr + expert, totals, mask=expert < E)
+                # Column E's exclusive offset is the valid total. Storing it
+                # apart keeps the expert-range store vectorized.
+                gl.store(slice_offsets_ptr + expert, exclusive, mask=expert < E)
+                gl.store(slice_offsets_ptr + expert, exclusive, mask=expert == E)
+            block_offsets = block_offsets_ptr + block_size_index * stride_bo + expert
+            gl.store(block_offsets, block_exclusive, mask=expert < E)
+            gl.store(block_offsets, block_exclusive, mask=expert == E)
+        # Schedule entry b is (block << 16) | expert of the last expert whose
+        # first block is at most b, or -1 past the active blocks. Column E's
+        # offset is the active block count; padding columns never match.
+        first_block_smem = gl.allocate_shared_memory(
+            gl.int32,
+            [EP],
+            shared_layout,
+            gl.where(expert <= E, block_exclusive, 0x7FFFFFFF),
         )
-        weight = gl.load(topk_weights_ptr + idx, mask=valid, other=0.0)
-        gl.store(
-            gate_scale_ptr + position,
-            weight.to(OUTPUT_DTYPE),
-            mask=valid,
-        )
+        active_blocks = gl.sum(expert_blocks, 0)
+        schedule_ptr = block_schedule_ptr + block_size_index * stride_bs
+        span = gl.cdiv(MAX_BLOCKS, SCHEDULE_PROGRAMS)
+        span_end = gl.minimum(span * (share + 1), MAX_BLOCKS)
+        fill = gl.arange(0, FILL, layout=fill_layout)
+        for fill_start in range(span * share, span_end, FILL):
+            block = fill_start + fill
+            # Upper bound of block among the first blocks, by bisection.
+            count = gl.zeros([FILL], gl.int32, layout=fill_layout)
+            for step in gl.static_range(LOG2_EP):
+                probe = count + (1 << (LOG2_EP - 1 - step))
+                first = first_block_smem.gather(probe - 1, axis=0)
+                count = gl.where(first <= block, probe, count)
+            owner = count - 1
+            first = first_block_smem.gather(owner, axis=0)
+            gl.store(
+                schedule_ptr + block,
+                gl.where(block < active_blocks, ((block - first) << 16) | owner, -1),
+                mask=block < span_end,
+            )
 
 
 def _precomputed_topk_route_large_m_gfx1250(
@@ -2658,12 +2692,27 @@ def _precomputed_topk_route_large_m_gfx1250(
     topk_ids: torch.Tensor,
     num_experts: int,
     quantize_into: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    quantize_fp8_into: (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None
+    ) = None,
+    gate_scale: bool = True,
 ) -> tuple[
     RaggedTensorMetadata,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
+    torch.Tensor | None,
 ]:
+    """Route a large batch in three launches, optionally quantizing the MoE
+    input in the first.
+
+    ``quantize_into`` is ``(x, packed, scale)`` for MXFP4 activations and
+    ``quantize_fp8_into`` is ``(x, out, act_scale)`` for FP8 activations
+    divided by the scalar ``act_scale`` tensor (or not scaled when ``None``).
+    Without ``gate_scale`` the route weights are not gathered and ``None``
+    takes their place; each scattered output costs microseconds.
+    """
+    if quantize_into is not None and quantize_fp8_into is not None:
+        raise ValueError("choose one of quantize_into and quantize_fp8_into")
     if (
         topk_ids.ndim != 2
         or topk_weights.shape != topk_ids.shape
@@ -2681,9 +2730,7 @@ def _precomputed_topk_route_large_m_gfx1250(
     topk_weights = topk_weights.contiguous()
 
     gates = tokens * topk
-    num_programs = triton.cdiv(gates, _large_route_chunk(num_experts, gates))
-    tokens_per_program = triton.cdiv(gates, num_programs)
-    route_block = _route_next_pow2(tokens_per_program)
+    num_chunks = triton.cdiv(gates, _LARGE_ROUTE_CHUNK)
     device = topk_ids.device
     slice_sizes = torch.empty(num_experts, dtype=torch.int32, device=device)
     slice_offsets = torch.empty(num_experts + 1, dtype=torch.int32, device=device)
@@ -2702,106 +2749,102 @@ def _precomputed_topk_route_large_m_gfx1250(
     )
     gather_indices = torch.empty(gates, dtype=torch.int32, device=device)
     scatter_indices = torch.empty(gates, dtype=torch.int32, device=device)
-    gate_scale = torch.empty(gates, dtype=topk_weights.dtype, device=device)
-    chunk_offsets = torch.empty(
-        num_programs,
-        num_experts,
-        dtype=torch.int32,
-        device=device,
+    gate_scale = (
+        torch.empty(gates, dtype=topk_weights.dtype, device=device)
+        if gate_scale
+        else None
     )
-    expert_totals = torch.empty(num_experts, dtype=torch.int32, device=device)
-    expert_pad = _route_next_pow2(num_experts)
+    chunk_counts = torch.empty(
+        num_chunks, num_experts + 1, dtype=torch.int32, device=device
+    )
+    expert_totals = torch.empty(num_experts + 1, dtype=torch.int32, device=device)
+    lanes = 32 * _LARGE_ROUTE_NUM_WARPS
+    # Column E collects invalid ids.
+    expert_pad = max(_route_next_pow2(num_experts + 1), lanes)
 
-    _precomputed_topk_route_large_stage1_gfx1250_kernel[(num_programs,)](
-        topk_ids,
-        chunk_offsets,
-        block_schedule,
-        gather_indices,
-        scatter_indices,
-        gate_scale,
-        E=num_experts,
-        G=gates,
-        EP=expert_pad,
-        NUM_PROGRAMS=num_programs,
-        TOKENS_PER_PROGRAM=tokens_per_program,
-        ROUTE_BLOCK=route_block,
-        MAX_BLOCKS=max_blocks,
-        NB=_ROUTE_NB,
-        NUM_WARPS=_LARGE_ROUTE_HISTOGRAM_NUM_WARPS,
-        stride_bs=block_schedule.stride(0),
-        num_warps=_LARGE_ROUTE_HISTOGRAM_NUM_WARPS,
-    )
-    _precomputed_topk_route_large_stage2_gfx1250_kernel[
-        (triton.cdiv(num_experts, _LARGE_ROUTE_SCAN_EXPERTS),)
-    ](
-        chunk_offsets,
-        expert_totals,
-        E=num_experts,
-        NUM_PROGRAMS=num_programs,
-        SCAN_BLOCK=_route_next_pow2(num_programs),
-        EXPERT_BLOCK=_LARGE_ROUTE_SCAN_EXPERTS,
-        NUM_WARPS=_LARGE_ROUTE_SCAN_NUM_WARPS,
-        num_warps=_LARGE_ROUTE_SCAN_NUM_WARPS,
-    )
-    _precomputed_topk_route_large_stage3_gfx1250_kernel[(1,)](
-        expert_totals,
-        slice_sizes,
-        slice_offsets,
-        block_offsets,
-        E=num_experts,
-        EP=expert_pad,
-        NB=_ROUTE_NB,
-        NUM_WARPS=_LARGE_ROUTE_NUM_WARPS,
-        stride_bo=block_offsets.stride(0),
-        num_warps=_LARGE_ROUTE_NUM_WARPS,
-    )
-    route_programs = max(num_programs, num_experts)
     quant_args = {}
     quant_programs = 0
-    if quantize_into is not None:
-        x, packed, scale = quantize_into
+    quantize = quantize_into if quantize_into is not None else quantize_fp8_into
+    if quantize is not None:
+        x, out = quantize[0], quantize[1]
         quant_k = int(x.shape[1])
         quant_programs = triton.cdiv(tokens, _LARGE_ROUTE_QUANT_BLOCK_M) * triton.cdiv(
             quant_k, _LARGE_ROUTE_QUANT_BLOCK_K
         )
         quant_args = dict(
-            ROUTE_PROGRAMS=route_programs,
             x_ptr=x,
             stride_x=x.stride(0),
-            q_ptr=packed,
-            stride_q=packed.stride(0),
-            q_scale_ptr=scale,
-            stride_q_scale=scale.stride(0),
+            q_ptr=out,
+            stride_q=out.stride(0),
             QUANT_K=quant_k,
             QUANT_BLOCK_M=_LARGE_ROUTE_QUANT_BLOCK_M,
             QUANT_BLOCK_K=_LARGE_ROUTE_QUANT_BLOCK_K,
         )
-    _precomputed_topk_route_large_stage4_gfx1250_kernel[
-        (route_programs + quant_programs,)
+        if quantize_into is not None:
+            scale = quantize_into[2]
+            quant_args.update(q_scale_ptr=scale, stride_q_scale=scale.stride(0))
+        else:
+            quant_args.update(QUANT_FP8=True, fp8_scale_ptr=quantize_fp8_into[2])
+
+    _precomputed_topk_route_large_count_gfx1250_kernel[(num_chunks + quant_programs,)](
+        topk_ids,
+        chunk_counts,
+        G=gates,
+        NUM_CHUNKS=num_chunks,
+        E=num_experts,
+        EP=expert_pad,
+        CH=_LARGE_ROUTE_CHUNK,
+        NUM_WARPS=_LARGE_ROUTE_NUM_WARPS,
+        M=tokens,
+        num_warps=_LARGE_ROUTE_NUM_WARPS,
+        **quant_args,
+    )
+    _precomputed_topk_route_large_scan_gfx1250_kernel[
+        (triton.cdiv(num_experts + 1, _LARGE_ROUTE_SCAN_EXPERTS),)
+    ](
+        chunk_counts,
+        expert_totals,
+        NUM_CHUNKS=num_chunks,
+        E=num_experts,
+        ROWS=_LARGE_ROUTE_SCAN_ROWS,
+        EXPERT_BLOCK=_LARGE_ROUTE_SCAN_EXPERTS,
+        NUM_WARPS=_LARGE_ROUTE_SCAN_NUM_WARPS,
+        num_warps=_LARGE_ROUTE_SCAN_NUM_WARPS,
+    )
+    _precomputed_topk_route_large_place_gfx1250_kernel[
+        (
+            triton.cdiv(gates, _LARGE_ROUTE_PLACE_CHUNK * _LARGE_ROUTE_PLACE_STEPS)
+            + _ROUTE_NB * _LARGE_ROUTE_SCHEDULE_PROGRAMS,
+        )
     ](
         topk_ids,
         topk_weights,
-        chunk_offsets,
+        chunk_counts,
         expert_totals,
+        slice_sizes,
         slice_offsets,
         block_offsets,
         block_schedule,
         gather_indices,
         scatter_indices,
         gate_scale,
-        E=num_experts,
         G=gates,
+        MAX_BLOCKS=max_blocks,
+        stride_bs=block_schedule.stride(0),
+        E=num_experts,
         TOPK=topk,
-        NUM_PROGRAMS=num_programs,
-        TOKENS_PER_PROGRAM=tokens_per_program,
-        ROUTE_BLOCK=route_block,
+        EP=expert_pad,
+        LOG2_EP=expert_pad.bit_length() - 1,
+        CH=_LARGE_ROUTE_CHUNK,
+        PCH=_LARGE_ROUTE_PLACE_CHUNK,
+        STEPS=_LARGE_ROUTE_PLACE_STEPS,
         NB=_ROUTE_NB,
+        SCHEDULE_PROGRAMS=_LARGE_ROUTE_SCHEDULE_PROGRAMS,
+        XCD_SWIZZLE=_LARGE_ROUTE_XCD_SWIZZLE,
         OUTPUT_DTYPE=_ROUTE_GL_DTYPE[topk_weights.dtype],
         NUM_WARPS=_LARGE_ROUTE_NUM_WARPS,
         stride_bo=block_offsets.stride(0),
-        stride_bs=block_schedule.stride(0),
         num_warps=_LARGE_ROUTE_NUM_WARPS,
-        **quant_args,
     )
 
     ragged_metadata = RaggedTensorMetadata(
@@ -3023,14 +3066,16 @@ def _precomputed_topk_route_mxfp4(
     topk_ids: torch.Tensor,
     num_experts: int,
     hidden_states: torch.Tensor,
+    gate_scale: bool = True,
 ):
     """Route and quantize the MoE input to MXFP4.
 
     Returns the ``_precomputed_topk_route`` tuple followed by the packed
     values and scales of ``launch_triton_quantize_mxfp4_activation_gfx1250``.
     Multi-token routes quantize in extra programs of a routing launch: the
-    one-launch route up to its gate limit, then stage 4 of the staged route.
-    Other batches launch the standalone quantizer.
+    one-launch route up to its gate limit, then the staged route's count
+    launch. Other batches launch the standalone quantizer. Without
+    ``gate_scale`` the staged route returns ``None`` for the route weights.
     """
     tokens, k = map(int, hidden_states.shape)
     if (
@@ -3039,10 +3084,12 @@ def _precomputed_topk_route_mxfp4(
         and hidden_states.stride(1) == 1
         and k % MXFP4_BLOCK == 0
     ):
+        route_kwargs = {}
         if _uses_small_route(topk_ids, num_experts):
             route_fn = _precomputed_topk_route_small_m_gfx1250
         elif _uses_staged_route(topk_ids, num_experts):
             route_fn = _precomputed_topk_route_large_m_gfx1250
+            route_kwargs = dict(gate_scale=gate_scale)
         else:
             route_fn = None
         if route_fn is not None:
@@ -3055,6 +3102,7 @@ def _precomputed_topk_route_mxfp4(
                 topk_ids,
                 num_experts,
                 quantize_into=(hidden_states, packed, scale),
+                **route_kwargs,
             )
             return (*route, packed, scale)
     route = _precomputed_topk_route(topk_weights, topk_ids, num_experts)
@@ -3067,28 +3115,40 @@ def _precomputed_topk_route_fp8(
     num_experts: int,
     hidden_states: torch.Tensor,
     act_scale: torch.Tensor | None,
+    gate_scale: bool = True,
 ):
     """Route and cast the MoE input to FP8 E4M3 divided by ``act_scale``.
 
     Returns the ``_precomputed_topk_route`` tuple followed by the FP8 input.
-    Multi-token batches of the one-launch route cast in its spare programs;
-    other batches launch the standalone cast.
+    Multi-token batches cast in spare programs of a routing launch: the
+    one-launch route up to its gate limit, then the staged route's count
+    launch. Other batches launch the standalone cast. Without ``gate_scale``
+    the staged route skips the route weights and returns ``None`` for them.
     """
     if (
         hidden_states.shape[0] > 1
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and hidden_states.stride(1) == 1
         and (act_scale is None or isinstance(act_scale, torch.Tensor))
-        and _uses_small_route(topk_ids, num_experts)
     ):
-        x_fp8 = torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn)
-        route = _precomputed_topk_route_small_m_gfx1250(
-            topk_weights,
-            topk_ids,
-            num_experts,
-            quantize_fp8_into=(hidden_states, x_fp8, act_scale),
-        )
-        return (*route, x_fp8)
+        route_kwargs = {}
+        if _uses_small_route(topk_ids, num_experts):
+            route_fn = _precomputed_topk_route_small_m_gfx1250
+        elif _uses_staged_route(topk_ids, num_experts):
+            route_fn = _precomputed_topk_route_large_m_gfx1250
+            route_kwargs = dict(gate_scale=gate_scale)
+        else:
+            route_fn = None
+        if route_fn is not None:
+            x_fp8 = torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn)
+            route = route_fn(
+                topk_weights,
+                topk_ids,
+                num_experts,
+                quantize_fp8_into=(hidden_states, x_fp8, act_scale),
+                **route_kwargs,
+            )
+            return (*route, x_fp8)
     route = _precomputed_topk_route(topk_weights, topk_ids, num_experts)
     return (*route, _quantize_fp8_activation(hidden_states, act_scale))
 
@@ -3293,7 +3353,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             x_mxfp4,
             x_mx_scale,
         ) = _precomputed_topk_route_mxfp4(
-            topk_weights, topk_ids, num_experts, hidden_states
+            topk_weights, topk_ids, num_experts, hidden_states, gate_scale=False
         )
     else:
         ragged_metadata, gather_indx, scatter_indx, _gate_scal, x_fp8 = (
@@ -3303,6 +3363,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 num_experts,
                 hidden_states,
                 getattr(w13_weight, "act_scale", None),
+                gate_scale=False,
             )
         )
 

@@ -432,7 +432,7 @@ def test_gfx1250_small_route_fp8_quantize_matches_standalone(
 
 
 @pytest.mark.parametrize("scaled", [False, True], ids=["unscaled", "scaled"])
-@pytest.mark.parametrize("num_tokens", [64, 192, 288, 1024])
+@pytest.mark.parametrize("num_tokens", [64, 192, 288, 1024, 3072])
 def test_gfx1250_fp8_route_casts_in_the_routing_launch(
     monkeypatch: pytest.MonkeyPatch, num_tokens: int, scaled: bool
 ) -> None:
