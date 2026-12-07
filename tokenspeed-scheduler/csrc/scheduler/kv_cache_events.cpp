@@ -110,6 +110,16 @@ std::vector<KvCacheEvent> KvEventPrefixView::Apply(std::vector<KvCacheEvent> eve
 }
 
 KvEventBatch KvEventPrefixView::ApplyMutations(std::span<const KvEventMutation> mutations) {
+    return applyMutationsImpl<false>(mutations, nullptr);
+}
+
+KvEventBatch KvEventPrefixView::applyMutationsForTest(std::span<const KvEventMutation> mutations, ApplyStats& stats) {
+    stats = {};
+    return applyMutationsImpl<true>(mutations, &stats);
+}
+
+template <bool TrackStats>
+KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutation> mutations, ApplyStats* stats) {
     std::vector<std::uint64_t> removed_candidates;
     std::vector<std::uint64_t> updated_order;
     std::unordered_set<std::uint64_t> updated_set;
@@ -165,6 +175,7 @@ KvEventBatch KvEventPrefixView::ApplyMutations(std::span<const KvEventMutation> 
     while (!pending.empty()) {
         const auto hash = pending.back();
         pending.pop_back();
+        if constexpr (TrackStats) ++stats->visited_nodes;
         auto& node = nodes_.at(hash);
         const Node* parent = node.parent ? &nodes_.at(*node.parent) : nullptr;
         const bool parent_visible = parent == nullptr || visible_anywhere(parent->visible);

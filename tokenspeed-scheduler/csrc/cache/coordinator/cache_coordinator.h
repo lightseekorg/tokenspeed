@@ -586,6 +586,14 @@ public:
 private:
     friend struct CacheCoordinatorTestAccess;
 
+    struct BoundaryRouteRefreshStats {
+        std::size_t visited_nodes{0};
+        std::size_t ancestor_steps{0};
+    };
+    template <bool TrackStats>
+    std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
+    std::vector<ContentHash> refreshBoundaryRoutesForTest(bool disk_enabled, BoundaryRouteRefreshStats& stats);
+
     struct AcquiredPrefix {
         CoordinatorMatch device;
         CoordinatorMatch host;

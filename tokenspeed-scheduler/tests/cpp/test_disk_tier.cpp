@@ -2344,6 +2344,9 @@ TEST(DiskTierTest, BoundaryRoutesAndKvEventsScaleWithNewDecodePages) {
     KvEventPrefixView view;
     std::optional<std::uint64_t> parent_hash;
     auto elapsed = std::chrono::steady_clock::duration::zero();
+    std::size_t total_route_visits = 0;
+    std::size_t total_ancestor_steps = 0;
+    std::size_t total_kv_visits = 0;
     for (std::int32_t i = 0; i < kPages; ++i) {
         auto publication = tree.LinkPublication(CompletedPages{.tokens = std::span{tokens}.first((i + 1) * kPageTokens),
                                                                .prefix_hashes = std::span{hashes}.first(i + 1),
@@ -2361,21 +2364,36 @@ TEST(DiskTierTest, BoundaryRoutesAndKvEventsScaleWithNewDecodePages) {
                                                                         .token_ids = {pages[i].begin(), pages[i].end()},
                                                                         .block_size = kPageTokens});
 
+        CacheCoordinatorTestAccess::BoundaryRouteRefreshStats route_stats;
+        KvEventPrefixViewTestAccess::ApplyStats kv_stats;
         const auto start = std::chrono::steady_clock::now();
-        const auto changed = coordinator.RefreshBoundaryRoutes(true);
+        const auto changed =
+            CacheCoordinatorTestAccess::RefreshBoundaryRoutesWithStats(coordinator, /*disk_enabled=*/true, route_stats);
         const auto status = coordinator.BoundaryEventStatusFor(key, 0);
         const KvEventMutation mutation{
             .block_hash = hash,
             .stored = std::move(descriptor),
             .resident = {status.device_publishable, status.host_publishable, status.disk_publishable}};
-        const auto batch = view.ApplyMutations(std::span{&mutation, 1});
+        const auto batch =
+            KvEventPrefixViewTestAccess::ApplyMutationsWithStats(view, std::span{&mutation, 1}, kv_stats);
         elapsed += std::chrono::steady_clock::now() - start;
         ASSERT_EQ(changed.size(), 1u);
         ASSERT_EQ(changed.front(), key.content_hash);
         ASSERT_TRUE(status.device_publishable);
         ASSERT_EQ(batch.Size(), 1u);
+        // Appending one decode page must visit only the new boundary and check
+        // at most its immediate parent (O(1) per page, never O(depth)).
+        ASSERT_LE(route_stats.visited_nodes, 2u);
+        ASSERT_LE(route_stats.ancestor_steps, 1u);
+        ASSERT_EQ(kv_stats.visited_nodes, 1u);
+        total_route_visits += route_stats.visited_nodes;
+        total_ancestor_steps += route_stats.ancestor_steps;
+        total_kv_visits += kv_stats.visited_nodes;
         parent_hash = hash;
     }
+    EXPECT_LE(total_route_visits, static_cast<std::size_t>(2 * kPages));
+    EXPECT_LE(total_ancestor_steps, static_cast<std::size_t>(kPages));
+    EXPECT_EQ(total_kv_visits, static_cast<std::size_t>(kPages));
     const auto elapsed_ms = std::chrono::duration<double, std::milli>(elapsed).count();
     RecordProperty("incremental_route_and_kv_event_ms", std::to_string(elapsed_ms));
 }

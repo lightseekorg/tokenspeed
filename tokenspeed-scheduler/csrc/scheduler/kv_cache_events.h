@@ -123,6 +123,8 @@ private:
 // of a prefix, and a router continues a match into a lower tier from wherever
 // the parent is. This owns only event metadata, never cache blocks or
 // eviction decisions.
+struct KvEventPrefixViewTestAccess;
+
 class KvEventPrefixView {
 public:
     // One ordering point: removals leaf-first, stores parent-first. Mutations
@@ -131,6 +133,15 @@ public:
     std::vector<KvCacheEvent> Apply(std::vector<KvCacheEvent> events);
 
 private:
+    friend struct KvEventPrefixViewTestAccess;
+
+    struct ApplyStats {
+        std::size_t visited_nodes{0};
+    };
+    template <bool TrackStats>
+    KvEventBatch applyMutationsImpl(std::span<const KvEventMutation> mutations, ApplyStats* stats);
+    KvEventBatch applyMutationsForTest(std::span<const KvEventMutation> mutations, ApplyStats& stats);
+
     struct Node {
         // Set while the boundary is resident on any medium.
         KvEventDescriptorRef descriptor;

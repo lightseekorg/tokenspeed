@@ -361,6 +361,18 @@ CacheCoordinator::BoundaryEventStatus CacheCoordinator::BoundaryEventStatusFor(c
 }
 
 std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabled) {
+    return refreshBoundaryRoutesImpl<false>(disk_enabled, nullptr);
+}
+
+std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesForTest(bool disk_enabled,
+                                                                        BoundaryRouteRefreshStats& stats) {
+    stats = {};
+    return refreshBoundaryRoutesImpl<true>(disk_enabled, &stats);
+}
+
+template <bool TrackStats>
+std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_enabled,
+                                                                     BoundaryRouteRefreshStats* stats) {
     const auto* disk = store_.DiskPool();
     if (!disk || store_.RoutingHistoryGroups().empty()) return {};
     const bool rebuild = boundary_routes_disk_enabled_ != disk_enabled;
@@ -487,6 +499,7 @@ std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabl
                                        auto missing = full_end;
                                        auto page_end = full_blocks;
                                        for (auto* current = full; page_end > first; current = current->parent) {
+                                           if constexpr (TrackStats) ++stats->ancestor_steps;
                                            const auto page_first = page_end - per_page;
                                            const auto& local = current->routes.groups[group].local_mask;
                                            for (auto block = std::max(first, page_first);
@@ -533,7 +546,10 @@ std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabl
     std::vector<Node*> roots;
     for (const auto& hash : changes.subtrees) {
         if (auto* node = find_changed(hash); node && !rebuild) {
-            while (node->parent && node->parent->routes.groups.empty()) node = node->parent;
+            while (node->parent && node->parent->routes.groups.empty()) {
+                if constexpr (TrackStats) ++stats->ancestor_steps;
+                node = node->parent;
+            }
             roots.push_back(node);
         }
     }
@@ -564,6 +580,7 @@ std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabl
                 continue;
             }
             if (!rebuild) visited_subtree.insert(node);
+            if constexpr (TrackStats) ++stats->visited_nodes;
             refresh_history(*node);
             refresh_endpoint(*node);
             changed.push_back(node->hash);
@@ -573,6 +590,7 @@ std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabl
     }
     for (auto* node : endpoints) {
         if (visited_subtree.contains(node)) continue;
+        if constexpr (TrackStats) ++stats->visited_nodes;
         refresh_endpoint(*node);
         if (refresh_route(*node) && node->parent) dirty_parents.push_back(node->parent);
         changed.push_back(node->hash);
@@ -584,6 +602,10 @@ std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabl
     while (!dirty_parents.empty()) {
         auto* node = dirty_parents.back();
         dirty_parents.pop_back();
+        if constexpr (TrackStats) {
+            ++stats->visited_nodes;
+            ++stats->ancestor_steps;
+        }
         if (!refresh_route(*node)) continue;
         changed.push_back(node->hash);
         if (node->parent) dirty_parents.push_back(node->parent);
