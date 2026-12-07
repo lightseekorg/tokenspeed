@@ -265,29 +265,38 @@ class AttnConfig:
             # DSA gathers paged history; V4.1 publishes its packed KV from
             # gathered projections and keeps full logical metadata.
             is_v41 = softmax.backend_name == "deepseek_v41"
-            if not (
-                is_v41 or (softmax.is_dsa and softmax.backend_name in (None, "dsa"))
-            ):
+            is_dsa = softmax.is_dsa and softmax.backend_name in (None, "dsa")
+            device_type = (
+                "npu"
+                if str(self.device).startswith("npu")
+                else torch.device(self.device).type
+            )
+            if not (is_v41 or is_dsa):
                 raise ValueError(
-                    "query context parallelism requires GPU DSA or V4.1 attention; "
+                    "query context parallelism requires DSA or V4.1 attention; "
                     f"got {softmax.backend_name!r}"
                 )
             if not is_v41 and self.qcp_size != self.kvp_size:
                 raise ValueError(
                     "DSA query context parallelism requires KVP equal to QCP"
                 )
-            device_type = torch.device(self.device).type
-            if device_type != "cuda" and not (is_v41 and device_type == "npu"):
-                raise ValueError("QCP requires CUDA, or Ascend NPU for V4.1")
-            # The sharded write gathers BF16 rotated latent rows, then
+            if device_type not in ("cuda", "npu"):
+                raise ValueError("QCP requires CUDA or Ascend NPU")
+            # On CUDA, the sharded write gathers BF16 rotated latent rows, then
             # latent_store writes native rows or packs group-32 MXFP8 rows.
+            # Ascend NPU DSA shards queries locally inside attention prefill and
+            # keeps its native NPU KV cache formats.
             native_bf16 = (
                 self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
             )
             packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
-            if not is_v41 and (
-                not (native_bf16 or packed_mxfp8)
-                or self.kv_cache_quant_method != "none"
+            if (
+                not is_v41
+                and device_type == "cuda"
+                and (
+                    not (native_bf16 or packed_mxfp8)
+                    or self.kv_cache_quant_method != "none"
+                )
             ):
                 raise ValueError(
                     "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
@@ -324,7 +333,11 @@ class AttnConfig:
                         "MLA DCP decode does not support non-causal block drafts"
                     )
             elif softmax.is_dsa and softmax.backend_name in (None, "dsa"):
-                device_type = torch.device(self.device).type
+                device_type = (
+                    "npu"
+                    if str(self.device).startswith("npu")
+                    else torch.device(self.device).type
+                )
                 if device_type not in ("cuda", "npu"):
                     raise ValueError("DSA DCP decode requires CUDA or Ascend NPU")
                 if device_type == "cuda" and self.draft_block_decode:

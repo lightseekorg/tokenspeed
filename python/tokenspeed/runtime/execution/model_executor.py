@@ -165,7 +165,7 @@ from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import get_context_length
 from tokenspeed.runtime.utils.nvtx import nvtx_range
-from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.server_args import ServerArgs, is_attention_local_qcp
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -625,8 +625,22 @@ class ModelExecutorConfig:
             full_vocab_top_k_solution=server_args.full_vocab_top_k_solution,
             input_logprob_chunk_tokens=server_args.input_logprob_chunk_tokens,
             decode_only_attention=server_args.disaggregation_mode == "decode",
-            query_shard_size=server_args.mapping.attn.qcp_size,
-            query_shard_rank=server_args.mapping.attn.qcp_rank,
+            # Ascend NPU DSA QCP shards queries locally inside attention prefill
+            # rather than via model-wide QueryShardPlan (V4.1 on NPU stays sharded).
+            query_shard_size=(
+                1
+                if is_attention_local_qcp(
+                    server_args.device, server_args.attention_backend
+                )
+                else server_args.mapping.attn.qcp_size
+            ),
+            query_shard_rank=(
+                0
+                if is_attention_local_qcp(
+                    server_args.device, server_args.attention_backend
+                )
+                else server_args.mapping.attn.qcp_rank
+            ),
             enable_memory_saver=server_args.enable_memory_saver,
             acl_graph_memory_policy=server_args.acl_graph_memory_policy,
             data_parallel_size=server_args.mapping.attn.dp_size,

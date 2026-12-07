@@ -172,7 +172,10 @@ class OrdinaryRecipe(CacheRecipe):
             return dsa_history_gather_workspace_bytes(
                 self.attn_config, max_model_len=self.attn_config.context_len
             )
-        if self.attn_config.qcp_size == 1:
+        if (
+            self.attn_config.qcp_size == 1
+            or str(self.attn_config.device).startswith("npu")
+        ):
             return 0
         target = self.attn_config.component(DSAConfig)
         if (

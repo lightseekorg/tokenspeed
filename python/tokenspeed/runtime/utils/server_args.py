@@ -358,12 +358,26 @@ def kernel_override_env_key(family: str, mode: str) -> str:
     return f"TOKENSPEED_KERNEL_OVERRIDE_{family.upper()}_{mode.upper()}"
 
 
+def is_attention_local_qcp(
+    device: str | None, attention_backend: str | None
+) -> bool:
+    """Return True when QCP shards queries locally inside attention prefill
+    (Ascend NPU DSA) rather than via model-wide QueryShardPlan."""
+    return (
+        device is not None
+        and str(device).startswith("npu")
+        and attention_backend != "deepseek_v41"
+    )
+
+
 def validate_context_parallel_roles(
     *,
     kvp_size: int,
     dcp_size: int,
     qcp_size: int,
     disaggregation_mode: str,
+    device: str | None = None,
+    attention_backend: str | None = None,
 ) -> None:
     """Validate KVP/DCP roles and the PD-prefill-only QCP layout.
 
@@ -378,6 +392,22 @@ def validate_context_parallel_roles(
             "--kv-parallel-size > 1 requires --disaggregation-mode null, prefill "
             f"or decode (got {disaggregation_mode!r})"
         )
+    if (
+        device is not None
+        and str(device).startswith("npu")
+        and disaggregation_mode == "prefill"
+    ):
+        if attention_backend == "dsa" and qcp_size != kvp_size:
+            raise ValueError(
+                "--query-context-parallel-size must equal --kv-parallel-size on "
+                f"Ascend NPU DSA prefill (got qcp={qcp_size}, kvp={kvp_size}): "
+                "Ascend DSA prefill binds query context parallelism to KVP page sharding"
+            )
+        if attention_backend in ("mla", "tokenspeed_mla") and qcp_size > 1:
+            raise ValueError(
+                "Ascend NPU MLA prefill runs head-parallel attention over full "
+                f"queries and requires --query-context-parallel-size 1 (got {qcp_size})"
+            )
     if qcp_size > 1:
         if disaggregation_mode != "prefill":
             raise ValueError(
@@ -443,6 +473,8 @@ def validate_qcp(
     dense_tp_size: int,
     moe_tp_ep_size: int,
     enable_mixed_batch: bool,
+    device: str | None = None,
+    attention_backend: str | None = None,
 ) -> None:
     """Reject query-context-parallel layouts the first landing does not serve.
 
@@ -454,6 +486,17 @@ def validate_qcp(
     sees them resolved. ``qcp_size == 1`` is off and passes.
     """
     if qcp_size == 1:
+        return
+    if enable_mixed_batch:
+        raise ValueError(
+            "--query-context-parallel-size > 1 does not support "
+            "--enable-mixed-batch: a MIXED round would carry sharded extend rows "
+            "and replicated decode rows in one forward"
+        )
+    if is_attention_local_qcp(device, attention_backend):
+        # Ascend DSA QCP shards queries locally inside each attention-TP prefill
+        # group rather than via model-wide QueryShardPlan, so DP > 1 and wider EP
+        # are valid. DeepSeek V4.1 on NPU still uses model-wide QueryShardPlan.
         return
     if attn_dp_size != 1:
         raise ValueError(
@@ -472,12 +515,6 @@ def validate_qcp(
             "complete rows (head-replicated weights, or the head-TP tail), so the "
             "drafter's replicated decode rows are never scattered and a narrower "
             "dense or MoE group has no rows to gather"
-        )
-    if enable_mixed_batch:
-        raise ValueError(
-            "--query-context-parallel-size > 1 does not support "
-            "--enable-mixed-batch: a MIXED round would carry sharded extend rows "
-            "and replicated decode rows in one forward"
         )
 
 
@@ -1908,6 +1945,8 @@ class ServerArgs:
             dcp_size=self.decode_context_parallel_size,
             qcp_size=self.mapping.attn.qcp_size,
             disaggregation_mode=self.disaggregation_mode,
+            device=self.device,
+            attention_backend=self.attention_backend,
         )
         validate_qcp(
             qcp_size=self.mapping.attn.qcp_size,
@@ -1916,6 +1955,8 @@ class ServerArgs:
             dense_tp_size=self.mapping.dense.tp_size,
             moe_tp_ep_size=self.mapping.moe.tp_ep_size,
             enable_mixed_batch=self.enable_mixed_batch,
+            device=self.device,
+            attention_backend=self.attention_backend,
         )
         # Mixed MoE TP x EP masks experts, so every rank must hold every token.
         if (

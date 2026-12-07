@@ -112,7 +112,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
         QSABf16ScratchPlan,
     )
-    from tokenspeed.runtime.utils.server_args import ServerArgs
+    from tokenspeed.runtime.utils.server_args import ServerArgs, is_attention_local_qcp
 
 
 @dataclasses.dataclass(frozen=True)
@@ -683,7 +683,9 @@ def create_paged_router(
         spec_num_tokens=config.speculative_num_draft_tokens or 1,
         device=config.device,
         consumed_group_ids=(FULL_ATTENTION,) if name == "qsa" else None,
-        query_sharded=config.qcp_size > 1,
+        query_sharded=(
+            config.qcp_size > 1 and not is_attention_local_qcp(config.device, name)
+        ),
     )
 
 
@@ -1240,7 +1242,11 @@ def _prepare_fixed_workspaces(
         allocated = True
     # V4.1 allocates its gathered projections and per-request packed history
     # per forward; it has no DSA history gather workspace to reserve.
-    if config.qcp_size > 1 and config.component(DeepseekV41Config) is None:
+    if (
+        config.qcp_size > 1
+        and not str(config.device).startswith("npu")
+        and config.component(DeepseekV41Config) is None
+    ):
         actual_bytes += backend.preallocate_history_gather_workspace(config.context_len)
         allocated = True
         if draft_backend is not None:

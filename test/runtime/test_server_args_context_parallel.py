@@ -452,3 +452,150 @@ def test_v41_aggregated_kvp_requires_explicit_matching_dcp(size):
 def test_dsa_query_sharding_still_requires_sharded_kv():
     with pytest.raises(ValueError, match="KVP equal to QCP"):
         _dsa_attn_config(kvp_size=1, kvp_rank=0, kvp_group=(0,))
+
+
+def test_npu_prefill_binds_qcp_and_kvp():
+    validate_context_parallel_roles(
+        kvp_size=8,
+        dcp_size=1,
+        qcp_size=8,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="dsa",
+    )
+    validate_context_parallel_roles(
+        kvp_size=1,
+        dcp_size=1,
+        qcp_size=1,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="dsa",
+    )
+    # Ascend MLA prefill runs head-parallel TP over full queries (QCP1 + KVP8).
+    validate_context_parallel_roles(
+        kvp_size=8,
+        dcp_size=1,
+        qcp_size=1,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="tokenspeed_mla",
+    )
+    validate_context_parallel_roles(
+        kvp_size=8, dcp_size=8, qcp_size=1, disaggregation_mode="decode", device="npu"
+    )
+    validate_context_parallel_roles(
+        kvp_size=8, dcp_size=8, qcp_size=1, disaggregation_mode="null", device="npu"
+    )
+    for kvp, qcp in ((8, 1), (1, 8)):
+        with pytest.raises(ValueError, match="Ascend NPU DSA prefill"):
+            validate_context_parallel_roles(
+                kvp_size=kvp,
+                dcp_size=1,
+                qcp_size=qcp,
+                disaggregation_mode="prefill",
+                device="npu",
+                attention_backend="dsa",
+            )
+    with pytest.raises(ValueError, match="Ascend NPU MLA prefill"):
+        validate_context_parallel_roles(
+            kvp_size=8,
+            dcp_size=1,
+            qcp_size=8,
+            disaggregation_mode="prefill",
+            device="npu",
+            attention_backend="tokenspeed_mla",
+        )
+
+
+def test_npu_prefill_accepts_bound_qcp8_kvp8_with_dp_and_wider_ep():
+    argv = [
+        "--model",
+        "x",
+        "--device",
+        "npu",
+        "--disaggregation-mode",
+        "prefill",
+        "--world-size",
+        "16",
+        "--attn-tp-size",
+        "8",
+        "--ep-size",
+        "16",
+        "--kv-parallel-size",
+        "8",
+        "--query-context-parallel-size",
+        "8",
+        "--attention-backend",
+        "dsa",
+        "--disable-prefill-graph",
+        "--disable-pdl",
+    ]
+    args = prepare_server_args(argv)
+    assert args.mapping.attn.kvp_size == 8
+    assert args.mapping.attn.qcp_size == 8
+    assert args.mapping.attn.dp_size == 2
+    assert args.mapping.moe.ep_size == 16
+    assert args.mapping.attn.head_tp_size == 1
+
+    with pytest.raises(ValueError, match="Ascend NPU DSA prefill"):
+        prepare_server_args(
+            [a if prev != "--query-context-parallel-size" else "1" for prev, a in zip([None] + argv[:-1], argv)]
+        )
+
+
+def test_npu_attn_config_accepts_bound_qcp_kvp_for_dsa():
+    cfg = _dsa_attn_config(
+        device="npu",
+        kvp_size=8,
+        kvp_rank=0,
+        kvp_group=tuple(range(8)),
+        qcp_size=8,
+        qcp_rank=0,
+        qcp_group=tuple(range(8)),
+    )
+    assert cfg.qcp_size == cfg.kvp_size == 8
+    with pytest.raises(ValueError, match="KVP equal to QCP"):
+        _dsa_attn_config(
+            device="npu",
+            kvp_size=1,
+            kvp_rank=0,
+            kvp_group=(0,),
+            qcp_size=8,
+            qcp_rank=0,
+            qcp_group=tuple(range(8)),
+        )
+
+
+def test_npu_v41_keeps_model_wide_qcp_validation():
+    validate_context_parallel_roles(
+        kvp_size=1,
+        dcp_size=1,
+        qcp_size=8,
+        disaggregation_mode="prefill",
+        device="npu",
+        attention_backend="deepseek_v41",
+    )
+    argv = [
+        "--model",
+        "x",
+        "--device",
+        "npu",
+        "--disaggregation-mode",
+        "prefill",
+        "--world-size",
+        "16",
+        "--attn-tp-size",
+        "8",
+        "--ep-size",
+        "16",
+        "--kv-parallel-size",
+        "1",
+        "--query-context-parallel-size",
+        "8",
+        "--attention-backend",
+        "deepseek_v41",
+        "--disable-prefill-graph",
+        "--disable-pdl",
+    ]
+    with pytest.raises(ValueError, match="attention DP 1"):
+        prepare_server_args(argv)

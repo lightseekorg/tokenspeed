@@ -315,7 +315,17 @@ class CommManager:
         *,
         query_sharded: bool,
     ) -> None:
-        if query_sharded != mapping.attn.has_qcp:
+        # utils.env imports server_args, which imports this package: resolve
+        # lazily. Ascend NPU DSA QCP is attention-local, not ctx.query_shard;
+        # DeepSeek V4.1 on NPU still uses model-wide ctx.query_shard.
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+        from tokenspeed.runtime.utils.server_args import is_attention_local_qcp
+
+        expected_query_sharded = mapping.attn.has_qcp and not is_attention_local_qcp(
+            global_server_args_dict.get("device"),
+            global_server_args_dict.get("attention_backend"),
+        )
+        if query_sharded != expected_query_sharded:
             raise ValueError(
                 f"CommManager(query_sharded={query_sharded}) disagrees with the "
                 f"attention mapping (qcp_size={mapping.attn.qcp_size}): a model "
@@ -341,9 +351,6 @@ class CommManager:
         self.input_layernorm = input_layernorm
         self.post_attn_layernorm = post_attn_layernorm
         self.query_sharded = query_sharded
-        # utils.env imports server_args, which imports this package: resolve
-        # the launch options lazily, as the fusion predicates below do.
-        from tokenspeed.runtime.utils.env import global_server_args_dict
 
         # --layer-boundary-norm: how input_reduce_norm and final_norm add the
         # residual (docs/design/numerics.md, alignment.trainer).
