@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -39,6 +40,7 @@ if current_platform().is_amd:
         launch_gluon_qsa_sparse_attention_decode_gfx950,
         launch_gluon_qsa_sparse_attention_gfx950,
         launch_gluon_qsa_sparse_attention_prefill_gfx950,
+        qsa_score_group_max_shape,
     )
 
     @register_kernel(
@@ -68,7 +70,10 @@ if current_platform().is_amd:
         # Declared for the query width it brings: ``max_seqlen_q`` then arrives
         # as given, None for prefill, which tells a prefill's rows from as many
         # one-row decode requests (the gathers' cache hint differs).
-        features=frozenset({"qsa_sparse_metadata"}),
+        # ``sigmoid_output_gate``: the kernel that stores the output (the
+        # split merge, or the attention kernel of an unsplit launch) applies
+        # ``qsa_sparse_attention``'s output gate.
+        features=frozenset({"qsa_sparse_metadata", "sigmoid_output_gate"}),
         priority=Priority.SPECIALIZED,
     )
     def gluon_qsa_sparse_attention_gfx950(
@@ -83,6 +88,7 @@ if current_platform().is_amd:
         k_scale: float | torch.Tensor | None,
         v_scale: float | torch.Tensor | None,
         sparse_metadata,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # The per-row kernel reads the slots only.
         del sparse_metadata
@@ -96,6 +102,7 @@ if current_platform().is_amd:
             metadata_capacity_rows=metadata_capacity_rows,
             k_scale=k_scale,
             v_scale=v_scale,
+            output_gate=output_gate,
         )
 
     # Prefill rows: a workgroup gathers the union of eight consecutive rows'
@@ -199,7 +206,7 @@ if current_platform().is_amd:
             "q_len": frozenset({2, 4, 8}),
             "value_head_dim": frozenset({256}),
         },
-        features=frozenset({"qsa_sparse_metadata"}),
+        features=frozenset({"qsa_sparse_metadata", "sigmoid_output_gate"}),
         priority=Priority.SPECIALIZED + 1,
     )
     def gluon_qsa_sparse_attention_decode_gfx950(
@@ -214,6 +221,7 @@ if current_platform().is_amd:
         k_scale: float | torch.Tensor | None,
         v_scale: float | torch.Tensor | None,
         sparse_metadata,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Rows come in runs of max_seqlen_q per request (uniform decode). The
         # logical blocks only find the blocks a request's rows share; the
@@ -230,6 +238,7 @@ if current_platform().is_amd:
             block_size=sparse_metadata.block_size,
             k_scale=k_scale,
             v_scale=v_scale,
+            output_gate=output_gate,
         )
 
     @register_kernel(
@@ -262,11 +271,26 @@ if current_platform().is_amd:
         *,
         page_size: int,
         queries_per_request: int | None,
+        block_topk: int | None,
         enable_pdl: bool,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # GFX950 has no programmatic dependent launch.
         del enable_pdl
-        return launch_gluon_qsa_block_scores_gfx950(
+        # Long score rows that a selection follows also get their group
+        # maxima, which that selection reads instead of most scores.
+        shape = (
+            None
+            if block_topk is None
+            else qsa_score_group_max_shape(
+                query.shape[0], page_table.shape[1] * page_size, block_topk
+            )
+        )
+        group_max = (
+            None
+            if shape is None or query.shape[0] == 0
+            else torch.empty(shape, dtype=torch.float32, device=query.device)
+        )
+        scores = launch_gluon_qsa_block_scores_gfx950(
             query,
             key_cache,
             page_table,
@@ -274,7 +298,12 @@ if current_platform().is_amd:
             complete_blocks,
             page_size=page_size,
             queries_per_request=queries_per_request,
+            group_max=group_max,
+            # A prefill's score width follows its context, and with it
+            # whether maxima are stored: startup compiles both kinds.
+            warm_variants=is_warming_up(),
         )
+        return scores, group_max
 
     @register_kernel(
         "attention",
@@ -297,11 +326,18 @@ if current_platform().is_amd:
         topk: int,
         *,
         lengths: torch.Tensor,
+        group_max: torch.Tensor | None,
         enable_pdl: bool,
     ) -> torch.Tensor:
         # GFX950 selection uses per-CTA scratch and has no PDL dependency wait.
         del enable_pdl
-        return launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
+        return launch_gluon_qsa_block_topk_select_gfx950(
+            logits,
+            topk,
+            lengths=lengths,
+            group_max=group_max,
+            warm_variants=is_warming_up(),
+        )
 
     @register_kernel(
         "attention",
@@ -349,6 +385,7 @@ if current_platform().is_amd:
             page_size=page_size,
             block_topk=block_topk,
             max_partial_bytes=max_partial_bytes,
+            warm_variants=is_warming_up(),
         )
 
     __all__ = [

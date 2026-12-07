@@ -2905,9 +2905,20 @@ prefills.
   in the same order, as a request's verify rows do with the indexer's
   increasing block ids, cost less (row pairs below); other orders are correct
   and cost the same as unrelated rows.
+- Optional BF16 `output_gate (tokens, q_heads, value_dim)` logits with
+  contiguous heads and any row and head strides (the model's gate is a
+  strided view of its packed Q/gate projection). The output is then
+  `sigmoid_mul` of the ungated output, bit for bit: the kernel that stores
+  the output rounds it to BF16 and multiplies by `1 / (1 + exp(-gate))` in
+  FP32 before the store. That is the merge kernel for a split launch and the
+  attention kernel for an unsplit one; the decode union kernel of the section
+  after next gates the same way. In a replayed decode graph the fold removes
+  the separate launch: 1.1-1.5 us of a 45-150 us layer chain (8 to 64
+  requests of 4 rows, 8 one-row drafts).
 - Grid and split count depend only on tensor shapes; the token count is never
   a compile key. The compile-time variants are the row-pair flag, the split
-  flag and the power-of-two bucket of the split count (merge kernel).
+  flag, the gate flag and the power-of-two bucket of the split count (merge
+  kernel); the gate's strides are runtime values.
 
 #### Algorithm
 
@@ -2918,8 +2929,14 @@ power-of-two head of the row and its short tail each get a list), so invalid
 columns, such as the unselected middle of a short context, cost neither
 gathers nor MFMAs. Each 16-slot tile's K and V rows are gathered as 32-bit
 words, 16 bytes a lane with consecutive lanes on one cache row, so every load
-instruction reads whole 128-byte lines; the next tile's gathers are issued
-before the current one is consumed. Launches whose requests have at most 16
+instruction reads whole 128-byte lines. Gathers run one tile ahead: an
+iteration first stores its tile (both K and V) to LDS, then issues the next
+tile's gathers into the registers that frees, then computes from LDS. With
+the store after the next gathers the two tiles are live together, the loop
+ends with a copy of the tile in flight, and that copy waits for the gathers:
+they then have 60-75% of an iteration to arrive instead of all of it
+(decode-rows kernel below: -1 to -6.5 us of a 32-90 us launch chain at 32-64
+requests, the same bits). Launches whose requests have at most 16
 rows gather non-temporally (`.cg`, bypassing the vector L1): no CU reuses a
 gathered row, and with L1 tag handling in the path gathers from distinct
 requests ran at 2.5 TB/s; without it they run 1.8 times faster. The rows of
@@ -2976,7 +2993,13 @@ split count rounds down, so a grid never spills into a mostly idle second round
 of workgroups; splitting further toward the eight workgroups per CU that stay
 resident measured slower, with or without pairs: the gathers are bound by
 memory traffic, and each extra split adds a compaction, its partials and merge
-work.
+work. The partials are the expensive part of a short-context call: 16 MB of
+them (64 rows of 16 splits) cost about 4 us to store and 4 us to read back,
+as much as the gathers of a 1400-token context. A head without a valid slot
+in a split (a padding row of a captured graph, a split past the end of a
+short row) therefore stores only its log-sum-exp of `-inf`, and the merge
+reads the partials of finite log-sum-exps only; such a split weighed zero
+before, so outputs are unchanged.
 
 ### gfx950 QSA sparse attention for prefill rows
 
@@ -3180,25 +3203,48 @@ increasing order.
    writes the owned entries' first slots and masks, in row-major order, to
    global scratch with their count. A per-request kernel builds the union once
    for both KV heads and all splits: built inside every attention workgroup
-   it cost 10-18 us of prologue each.
+   it cost 10-18 us of prologue each. Nested lists skip the searches: when
+   every row is a prefix of the next (the same ids and slots column for
+   column, ids and slots agreeing on which entries exist), a block is held
+   earlier exactly when the row above has an entry in its column, and by
+   every later row, so the flags the searches would set follow from the
+   columns. That is every request whose context is within the selection
+   budget (all blocks attended) and every padding request of a captured
+   graph. The lists are the same either way; the searches of such lists
+   were also the slowest (lanes without a block all probe the same LDS
+   words): 7.4-7.9 us a launch against 5.3 for full lists, 4.0-4.3 now.
 2. Attention (`gluon_qsa_sparse_attention_decode_gfx950`). A workgroup of
    `query_rows * 8 / 16` waves (2 for 4 rows) owns one request, one KV head and
    a split of the union's tiles: the 32 query heads of the 4 rows fill the
-   MFMA M rows, 16 per wave. It copies its share of the union lists into LDS,
-   then walks tiles of 8 union blocks (16 for FP8, the same bytes) gathered
-   one tile ahead with `.cg`, through LDS into the MFMA operands (the prefill
-   kernel's tile code), masking each head's scores to the blocks its row
-   selected. The rows' 12 tail slots form one last private tile. The two KV
-   heads of a split are neighbouring programs (their gathers read the two
-   halves of the same cache rows together).
+   MFMA M rows, 16 per wave. It issues the load of the rows' tail slots with
+   the union count's (neither depends on the other; behind the union copy
+   the tail slots cost one more memory round trip before the first gather),
+   copies its share of the union lists into LDS, then walks tiles of 8 union
+   blocks (16 for FP8, the same bytes) gathered
+   one tile ahead with `.cg`, through LDS into the MFMA operands (the per-row
+   kernel's tile code: store the tile, issue the next gathers, compute),
+   masking each head's scores to the blocks its row selected. The rows' 12
+   tail slots form one last private tile. The two KV heads of a split are
+   neighbouring programs (their gathers read the two halves of the same
+   cache rows together).
 3. Splits. Batches below 512 (request, KV head) programs split the union's
    tiles over up to 32 workgroups and merge their FP32 partials with
    `gluon_qsa_sparse_attention_merge_gfx950`, as the per-row kernel does.
+   A split whose heads have no valid slot (a padding request, a split past
+   a short union) stores only its `-inf` log-sum-exp, as in the per-row
+   kernel.
 
 Tried and kept out: tiles of 4 blocks (more loop overhead, 112 vs 104 us at
 64 requests); split targets of 256, 384, 768 and 1024 workgroups (no gain or
 slower); Q read from LDS per tile to cut VGPRs (276 to 264, still one wave per
-SIMD); `waves_per_eu=2` (spills: 1.4x slower).
+SIMD); `waves_per_eu=2` (spills: 1.4x slower); gathers two tiles ahead (the
+same bits, 2.5-5 us slower at 32-64 requests: the launch is not short of
+loads in flight); V gathers reusing the K tile's slot ids (no change).
+
+The launch is not gather-bound at 32-64 FP8 requests: with no gather inside
+the tile loop it takes 81-86% of its time (the tile's LDS round trip, FP8
+conversion, MFMAs and softmax at four waves a CU), and with the gathers but
+no compute 52-78%; the two overlap only in part.
 
 #### Measured (MI350X)
 
@@ -3259,6 +3305,20 @@ increasing order rather than by score.
     never stored) to keep the wait counts static, and a tile's scores are
     stored one iteration late with masked buffer stores, because gfx950
     counts stores and loads on one counter.
+  - With a `group_max` destination (`qsa_score_group_max_shape`: score
+    widths above 32768 columns, selecting at most 2048 a row), requests with
+    more than 32768 blocks to score also get, per row, the maximum of each
+    16 consecutive scores below the row's `complete_blocks`, which the
+    selection of such rows reads instead of the scores (below). A warp's
+    share of a tile holds whole
+    groups, so the maxima reduce within the wave; a chunk's (four tiles')
+    maxima wait in LDS and are stored after its last tile, ahead of the next
+    chunk's slot loads. They fill parts of cache lines, and such a store
+    issued between two key copies holds the later copy's wait until its line
+    is fetched: stored per tile they cost 6-18 us of a 110-140 us launch,
+    deferred 2-3 us. Shorter requests skip them on a runtime branch, so
+    short contexts in a long-context graph pay nothing (11.9 vs 11.9 us at
+    64 x 4 rows of 100 blocks).
   - Keys are gathered with 64-bit pointers (the compressed cache may exceed
     2 GiB) from 32-bit slot ids; key rows must be 16-byte aligned. Page ids,
     request ids and complete-block counts accept int32 or int64. Query and
@@ -3277,6 +3337,17 @@ increasing order rather than by score.
   4. The ids above the threshold and the first ids equal to it are written in
      increasing column order (ties keep the smaller id, like the portable
      selection).
+
+  A row of at most 4032 scores (16k tokens at four tokens a block) is its
+  own list: steps 3 and 4 run on the scores as loaded, in column order,
+  with no group histogram and no compaction, and a row of at most `topk`
+  scores skips the radix passes too (every finite score is selected). The
+  result is the same selection: steps 1 and 2 only bound the list. Selection
+  alone in a replayed graph, 32 rows: 350 scores 15.5 -> 9.1 us, 2048 scores
+  19.1 -> 11.8 us, 4000 scores 17.0 -> 12.6 us; longer rows unchanged (8192
+  scores 17.5 us, 32768 scores 23.7 us). Long rows are bound by these stages,
+  not by their reads: with group maxima, 40000 scores take 24.5 us and 131072
+  scores 25.8 us.
 
   Rows whose candidates overflow the list (many equal scores) take four
   8-bit radix passes over the whole row instead. `-inf` and NaN scores are
@@ -3328,6 +3399,48 @@ increasing order rather than by score.
   batches' rows are also bounded by the KV pool (64 requests: 29k columns),
   and one program per row fills more of the GPU (512 rows: two chunks a row
   measured 8% slower).
+- Selection from group maxima. A row's program reads the row twice at the
+  rate one CU keeps in flight, whatever the batch: 42 us a call at 512k
+  tokens (rows of 128k scores, 8 verify requests) and 87 us at 1M (6
+  requests) in a Qwen4-35B-A3B MTP decode step, against 11 us at 400
+  tokens. With the score kernel's `group_max` (the registered scores return
+  it next to the scores and the `logits` path passes it to the registered
+  selection; `qsa_score_group_max_shape` decides for a score width and
+  `topk` whether there are any), rows longer than 32768 columns
+  replace steps 1 and 2 (`_list_group_candidates`):
+  a. the histogram of step 1 over the row's group maxima (1/16 of the row)
+     gives the bucket of the `topk`-th largest maximum;
+  b. the maxima at or above the bucket's edge are compacted, with their
+     group ids, into the list;
+  c. one LDS histogram of the next eight bits of the listed maxima in that
+     bucket tightens the bound (19 bits below the sign): at least `topk`
+     groups, hence `topk` scores, are at or above it. The groups at or above
+     it (512 plus ties) move to the group histogram's storage;
+  d. each lane loads one such group's 16 scores, and those at or above the
+     bound are compacted into the list, in column order.
+  Steps 3 and 4 follow unchanged, so the ids, their order and the ties are
+  those of the selection without the maxima: any list holding every score
+  at or above the `topk`-th largest gives the same result. A list overflow
+  (more than 4032 groups or candidates, more than 1984 tightened groups) or
+  a `topk`-th maximum in the last bucket takes the recovery over the whole
+  row. Per row, 2 x 32 KB of maxima and about 32 KB of scores at 512k tokens
+  instead of 2 x 512 KB. On Qwen4-35B-A3B decode scores the tightened bound leaves
+  861-1815 candidates at 128k-1M tokens (the bucket edge alone up to 3400,
+  and groups of 32 overflow the list). Selection alone, events: 32 rows of
+  128k scores 47 -> 24 us, 24 rows of 260k 80 -> 27.5 us, 8 rows (chunked
+  before) 28 -> 25 us; scores plus selection in a replayed graph: 512k x 8
+  requests x 4 rows 105 -> 88 us, 512k x 16 x 4 185 -> 165 us, 1M x 6 x 4
+  192 -> 146 us, 512k x 4 x 4 58 -> 53 us; one-row drafts 79 -> 79 us (512k
+  x 8) and 133 -> 135 us (1M x 6); rows up to 32768 scores and short
+  contexts unchanged. With group maxima the chunk passes are not launched
+  (they remain for callers of the launcher without maxima).
+  The streamed selection passes each row chunk's maxima along too (8192
+  prefill rows: 4.73 -> 3.64 ms at 512k tokens, 8.76 -> 6.63 ms at 1M).
+  Whether maxima are used follows the score width, which for a prefill is
+  its context, and startup only runs short ones: under startup warmup
+  (`warm_variants`) each launcher also compiles, without launching, its
+  kernels with and without maxima and, for batches of up to 16 rows, the
+  chunk passes, so the first long context compiles nothing while serving.
 - `launch_gluon_qsa_block_topk_stream_gfx950` (the `qsa_block_topk_stream`
   registration) scores and selects row chunks whose FP32 scores fit
   `max_partial_bytes`, reusing one scratch buffer, so it selects exactly what

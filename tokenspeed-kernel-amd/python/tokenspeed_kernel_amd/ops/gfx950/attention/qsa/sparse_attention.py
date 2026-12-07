@@ -325,19 +325,25 @@ def _load_tile(
 
 
 @gluon.jit
+def _store_tile(k_tile, v_tile, k_word_smem, v_word_smem):
+    # A gathered tile goes to LDS as soon as it is consumed, before the next
+    # tile's gathers are issued: the gathered registers are then free for
+    # those loads, so no copy of the tile in flight (and no wait for it)
+    # sits at the end of the iteration, and the gathers stay in flight for
+    # the whole tile compute.
+    k_word_smem.store(k_tile)
+    v_word_smem.store(v_tile)
+
+
+@gluon.jit
 def _attend_tile(
     q_op,
-    k_tile,
-    v_tile,
-    s_valid,
-    kind,
+    valid,
     m_i,
     l_i,
     acc,
     qk_scale,
-    k_word_smem,
     k_smem,
-    v_word_smem,
     v_smem,
     qk_mma: gl.constexpr,
     k_layout: gl.constexpr,
@@ -347,22 +353,16 @@ def _attend_tile(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     IS_FP8: gl.constexpr,
-    PAIR: gl.constexpr,
-    ROW_HEADS: gl.constexpr,
 ):
+    # One online-softmax step over the tile ``_store_tile`` left in LDS;
+    # ``valid`` [BLOCK_M, BLOCK_N] marks the slots each query head attends.
     # The slot-major K rows reach the MFMA B-operand layout (head_dim
     # contiguous per lane) through LDS.
-    k_word_smem.store(k_tile)
     keys = k_smem.permute([1, 0]).load(k_layout)
     if IS_FP8:
         keys = keys.to(q_op.dtype)
     scores = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, qk_mma)
     scores = cdna4.mfma(q_op, keys, scores)
-    valid = s_valid[None, :]
-    if PAIR:
-        # A row pair's tile of one row's slots masks the other row's heads.
-        m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, qk_mma))
-        valid = valid & ((kind == 0) | (m // ROW_HEADS == kind - 1))[:, None]
     scores = gl.where(valid, scores * qk_scale, float("-inf"))
     m_new = gl.maximum(m_i, gl.max(scores, axis=1))
     # Heads without a valid slot so far keep m = -inf; avoid -inf - -inf.
@@ -372,13 +372,20 @@ def _attend_tile(
     l_i = l_i * alpha + gl.sum(p, axis=1)
     acc = acc * gl.convert_layout(alpha, gl.SliceLayout(1, pv_mma))[:, None]
     p_op = gl.convert_layout(p.to(q_op.dtype), p_layout)
-    # Transpose V through LDS: vector stores, then transposed reads.
-    v_word_smem.store(v_tile)
+    # V was transposed through LDS: vector stores, then transposed reads.
     v_op = v_smem.load(v_layout)
     if IS_FP8:
         v_op = v_op.to(q_op.dtype)
     acc = cdna4.mfma(p_op, v_op, acc)
     return m_new, l_i, acc
+
+
+@gluon.jit
+def _sigmoid_gated(out, gate_logits):
+    # ``out`` rounded to its stored dtype, times sigmoid(gate) in FP32: the
+    # bits of the separate ``x *= sigmoid(gate)`` pass over the stored output.
+    gate = 1 / (1 + gl.exp(-gate_logits.to(gl.float32)))
+    return out.to(gate_logits.dtype).to(gl.float32) * gate
 
 
 @gluon.constexpr_function
@@ -404,7 +411,7 @@ def _word_load_layout(dim, element_bits):
 
 @gluon.jit(
     launch_metadata=_attention_metadata,
-    do_not_specialize=["num_rows", "num_splits"],
+    do_not_specialize=["num_rows", "num_splits", "stride_g_n", "stride_g_h"],
 )
 def gluon_qsa_sparse_attention_gfx950(
     q,
@@ -414,6 +421,7 @@ def gluon_qsa_sparse_attention_gfx950(
     output,
     partial_out,
     partial_lse,
+    output_gate,
     scale_log2,
     k_scale,
     v_scale,
@@ -428,6 +436,8 @@ def gluon_qsa_sparse_attention_gfx950(
     stride_s_n,
     stride_o_n,
     stride_o_h,
+    stride_g_n,
+    stride_g_h,
     GROUP: gl.constexpr,
     NUM_KV_HEADS: gl.constexpr,
     HEAD_DIM: gl.constexpr,
@@ -439,6 +449,7 @@ def gluon_qsa_sparse_attention_gfx950(
     SPLIT: gl.constexpr,
     PAIR: gl.constexpr,
     GATHER_NT: gl.constexpr,
+    GATE: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     BLOCK_M: gl.constexpr = 16
@@ -589,8 +600,9 @@ def gluon_qsa_sparse_attention_gfx950(
     acc = gl.zeros([BLOCK_M, VALUE_DIM], gl.float32, pv_mma)
     qk_scale = scale_log2 * k_scale
 
-    # Gathers run one tile ahead. Loads complete in order, so the wait for
-    # tile i leaves tile i + 1 in flight.
+    # Gathers run one tile ahead: each iteration stores its tile to LDS,
+    # issues the next tile's gathers into the registers that frees, and
+    # computes from LDS while they are in flight.
     start, end, kind, head_base, tail_base, num_head_valid = _tile_source(
         first,
         shared_tiles,
@@ -606,7 +618,7 @@ def gluon_qsa_sparse_attention_gfx950(
         WIDTH_HEAD,
         WIDTH_TAIL,
     )
-    k_cur, v_cur, s_cur = _load_tile(
+    k_tile, v_tile, s_cur = _load_tile(
         slots_smem,
         tail_smem,
         start,
@@ -632,6 +644,7 @@ def gluon_qsa_sparse_attention_gfx950(
         GATHER_NT,
     )
     for i in range(first, last):
+        _store_tile(k_tile, v_tile, k_word_smem, v_word_smem)
         start, end, kind_nxt, head_base, tail_base, num_head_valid = _tile_source(
             i + 1,
             shared_tiles,
@@ -647,7 +660,7 @@ def gluon_qsa_sparse_attention_gfx950(
             WIDTH_HEAD,
             WIDTH_TAIL,
         )
-        k_nxt, v_nxt, s_nxt = _load_tile(
+        k_tile, v_tile, s_nxt = _load_tile(
             slots_smem,
             tail_smem,
             start,
@@ -672,19 +685,20 @@ def gluon_qsa_sparse_attention_gfx950(
             WIDTH_TAIL,
             GATHER_NT,
         )
+        valid = s_cur[None, :]
+        if PAIR:
+            # A row pair's tile of one row's slots masks the other row's
+            # heads.
+            m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, qk_mma))
+            valid = valid & ((kind == 0) | (m // ROW_HEADS == kind - 1))[:, None]
         m_i, l_i, acc = _attend_tile(
             q_op,
-            k_cur,
-            v_cur,
-            s_cur,
-            kind,
+            valid,
             m_i,
             l_i,
             acc,
             qk_scale,
-            k_word_smem,
             k_smem,
-            v_word_smem,
             v_smem,
             qk_mma,
             k_layout,
@@ -694,11 +708,7 @@ def gluon_qsa_sparse_attention_gfx950(
             BLOCK_M,
             BLOCK_N,
             IS_FP8,
-            PAIR,
-            ROW_HEADS,
         )
-        k_cur = k_nxt
-        v_cur = v_nxt
         s_cur = s_nxt
         kind = kind_nxt
 
@@ -717,10 +727,13 @@ def gluon_qsa_sparse_attention_gfx950(
         part = (
             o_row.to(gl.int64) * (GROUP * NUM_KV_HEADS) + o_heads
         ) * num_splits + split
+        # Heads without a valid slot in this split (padding rows, splits past
+        # a short row) store no partial: the merge reads only the partials
+        # whose log-sum-exp is finite.
         gl.store(
             partial_out + part[:, None] * VALUE_DIM + o_d[None, :],
             out,
-            mask=head_mask,
+            mask=(o_valid & (l_i > 0))[:, None],
         )
         # Base-2 log-sum-exp; -inf marks a split without valid slots.
         lse = gl.where(l_i > 0, m_i + gl.log2(l_i), float("-inf"))
@@ -731,23 +744,41 @@ def gluon_qsa_sparse_attention_gfx950(
             + o_heads[:, None].to(gl.int64) * stride_o_h
             + o_d[None, :]
         )
+        if GATE:
+            # An unsplit launch gates in its own store (the merge otherwise).
+            g_offsets = (
+                o_row.to(gl.int64)[:, None] * stride_g_n
+                + o_heads[:, None].to(gl.int64) * stride_g_h
+                + o_d[None, :]
+            )
+            out = _sigmoid_gated(
+                out, gl.load(output_gate + g_offsets, mask=head_mask, other=0.0)
+            )
         gl.store(output + o_offsets, out.to(output.dtype.element_ty), mask=head_mask)
 
 
-@gluon.jit(launch_metadata=_merge_metadata, do_not_specialize=["num_splits"])
+@gluon.jit(
+    launch_metadata=_merge_metadata,
+    do_not_specialize=["num_splits", "stride_g_n", "stride_g_h"],
+)
 def gluon_qsa_sparse_attention_merge_gfx950(
     partial_out,
     partial_lse,
     output,
+    output_gate,
     num_splits,
     stride_o_n,
     stride_o_h,
+    stride_g_n,
+    stride_g_h,
     NUM_HEADS: gl.constexpr,
     VALUE_DIM: gl.constexpr,
     MAX_SPLITS: gl.constexpr,
+    GATE: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     # One program merges every split of one (row, head) in a single pass.
+    # With GATE it stores the merged head times sigmoid(output_gate).
     layout: gl.constexpr = gl.BlockedLayout([1, 4], [1, 64], [num_warps, 1], [1, 0])
     row = gl.program_id(0)
     head = gl.program_id(1)
@@ -756,9 +787,11 @@ def gluon_qsa_sparse_attention_merge_gfx950(
     split_mask = splits < num_splits
     base = (row.to(gl.int64) * NUM_HEADS + head) * num_splits
     lse = gl.load(partial_lse + base + splits, mask=split_mask, other=float("-inf"))
+    # A split without valid slots (lse of -inf) weighs zero and stored no
+    # partial: its row is not read.
     parts = gl.load(
         partial_out + (base + splits)[:, None] * VALUE_DIM + dv[None, :],
-        mask=split_mask[:, None],
+        mask=(lse > float("-inf"))[:, None],
         other=0.0,
     )
     lse_max = gl.max(lse, axis=0)
@@ -768,6 +801,13 @@ def gluon_qsa_sparse_attention_merge_gfx950(
     total = gl.sum(weights, axis=0)
     acc = gl.sum(parts * weights[:, None], axis=0)
     acc = acc / gl.where(total > 0, total, 1.0)
+    if GATE:
+        acc = _sigmoid_gated(
+            acc,
+            gl.load(
+                output_gate + row.to(gl.int64) * stride_g_n + head * stride_g_h + dv
+            ),
+        )
     gl.store(
         output + row.to(gl.int64) * stride_o_n + head * stride_o_h + dv,
         acc.to(output.dtype.element_ty),
@@ -780,6 +820,49 @@ def _scalar_descale(scale: float | torch.Tensor | None, name: str) -> float:
     if isinstance(scale, torch.Tensor):
         raise TypeError(f"Gluon QSA sparse attention expects a float {name}")
     return float(scale)
+
+
+def _check_output_gate(output_gate: torch.Tensor | None, output: torch.Tensor) -> None:
+    """Reject a gate the stores cannot read as ``output``'s heads."""
+    if output_gate is None:
+        return
+    if (
+        output_gate.shape != output.shape
+        or output_gate.dtype != output.dtype
+        or output_gate.stride(-1) != 1
+    ):
+        raise ValueError(
+            "QSA output gate must match the output's [rows, heads, value_dim] "
+            "and dtype, with contiguous heads"
+        )
+
+
+def _launch_merge(
+    partial_out: torch.Tensor,
+    partial_lse: torch.Tensor,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    num_splits: int,
+) -> None:
+    """Merge the splits' partials into ``output``, gated when given a gate."""
+    rows, num_heads, value_dim = output.shape
+    gated = output_gate is not None
+    gluon_qsa_sparse_attention_merge_gfx950[(rows, num_heads)](
+        partial_out,
+        partial_lse,
+        output,
+        output_gate if gated else output,
+        num_splits,
+        output.stride(0),
+        output.stride(1),
+        output_gate.stride(0) if gated else 0,
+        output_gate.stride(1) if gated else 0,
+        NUM_HEADS=num_heads,
+        VALUE_DIM=value_dim,
+        MAX_SPLITS=triton.next_power_of_2(num_splits),
+        GATE=gated,
+        num_warps=2,
+    )
 
 
 def _num_splits(programs: int, width: int) -> int:
@@ -815,6 +898,7 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     metadata_capacity_rows: int | None,
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
+    output_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """QSA sparse attention on GFX950; see ``qsa_sparse_attention``.
 
@@ -824,6 +908,12 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     (consecutive rows that may share slots), and the rows a request may have
     pick the gathers' cache hint (``_gather_nt``). The kernels keep no
     metadata workspace sized by ``metadata_capacity_rows``.
+
+    ``output_gate`` (``[rows, q_heads, value_dim]`` logits in ``q``'s dtype,
+    contiguous heads, any row and head strides) returns the output times
+    ``sigmoid(output_gate)``, with the bits of that product taken in FP32 on
+    the ungated output: the kernel that stores the output (the merge, or the
+    attention kernel of an unsplit launch) applies it.
     """
 
     del metadata_capacity_rows
@@ -847,8 +937,10 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         if cache.data_ptr() % 16 or any(nbytes % 16 for nbytes in row_bytes):
             raise ValueError("QSA K/V cache rows and heads must be 16-byte aligned")
     output = q.new_empty((rows, num_heads, value_dim))
+    _check_output_gate(output_gate, output)
     if rows == 0:
         return output
+    gated = output_gate is not None
     # A workgroup owns the 16 query heads of one row, or of two consecutive rows
     # when the GQA group has at most 8 heads, a decode request has several rows
     # and there are enough workgroups to keep the GPU's memory system busy even
@@ -890,6 +982,7 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         output,
         partial_out,
         partial_lse,
+        output_gate if gated else output,
         scale * _LOG2E,
         _scalar_descale(k_scale, "k_scale"),
         _scalar_descale(v_scale, "v_scale"),
@@ -904,6 +997,8 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         selected_slots.stride(0),
         output.stride(0),
         output.stride(1),
+        output_gate.stride(0) if gated else 0,
+        output_gate.stride(1) if gated else 0,
         GROUP=group,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
@@ -915,19 +1010,10 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         SPLIT=use_split,
         PAIR=pair_rows,
         GATHER_NT=_gather_nt(rows, max_seqlen_q),
+        # The merge gates a split launch.
+        GATE=gated and not use_split,
         num_warps=1,
     )
     if use_split:
-        gluon_qsa_sparse_attention_merge_gfx950[(rows, num_heads)](
-            partial_out,
-            partial_lse,
-            output,
-            num_splits,
-            output.stride(0),
-            output.stride(1),
-            NUM_HEADS=num_heads,
-            VALUE_DIM=value_dim,
-            MAX_SPLITS=triton.next_power_of_2(num_splits),
-            num_warps=2,
-        )
+        _launch_merge(partial_out, partial_lse, output, output_gate, num_splits)
     return output

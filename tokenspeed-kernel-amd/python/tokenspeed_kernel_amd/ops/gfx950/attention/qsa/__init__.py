@@ -24,6 +24,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer import (
     launch_gluon_qsa_block_scores_gfx950,
     launch_gluon_qsa_block_topk_select_gfx950,
     launch_gluon_qsa_block_topk_stream_gfx950,
+    qsa_score_group_max_shape,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (
     launch_gluon_qsa_sparse_attention_gfx950,
@@ -42,4 +43,5 @@ __all__ = [
     "launch_gluon_qsa_sparse_attention_decode_gfx950",
     "launch_gluon_qsa_sparse_attention_gfx950",
     "launch_gluon_qsa_sparse_attention_prefill_gfx950",
+    "qsa_score_group_max_shape",
 ]

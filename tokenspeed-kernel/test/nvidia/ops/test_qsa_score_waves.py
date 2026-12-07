@@ -138,6 +138,7 @@ def test_score_launch_bounds_waves_and_refreshes_groups(
             complete,
             page_size=page_size,
             queries_per_request=None,
+            block_topk=None,
             enable_pdl=enabled,
         )
 

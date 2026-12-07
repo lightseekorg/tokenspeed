@@ -105,6 +105,7 @@ if current_platform().is_nvidia:
             topk: int,
             *,
             lengths: torch.Tensor,
+            group_max: torch.Tensor | None,
             enable_pdl: bool,
         ) -> torch.Tensor:
             """Select QSA blocks with the length-aware CUDA persistent kernel.
@@ -114,11 +115,14 @@ if current_platform().is_nvidia:
                     copied using ordinary stream dependencies before selection.
                 topk: Selected blocks per row: 512, 1024 or 2048.
                 lengths: Per-row valid prefix lengths. Later columns are ignored.
+                group_max: Must be None: this selection takes no group maxima.
                 enable_pdl: Enable programmatic launch dependencies.
 
             Returns:
                 Int32 column ids shaped ``[rows, topk]``, padded with ``-1``.
             """
+            if group_max is not None:
+                raise ValueError("The CUDA QSA block selection takes no group maxima")
             selected = torch.empty(
                 (logits.shape[0], topk), dtype=torch.int32, device=logits.device
             )

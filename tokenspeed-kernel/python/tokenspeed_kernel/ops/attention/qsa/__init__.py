@@ -25,12 +25,17 @@ from collections.abc import Iterable
 from itertools import pairwise
 
 import torch
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    resolve_kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import (
     MXFP8_BLOCK_SCALE,
     NVFP4_BLOCK_SCALE,
@@ -237,6 +242,7 @@ def qsa_sparse_attention(
     override: str | None,
     solution: str | None,
     sparse_metadata: QSASparseMetadata | None,
+    output_gate: torch.Tensor | None = None,
     q_scale: float | None = None,
 ) -> torch.Tensor:
     """Attend to a per-query list of physical QSA KV-cache slots.
@@ -273,6 +279,13 @@ def qsa_sparse_attention(
         sparse_metadata: Logical representation of the same slots, enabling
             grouped attention kernels. Pass ``None`` explicitly for direct-slot
             kernels. FP8 queries require logical metadata for PrimTS.
+        output_gate: Optional gate logits shaped
+            ``[tokens, query_heads, value_head_dim]`` in the output dtype with
+            a contiguous last dimension. The output is then ``sigmoid_mul`` of
+            the attention output with this gate, with the same bits. A kernel
+            with the ``sigmoid_output_gate`` feature applies it where it
+            stores the output; otherwise the separate op runs after. The gate
+            does not change which kernel is selected.
         q_scale: Positive Python scalar query descale required for E4M3 FP8 Q.
 
     Returns:
@@ -319,12 +332,20 @@ def qsa_sparse_attention(
         sparse_metadata.validate(
             q.shape[0], selected_slots.shape[1], query_width=max_seqlen_q
         )
-    if q.shape[0] == 0:
-        value_dim = q.shape[-1] if k_cache.dtype == torch.uint8 else v_cache.shape[-1]
-        return q.new_empty(
-            (0, q.shape[1], value_dim),
-            dtype=torch.bfloat16 if fp8_q else q.dtype,
+    value_dim = q.shape[-1] if k_cache.dtype == torch.uint8 else v_cache.shape[-1]
+    # FP8 queries produce BF16 outputs.
+    output_dtype = torch.bfloat16 if fp8_q else q.dtype
+    if output_gate is not None and (
+        output_gate.shape != (q.shape[0], q.shape[1], value_dim)
+        or output_gate.dtype != output_dtype
+        or output_gate.stride(-1) != 1
+    ):
+        raise ValueError(
+            "QSA output gate must be [tokens, query_heads, value_head_dim] in "
+            "the output dtype with a contiguous last dimension"
         )
+    if q.shape[0] == 0:
+        return q.new_empty((0, q.shape[1], value_dim), dtype=output_dtype)
     if k_cache.shape[0] < 2 or v_cache.shape[0] < 2:
         raise ValueError("QSA caches must include slot 1 for masked reads")
     if k_cache.dtype == torch.uint8:
@@ -372,13 +393,17 @@ def qsa_sparse_attention(
         scale=scale,
     )
     metadata_kwargs = {}
-    if "qsa_sparse_metadata" in KernelRegistry.get().get_by_name(kernel.name).features:
+    features = KernelRegistry.get().get_by_name(kernel.name).features
+    if "qsa_sparse_metadata" in features:
         metadata_kwargs["sparse_metadata"] = sparse_metadata
         # Grouped attention reads request boundaries from its logical metadata.
         query_width = max_seqlen_q
     if fp8_q:
         metadata_kwargs["q_scale"] = q_scale
-    return kernel(
+    gate_in_kernel = output_gate is not None and "sigmoid_output_gate" in features
+    if gate_in_kernel:
+        metadata_kwargs["output_gate"] = output_gate
+    output = kernel(
         q,
         k_cache,
         v_cache,
@@ -390,6 +415,12 @@ def qsa_sparse_attention(
         v_scale=v_scale,
         **metadata_kwargs,
     )
+    if output_gate is None or gate_in_kernel:
+        return output
+    # The selected kernel stores an ungated output: gate it in place.
+    gated = output.reshape(output.shape[0], -1).contiguous()
+    sigmoid_mul(gated, output_gate)
+    return gated.view(output.shape)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -595,10 +626,11 @@ def qsa_block_scores(
     *,
     page_size: int,
     queries_per_request: int | None,
+    block_topk: int | None,
     enable_pdl: bool,
     override: str | None,
     solution: str | None,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Score each query row's complete compressed QSA blocks.
 
     Args:
@@ -612,14 +644,21 @@ def qsa_block_scores(
         queries_per_request: Uniform consecutive rows per request, or None
             for ragged layouts; implementations may share key tiles within
             these runs.
+        block_topk: Blocks that ``qsa_block_topk_select`` will take per row
+            from these scores, or None when no selection follows.
         enable_pdl: Use programmatic dependent launch where supported.
         override: Optional registered kernel name.
         solution: Optional kernel solution.
 
     Returns:
-        FP32 scores shaped ``[rows, pages * page_size]``: the summed ReLU of
-        the head dot products below each row's ``complete_blocks``. Later
-        columns are unspecified; selectors must receive ``complete_blocks``.
+        ``(scores, group_max)``. ``scores`` are FP32 shaped ``[rows, pages *
+        page_size]``: the summed ReLU of the head dot products below each
+        row's ``complete_blocks``. Later columns are unspecified; selectors
+        must receive ``complete_blocks``. ``group_max`` is None, or the
+        maxima of consecutive scores that the same solution's
+        ``qsa_block_topk_select`` reads to select ``block_topk`` of these
+        scores below ``complete_blocks`` faster; a solution chooses whether
+        to compute them.
     """
 
     kernel = select_kernel(
@@ -642,6 +681,7 @@ def qsa_block_scores(
         complete_blocks,
         page_size=page_size,
         queries_per_request=queries_per_request,
+        block_topk=block_topk,
         enable_pdl=enable_pdl,
     )
 
@@ -651,6 +691,7 @@ def qsa_block_topk_select(
     topk: int,
     *,
     lengths: torch.Tensor,
+    group_max: torch.Tensor | None,
     enable_pdl: bool,
     override: str | None,
     solution: str | None,
@@ -663,6 +704,10 @@ def qsa_block_topk_select(
         topk: Blocks selected per row.
         lengths: Per-row count of scored columns in ``[0, cols]``.
             Later columns may be uninitialized.
+        group_max: The group maxima ``qsa_block_scores`` returned with
+            ``logits`` for this ``topk`` and these ``lengths``, or None to
+            select from the scores alone. The ids selected are the same. A
+            solution that takes none rejects them.
         enable_pdl: Use programmatic dependent launch where supported.
         override: Optional registered kernel name.
         solution: Optional kernel solution.
@@ -696,6 +741,7 @@ def qsa_block_topk_select(
         logits,
         topk,
         lengths=lengths,
+        group_max=group_max,
         enable_pdl=enable_pdl,
     )
 
@@ -947,7 +993,7 @@ def qwen4_exp_qsa_block_topk(
             )
 
     if path == "logits":
-        scores = qsa_block_scores(
+        scores, group_max = qsa_block_scores(
             query,
             key_cache,
             page_table,
@@ -955,6 +1001,7 @@ def qwen4_exp_qsa_block_topk(
             complete_blocks,
             page_size=page_size,
             queries_per_request=queries_per_request,
+            block_topk=block_topk,
             enable_pdl=enable_pdl,
             solution=solution,
             override=override,
@@ -963,6 +1010,7 @@ def qwen4_exp_qsa_block_topk(
             scores,
             block_topk,
             lengths=complete_blocks,
+            group_max=group_max,
             enable_pdl=enable_pdl,
             solution=solution,
             override=override,
@@ -981,6 +1029,105 @@ def qwen4_exp_qsa_block_topk(
         solution=solution,
         override=override,
     )
+
+
+# Kernels that size their launches from tensor shapes alone and read every
+# per-row bound (request, logical position, complete blocks, selected slots)
+# on device. A graph captured at a fixed row count stays valid when the rows'
+# metadata is rewritten in place; host-planned kernels (request offsets from
+# the host, per-call scratch sized from host lengths) are not listed.
+_DEVICE_BOUNDS_PREFILL_KERNELS = frozenset(
+    {
+        "gluon_qsa_sparse_attention_gfx950",
+        "gluon_qsa_block_scores_gfx950",
+        "gluon_qsa_block_topk_select_gfx950",
+        "gluon_qsa_block_topk_stream_gfx950",
+    }
+)
+
+
+def qsa_prefill_capturable(
+    q_dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+    index_dtype: torch.dtype,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    value_head_dim: int,
+) -> bool:
+    """Whether a CUDA graph can capture QSA prefill at a fixed row count.
+
+    QSA prefill is the indexer's block selection (``qwen4_exp_qsa_block_topk``
+    on either path) and ``qsa_sparse_attention`` over the selected slots. The
+    kernels selected for this geometry must size their launches from the row
+    count and the page-table width alone and read each row's request,
+    position and complete-block count on device, so a graph replayed with
+    rewritten row metadata (live rows first, then padding rows with no
+    complete block and no selectable slot) stays valid. Padding rows select
+    nothing and attend to nothing.
+
+    Args:
+        q_dtype: Attention query dtype.
+        kv_cache_dtype: Attention KV-cache dtype.
+        index_dtype: Indexer query and compressed-key dtype.
+        num_q_heads: Attention query heads per rank.
+        num_kv_heads: Attention KV heads per rank.
+        head_dim: Attention query/key head dimension.
+        value_head_dim: Attention value head dimension.
+
+    Returns:
+        ``True`` when every kernel selected for QSA prefill can be captured
+        that way.
+    """
+    probe_q = torch.empty(0, dtype=q_dtype, device="meta")
+    probe_kv = torch.empty(0, dtype=kv_cache_dtype, device="meta")
+    index_signature = format_signature(
+        query=dense_tensor_format(index_dtype),
+        key_cache=dense_tensor_format(index_dtype),
+    )
+    try:
+        selected = (
+            select_kernel(
+                "attention",
+                "qsa_sparse_attention",
+                _attention_format_signature(
+                    q=probe_q, k_cache=probe_kv, v_cache=probe_kv
+                ),
+                traits={
+                    "num_q_heads": num_q_heads,
+                    "num_kv_heads": num_kv_heads,
+                    "head_dim": head_dim,
+                    "value_head_dim": value_head_dim,
+                    "equal_head_dims": head_dim == value_head_dim,
+                    "is_decode": False,
+                    "has_sparse_metadata": True,
+                    "q_heads_per_kv": num_q_heads // num_kv_heads,
+                },
+            ),
+            select_kernel(
+                "attention",
+                "qsa_block_scores",
+                index_signature,
+                features=frozenset({"logits"}),
+            ),
+            select_kernel(
+                "attention",
+                "qsa_block_topk_select",
+                format_signature(logits=dense_tensor_format(torch.float32)),
+                features=frozenset({"logits"}),
+            ),
+            select_kernel(
+                "attention",
+                "qsa_block_topk_stream",
+                index_signature,
+                traits={"supported_layout": False},
+                features=frozenset({"stream"}),
+            ),
+        )
+    except NoKernelFoundError:
+        return False
+    return all(kernel.name in _DEVICE_BOUNDS_PREFILL_KERNELS for kernel in selected)
 
 
 # Backend registration (side-effect imports)
@@ -1003,6 +1150,7 @@ __all__ = [
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",
+    "qsa_prefill_capturable",
     "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
     "QSASparseMetadata",

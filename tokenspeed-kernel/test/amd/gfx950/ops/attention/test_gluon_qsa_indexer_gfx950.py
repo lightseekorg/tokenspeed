@@ -28,7 +28,7 @@ from qsa_sparse_helpers import capture
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
     torch_qsa_paged_block_scores,
 )
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -43,6 +43,7 @@ from tokenspeed_kernel.ops.attention.qsa import (  # noqa: E402
     qsa_block_topk_stream,
     qwen4_exp_qsa_block_topk,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer import (  # noqa: E402
     gluon_qsa_block_scores_gfx950,
     gluon_qsa_block_topk_select_compact_gfx950,
@@ -51,6 +52,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer import (  # noqa: E4
     launch_gluon_qsa_block_scores_gfx950,
     launch_gluon_qsa_block_topk_select_gfx950,
     launch_gluon_qsa_block_topk_stream_gfx950,
+    qsa_score_group_max_shape,
 )
 
 _PAGE_SIZE = 64
@@ -231,6 +233,8 @@ def test_gluon_qsa_scores_refresh_frontiers_without_writing_tails() -> None:
             requests,
             complete,
             logits,
+            # No group maxima.
+            logits,
             rows,
             num_blocks,
             _PAGE_SIZE,
@@ -240,6 +244,8 @@ def test_gluon_qsa_scores_refresh_frontiers_without_writing_tails() -> None:
             key_cache.stride(0),
             table.stride(0),
             logits.stride(0),
+            0,
+            0,
             NUM_HEADS=4,
             HEADS_PAD=4,
             HEAD_DIM=128,
@@ -249,6 +255,7 @@ def test_gluon_qsa_scores_refresh_frontiers_without_writing_tails() -> None:
             NUM_STAGES=2,
             CHUNK_TILES=4,
             NUM_XCDS=8,
+            GROUP=0,
             num_warps=4,
         )
 
@@ -311,31 +318,37 @@ def test_qsa_indexer_public_ops_match_portable_solution() -> None:
         queries_per_request=4,
         enable_pdl=False,
     )
-    gluon = qsa_block_scores(
+    gluon, group_max = qsa_block_scores(
         query,
         key_cache,
         table,
         requests,
         complete,
         **kwargs,
+        block_topk=256,
         override=None,
         solution=None,
     )
-    portable = qsa_block_scores(
+    # Rows this short are selected without group maxima.
+    assert group_max is None
+    portable, group_max = qsa_block_scores(
         query,
         key_cache,
         table,
         requests,
         complete,
         **kwargs,
+        block_topk=256,
         override=None,
         solution="triton",
     )
+    assert group_max is None
     valid = torch.arange(portable.shape[1], device="cuda")[None, :] < complete[:, None]
     torch.testing.assert_close(gluon[valid], portable[valid], rtol=1e-4, atol=1e-3)
     portable.masked_fill_(~valid, float("nan"))
     select_kwargs = dict(
         lengths=complete,
+        group_max=None,
         enable_pdl=False,
     )
     ids = qsa_block_topk_select(
@@ -500,6 +513,45 @@ def test_gluon_qsa_block_topk_select_matches_reference_in_large_batches(
     )
 
 
+# Rows that fit the selection's list (4032 scores) are selected from the
+# scores as loaded, and rows of at most topk scores keep every finite one:
+# lengths around both bounds, in batches of either warp count.
+@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("batch", [10, 1100])
+def test_gluon_qsa_block_topk_select_rows_that_fit_the_list(topk, batch) -> None:
+    generator = torch.Generator(device="cpu").manual_seed(topk + batch)
+    cols = 4608
+    rows = _selection_rows(cols, generator)
+    logits = rows.repeat(batch // rows.shape[0] + 1, 1)[:batch].cuda()
+    bounds = [0, 1, topk - 1, topk, topk + 1, 4031, 4032, 4033, cols]
+    lengths = torch.tensor(
+        [bounds[(row // rows.shape[0]) % len(bounds)] for row in range(batch)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    if batch < len(bounds) * rows.shape[0]:
+        # One row kind per bound instead.
+        lengths = torch.tensor(
+            [bounds[row % len(bounds)] for row in range(batch)],
+            dtype=torch.int32,
+            device="cuda",
+        )
+    tail = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits.masked_fill_(tail, float("inf"))
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, topk, lengths), rtol=0, atol=0
+    )
+    # A row of at most topk scores selects exactly its finite ones.
+    short = torch.nonzero(lengths <= topk).flatten()[:20].tolist()
+    host = logits.cpu()
+    for row in short:
+        finite = int(
+            (host[row, : int(lengths[row])] >= torch.finfo(torch.float32).min).sum()
+        )
+        assert int((selected[row] >= 0).sum()) == finite
+
+
 def test_gluon_qsa_block_topk_select_rows_beyond_2gib() -> None:
     # Row bases are 64-bit: the second row starts 2 GiB into the scores.
     stride = 1 << 29
@@ -661,3 +713,531 @@ def test_gluon_qsa_block_topk_select_chunks_do_not_recompile_per_batch() -> None
             (1, 40000),
         ):
             run(rows, width)
+
+
+# Long score rows: the score kernel also stores the maximum of each 16
+# consecutive scores, and the selection takes its candidates from those
+# maxima and the scores of about topk groups instead of reading every score.
+# The ids, their order and the tie rule are those of the selection without
+# the maxima.
+_GROUP = 16
+
+
+def _group_maxima(logits, lengths, topk):
+    """Maxima of each _GROUP scores below the rows' lengths, as the score
+    kernel stores them (NaN and columns past the length count as -inf);
+    groups wholly past a length hold garbage."""
+    rows, cols = logits.shape
+    shape = qsa_score_group_max_shape(rows, cols, topk)
+    padded = torch.full((rows, shape[1] * _GROUP), float("-inf"), device="cuda")
+    live = torch.arange(cols, device="cuda")[None, :] < lengths[:, None]
+    padded[:, :cols] = torch.where(live & ~logits.isnan(), logits, float("-inf"))
+    maxima = padded.view(rows, shape[1], _GROUP).amax(2)
+    stale = torch.arange(shape[1], device="cuda")[None, :] * _GROUP >= lengths[:, None]
+    return maxima.masked_fill_(stale, float("inf")).contiguous()
+
+
+def test_qsa_score_group_max_shape_follows_the_score_width_and_topk() -> None:
+    assert qsa_score_group_max_shape(8, 16384, 512) is None
+    assert qsa_score_group_max_shape(8, 32768, 512) is None
+    assert qsa_score_group_max_shape(8, 32769, 512) == (8, 2052)
+    assert qsa_score_group_max_shape(3, 262144, 512) == (3, 16384)
+    # Whole 16-byte loads per row.
+    assert qsa_score_group_max_shape(3, 40000, 64) == (3, 2500)
+    assert qsa_score_group_max_shape(3, 40001, 2048) == (3, 2504)
+    # A row of fewer than topk groups has no bound from its maxima.
+    assert qsa_score_group_max_shape(3, 262144, 4096) is None
+
+
+# Verify runs of four rows, one-row drafts, ragged two-row tiles and a
+# prefill-sized batch (the large tile), with rows ending inside a group and
+# at a group edge. Requests of up to 32768 blocks (131072 tokens) get no
+# maxima: the selection reads such rows whole.
+@pytest.mark.parametrize(
+    ("widths", "contexts", "queries_per_request"),
+    [
+        ([4, 4], [150003, 9000], 4),
+        ([4, 4], [131075, 131076], 4),
+        ([1] * 6, [140001, 4, 64, 131072, 512, 135000], 1),
+        ([2, 3, 2], [40000, 170001, 5], None),
+        ([520], [136000], None),
+    ],
+)
+def test_gluon_qsa_block_scores_store_group_maxima(
+    widths, contexts, queries_per_request
+) -> None:
+    query, key_cache, table, requests, complete = _inputs(widths, contexts)
+    rows, cols = query.shape[0], table.shape[1] * _PAGE_SIZE
+    expected = launch_gluon_qsa_block_scores_gfx950(
+        query,
+        key_cache,
+        table,
+        requests,
+        complete,
+        page_size=_PAGE_SIZE,
+        queries_per_request=queries_per_request,
+    )
+    shape = qsa_score_group_max_shape(rows, cols, 512)
+    assert shape is not None
+    group_max = torch.full(shape, float("nan"), device="cuda")
+    scores = launch_gluon_qsa_block_scores_gfx950(
+        query,
+        key_cache,
+        table,
+        requests,
+        complete,
+        page_size=_PAGE_SIZE,
+        queries_per_request=queries_per_request,
+        group_max=group_max,
+    )
+    valid = torch.arange(cols, device="cuda")[None, :] < complete[:, None]
+    # The scores do not depend on the maxima.
+    assert torch.equal(scores[valid], expected[valid])
+    padded = torch.full((rows, shape[1] * _GROUP), float("-inf"), device="cuda")
+    padded[:, :cols] = torch.where(valid, scores, float("-inf"))
+    maxima = padded.view(rows, shape[1], _GROUP).amax(2)
+    # A request's rows share its frontier (its largest complete count).
+    frontier = torch.zeros(len(widths), dtype=torch.int32, device="cuda")
+    frontier.scatter_reduce_(0, requests.long(), complete, "amax")
+    long = frontier[requests.long()] > 32768
+    assert bool(long.any())
+    written = (
+        torch.arange(shape[1], device="cuda")[None, :] * _GROUP < complete[:, None]
+    ) & long[:, None]
+    assert torch.equal(group_max[written], maxima[written])
+    # Groups wholly past a row's complete blocks are not written, nor are
+    # short requests' rows.
+    assert bool(group_max[~written].isnan().all())
+
+
+@pytest.mark.parametrize("topk", [64, 512, 1024, 2048])
+@pytest.mark.parametrize(
+    ("rows", "cols"), [(4, 262144), (10, 140000), (17, 60000), (33, 131072)]
+)
+def test_gluon_qsa_block_topk_select_with_group_maxima_matches_reference(
+    rows, cols, topk
+) -> None:
+    generator = torch.Generator(device="cpu").manual_seed(rows + cols + topk)
+    cases = _selection_rows(cols, generator)
+    logits = cases.repeat(rows // cases.shape[0] + 1, 1)[:rows].cuda()
+    # Long rows (from the maxima) and short ones (read whole) in one call;
+    # the tail holds garbage.
+    lengths = torch.tensor(
+        [cols - 1001 * row if row % 3 else 32768 - 300 * row for row in range(rows)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    tail = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits.masked_fill_(tail, float("inf"))
+    selected = launch_gluon_qsa_block_topk_select_gfx950(
+        logits, topk, lengths=lengths, group_max=_group_maxima(logits, lengths, topk)
+    )
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, topk, lengths), rtol=0, atol=0
+    )
+
+
+def _group_selection_rows(cols, generator):
+    """Score rows aimed at the steps of the selection from group maxima."""
+    base = torch.rand(cols, generator=generator)
+    rows = []
+    # Ties at the threshold within and across groups: the smaller ids win.
+    ties = base.clone()
+    ties[5::40] = 7.0
+    rows.append(ties)
+    # More tied groups than the kept-group list holds (recovery).
+    many = base.clone()
+    many[3::16] = 7.0
+    rows.append(many)
+    # The top groups are full of equal scores: 16 candidates per group
+    # overflow the list (recovery).
+    full = base.clone()
+    full.view(-1, _GROUP)[::9] = 9.0
+    rows.append(full)
+    # Group maxima that differ only below the bound's digits.
+    close = base.clone()
+    close[::16] = 5.0 + torch.arange(cols // 16) * 2.0**-21
+    rows.append(close)
+    # Exactly topk groups stand out, their maxima at the group's last column.
+    few = base.clone()
+    few[15 : 512 * 48 : 48] = 3.0 + torch.rand(512, generator=generator)
+    rows.append(few)
+    # Clustered high scores, like neighbouring blocks of one passage.
+    cluster = base.clone()
+    start = torch.randint(0, cols - 64, (300,), generator=generator)
+    for offset in range(40):
+        cluster[start + offset] = 2.0 + torch.rand(300, generator=generator)
+    rows.append(cluster)
+    # A zero majority: the bound falls in the last bucket (recovery).
+    sparse = torch.zeros(cols)
+    sparse[7::1000] = 1.0
+    rows.append(sparse)
+    # Denormals and huge scores.
+    wide = base.clone() * 1e-42
+    wide[11::333] = 3e38
+    wide[12::4444] = float("inf")
+    rows.append(wide)
+    return torch.stack(rows)
+
+
+@pytest.mark.parametrize("cols", [32784, 100000, 262144])
+@pytest.mark.parametrize("batch", [8, 1030])
+def test_gluon_qsa_block_topk_select_with_group_maxima_edge_rows(cols, batch) -> None:
+    # Batches from 1024 rows run fewer warps per row.
+    generator = torch.Generator(device="cpu").manual_seed(cols + batch)
+    cases = _group_selection_rows(cols, generator)
+    if batch > cases.shape[0]:
+        cols = min(cols, 40000)
+        cases = cases[:, :cols]
+    logits = cases.repeat(batch // cases.shape[0] + 1, 1)[:batch].cuda()
+    lengths = torch.full((batch,), cols, dtype=torch.int32, device="cuda")
+    lengths[batch // 2 :] -= torch.arange(batch - batch // 2, device="cuda").int() % 15
+    selected = launch_gluon_qsa_block_topk_select_gfx950(
+        logits, 512, lengths=lengths, group_max=_group_maxima(logits, lengths, 512)
+    )
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, 512, lengths), rtol=0, atol=0
+    )
+
+
+def test_gluon_qsa_block_topk_select_rejects_misshapen_group_maxima() -> None:
+    logits = torch.zeros((2, 40000), device="cuda")
+    lengths = torch.full((2,), 40000, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="group maxima"):
+        launch_gluon_qsa_block_topk_select_gfx950(
+            logits,
+            512,
+            lengths=lengths,
+            group_max=torch.zeros((2, 2500), dtype=torch.float32, device="cuda")[:, 1:],
+        )
+
+
+# The selection decides from the score width and topk whether it takes group
+# maxima; maxima it has no use for are an error, not dropped.
+@pytest.mark.parametrize(("cols", "topk"), [(32768, 512), (262144, 4096)])
+def test_gluon_qsa_block_topk_select_rejects_unused_group_maxima(cols, topk) -> None:
+    assert qsa_score_group_max_shape(2, cols, topk) is None
+    logits = torch.zeros((2, cols), device="cuda")
+    lengths = torch.full((2,), cols, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="takes no group maxima"):
+        launch_gluon_qsa_block_topk_select_gfx950(
+            logits,
+            topk,
+            lengths=lengths,
+            group_max=torch.zeros(
+                (2, triton.cdiv(cols, 4 * _GROUP) * 4), device="cuda"
+            ),
+        )
+
+
+def test_portable_select_rejects_group_maxima() -> None:
+    logits = torch.zeros((2, 40000), device="cuda")
+    lengths = torch.full((2,), 40000, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="takes no group maxima"):
+        qsa_block_topk_select(
+            logits,
+            512,
+            lengths=lengths,
+            group_max=_group_maxima(logits, lengths, 512),
+            enable_pdl=False,
+            override=None,
+            solution="triton",
+        )
+
+
+_CHUNK_PASSES = (
+    gluon_qsa_block_topk_select_histogram_gfx950,
+    gluon_qsa_block_topk_select_compact_gfx950,
+)
+
+
+class _SelectLaunches:
+    """Records what the selection kernels launch: per launch of the row
+    kernel whether it reads group maxima, and the chunk-pass launches."""
+
+    def __init__(self) -> None:
+        self.from_group_maxima: list[bool] = []
+        self.chunk_passes = 0
+
+    def _row_kernel(self, *args, **kwargs) -> None:
+        self.from_group_maxima.append(kwargs["SCORE_GROUP"] == _GROUP)
+
+    def _chunk_pass(self, *args, **kwargs) -> None:
+        self.chunk_passes += 1
+
+    def __enter__(self) -> "_SelectLaunches":
+        gluon_qsa_block_topk_select_gfx950.add_pre_run_hook(self._row_kernel)
+        for kernel in _CHUNK_PASSES:
+            kernel.add_pre_run_hook(self._chunk_pass)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        gluon_qsa_block_topk_select_gfx950.pre_run_hooks.remove(self._row_kernel)
+        for kernel in _CHUNK_PASSES:
+            kernel.pre_run_hooks.remove(self._chunk_pass)
+
+
+def _logits_path_topk(inputs, block_topk, queries_per_request):
+    return qwen4_exp_qsa_block_topk(
+        *inputs,
+        page_size=_PAGE_SIZE,
+        block_topk=block_topk,
+        queries_per_request=queries_per_request,
+        max_partial_bytes=1 << 28,
+        max_logits_bytes=1 << 34,
+        path="logits",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+
+
+# The logits path launches the selection that reads group maxima for every
+# shape that has them (score widths above 32768 columns, up to 2048 selected),
+# and the selection from the scores alone, with its chunk passes for small
+# batches of long rows, for the others. The ids are the reference's either way.
+@pytest.mark.parametrize(
+    ("widths", "contexts", "queries_per_request", "block_topk", "from_maxima"),
+    [
+        ([4, 4], [150003, 9000], 4, 512, True),
+        ([1] * 6, [140001, 4, 64, 131072, 512, 135000], 1, 512, True),
+        ([2, 3, 2], [40000, 170001, 5], None, 64, True),
+        ([4, 4], [262144, 524288], 4, 2048, True),
+        ([520], [136000], None, 512, True),
+        # Up to 32768 columns: rows are read whole.
+        ([4, 4], [130000, 9000], 4, 512, False),
+        ([4], [3000], 4, 512, False),
+        # Fewer than topk groups in a row: no bound from the maxima.
+        ([4, 4], [150003, 9000], 4, 4096, False),
+    ],
+)
+def test_qsa_logits_path_launches_the_group_maxima_selection(
+    widths, contexts, queries_per_request, block_topk, from_maxima
+) -> None:
+    inputs = _inputs(widths, contexts)
+    complete = inputs[-1]
+    rows, cols = inputs[0].shape[0], inputs[2].shape[1] * _PAGE_SIZE
+    assert (qsa_score_group_max_shape(rows, cols, block_topk) is not None) == (
+        from_maxima
+    )
+    with _SelectLaunches() as launches:
+        selected = _logits_path_topk(inputs, block_topk, queries_per_request)
+    assert launches.from_group_maxima == [from_maxima]
+    if from_maxima:
+        assert launches.chunk_passes == 0
+    scores = launch_gluon_qsa_block_scores_gfx950(
+        *inputs, page_size=_PAGE_SIZE, queries_per_request=queries_per_request
+    )
+    torch.testing.assert_close(
+        selected, _reference_topk(scores, block_topk, complete), rtol=0, atol=0
+    )
+
+
+# The public ops: the scores return their group maxima and the logits path
+# passes them to the selection, in eager calls and in a captured graph
+# replayed at other contexts (a decode graph is captured at the score width
+# of the longest context).
+def test_qsa_logits_path_selects_alike_with_group_maxima() -> None:
+    widths = [4, 4, 4]
+    inputs = _inputs(widths, [150000, 150000, 150000])
+    query, key_cache, table, requests, complete = inputs
+    kwargs = dict(page_size=_PAGE_SIZE, queries_per_request=4, enable_pdl=False)
+    names = dict(override=None, solution=None)
+
+    scores, group_max = qsa_block_scores(*inputs, **kwargs, block_topk=512, **names)
+    assert group_max.shape == qsa_score_group_max_shape(*scores.shape, 512)
+    # Scores that no selection follows come without maxima.
+    assert qsa_block_scores(*inputs, **kwargs, block_topk=None, **names)[1] is None
+    with _SelectLaunches() as launches:
+        selected = qsa_block_topk_select(
+            scores,
+            512,
+            lengths=complete,
+            group_max=group_max,
+            enable_pdl=False,
+            **names,
+        )
+    assert launches.from_group_maxima == [True]
+    torch.testing.assert_close(
+        selected, _reference_topk(scores, 512, complete), rtol=0, atol=0
+    )
+
+    with _SelectLaunches() as launches:
+        graph, selected = capture(lambda: _logits_path_topk(inputs, 512, 4))
+    # Captured once (the warmup run of the capture launches too).
+    assert launches.from_group_maxima and all(launches.from_group_maxima)
+    assert launches.chunk_passes == 0
+    for contexts in (
+        [150000, 150000, 150000],
+        [400, 149000, 2100],
+        [131076, 8, 140000],
+    ):
+        position = torch.arange(-3, 1, device="cuda").repeat(3)
+        live = torch.tensor(contexts, device="cuda").repeat_interleave(4) + position
+        complete.copy_(((live + 1) // 4).clamp_min(0).int())
+        graph.replay()
+        torch.cuda.synchronize()
+        reference, _ = qsa_block_scores(*inputs, **kwargs, block_topk=None, **names)
+        torch.testing.assert_close(
+            selected, _reference_topk(reference, 512, complete), rtol=0, atol=0
+        )
+
+
+# Maxima cover the counts they were computed for: a caller selecting below
+# other counts passes none and the selection reads the scores.
+def test_registered_select_reads_the_scores_without_group_maxima() -> None:
+    inputs = _inputs([4], [150000])
+    complete = inputs[-1]
+    scores, _ = qsa_block_scores(
+        *inputs,
+        page_size=_PAGE_SIZE,
+        queries_per_request=4,
+        block_topk=512,
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    shorter = (complete - 9000).contiguous()
+    with _SelectLaunches() as launches:
+        selected = qsa_block_topk_select(
+            scores,
+            512,
+            lengths=shorter,
+            group_max=None,
+            enable_pdl=False,
+            override=None,
+            solution=None,
+        )
+    assert launches.from_group_maxima == [False]
+    assert launches.chunk_passes > 0
+    torch.testing.assert_close(
+        selected, _reference_topk(scores, 512, shorter), rtol=0, atol=0
+    )
+
+
+def test_gluon_qsa_group_maxima_do_not_recompile_per_batch() -> None:
+    def run(width, requests, context):
+        query, key_cache, table, owners, complete = _inputs(
+            [width] * requests, [context] * requests
+        )
+        cols = table.shape[1] * _PAGE_SIZE
+        group_max = torch.empty(
+            qsa_score_group_max_shape(query.shape[0], cols, 512), device="cuda"
+        )
+        scores = launch_gluon_qsa_block_scores_gfx950(
+            query,
+            key_cache,
+            table,
+            owners,
+            complete,
+            page_size=_PAGE_SIZE,
+            queries_per_request=width,
+            group_max=group_max,
+        )
+        launch_gluon_qsa_block_topk_select_gfx950(
+            scores, 512, lengths=complete, group_max=group_max
+        )
+
+    run(4, 2, 160000)
+    run(1, 2, 160000)
+    with assert_no_triton_compile(
+        gluon_qsa_block_scores_gfx950, gluon_qsa_block_topk_select_gfx950
+    ):
+        for width, requests, context in (
+            (4, 5, 160000),
+            (1, 9, 160000),
+            (4, 1, 160000),
+        ):
+            run(width, requests, context)
+
+
+# The streamed selection passes each row chunk's group maxima along: long
+# rows (a prefill at a long context), a chunk boundary inside the request and
+# a short last chunk select what the one-pass selection without maxima does.
+@pytest.mark.parametrize("budget_rows", [7, 64, 1100])
+def test_gluon_qsa_block_topk_stream_selects_long_rows_alike(budget_rows) -> None:
+    inputs = _inputs([1200, 4], [150000, 139000])
+    num_blocks = inputs[2].shape[1] * _PAGE_SIZE
+    selected = launch_gluon_qsa_block_topk_stream_gfx950(
+        *inputs,
+        page_size=_PAGE_SIZE,
+        block_topk=512,
+        max_partial_bytes=budget_rows * num_blocks * 4,
+    )
+    scores = launch_gluon_qsa_block_scores_gfx950(
+        *inputs, page_size=_PAGE_SIZE, queries_per_request=None
+    )
+    expected = launch_gluon_qsa_block_topk_select_gfx950(
+        scores, 512, lengths=inputs[-1]
+    )
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+    with assert_no_triton_compile(
+        gluon_qsa_block_topk_select_histogram_gfx950,
+        gluon_qsa_block_topk_select_compact_gfx950,
+    ):
+        # No chunk passes, whatever the last chunk's rows.
+        launch_gluon_qsa_block_topk_stream_gfx950(
+            *inputs,
+            page_size=_PAGE_SIZE,
+            block_topk=512,
+            max_partial_bytes=(budget_rows + 3) * num_blocks * 4,
+        )
+
+
+# Startup runs the indexer at short contexts only (a prefill's score width
+# follows its context), while group maxima, and the chunk passes of small
+# batches without them, start at 32768 blocks: the startup warmup compiles
+# those kernels too, so the first long context compiles nothing.
+def test_qsa_indexer_warmup_covers_long_contexts() -> None:
+    def run(context):
+        # Page counts of one alignment class (16 and 640).
+        stream_inputs = _inputs([300, 4], [context, context])
+        qsa_block_topk_stream(
+            *stream_inputs,
+            page_size=_PAGE_SIZE,
+            block_topk=512,
+            queries_per_request=None,
+            max_partial_bytes=3 << 29,
+            enable_pdl=False,
+            solution=None,
+            override=None,
+        )
+        inputs = _inputs([4, 4], [context, context])
+        complete = inputs[-1]
+        scores, group_max = qsa_block_scores(
+            *inputs,
+            page_size=_PAGE_SIZE,
+            queries_per_request=4,
+            block_topk=512,
+            enable_pdl=False,
+            override=None,
+            solution=None,
+        )
+        # With their maxima long rows select from them; without, they take
+        # the chunk passes.
+        for maxima in (group_max, None):
+            qsa_block_topk_select(
+                scores,
+                512,
+                lengths=complete,
+                group_max=maxima,
+                enable_pdl=False,
+                override=None,
+                solution=None,
+            )
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(3584)
+
+    assert_warmup_covers(
+        (
+            gluon_qsa_block_scores_gfx950,
+            gluon_qsa_block_topk_select_gfx950,
+            gluon_qsa_block_topk_select_histogram_gfx950,
+            gluon_qsa_block_topk_select_compact_gfx950,
+        ),
+        warm,
+        run,
+        (163328, 3584),
+    )

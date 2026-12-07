@@ -5,6 +5,27 @@ full-cache slots, and attends to those slots. The block selector takes an
 explicit `auto`, `stream`, or `logits` path. Backend selection and overrides
 preserve the requested path.
 
+## Row metadata and graph capture
+
+`qwen4_exp_qsa_prepare_metadata` expands request lengths into per-row
+positions, requests, write slots and complete-block counts in one launch: one
+program per request and a last program that marks the rows past the requests'
+rows as padding (position -1, request 0, write slots 0, no complete block).
+With `out=` it fills caller-owned buffers, so a prefill graph can keep the
+rows of a token bucket at fixed addresses and refresh them before each replay.
+The writers skip padding rows, they select no block and attend to no slot.
+Given `accepted_seq_lens`, `num_extends` and an `accepted_write_mask`
+destination (all three or none), the same launch marks the rows a draft's
+first step writes: rows with a recent-cache slot that belong to one of the
+first `num_extends` requests or lie under their request's accepted length.
+
+`qsa_prefill_capturable` says whether the kernels selected for QSA prefill
+(block scores and selection on both paths, and the sparse attention) size
+their launches from shapes alone and read every row bound on device, so one
+graph captured at a fixed row count and page-table width replays any live
+rows. The gfx950 Gluon kernels do; host-planned kernels (request offsets from
+the host) do not.
+
 ## gfx950 selection
 
 On gfx950, `qsa_sparse_attention` selects
@@ -44,6 +65,14 @@ On gfx950 the Gluon streaming registration scores and selects row chunks that
 fit `max_partial_bytes` with the gfx950 logits kernels, so both paths select
 the same blocks there (see the gfx950 QSA indexer section of
 `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`).
+
+`qsa_block_scores` returns `(scores, group_max)`. On gfx950, scores of more
+than 32768 columns that a selection of `block_topk` follows also get each
+row's maxima of 16 consecutive scores; other solutions and shapes return
+None. `qsa_block_topk_select` takes them as `group_max`, with the same
+`lengths`, reads long rows through them and selects the same ids. The
+`logits` path of `qwen4_exp_qsa_block_topk` passes them from one op to the
+other; a caller that edits the scores in between passes None.
 
 The Blackwell CuTe implementation under `thirdparty/cute_dsl/_qsa_stream_topk/`
 computes BF16 dot products with FP32 accumulation, clamps each head at zero,
@@ -145,6 +174,13 @@ The corresponding default-auto QSA-chain timing comparison measured about
 30.6% lower cold-L2 latency and 30.8% lower warm-L2 latency (geometric mean of
 24 configurations). It includes index/top-k, slot expansion and FP8 attention,
 and excludes projections, cache writes and other model/serving work.
+
+`qsa_sparse_attention(..., output_gate=gate)` returns the attention output
+times `sigmoid(gate)`, with the bits of `sigmoid_mul` over the ungated output.
+A kernel that declares the `sigmoid_output_gate` feature takes the gate and
+applies it where it stores the output (the gfx950 per-row and decode union
+kernels, in their split merge); for any other kernel the op runs `sigmoid_mul`
+after it. The gate never changes which kernel is selected.
 
 ## FP8 direct-slot prefill
 

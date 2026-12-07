@@ -24,11 +24,12 @@ A verify step attends several consecutive query rows of each request (the
 draft tokens), whose selected KV blocks overlap heavily. A workgroup serves
 all rows of one request for one KV head: it builds the union of the rows'
 selected blocks in LDS from their logical block lists (a binary search of each
-block in the earlier rows' sorted lists), gathers every union block once, and
-masks each row's query heads to the blocks that row selected. Small batches
-split the union over workgroups and merge the partial softmax states with
-the per-row kernel's merge. See the "gfx950 QSA sparse attention for decode
-rows" section of ``ops/README.md``.
+block in the earlier rows' sorted lists, skipped when the lists nest, as they
+do while the context is within the selection budget), gathers every union
+block once, and masks each row's query heads to the blocks that row selected.
+Small batches split the union over workgroups and merge the partial softmax
+states with the per-row kernel's merge. See the "gfx950 QSA sparse attention
+for decode rows" section of ``ops/README.md``.
 """
 
 from __future__ import annotations
@@ -36,13 +37,16 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (
+    _attend_tile,
+    _check_output_gate,
     _gather_rows,
+    _launch_merge,
     _scalar_descale,
+    _sigmoid_gated,
+    _store_tile,
     _tile_layouts,
-    gluon_qsa_sparse_attention_merge_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention_prefill import (
-    _attend,
     _word_load_layout,
 )
 
@@ -202,43 +206,71 @@ def gluon_qsa_sparse_attention_decode_union_gfx950(
     # block owns its own entry (exact, without sharing).
     next_key = keys_smem.gather(gl.minimum(e + 1, ELEMS - 1), 0)
     in_order = (e_col == NUM_BLOCKS - 1) | (key < next_key) | (next_key == NO_BLOCK)
-    sorted_rows = gl.min(in_order.to(gl.int32), axis=0)
-    # Every block of row r searches each earlier row s: all (r, s) pairs run
-    # as one tensor, so independent LDS chains overlap their latencies. A
-    # hit marks the block as held earlier and adds row r to the mask of the
-    # earlier copy; the first row holding a block keeps a mask of every
-    # later row holding it (other copies are not emitted).
-    PAIRS: gl.constexpr = QUERY_ROWS * (QUERY_ROWS - 1) // 2
-    PAIRS_PAD: gl.constexpr = 1 << (PAIRS - 1).bit_length()
-    pair_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
-    t = gl.arange(0, PAIRS_PAD * NUM_BLOCKS, layout=pair_layout)
-    pair = t // NUM_BLOCKS
-    # Pair p is (r, s) with p = r (r - 1) / 2 + s, s < r.
-    t_row = gl.full([PAIRS_PAD * NUM_BLOCKS], 1, gl.int32, pair_layout)
-    for k in gl.static_range(2, QUERY_ROWS + 1):
-        t_row += (pair >= k * (k - 1) // 2).to(gl.int32)
-    t_list = pair - t_row * (t_row - 1) // 2
-    t_elem = gl.minimum(t_row, QUERY_ROWS - 1) * NUM_BLOCKS + t % NUM_BLOCKS
-    t_key = keys_smem.gather(t_elem, 0)
-    t_slot = slots_smem.gather(t_elem, 0)
-    base = t_list * NUM_BLOCKS
-    pos = gl.zeros([PAIRS_PAD * NUM_BLOCKS], gl.int32, pair_layout)
-    for b in gl.static_range(SEARCH_STEPS):
-        probe = keys_smem.gather(base + pos + ((NUM_BLOCKS >> (b + 1)) - 1), 0)
-        pos = gl.where(probe < t_key, pos + (NUM_BLOCKS >> (b + 1)), pos)
-    hit = (
-        (pair < PAIRS)
-        & (keys_smem.gather(base + pos, 0) == t_key)
-        & (slots_smem.gather(base + pos, 0) == t_slot)
-    )
+    # Per entry: EARLIER when an earlier row holds the block, and the later
+    # rows holding it in the low bits.
     EARLIER: gl.constexpr = 1 << 16
-    flags_smem.atomic_scatter_or(
-        gl.full([PAIRS_PAD * NUM_BLOCKS], EARLIER, gl.int32, pair_layout),
-        t_elem,
-        0,
-        mask=hit,
+    # Nested lists need no search. When every row is a prefix of the next
+    # (the same ids and slots, column for column), a block is held earlier
+    # exactly when the row above has an entry in its column, and by every
+    # later row: what the searches would find. Requests whose context is
+    # within the selection budget attend every block, so their rows nest;
+    # padding requests are empty. Ids and slots must agree on which entries
+    # exist, as the searches match both.
+    has_key = block >= 0
+    below = gl.minimum(e + NUM_BLOCKS, ELEMS - 1)
+    prefix_of_next = (
+        (e_row == QUERY_ROWS - 1)
+        | ~has_key
+        | ((keys_smem.gather(below, 0) == key) & (slots_smem.gather(below, 0) == slot))
     )
-    flags_smem.atomic_scatter_or(1 << t_row, base + pos, 0, mask=hit)
+    nests = prefix_of_next & (has_key == valid)
+    # One reduction counts both kinds of exceptions.
+    COUNT_BITS: gl.constexpr = ELEMS.bit_length()
+    exceptions = gl.sum(
+        (~in_order).to(gl.int32) + ((~nests).to(gl.int32) << COUNT_BITS), axis=0
+    )
+    sorted_rows = ((exceptions & ((1 << COUNT_BITS) - 1)) == 0).to(gl.int32)
+    if exceptions == 0:
+        above_key = keys_smem.gather(gl.maximum(e - NUM_BLOCKS, 0), 0)
+        held_above = (e_row > 0) & (above_key != NO_BLOCK)
+        later_rows = ((1 << QUERY_ROWS) - 1) & ~((2 << e_row) - 1)
+        flags_smem.store(gl.where(held_above, EARLIER, 0) | later_rows)
+    else:
+        # Every block of row r searches each earlier row s: all (r, s) pairs
+        # run as one tensor, so independent LDS chains overlap their
+        # latencies. A hit marks the block as held earlier and adds row r to
+        # the mask of the earlier copy; the first row holding a block keeps a
+        # mask of every later row holding it (other copies are not emitted).
+        PAIRS: gl.constexpr = QUERY_ROWS * (QUERY_ROWS - 1) // 2
+        PAIRS_PAD: gl.constexpr = 1 << (PAIRS - 1).bit_length()
+        pair_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
+        t = gl.arange(0, PAIRS_PAD * NUM_BLOCKS, layout=pair_layout)
+        pair = t // NUM_BLOCKS
+        # Pair p is (r, s) with p = r (r - 1) / 2 + s, s < r.
+        t_row = gl.full([PAIRS_PAD * NUM_BLOCKS], 1, gl.int32, pair_layout)
+        for k in gl.static_range(2, QUERY_ROWS + 1):
+            t_row += (pair >= k * (k - 1) // 2).to(gl.int32)
+        t_list = pair - t_row * (t_row - 1) // 2
+        t_elem = gl.minimum(t_row, QUERY_ROWS - 1) * NUM_BLOCKS + t % NUM_BLOCKS
+        t_key = keys_smem.gather(t_elem, 0)
+        t_slot = slots_smem.gather(t_elem, 0)
+        base = t_list * NUM_BLOCKS
+        pos = gl.zeros([PAIRS_PAD * NUM_BLOCKS], gl.int32, pair_layout)
+        for b in gl.static_range(SEARCH_STEPS):
+            probe = keys_smem.gather(base + pos + ((NUM_BLOCKS >> (b + 1)) - 1), 0)
+            pos = gl.where(probe < t_key, pos + (NUM_BLOCKS >> (b + 1)), pos)
+        hit = (
+            (pair < PAIRS)
+            & (keys_smem.gather(base + pos, 0) == t_key)
+            & (slots_smem.gather(base + pos, 0) == t_slot)
+        )
+        flags_smem.atomic_scatter_or(
+            gl.full([PAIRS_PAD * NUM_BLOCKS], EARLIER, gl.int32, pair_layout),
+            t_elem,
+            0,
+            mask=hit,
+        )
+        flags_smem.atomic_scatter_or(1 << t_row, base + pos, 0, mask=hit)
     flags = flags_smem.load(elem_layout)
     owns = (valid & (((flags & EARLIER) == 0) | (sorted_rows == 0))).to(gl.int32)
     entry_mask = (1 << e_row) | gl.where(sorted_rows > 0, flags & (EARLIER - 1), 0)
@@ -253,7 +285,7 @@ def gluon_qsa_sparse_attention_decode_union_gfx950(
 
 @gluon.jit(
     launch_metadata=_decode_metadata,
-    do_not_specialize=["num_rows", "num_splits"],
+    do_not_specialize=["num_rows", "num_splits", "stride_g_n", "stride_g_h"],
 )
 def gluon_qsa_sparse_attention_decode_gfx950(
     q,
@@ -266,6 +298,7 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     output,
     partial_out,
     partial_lse,
+    output_gate,
     scale_log2,
     k_scale,
     v_scale,
@@ -280,6 +313,8 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     stride_s_n,
     stride_o_n,
     stride_o_h,
+    stride_g_n,
+    stride_g_h,
     GROUP: gl.constexpr,
     NUM_KV_HEADS: gl.constexpr,
     HEAD_DIM: gl.constexpr,
@@ -290,6 +325,7 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     QUERY_ROWS: gl.constexpr,
     BLOCKS_PER_TILE: gl.constexpr,
     SPLIT: gl.constexpr,
+    GATE: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     BLOCK_M: gl.constexpr = 16 * num_warps
@@ -337,6 +373,28 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     group = work // (num_splits * NUM_KV_HEADS)
     row_first = group * QUERY_ROWS
 
+    # The rows' tail slots (their in-progress groups) are private: one tile.
+    # Their load is issued first, with the union count's: it depends on
+    # neither the count nor the union copy, so it does not wait behind them.
+    t_layout: gl.constexpr = gl.BlockedLayout(
+        [BLOCK_N // (64 * num_warps)] if BLOCK_N >= 64 * num_warps else [1],
+        [64],
+        [num_warps],
+        [0],
+    )
+    t = gl.arange(0, BLOCK_N, layout=t_layout)
+    t_row_local = t // TAIL
+    t_ok = (t < QUERY_ROWS * TAIL) & (row_first + t_row_local < num_rows)
+    t_slot = gl.load(
+        selected_slots
+        + row_first.to(gl.int64) * stride_s_n
+        + t_row_local * stride_s_n
+        + NUM_BLOCKS * BLOCK_SIZE
+        + t % TAIL,
+        mask=t_ok,
+        other=0,
+    )
+
     # The split's share of the tiles: union tiles, then the tail tile.
     num_union = gl.load(union_counts + group)
     union_tiles = gl.cdiv(num_union, BLOCKS_PER_TILE)
@@ -373,27 +431,9 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     last = last - first
     first = 0
 
-    # The rows' tail slots (their in-progress groups) are private: one tile.
+    # The tail tile, from the slots loaded before the union copy.
     tail_slot_smem = gl.allocate_shared_memory(gl.int32, [BLOCK_N], flat_layout)
     tail_mask_smem = gl.allocate_shared_memory(gl.int32, [BLOCK_N], flat_layout)
-    t_layout: gl.constexpr = gl.BlockedLayout(
-        [BLOCK_N // (64 * num_warps)] if BLOCK_N >= 64 * num_warps else [1],
-        [64],
-        [num_warps],
-        [0],
-    )
-    t = gl.arange(0, BLOCK_N, layout=t_layout)
-    t_row_local = t // TAIL
-    t_ok = (t < QUERY_ROWS * TAIL) & (row_first + t_row_local < num_rows)
-    t_slot = gl.load(
-        selected_slots
-        + row_first.to(gl.int64) * stride_s_n
-        + t_row_local * stride_s_n
-        + NUM_BLOCKS * BLOCK_SIZE
-        + t % TAIL,
-        mask=t_ok,
-        other=0,
-    )
     t_live = t_slot > 0
     tail_slot_smem.store(gl.where(t_live, t_slot, 1))
     tail_mask_smem.store(gl.where(t_live, 1 << t_row_local, 0))
@@ -435,7 +475,9 @@ def gluon_qsa_sparse_attention_decode_gfx950(
 
     k_n: gl.constexpr = gl.SliceLayout(1, k_word_load)
     v_n: gl.constexpr = gl.SliceLayout(1, v_word_load)
-    # Gathers run one tile ahead of the compute.
+    # Gathers run one tile ahead of the compute: each iteration stores its
+    # tile to LDS, issues the next tile's gathers into the registers that
+    # frees, and computes from LDS while they are in flight.
     k_slots, k_unused = _tile_slots(
         union_slot_smem,
         union_mask_smem,
@@ -466,13 +508,14 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     # requests share no slots, so no cache row is read twice (1.37-1.5x
     # faster than cached gathers at 90k-token contexts on MI350X).
     GATHER_NT: gl.constexpr = True
-    k_cur = _gather_rows(
+    k_tile = _gather_rows(
         k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
     )
-    v_cur = _gather_rows(
+    v_tile = _gather_rows(
         v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
     )
     for tile in range(first, last):
+        _store_tile(k_tile, v_tile, k_word_smem, v_word_smem)
         nxt = gl.where(tile + 1 < last, tile + 1, num_tiles)
         k_slots, k_unused = _tile_slots(
             union_slot_smem,
@@ -500,10 +543,10 @@ def gluon_qsa_sparse_attention_decode_gfx950(
             BLOCKS_PER_TILE,
             BLOCK_SIZE,
         )
-        k_nxt = _gather_rows(
+        k_tile = _gather_rows(
             k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
         )
-        v_nxt = _gather_rows(
+        v_tile = _gather_rows(
             v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
         )
         s_unused, tile_masks = _tile_slots(
@@ -519,19 +562,16 @@ def gluon_qsa_sparse_attention_decode_gfx950(
             BLOCKS_PER_TILE,
             BLOCK_SIZE,
         )
-        m_i, l_i, acc = _attend(
+        # A head attends the slots its row selected.
+        valid = ((tile_masks[None, :] >> row_bits[:, None]) & 1) != 0
+        m_i, l_i, acc = _attend_tile(
             q_op,
-            k_cur,
-            v_cur,
-            row_bits,
-            tile_masks,
+            valid,
             m_i,
             l_i,
             acc,
             qk_scale,
-            k_word_smem,
             k_smem,
-            v_word_smem,
             v_smem,
             qk_mma,
             k_layout,
@@ -542,8 +582,6 @@ def gluon_qsa_sparse_attention_decode_gfx950(
             BLOCK_N,
             IS_FP8,
         )
-        k_cur = k_nxt
-        v_cur = v_nxt
 
     l_i = gl.convert_layout(l_i, gl.SliceLayout(1, pv_mma))
     m_i = gl.convert_layout(m_i, gl.SliceLayout(1, pv_mma))
@@ -558,15 +596,31 @@ def gluon_qsa_sparse_attention_decode_gfx950(
         part = (
             o_row.to(gl.int64) * (GROUP * NUM_KV_HEADS) + o_head
         ) * num_splits + split
+        # Heads without a valid slot in this split (padding requests, splits
+        # past a short union) store no partial: the merge reads only the
+        # partials whose log-sum-exp is finite.
         gl.store(
             partial_out + part[:, None] * VALUE_DIM + o_d[None, :],
             out,
-            mask=o_valid[:, None],
+            mask=(o_valid & (l_i > 0))[:, None],
         )
         # Base-2 log-sum-exp; -inf marks a split without valid slots.
         lse = gl.where(l_i > 0, m_i + gl.log2(l_i), float("-inf"))
         gl.store(partial_lse + part, lse, mask=o_valid)
     else:
+        if GATE:
+            # An unsplit launch gates in its own store (the merge otherwise).
+            out = _sigmoid_gated(
+                out,
+                gl.load(
+                    output_gate
+                    + o_row.to(gl.int64)[:, None] * stride_g_n
+                    + o_head[:, None].to(gl.int64) * stride_g_h
+                    + o_d[None, :],
+                    mask=o_valid[:, None],
+                    other=0.0,
+                ),
+            )
         gl.store(
             output
             + o_row.to(gl.int64)[:, None] * stride_o_n
@@ -597,6 +651,7 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
     block_size: int,
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
+    output_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """QSA sparse attention of uniform decode rows on GFX950.
 
@@ -621,6 +676,10 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         block_size: Slots per block (the indexer's compression ratio).
         k_scale: Optional scalar FP8 key descale.
         v_scale: Optional scalar FP8 value descale.
+        output_gate: Optional gate logits ``[rows, q_heads, value_dim]`` in
+            ``q``'s dtype with contiguous heads. The output is then the
+            attention output times ``sigmoid(output_gate)``, as
+            :func:`launch_gluon_qsa_sparse_attention_gfx950` gates it.
 
     Returns:
         Attention output ``[rows, q_heads, value_dim]`` in ``q``'s dtype.
@@ -657,8 +716,10 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         if cache.data_ptr() % 16 or any(nbytes % 16 for nbytes in row_bytes):
             raise ValueError("QSA K/V cache rows and heads must be 16-byte aligned")
     output = q.new_empty((rows, num_heads, value_dim))
+    _check_output_gate(output_gate, output)
     if rows == 0:
         return output
+    gated = output_gate is not None
     num_warps = query_rows * group // 16
     num_groups = rows // query_rows
     elems = query_rows * num_blocks
@@ -706,6 +767,7 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         output,
         partial_out,
         partial_lse,
+        output_gate if gated else output,
         scale * _LOG2E,
         _scalar_descale(k_scale, "k_scale"),
         _scalar_descale(v_scale, "v_scale"),
@@ -720,6 +782,8 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         selected_slots.stride(0),
         output.stride(0),
         output.stride(1),
+        output_gate.stride(0) if gated else 0,
+        output_gate.stride(1) if gated else 0,
         GROUP=group,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
@@ -730,19 +794,10 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         QUERY_ROWS=query_rows,
         BLOCKS_PER_TILE=blocks_per_tile,
         SPLIT=use_split,
+        # The merge gates a split launch.
+        GATE=gated and not use_split,
         num_warps=num_warps,
     )
     if use_split:
-        gluon_qsa_sparse_attention_merge_gfx950[(rows, num_heads)](
-            partial_out,
-            partial_lse,
-            output,
-            num_splits,
-            output.stride(0),
-            output.stride(1),
-            NUM_HEADS=num_heads,
-            VALUE_DIM=value_dim,
-            MAX_SPLITS=triton.next_power_of_2(num_splits),
-            num_warps=2,
-        )
+        _launch_merge(partial_out, partial_lse, output, output_gate, num_splits)
     return output

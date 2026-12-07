@@ -750,6 +750,7 @@ def test_qsa_cuda_selection_orders_strided_score_copies(
             target_scores,
             topk,
             lengths=target_lengths,
+            group_max=None,
             enable_pdl=enabled,
             solution="cuda",
             override=None,

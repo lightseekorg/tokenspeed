@@ -358,3 +358,45 @@ def test_prefill_groups_replay_in_a_captured_graph():
         )
         _check(captured[:live].float(), expected, slice(None))
         assert torch.count_nonzero(captured[live:]) == 0
+
+
+# The row-group kernel does not gate: the op runs the separate sigmoid_mul
+# after it, and the result is that of the ungated call.
+def test_prefill_groups_are_gated_by_the_op():
+    from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+    from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention
+
+    pool = Pool(1024, torch.bfloat16, seed=31, max_tokens=4096)
+    rows = 520
+    generator = torch.Generator(device="cuda").manual_seed(32)
+    q = queries(rows, 33)
+    selected = _prefill_selection(pool, 0, 3000, rows, 0.8, generator)
+    metadata = _metadata(rows, pool)
+    gate = (
+        (
+            torch.randn((rows, q.shape[1], 2, DIM), generator=generator, device="cuda")
+            * 3
+        )
+        .bfloat16()
+        .unbind(dim=2)[1]
+    )
+    plain = attend(q, pool.k_cache, pool.v_cache, selected, metadata)
+    expected = sigmoid_mul(plain.reshape(rows, -1).clone(), gate).view_as(plain)
+    gated = qsa_sparse_attention(
+        q,
+        pool.k_cache,
+        pool.v_cache,
+        selected,
+        scale=DIM**-0.5,
+        max_seqlen_q=None,
+        metadata_capacity_rows=None,
+        k_scale=None,
+        v_scale=None,
+        override=None,
+        solution=None,
+        sparse_metadata=metadata,
+        output_gate=gate,
+    )
+    assert gated.shape == plain.shape
+    assert torch.equal(gated.view(torch.int16), expected.view(torch.int16))
+    assert not torch.equal(gated, plain)

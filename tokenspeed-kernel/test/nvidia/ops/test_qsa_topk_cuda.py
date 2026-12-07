@@ -58,6 +58,7 @@ def test_qsa_mtp_padding_topk_cuda_graph(enable_pdl, require):
             scores,
             topk,
             lengths=metadata[-1],
+            group_max=None,
             enable_pdl=enable_pdl,
             solution="cuda",
             override=None,
@@ -118,7 +119,13 @@ def test_qsa_topk_auto_selection_uses_registered_solution(topk, require):
         "triton_qsa_block_topk_select" if topk == 64 else "cuda_qsa_block_topk_select"
     )
     selected = qsa_block_topk_select(
-        scores, topk, lengths=lengths, enable_pdl=False, solution=None, override=None
+        scores,
+        topk,
+        lengths=lengths,
+        group_max=None,
+        enable_pdl=False,
+        solution=None,
+        override=None,
     )
     torch.testing.assert_close(
         selected.sort().values.long(),
@@ -152,6 +159,7 @@ def test_qsa_topk_solutions_preserve_prefixes_ties_and_strides(
         scores,
         topk,
         lengths=lengths,
+        group_max=None,
         enable_pdl=False,
         solution=solution,
         override=None,
@@ -187,7 +195,13 @@ def test_cuda_qsa_topk_quantized_scores_preserve_selected_score_multiset(require
     scores = torch.arange(65536, device="cuda").remainder(257).float()[None, :]
     lengths = torch.tensor([scores.shape[1]], dtype=torch.int32, device="cuda")
     selected = qsa_block_topk_select(
-        scores, 512, lengths=lengths, enable_pdl=False, solution="cuda", override=None
+        scores,
+        512,
+        lengths=lengths,
+        group_max=None,
+        enable_pdl=False,
+        solution="cuda",
+        override=None,
     )
     torch.testing.assert_close(
         scores.gather(1, selected.long()).sort().values,
@@ -205,7 +219,13 @@ def test_qsa_topk_solutions_handle_empty_inputs(solution, rows, cols, require):
     scores = torch.empty(rows, cols, device="cuda")
     lengths = torch.zeros(rows, device="cuda", dtype=torch.int32)
     selected = qsa_block_topk_select(
-        scores, 512, lengths=lengths, enable_pdl=False, solution=solution, override=None
+        scores,
+        512,
+        lengths=lengths,
+        group_max=None,
+        enable_pdl=False,
+        solution=solution,
+        override=None,
     )
     torch.testing.assert_close(
         selected, torch.full((rows, 512), -1, device="cuda", dtype=torch.int32)
@@ -221,6 +241,7 @@ def test_qsa_topk_explicit_cuda_rejects_unsupported_topk(require):
             scores,
             64,
             lengths=lengths,
+            group_max=None,
             enable_pdl=False,
             solution="cuda",
             override=None,

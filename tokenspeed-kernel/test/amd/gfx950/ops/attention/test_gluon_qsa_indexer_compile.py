@@ -29,8 +29,10 @@ from tokenspeed_kernel._triton import gluon, triton
     "block_q, heads_pad, head_dim, chunk_tiles",
     [(4, 4, 16, 4), (4, 4, 128, 4), (1, 16, 128, 4), (16, 4, 128, 16)],
 )
+# With and without the group maxima of 16 consecutive scores.
+@pytest.mark.parametrize("group", [0, 16])
 def test_gluon_qsa_scores_compile_with_integer_metadata(
-    metadata_type, block_q, heads_pad, head_dim, chunk_tiles
+    metadata_type, block_q, heads_pad, head_dim, chunk_tiles, group
 ):
     indexer = pytest.importorskip(
         "tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer"
@@ -46,6 +48,7 @@ def test_gluon_qsa_scores_compile_with_integer_metadata(
         "NUM_STAGES": 2,
         "CHUNK_TILES": chunk_tiles,
         "NUM_XCDS": 8,
+        "GROUP": group,
         "num_warps": 4,
     }
     signature = {name: "i32" for name in fn.arg_names if name not in constants}
@@ -56,6 +59,7 @@ def test_gluon_qsa_scores_compile_with_integer_metadata(
         request_indices=f"*{metadata_type}",
         complete_blocks=f"*{metadata_type}",
         logits="*fp32",
+        group_max="*fp32",
     )
     # Tensors are 16-byte aligned at runtime (the launcher checks the key
     # cache); the key copies need that alignment to vectorize.
