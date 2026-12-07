@@ -60,7 +60,9 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
 
 ``go_host`` mirrors ``go`` in mapped pinned memory, tagged with the round's
 ``begin_round`` count (``next_round``'s on the host), for polling without a
-CUDA synchronization (``go_ready``). Cost data EAGLE-4's decisions would
+CUDA synchronization (``go_ready``); ``verify_host`` mirrors a tree round's
+``verify_num`` the same way (``verify_ready``), so the host can pick the
+narrowest verify graph that holds the round's tree. Cost data EAGLE-4's decisions would
 reject in some round is refused when the tables are built instead.
 MeasurePolicy (exec mode 2) decides on the host.
 """
@@ -92,6 +94,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     IntervalCost,
     max_batch_size,
 )
+from tokenspeed.runtime.utils.triton import tl, triton
 
 __all__ = ["DevicePolicy", "write_round_slots"]
 
@@ -186,6 +189,30 @@ _CHAIN_CLIFF_RATIO = 1.5
 _CHAIN_WIDTH_INDEX = [0, *range(1, 16, 2)]
 # The kernels' limit of measured target widths per interval.
 _MAX_WIDTHS = 32
+# verify_host packs (round << _VERIFY_TAG_SHIFT) | verify_num; verify_num <= 64.
+_VERIFY_TAG_SHIFT = 8
+
+
+@triton.jit
+def _publish_verify_num_kernel(
+    state_ptr,
+    device_rounds_ptr,
+    verify_host_ptr,
+    VERIFY_NUM: tl.constexpr,
+    VERIFY_TAG_SHIFT: tl.constexpr,
+):
+    """Stores the round's ``verify_num`` tagged with its ``begin_round``
+    count into the pinned host word the host polls."""
+    verify_num = tl.load(state_ptr + VERIFY_NUM).to(tl.int64)
+    rounds = tl.load(device_rounds_ptr)
+    # Write-through: the store reaches host memory, not only the device's caches.
+    tl.store(
+        verify_host_ptr,
+        (rounds << VERIFY_TAG_SHIFT) | verify_num,
+        cache_modifier=".wt",
+    )
+
+
 _INT32_MAX = 2**31 - 1
 
 
@@ -713,6 +740,9 @@ class DevicePolicy:
             (self.tree_depth + 1,), dtype=torch.int64, pin_memory=True
         )
         self._go_host_view = self.go_host.numpy()
+        # A tree round's verify_num, tagged as go_host (select_verify).
+        self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
+        self._verify_host_view = self.verify_host.numpy()
 
         self.past_verify_num = self._state[_PAST_VERIFY_NUM : _PAST_VERIFY_NUM + 1]
         self.widths = self._slots[_WIDTH_ROW]
@@ -870,6 +900,21 @@ class DevicePolicy:
             self.tree_depth,
             self.exec_mode,
         )
+        _publish_verify_num_kernel[(1,)](
+            self._state,
+            self._device_rounds,
+            self.verify_host,
+            VERIFY_NUM=_VERIFY_NUM,
+            VERIFY_TAG_SHIFT=_VERIFY_TAG_SHIFT,
+        )
+
+    def verify_ready(self) -> int | None:
+        """The current tree round's ``verify_num``, from the pinned mirror
+        without a synchronization: None until its ``select_verify`` ran."""
+        value = int(self._verify_host_view[0])
+        if value >> _VERIFY_TAG_SHIFT != self._rounds:
+            return None
+        return value & ((1 << _VERIFY_TAG_SHIFT) - 1)
 
     def go_ready(self, depth: int) -> bool | None:
         """Whether depth ``depth`` drafts in the current round, from the
