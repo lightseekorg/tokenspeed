@@ -386,9 +386,10 @@ def model_wide_kwargs(
 
     ``shards_kv_history`` says whether this family's draft can live in a
     page-sharded history group. One that stores K/V head rows cannot (PD
-    cannot transfer them out of one), so it is configured without KVP and its
-    recipe must give it an unsharded group; the registry refuses a plan that
-    page-shards it.
+    cannot transfer them out of one), nor can an MLA block draft whose every
+    layer slides (MLA DCP decode reads no window), so it is configured without
+    KVP and its recipe must give it an unsharded group; the registry refuses a
+    plan that page-shards it.
     """
     max_bs = server_args.max_num_seqs // (
         server_args.data_parallel_size or server_args.mapping.attn.dp_size

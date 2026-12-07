@@ -227,14 +227,22 @@ void SchedulerConfig::Validate() const {
         if (enable_l3_storage) {
             throw std::invalid_argument("Scheduler: peer prefix sharing excludes L3 storage");
         }
-        if (peer_config->landing_tier == PeerLandingTier::kHost) {
+        if (role != Role::kD) {
+            if (peer_config->landing_tier != PeerLandingTier::kHost) {
+                throw std::invalid_argument(
+                    "Scheduler: peer prefix readers require Host landing before Device admission");
+            }
             if (!HasHostCache()) {
                 throw std::invalid_argument("Scheduler: peer Host landings need a Host L2 cache");
             }
-            if (peer_config->max_host_landing_blocks > HostBlockCapacity()) {
+            if (peer_config->host_block_bytes.size() != cache_groups.size() || peer_config->host_rank_count <= 0) {
                 throw std::invalid_argument(
-                    "Scheduler: peer Host landing credits must not exceed the usable Host parents times the densest "
-                    "Host packing");
+                    "Scheduler: peer landing requires Host block bytes for every group and a positive rank count");
+            }
+            for (std::size_t i = 0; i < cache_groups.size(); ++i) {
+                const auto shards = cache_groups[i].shard_count;
+                if (peer_config->host_block_bytes[i] <= 0 || shards <= 0 || peer_config->host_rank_count % shards != 0)
+                    throw std::invalid_argument("Scheduler: invalid peer Host block size or shard geometry");
             }
         }
     }

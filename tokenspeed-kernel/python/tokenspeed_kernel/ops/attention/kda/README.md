@@ -70,7 +70,7 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
 | `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
 | `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
-| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 and batches up to 16 |
+| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 when the batch has at most 16 requests or the launch uses whole-head value tiles |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded
 batch geometry before the caller prepares projections. Split verification uses
@@ -107,11 +107,15 @@ launch (shared by both vendors) that reads the shared count H:
 - `0 <= H <= C - T` (`eff = H`): copies the source dense base when `live != source`, else no-op.
 - `C - T < H <= C` (`eff = 0`): folds records `[0, H)` onto the source dense base into `live`.
 - `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
-Padding rows keep their pages; heads are split across programs only when SM
-occupancy would otherwise be low.
+Padding rows keep their pages. Heads are split across programs when SM
+occupancy would otherwise be low, with more head parallelism on NVIDIA for
+sparse folding rows. AMD keeps its existing launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
-prefix sums, value tiles and clustered producer sharing. Bounded windows with
+prefix sums, value tiles and clustered producer sharing. Tiles that split a
+head project the gate on CUDA cores from `f_b` rows staged in shared memory; a
+whole-head (128-row) tile projects it on BF16 tensor cores from `f_b` fragments
+held in registers, which keeps its footprint at two CTAs per SM. Bounded windows with
 `window * abs(lower_bound) <= 48` form pairwise products through factored rows;
 other windows sum intermediate gates directly so a large early gate cannot
 erase later decay. Runtime counts and arena strides remain runtime values in

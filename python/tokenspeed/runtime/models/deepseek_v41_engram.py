@@ -1402,9 +1402,18 @@ class DeepseekV41Engram(nn.Module):
         # The embedding reduces [tokens, n_hash_cols * head_dim] across attention
         # TP; widen the one-shot lane to that width so decode batches take the
         # workspace kernel. Collective: every rank builds the same layers.
+        # gfx950 has no lane: prepare_v41_all_reduce_buffers sizes the group's
+        # Iris all-reduce for this width instead.
+        self.reduce_width = (
+            engram_reduce_lane_width(layout) if self.embed.needs_tp_reduce else 0
+        )
         self.reduce_lane_armed = False
-        if self.embed.needs_tp_reduce and torch.distributed.is_initialized():
-            width = engram_reduce_lane_width(layout)
+        if (
+            self.reduce_width
+            and torch.distributed.is_initialized()
+            and not current_platform().is_cdna4
+        ):
+            width = self.reduce_width
             self.reduce_lane_armed = prepare_all_reduce_lane(
                 mapping.attn.tp_group, width
             )

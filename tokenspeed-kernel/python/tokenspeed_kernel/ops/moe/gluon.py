@@ -1854,6 +1854,12 @@ if platform.is_amd:
             "weight_dtype": frozenset({"mxfp4"}),
             "activation": frozenset({"silu"}),
             "routing_mode": frozenset({"precomputed_topk"}),
+            # Selected only by callers that defer the finalize (Muse Spark,
+            # which normalizes each route through its route map): callers
+            # that finalize take gluon_mxfp4_a4w4_moe_apply_gfx950 where both
+            # serve (EP1 at 512 intermediate values a rank, GLM-5.3 at TP4),
+            # which beats this kernel there.
+            "supports_finalize": frozenset({False}),
             "supports_deferred_finalize": frozenset({True}),
             "deferred_output_is_token_order": frozenset({True}),
             "supports_deferred_out": frozenset({True}),
@@ -3244,9 +3250,13 @@ if platform.is_amd:
     ) -> A4W4PreparedRouting | None:
         """Buffers a fused router fills in place of the A4W4 prep launch.
 
-        None when the route set is too large to group in one program.
+        None when the fused router (the only launch that fills them) does not
+        serve this many tokens, or the route set is too large to group in one
+        program.
         """
         del plan
+        if num_tokens > _GFX950_SIGMOID_ROUTER_MAX_TOKENS:
+            return None
         num_experts, hidden, inter = n16_mxfp4_shape(
             w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
         )

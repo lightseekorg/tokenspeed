@@ -7,10 +7,16 @@ multimodal), quantization, and the KV cache write. Models describe which steps a
 `PagedAttention` layer. They never apply its per-head norm, rotate, quantize, or
 write its new K/V rows themselves. An MLA model still normalizes its latent
 and projects its absorbed query before the prologue; a GLM DSA decode round
-may fold that absorption into the Triton solution's launch
-(`mla_absorb_rope_set_kv_buffer`, see [Solutions](#solutions)). DeepSeek V4.1
+or prefill chunk may fold that absorption into the Triton solution's write
+(`attention.mla_absorb_prologue`; see the [prologue solutions](#solutions)
+section on this page). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
+
+For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
+can write the query prefix directly from FP32 accumulation to FP8. The same
+MLA prologue entry completes its activation-dtype tail and writes latent KV
+directly in one row-parallel launch, without an intermediate key tensor.
 
 ## One entry per attention shape
 
@@ -107,7 +113,8 @@ The entries validate each request once, from metadata only, and raise
 `ValueError` when it breaks one of these rules:
 
 * the inputs are fp16 or bf16 and share one dtype and one row count (q, k, and
-  v; or query, `q_pe`, and the latent), and a native cache holds rows of that
+  v; or query, `q_pe`, and the latent), except a prepared FP8 NoPE query keeps
+  `q_pe` and the latent in the activation dtype. A native cache holds rows of that
   dtype, or bf16 rows for fp16 inputs (the fused solutions round them once from
   fp32; the composite casts its fp16 result, as the pool did);
 * GQA query heads are dense and `head_dim` wide in 2-D or 3-D rows, keys and
@@ -158,7 +165,8 @@ The entries validate each request once, from metadata only, and raise
 
 A solution's own limits raise from the solution once it is selected. The one
 in-tree case is the composite MLA store's `kv_lora_rank` rule in the
-solutions table below. Every kernel a solution launches forms its row and
+[solution coverage tables](#solutions) on this page. Every kernel a solution
+launches forms its row and
 head offsets in 64 bits. The general `fp8_quantize` the composite quantizes
 expanded values with keeps the baseline's 32-bit row offsets (2^31 elements
 per activation).
@@ -283,7 +291,7 @@ composite and the production Triton kernel, masked rows included
 (`test_the_storeless_prologue_and_latent_store_write_the_fused_bytes` in
 `tokenspeed-kernel/test/ops/attention/test_attention_prologue.py`).
 The gather sits inside the prologue wrapper, so it adds no writer to the
-list above. The model gathers a sparse indexer's keys the same way before
+preceding list. The model gathers a sparse indexer's keys the same way before
 their quantization and masked write. A rank whose shard is empty skips the
 rotation but still joins the gather and stores its owned rows.
 Page ownership stays a property of the cache placement, independent of
@@ -419,6 +427,9 @@ and values in the returned query's dtype.
 `("attention", "gqa_prologue")`: per-head QK RMSNorm, RoPE (NEOX or GPT-J,
 full or partial, or multimodal M-RoPE sections), then the K/V store into a
 native, FP8, MXFP8, or FP4 cache; every step but the write is optional.
+The following table compares the GQA prologue solutions by kernel and coverage:
+
+**Table 1. GQA prologue solutions**
 
 | Solution | Kernel | Covers |
 | --- | --- | --- |
@@ -434,27 +445,40 @@ on a native cache, since both round once.
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a
 native, FP8, or per-token-head FP8 cache; expanded (non-absorbed) prefill also
-returns per-head keys and values.
+returns per-head keys and values. The following table compares the MLA prologue
+solutions by kernel and coverage:
+
+**Table 2. MLA prologue solutions**
 
 | Solution | Kernel | Covers |
 | --- | --- | --- |
 | `triton` | one launch that also assembles the query | absorbed, dense cache, full write; on NVIDIA up to 32768 token-heads (past that the composite is faster), on AMD any size (faster at every size measured) |
 | `composite` | `embedding.rope` or `embedding.rope_mla`, then the latent store | everything on AMD and NVIDIA; Ascend BF16 native absorbed and expanded writes; its latent store needs `kv_lora_rank` a multiple of 256 below 512 written rows and a power of two above (every in-tree MLA model uses 512); the only solution of the store-less form (`cache=None`, trait `store=False`), whose returned latent `latent_store(latent, kv_lora_rank=, cache=)` writes into a native cache |
 
-A GLM DSA decode round (`GlmDsaSparseAttentionMixin._absorbing_decode_prologue`)
-runs the `triton` MLA solution's write with the query absorption in the same
-launch, `mla_absorb_rope_set_kv_buffer`: absorption tiles first, then the
-solution's per-token programs, compiled with its options, so the RoPE part
-and the latent rows are its bytes. The absorbed part sums each output as one
-MFMA chain over K, which a GEMM library need not do, so a row may differ from
-the standalone `bmm`'s by one BF16 step before the FP8 store; bitwise
-numerics (an `absorption_kernel_plan`) keep the two launches. It serves the
-rows `mla_absorb_prologue_folds` admits (BF16 decode rounds of up to 1024
-rows on gfx950, MTP verify rounds included) wherever the `triton` solution
-is selected, and otherwise hands the rows to the ordinary absorption and
-prologue.
+A GLM DSA decode round or prefill chunk
+(`GlmDsaSparseAttentionMixin._absorbing_prologue`) runs the `triton` MLA
+solution's write with the query absorption written straight into the
+attention query, through its own operator, `("attention",
+"mla_absorb_prologue")` (`mla_absorb_prologue` in the MLA family). Like the
+preceding prologue operators, it is one registered operator whose solutions
+the registry selects by the row count and the absorption's shape
+(`tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/mla/README.md`
+lists them).
 
-## Adding a fused kernel
+Every solution writes the RoPE part and the latent rows as the `triton`
+solution's bytes, so the prologue's write contract holds, and none writes a
+BF16 absorbed query and reads it back. The absorbed part sums each output in
+K order, which a GEMM library need not do, so a row may differ from the
+standalone `bmm`'s by one BF16 step before the FP8 store;
+bitwise numerics (an `absorption_kernel_plan`) keep the two launches. The
+model takes the operator wherever the `triton` MLA prologue solution is
+selected and `mla_absorb_prologue_folds` finds a kernel for the rows, and
+otherwise hands the rows to the ordinary absorption and prologue. A prefill
+chunk that writes fewer latent rows than it runs (`cache_num_tokens`) keeps
+the ordinary path.
+
+<a id="adding-a-fused-kernel"></a>
+## Add a fused kernel
 
 Register it under `("attention", "gqa_prologue")` or
 `("attention", "mla_prologue")` with traits that cover exactly the cases where
@@ -495,8 +519,8 @@ the 16-head fused path applies this factor after projection, while 32-head
 paths fold it into FP32 weights. These rounding boundaries do not establish
 cross-provider bitwise equality.
 
-Native prologues follow the normalization, rotation and cache-write contracts
-above. Owner-sharded transport may commit prepared KV rows on the prologue's
+Native prologues follow the preceding normalization, rotation, and cache-write
+contracts. Owner-sharded transport may commit prepared KV rows on the prologue's
 behalf; router-provided slots, ownership masks and cache sanitization remain
 authoritative. Distributed execution preserves each request's causal visibility.
 

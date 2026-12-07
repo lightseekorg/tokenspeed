@@ -28,9 +28,20 @@
 //! rank), and the peer plans and sends it. Nothing in the peer calls into
 //! Python.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    thread,
+    time::Duration,
+};
 
-use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyBytes};
+use parking_lot::Mutex;
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+    types::PyBytes,
+};
 use ts_control::output::Role;
 use ts_pd::{
     epd::receiver::{PoolRegion, ReceiverConfig},
@@ -39,7 +50,8 @@ use ts_pd::{
         manifest::{BlockTable, BlockTables},
     },
     BatchRows, DecodeConfig, DecodeOutbox, DecodePeer, EmbeddingReceiver, Layerwise, PeerConfig,
-    PrefillConfig, PrefillLayout, PrefillOutbox, PrefillPeer, TransferPeer,
+    PendingRemotePrefill, PrefillConfig, PrefillLayout, PrefillOutbox, PrefillPeer,
+    RemotePrefillHandoverError, TransferPeer,
 };
 use ts_scheduler::{ExecutionPlan, TransferBatchView};
 
@@ -132,11 +144,122 @@ impl Streams {
     }
 }
 
+trait RemotePrefillHandover: Send {
+    fn hand_over(self: Box<Self>) -> Result<(), RemotePrefillHandoverError>;
+    fn fail(self: Box<Self>, reason: &str);
+}
+
+impl RemotePrefillHandover for PendingRemotePrefill {
+    fn hand_over(self: Box<Self>) -> Result<(), RemotePrefillHandoverError> {
+        (*self).hand_over()
+    }
+
+    fn fail(self: Box<Self>, reason: &str) {
+        (*self).fail(reason)
+    }
+}
+
+enum HandoffJob {
+    RemotePrefill {
+        pending: Box<dyn RemotePrefillHandover>,
+        fences: Vec<Py<PyAny>>,
+        device: Option<(String, usize)>,
+    },
+    Flush(mpsc::Sender<()>),
+}
+
+fn parse_fence_device(
+    device_type: Option<String>,
+    device_index: Option<usize>,
+) -> PyResult<Option<(String, usize)>> {
+    match (device_type, device_index) {
+        (Some(kind), Some(index)) => Ok(Some((kind, index))),
+        (None, None) => Ok(None),
+        _ => Err(PyValueError::new_err(
+            "device_type and device_index must be supplied together",
+        )),
+    }
+}
+
+struct HandoffWorker {
+    tx: mpsc::Sender<HandoffJob>,
+}
+
+impl HandoffWorker {
+    fn start() -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel::<HandoffJob>();
+        thread::Builder::new()
+            .name("ts-pd-handoff".to_owned())
+            .spawn(move || run_handoff_worker(rx))
+            .map_err(|error| format!("failed to spawn PD handoff worker thread: {error}"))?;
+        Ok(Self { tx })
+    }
+}
+
+fn sync_and_drop_fences(
+    fences: Vec<Py<PyAny>>,
+    device: Option<(&str, usize)>,
+    bound_device: &mut Option<(String, usize)>,
+) -> Result<(), String> {
+    Python::attach(|py| {
+        let result = (|| -> PyResult<()> {
+            if let Some((dev_type, dev_index)) = device {
+                match bound_device {
+                    Some((k, i)) if k == dev_type && *i == dev_index => {}
+                    _ => {
+                        let module = py
+                            .import("torch")?
+                            .call_method1("get_device_module", (dev_type,))?;
+                        module.call_method1("set_device", (dev_index,))?;
+                        *bound_device = Some((dev_type.to_owned(), dev_index));
+                    }
+                }
+            }
+            for fence in &fences {
+                fence.call_method0(py, "synchronize")?;
+            }
+            Ok(())
+        })();
+        // Release Python fence handles while the GIL is held rather than queuing deferred decrefs.
+        drop(fences);
+        result.map_err(|error| format!("PD landing fence synchronization failed: {error}"))
+    })
+}
+
+fn run_handoff_worker(rx: mpsc::Receiver<HandoffJob>) {
+    let mut bound_device: Option<(String, usize)> = None;
+    while let Ok(job) = rx.recv() {
+        match job {
+            HandoffJob::Flush(done) => {
+                let _ = done.send(());
+            }
+            HandoffJob::RemotePrefill {
+                pending,
+                fences,
+                device,
+            } => {
+                if !fences.is_empty() {
+                    let target = device.as_ref().map(|(kind, idx)| (kind.as_str(), *idx));
+                    if let Err(message) = sync_and_drop_fences(fences, target, &mut bound_device) {
+                        tracing::error!(detail = %message, "event=ts_pd_handoff_fence_failed");
+                        pending.fail(&message);
+                        continue;
+                    }
+                }
+                if let Err(error) = pending.hand_over() {
+                    tracing::error!(detail = %error, "event=ts_pd_handoff_send_failed");
+                }
+            }
+        }
+    }
+}
+
 /// Where the data plane's peer hands the host its work (see
 /// `pd/host_peer.py`).
 #[pyclass(frozen, name = "PdOutbox")]
 pub struct Outbox {
     streams: std::sync::OnceLock<Streams>,
+    handoff: Mutex<Option<HandoffWorker>>,
 }
 
 impl Outbox {
@@ -144,6 +267,7 @@ impl Outbox {
     pub fn new() -> Self {
         Self {
             streams: std::sync::OnceLock::new(),
+            handoff: Mutex::new(None),
         }
     }
 
@@ -152,27 +276,102 @@ impl Outbox {
             .get()
             .ok_or_else(|| PyRuntimeError::new_err("the host's PD peer has not started"))
     }
+
+    fn handoff_sender(&self) -> Result<mpsc::Sender<HandoffJob>, String> {
+        let mut guard = self.handoff.lock();
+        if guard.is_none() {
+            *guard = Some(HandoffWorker::start()?);
+        }
+        Ok(guard.as_ref().expect("worker initialized").tx.clone())
+    }
+
+    fn flush_handoff(&self) {
+        let tx = {
+            let guard = self.handoff.lock();
+            guard.as_ref().map(|worker| worker.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        if tx.send(HandoffJob::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
 }
 
 #[pymethods]
 impl Outbox {
-    /// The plan's remote stream may go out: its device prerequisites are
-    /// met. The forward thread runs this, inside the plan's execution.
-    fn remote_stream_ready(&self) -> PyResult<()> {
+    /// Hand off the plan's remote stream once its device prerequisites (`fences`)
+    /// complete.
+    ///
+    /// When `fences` is non-empty on a Decode rank, the forward thread queues
+    /// fence synchronization and manifest handover to an ordered worker thread
+    /// (`ts-pd-handoff`) so it never stalls `ts-forward`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `ValueError` if only one of `device_type` / `device_index` is
+    /// provided. Returns a `RuntimeError` if the outbox is not attached to a PD
+    /// peer, if non-empty `fences` are supplied on a Prefill rank, if taking
+    /// the staged batch fails (for example no staged work or a mixed batch), if
+    /// an immediate no-fence handover fails, if spawning the `ts-pd-handoff`
+    /// worker thread fails, or if sending to a stopped worker queue fails.
+    ///
+    /// On the deferred Decode path (non-empty `fences`), `remote_stream_ready`
+    /// returns once the job is queued; subsequent fence-wait or manifest
+    /// handover errors occur asynchronously on `ts-pd-handoff`, failing every
+    /// tracked room in the batch and logging the failure.
+    #[pyo3(signature = (fences, device_type=None, device_index=None))]
+    fn remote_stream_ready(
+        &self,
+        py: Python<'_>,
+        fences: Vec<Py<PyAny>>,
+        device_type: Option<String>,
+        device_index: Option<usize>,
+    ) -> PyResult<()> {
+        let device = parse_fence_device(device_type, device_index)?;
         match self.streams()? {
-            Streams::Prefill(outbox) => outbox.hand_over_remote_decode(),
-            Streams::Decode(outbox) => outbox.hand_over_remote_prefill(),
+            Streams::Prefill(outbox) => {
+                if !fences.is_empty() {
+                    return Err(PyRuntimeError::new_err(
+                        "Prefill remote_decode does not accept landing fences",
+                    ));
+                }
+                py.detach(|| outbox.hand_over_remote_decode())
+                    .map_err(PyRuntimeError::new_err)
+            }
+            Streams::Decode(outbox) => {
+                let pending = outbox
+                    .take_staged_remote_prefill()
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                if fences.is_empty() {
+                    return py
+                        .detach(|| pending.hand_over())
+                        .map_err(|error| PyRuntimeError::new_err(error.to_string()));
+                }
+                let tx = self.handoff_sender().map_err(PyRuntimeError::new_err)?;
+                tx.send(HandoffJob::RemotePrefill {
+                    pending: Box::new(pending),
+                    fences,
+                    device,
+                })
+                .map_err(|_| PyRuntimeError::new_err("PD handoff worker thread stopped"))
+            }
         }
-        .map_err(PyRuntimeError::new_err)
     }
 
-    /// A sleep releases the cache: deregister it from the transfer engine
-    /// (refused while transfers are in flight). Blocks without the GIL.
+    /// A sleep releases the cache: flush queued handoffs and deregister the
+    /// cache from the transfer engine (refused while transfers are in flight).
+    /// Blocks without the GIL.
     fn release_registration(&self, py: Python<'_>) -> PyResult<()> {
         let streams = self.streams()?;
-        py.detach(|| match streams {
-            Streams::Prefill(outbox) => outbox.release_registration(),
-            Streams::Decode(outbox) => outbox.release_registration(),
+        py.detach(|| {
+            self.flush_handoff();
+            match streams {
+                Streams::Prefill(outbox) => outbox.release_registration(),
+                Streams::Decode(outbox) => outbox.release_registration(),
+            }
         })
         .map_err(PyRuntimeError::new_err)
     }
@@ -395,5 +594,169 @@ pub fn start(
         other => Err(PyRuntimeError::new_err(format!(
             "no PD peer for mode {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::ffi::c_str;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RecordingHandover {
+        handed_over: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+    }
+
+    impl RemotePrefillHandover for RecordingHandover {
+        fn hand_over(self: Box<Self>) -> Result<(), RemotePrefillHandoverError> {
+            self.handed_over.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn fail(self: Box<Self>, _reason: &str) {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn parse_fence_device_rejects_partial_pair() {
+        Python::initialize();
+        assert_eq!(
+            parse_fence_device(Some("cuda".to_owned()), Some(2)).unwrap(),
+            Some(("cuda".to_owned(), 2))
+        );
+        assert_eq!(parse_fence_device(None, None).unwrap(), None);
+        let err = parse_fence_device(Some("cuda".to_owned()), None).unwrap_err();
+        Python::attach(|py| assert!(err.is_instance_of::<PyValueError>(py)));
+        let err = parse_fence_device(None, Some(0)).unwrap_err();
+        Python::attach(|py| assert!(err.is_instance_of::<PyValueError>(py)));
+    }
+
+    #[test]
+    fn handoff_worker_flush_waits_for_prior_remote_prefill_job() {
+        Python::initialize();
+        let (fence, started, release) = Python::attach(|py| -> PyResult<_> {
+            let locals = pyo3::types::PyDict::new(py);
+            py.run(
+                c_str!(
+                    "
+import threading
+
+class BlockingFence:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def synchronize(self):
+        self.started.set()
+        if not self.release.wait(5.0):
+            raise RuntimeError('blocking fence timed out')
+
+fence = BlockingFence()
+started = fence.started
+release = fence.release
+"
+                ),
+                Some(&locals),
+                Some(&locals),
+            )?;
+            Ok((
+                locals.get_item("fence")?.unwrap().unbind(),
+                locals.get_item("started")?.unwrap().unbind(),
+                locals.get_item("release")?.unwrap().unbind(),
+            ))
+        })
+        .unwrap();
+
+        let outbox = Arc::new(Outbox::new());
+        // Flushing before the worker has been started is a no-op.
+        outbox.flush_handoff();
+
+        let handed_over = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let tx = outbox.handoff_sender().unwrap();
+        tx.send(HandoffJob::RemotePrefill {
+            pending: Box::new(RecordingHandover {
+                handed_over: Arc::clone(&handed_over),
+                failed: Arc::clone(&failed),
+            }),
+            fences: vec![fence],
+            device: None,
+        })
+        .unwrap();
+
+        // Wait until the worker thread enters `fence.synchronize()`.
+        let entered: bool = Python::attach(|py| {
+            started
+                .bind(py)
+                .call_method1("wait", (2.0,))?
+                .extract::<bool>()
+        })
+        .unwrap();
+        assert!(entered, "handoff worker never reached fence.synchronize()");
+
+        let (flush_done_tx, flush_done_rx) = mpsc::channel();
+        let flush_outbox = Arc::clone(&outbox);
+        let flusher = thread::spawn(move || {
+            flush_outbox.flush_handoff();
+            let _ = flush_done_tx.send(());
+        });
+
+        assert!(
+            matches!(
+                flush_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "flush_handoff returned while a prior RemotePrefill fence was still blocked"
+        );
+        assert!(!handed_over.load(Ordering::Acquire));
+
+        Python::attach(|py| release.bind(py).call_method0("set").map(|_| ())).unwrap();
+        flush_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        flusher.join().unwrap();
+        assert!(handed_over.load(Ordering::Acquire));
+        assert!(!failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sync_and_drop_fences_runs_synchronize_and_propagates_errors() {
+        Python::initialize();
+        let (ok_fence, ok_called, bad_fence) = Python::attach(|py| -> PyResult<_> {
+            let locals = pyo3::types::PyDict::new(py);
+            py.run(
+                c_str!(
+                    "
+class OkFence:
+    def __init__(self):
+        self.synced = False
+    def synchronize(self):
+        self.synced = True
+
+class BadFence:
+    def synchronize(self):
+        raise RuntimeError('fence boom')
+
+ok = OkFence()
+bad = BadFence()
+"
+                ),
+                None,
+                Some(&locals),
+            )?;
+            let ok = locals.get_item("ok")?.unwrap();
+            let bad = locals.get_item("bad")?.unwrap();
+            Ok((ok.clone().unbind(), ok.unbind(), bad.unbind()))
+        })
+        .unwrap();
+
+        let mut bound = None;
+        sync_and_drop_fences(vec![ok_fence], None, &mut bound).unwrap();
+        let synced: bool =
+            Python::attach(|py| ok_called.bind(py).getattr("synced")?.extract()).unwrap();
+        assert!(synced);
+
+        let err = sync_and_drop_fences(vec![bad_fence], None, &mut bound).unwrap_err();
+        assert!(err.contains("fence boom"), "{err}");
     }
 }

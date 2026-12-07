@@ -323,10 +323,11 @@ def test_recipe_plans_the_route_the_kernel_package_picks(
     "arch,heads,reads",
     [
         (ArchVersion(10, 7), (24, 2), True),
+        (ArchVersion(10, 7), (16, 2), True),
         # Other GPUs keep the scratch.
-        (ArchVersion(10, 0), (24, 2), False),
         (ArchVersion(10, 3), (24, 2), False),
-        # Only twelve query heads per KV head over two KV heads have the tactic.
+        (ArchVersion(10, 0), (16, 2), False),
+        # The grouped kernel requires two KV heads.
         (ArchVersion(10, 7), (12, 1), False),
         (ArchVersion(10, 7), (6, 1), False),
     ],
@@ -463,11 +464,11 @@ class _Calls:
             return self.fn(*args, **kwargs)
 
 
-def _config(*, is_draft=False, kv_cache_dtype=FP8):
+def _config(*, is_draft=False, kv_cache_dtype=FP8, heads=(2, 1)):
     spec = MHAConfig(
         backend_name="mha",
-        num_attention_heads=2,
-        num_kv_heads=1,
+        num_attention_heads=heads[0],
+        num_kv_heads=heads[1],
         head_dim=256,
         attn_tp_size=1,
     )
@@ -490,14 +491,14 @@ def _config(*, is_draft=False, kv_cache_dtype=FP8):
     )
 
 
-def _plan(*, reads_fp8_cache, max_rows=4096, context_len=CONTEXT_LEN):
+def _plan(*, reads_fp8_cache, max_rows=4096, context_len=CONTEXT_LEN, heads=(2, 1)):
     return plan_qsa_bf16_scratch(
         context_len=context_len,
         max_rows=max_rows,
         page_size=PAGE,
-        kv_heads=1,
+        kv_heads=heads[1],
         head_dim=256,
-        q_heads=2,
+        q_heads=heads[0],
         reads_fp8_cache=reads_fp8_cache,
     )
 
@@ -533,8 +534,8 @@ def kernels(monkeypatch):
     monkeypatch.setattr(
         qsa_leaf,
         "qsa_sparse_attention",
-        lambda *args, override, solution, sparse_metadata, **kwargs: fp8_path(
-            *args, **kwargs
+        lambda *args, override, solution, sparse_metadata, q_scale=None, **kwargs: (
+            fp8_path(*args, **kwargs)
         ),
     )
     attention = _Calls(_reference_attention)
@@ -650,8 +651,10 @@ class _Forward:
         seed=0,
         mode=ForwardMode.EXTEND,
         num_extends=None,
+        heads=(2, 1),
     ):
         generator = torch.Generator().manual_seed(seed)
+        self.heads, kv_heads = heads
         self.router = router
         self.leaf = router.leaves[FULL_ATTENTION]
         self.requests = requests
@@ -659,7 +662,7 @@ class _Forward:
         lengths = [prefix + new for prefix, new in requests]
         self.rows = sum(new for _, new in requests)
         slots = pool_pages * PAGE
-        values = torch.rand((2, slots, 1, 256), generator=generator) * 8 - 4
+        values = torch.rand((2, slots, kv_heads, 256), generator=generator) * 8 - 4
         self.k, self.v = values.to(FP8).unbind(0)
         widths = [-(-length // PAGE) for length in lengths]
         free = (torch.randperm(pool_pages - 1, generator=generator) + 1).tolist()
@@ -707,7 +710,7 @@ class _Forward:
         )
         owners = torch.repeat_interleave(torch.arange(bs), new_tokens.long())
         self.topk = self._selection(positions, owners, table, generator)
-        self.q = torch.randn((self.rows, 2 * 256), generator=generator).to(
+        self.q = torch.randn((self.rows, self.heads * 256), generator=generator).to(
             torch.bfloat16
         )
         self.layout = QSALayout(
@@ -727,10 +730,10 @@ class _Forward:
             self.topk, torch.full((self.rows, 512), -1, dtype=torch.int32), 4
         )
         self.layer = PagedAttention(
-            num_heads=2,
+            num_heads=self.heads,
             head_dim=256,
             scaling=0.0625,
-            num_kv_heads=1,
+            num_kv_heads=kv_heads,
             layer_id=1,
             logit_cap=0.0,
             v_head_dim=256,
@@ -792,7 +795,7 @@ class _Forward:
 
     def fp8_reference(self):
         return _reference_attention(
-            self.q.view(self.rows, 2, 256),
+            self.q.view(self.rows, self.heads, 256),
             self.k,
             self.v,
             self.topk,
@@ -819,12 +822,14 @@ def test_large_extend_attends_the_bf16_copy_with_the_same_values(kernels):
 
 
 def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
-    root, router = _root(_config())
-    plan = _plan(reads_fp8_cache=True)
+    # Only 24 query and two KV heads have the physical-slot tactic.
+    heads = (24, 2)
+    root, router = _root(_config(heads=heads))
+    plan = _plan(reads_fp8_cache=True, heads=heads)
     # Only the output is reserved.
-    assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 2 * 256 * 2
+    assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 24 * 256 * 2
     scratch = router.leaves[FULL_ATTENTION]._bf16_scratch
-    forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1)
+    forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1, heads=heads)
     output = forward.run(root)
     assert kernels.copy.count == 0 and kernels.fp8_path.count == 0
     assert kernels.attention.count == 0 and kernels.direct.count == 1
@@ -834,11 +839,13 @@ def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
 
 def test_direct_route_has_no_context_limit(kernels):
     # Past the scratch capacity and TOKENS_PER_ROW: nothing is copied.
-    plan = replace(_plan(reads_fp8_cache=True), capacity_pages=2, max_rows=MIN_ROWS)
+    plan = replace(
+        _plan(reads_fp8_cache=True, heads=(24, 2)), capacity_pages=2, max_rows=MIN_ROWS
+    )
     scratch = QSABf16PrefillScratch(plan, device="cpu")
     lengths = QSAExtendLengths(seq_lens=(CONTEXT_LEN,) * 65, rows=MIN_ROWS)
-    q = torch.zeros((MIN_ROWS, 2, 256), dtype=torch.bfloat16)
-    cache = torch.zeros((PAGE, 1, 256), dtype=FP8)
+    q = torch.zeros((MIN_ROWS, 24, 256), dtype=torch.bfloat16)
+    cache = torch.zeros((PAGE, 2, 256), dtype=FP8)
     slots = torch.full((MIN_ROWS, 2051), -1, dtype=torch.int32)
     unused = torch.zeros(1)
     output = scratch.attention(
@@ -850,6 +857,7 @@ def test_direct_route_has_no_context_limit(kernels):
         seq_lens=unused,
         lengths=lengths,
         scale=1.0,
+        sparse_metadata=None,
     )
     assert output is not None and kernels.direct.count == 1
     assert kernels.copy.count == 0
@@ -903,6 +911,7 @@ def test_long_contexts_for_few_rows_keep_the_fp8_path(kernels):
         seq_lens=unused,
         lengths=lengths,
         scale=1.0,
+        sparse_metadata=None,
     )
     assert output is None and kernels.copy.count == 0
 
@@ -1100,6 +1109,7 @@ class _GpuCall:
             seq_lens=self.seq_lens,
             lengths=self.lengths,
             scale=0.0625,
+            sparse_metadata=None,
         )
 
     def fp8_prefill(self, override):
@@ -1255,6 +1265,76 @@ def test_direct_route_matches_the_scratch_route_bitwise(requests, shared):
     assert output is not None
     assert torch.equal(_bits(output), _bits(call.scratch(scratch)))
     assert torch.equal(_bits(output), _bits(call.bf16_reference()))
+
+
+@pytest.mark.skipif(
+    not qsa_prefill_reads_fp8_cache(24, 2), reason="grouped FP8 prefill requires SM107"
+)
+@pytest.mark.parametrize("heads", [(16, 2), (24, 2)])
+def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output(heads):
+    from tokenspeed_kernel.ops.attention.qsa import QSASparseMetadata, QSAWorkspace
+
+    call = _GpuCall(
+        _SEVERAL_REQUESTS, page_size=64, pool_pages=320, heads=heads, shared=7, seed=31
+    )
+    scratch = QSABf16PrefillScratch(
+        _gpu_plan(heads, reads_fp8_cache=True), device="cuda"
+    )
+    # A service page table reserves its full context. Only the live columns
+    # fit in the union builder's bitmap for this call.
+    reserved = torch.nn.functional.pad(call.table, (0, 131072))
+    logical = QSASparseMetadata(
+        selected_blocks=call.selected_blocks,
+        block_table=reserved,
+        token_to_request=call.owners,
+        query_positions=call.positions,
+        query_start_loc=call.offsets,
+        page_size=call.page_size,
+        block_size=4,
+        workspace=QSAWorkspace(),
+        seq_lens=call.seq_lens,
+        cu_query_lens=torch.tensor(call.offsets, dtype=torch.int32, device="cuda"),
+    )
+
+    def attend(metadata):
+        return scratch.attention(
+            call.q,
+            call.k,
+            call.v,
+            call.selected,
+            page_table=reserved,
+            seq_lens=call.seq_lens,
+            lengths=call.lengths,
+            scale=0.0625,
+            sparse_metadata=metadata,
+        )
+
+    with kernel_warmup(enabled=True):
+        assert attend(logical) is None
+    torch.cuda.synchronize()
+    live_bytes = torch.cuda.memory_allocated()
+    with (
+        _kernel_test_utils().assert_no_cute_compile(),
+        torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profile,
+    ):
+        output = attend(logical)
+        torch.cuda.synchronize()
+    assert output is not None and output.data_ptr() == scratch.output.data_ptr()
+    assert torch.cuda.memory_allocated() == live_bytes
+    assert any(
+        "_qsa_build_byte_union_kernel" in event.name for event in profile.events()
+    )
+    expected = call.bf16_reference()
+    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
+    # Without logical offsets only 24 query heads have a physical-slot tactic.
+    with _kernel_test_utils().assert_no_cute_compile():
+        physical = attend(replace(logical, cu_query_lens=None))
+    if heads == (24, 2):
+        assert torch.equal(_bits(physical), _bits(expected))
+    else:
+        assert physical is None
 
 
 @requires_cute_qsa

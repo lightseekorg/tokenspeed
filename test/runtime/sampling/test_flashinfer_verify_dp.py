@@ -140,6 +140,7 @@ def _build_backend(
         random_seed=123,
         tp_group=group,
         enable_tp_sync=False,
+        enable_packed_verify=False,
     )
     return FlashInferSamplingBackend(cfg)
 

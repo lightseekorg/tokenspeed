@@ -496,7 +496,11 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
         # This thread is the forward thread: the handle's work runs here.
         handle.bind_forward_thread()
         try:
@@ -827,7 +831,11 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
         handle.bind_forward_thread()
 
         x, y, z = 1, 2, 3
@@ -1045,7 +1053,11 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
         handle.bind_forward_thread()
 
         x, y, z = 1, 2, 3

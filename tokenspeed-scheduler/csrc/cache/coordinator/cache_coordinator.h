@@ -521,6 +521,10 @@ public:
     std::uint64_t LatestStateAccessEpoch(const ContentHash& hash) const;
 
     CacheBlockRef AcquireDeviceCachedBlock(const CacheKey& key) const;
+    // Returns the cache key under which `block` is currently indexed on the
+    // Device pool, or nullopt if `block` is null, on another tier, or unindexed.
+    std::optional<CacheKey> DeviceCacheKeyOf(const CacheBlockRef& block) const;
+    bool IsDeviceBlock(const CacheBlockRef& block) const;
     // Collection/pinning follows host-tier presence, so the slide credit flips count_uncached on this.
     bool StreamsDeviceCacheToHost() const { return stream_device_cache_to_host_; }
 

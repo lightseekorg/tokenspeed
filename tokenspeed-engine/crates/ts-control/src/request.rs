@@ -371,8 +371,8 @@ pub struct RequestState {
     pub timings: Option<crate::request_stats::RequestTimings>,
     /// Boundaries returned once on the final response; independent of logging.
     pub(crate) request_timing: crate::request_timing::RequestTimingState,
-    /// Sampled PD timings, consumed at the first output or terminal release.
-    pub(crate) ttft: Option<Box<crate::request_stats::TtftTrace>>,
+    /// First PD lifecycle timestamps, retained until request release on every PD rank.
+    pub(crate) pd_timings: Option<Box<crate::request_stats::PdTimings>>,
     /// The matcher of its grammar, once compiled.
     pub grammar: Option<RequestGrammar>,
 
@@ -458,7 +458,7 @@ impl RequestState {
             stream_output_timing: None,
             timings: None,
             request_timing: crate::request_timing::RequestTimingState::default(),
-            ttft: None,
+            pd_timings: None,
             grammar: None,
             admission: 0,
             send_token_offset: 0,

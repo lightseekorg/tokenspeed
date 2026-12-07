@@ -116,8 +116,8 @@ def _route_plan_block(
     Every program counts all routes per local expert, so each derives the
     tile-padded expert offsets without waiting for another. Program ``block``
     places the routes of its ``BLOCK_TOKENS`` tokens, each after the earlier
-    tokens' routes of its expert, and writes the counts, padding rows and CTA
-    maps of its ``EXPERTS_PER_PROGRAM`` experts.
+    routes of its expert, and writes the counts, padding rows and CTA maps of
+    its ``EXPERTS_PER_PROGRAM`` experts.
     """
     routes = rows * TOP_K
     route = tl.arange(0, BLOCK_ROUTES)
@@ -143,10 +143,11 @@ def _route_plan_block(
     own_expert = tl.load(topk_ids + own, mask=own_valid, other=-1) - LOCAL_OFFSET
     own_local = own_valid & (own_expert >= 0) & (own_expert < NUM_LOCAL)
     token = own // TOP_K
+    # Route order, not token order: a row can repeat an expert (an all-NaN row's argmax passes do).
     same_before = (
         (own_expert[:, None] == own_expert[None, :])
         & own_local[None, :]
-        & (token[None, :] < token[:, None])
+        & (own[None, :] < own[:, None])
     )
     permuted = tl.gather(
         first_cta * TILE + earlier, tl.where(own_local, own_expert, 0), 0
@@ -178,18 +179,24 @@ def _route_plan_block(
         mask=is_local[:, None]
         & (pad[None, :] < (expert_ctas * TILE - expert_count)[:, None]),
     )
-    cta = expert_first_cta[:, None] + tl.arange(0, MAX_EXPERT_CTAS)[None, :]
-    live = is_local[:, None] & (cta < (expert_first_cta + expert_ctas)[:, None])
-    tl.store(
-        cta_to_expert + cta,
-        tl.broadcast_to(local_expert[:, None], [EXPERTS_PER_PROGRAM, MAX_EXPERT_CTAS]),
-        mask=live,
-    )
-    tl.store(
-        cta_row_limit + cta,
-        tl.minimum((cta + 1) * TILE, (expert_first_cta * TILE + expert_count)[:, None]),
-        mask=live,
-    )
+    # One chunk unless a row repeats an expert, which can give it more routes than rows.
+    for chunk in range(0, tl.max(expert_ctas, axis=0), MAX_EXPERT_CTAS):
+        cta = expert_first_cta[:, None] + chunk + tl.arange(0, MAX_EXPERT_CTAS)[None, :]
+        live = is_local[:, None] & (cta < (expert_first_cta + expert_ctas)[:, None])
+        tl.store(
+            cta_to_expert + cta,
+            tl.broadcast_to(
+                local_expert[:, None], [EXPERTS_PER_PROGRAM, MAX_EXPERT_CTAS]
+            ),
+            mask=live,
+        )
+        tl.store(
+            cta_row_limit + cta,
+            tl.minimum(
+                (cta + 1) * TILE, (expert_first_cta * TILE + expert_count)[:, None]
+            ),
+            mask=live,
+        )
     if block == 0:
         total_ctas = tl.sum(ctas, axis=0)
         tl.store(total_padded, total_ctas * TILE)
@@ -367,7 +374,7 @@ def triton_mxfp8_quantize_routing(
         BLOCK_ROUTES=block_routes,
         OWN_ROUTES=triton.next_power_of_2(block_tokens * top_k),
         EXPERTS_PER_PROGRAM=_EXPERTS_PER_PROGRAM,
-        # An expert takes at most one route per row.
+        # CTAs per expert at one route per row; the kernel loops for experts a row repeats.
         MAX_EXPERT_CTAS=triton.next_power_of_2(
             triton.cdiv(block_routes // top_k, tile)
         ),

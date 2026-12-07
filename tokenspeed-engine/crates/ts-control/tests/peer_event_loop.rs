@@ -40,24 +40,27 @@ use ts_control::{
     control::ControlConfig,
     eplb::SlotMoves,
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-        Subsystems,
+        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
+        LoopError, Ranks, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
     peer::{
-        geometry::{DeviceField, RankGeometry},
+        geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
         landing::Timeouts,
         push::{PagePusher, PushItem},
         read::Arena,
         registered::{Member, Replica},
-        Peer, PeerListener, PeerSettings, PeerTransfers,
+        Peer, PeerListener, PeerSettings, PeerTransfers, Registration, RegistrationGeometry,
     },
 };
 use ts_pd::{BootstrapInfo, LandedItems, PdError, PdEvent, TransferPeer};
-use ts_scheduler::{CacheEvent, ExecutionPlan, Scheduler};
+use ts_scheduler::{CacheEvent, CacheEventKind, CacheOpKind, ExecutionPlan, Scheduler};
 use ts_wire::{
-    control::{FlushCacheReqInput, ProfileReq},
+    control::{
+        FlushCacheReqInput, IsSchedulerPausedReqInput, ProfileReq, ReleaseMemoryOccupationReqInput,
+        ResumeMemoryOccupationReqInput, ResumeSchedulerReqInput, UpdateWeightsFromMooncakeReqInput,
+    },
     ControlOutput, ControlRequest, EngineRequest, SamplingParams, TokenizedGenerateReqInput,
 };
 
@@ -103,13 +106,13 @@ fn configured_peer_scheduler(
              cfg.role = ts.SchedulerConfig.Role.{role}\n\
              cfg.prefix_granularity = {PAGE}; cfg.max_scheduled_tokens = 256\n\
              cfg.max_batch_size = 8; cfg.max_resident_requests = 8\n\
-             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = True\n\
+             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = False; cfg.num_host_pages = {PAGES}; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.cache_groups = [ts.CacheGroupConfig(group_id='full_attention', block_granularity={PAGE}, \
                total_pages={PAGES}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
              cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
                soft_pin_us={soft_pin_us}, hard_pin_us=5_000_000, lookup_timeout_us=2_000_000, \
-               min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Device, \
-               max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=True)\n\
+               min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Host, \
+               max_host_landing_bytes=64 * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1, host_ready_timeout_us=1_000_000, versioned_shards=True)\n\
              result = ts.Scheduler(cfg)\n"
         );
         let g = PyDict::new(py);
@@ -143,7 +146,15 @@ fn rank_geometry(base: u64) -> RankGeometry {
             page_stride: PAGE_BYTES,
             bytes: PAGE_BYTES,
         }],
-        host: None,
+        host: Some(HostPool {
+            address: base + PAGES as u64 * PAGE_BYTES,
+            groups: vec![HostGroup {
+                parent_bytes: PAGE_BYTES,
+                packing: 1,
+                block_bytes: PAGE_BYTES,
+                field_offsets: vec![("layer.0.kv".into(), 0)],
+            }],
+        }),
         push: None,
     }
 }
@@ -286,11 +297,102 @@ impl Frontend for ChannelFrontend {
 }
 
 #[derive(Default)]
+struct MemoryProbe(StdMutex<Vec<&'static str>>);
+
+impl MemoryProbe {
+    fn mark(&self, event: &'static str) {
+        self.0.lock().unwrap().push(event);
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct TestRegistration {
+    probe: Arc<MemoryProbe>,
+    layouts: VecDeque<Arc<Replica>>,
+    fail: bool,
+    wait_for: Option<mpsc::Receiver<()>>,
+}
+
+impl Registration for TestRegistration {
+    fn release(&mut self) -> Result<(), String> {
+        self.probe.mark("unregister");
+        Ok(())
+    }
+
+    fn prepare(&mut self, _: RegistrationGeometry) -> Result<Arc<Replica>, String> {
+        self.probe.mark("register");
+        if let Some(wait) = self.wait_for.take() {
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("registration test never released the delayed rank");
+        }
+        if self.fail {
+            return Err("induced peer registration failure".into());
+        }
+        self.layouts
+            .pop_front()
+            .ok_or_else(|| "test has no further restored layout".into())
+    }
+}
+
+fn release_kv() -> EngineRequest {
+    release_regions(&["kv_cache"])
+}
+
+fn release_regions(tags: &[&str]) -> EngineRequest {
+    EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
+        ReleaseMemoryOccupationReqInput {
+            tags: Some(tags.iter().map(|&tag| tag.to_owned()).collect()),
+            transition_id: Some("release".into()),
+            rid: None,
+            http_worker_ipc: None,
+        },
+    )))
+}
+
+fn resume_kv() -> EngineRequest {
+    resume_regions(&["kv_cache"])
+}
+
+fn resume_regions(tags: &[&str]) -> EngineRequest {
+    EngineRequest::Control(Box::new(ControlRequest::ResumeMemoryOccupation(
+        ResumeMemoryOccupationReqInput {
+            tags: Some(tags.iter().map(|&tag| tag.to_owned()).collect()),
+            transition_id: Some("resume".into()),
+            rid: None,
+            http_worker_ipc: None,
+        },
+    )))
+}
+
+fn resume_scheduler() -> EngineRequest {
+    EngineRequest::Control(Box::new(ControlRequest::ResumeScheduler(
+        ResumeSchedulerReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        },
+    )))
+}
+
+fn query_scheduler_pause() -> EngineRequest {
+    EngineRequest::Control(Box::new(ControlRequest::IsSchedulerPaused(
+        IsSchedulerPausedReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        },
+    )))
+}
+
+#[derive(Default)]
 struct DeviceHooks {
     peer_fence: Option<ts_control::peer::PeerFence>,
+    memory: Option<Arc<MemoryProbe>>,
 }
 struct HookedDevice {
     gen: HashMap<String, i32>,
+    acks: Vec<CacheEvent>,
     hooks: Arc<DeviceHooks>,
 }
 impl DataPlane for HookedDevice {
@@ -311,6 +413,17 @@ impl DataPlane for HookedDevice {
                 fence.ready();
             }
         }
+        self.acks
+            .extend(plan.cache_ops().into_iter().map(|op| CacheEvent {
+                kind: match op.kind {
+                    CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
+                    CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
+                    CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
+                    CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                    _ => unreachable!(),
+                },
+                op_id: op.op_id,
+            }));
         let Some(b) = d.forward else {
             return Ok(None);
         };
@@ -328,7 +441,7 @@ impl DataPlane for HookedDevice {
         Ok(p)
     }
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
-        Ok(Vec::new())
+        Ok(std::mem::take(&mut self.acks))
     }
     fn replay_retirement_enabled(&self) -> bool {
         false
@@ -355,6 +468,9 @@ impl DataPlane for HookedDevice {
         Ok((true, "ok".into()))
     }
     fn update_weights(&mut self, _: &ControlRequest) -> Result<(bool, String), DataPlaneError> {
+        if let Some(probe) = &self.hooks.memory {
+            probe.mark("weight load");
+        }
         Ok((true, "ok".into()))
     }
     fn commit_weight_update(&mut self, _: bool) -> Result<(), DataPlaneError> {
@@ -368,16 +484,39 @@ impl DataPlane for HookedDevice {
         _tags: &[String],
         _release: bool,
     ) -> Result<(bool, String), DataPlaneError> {
-        unreachable!("peer-only tests use protocol 2")
+        assert!(self.hooks.memory.is_some());
+        Ok((true, String::new()))
     }
     fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+        if let Some(probe) = &self.hooks.memory {
+            probe.mark("unmap");
+        }
         Ok(())
     }
     fn reload_forward(&mut self, _: &ControlRequest) -> Result<(bool, String), DataPlaneError> {
         Ok((true, "ok".into()))
     }
     fn resume_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+        if let Some(probe) = &self.hooks.memory {
+            probe.mark("remap");
+        }
         Ok(())
+    }
+    fn describe_resumed_peer_cache(
+        &mut self,
+        _: &str,
+    ) -> Result<RegistrationGeometry, DataPlaneError> {
+        let probe = self.hooks.memory.as_ref().expect("remappable test");
+        probe.mark("fenced");
+        // Geometry is supplied to the fake native registration, which returns its layout.
+        Ok(RegistrationGeometry {
+            device: Vec::new(),
+            host: None,
+            regions: Vec::new(),
+            contract: Vec::new(),
+            host_bounds: Vec::new(),
+            semantic: [9; 32],
+        })
     }
     fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
         Ok(())
@@ -438,7 +577,7 @@ fn spawn_rank(
     transfer: Option<Box<dyn TransferPeer + Send>>,
     depth: usize,
     stop: Arc<AtomicBool>,
-) -> thread::JoinHandle<()> {
+) -> thread::JoinHandle<Result<(), LoopError>> {
     thread::spawn(move || {
         let mesh = Mesh::connect(rank, listener, &addrs, Duration::from_secs(10)).unwrap();
         let outputs = OutputProcessor::new(
@@ -454,17 +593,23 @@ fn spawn_rank(
             FinishLog {
                 enabled: false,
                 request_stats: false,
-                ttft_percentage: 0,
             },
             false,
             None,
         );
         let mut config = loop_config(depth);
         config.limits.requires_bootstrap = transfer.is_some();
+        if hooks.memory.is_some() {
+            config.controls.replica_memory_transitions = true;
+            config.controls.memory_regions.push("acl_graph".into());
+            config.controls.shared_weight_version = peer.as_ref().map(|_| "v1".into());
+            config.controls.allow_reload_forward = false;
+        }
         let mut ev = EventLoop::new(
             sched,
             HookedDevice {
                 gen: HashMap::new(),
+                acks: Vec::new(),
                 hooks,
             },
             fe.map(|state| ChannelFrontend { state }),
@@ -492,13 +637,54 @@ fn spawn_rank(
                 peer,
             },
         );
-        ev.run(&stop).unwrap();
+        ev.run(&stop)
     })
+}
+
+fn test_layout(base: u64, session: &str) -> Arc<Replica> {
+    let contract = serde_json::json!({
+        "plan": {"prefix_granularity": PAGE, "lcm_block_bytes": PAGE_BYTES, "num_lcm_blocks": PAGES-1,
+            "groups": [{"group_id":"full_attention","cache_blocks_per_lcm_block":1,"page_count":PAGES}],
+            "planes": [{"plane_id":"kv","bytes_per_lcm_block":PAGE_BYTES,"arena_offset_bytes":0}],
+            "fields": [{"group_id":"full_attention","field_id":"layer.0.kv","plane_id":"kv",
+                "shape":[PAGE,4],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":PAGE_BYTES}],
+            "resident_block_bytes":null},
+        "group_specs":[{"group_id":"full_attention","attn_kind":"full_history","rows_per_page":PAGE,
+            "entry_stride_tokens":1,"sliding_window_tokens":null,"replayable":false,
+            "transfer_policy":"full_suffix","shard_count":1}],
+        "transfer_schema":{"fields":[]},"field_addresses":null
+    });
+    let member = Member {
+        geometry: RankGeometry {
+            session: session.into(),
+            ..rank_geometry(base)
+        },
+        bounds: vec![PAGES as i64],
+        disk_bounds: vec![],
+        regions: vec![(base, 2 * PAGES as u64 * PAGE_BYTES)],
+    };
+    let layout = Replica::register(
+        [9; 32],
+        contract.to_string().as_bytes(),
+        &[member.encode(0)],
+        true,
+    )
+    .unwrap();
+    Arc::new(layout)
 }
 
 #[test]
 fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving() {
-    use ts_control::peer::{geometry::Spans, read::PageReader};
+    blocked_peer_read_case(false);
+}
+
+#[test]
+fn both_arenas_remain_mapped_until_a_blocked_native_read_returns() {
+    blocked_peer_read_case(true);
+}
+
+fn blocked_peer_read_case(remappable: bool) {
+    use ts_control::peer::{geometry::Spans, net::PeerNet, read::PageReader, v1::Message};
 
     struct BlockedRead {
         arena: Arena,
@@ -554,38 +740,14 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
             incarnation,
             if pd.is_some() { "P" } else { "Fused" },
         )));
-        let contract = serde_json::json!({
-            "plan": {"prefix_granularity": PAGE, "lcm_block_bytes": PAGE_BYTES, "num_lcm_blocks": PAGES-1,
-                "groups": [{"group_id":"full_attention","cache_blocks_per_lcm_block":1,"page_count":PAGES}],
-                "planes": [{"plane_id":"kv","bytes_per_lcm_block":PAGE_BYTES,"arena_offset_bytes":0}],
-                "fields": [{"group_id":"full_attention","field_id":"layer.0.kv","plane_id":"kv",
-                    "shape":[PAGE,4],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":PAGE_BYTES}],
-                "resident_block_bytes":null},
-            "group_specs":[{"group_id":"full_attention","attn_kind":"full_history","rows_per_page":PAGE,
-                "entry_stride_tokens":1,"sliding_window_tokens":null,"replayable":false,
-                "transfer_policy":"full_suffix","shard_count":1}],
-            "transfer_schema":{"fields":[]},"field_addresses":null
-        });
-        let member = Member {
-            geometry: rank_geometry(base),
-            bounds: vec![1],
-            disk_bounds: vec![],
-            regions: vec![(base, PAGES as u64 * PAGE_BYTES)],
-        };
-        let layout = Replica::register(
-            [9; 32],
-            contract.to_string().as_bytes(),
-            &[member.encode(0)],
-            true,
-        )
-        .unwrap();
+        let layout = test_layout(base, "local");
         let mut peer = Peer::start(
             PeerSettings {
                 incarnation,
                 ..peer_settings(&name)
             },
             0,
-            Arc::new(layout),
+            layout.clone(),
             Some(pl),
             scheduler.clone(),
             PeerTransfers {
@@ -595,6 +757,15 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
             300_000,
         )
         .unwrap();
+        let memory = remappable.then(|| Arc::new(MemoryProbe::default()));
+        if let Some(probe) = &memory {
+            peer.enable_memory_transitions(Box::new(TestRegistration {
+                probe: probe.clone(),
+                layouts: [layout].into(),
+                fail: false,
+                wait_for: None,
+            }));
+        }
         peer.start_versioned_progress(None).unwrap();
         let fe = Arc::new(FrontendState::default());
         let mesh = Listener::bind("127.0.0.1").unwrap();
@@ -609,21 +780,22 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
             Some(fe.clone()),
             Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
+                memory: memory.clone(),
             }),
             Some(peer),
             pd.map(|pd| Box::new(pd) as Box<dyn TransferPeer + Send>),
             1,
             stop.clone(),
         );
-        (name, scheduler, fe, thread)
+        (name, scheduler, fe, thread, memory)
     };
     let arena = Arena::new(200_000);
-    let (holder_name, holder, holder_fe, holder_thread) =
+    let (holder_name, holder, holder_fe, holder_thread, holder_memory) =
         start(1, 4096, Arc::new(arena.clone()), None);
     let (entered, entered_rx) = mpsc::channel();
     let (resume, resume_rx) = mpsc::channel();
     let (remote, incoming) = mpsc::channel();
-    let (_, reader, reader_fe, reader_thread) = start(
+    let (_, reader, reader_fe, reader_thread, reader_memory) = start(
         2,
         50_000,
         Arc::new(BlockedRead {
@@ -646,7 +818,7 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
     read.bootstrap_host = Some("127.0.0.1".into());
     read.bootstrap_port = Some(8998);
     read.bootstrap_room = Some(1);
-    read.peer_holder = Some(holder_name);
+    read.peer_holder = Some(holder_name.clone());
     read.peer_expected_tokens = Some(4 * PAGE as u64);
     reader_fe.push(EngineRequest::Add(read));
     entered_rx
@@ -660,6 +832,79 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
         ])
         .unwrap();
     assert_eq!(reader_fe.wait_finished("read"), "abort");
+    if remappable {
+        reader_fe.push(release_kv());
+        holder_fe.push(release_kv());
+        let (incoming, replies) = mpsc::channel();
+        let discovery = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
+        let callback = format!("127.0.0.1:{}", discovery.port());
+        // A release queued on the frontend has not closed discovery yet.
+        // Wait until the same event loop has entered its drain.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut holder_replies = 0;
+        loop {
+            holder_fe.push(query_scheduler_pause());
+            holder_replies += 1;
+            let ControlOutput::IsSchedulerPaused(reply) =
+                &holder_fe.wait_replies(holder_replies)[holder_replies - 1]
+            else {
+                panic!("release answered before the blocked read returned");
+            };
+            if reply.is_paused {
+                break;
+            }
+            assert!(Instant::now() < deadline, "holder did not enter the drain");
+        }
+        discovery
+            .versioned(&holder_name, &Message::LayoutReq(1, callback.clone()))
+            .unwrap();
+        assert_eq!(
+            replies.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        holder_fe.push(resume_scheduler());
+        let cancelled = holder_fe.wait_replies(holder_replies + 2);
+        assert!(matches!(&cancelled[holder_replies],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if !reply.success));
+        assert!(
+            matches!(&cancelled[holder_replies + 1], ControlOutput::ResumeScheduler(reply) if reply.success)
+        );
+        discovery
+            .versioned(&holder_name, &Message::LayoutReq(3, callback))
+            .unwrap();
+        let frames = replies
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled release did not restore the old layout");
+        assert!(matches!(
+            Message::decode(&frames[1], true),
+            Some(Message::LayoutReply(3, generation, _, _, _)) if generation.epoch == 1
+        ));
+        assert!(holder_memory.as_ref().unwrap().events().is_empty());
+        holder_fe.push(release_kv());
+
+        // Stop the business request and wait beyond the static READ timeout
+        // fallback. The holder must keep its earlier grant pinned all the way
+        // through the actual native completion.
+        let deadline = Instant::now() + Duration::from_millis(550);
+        while Instant::now() < deadline {
+            assert!(holder.lock().peer_stats().pinned_blocks > 0);
+            assert!(reader_memory.as_ref().unwrap().events().is_empty());
+            assert!(holder_memory.as_ref().unwrap().events().is_empty());
+            thread::sleep(Duration::from_millis(5));
+        }
+        resume.send(()).unwrap();
+        for (frontend, count) in [(&reader_fe, 1), (&holder_fe, holder_replies + 3)] {
+            assert!(matches!(&frontend.wait_replies(count)[count-1],
+                             ControlOutput::ReleaseMemoryOccupation(reply) if reply.success));
+        }
+        for probe in [reader_memory.unwrap(), holder_memory.unwrap()] {
+            assert_eq!(probe.events(), ["unregister", "unmap"]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader_thread.join().unwrap().unwrap();
+        holder_thread.join().unwrap().unwrap();
+        return;
+    }
     let flush = || {
         EngineRequest::Control(Box::new(ControlRequest::FlushCache(FlushCacheReqInput {
             rid: None,
@@ -670,11 +915,14 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
     assert!(
         matches!(&reader_fe.wait_replies(1)[0], ControlOutput::FlushCache(reply) if !reply.success)
     );
-    assert!(reader.lock().active_lcm_blocks() > 0);
+    assert_eq!(reader.lock().active_lcm_blocks(), 0);
+    assert!(reader.lock().peer_stats().landing_requests > 0);
     resume.send(()).unwrap();
 
     let until = Instant::now() + Duration::from_secs(5);
-    while reader.lock().active_lcm_blocks() != 0 || holder.lock().peer_stats().pinned_blocks != 0 {
+    while reader.lock().peer_stats().landing_requests != 0
+        || holder.lock().peer_stats().pinned_blocks != 0
+    {
         assert!(
             Instant::now() < until,
             "reader or holder did not retire the read"
@@ -694,6 +942,517 @@ fn cancelling_a_blocked_peer_read_holds_the_target_and_keeps_the_engine_serving(
     reader_fe.push(EngineRequest::Add(next));
     assert_eq!(reader_fe.wait_finished("after-cancel"), "length");
     stop.store(true, Ordering::Relaxed);
-    reader_thread.join().unwrap();
-    holder_thread.join().unwrap();
+    reader_thread.join().unwrap().unwrap();
+    holder_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn one_rank_registration_failure_rolls_back_all_restored_peers() {
+    peer_registration_case(true);
+}
+
+#[test]
+fn successful_remap_publishes_every_new_generation_but_holds_dispatch() {
+    peer_registration_case(false);
+}
+
+struct MemoryRank {
+    frontend: Arc<FrontendState>,
+    probe: Arc<MemoryProbe>,
+    thread: thread::JoinHandle<Result<(), LoopError>>,
+    endpoint: String,
+}
+
+fn paired_memory_ranks(
+    stop: &Arc<AtomicBool>,
+    registrations: [Option<TestRegistration>; 2],
+) -> Vec<MemoryRank> {
+    let listeners: Vec<_> = (0..registrations.len())
+        .map(|_| Listener::bind("127.0.0.1").unwrap())
+        .collect();
+    let addrs: Vec<_> = listeners
+        .iter()
+        .map(|listener| format!("127.0.0.1:{}", listener.port().unwrap()))
+        .collect();
+    listeners
+        .into_iter()
+        .zip(registrations)
+        .enumerate()
+        .map(|(rank, (listener, registration))| {
+            let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+            let name = format!("127.0.0.1:{}", pl.port());
+            let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+                &name, 5_000_000, 1, "Fused",
+            )));
+            let probe = registration
+                .as_ref()
+                .map(|r| r.probe.clone())
+                .unwrap_or_default();
+            let peer = registration.map(|registration| {
+                let mut peer = Peer::start(
+                    peer_settings(&name),
+                    0,
+                    test_layout(4096, "old"),
+                    Some(pl),
+                    scheduler.clone(),
+                    PeerTransfers {
+                        reader: Arc::new(Arena::new(200_000)),
+                        pusher: Arc::new(NoPushes),
+                    },
+                    300_000,
+                )
+                .unwrap();
+                peer.enable_memory_transitions(Box::new(registration));
+                peer.start_versioned_progress(None).unwrap();
+                peer
+            });
+            let frontend = Arc::new(FrontendState::default());
+            let thread = spawn_rank(
+                rank,
+                listener,
+                addrs.clone(),
+                vec![rank],
+                Some(vec![0, 1]),
+                scheduler,
+                Some(frontend.clone()),
+                Arc::new(DeviceHooks {
+                    peer_fence: peer.as_ref().map(Peer::fence),
+                    memory: Some(probe.clone()),
+                }),
+                peer,
+                None,
+                0,
+                stop.clone(),
+            );
+            MemoryRank {
+                frontend,
+                probe,
+                thread,
+                endpoint: name,
+            }
+        })
+        .collect()
+}
+
+fn peer_registration_case(registration_fails: bool) {
+    use ts_control::peer::{
+        net::PeerNet,
+        v1::{Generation, Key, Message, Offer},
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (continue_registration, delayed_rank) = mpsc::channel();
+    let registration = |wait_for, fail| TestRegistration {
+        probe: Arc::new(MemoryProbe::default()),
+        layouts: [test_layout(8192, "new")].into(),
+        fail,
+        wait_for,
+    };
+    let ranks = paired_memory_ranks(
+        &stop,
+        [
+            Some(registration(None, false)),
+            Some(registration(Some(delayed_rank), registration_fails)),
+        ],
+    );
+    for rank in &ranks {
+        rank.frontend
+            .push(release_regions(&["kv_cache", "acl_graph"]));
+    }
+    for rank in &ranks {
+        assert!(matches!(&rank.frontend.wait_replies(1)[0],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success));
+        assert_eq!(rank.probe.events(), ["unregister", "unmap"]);
+    }
+    for rank in &ranks {
+        rank.frontend.push(resume_kv());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ranks
+        .iter()
+        .all(|rank| rank.probe.events().contains(&"register"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "both ranks did not begin registration"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let (incoming, replies) = mpsc::channel();
+    let probe = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
+    let callback = format!("127.0.0.1:{}", probe.port());
+    for (idx, rank) in ranks.iter().enumerate() {
+        probe
+            .versioned(
+                &rank.endpoint,
+                &Message::LayoutReq(idx as u64 + 1, callback.clone()),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        replies.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    continue_registration.send(()).unwrap();
+    if registration_fails {
+        for rank in ranks {
+            assert!(rank
+                .thread
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("peer cache remains paused"));
+            assert_eq!(
+                rank.probe.events(),
+                [
+                    "unregister",
+                    "unmap",
+                    "remap",
+                    "fenced",
+                    "register",
+                    "unregister"
+                ]
+            );
+            assert_eq!(rank.frontend.replies.lock().unwrap().len(), 1);
+        }
+        return;
+    }
+
+    for (idx, rank) in ranks.iter().enumerate() {
+        assert!(matches!(&rank.frontend.wait_replies(2)[1],
+                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success));
+        assert_eq!(
+            rank.probe.events(),
+            ["unregister", "unmap", "remap", "fenced", "register"]
+        );
+        let lookup_id = idx as u64 + 10;
+        probe
+            .versioned(
+                &rank.endpoint,
+                &Message::LayoutReq(lookup_id, callback.clone()),
+            )
+            .unwrap();
+        let frames = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        let Some(Message::LayoutReply(id, generation, semantic, _, descriptor)) =
+            Message::decode(&frames[1], true)
+        else {
+            panic!("expected the resumed peer layout");
+        };
+        assert_eq!(id, lookup_id);
+        assert_eq!(generation.name, rank.endpoint);
+        assert_eq!(generation.epoch, 2);
+        let layout = Replica::decode(semantic, descriptor).unwrap();
+        assert_eq!(layout.members[0].geometry.session, "new");
+        assert_eq!(layout.members[0].geometry.device[0].address, 8192);
+        let key = Key {
+            reader: Generation {
+                name: callback.clone(),
+                incarnation: 7,
+                epoch: 1,
+            },
+            holder: Generation {
+                epoch: 1,
+                ..generation
+            },
+            lease: lookup_id,
+        };
+        let offer = Offer {
+            id: 7,
+            end: PAGE,
+            manifest: [0; 32],
+        };
+        probe
+            .versioned(&rank.endpoint, &Message::Pin(key.clone(), offer.clone()))
+            .unwrap();
+        let frames = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            Message::decode(&frames[1], true),
+            Some(Message::Grant(key, offer, false))
+        );
+        rank.frontend.push(add_req("held", vec![1, 2, 3], 1));
+        rank.frontend.push(resume_regions(&["acl_graph"]));
+    }
+    for rank in &ranks {
+        assert!(matches!(&rank.frontend.wait_replies(3)[2],
+                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success));
+        rank.frontend.push(query_scheduler_pause());
+        assert!(matches!(&rank.frontend.wait_replies(4)[3],
+                         ControlOutput::IsSchedulerPaused(reply) if reply.is_paused));
+        assert!(rank.frontend.finished.lock().unwrap().is_empty());
+    }
+    for rank in &ranks {
+        rank.frontend.push(resume_scheduler());
+    }
+    for rank in &ranks {
+        assert!(matches!(&rank.frontend.wait_replies(5)[4],
+                         ControlOutput::ResumeScheduler(reply) if reply.success));
+        assert_eq!(rank.frontend.wait_finished("held"), "length");
+        rank.frontend.push(release_regions(&["weights"]));
+    }
+    for rank in &ranks {
+        assert!(matches!(&rank.frontend.wait_replies(6)[5],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success));
+        rank.frontend
+            .push(add_req("weights-only", vec![4, 5, 6], 1));
+        rank.frontend.push(resume_regions(&["weights"]));
+    }
+    for rank in &ranks {
+        assert!(matches!(&rank.frontend.wait_replies(7)[6],
+                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success));
+        assert_eq!(rank.frontend.wait_finished("weights-only"), "length");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for rank in ranks {
+        rank.thread.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn mixed_remappable_participation_refuses_memory_and_weight_calls() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let ranks = paired_memory_ranks(
+        &stop,
+        [
+            Some(TestRegistration {
+                probe: Arc::new(MemoryProbe::default()),
+                layouts: [test_layout(8192, "new")].into(),
+                fail: false,
+                wait_for: None,
+            }),
+            None,
+        ],
+    );
+    for rank in &ranks {
+        rank.frontend.push(release_kv());
+        rank.frontend.push(EngineRequest::Control(Box::new(
+            ControlRequest::UpdateWeightsFromMooncake(UpdateWeightsFromMooncakeReqInput {
+                version: 2,
+                weight_version: None,
+                flush_cache: true,
+                snapshot: None,
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )));
+        rank.frontend
+            .push(add_req("still-serving", vec![1, 2, 3], 1));
+    }
+    for rank in &ranks {
+        let replies = rank.frontend.wait_replies(2);
+        assert!(
+            matches!(&replies[0], ControlOutput::ReleaseMemoryOccupation(reply)
+                         if !reply.success && reply.message.contains("every rank in the memory domain"))
+        );
+        assert!(
+            matches!(&replies[1], ControlOutput::UpdateWeightsFromMooncake(reply)
+                         if !reply.success && reply.message.contains("every rank in the memory domain"))
+        );
+        assert_eq!(rank.frontend.wait_finished("still-serving"), "length");
+        assert!(rank.probe.events().is_empty());
+    }
+    stop.store(true, Ordering::Relaxed);
+    for rank in ranks {
+        rank.thread.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() {
+    use ts_control::peer::{geometry::Spans, read::PageReader};
+
+    const STRIDE: u64 = 32_768;
+    struct CachingReader {
+        arena: Arena,
+        bases: StdMutex<HashMap<String, u64>>,
+        reads: mpsc::Sender<(String, Vec<u8>)>,
+    }
+    impl PageReader for CachingReader {
+        fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+            // Model a transfer engine that keeps the first mapping of a
+            // transport address. A stale native READ would return A's bytes.
+            let advertised = (spans.sources[0] / STRIDE) * STRIDE;
+            let base = *self
+                .bases
+                .lock()
+                .unwrap()
+                .entry(session.to_owned())
+                .or_insert(advertised);
+            let mut cached = spans.clone();
+            for source in &mut cached.sources {
+                *source = base + (*source - advertised);
+            }
+            self.arena.read(session, &cached)?;
+            let bytes = self
+                .arena
+                .read_bytes(cached.destinations[0], cached.lengths[0] as usize);
+            self.reads.send((session.to_owned(), bytes)).unwrap();
+            Ok(())
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = |initial, layouts, reader: Arc<dyn PageReader>| {
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let name = format!("127.0.0.1:{}", listener.port());
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name, 5_000_000, 1, "Fused",
+        )));
+        let probe = Arc::new(MemoryProbe::default());
+        let mut peer = Peer::start(
+            peer_settings(&name),
+            0,
+            initial,
+            Some(listener),
+            scheduler.clone(),
+            PeerTransfers {
+                reader,
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
+        )
+        .unwrap();
+        peer.enable_memory_transitions(Box::new(TestRegistration {
+            probe: probe.clone(),
+            layouts,
+            fail: false,
+            wait_for: None,
+        }));
+        peer.start_versioned_progress(None).unwrap();
+        let frontend = Arc::new(FrontendState::default());
+        let listener = Listener::bind("127.0.0.1").unwrap();
+        let address = format!("127.0.0.1:{}", listener.port().unwrap());
+        let thread = spawn_rank(
+            0,
+            listener,
+            vec![address],
+            vec![0],
+            None,
+            scheduler.clone(),
+            Some(frontend.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                memory: Some(probe.clone()),
+            }),
+            Some(peer),
+            None,
+            0,
+            stop.clone(),
+        );
+        (
+            MemoryRank {
+                frontend,
+                probe,
+                thread,
+                endpoint: name,
+            },
+            scheduler,
+        )
+    };
+    let arena = Arena::new(6 * STRIDE as usize);
+    for (base, byte) in [(STRIDE, 11), (2 * STRIDE, 22), (3 * STRIDE, 33)] {
+        arena.write(base, &[byte; PAGE_BYTES as usize * PAGES]);
+    }
+    let (holder_a, _) = start(
+        test_layout(STRIDE, "reused"),
+        [test_layout(2 * STRIDE, "a-new")].into(),
+        Arc::new(arena.clone()),
+    );
+    let (holder_b, _) = start(
+        test_layout(4 * STRIDE, "b-old"),
+        [
+            test_layout(3 * STRIDE, "reused"),
+            test_layout(3 * STRIDE, "b-new"),
+        ]
+        .into(),
+        Arc::new(arena.clone()),
+    );
+    let (native, reads) = mpsc::channel();
+    let (reader, scheduler) = start(
+        test_layout(5 * STRIDE, "reader"),
+        VecDeque::new(),
+        Arc::new(CachingReader {
+            arena,
+            bases: StdMutex::default(),
+            reads: native,
+        }),
+    );
+
+    let prefix: Vec<_> = (1..=48 * PAGE).collect();
+    let seed = |rank: &MemoryRank, rid| {
+        rank.frontend.push(add_req(rid, prefix.clone(), 1));
+        assert_eq!(rank.frontend.wait_finished(rid), "length");
+    };
+    let cycle = |rank: &MemoryRank, previous_replies| {
+        rank.frontend.push(release_kv());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 1)[previous_replies],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success)
+        );
+        rank.frontend.push(resume_kv());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 2)[previous_replies + 1],
+                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success)
+        );
+        rank.frontend.push(resume_scheduler());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 3)[previous_replies + 2],
+                         ControlOutput::ResumeScheduler(reply) if reply.success)
+        );
+    };
+    let mut flush_count = 0;
+    let mut read = |holder: &MemoryRank, rid| {
+        reader.frontend.push(EngineRequest::Control(Box::new(
+            ControlRequest::FlushCache(FlushCacheReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )));
+        flush_count += 1;
+        assert!(
+            matches!(&reader.frontend.wait_replies(flush_count)[flush_count-1],
+                         ControlOutput::FlushCache(reply) if reply.success)
+        );
+        let mut tokens = prefix.clone();
+        tokens.push(900);
+        let EngineRequest::Add(mut request) = add_req(rid, tokens, 1) else {
+            unreachable!()
+        };
+        request.peer_holder = Some(holder.endpoint.clone());
+        request.peer_expected_tokens = Some(prefix.len() as u64);
+        reader.frontend.push(EngineRequest::Add(request));
+        assert_eq!(reader.frontend.wait_finished(rid), "length");
+        reads.try_iter().collect::<Vec<_>>()
+    };
+    let check_bytes = |reports: Vec<(String, Vec<u8>)>, session, value| {
+        assert!(!reports.is_empty(), "no Device READ for {session}");
+        for (reported_session, bytes) in reports {
+            assert_eq!(reported_session, session);
+            assert!(!bytes.is_empty());
+            assert!(bytes.iter().all(|&byte| byte == value));
+        }
+    };
+
+    seed(&holder_a, "seed-a");
+    check_bytes(read(&holder_a, "read-a"), "reused", 11);
+    cycle(&holder_a, 0);
+    seed(&holder_a, "seed-a-recovered");
+    assert!(read(&holder_a, "stale-layout").is_empty());
+    check_bytes(read(&holder_a, "rediscovered-layout"), "a-new", 22);
+
+    cycle(&holder_b, 0);
+    seed(&holder_b, "seed-b-reused");
+    let failed = scheduler.lock().peer_stats().failed_landings;
+    assert!(read(&holder_b, "reused-address").is_empty());
+    assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+    cycle(&holder_b, 3);
+    seed(&holder_b, "seed-b-fresh");
+    assert!(read(&holder_b, "stale-b-layout").is_empty());
+    check_bytes(read(&holder_b, "read-b-fresh"), "b-new", 33);
+    assert!(reader.probe.events().is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    for rank in [reader, holder_a, holder_b] {
+        rank.thread.join().unwrap().unwrap();
+    }
 }

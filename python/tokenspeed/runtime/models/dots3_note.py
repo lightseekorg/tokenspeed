@@ -542,6 +542,9 @@ class Dots3NoteDecoderLayer(DeepseekV3DecoderLayer):
         mlp = super().resolve_mlp(prefix)
         if self.is_moe_layer:
             mlp.gate = Dots3NoteRouter(mlp.gate)
+            # The fused router kernel rounds logits to the weight dtype;
+            # this router keeps them in FP32.
+            mlp.router_topk_fused = False
         return mlp
 
 

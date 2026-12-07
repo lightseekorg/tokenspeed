@@ -72,13 +72,20 @@ def parser():
         "--timing-source",
         choices=("plain-request-stats", "pd-prefill-trace"),
         required=True,
+        help=(
+            "plain-request-stats for isolated plain runs; pd-prefill-trace is a "
+            "legacy mode for historical P-side TTFTBreakdown logs only"
+        ),
     )
     imp.add_argument("--max-queue-ms", type=positive, required=True)
     imp.add_argument(
         "--queue-source",
         choices=("request-stats", "server-accepted", "pd-admission"),
         required=True,
-        help="start of the isolation check: frontend creation, server acceptance, or PD admission phase",
+        help=(
+            "start of the isolation check: frontend creation, server acceptance, "
+            "or the legacy PD trace's bootstrap-to-dispatch admission phase"
+        ),
     )
     imp.add_argument("--max-prefix-shortfall", type=int, required=True)
     imp.add_argument("--output", required=True)

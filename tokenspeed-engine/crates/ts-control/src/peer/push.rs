@@ -67,6 +67,8 @@ const UNKNOWN: &[u8] = b"u";
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// How often a multi-holder push polls the reader's seal flag and cancel timers.
 const SEAL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How often the holder checks for a disk backend failure while awaiting a read.
+const DISK_READ_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Grace window before an unacknowledged multi-holder cancel signals early freeze
 /// so the business request falls back locally while cancels retry in background.
 const CANCEL_FREEZE_WAIT: Duration = Duration::from_secs(1);
@@ -430,6 +432,8 @@ struct Slots {
     bound: Duration,
     pool: Mutex<SlotPool>,
     returned: Condvar,
+    #[cfg(test)]
+    clock: Option<Arc<Mutex<Instant>>>,
 }
 
 struct SlotPool {
@@ -468,12 +472,22 @@ impl Slots {
                 owners: HashMap::new(),
             }),
             returned: Condvar::new(),
+            #[cfg(test)]
+            clock: None,
         }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return *clock.lock();
+        }
+        Instant::now()
     }
 
     fn has_available_slots(&self) -> bool {
         let mut pool = self.pool.lock();
-        pool.reap(Instant::now());
+        pool.reap(self.now());
         pool.owners.values().filter(|o| o.quarantined).count() < self.total
     }
 
@@ -502,7 +516,7 @@ impl Slots {
     fn take(&self, deadline: Instant, cancelled: &AtomicBool) -> Option<SlotGuard<'_>> {
         let mut pool = self.pool.lock();
         loop {
-            let now = Instant::now();
+            let now = self.now();
             if cancelled.load(Ordering::Acquire) || now >= deadline {
                 return None;
             }
@@ -521,12 +535,12 @@ impl Slots {
     }
     fn try_take(&self) -> Option<SlotGuard<'_>> {
         let mut pool = self.pool.lock();
-        pool.reap(Instant::now());
+        pool.reap(self.now());
         self.acquire(&mut pool)
     }
     fn free_count(&self) -> usize {
         let mut pool = self.pool.lock();
-        pool.reap(Instant::now());
+        pool.reap(self.now());
         pool.free.len()
     }
     fn wake_all(&self) {
@@ -569,7 +583,7 @@ impl SlotGuard<'_> {
             .get_mut(&self.slot)
             .filter(|o| o.serial == self.serial)
         {
-            let until = Instant::now() + self.slots.bound;
+            let until = self.slots.now() + self.slots.bound;
             o.reusable_at = Some(o.reusable_at.map_or(until, |old| old.min(until)));
             o.quarantined = true;
             self.slots.returned.notify_all();
@@ -831,11 +845,23 @@ enum CancelAck {
     Finished { unknown: bool },
 }
 
+#[cfg(test)]
+type ReadCompletionHook = Arc<dyn Fn(usize, JobReport) + Send + Sync>;
+
 /// A push the holder runs, and whether the reader cancelled it.
 struct Running {
     offer: Option<(u64, u64)>,
     revoked_at: std::sync::OnceLock<Instant>,
     cancelled: AtomicBool,
+    #[cfg(test)]
+    /// Reports the number of blocks written and reads admitted before each poll.
+    read_poll: Option<mpsc::Sender<(usize, usize)>>,
+    #[cfg(test)]
+    before_read_completion: Option<ReadCompletionHook>,
+    #[cfg(test)]
+    after_read_completion: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    #[cfg(test)]
+    reads_cancelled: Option<mpsc::Sender<()>>,
     /// State machine preventing lost `Cancelled`/`Unknown` ACKs when Cancel races finish.
     ack: Mutex<CancelAck>,
 }
@@ -846,6 +872,14 @@ impl Running {
             offer,
             revoked_at: Default::default(),
             cancelled: AtomicBool::new(false),
+            #[cfg(test)]
+            read_poll: None,
+            #[cfg(test)]
+            before_read_completion: None,
+            #[cfg(test)]
+            after_read_completion: None,
+            #[cfg(test)]
+            reads_cancelled: None,
             ack: Mutex::new(CancelAck::Pending(None)),
         }
     }
@@ -936,6 +970,7 @@ struct HolderState {
     active_offers: Mutex<HashMap<(u64, u64), Instant>>,
     offer_accept_window: Duration,
     offer_push_deadline: Duration,
+    coalesce: bool,
 }
 
 /// Bounded FIFO push queue supporting O(Q) removal of cancelled queued items
@@ -1024,7 +1059,13 @@ struct Holder {
 impl Holder {
     #[cfg(test)]
     fn new(source: PushSource) -> Result<Self, String> {
-        Self::new_with_offer_windows(source, OFFER_PUSH_ACCEPT_WINDOW, OFFER_PUSH_DEADLINE)
+        Self::with_bound_and_coalesce(
+            source,
+            OFFER_PUSH_ACCEPT_WINDOW,
+            OFFER_PUSH_DEADLINE,
+            Duration::from_millis(super::DEFAULT_RETIREMENT_BOUND_MS.into()),
+            true,
+        )
     }
 
     #[cfg(test)]
@@ -1033,11 +1074,12 @@ impl Holder {
         offer_accept_window: Duration,
         offer_push_deadline: Duration,
     ) -> Result<Self, String> {
-        Self::with_bound(
+        Self::with_bound_and_coalesce(
             source,
             offer_accept_window,
             offer_push_deadline,
             Duration::from_millis(super::DEFAULT_RETIREMENT_BOUND_MS.into()),
+            true,
         )
     }
 
@@ -1046,6 +1088,22 @@ impl Holder {
         offer_accept_window: Duration,
         offer_push_deadline: Duration,
         bound: Duration,
+    ) -> Result<Self, String> {
+        Self::with_bound_and_coalesce(
+            source,
+            offer_accept_window,
+            offer_push_deadline,
+            bound,
+            !coalescing_disabled_cached(),
+        )
+    }
+
+    fn with_bound_and_coalesce(
+        source: PushSource,
+        offer_accept_window: Duration,
+        offer_push_deadline: Duration,
+        bound: Duration,
+        coalesce: bool,
     ) -> Result<Self, String> {
         if bound.is_zero() {
             return Err("peer DMA retirement bound must be positive".into());
@@ -1076,6 +1134,7 @@ impl Holder {
             active_offers: Mutex::new(HashMap::new()),
             offer_accept_window,
             offer_push_deadline,
+            coalesce,
         });
         let worker_count = slots.clamp(1, MAX_PUSH_WORKERS);
         let queue = Arc::new(PushQueue::new());
@@ -1421,17 +1480,34 @@ impl Holder {
     }
 }
 
+const COALESCE_ENV_VAR: &str = "TOKENSPEED_PEER_PUSH_COALESCE";
+
+fn coalescing_disabled() -> bool {
+    std::env::var(COALESCE_ENV_VAR)
+        .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
+}
+
+fn coalescing_disabled_cached() -> bool {
+    static COALESCE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COALESCE_DISABLED.get_or_init(coalescing_disabled)
+}
+
 impl HolderState {
-    /// Gather-packs consecutive spans whose remote destination addresses are
+    /// Coalesces consecutive spans whose remote destination addresses are
     /// contiguous (`dst[i+1] == dst[i] + len[i]`, e.g. `D(TP1, Disk) -> P(TP8)`
     /// head-sharded 256B DFLASH SWA slices) into already-registered staging
-    /// memory, collapsing `1,536 x 256B` RDMA WRITE WQEs into `12 x 32KB`
-    /// without changing the wire protocol.
+    /// memory, collapsing `1,536 x 256B` RDMA WRITE entries into `12 x 32KB`
+    /// without changing the wire protocol. Contiguous source ranges are merged
+    /// directly. Only fragmented source ranges need packing.
     ///
     /// Safety across reader memory regions: `PeerReadPlan::plan` partitions
     /// `PushItem`s by destination registered memory region, so every
     /// `batch_spans` lies strictly inside a single reader MR and coalescing
     /// contiguous destinations can never span adjacent reader registrations.
+    ///
+    /// Callers must validate `batch_spans` against `range_size` and pass a
+    /// `base` inside the staging `ring`; both preconditions are checked with
+    /// `debug_assert!`.
     fn build_write_spans<'a>(
         &'a self,
         ring: usize,
@@ -1440,83 +1516,68 @@ impl HolderState {
         allow_in_place: bool,
         batch_spans: &[PushSpan],
     ) -> (Spans, Option<SlotGuard<'a>>) {
-        static COALESCE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *COALESCE_ENABLED.get_or_init(|| {
-            std::env::var("TOKENSPEED_PEER_PUSH_COALESCE")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true)
-        });
-        let raw = || {
+        debug_assert!(
+            validate_spans(batch_spans, range_size as u64),
+            "batch_spans must be validated against range_size"
+        );
+        debug_assert!(base as usize >= ring, "base precedes the staging ring");
+        let direct = |spans: &[PushSpan]| {
             (
                 Spans {
-                    sources: batch_spans.iter().map(|span| base + span.offset).collect(),
-                    destinations: batch_spans.iter().map(|span| span.address).collect(),
-                    lengths: batch_spans.iter().map(|span| span.length).collect(),
+                    sources: spans.iter().map(|span| base + span.offset).collect(),
+                    destinations: spans.iter().map(|span| span.address).collect(),
+                    lengths: spans.iter().map(|span| span.length).collect(),
                     host_bytes: 0,
                 },
                 None,
             )
         };
-        if !enabled || batch_spans.len() < 2 {
-            return raw();
+        if !self.coalesce || batch_spans.len() < 2 {
+            return direct(batch_spans);
         }
-        // Identify maximal runs of consecutive spans targeting contiguous remote
-        // addresses.
-        let mut runs: Vec<(usize, usize, u64)> = Vec::new();
-        let mut pack_bytes: usize = 0;
-        let mut has_merged = false;
-        let mut i = 0;
-        while i < batch_spans.len() {
-            let start = i;
-            let mut total = batch_spans[i].length;
-            let mut end_addr = match batch_spans[i].address.checked_add(batch_spans[i].length) {
-                Some(a) => a,
-                None => return raw(),
-            };
-            i += 1;
-            while i < batch_spans.len() && batch_spans[i].address == end_addr {
-                total = match total.checked_add(batch_spans[i].length) {
-                    Some(t) => t,
-                    None => return raw(),
-                };
-                end_addr = match end_addr.checked_add(batch_spans[i].length) {
-                    Some(a) => a,
-                    None => return raw(),
-                };
-                i += 1;
-            }
-            if i - start > 1 {
-                has_merged = true;
-                pack_bytes = match usize::try_from(total)
-                    .ok()
-                    .and_then(|n| pack_bytes.checked_add(n))
+        // Validation bounds both ends of each span. Merging adjacent spans
+        // preserves those bounds and requires no staging space.
+        let mut coalesced: Vec<PushSpan> = Vec::with_capacity(batch_spans.len());
+        for &span in batch_spans {
+            match coalesced.last_mut() {
+                Some(prev)
+                    if prev.address + prev.length == span.address
+                        && prev.offset + prev.length == span.offset =>
                 {
-                    Some(n) => n,
-                    None => return raw(),
-                };
+                    prev.length += span.length;
+                }
+                _ => coalesced.push(span),
             }
-            runs.push((start, i, total));
         }
-        if !has_merged || pack_bytes == 0 {
-            return raw();
+        // A destination-contiguous run with multiple remaining spans has
+        // fragmented sources. Count only those bytes for tail or spare packing.
+        let runs = || coalesced.chunk_by(|prev, next| prev.address + prev.length == next.address);
+        let mut run_count = 0;
+        let mut pack_bytes = 0usize;
+        for run in runs() {
+            run_count += 1;
+            if let [first, .., last] = run {
+                let run_bytes = last.address + last.length - first.address;
+                let Some(bytes) = usize::try_from(run_bytes)
+                    .ok()
+                    .and_then(|len| pack_bytes.checked_add(len))
+                else {
+                    return direct(&coalesced);
+                };
+                pack_bytes = bytes;
+            }
+        }
+        if pack_bytes == 0 {
+            return direct(&coalesced);
         }
         let slot_bytes = self.source.slot_bytes;
-        let src_slot_off = match usize::try_from(base).ok().and_then(|b| b.checked_sub(ring)) {
-            Some(off) => off,
-            None => return raw(),
-        };
-        // Fast path 1 (zero extra slot contention, zero locks): pack into unused
-        // tail of the same registered staging slot when `range_size + pack_bytes <= slot_bytes`.
-        // Fast path 2 (zero extra slot contention, works even when `range_size == slot_bytes`):
-        // in-place monotonic compaction to offset 0 of the same slot when this is the sole batch
-        // for the block and all spans are strictly ascending and non-overlapping in source offset.
-        // Fast path 3: borrow a free staging slot if available.
+        let src_slot_off = base as usize - ring;
         let can_in_place = allow_in_place
-            && batch_spans.windows(2).all(|w| {
-                w[0].offset
-                    .checked_add(w[0].length)
-                    .is_some_and(|e| e <= w[1].offset)
-            });
+            && coalesced
+                .windows(2)
+                .all(|w| w[0].offset + w[0].length <= w[1].offset);
+        // Prefer the unused tail, then compact the entire sole batch in place,
+        // then borrow a spare slot for just the fragmented runs.
         let (pack_ring_off, in_place_all, pack_guard) = if range_size
             .checked_add(pack_bytes)
             .is_some_and(|end| end <= slot_bytes)
@@ -1527,38 +1588,41 @@ impl HolderState {
         } else if pack_bytes <= slot_bytes {
             match self.slots.try_take() {
                 Some(guard) => (guard.index() * slot_bytes, false, Some(guard)),
-                None => return raw(),
+                None => return direct(&coalesced),
             }
         } else {
-            return raw();
+            return direct(&coalesced);
         };
 
-        let mut sources = Vec::with_capacity(runs.len());
-        let mut destinations = Vec::with_capacity(runs.len());
-        let mut lengths = Vec::with_capacity(runs.len());
+        let mut sources = Vec::with_capacity(run_count);
+        let mut destinations = Vec::with_capacity(run_count);
+        let mut lengths = Vec::with_capacity(run_count);
         let mut cursor: usize = 0;
-        for (start, end, total) in runs {
-            if !in_place_all && end - start == 1 {
-                let span = batch_spans[start];
-                sources.push(base + span.offset);
-                destinations.push(span.address);
-                lengths.push(span.length);
+        for run in runs() {
+            let first = run[0];
+            destinations.push(first.address);
+            if run.len() == 1 && !in_place_all {
+                sources.push(base + first.offset);
+                lengths.push(first.length);
             } else {
-                let run_src = (ring + pack_ring_off + cursor) as u64;
-                for span in &batch_spans[start..end] {
+                let run_start = cursor;
+                sources.push((ring + pack_ring_off + run_start) as u64);
+                for span in run {
                     let src_off = src_slot_off + span.offset as usize;
                     let dst_off = pack_ring_off + cursor;
                     let len = span.length as usize;
                     if in_place_all {
+                        // The cursor starts at the slot base, at or before the
+                        // first source. Ordered, disjoint spans preserve that
+                        // bound after each move, including across runs.
+                        debug_assert!(dst_off <= src_off);
                         self.source.ring.move_within(src_off, dst_off, len);
                     } else {
                         self.source.ring.copy_within(src_off, dst_off, len);
                     }
                     cursor += len;
                 }
-                sources.push(run_src);
-                destinations.push(batch_spans[start].address);
-                lengths.push(total);
+                lengths.push((cursor - run_start) as u64);
             }
         }
         (
@@ -1572,10 +1636,9 @@ impl HolderState {
         )
     }
 
-    /// Runs one push to its end: every block read into a slot and written to
-    /// the reader, within the job budget and the active offer deadline.
-    /// Reports whether every block landed, or whether an RDMA write error left
-    /// remote write retirement unknown.
+    /// Reads and writes blocks within the job budget and active offer deadline.
+    /// The deadline limits new I/O. A successful final write can retire after it
+    /// if the job is still live. An RDMA write error leaves retirement unknown.
     fn run(
         &self,
         session: &str,
@@ -1587,7 +1650,9 @@ impl HolderState {
         static PUSHES: Lanes = Lanes::new("Peer push");
         let lane = PUSHES.hold();
         let begin_ns = profile::now_ns();
-        if job.cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+        let stopped =
+            |ok: bool| !ok || job.cancelled.load(Ordering::Acquire) || self.slots.now() >= deadline;
+        if stopped(true) {
             return RunOutcome::RetiredFailed;
         }
         if self.source.executor.broken() {
@@ -1633,7 +1698,7 @@ impl HolderState {
 
         let ring = self.source.ring.address();
         let (done, completions) = mpsc::channel::<(usize, usize, bool)>();
-        let mut next = 0;
+        let mut next_block = 0;
         let mut written = 0;
         struct InflightRead<'a> {
             slot: Option<SlotGuard<'a>>,
@@ -1652,175 +1717,265 @@ impl HolderState {
         let mut cancelled_reads = false;
         let mut ok = true;
         let mut write_failed = false;
-        let stopped =
-            |ok: bool| !ok || job.cancelled.load(Ordering::Acquire) || Instant::now() >= deadline;
+        let drain_cap = (self.slots.max_per_job / 2).max(1);
         loop {
-            // Reads go ahead of the writes, bounded per job so one large push
-            // never monopolizes every staging slot in the shared ring.
-            while next < blocks.len() && inflight.len() < self.slots.max_per_job && !stopped(ok) {
-                let slot = if inflight.is_empty() {
-                    self.slots.take(deadline, &job.cancelled)
-                } else {
-                    self.slots.try_take()
-                };
-                let Some(slot_guard) = slot else { break };
-                let slot_idx = slot_guard.index();
-                let range = blocks[next].range;
-                let done = done.clone();
-                let index = next;
-                if stopped(ok) {
-                    break;
-                }
-                slot_guard.set_cutoff(Some(deadline));
-                let submitted = self.source.executor.submit(
-                    Job {
-                        direction: Direction::Read,
-                        ios: vec![Io {
-                            file_offset: range.offset as u64,
-                            address: ring + slot_idx * self.source.slot_bytes,
-                            len: range.size,
-                        }],
-                    },
-                    move |report: JobReport| {
-                        let _ = done.send((index, slot_idx, report.outcome.is_ok()));
-                    },
-                );
-                match submitted {
-                    Ok(job_id) => {
-                        inflight.insert(
-                            slot_idx,
-                            InflightRead {
-                                slot: Some(slot_guard),
-                                executor: &self.source.executor,
-                                job_id,
-                                completed: false,
-                            },
-                        );
-                        next += 1;
-                    }
-                    Err(_) => {
-                        ok = false;
+            #[cfg(test)]
+            let mut submitted_reads = 0;
+            let remaining_blocks = blocks.len().saturating_sub(next_block);
+            let quota = self.slots.max_per_job.saturating_sub(inflight.len());
+            // Refill whenever slots are available so disk queue depth stays
+            // full; batch refills still form whenever multiple completions
+            // retire before the next submission.
+            if !stopped(ok) && remaining_blocks > 0 && quota > 0 {
+                let mut wave = Vec::new();
+                for _ in 0..quota.min(remaining_blocks) {
+                    if stopped(ok) {
                         break;
                     }
+                    let slot = if inflight.is_empty() && wave.is_empty() {
+                        self.slots.take(deadline, &job.cancelled)
+                    } else {
+                        self.slots.try_take()
+                    };
+                    let Some(slot_guard) = slot else { break };
+                    wave.push(slot_guard);
                 }
+                if !wave.is_empty() && !stopped(ok) {
+                    let jobs: Vec<_> = wave
+                        .iter()
+                        .enumerate()
+                        .map(|(wave_index, slot_guard)| {
+                            let index = next_block + wave_index;
+                            let slot_idx = slot_guard.index();
+                            let range = blocks[index].range;
+                            let done = done.clone();
+                            #[cfg(test)]
+                            let before_read_completion = job.before_read_completion.clone();
+                            #[cfg(test)]
+                            let after_read_completion = job.after_read_completion.clone();
+                            // Arm reuse before the executor can issue DMA.
+                            slot_guard.set_cutoff(Some(deadline));
+                            (
+                                Job {
+                                    direction: Direction::Read,
+                                    ios: vec![Io {
+                                        file_offset: range.offset as u64,
+                                        address: ring + slot_idx * self.source.slot_bytes,
+                                        len: range.size,
+                                    }],
+                                },
+                                move |report: JobReport| {
+                                    let read = report.outcome.is_ok();
+                                    // The holder retires the slot after receiving this completion.
+                                    #[cfg(test)]
+                                    if let Some(before_read_completion) = before_read_completion {
+                                        before_read_completion(index, report);
+                                    }
+                                    let _ = done.send((index, slot_idx, read));
+                                    #[cfg(test)]
+                                    if let Some(after_read_completion) = after_read_completion {
+                                        after_read_completion(index);
+                                    }
+                                },
+                            )
+                        })
+                        .collect();
+                    match self.source.executor.submit_batch(jobs) {
+                        Ok(ids) => {
+                            debug_assert_eq!(ids.len(), wave.len());
+                            next_block += ids.len();
+                            #[cfg(test)]
+                            {
+                                submitted_reads = ids.len();
+                            }
+                            for (job_id, slot_guard) in ids.into_iter().zip(wave) {
+                                inflight.insert(
+                                    slot_guard.index(),
+                                    InflightRead {
+                                        slot: Some(slot_guard),
+                                        executor: &self.source.executor,
+                                        job_id,
+                                        completed: false,
+                                    },
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            // Rejection queues no reads. Clear the cutoffs for immediate reuse.
+                            for slot_guard in &wave {
+                                slot_guard.set_cutoff(None);
+                            }
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            // The written count determines whether a stop left work unfinished.
+            if inflight.is_empty() {
+                break;
             }
             if stopped(ok) && !cancelled_reads {
                 cancelled_reads = true;
                 for entry in inflight.values() {
                     self.source.executor.cancel(entry.job_id);
                 }
-            }
-            if inflight.is_empty() {
-                break;
-            }
-            let (index, slot_idx, read) = match completions.recv_timeout(Duration::from_millis(50))
-            {
-                Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.source.executor.broken() {
-                        tracing::error!(
-                            inflight = inflight.len(),
-                            "holder Disk executor broke down during peer push; retiring push without reusing unretired staging slots"
-                        );
-                        // The kernel may still write into these staging slots;
-                        // quarantine their SlotGuards so no future push reuses them.
-                        for (_, mut entry) in inflight.drain() {
-                            entry.completed = true;
-                            if let Some(slot_guard) = entry.slot.take() {
-                                slot_guard.quarantine();
-                            }
-                        }
-                        ok = false;
-                        break;
-                    }
-                    continue;
+                #[cfg(test)]
+                if let Some(reads_cancelled) = &job.reads_cancelled {
+                    let _ = reads_cancelled.send(());
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            let Some(mut entry) = inflight.remove(&slot_idx) else {
-                continue;
-            };
-            entry.completed = true;
-            let mut slot_guard = entry.slot.take();
-            // Reacquire exclusive CPU access before reading or packing bytes.
-            ok &= read && slot_guard.as_ref().is_some_and(|g| g.set_cutoff(None));
-            if !stopped(ok) {
-                let base = (ring + slot_idx * self.source.slot_bytes) as u64;
-                let range_size = blocks[index].range.size;
-                let mut block_ok = true;
-                let allow_in_place = blocks[index].batches.len() == 1;
-                for batch_spans in &blocks[index].batches {
-                    if stopped(ok) {
-                        block_ok = false;
-                        ok = false;
-                        break;
-                    }
-                    let (spans, pack_slot) =
-                        self.build_write_spans(ring, base, range_size, allow_in_place, batch_spans);
-                    if stopped(ok) {
-                        block_ok = false;
-                        ok = false;
-                        break;
-                    }
-                    if let Some(g) = &slot_guard {
-                        g.set_cutoff(Some(deadline));
-                    }
-                    if let Some(g) = &pack_slot {
-                        g.set_cutoff(Some(deadline));
-                    }
-                    let write_ns = profile::now_ns();
-                    if let Err(error) = self.source.writer.write(session, &spans) {
-                        tracing::warn!(%error, slot = slot_idx, "peer push write failed");
-                        // An RDMA WRITE error does not guarantee the transport
-                        // stopped reading local source buffers (e.g. Mooncake
-                        // deferred batch cleanup). Quarantine every staging slot
-                        // referenced by `spans` so no subsequent push overwrites
-                        // memory while a WRITE may remain in flight.
-                        let slot_start = base;
-                        let slot_end = base + self.source.slot_bytes as u64;
-                        if spans
-                            .sources
-                            .iter()
-                            .any(|&src| src >= slot_start && src < slot_end)
-                        {
-                            if let Some(guard) = slot_guard.take() {
-                                guard.quarantine();
-                            }
+            }
+            #[cfg(test)]
+            if let Some(read_poll) = &job.read_poll {
+                let _ = read_poll.send((written, submitted_reads));
+            }
+            let first = match completions.recv_timeout(DISK_READ_POLL_INTERVAL) {
+                Ok(item) => item,
+                Err(error) => {
+                    let reason = match error {
+                        mpsc::RecvTimeoutError::Timeout if !self.source.executor.broken() => {
+                            continue;
                         }
-                        if let Some(pack_guard) = pack_slot {
-                            let pack_start =
-                                (ring + pack_guard.index() * self.source.slot_bytes) as u64;
-                            let pack_end = pack_start + self.source.slot_bytes as u64;
+                        mpsc::RecvTimeoutError::Timeout => "disk executor broke down",
+                        // Defensive: `HolderState::run` keeps `done` alive until it returns,
+                        // so worker failure is detected via the Timeout + `broken()` arm above.
+                        mpsc::RecvTimeoutError::Disconnected => "completion channel disconnected",
+                    };
+                    tracing::error!(
+                        inflight = inflight.len(),
+                        reason,
+                        "peer push stopped with disk reads still in flight"
+                    );
+                    // The kernel may still write into these slots.
+                    for (_, mut entry) in inflight.drain() {
+                        entry.completed = true;
+                        if let Some(slot_guard) = entry.slot.take() {
+                            slot_guard.quarantine();
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+            };
+            let mut retire_read = |(index, slot_idx, read): (usize, usize, bool),
+                                   inflight: &mut HashMap<usize, InflightRead<'_>>,
+                                   mut ok| {
+                let Some(mut entry) = inflight.remove(&slot_idx) else {
+                    return ok;
+                };
+                entry.completed = true;
+                let mut slot_guard = entry.slot.take();
+                // Reacquire exclusive CPU access before reading or packing bytes.
+                ok &= read && slot_guard.as_ref().is_some_and(|g| g.set_cutoff(None));
+                if !stopped(ok) {
+                    let base = (ring + slot_idx * self.source.slot_bytes) as u64;
+                    let range_size = blocks[index].range.size;
+                    let mut block_ok = true;
+                    let allow_in_place = blocks[index].batches.len() == 1;
+                    for batch_spans in &blocks[index].batches {
+                        if stopped(ok) {
+                            block_ok = false;
+                            ok = false;
+                            break;
+                        }
+                        let (spans, mut pack_slot) = self.build_write_spans(
+                            ring,
+                            base,
+                            range_size,
+                            allow_in_place,
+                            batch_spans,
+                        );
+                        if let Some(g) = &slot_guard {
+                            g.set_cutoff(Some(deadline));
+                        }
+                        if let Some(g) = &pack_slot {
+                            g.set_cutoff(Some(deadline));
+                        }
+                        // The packing and cutoff updates may have taken us past
+                        // cancellation or the last time we can issue a write.
+                        if stopped(ok) {
+                            block_ok = false;
+                            ok = false;
+                            break;
+                        }
+                        let write_ns = profile::now_ns();
+                        if let Err(error) = self.source.writer.write(session, &spans) {
+                            tracing::warn!(%error, slot = slot_idx, "peer push write failed");
+                            // An RDMA WRITE error does not guarantee the transport
+                            // stopped reading local source buffers (e.g. Mooncake
+                            // deferred batch cleanup). Quarantine every staging slot
+                            // referenced by `spans` so no subsequent push overwrites
+                            // memory while a WRITE may remain in flight.
+                            let slot_start = base;
+                            let slot_end = base + self.source.slot_bytes as u64;
                             if spans
                                 .sources
                                 .iter()
-                                .any(|&src| src >= pack_start && src < pack_end)
+                                .any(|&src| src >= slot_start && src < slot_end)
                             {
-                                pack_guard.quarantine();
+                                if let Some(guard) = slot_guard.take() {
+                                    guard.quarantine();
+                                }
                             }
-                        }
-                        write_failed = true;
-                        block_ok = false;
-                        ok = false;
-                    }
-                    if let Some(g) = &slot_guard {
-                        if !g.set_cutoff(None) {
+                            if let Some(pack_guard) = pack_slot.as_ref() {
+                                let pack_start =
+                                    (ring + pack_guard.index() * self.source.slot_bytes) as u64;
+                                let pack_end = pack_start + self.source.slot_bytes as u64;
+                                if spans
+                                    .sources
+                                    .iter()
+                                    .any(|&src| src >= pack_start && src < pack_end)
+                                {
+                                    if let Some(guard) = pack_slot.take() {
+                                        guard.quarantine();
+                                    }
+                                }
+                            }
+                            write_failed = true;
                             block_ok = false;
                             ok = false;
                         }
+                        if let Some(g) = &slot_guard {
+                            if !g.set_cutoff(None) {
+                                block_ok = false;
+                                ok = false;
+                            }
+                        }
+                        if let Some(g) = &pack_slot {
+                            if !g.set_cutoff(None) {
+                                block_ok = false;
+                                ok = false;
+                            }
+                        }
+                        if let Some(lane) = &lane {
+                            lane.record(profile::HOST, "write".into(), write_ns, profile::now_ns());
+                        }
+                        if !block_ok {
+                            break;
+                        }
                     }
-                    if let Some(lane) = &lane {
-                        lane.record(profile::HOST, "write".into(), write_ns, profile::now_ns());
+                    if block_ok {
+                        written += 1;
                     }
-                    if !block_ok {
-                        break;
-                    }
+                } else {
+                    ok = false;
                 }
-                if block_ok {
-                    written += 1;
+                ok
+            };
+            ok = retire_read(first, &mut inflight, ok);
+            let mut drained = 1;
+            while !stopped(ok) {
+                let remaining_blocks = blocks.len().saturating_sub(next_block);
+                let quota = self.slots.max_per_job.saturating_sub(inflight.len());
+                // Cap synchronous RDMA draining while more blocks remain so the
+                // disk read window is refilled before all in-flight reads drain.
+                if remaining_blocks > 0 && (drained >= drain_cap || quota >= drain_cap) {
+                    break;
                 }
-            } else {
-                ok = false;
+                let Ok(done) = completions.try_recv() else {
+                    break;
+                };
+                ok = retire_read(done, &mut inflight, ok);
+                drained += 1;
             }
         }
         let landed = ok && written == blocks.len() && !job.cancelled.load(Ordering::Acquire);
@@ -2680,6 +2835,7 @@ fn send(sockets: &Sockets, endpoint: &str, message: &Message) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ts_disk::{Backend, DiskFile, ExecutorConfig, IoError};
 
     #[test]
     fn wire_codec_validation_fencing_and_cancel_race() {
@@ -4415,17 +4571,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_write_spans_coalesces_tail_inplace_and_borrowed_slot() {
-        use std::path::PathBuf;
-        use ts_disk::{Backend, DiskFile, ExecutorConfig};
-
-        struct TempDisk(PathBuf);
-        impl Drop for TempDisk {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
+    struct TempDisk(std::path::PathBuf);
+    impl Drop for TempDisk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
+    }
+    fn coalescing_state(
+        slot_bytes: usize,
+        num_slots: usize,
+    ) -> (HolderState, Arc<Memory>, TempDisk) {
+        coalescing_state_with_queue_depth(slot_bytes, num_slots, 2, 4)
+    }
+
+    fn test_chunk_byte(chunk: usize) -> u8 {
+        ((chunk * 17 + 2) % 251 + 1) as u8
+    }
+
+    fn coalescing_state_with_queue_depth(
+        slot_bytes: usize,
+        num_slots: usize,
+        queue_depth: usize,
+        disk_blocks: usize,
+    ) -> (HolderState, Arc<Memory>, TempDisk) {
+        use std::path::PathBuf;
+
         struct NoopWriter;
         impl PageWriter for NoopWriter {
             fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
@@ -4433,87 +4603,91 @@ mod tests {
             }
         }
 
-        let make_state = |slot_bytes: usize, num_slots: usize| {
-            let dir = std::env::var_os("TS_DISK_TEST_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let temp = TempDisk(dir.join(format!(
-                "ts-push-coalesce-{}-{}-{}.bin",
-                std::process::id(),
-                slot_bytes,
-                profile::now_ns()
-            )));
-            let disk_file = DiskFile::create(&temp.0, 8192).unwrap();
-            let mut ring = Memory::map(slot_bytes * num_slots).unwrap();
-            // Fill slot 0 with 16 distinct 256-byte chunks.
-            for chunk in 0..(slot_bytes / 256) {
-                let byte = ((chunk * 17 + 3) & 0xff) as u8;
-                ring.write_at(chunk * 256, &vec![byte; 256]);
-            }
-            let ring = Arc::new(ring);
-            let executor = Arc::new(
-                ts_disk::Executor::start(
-                    disk_file,
-                    &[(ring.address(), ring.size())],
-                    ExecutorConfig {
-                        backend: Backend::Psync,
-                        queue_depth: 2,
-                        write_queue_depth: 1,
-                        max_io_bytes: 1 << 20,
-                        write_bytes_per_second: 1 << 30,
-                    },
-                )
-                .unwrap(),
-            );
-            let source = PushSource {
-                executor,
-                disk_layout: HostLayout {
-                    groups: vec![ts_l3::GroupLayout {
-                        packing: 1,
-                        block_bytes: 4096,
-                        shard_count: 1,
-                    }],
-                    lcm_block_bytes: 4096,
-                    num_lcm_blocks: 2,
-                    owner_rank: 0,
-                    tp_rank: 0,
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let temp = TempDisk(dir.join(format!(
+            "ts-push-coalesce-{}-{}-{}.bin",
+            std::process::id(),
+            slot_bytes,
+            profile::now_ns()
+        )));
+        let disk_file = DiskFile::create(&temp.0, (disk_blocks * 4096) as u64).unwrap();
+        let mut ring = Memory::map(slot_bytes * num_slots).unwrap();
+        // Give each 256-byte chunk in the test blocks a distinct nonzero value.
+        for chunk in 0..(ring.size() / 256) {
+            ring.write_at(chunk * 256, &[test_chunk_byte(chunk); 256]);
+        }
+        let ring = Arc::new(ring);
+        let executor = Arc::new(
+            Executor::start(
+                disk_file,
+                &[(ring.address(), ring.size())],
+                ExecutorConfig {
+                    backend: Backend::Psync,
+                    queue_depth,
+                    write_queue_depth: 1,
+                    max_io_bytes: 1 << 20,
+                    write_bytes_per_second: 1 << 30,
                 },
-                writer: Arc::new(NoopWriter),
-                ring: ring.clone(),
-                slot_bytes,
-            };
-            let state = HolderState {
-                source,
-                slots: Slots::new(
-                    num_slots,
-                    num_slots,
-                    (0..num_slots).rev().collect(),
-                    Duration::from_secs(300),
-                ),
-                running: Mutex::new(HashMap::new()),
-                fenced: Mutex::new(FencedJobs::default()),
-                active_offers: Mutex::new(HashMap::new()),
-                offer_accept_window: OFFER_PUSH_ACCEPT_WINDOW,
-                offer_push_deadline: OFFER_PUSH_DEADLINE,
-            };
-            (state, ring, temp)
+            )
+            .unwrap(),
+        );
+        let source = PushSource {
+            executor,
+            disk_layout: HostLayout {
+                groups: vec![ts_l3::GroupLayout {
+                    packing: 1,
+                    block_bytes: 4096,
+                    shard_count: 1,
+                }],
+                lcm_block_bytes: 4096,
+                num_lcm_blocks: disk_blocks,
+                owner_rank: 0,
+                tp_rank: 0,
+            },
+            writer: Arc::new(NoopWriter),
+            ring: ring.clone(),
+            slot_bytes,
         };
+        let state = HolderState {
+            source,
+            slots: Slots::new(
+                num_slots,
+                num_slots,
+                (0..num_slots).rev().collect(),
+                Duration::from_secs(300),
+            ),
+            running: Mutex::new(HashMap::new()),
+            fenced: Mutex::new(FencedJobs::default()),
+            active_offers: Mutex::new(HashMap::new()),
+            offer_accept_window: OFFER_PUSH_ACCEPT_WINDOW,
+            offer_push_deadline: OFFER_PUSH_DEADLINE,
+            coalesce: true,
+        };
+        (state, ring, temp)
+    }
 
-        // Four strided 256B slices (chunks 1, 3, 5, 7) targeting one contiguous 1024B remote range.
-        let strided: Vec<PushSpan> = (0u64..4)
-            .map(|i| PushSpan {
-                offset: (2 * i + 1) * 256,
-                address: 0x20_000 + i * 256,
+    #[test]
+    fn build_write_spans_coalesces_tail_inplace_and_borrowed_slot() {
+        // Chunk 15 exercises the fill pattern after it wraps modulo 251.
+        let chunks = [1, 5, 11, 15];
+        let strided: Vec<PushSpan> = chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, chunk)| PushSpan {
+                offset: (chunk * 256) as u64,
+                address: 0x20_000 + i as u64 * 256,
                 length: 256,
             })
             .collect();
         let mut expected = Vec::with_capacity(1024);
-        for chunk in [1usize, 3, 5, 7] {
-            expected.extend(std::iter::repeat_n(((chunk * 17 + 3) & 0xff) as u8, 256));
+        for chunk in chunks {
+            expected.extend([test_chunk_byte(chunk); 256]);
         }
 
         // Fast path 1: unused tail of the same slot (`range_size + pack_bytes <= slot_bytes`).
-        let (state1, ring1, _t1) = make_state(8192, 1);
+        let (state1, ring1, _t1) = coalescing_state(8192, 1);
         let ring_addr1 = ring1.address();
         let (spans1, guard1) =
             state1.build_write_spans(ring_addr1, ring_addr1 as u64, 4096, false, &strided);
@@ -4526,7 +4700,7 @@ mod tests {
         assert_eq!(got1, expected);
 
         // Fast path 2: in-place monotonic compaction (`range_size == slot_bytes`, `allow_in_place = true`).
-        let (state2, ring2, _t2) = make_state(4096, 1);
+        let (state2, ring2, _t2) = coalescing_state(4096, 1);
         let ring_addr2 = ring2.address();
         let (spans2, guard2) =
             state2.build_write_spans(ring_addr2, ring_addr2 as u64, 4096, true, &strided);
@@ -4539,7 +4713,7 @@ mod tests {
         assert_eq!(got2, expected);
 
         // Fast path 3: borrow a spare staging slot (`range_size == slot_bytes`, `allow_in_place = false`).
-        let (state3, ring3, _t3) = make_state(4096, 2);
+        let (state3, ring3, _t3) = coalescing_state(4096, 2);
         let ring_addr3 = ring3.address();
         let _busy0 = state3.slots.try_take().unwrap(); // hold slot 0 like the active read
         let (spans3, guard3) =
@@ -4551,6 +4725,24 @@ mod tests {
         let mut got3 = vec![0u8; 1024];
         ring3.read_at(4096, &mut got3);
         assert_eq!(got3, expected);
+
+        // Multiple fragmented runs compact monotonically in the same full slot.
+        let (state4, ring4, _t4) = coalescing_state(4096, 1);
+        let _busy4 = state4.slots.try_take().unwrap();
+        let mut two_runs = strided.clone();
+        for span in &mut two_runs[2..] {
+            span.address += 4096;
+        }
+        let base4 = ring4.address() as u64;
+        let (spans4, guard4) =
+            state4.build_write_spans(ring4.address(), base4, 4096, true, &two_runs);
+        assert!(guard4.is_none());
+        assert_eq!(spans4.sources, vec![base4, base4 + 512]);
+        assert_eq!(spans4.lengths, vec![512, 512]);
+        assert_eq!(spans4.destinations, vec![0x20_000, 0x21_200]);
+        let mut got4 = vec![0; 1024];
+        ring4.read_at(0, &mut got4);
+        assert_eq!(got4, expected);
 
         // Non-contiguous remote destinations bypass coalescing untouched.
         let disjoint = vec![
@@ -4573,19 +4765,1121 @@ mod tests {
     }
 
     #[test]
+    fn validate_spans_rejects_out_of_bounds_source_span() {
+        let spans = [PushSpan {
+            offset: 4096,
+            address: 0x20_000,
+            length: 256,
+        }];
+        assert!(!validate_spans(&spans, 4096));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "batch_spans must be validated against range_size")]
+    fn build_write_spans_rejects_out_of_bounds_source_span() {
+        let (state, ring, _temp) = coalescing_state(8192, 2);
+        let _slot = state.slots.try_take().unwrap();
+        let spans = [PushSpan {
+            offset: 4096,
+            address: 0x20_000,
+            length: 256,
+        }];
+        state.build_write_spans(ring.address(), ring.address() as u64, 4096, false, &spans);
+    }
+
+    #[test]
+    fn build_write_spans_coalesce_toggle_disabled() {
+        const CHILD_ENV: &str = "TOKENSPEED_PEER_PUSH_COALESCE_CHILD";
+        const CHILD_OK: &str = "COALESCE_TOGGLE_DISABLED_CHILD_OK";
+        // OnceLock caches the toggle, so exercise each disabled value in a
+        // fresh process without changing the environment of concurrent tests
+        // (even if the parent environment already sets `TOKENSPEED_PEER_PUSH_COALESCE`).
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let rel_mod = module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, rest)| rest);
+            let exact = format!("{rel_mod}::build_write_spans_coalesce_toggle_disabled");
+            for value in ["0", "false", "FALSE"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &exact, "--nocapture"])
+                    .env(CHILD_ENV, "1")
+                    .env(COALESCE_ENV_VAR, value)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success() && stdout.contains(CHILD_OK),
+                    "{COALESCE_ENV_VAR}={value}: {stdout}\n{stderr}"
+                );
+            }
+            return;
+        }
+        assert!(coalescing_disabled());
+        let (state, ring, _temp) = coalescing_state(8192, 2);
+        let holder = Holder::with_bound(
+            state.source,
+            OFFER_PUSH_ACCEPT_WINDOW,
+            OFFER_PUSH_DEADLINE,
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        let state = &holder.state;
+        assert!(!state.coalesce);
+        let _busy = state.slots.try_take().unwrap();
+        let base = ring.address() as u64;
+        let spans = [
+            PushSpan {
+                offset: 0,
+                address: 0x20_000,
+                length: 256,
+            },
+            PushSpan {
+                offset: 256,
+                address: 0x20_100,
+                length: 256,
+            },
+            PushSpan {
+                offset: 512,
+                address: 0x30_000,
+                length: 256,
+            },
+            PushSpan {
+                offset: 1024,
+                address: 0x30_100,
+                length: 256,
+            },
+        ];
+        let mut before = vec![0; ring.size()];
+        ring.read_at(0, &mut before);
+        let (actual, guard) = state.build_write_spans(ring.address(), base, 4096, true, &spans);
+        assert!(guard.is_none());
+        assert_eq!(
+            actual.sources,
+            spans
+                .iter()
+                .map(|span| base + span.offset)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            actual.destinations,
+            spans.iter().map(|span| span.address).collect::<Vec<_>>()
+        );
+        assert_eq!(actual.lengths, vec![256; 4]);
+        let mut after = vec![0; ring.size()];
+        ring.read_at(0, &mut after);
+        assert_eq!(after, before);
+        assert_eq!(state.slots.free_count(), 1);
+        drop(_busy);
+        holder.shutdown();
+        println!("{CHILD_OK}");
+    }
+
+    #[test]
+    fn build_write_spans_exact_adjacency_needs_no_staging_space() {
+        let (state, ring, _temp) = coalescing_state(4096, 2);
+        let _busy0 = state.slots.try_take().unwrap();
+        let _busy1 = state.slots.try_take().unwrap();
+        let mut before = vec![0; ring.size()];
+        ring.read_at(0, &mut before);
+        for slot in 0..2 {
+            let base = (ring.address() + slot * 4096) as u64;
+            let adjacent = [
+                PushSpan {
+                    offset: 512,
+                    address: 0x20_000,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 768,
+                    address: 0x20_100,
+                    length: 512,
+                },
+            ];
+            let (spans, guard) =
+                state.build_write_spans(ring.address(), base, 4096, false, &adjacent);
+            assert!(guard.is_none());
+            assert_eq!(state.slots.free_count(), 0);
+            assert_eq!(spans.sources, vec![base + 512]);
+            assert_eq!(spans.destinations, vec![0x20_000]);
+            assert_eq!(spans.lengths, vec![768]);
+
+            // Separate remote runs can independently remain zero-copy.
+            let mut runs = adjacent.to_vec();
+            runs.extend([
+                PushSpan {
+                    offset: 2048,
+                    address: 0x30_000,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 2304,
+                    address: 0x30_100,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 0,
+                    address: 0x40_000,
+                    length: 128,
+                },
+            ]);
+            let (spans, guard) = state.build_write_spans(ring.address(), base, 4096, true, &runs);
+            assert!(guard.is_none());
+            assert_eq!(spans.sources, vec![base + 512, base + 2048, base]);
+            assert_eq!(spans.destinations, vec![0x20_000, 0x30_000, 0x40_000]);
+            assert_eq!(spans.lengths, vec![768, 512, 128]);
+        }
+        let mut after = vec![0; ring.size()];
+        ring.read_at(0, &mut after);
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn build_write_spans_mixed_runs_preserve_zero_copy_sources() {
+        // Only the fragmented run's 512 bytes fit in the tail in the first case.
+        for (slot_bytes, slots, range_size, allow_in_place) in
+            [(8192, 1, 7680, true), (4096, 2, 4096, false)]
+        {
+            let (state, ring, _temp) = coalescing_state(slot_bytes, slots);
+            let _busy = state.slots.try_take().unwrap();
+            let base = ring.address() as u64;
+            let mixed = [
+                PushSpan {
+                    offset: 0,
+                    address: 0x20_000,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 256,
+                    address: 0x20_100,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 512,
+                    address: 0x30_000,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 1024,
+                    address: 0x30_100,
+                    length: 256,
+                },
+            ];
+            let mut before = vec![0; range_size];
+            ring.read_at(0, &mut before);
+            let (spans, guard) =
+                state.build_write_spans(ring.address(), base, range_size, allow_in_place, &mixed);
+            assert_eq!(guard.is_some(), slots == 2);
+            assert_eq!(spans.lengths, vec![512, 512]);
+            assert_eq!(spans.sources, vec![base, base + range_size as u64]);
+            assert_eq!(spans.destinations, vec![0x20_000, 0x30_000]);
+            let mut actual = Vec::new();
+            for (&source, &length) in spans.sources.iter().zip(&spans.lengths) {
+                let mut bytes = vec![0; length as usize];
+                ring.read_at(source as usize - ring.address(), &mut bytes);
+                actual.extend(bytes);
+            }
+            let mut expected = before[..768].to_vec();
+            expected.extend_from_slice(&before[1024..1280]);
+            assert_eq!(actual, expected);
+            let mut after = vec![0; range_size];
+            ring.read_at(0, &mut after);
+            assert_eq!(after, before);
+            drop(guard);
+            assert_eq!(state.slots.free_count(), slots - 1);
+        }
+    }
+
+    #[test]
+    fn full_slot_stages_unordered_or_overlapping_sources() {
+        let (state, ring, _temp) = coalescing_state(4096, 2);
+        let source = state.slots.try_take().unwrap();
+        let base = (ring.address() + source.index() * 4096) as u64;
+        let mut original = vec![0; 4096];
+        ring.read_at(0, &mut original);
+        for [first, second] in [[1536, 1024], [1280, 1408]] {
+            let spans = [
+                PushSpan {
+                    offset: 512,
+                    address: 0x20_000,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 768,
+                    address: 0x20_100,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: first,
+                    address: 0x30_000,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: second,
+                    address: 0x30_100,
+                    length: 256,
+                },
+            ];
+            assert!(validate_spans(&spans, 4096));
+            let (packed, spare) = state.build_write_spans(ring.address(), base, 4096, true, &spans);
+            let spare = spare.expect("unordered or overlapping spans need a spare slot");
+            let spare_offset = spare.index() * 4096;
+            assert_eq!(
+                packed.sources,
+                vec![base + 512, (ring.address() + spare_offset) as u64]
+            );
+            assert_eq!(packed.destinations, vec![0x20_000, 0x30_000]);
+            assert_eq!(packed.lengths, vec![512, 512]);
+            let mut bytes = vec![0; 512];
+            ring.read_at(spare_offset, &mut bytes);
+            assert_eq!(bytes[..256], original[first as usize..first as usize + 256]);
+            assert_eq!(
+                bytes[256..],
+                original[second as usize..second as usize + 256]
+            );
+
+            let (direct, guard) = state.build_write_spans(ring.address(), base, 4096, true, &spans);
+            assert!(guard.is_none());
+            assert_eq!(
+                direct.sources,
+                vec![base + 512, base + first, base + second]
+            );
+            assert_eq!(direct.destinations, vec![0x20_000, 0x30_000, 0x30_100]);
+            assert_eq!(direct.lengths, vec![512, 256, 256]);
+            let mut after = vec![0; 4096];
+            ring.read_at(0, &mut after);
+            assert_eq!(after, original);
+        }
+    }
+
+    #[test]
+    fn duplicate_sources_that_exceed_a_slot_keep_direct_spans() {
+        let (state, ring, _temp) = coalescing_state(4096, 2);
+        let first_slot = state.slots.try_take().unwrap();
+        let source = state.slots.try_take().unwrap();
+        let base = (ring.address() + source.index() * 4096) as u64;
+        drop(first_slot);
+        let spans = [
+            PushSpan {
+                offset: 512,
+                address: 0x20_000,
+                length: 256,
+            },
+            PushSpan {
+                offset: 768,
+                address: 0x20_100,
+                length: 256,
+            },
+            PushSpan {
+                offset: 0,
+                address: 0x30_000,
+                length: 4096,
+            },
+            PushSpan {
+                offset: 0,
+                address: 0x31_000,
+                length: 4096,
+            },
+        ];
+        assert!(validate_spans(&spans, 4096));
+        let mut original = vec![0; ring.size()];
+        ring.read_at(0, &mut original);
+        let (direct, guard) = state.build_write_spans(ring.address(), base, 4096, true, &spans);
+        assert!(guard.is_none());
+        assert_eq!(direct.sources, vec![base + 512, base, base]);
+        assert_eq!(direct.destinations, vec![0x20_000, 0x30_000, 0x31_000]);
+        assert_eq!(direct.lengths, vec![512, 4096, 4096]);
+        let mut after = vec![0; ring.size()];
+        ring.read_at(0, &mut after);
+        assert_eq!(after, original);
+    }
+
+    struct RecordingWriter {
+        ring: Arc<Memory>,
+        after_write: Option<Box<dyn Fn() + Send + Sync>>,
+        calls: Mutex<Vec<(u64, Vec<u8>)>>,
+    }
+
+    impl PageWriter for RecordingWriter {
+        fn write(&self, _: &str, spans: &Spans) -> Result<(), String> {
+            for ((&source, &destination), &length) in spans
+                .sources
+                .iter()
+                .zip(&spans.destinations)
+                .zip(&spans.lengths)
+            {
+                let mut bytes = vec![0; length as usize];
+                self.ring
+                    .read_at(source as usize - self.ring.address(), &mut bytes);
+                self.calls.lock().push((destination, bytes));
+            }
+            if let Some(after_write) = &self.after_write {
+                after_write();
+            }
+            Ok(())
+        }
+    }
+
+    fn seed_disk(state: &HolderState, len: usize) -> Vec<u8> {
+        let ring = &state.source.ring;
+        let mut expected = vec![0; len];
+        ring.read_at(0, &mut expected);
+        let (tx, rx) = mpsc::channel();
+        state
+            .source
+            .executor
+            .submit(
+                Job {
+                    direction: Direction::Write,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: ring.address(),
+                        len,
+                    }],
+                },
+                move |report| {
+                    tx.send(report.outcome).unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        expected
+    }
+
+    #[test]
+    fn write_crossing_deadline_lands_only_when_all_blocks_are_written_and_live() {
+        let (reply_tx, replies) = mpsc::channel();
+        let reader = Sockets::start_at("127.0.0.1", 0, reply_tx).unwrap();
+        let (holder_tx, _incoming) = mpsc::channel();
+        let holder = Arc::new(Sockets::start_at("127.0.0.1", 0, holder_tx).unwrap());
+        let items: Vec<_> = (1..=2)
+            .map(|block| PushItem {
+                group: 0,
+                block,
+                spans: vec![PushSpan {
+                    offset: 0,
+                    address: 0x20_000 + (block - 1) as u64 * 4096,
+                    length: 4096,
+                }],
+            })
+            .collect();
+
+        for (block_count, max_per_job, cancel, lands) in [
+            (1, 1, false, true),
+            (2, 1, false, false),
+            (2, 2, false, false),
+            (1, 1, true, false),
+        ] {
+            let (mut state, ring, _temp) = coalescing_state_with_queue_depth(4096, 2, 1, 4);
+            state.slots.max_per_job = max_per_job;
+            let expected = seed_disk(&state, 8192);
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(5);
+            let clock = Arc::new(Mutex::new(start));
+            let mut job = Running::new(None);
+            state.slots.clock = Some(clock.clone());
+            let mut release_worker_tx = None;
+            if max_per_job == 2 {
+                let (retired, second_read) = mpsc::channel();
+                let second_read = Mutex::new(second_read);
+                release_worker_tx = Some(retired.clone());
+                job.after_read_completion = Some(Arc::new(move |index| {
+                    if index == 0 {
+                        // Keep the only disk worker parked until the queued
+                        // second read retires or the unwind guard signals it.
+                        let _ = second_read.lock().recv_timeout(Duration::from_secs(5));
+                    } else {
+                        let _ = retired.send(());
+                    }
+                }));
+            }
+            let job = Arc::new(job);
+            let running = job.clone();
+            let state_ref = Arc::new(std::sync::OnceLock::<Weak<HolderState>>::new());
+            let writer_state = state_ref.clone();
+            let writer = Arc::new(RecordingWriter {
+                ring,
+                after_write: Some(Box::new(move || {
+                    {
+                        let mut now = clock.lock();
+                        assert!(*now < deadline);
+                        *now = deadline + Duration::from_nanos(1);
+                    }
+                    if max_per_job == 2 {
+                        let state = writer_state.get().unwrap().upgrade().unwrap();
+                        let pressure = state.source.executor.pressure();
+                        assert_eq!(pressure.jobs, 1);
+                        assert_eq!(pressure.queued_read_bytes, 4096);
+                        // Both slots stay reserved while the write and the
+                        // outstanding read still belong to this push.
+                        assert!(state.slots.try_take().is_none());
+                    }
+                    if cancel {
+                        running.cancelled.store(true, Ordering::Release);
+                    }
+                })),
+                calls: Mutex::new(Vec::new()),
+            });
+            state.source.writer = writer.clone();
+            let state = Arc::new(state);
+            assert!(state_ref.set(Arc::downgrade(&state)).is_ok());
+            // Declared after `state` so on unwind it drops first and unblocks
+            // the parked disk worker before `state` drops the executor.
+            struct SendOnDrop(Option<mpsc::Sender<()>>);
+            impl Drop for SendOnDrop {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let _release_worker_guard = SendOnDrop(release_worker_tx);
+
+            let key = JobKey {
+                reply_to: format!("127.0.0.1:{}", reader.port()),
+                job: 1,
+            };
+            state.running.lock().insert(key.clone(), job.clone());
+            let before = state.source.executor.stats();
+            let outcome = state.run("deadline", deadline, &items[..block_count], &job);
+            drop(JobGuard {
+                state: state.clone(),
+                sockets: Arc::downgrade(&holder),
+                key: key.clone(),
+                running: job,
+                outcome,
+            });
+            assert_eq!(
+                Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap()),
+                Some(Message::Done {
+                    job: key.job,
+                    ok: lands
+                }),
+            );
+            assert!(state.fenced.lock().contains(&key));
+            let calls = writer.calls.lock();
+            assert_eq!(
+                calls.as_slice(),
+                &[(items[0].spans[0].address, expected[..4096].to_vec())]
+            );
+            let after = state.source.executor.stats();
+            assert_eq!(after.read_jobs - before.read_jobs, 1);
+            assert_eq!(
+                after.cancelled_jobs - before.cancelled_jobs,
+                u64::from(max_per_job == 2),
+            );
+            assert_eq!(state.source.executor.pressure().jobs, 0);
+            assert_eq!(state.slots.free_count(), 2);
+        }
+    }
+
+    #[test]
+    fn full_slot_mixed_runs_compact_one_batch_and_keep_zero_copy_across_batches() {
+        let (mut state, ring, _temp) = coalescing_state(4096, 2);
+        let expected = seed_disk(&state, 4096);
+        let _busy = state.slots.try_take().unwrap();
+        let writer = Arc::new(RecordingWriter {
+            ring: ring.clone(),
+            after_write: None,
+            calls: Mutex::new(Vec::new()),
+        });
+        state.source.writer = writer.clone();
+        let items = [
+            PushItem {
+                group: 0,
+                block: 1,
+                spans: vec![
+                    PushSpan {
+                        offset: 0,
+                        address: 0x20_000,
+                        length: 256,
+                    },
+                    PushSpan {
+                        offset: 384,
+                        address: 0x20_100,
+                        length: 512,
+                    },
+                    PushSpan {
+                        offset: 1024,
+                        address: 0x30_000,
+                        length: 256,
+                    },
+                    PushSpan {
+                        offset: 1280,
+                        address: 0x30_100,
+                        length: 256,
+                    },
+                ],
+            },
+            PushItem {
+                group: 0,
+                block: 1,
+                spans: vec![PushSpan {
+                    offset: 256,
+                    address: 0x40_000,
+                    length: 256,
+                }],
+            },
+        ];
+        let run = |items: &[PushItem]| {
+            assert_eq!(
+                state.run(
+                    "mixed",
+                    Instant::now() + Duration::from_secs(5),
+                    items,
+                    &Running::new(None),
+                ),
+                RunOutcome::Landed
+            );
+            assert_eq!(state.slots.free_count(), 1);
+            std::mem::take(&mut *writer.calls.lock())
+        };
+
+        // Slot 1 is the only slot available for the read. The fragmented run
+        // includes an overlapping move and the separate zero-copy run also moves.
+        let mut packed = expected[..256].to_vec();
+        packed.extend_from_slice(&expected[384..896]);
+        assert_eq!(
+            run(&items[..1]),
+            vec![
+                (0x20_000, packed),
+                (0x30_000, expected[1024..1536].to_vec())
+            ],
+        );
+        // The second batch still needs the original block contents.
+        assert_eq!(
+            run(&items),
+            vec![
+                (0x20_000, expected[..256].to_vec()),
+                (0x20_100, expected[384..896].to_vec()),
+                (0x30_000, expected[1024..1536].to_vec()),
+                (0x40_000, expected[256..512].to_vec()),
+            ],
+        );
+        let mut actual = vec![0; 4096];
+        ring.read_at(4096, &mut actual);
+        assert_eq!(actual, expected);
+    }
+
+    const DISK_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct HeldReadCompletion {
+        index: usize,
+        report: JobReport,
+        release: mpsc::Sender<()>,
+    }
+
+    fn hold_read_completions(job: &mut Running) -> mpsc::Receiver<HeldReadCompletion> {
+        let (held, completions) = mpsc::channel();
+        job.before_read_completion = Some(Arc::new(move |index, report| {
+            let (release, wait) = mpsc::channel();
+            if held
+                .send(HeldReadCompletion {
+                    index,
+                    report,
+                    release,
+                })
+                .is_ok()
+            {
+                // Dropping the release sender also unblocks the worker on panic.
+                let _ = wait.recv();
+            }
+        }));
+        completions
+    }
+
+    fn full_block_push_item(block: i32) -> PushItem {
+        PushItem {
+            group: 0,
+            block,
+            spans: vec![PushSpan {
+                offset: 0,
+                address: 0x20_000 + (block - 1) as u64 * 4096,
+                length: 4096,
+            }],
+        }
+    }
+
+    fn assert_all_slots_reusable(slots: &Slots) {
+        let guards: Vec<_> = (0..slots.total)
+            .map(|_| slots.try_take().expect("every staging slot is reusable"))
+            .collect();
+        let mut indices: Vec<_> = guards.iter().map(SlotGuard::index).collect();
+        indices.sort_unstable();
+        assert!(indices.into_iter().eq(0..slots.total));
+        assert!(slots.try_take().is_none());
+    }
+
+    #[test]
+    fn staggered_disk_reads_maintain_full_window_depth() {
+        const DISK_BLOCKS: usize = 24;
+        const BLOCK_BYTES: usize = 4096;
+        let (mut state, ring, _temp) =
+            coalescing_state_with_queue_depth(BLOCK_BYTES, DISK_BLOCKS, 1, DISK_BLOCKS);
+        state.slots.max_per_job = 8;
+        let disk_bytes = seed_disk(&state, DISK_BLOCKS * BLOCK_BYTES);
+        let writer = Arc::new(RecordingWriter {
+            ring,
+            after_write: None,
+            calls: Mutex::new(Vec::new()),
+        });
+        state.source.writer = writer.clone();
+        let items: Vec<_> = (1..=DISK_BLOCKS as i32).map(full_block_push_item).collect();
+        let mut job = Running::new(None);
+        let completions = hold_read_completions(&mut job);
+        let (read_poll, polls) = mpsc::channel();
+        job.read_poll = Some(read_poll);
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        let batches = thread::scope(|scope| {
+            let completions = completions;
+            let push = scope.spawn(|| state.run("staggered", deadline, &items, &job));
+            let mut batches = Vec::new();
+            for index in 0..DISK_BLOCKS {
+                // Keep the next completion held until the holder has written
+                // the previous block and refilled the window.
+                loop {
+                    let (written, submitted) = polls.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+                    if submitted > 0 {
+                        batches.push(submitted);
+                    }
+                    if written == index {
+                        break;
+                    }
+                    assert!(written < index);
+                }
+                let held = completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+                assert_eq!(held.index, index);
+                assert_eq!(held.report.outcome, Ok(()));
+                held.release.send(()).unwrap();
+            }
+            assert_eq!(push.join().unwrap(), RunOutcome::Landed);
+            batches
+        });
+
+        let mut expected_batches = vec![8];
+        expected_batches.extend(std::iter::repeat_n(1, DISK_BLOCKS - 8));
+        assert_eq!(batches, expected_batches);
+        let calls = writer.calls.lock();
+        assert_eq!(calls.len(), DISK_BLOCKS);
+        for ((destination, bytes), (item, expected)) in calls
+            .iter()
+            .zip(items.iter().zip(disk_bytes.chunks_exact(BLOCK_BYTES)))
+        {
+            assert_eq!(*destination, item.spans[0].address);
+            assert_eq!(bytes, expected);
+        }
+        assert_eq!(state.source.executor.stats().read_jobs, DISK_BLOCKS as u64);
+        assert_all_slots_reusable(&state.slots);
+        state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn bursty_disk_reads_cap_drain_and_refill_in_half_window_batches() {
+        const DISK_BLOCKS: usize = 24;
+        const BLOCK_BYTES: usize = 4096;
+        let (mut state, ring, _temp) =
+            coalescing_state_with_queue_depth(BLOCK_BYTES, DISK_BLOCKS, 8, DISK_BLOCKS);
+        state.slots.max_per_job = 8;
+        let disk_bytes = seed_disk(&state, DISK_BLOCKS * BLOCK_BYTES);
+        let (first_write_started_tx, first_write_started) = mpsc::channel();
+        let (release_writes_tx, release_writes) = mpsc::channel();
+        let write_gate = Mutex::new(Some((first_write_started_tx, release_writes)));
+        let writer = Arc::new(RecordingWriter {
+            ring,
+            after_write: Some(Box::new(move || {
+                if let Some((started, release)) = write_gate.lock().take() {
+                    started.send(()).unwrap();
+                    release.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+                }
+            })),
+            calls: Mutex::new(Vec::new()),
+        });
+        state.source.writer = writer.clone();
+        let items: Vec<_> = (1..=DISK_BLOCKS as i32).map(full_block_push_item).collect();
+        let mut job = Running::new(None);
+        let completions = hold_read_completions(&mut job);
+        let (published_tx, published) = mpsc::channel();
+        job.after_read_completion = Some(Arc::new(move |index| {
+            let _ = published_tx.send(index);
+        }));
+        let (read_poll, polls) = mpsc::channel();
+        job.read_poll = Some(read_poll);
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        let batches = thread::scope(|scope| {
+            let completions = completions;
+            let push = scope.spawn(|| state.run("bursty", deadline, &items, &job));
+            let mut batches = Vec::new();
+            // Receive the initial 8-block wave poll.
+            let (written, submitted) = polls.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            assert_eq!((written, submitted), (0, 8));
+            batches.push(submitted);
+            // Collect all 8 completions from wave 1, release block 0 so the
+            // holder enters the first RDMA write, then release blocks 1..8 while
+            // write 0 is paused and wait via `after_read_completion` until all
+            // 8 have published into `completions`.
+            let mut wave1: Vec<_> = (0..8)
+                .map(|_| completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap())
+                .collect();
+            wave1.sort_unstable_by_key(|c| c.index);
+            let mut wave1 = wave1.into_iter();
+            wave1.next().unwrap().release.send(()).unwrap();
+            first_write_started.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            for held in wave1 {
+                held.release.send(()).unwrap();
+            }
+            for _ in 0..8 {
+                published.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            }
+            release_writes_tx.send(()).unwrap();
+
+            // Drain cap (4) must break out of `try_recv` after 4 writes and
+            // submit a 4-block refill batch while 4 wave-1 completions remain.
+            // Skip any `(0, 0)` poll produced if wave-1 reads exceeded the
+            // 50ms `DISK_READ_POLL_INTERVAL`.
+            let (written, submitted) = loop {
+                let poll = polls.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+                if poll != (0, 0) {
+                    break poll;
+                }
+            };
+            assert_eq!(written, 4);
+            assert_eq!(submitted, 4);
+            batches.push(submitted);
+
+            for _ in 8..DISK_BLOCKS {
+                let held = completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+                assert_eq!(held.report.outcome, Ok(()));
+                held.release.send(()).unwrap();
+            }
+            assert_eq!(push.join().unwrap(), RunOutcome::Landed);
+            for (_, submitted) in polls.try_iter() {
+                if submitted > 0 {
+                    batches.push(submitted);
+                }
+            }
+            batches
+        });
+
+        assert_eq!(batches[0], 8);
+        assert_eq!(batches[1], 4);
+        assert_eq!(batches.iter().sum::<usize>(), DISK_BLOCKS);
+        let calls = writer.calls.lock();
+        assert_eq!(calls.len(), DISK_BLOCKS);
+        for (idx, item) in items.iter().enumerate() {
+            let expected = &disk_bytes[idx * BLOCK_BYTES..(idx + 1) * BLOCK_BYTES];
+            assert!(calls
+                .iter()
+                .any(|(dst, bytes)| *dst == item.spans[0].address && bytes == expected));
+        }
+        assert_all_slots_reusable(&state.slots);
+        state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn borrowed_pack_slot_reclaimed_during_write_fails_push() {
+        let (mut state, ring, _temp) = coalescing_state(4096, 2);
+        seed_disk(&state, 4096);
+        let state_ref = Arc::new(std::sync::OnceLock::<Weak<HolderState>>::new());
+        let writer_state = state_ref.clone();
+        let reclaimed_once = std::sync::atomic::AtomicBool::new(false);
+        let writer = Arc::new(RecordingWriter {
+            ring,
+            after_write: Some(Box::new(move || {
+                if !reclaimed_once.swap(true, Ordering::AcqRel) {
+                    // Simulate another owner reclaiming ONLY the borrowed pack
+                    // slot (slot 1) while the original read slot (slot 0) stays
+                    // owned, verifying `pack_slot.set_cutoff(None)` catches it.
+                    let state = writer_state.get().unwrap().upgrade().unwrap();
+                    let mut pool = state.slots.pool.lock();
+                    assert_eq!(pool.owners.len(), 2);
+                    let pack_owner = pool
+                        .owners
+                        .get_mut(&1)
+                        .expect("slot 1 is borrowed as pack slot");
+                    pack_owner.serial += 1;
+                }
+            })),
+            calls: Mutex::new(Vec::new()),
+        });
+        state.source.writer = writer.clone();
+        let state = Arc::new(state);
+        assert!(state_ref.set(Arc::downgrade(&state)).is_ok());
+
+        // Two batches on one full-slot block force borrowing slot 1 as the pack
+        // slot for batch 0's fragmented run.
+        let items = [
+            PushItem {
+                group: 0,
+                block: 1,
+                spans: vec![
+                    PushSpan {
+                        offset: 0,
+                        address: 0x20_000,
+                        length: 256,
+                    },
+                    PushSpan {
+                        offset: 512,
+                        address: 0x20_100,
+                        length: 256,
+                    },
+                ],
+            },
+            PushItem {
+                group: 0,
+                block: 1,
+                spans: vec![PushSpan {
+                    offset: 1024,
+                    address: 0x30_000,
+                    length: 256,
+                }],
+            },
+        ];
+        let outcome = state.run(
+            "reclaimed-pack-slot",
+            Instant::now() + Duration::from_secs(5),
+            &items,
+            &Running::new(None),
+        );
+        assert_eq!(outcome, RunOutcome::RetiredFailed);
+        assert_eq!(writer.calls.lock().len(), 1);
+        // Slot 0 was returned cleanly; simulated new owner on slot 1 stayed untouched.
+        assert_eq!(state.slots.pool.lock().free.len(), 1);
+        state.source.executor.close(DISK_TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn failed_read_wave_retires_its_issued_sibling_and_returns_all_slots() {
+        let (mut state, ring, temp) = coalescing_state(4096, 4);
+        state.slots.max_per_job = 2;
+        let writer = Arc::new(RecordingWriter {
+            ring,
+            after_write: None,
+            calls: Mutex::new(Vec::new()),
+        });
+        state.source.writer = writer.clone();
+        // The executor cached the original size at startup. The second block
+        // passes admission checks and hits EOF when the worker reads it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&temp.0)
+            .unwrap()
+            .set_len(4096)
+            .unwrap();
+        let (cancel_tx, cancelled) = mpsc::channel();
+        let mut job = Running::new(None);
+        let completions = hold_read_completions(&mut job);
+        job.reads_cancelled = Some(cancel_tx);
+        let items = [full_block_push_item(1), full_block_push_item(2)];
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let executor = &state.source.executor;
+
+        thread::scope(|scope| {
+            // Own the receiver inside the scope so it closes before joining
+            // the holder on failure, including with a completion still buffered.
+            let completions = completions;
+            let push = scope.spawn(|| state.run("short read", deadline, &items, &job));
+            let mut held = [
+                completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap(),
+                completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap(),
+            ];
+            held.sort_unstable_by_key(|completion| completion.index);
+            let [sibling, failing] = held;
+            assert_eq!([sibling.index, failing.index], [0, 1]);
+            assert!(sibling.report.queued.is_some());
+            assert_eq!(sibling.report.outcome, Ok(()));
+            assert!(failing.report.queued.is_some());
+            assert_eq!(
+                failing.report.outcome,
+                Err(IoError::Short {
+                    expected: 4096,
+                    done: 0
+                })
+            );
+            assert_eq!(state.slots.free_count(), 2);
+            failing.release.send(()).unwrap();
+            cancelled.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            assert_eq!(state.slots.free_count(), 3);
+            assert!(!push.is_finished());
+            sibling.release.send(()).unwrap();
+            assert_eq!(push.join().unwrap(), RunOutcome::RetiredFailed);
+        });
+        assert!(writer.calls.lock().is_empty());
+        assert_eq!(executor.pressure(), ts_disk::Pressure::default());
+        assert_eq!(executor.stats().failed_jobs, 1);
+        assert_all_slots_reusable(&state.slots);
+        executor.close(DISK_TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn issued_read_holds_slot_until_deadline_plus_bound() {
+        let (mut state, _, _temp) = coalescing_state(4096, 1);
+        let now = Instant::now();
+        let clock = Arc::new(Mutex::new(now));
+        state.slots.clock = Some(clock.clone());
+        let deadline = now + Duration::from_secs(5);
+        let cutoff = deadline + state.slots.bound;
+        let (cancel_tx, cancelled) = mpsc::channel();
+        let mut job = Running::new(None);
+        let completions = hold_read_completions(&mut job);
+        job.reads_cancelled = Some(cancel_tx);
+        let items = [full_block_push_item(1)];
+        let executor = &state.source.executor;
+
+        thread::scope(|scope| {
+            let completions = completions;
+            let push = scope.spawn(|| state.run("expired read", deadline, &items, &job));
+            let held = completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            assert_eq!(held.index, 0);
+            assert!(held.report.queued.is_some());
+            assert_eq!(held.report.outcome, Ok(()));
+            *clock.lock() = deadline + Duration::from_nanos(1);
+            cancelled.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            // The holder drains admitted reads after cancellation. This callback
+            // still owns the completion, so the holder has yet to retire its slot.
+            assert!(!push.is_finished());
+            assert!(state.slots.try_take().is_none());
+            *clock.lock() = cutoff - Duration::from_nanos(1);
+            assert!(state.slots.try_take().is_none());
+
+            *clock.lock() = cutoff;
+            let replacement = state.slots.try_take().expect("slot reclaimed at cutoff");
+            assert_eq!(replacement.index(), 0);
+            // The replacement guard holds ownership without touching the buffer.
+            // Retiring the old read must leave the replacement's claim intact.
+            held.release.send(()).unwrap();
+            assert_eq!(push.join().unwrap(), RunOutcome::RetiredFailed);
+            assert!(state.slots.try_take().is_none());
+        });
+        assert_eq!(executor.pressure(), ts_disk::Pressure::default());
+        assert_all_slots_reusable(&state.slots);
+        executor.close(DISK_TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn multi_block_read_wave_transfers_cancels_and_releases_slots() {
+        let (mut state, ring, _temp) = coalescing_state(4096, 4);
+        state.slots.max_per_job = 2;
+        let disk_bytes = seed_disk(&state, 16384);
+        let expected: Vec<_> = disk_bytes
+            .chunks_exact(4096)
+            .enumerate()
+            .map(|(page, bytes)| (0x20_000 + page as u64 * 4096, bytes.to_vec()))
+            .collect();
+        let job = Arc::new(Running::new(None));
+        let writer = Arc::new(RecordingWriter {
+            ring: ring.clone(),
+            after_write: None,
+            calls: Mutex::new(Vec::new()),
+        });
+        let items: Vec<_> = (1..=4)
+            .map(|block| PushItem {
+                group: 0,
+                block,
+                spans: vec![
+                    PushSpan {
+                        offset: 0,
+                        address: 0x20_000 + (block - 1) as u64 * 4096,
+                        length: 2048,
+                    },
+                    PushSpan {
+                        offset: 2048,
+                        address: 0x20_800 + (block - 1) as u64 * 4096,
+                        length: 2048,
+                    },
+                ],
+            })
+            .collect();
+        for cancel in [false, true, false] {
+            let running = job.clone();
+            let writer = Arc::new(RecordingWriter {
+                ring: ring.clone(),
+                after_write: cancel.then(|| {
+                    Box::new(move || running.cancelled.store(true, Ordering::Release))
+                        as Box<dyn Fn() + Send + Sync>
+                }),
+                calls: Mutex::new(Vec::new()),
+            });
+            state.source.writer = writer.clone();
+            job.cancelled.store(false, Ordering::Release);
+            let outcome = state.run(
+                "wave",
+                Instant::now() + Duration::from_secs(5),
+                &items,
+                &job,
+            );
+            assert_eq!(
+                outcome,
+                if cancel {
+                    RunOutcome::RetiredFailed
+                } else {
+                    RunOutcome::Landed
+                }
+            );
+            let mut calls = std::mem::take(&mut *writer.calls.lock());
+            calls.sort_by_key(|(destination, _)| *destination);
+            if cancel {
+                assert_eq!(calls.len(), 1);
+                assert!(
+                    expected.contains(&calls[0]),
+                    "unexpected write to {:#x}",
+                    calls[0].0
+                );
+            } else {
+                assert_eq!(calls, expected);
+            }
+            assert_eq!(state.source.executor.pressure().jobs, 0);
+            assert_eq!(state.slots.free_count(), 4);
+        }
+        // A valid first read and a second read past EOF must be rejected as a
+        // unit. With individual submissions the first job would retire and
+        // change the stats, even if it were cancelled before issuing I/O.
+        state.source.writer = writer.clone();
+        state.source.disk_layout.num_lcm_blocks = 5;
+        let mut rejected_wave = items[..2].to_vec();
+        rejected_wave[1].block = 5;
+        let before = state.source.executor.stats();
+        assert_eq!(
+            state.run(
+                "past EOF",
+                Instant::now() + Duration::from_secs(5),
+                &rejected_wave,
+                &job,
+            ),
+            RunOutcome::RetiredFailed
+        );
+        assert_eq!(state.source.executor.stats(), before);
+        assert_eq!(state.source.executor.pressure().jobs, 0);
+        assert!(writer.calls.lock().is_empty());
+        assert_all_slots_reusable(&state.slots);
+
+        // Closing the executor also rejects the entire wave.
+        state.source.executor.close(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            state.run(
+                "closed",
+                Instant::now() + Duration::from_secs(5),
+                &items,
+                &job
+            ),
+            RunOutcome::RetiredFailed
+        );
+        assert!(writer.calls.lock().is_empty());
+        assert_all_slots_reusable(&state.slots);
+    }
+
+    #[test]
     fn write_error_quarantines_original_and_borrowed_slots_and_degrades_disk_serving() {
         use std::path::PathBuf;
         use ts_disk::{Backend, DiskFile, ExecutorConfig};
 
-        struct TempDisk(PathBuf);
-        impl Drop for TempDisk {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        struct FailingWriter;
+        #[derive(Default)]
+        struct FailingWriter(Mutex<Option<Spans>>);
         impl PageWriter for FailingWriter {
-            fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
+            fn write(&self, _: &str, spans: &Spans) -> Result<(), String> {
+                *self.0.lock() = Some(spans.clone());
                 Err("transport write fault".into())
             }
         }
@@ -4616,6 +5910,7 @@ mod tests {
                 )
                 .unwrap(),
             );
+            let writer = Arc::new(FailingWriter::default());
             let holder = Holder::new(PushSource {
                 executor,
                 disk_layout: HostLayout {
@@ -4629,28 +5924,35 @@ mod tests {
                     owner_rank: 0,
                     tp_rank: 0,
                 },
-                writer: Arc::new(FailingWriter),
+                writer: writer.clone(),
                 ring,
                 slot_bytes,
             })
             .unwrap();
-            (holder, temp)
+            (holder, writer, temp)
         };
 
-        // Path 1: single batch referencing the original staging slot.
+        // Path 1: a zero-copy run referencing the original staging slot.
         // Failing `writer.write()` must quarantine the original slot and
         // degrade `can_serve_disk()` once all slots are quarantined.
-        let (holder1, _t1) = make_holder(4096, 2);
+        let (holder1, writer, _t1) = make_holder(4096, 2);
         assert!(holder1.can_serve_disk());
         assert_eq!(holder1.state.slots.free_count(), 2);
-        let item_orig = vec![PushItem {
+        let item_orig = [PushItem {
             group: 0,
             block: 1,
-            spans: vec![PushSpan {
-                offset: 0,
-                address: 0x10_000,
-                length: 256,
-            }],
+            spans: vec![
+                PushSpan {
+                    offset: 256,
+                    address: 0x10_000,
+                    length: 256,
+                },
+                PushSpan {
+                    offset: 512,
+                    address: 0x10_100,
+                    length: 256,
+                },
+            ],
         }];
         let running = Running::new(None);
         assert_eq!(
@@ -4662,7 +5964,17 @@ mod tests {
             ),
             RunOutcome::UnknownRetirement
         );
-        assert_eq!(holder1.state.slots.free_count(), 1);
+        let written = writer.0.lock().take().unwrap();
+        assert_eq!(
+            written.sources,
+            vec![holder1.state.source.ring.address() as u64 + 4096 + 256]
+        );
+        assert_eq!(written.destinations, vec![0x10_000]);
+        assert_eq!(written.lengths, vec![512]);
+        let reusable = holder1.state.slots.try_take().unwrap();
+        assert_eq!(reusable.index(), 0);
+        assert!(holder1.state.slots.try_take().is_none());
+        drop(reusable);
         assert!(holder1.can_serve_disk());
         // Second failing write quarantines the last remaining slot -> degrades Disk serving.
         assert_eq!(
@@ -4683,7 +5995,7 @@ mod tests {
         // Batch 0 mixes a contiguous merged run (in the borrowed pack slot) with a
         // disjoint span (still in the original read slot), so `writer.write()`
         // references BOTH slots; both must be quarantined on write failure.
-        let (holder2, _t2) = make_holder(4096, 3);
+        let (holder2, _, _t2) = make_holder(4096, 3);
         assert_eq!(holder2.state.slots.free_count(), 3);
         let items_borrowed_and_orig = vec![
             PushItem {
@@ -4740,7 +6052,7 @@ mod tests {
         // Path 3: borrowed pack slot holds ALL spans of batch 0 (none left in the
         // original read slot) -> only the borrowed pack slot is quarantined while
         // the unreferenced original read slot returns cleanly to the pool.
-        let (holder3, _t3) = make_holder(4096, 3);
+        let (holder3, _, _t3) = make_holder(4096, 3);
         let items_borrowed_only = vec![
             PushItem {
                 group: 0,

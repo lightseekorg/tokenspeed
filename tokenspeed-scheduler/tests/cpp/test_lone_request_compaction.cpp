@@ -1686,7 +1686,7 @@ TEST_F(LoneRequestCompactionSuite, DRoleCompactionHoldsThePromptEndCheckpointItC
                                                .attn_kind = AttnKind::kState,
                                                .transfer_policy = CacheTransferPolicy::LatestSnapshot};
     scheduler_ = std::make_unique<Scheduler>(config_);
-    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 44);
+    ASSERT_EQ(scheduler_->MaxSingleRequestTokens(), 52);
     // The peer's prefill lands with the first token, and the request
     // finishes on its first decode.
     const auto run = [&](const std::vector<RequestSpec>& prompts) {
@@ -1916,6 +1916,11 @@ TEST(LoneRequestCopyInCompactionTest, RePlacesAHeldCopyInBlockWithoutZeroingIt) 
         coordinator, r, coordinator.Prober().ProbePrefix({}), GroupDemand{.extent = DenseGrowth{126}},
         RequestProgress{}, StateStep{StateStep::Kind::kRotate}, /*copy_in_blocks=*/{}, CopyInPoint{.tokens = 126});
     ASSERT_TRUE(admitted);
+    // Rotate once so both State slots occupy parents 8 and 9 as the scenario describes.
+    ASSERT_TRUE(AdmitForTest(coordinator, r, coordinator.Prober().ProbePrefix({}),
+                             GroupDemand{.extent = DenseGrowth{0}}, RequestProgress{},
+                             StateStep{StateStep::Kind::kRotate}, /*copy_in_blocks=*/{},
+                             /*copy_in_point=*/std::nullopt));
     std::vector<std::vector<CacheBlockRef>> copy_in = std::move(admitted->copy_in_blocks);
     ASSERT_EQ(copy_in.size(), 2u);
     ASSERT_EQ(copy_in[0].size(), 1u);
@@ -2014,6 +2019,8 @@ TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetry
 
     std::vector<BlockTable> r(2);
     ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{16}}));
+    // Populate both State slots before the second chunk so it must evict G's first page.
+    ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{0}}));
     ASSERT_TRUE(AdmitForTest(coordinator, r, GroupDemand{.extent = DenseGrowth{7}},
                              RequestProgress{.num_computed_tokens = 16}));
     const GroupAllocator& allocator = coordinator.Allocator(0);
@@ -2021,7 +2028,7 @@ TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetry
     for (const CacheBlockRef& block : r[0].Blocks()) {
         pages.push_back(allocator.ResolveCacheBlockId(*block));
     }
-    ASSERT_EQ(pages, (std::vector<std::int32_t>{7, 8, 1}));
+    ASSERT_EQ(pages, (std::vector<std::int32_t>{5, 6, 1}));
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
     const CacheBlockRef held_state_input = r[1].Blocks()[0];
 
@@ -2035,7 +2042,7 @@ TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetry
     const std::optional<AdmissionResult> compacted = lone.Compact(
         coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt);
     ASSERT_TRUE(compacted);
-    EXPECT_EQ(compacted->pages_to_copy[0], (std::vector<std::pair<std::int32_t, std::int32_t>>{{8, 2}}));
+    EXPECT_EQ(compacted->pages_to_copy[0], (std::vector<std::pair<std::int32_t, std::int32_t>>{{6, 2}}));
     EXPECT_TRUE(compacted->pages_to_copy[1].empty());
     for (const std::vector<std::int32_t>& zeroed : compacted->new_page_ids) {
         EXPECT_TRUE(zeroed.empty());
@@ -2043,14 +2050,14 @@ TEST(LoneRequestWindowCompactionTest, VacatesAParentBesideAnExpiredBlockTheRetry
     EXPECT_EQ(lone.Compactions(), 1u);
     EXPECT_EQ(lone.CompactionMoves(), 1u);
     EXPECT_EQ(coordinator.DeviceEvictions().compaction.blocks, 1u);
-    EXPECT_EQ(pool.OccupiedCount(4), 1);  // slot 0's expired block alone
+    EXPECT_EQ(pool.OccupiedCount(3), 1);  // slot 0's expired block alone
 
     ASSERT_TRUE(lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                            /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                            /*session_id=*/{}, /*cache_group_id=*/{}));
     EXPECT_FALSE(r[0].Blocks()[0]);
-    EXPECT_EQ(pool.BoundGroup(4), std::optional<std::uint32_t>{1u});
-    EXPECT_EQ(coordinator.Allocator(1).ResolveCacheBlockId(*r[1].Blocks()[1]), 4);
+    EXPECT_EQ(pool.BoundGroup(3), std::optional<std::uint32_t>{1u});
+    EXPECT_EQ(coordinator.Allocator(1).ResolveCacheBlockId(*r[1].Blocks()[1]), 3);
     EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 

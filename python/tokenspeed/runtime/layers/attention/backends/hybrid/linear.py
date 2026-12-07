@@ -119,6 +119,14 @@ class HybridLinearAttnBackend(AttentionBackend):
             layer, selection, positions
         )
 
+    def offloads_sparse_kv(self, layer) -> bool:
+        return self._backend_for_layer(layer.layer_id).offloads_sparse_kv(layer)
+
+    def sparse_kv_read_indices(self, layer, selection):
+        return self._backend_for_layer(layer.layer_id).sparse_kv_read_indices(
+            layer, selection
+        )
+
     @property
     def supports_mla_projected_value_decode(self) -> bool:
         return self.full_attn_backend.supports_mla_projected_value_decode

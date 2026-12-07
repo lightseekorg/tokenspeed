@@ -138,6 +138,7 @@ def _bind_engram_tables(model, weights, tmp_path):
 
 def _config():
     return SimpleNamespace(
+        decode_monokernel=False,
         vocab_size=128,
         max_position_embeddings=131072,
         hidden_size=128,
@@ -570,6 +571,40 @@ def test_generation_token_blacklist_uses_global_ids_on_vocab_shards(rank, monkey
     expected[0, local_blocked] = float("-inf")
     torch.testing.assert_close(output.next_token_logits, expected, rtol=0, atol=0)
     assert output.next_token_logits.argmax(-1).item() == 3
+
+
+@pytest.mark.parametrize("batch_sizes", [(1, 5, 0), (3,)])
+def test_generation_token_blacklist_scatter_matches_index_fill_across_batches(
+    batch_sizes, monkeypatch
+):
+    """Verify scatter blacklist masking matches index_fill across batches."""
+    monkeypatch.setitem(
+        global_server_args_dict, "disable_deepseek_v41_token_blacklist", False
+    )
+    config = _config()
+    config.vocab_size = 129280
+    config.hidden_size = 1
+    adapter = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
+    nn.Module.__init__(adapter)
+    adapter.mapping = _mapping(0, 1, 1)
+    with torch.device("cpu"):
+        adapter.lm_head = adapter.resolve_lm_head(
+            SimpleNamespace(text_config=config), None, ""
+        )
+    blocked = [0, 2, 129262, 129263, 129264]
+    with torch.no_grad():
+        adapter.lm_head.weight.copy_(
+            torch.arange(config.vocab_size, dtype=torch.float32).unsqueeze(-1)
+        )
+    processor = adapter.resolve_logits_processor(SimpleNamespace(text_config=config))
+    blocked_idx = torch.tensor(blocked, dtype=torch.int64)
+    for rows in batch_sizes:
+        hidden = torch.ones(rows, 1)
+        logits = processor._project_logits(hidden, adapter.lm_head, None)
+        expected = F.linear(hidden, adapter.lm_head.weight).index_fill(
+            -1, blocked_idx, float("-inf")
+        )
+        torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
 def test_hc_post_rejects_unfinished_reduction():
@@ -1584,11 +1619,13 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         return torch.randn(24, 4 * hidden, device="cuda") * 0.03
 
     class Layer(SimpleNamespace):
+        _attention_sublayer = DeepseekV41DecoderLayer._attention_sublayer
         _forward_ffn = DeepseekV41DecoderLayer._forward_ffn
         _ffn_context = DeepseekV41DecoderLayer._ffn_context
 
     layer = Layer(
         layer_id=0,
+        monokernel=None,
         hc_attn_packed_weight=None,
         hc_ffn_packed_weight=None,
         ced_decoder_start=0 if kept is not None else 20,
@@ -5634,3 +5671,49 @@ def test_warmup_mega_mhc_stops_after_ineligible_probe(monkeypatch):
     # CPU layers are ineligible for MegaMHC; a 10M-token limit would OOM if
     # _warmup_mega_mhc allocated full buffers instead of probing m=1 first.
     v41._warmup_mega_mhc([model.layer], max_tokens=10_000_000)
+
+
+@pytest.mark.parametrize("join", [False, True])
+def test_monokernel_launch_hands_on_its_outputs_in_order(join):
+    """A decode monokernel launch's outputs reach the next layer in order:
+    the FFN post pending, or (joined) the next attention boundary."""
+    outputs = tuple(torch.full((1,), float(i)) for i in range(12))
+    attn = (torch.zeros(1), torch.ones(1), (outputs[0], outputs[0], outputs[0]))
+    calls = []
+
+    class Monokernel:
+        def joins(self, layer_id):
+            return True
+
+        def run(self, *args):
+            calls.append(args)
+            return outputs if args[-1] else outputs[:5]
+
+    layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
+    nn.Module.__init__(layer)
+    layer.layer_id = 3
+    layer.monokernel = Monokernel()
+    layer._attention_sublayer = lambda *args, **kwargs: (
+        attn[0],
+        attn[1],
+        attn[2],
+        True,
+        None,
+    )
+    residual, pre, pending, captured = layer._forward_monokernel(
+        None, None, None, None, None, None, False, join
+    )
+    assert calls[0][0] == 3 and calls[0][-1] == join
+    assert calls[0][1] is attn[0] and calls[0][2] is attn[1]
+    assert pre is outputs[1] and captured is None
+    if join:
+        assert residual is outputs[5]
+        assert isinstance(pending, v41.V41HCJoined)
+        got = (pending.pre, pending.post, pending.comb, pending.x)
+        got += (pending.codes, pending.scales)
+        assert all(a is b for a, b in zip(got, outputs[6:12]))
+    else:
+        assert residual is outputs[0]
+        assert isinstance(pending, v41.V41HCPost)
+        got = (pending.x, pending.post, pending.comb)
+        assert all(a is b for a, b in zip(got, (outputs[4], outputs[2], outputs[3])))

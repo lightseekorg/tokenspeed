@@ -151,6 +151,170 @@ def _iris_ar_rmsnorm_state(
     return state
 
 
+def quantized_allreduce_residual_rmsnorm_heap_bytes(
+    world_size: int, max_token_num: int, hidden_dim: int, group_size: int
+) -> int:
+    """Symmetric heap bytes of ``prepare_quantized_allreduce_residual_rmsnorm``,
+    to reserve (``iris.reserve_iris_heap``) before the Iris heap exists."""
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    return iris_ops.iris_quantized_residual_rmsnorm_heap_bytes(
+        world_size, max_token_num, hidden_dim, group_size
+    )
+
+
+def prepare_quantized_allreduce_residual_rmsnorm(
+    *,
+    rank: int,
+    group: dist.ProcessGroup,
+    max_token_num: int,
+    hidden_dim: int,
+    quantization: str,
+    group_size: int,
+) -> None:
+    """Prepare ``quantized_allreduce_residual_rmsnorm`` for a group and width.
+
+    Collective over ``group``, before graph capture, once the Iris heap
+    exists with the reserved room
+    (``quantized_allreduce_residual_rmsnorm_heap_bytes``).
+
+    Raises:
+        ValueError: The device, group size or width has no such kernel
+            (gfx950, TP4/TP8, see ``QuantizedResidualRMSNorm.supported``).
+    """
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    if not iris_ops.iris_quantized_residual_rmsnorm_supported(
+        group.size(), hidden_dim, group_size
+    ):
+        raise ValueError(
+            f"no quantized all-reduce + RMSNorm for {group.size()} ranks, width "
+            f"{hidden_dim}, group {group_size} on {current_platform()}"
+        )
+    key = (id(group), hidden_dim, quantization, group_size)
+    if key not in iris_ops.IRIS_QUANTIZED_AR_RMSNORM_STATES:
+        iris_ops.IRIS_QUANTIZED_AR_RMSNORM_STATES[key] = (
+            iris_ops.prepare_iris_quantized_residual_rmsnorm(
+                group, rank, max_token_num, hidden_dim, quantization, group_size
+            )
+        )
+
+
+def quantized_allreduce_residual_rmsnorm(
+    input_tensor: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    group: dist.ProcessGroup,
+    eps: float,
+    *,
+    quantization: str,
+    group_size: int,
+    fp8_out: torch.Tensor | None,
+    fp8_scales_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``allreduce_residual_rmsnorm`` with quantized payloads, for rows past
+    the exact fused kernels' range (prefill chunks).
+
+    The group sum is taken over payloads encoded per ``group_size``
+    elements as ``quantization`` (``"int8"`` or ``"fp8"`` E4M3, FP32
+    scales) in both halves of a two-shot exchange; every rank adds the same
+    decoded sum, rounded to BF16, to its residual, so the residual streams
+    stay identical across ranks. See ``_iris/quantized_residual_rmsnorm.py``
+    for the arithmetic. Needs ``prepare_quantized_allreduce_residual_rmsnorm``.
+
+    Args:
+        input_tensor: Contiguous BF16 ``[tokens, hidden]`` partial.
+        residual: Contiguous BF16 ``[tokens, hidden]`` residual.
+        weight: ``[hidden]`` RMSNorm weight.
+        group: The tensor-parallel group the partials are summed over.
+        eps: RMSNorm epsilon.
+        quantization: Payload format the group was prepared with.
+        group_size: Elements per scale the group was prepared with.
+        fp8_out: Contiguous ``torch.float8_e4m3fn [tokens, hidden]``
+            destination of the BF16 norm output quantized per 128-column
+            group (as for ``allreduce_residual_rmsnorm``), or None.
+        fp8_scales_out: Its contiguous FP32 ``[tokens, hidden // 128]``
+            scales, given exactly when ``fp8_out`` is.
+
+    Returns:
+        ``(norm_out, residual_out)`` as new BF16 tensors.
+
+    Raises:
+        KeyError: The group was not prepared for this width and format.
+    """
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    state = iris_ops.IRIS_QUANTIZED_AR_RMSNORM_STATES[
+        (id(group), input_tensor.shape[1], quantization, group_size)
+    ]
+    return state.run(
+        input_tensor,
+        residual,
+        weight,
+        eps,
+        fp8_out=fp8_out,
+        fp8_scales_out=fp8_scales_out,
+    )
+
+
+def quantized_moe_combine_allreduce_residual_rmsnorm(
+    route_outputs: torch.Tensor,
+    route_weights: torch.Tensor,
+    shared_outputs: torch.Tensor | None,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    group: dist.ProcessGroup,
+    eps: float,
+    *,
+    quantization: str,
+    group_size: int,
+    fp8_out: torch.Tensor | None,
+    fp8_scales_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``quantized_allreduce_residual_rmsnorm`` on the finalize of a MoE
+    layer's deferred routes, folded into the kernel's read of the partial.
+
+    The partial is the finalize of a ``moe.apply`` kernel declaring
+    ``deferred_finalize_is_slot_sum`` (FP32 top-k slot-order sum, one FMA per
+    route, rounded to BF16), plus the shared expert's rows of the routed
+    launch added and rounded again: bitwise
+    ``activation.triton.moe_finalize_add_shared`` followed by
+    ``quantized_allreduce_residual_rmsnorm``, without the finalize launch.
+    Needs ``prepare_quantized_allreduce_residual_rmsnorm``.
+
+    Args:
+        route_outputs: BF16 ``[tokens * top_k, hidden]`` route rows in token
+            order (row ``token * top_k + slot``), every row defined (dropped
+            routes hold zeros), contiguous.
+        route_weights: FP32 ``[tokens, top_k]`` route weights, contiguous.
+        shared_outputs: BF16 ``[tokens, hidden]`` shared-expert rows,
+            contiguous, or None.
+        residual, weight, group, eps, quantization, group_size, fp8_out,
+        fp8_scales_out: As for ``quantized_allreduce_residual_rmsnorm``.
+
+    Returns:
+        ``(norm_out, residual_out)`` as new BF16 tensors.
+
+    Raises:
+        KeyError: The group was not prepared for this width and format.
+    """
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    state = iris_ops.IRIS_QUANTIZED_AR_RMSNORM_STATES[
+        (id(group), residual.shape[1], quantization, group_size)
+    ]
+    return state.run_moe_combine(
+        route_outputs,
+        route_weights,
+        shared_outputs,
+        residual,
+        weight,
+        eps,
+        fp8_out=fp8_out,
+        fp8_scales_out=fp8_scales_out,
+    )
+
+
 def moe_combine_allreduce_residual_rmsnorm(
     route_outputs: torch.Tensor,
     route_weights: torch.Tensor,
@@ -490,5 +654,9 @@ __all__ = [
     "moe_combine_allreduce_residual_rmsnorm",
     "allreduce_sandwich_rmsnorm",
     "prepare_allreduce_fusion",
+    "prepare_quantized_allreduce_residual_rmsnorm",
+    "quantized_allreduce_residual_rmsnorm",
+    "quantized_allreduce_residual_rmsnorm_heap_bytes",
+    "quantized_moe_combine_allreduce_residual_rmsnorm",
     "reducescatter_residual_rmsnorm",
 ]
