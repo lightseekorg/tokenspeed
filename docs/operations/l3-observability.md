@@ -128,8 +128,8 @@ The example rules fire the following alerts:
 | `TokenSpeedL3BackendUnavailable` | The backend stays open while it rejects jobs, without active-namespace blocking, for 10 minutes | warning |
 | `TokenSpeedL3PressureGateClosed` | The pressure gate stays closed while requests bypass L3, for 10 minutes | warning |
 
-The `ts-metrics` crate's tests check that every series, label value, and aggregated
-label these rules read is exported.
+The `ts-metrics` crate's exporter tests check metric names, label values,
+counter growth, and gauge reset behavior.
 
 The Prometheus rule tests check firing delays, the age threshold, idle
 traffic suppression, active-blocking suppression, historical-quarantine
