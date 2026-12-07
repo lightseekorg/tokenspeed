@@ -32,8 +32,11 @@ import torch
 
 from tokenspeed.runtime.cache.host_allocation import (
     _RegisteredHostBuffer,
+    allocate_exact_pinned_tensor,
     allocate_host_buffer,
+    hugepage_size_bytes,
     registered_host_bytes,
+    smaps_anon_hugepages_bytes,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -292,3 +295,72 @@ def test_serialization_without_registration_is_rejected():
 
     with pytest.raises(ValueError, match="positive chunk size"):
         ServerArgs(model="x", kvstore_host_register_serialize=True)
+
+
+@requires_cuda
+def test_exact_pinned_tensor_bypasses_caching_allocator_and_aligns_thp():
+    torch.cuda.init()
+    hp_size = hugepage_size_bytes()
+    # Non-power-of-two table at least one huge page when THP is available (6 MiB on 2 MiB x86).
+    rows = max(4096, ((hp_size or (2 << 20)) * 3) // 160 + 13)
+    shape = (rows, 160)
+    before = torch.cuda.host_memory_stats().get("allocated_bytes.all.current", 0)
+    for _ in range(3):
+        tensor = allocate_exact_pinned_tensor(
+            shape, torch.float8_e4m3fn, advise_hugepages=True
+        )
+        assert tensor.shape == shape
+        assert tensor.dtype == torch.float8_e4m3fn
+        assert tensor.device.type == "cpu"
+        assert tensor.is_pinned()
+        after = torch.cuda.host_memory_stats().get("allocated_bytes.all.current", 0)
+        assert after == before
+        if hp_size is not None and tensor.numel() >= hp_size:
+            assert tensor.data_ptr() % hp_size == 0
+            assert (
+                smaps_anon_hugepages_bytes(tensor.data_ptr(), tensor.numel())
+                is not None
+            )
+        tensor[0].fill_(1.5)
+        tensor[-1].fill_(-2.0)
+        gpu_pair = torch.stack([tensor[0], tensor[-1]]).to("cuda", non_blocking=True)
+        torch.cuda.synchronize()
+        assert gpu_pair[0, 0].item() == 1.5
+        assert gpu_pair[1, 0].item() == -2.0
+        del tensor, gpu_pair
+        gc.collect()
+
+
+@requires_cuda
+def test_exact_pinned_tensor_fallback_clears_cuda_last_error(monkeypatch):
+    from tokenspeed.runtime.cache import host_allocation
+
+    torch.cuda.init()
+    real_cudart = torch.cuda.cudart()
+
+    class _FailingRuntime:
+        def cudaHostRegister(self, ptr, size, flags):
+            # Trigger a real CUDA runtime error (invalid flags) so sticky last error is set.
+            return real_cudart.cudaHostRegister(ptr, size, 0xFFFF)
+
+        def cudaHostUnregister(self, ptr):
+            return real_cudart.cudaHostUnregister(ptr)
+
+    orig_init = _RegisteredHostBuffer.__init__
+
+    def _patched_init(self, nbytes: int, *, align_bytes: int = 0):
+        orig_init(self, nbytes, align_bytes=align_bytes)
+        self._runtime = _FailingRuntime()
+
+    monkeypatch.setattr(
+        host_allocation._RegisteredHostBuffer, "__init__", _patched_init
+    )
+    tensor = allocate_exact_pinned_tensor(
+        (256, 160), torch.bfloat16, advise_hugepages=False
+    )
+    assert tensor.is_pinned()
+    assert tensor.shape == (256, 160)
+    # Sticky error must have been cleared so the next CUDA op succeeds.
+    probe = torch.ones(16, device="cuda") + 1
+    torch.cuda.synchronize()
+    assert int(probe.sum().item()) == 32

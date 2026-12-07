@@ -26,9 +26,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.ple import ple_host_gather
 from torch import nn
 
+from tokenspeed.runtime.cache.host_allocation import allocate_exact_pinned_tensor
 from tokenspeed.runtime.layers.ple_shared_table import PLESharedTable
 
 if TYPE_CHECKING:
@@ -81,6 +83,15 @@ _PLE_FP8_MAX = 448.0  # torch.float8_e4m3fn finite maximum
 _PLE_QUANT_CHUNK_ELEMENTS = 1 << 20
 
 
+def _current_gpu_numa_node() -> int | None:
+    if not torch.cuda.is_available():
+        return None
+    try:
+        return host_memory.host_numa_node(torch.cuda.current_device())
+    except (RuntimeError, AttributeError, OSError):
+        return None
+
+
 def materialize_ngram_table_on_host(
     embedding: VocabParallelEmbedding, storage: torch.Tensor | None = None
 ) -> None:
@@ -97,8 +108,11 @@ def materialize_ngram_table_on_host(
         (
             storage
             if storage is not None
-            else torch.empty(
-                source.shape, dtype=source.dtype, device="cpu", pin_memory=True
+            else allocate_exact_pinned_tensor(
+                tuple(source.shape),
+                source.dtype,
+                advise_hugepages=True,
+                numa_node=_current_gpu_numa_node(),
             )
         ),
         requires_grad=False,

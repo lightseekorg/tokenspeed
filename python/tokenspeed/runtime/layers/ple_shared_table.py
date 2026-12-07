@@ -19,11 +19,9 @@
 # SOFTWARE.
 
 import ctypes
-import ctypes.util
 import logging
 import mmap
 import os
-import sys
 import tempfile
 import weakref
 
@@ -32,6 +30,7 @@ import torch.distributed as dist
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.cache.host_allocation import prefer_numa_nodes
 from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 
 logger = logging.getLogger(__name__)
@@ -39,39 +38,13 @@ logger = logging.getLogger(__name__)
 
 def _prefer_local_numa(address: int, length: int, nodes: tuple[int, ...]) -> None:
     """Place shared pages near their GPU readers before registration faults them."""
-    if sys.platform != "linux":
-        return
-    try:
-        library = ctypes.util.find_library("numa")
-        if library is None:
-            raise OSError("libnuma is unavailable")
-        bind = ctypes.CDLL(library, use_errno=True).mbind
-        bind.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_uint,
-        ]
-        bind.restype = ctypes.c_int
-        mask = None
-        maxnode = 0
-        policy = 4  # MPOL_LOCAL when GPU topology is unavailable.
-        if nodes:
-            maxnode = max(nodes) + 1
-            word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
-            mask = (ctypes.c_ulong * ((maxnode + word_bits - 1) // word_bits))()
-            for node in nodes:
-                mask[node // word_bits] |= 1 << (node % word_bits)
-            # Linux consumes maxnode - 1 bits from this bitmap.
-            maxnode = len(mask) * word_bits + 1
-            policy = 1 if len(nodes) == 1 else 3  # PREFERRED / INTERLEAVE.
-        if bind(address, length, policy, mask, maxnode, 0) != 0:
-            raise OSError(ctypes.get_errno(), f"mbind(policy={policy}) failed")
-        logger.info(f"PLE shared-memory NUMA policy={policy}, GPU host nodes={nodes}")
-    except (OSError, AttributeError) as exc:
-        logger.warning(f"Cannot set PLE shared-memory NUMA policy: {exc!s}")
+    prefer_numa_nodes(
+        address,
+        length,
+        nodes,
+        warn_on_error=True,
+        log_label="PLE shared-memory",
+    )
 
 
 class PLESharedTable:
