@@ -2367,8 +2367,10 @@ _LARGE_ROUTE_SCAN_NUM_WARPS = 4
 # placing programs' contiguous segment runs are spread over.
 _LARGE_ROUTE_SCHEDULE_PROGRAMS = 8
 _LARGE_ROUTE_XCD_SWIZZLE = 8
-# MoE-input tile per quantize program riding on the staged route's count launch.
+# MoE-input tile per quantize program riding on the staged route's count launch;
+# the FP8 cast takes 32-row tiles (a quarter of the programs).
 _LARGE_ROUTE_QUANT_BLOCK_M = 8
+_LARGE_ROUTE_FP8_QUANT_BLOCK_M = 32
 _LARGE_ROUTE_QUANT_BLOCK_K = 512
 
 
@@ -2780,7 +2782,12 @@ def _precomputed_topk_route_large_m_gfx1250(
     if quantize is not None:
         x, out = quantize[0], quantize[1]
         quant_k = int(x.shape[1])
-        quant_programs = triton.cdiv(tokens, _LARGE_ROUTE_QUANT_BLOCK_M) * triton.cdiv(
+        quant_block_m = (
+            _LARGE_ROUTE_QUANT_BLOCK_M
+            if quantize_into is not None
+            else _LARGE_ROUTE_FP8_QUANT_BLOCK_M
+        )
+        quant_programs = triton.cdiv(tokens, quant_block_m) * triton.cdiv(
             quant_k, _LARGE_ROUTE_QUANT_BLOCK_K
         )
         quant_args = dict(
@@ -2789,7 +2796,7 @@ def _precomputed_topk_route_large_m_gfx1250(
             q_ptr=out,
             stride_q=out.stride(0),
             QUANT_K=quant_k,
-            QUANT_BLOCK_M=_LARGE_ROUTE_QUANT_BLOCK_M,
+            QUANT_BLOCK_M=quant_block_m,
             QUANT_BLOCK_K=_LARGE_ROUTE_QUANT_BLOCK_K,
         )
         if quantize_into is not None:
