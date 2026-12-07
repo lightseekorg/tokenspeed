@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import pytest
 import torch
 from utils import is_cdna4, is_cdna5
@@ -34,7 +36,9 @@ if is_cdna4():
     from tokenspeed_kernel_amd.ops.gfx950.sampling import argmax as argmax_impl
 
     _ARCH = "gfx950"
-    _argmax = argmax_impl.launch_gluon_argmax_gfx950
+    _argmax = functools.partial(
+        argmax_impl.launch_gluon_argmax_gfx950, warm_variants=False
+    )
 elif is_cdna5():
     from tokenspeed_kernel_amd.ops.gfx1250.sampling import argmax as argmax_impl
 
@@ -353,3 +357,66 @@ def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
     stream.synchronize()
     assert _scratch_cache_keys_for(x, stream)
     torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
+
+
+# Qwen4-35B-A3B's 248320 columns also split the vocabulary at 65-128 rows.
+_WARMUP_VOCABS = {**MODEL_VOCABS, "qwen4": 248320}
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 warmup variants")
+@pytest.mark.parametrize(
+    "vocab", list(_WARMUP_VOCABS.values()), ids=list(_WARMUP_VOCABS)
+)
+def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
+    """Startup warms one launch; the sampler then launches any row count with
+    its int32 buffer or the default int64 output, each its own binary."""
+    from utils import assert_warmup_covers
+
+    logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
+    kernels = (
+        argmax_impl.gluon_argmax_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_block_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_count_gfx950,
+    )
+
+    def run(rows: int) -> None:
+        for out in (None, torch.empty(rows, dtype=torch.int32, device="cuda")):
+            result = argmax_impl.launch_gluon_argmax_gfx950(
+                logits[:rows], out=out, warm_variants=False
+            )
+            torch.testing.assert_close(
+                result.long(), torch.argmax(logits[:rows], dim=-1), atol=0, rtol=0
+            )
+
+    assert_warmup_covers(
+        kernels,
+        lambda: argmax_impl.launch_gluon_argmax_gfx950(
+            logits[:4],
+            out=torch.empty(4, dtype=torch.int64, device="cuda"),
+            warm_variants=True,
+        ),
+        run,
+        (1, 2, 3, 4, 5, 8, 17, 32, 33, 48, 64, 65, 100, 128, 129, 256),
+    )
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 int64 row base")
+@pytest.mark.parametrize(
+    "M,N",
+    [(3, 65536), (32, 4096), (129, 4096)],
+    ids=["fixed_split_count", "fixed_split_block", "row_per_program"],
+)
+def test_argmax_row_offsets_past_int32(M: int, N: int):
+    """The last row starts past 2^31 elements (2^32 bytes) of its base; each
+    kernel tier must still read it. A strided view touches only the M rows."""
+    stride = ((2**31 + 2**20) // (M - 1) + 63) // 64 * 64
+    pool = torch.empty((M - 1) * stride + N, device="cuda", dtype=torch.bfloat16)
+    logits = pool.as_strided((M, N), (stride, 1))
+    assert (M - 1) * logits.stride(0) > 2**31
+    torch.manual_seed(0xA950)
+    logits.copy_(torch.randn(M, N, device="cuda", dtype=torch.bfloat16))
+    rows = torch.arange(M, device="cuda")
+    want = (rows * 977 + 13) % N
+    logits[rows, want] = 100.0
+    out = _argmax(logits, out=torch.empty(M, dtype=torch.int32, device="cuda"))
+    torch.testing.assert_close(out.long(), want, atol=0, rtol=0)
