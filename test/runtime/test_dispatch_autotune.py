@@ -327,6 +327,7 @@ class _AutotuneExecutor:
         # The stub gathers whole sampled rows, so autotune() runs no
         # vocab-shard warmup.
         self._samples_from_vocab_shard = False
+        self.full_vocab_topk = None
 
     # autotune() and warm_kernels() both run the real traversal.
     _warm_kernels = ModelExecutor._warm_kernels
@@ -2381,3 +2382,63 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
     else:
         assert log == [("forward", "current")]
     assert device_module.current.name == "current"
+
+
+@pytest.mark.parametrize("prefill_only", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("invalid_vocab", [False, True])
+def test_extend_warmup_scores_full_vocab_before_serving(
+    prefill_only, enabled, invalid_vocab
+):
+    from tokenspeed_kernel.ops.sampling import FullVocabTopK
+
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+
+    class WarmupScorer(FullVocabTopK):
+        def __init__(self):
+            super().__init__(k=2, vocab_block=8, form="direct", solution="torch")
+            self.scores = None
+
+        def prepare(self, logits):
+            self.scores = super().prepare(logits)
+            return self.scores
+
+    logits = torch.arange(7 if invalid_vocab else 8, dtype=torch.float32)[None, :]
+    original = logits.clone()
+    scorer = WarmupScorer()
+    executor = _AutotuneExecutor(
+        config=_AutotuneConfig(prefill_only=prefill_only, disable_autotune=True),
+        forward=lambda **kwargs: LogitsProcessorOutput(next_token_logits=logits),
+        input_buffers=_InputBuffersDouble(
+            input_ids_buf=torch.ones(4, dtype=torch.int64),
+            positions_buf=torch.arange(4),
+            max_bs=1,
+            max_num_tokens=4,
+            on_fill_dummy=lambda **kwargs: None,
+        ),
+        prefill_graph=_PrefillGraphDouble(
+            make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
+        ),
+        forward_step=_ForwardStepDouble(),
+        drafter=None,
+        model_input_kwargs=lambda n, bs, rows: {},
+        events=[],
+    )
+    executor.full_vocab_topk = scorer if enabled else None
+    if enabled and invalid_vocab:
+        with pytest.raises(ValueError, match="divisible by the logprob block width"):
+            ModelExecutor.warm_kernels(executor)
+        return
+    ModelExecutor.warm_kernels(executor)
+    assert torch.equal(logits, original)
+    if enabled:
+        assert scorer.scores is not None
+        assert torch.equal(scorer.scores.ids, torch.tensor([[7, 6]]))
+        torch.testing.assert_close(
+            scorer.scores.logprobs,
+            logits.log_softmax(-1)[:, [7, 6]],
+            atol=1e-7,
+            rtol=1e-6,
+        )
+    else:
+        assert scorer.scores is None

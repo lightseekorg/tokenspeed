@@ -121,8 +121,10 @@ It is limited to SM90, contiguous FP32 large-vocabulary rows, and tensors whose
 byte offsets fit below 2^31; other inputs retain the Torch implementation.
 The wheel includes the CUDA source, header, and license. Selecting the CUDA leaf
 activates its implementation through the registry during eager startup warmup,
-before CUDA graph capture. Torch's extension loader compiles into its writable
-per-user cache (or `TORCH_EXTENSIONS_DIR`) and serializes concurrent builders.
+before CUDA graph capture. Extend warmup scores the target forward's logits too:
+prefill-only workers otherwise never sample during startup. Scoring temporaries
+are discarded before warming the draft model. Torch's extension loader compiles
+into its writable per-user cache (or `TORCH_EXTENSIONS_DIR`) and serializes concurrent builders.
 The library name includes Torch/CUDA versions and source hashes; subsequent
 processes reuse the matching build. Neither package files nor `site-packages`
 need to be writable. The build requires a CUDA toolkit, a C++ compiler, and Ninja.

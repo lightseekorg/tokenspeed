@@ -1509,12 +1509,16 @@ class ModelExecutor:
             else ib.positions_buf[rows]
         )
         with active_forward(ctx):
-            self.model_runner.forward(
+            logits_output = self.model_runner.forward(
                 ctx=ctx,
                 input_ids=ib.input_ids_buf[rows],
                 positions=positions,
                 **self._model_input_kwargs(num_tokens, ctx.bs, rows),
             )
+            # Extend warmup never samples, including on prefill-only workers.
+            if self.full_vocab_topk is not None:
+                self.full_vocab_topk.prepare(logits_output.next_token_logits)
+            del logits_output
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
 
