@@ -42,6 +42,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._warp_pipeline_common import (
     num_compute_units,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.decode_warp_pipelined import (
+    gluon_moe_decode_routes_gate_up_gfx1250,
     gluon_moe_decode_warp_pipelined_gfx1250,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.down_warp_pipelined import (
@@ -569,6 +570,7 @@ def launch_gluon_moe_decode_warp_pipelined_gfx1250(
     activation: _Activation | None,
     out_dtype: torch.dtype,
     tiles: DecodeTiles,
+    exact_activation: bool = False,
 ) -> torch.Tensor:
     """Small-M gate/up (``gather_indx``) or down (``scatter_indx``) GEMM.
 
@@ -587,6 +589,9 @@ def launch_gluon_moe_decode_warp_pipelined_gfx1250(
         activation: Gate/up only: the fused SwiGLU or SiTU.
         out_dtype: Output dtype.
         tiles: Launch configuration.
+        exact_activation: Divide in the gate activation exactly, as the A8W4
+            decode GEMM does, instead of approximately; the gate/up output
+            then has that GEMM's bits.
 
     Returns:
         ``(rows, N // 2)`` gate/up output in expert-sorted order, or the
@@ -682,6 +687,94 @@ def launch_gluon_moe_decode_warp_pipelined_gfx1250(
         tiles.w_cache_modifier,
         _tdm_index_type(m + 1 if gate_up else writeback_size),
         should_upcast_indices(x, w, y),
+        EXACT_ACTIVATION=exact_activation,
+        num_warps=8,
+    )
+    return y
+
+
+def launch_gluon_moe_decode_routes_gate_up_gfx1250(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_mx_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    topk_ids: torch.Tensor,
+    *,
+    x_global_scale: torch.Tensor | None,
+    y_global_scale: torch.Tensor | None,
+    activation: _Activation,
+    exact_activation: bool,
+    block_k: int = 256,
+    num_buffers: int = 3,
+) -> torch.Tensor:
+    """Gate/up GEMM of up to 16 tokens read straight from their top-k ids.
+
+    Args:
+        x: ``(tokens, K)`` BF16 or FP16 activations; the kernel casts them to
+            E4M3 after dividing by ``x_global_scale``, as the routing launch
+            would.
+        w: ``(E, K // 2, N)`` packed MXFP4 gate/up weights, K contiguous.
+        w_mx_scale: gfx1250-preshuffled UE8M0 scales of ``w``.
+        bias: Optional ``(E, N)`` FP32 bias.
+        topk_ids: ``(tokens, top_k)`` contiguous int32 expert ids.
+        x_global_scale: Optional one-element FP32 activation scale.
+        y_global_scale: Optional one-element FP32 scale the output is divided
+            by before its E4M3 cast.
+        activation: The fused SwiGLU or SiTU.
+        exact_activation: As for ``launch_gluon_moe_decode_warp_pipelined_gfx1250``.
+        block_k: K tile, a multiple of 128 dividing K.
+        num_buffers: LDS ring depth.
+
+    Returns:
+        ``(tokens * top_k, N // 2)`` E4M3 output in route order: row
+        ``t * top_k + k`` is token t's k-th route.
+    """
+    tokens, k = map(int, x.shape)
+    if x.dtype not in (torch.bfloat16, torch.float16) or x.stride(1) != 1:
+        raise ValueError("x must be K-contiguous BF16 or FP16 rows")
+    if not 0 < tokens <= 16:
+        raise ValueError(f"the route-major gate/up takes 1 to 16 tokens, got {tokens}")
+    if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+        raise ValueError("topk_ids must be contiguous int32")
+    n = _check_weight(w, w_mx_scale, k)
+    top_k = int(topk_ids.shape[1])
+    if k % block_k or block_k % 128 or k // block_k < num_buffers - 1:
+        raise ValueError(f"block_k={block_k} must be a multiple of 128 dividing K={k}")
+    y = torch.empty(
+        (tokens * top_k, n // 2), device=x.device, dtype=torch.float8_e4m3fn
+    )
+    gluon_moe_decode_routes_gate_up_gfx1250[(tokens * top_k * triton.cdiv(n, 128),)](
+        y,
+        y.stride(0),
+        y_global_scale,
+        x,
+        x.stride(0),
+        x_global_scale,
+        w,
+        *w.stride(),
+        w_mx_scale,
+        *w_mx_scale.stride(),
+        bias,
+        None if bias is None else bias.stride(0),
+        topk_ids,
+        tokens,
+        N=n,
+        K=k,
+        TOPK=top_k,
+        N_EXPTS_TOT=int(w.shape[0]),
+        DO_SWIGLU=activation.do_swiglu,
+        SWIGLU_ALPHA=activation.swiglu_alpha,
+        SWIGLU_LIMIT=activation.swiglu_limit,
+        SWIGLU_BETA=activation.swiglu_beta,
+        DO_SITU=activation.do_situ,
+        SITU_BETA=activation.situ_beta,
+        SITU_LINEAR_BETA=activation.situ_linear_beta,
+        EXACT_ACTIVATION=exact_activation,
+        BLOCK_K=block_k,
+        NUM_BUFFERS=num_buffers,
+        W_CACHE_MODIFIER=DECODE_TILES.w_cache_modifier,
+        # Eight-row token slots leave LDS for one more ring slot per program.
+        X_ROWS=8 if tokens <= 8 else 16,
         num_warps=8,
     )
     return y
@@ -915,6 +1008,7 @@ __all__ = [
     "PrefillTiles",
     "gluon_mxfp_precomputed_mxfp4_warp_pipelined_moe",
     "launch_gluon_moe_decode_warp_pipelined_gfx1250",
+    "launch_gluon_moe_decode_routes_gate_up_gfx1250",
     "launch_gluon_moe_down_warp_pipelined_gfx1250",
     "launch_gluon_moe_gate_up_warp_pipelined_gfx1250",
     "launch_warp_pipelined_down",

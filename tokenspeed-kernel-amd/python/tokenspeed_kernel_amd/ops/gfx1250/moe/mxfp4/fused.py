@@ -63,6 +63,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import (
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.decode import (
     _matmul_decode,
+    _matmul_decode_routes,
     decode_tile_config,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.quantize import (
@@ -3246,9 +3247,12 @@ _PREFILL_MXFP4_ACTIVATION_DOWN_TILES = {
 # at 16 Kimi K3 requests, while a single request has too few programs to pair.
 _DECODE_PAIR_N_TILES_PROGRAMS_PER_CU = 16
 
-
 def _decode_down_n_tiles(
-    rows: int, num_experts: int, n: int, block_n: int, device: torch.device
+    rows: int,
+    num_experts: int,
+    n: int,
+    block_n: int,
+    device: torch.device,
 ) -> int:
     block_m = _resolve_block_m(True, rows, num_experts)
     n_tiles = triton.cdiv(n, block_n)
@@ -3257,6 +3261,170 @@ def _decode_down_n_tiles(
     if n_tiles % 2 == 0 and programs >= _DECODE_PAIR_N_TILES_PROGRAMS_PER_CU * cus:
         return 2
     return 1
+
+
+def _launch_decode_routes_down(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_mx_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    topk_ids: torch.Tensor,
+    *,
+    x_global_scale: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    n_tiles: int,
+) -> torch.Tensor:
+    """Decode down GEMM of up to 16 tokens' route-ordered rows, read straight
+    from their top-k ids; returns ``(rows, N)`` in route order, as the routed
+    down GEMM scatters it."""
+    tokens, top_k = map(int, topk_ids.shape)
+    rows, k = map(int, x.shape)
+    if rows != tokens * top_k or x.dtype != torch.float8_e4m3fn or x.stride(1) != 1:
+        raise ValueError("x must be the K-contiguous E4M3 rows of every route")
+    if not 0 < tokens <= 16:
+        raise ValueError(f"the route-major down takes 1 to 16 tokens, got {tokens}")
+    tiles = decode_tile_config(k)
+    block_n, block_k = tiles["block_n"], tiles["block_k"]
+    kplane_rows = int(getattr(w, "kplane_rows", 0))
+    n = int(w.shape[-1])
+    if kplane_rows and (
+        kplane_rows != n
+        or int(w.kplane_bytes) != block_k // 2
+        or k % block_k
+        or n % block_n
+    ):
+        raise ValueError("K-plane down weights must hold one decode K step per plane")
+    w_mx_scale = _raw(w_mx_scale)
+    y = torch.empty((rows, n), device=x.device, dtype=out_dtype)
+    grid_n = triton.cdiv(triton.cdiv(n, block_n), n_tiles)
+    _matmul_decode_routes[(rows * grid_n,)](
+        y,
+        y.stride(0),
+        x,
+        x.stride(0),
+        _as_scalar_scale(x_global_scale, "x_global_scale", x.device),
+        w,
+        *w.stride(),
+        w_mx_scale,
+        *w_mx_scale.stride(),
+        bias,
+        None if bias is None else bias.stride(0),
+        topk_ids,
+        tokens,
+        N=n,
+        K=k,
+        TOPK=top_k,
+        N_EXPTS_TOT=int(w.shape[0]),
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        NUM_BUFFERS=tiles["num_buffers"],
+        N_TILES=n_tiles,
+        W_KPLANE_ROWS=kplane_rows,
+        INDEX_TYPE=gl.int16 if rows <= _UINT16_MAX else gl.int32,
+        NUM_WARPS=tiles["num_warps"],
+        num_warps=tiles["num_warps"],
+    )
+    return y
+
+
+# Batch sizes at which the decode MoE ran faster with GEMMs that read each
+# expert's rows straight from the top-k ids, without the routing launch, and
+# the gate/up ring depth and down N tiles of those GEMMs: median of three
+# rounds of graph replays over rotated random weights on MI450. Kimi K3 TP8
+# per layer: 1 token 15.46 -> 12.20 us, 2 15.86 -> 13.20, 4 18.54 -> 17.16,
+# 6 25.62 -> 21.97, 8 27.89 -> 26.47; 12 tokens measured even.
+# Key: (experts, hidden, intermediate per partition, top-k, SiTU activation);
+# entries (first tokens, last tokens, ring slots, down N tiles).
+_ROUTE_FREE_DECODE: dict[
+    tuple[int, int, int, int, bool], tuple[tuple[int, int, int, int], ...]
+] = {
+    (896, 3584, 384, 16, True): ((1, 4, 4, 1), (5, 6, 4, 2), (7, 8, 3, 2)),
+}
+
+
+def _route_free_decode_moe(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    *,
+    w13_mx_scale: torch.Tensor,
+    w2_mx_scale: torch.Tensor,
+    w13_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
+    activation: str,
+    swiglu_alpha: float,
+    swiglu_limit: float,
+    swiglu_beta: float,
+    situ_beta: float,
+    situ_linear_beta: float,
+    out_dtype: torch.dtype,
+    out: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """The FP8-activation decode MoE without its routing launch where
+    ``_ROUTE_FREE_DECODE`` measured it faster, else None. Each GEMM row has
+    the bits of the routed launch's, so the output does too."""
+    w13_raw = _raw(w13_weight)
+    tokens, top_k = map(int, topk_ids.shape)
+    shape = (
+        int(w13_raw.shape[0]),
+        int(hidden_states.shape[-1]),
+        int(w13_raw.shape[-1]) // 2,
+        top_k,
+        activation == "situ",
+    )
+    tiles = [
+        (buffers, n_tiles)
+        for lo, hi, buffers, n_tiles in _ROUTE_FREE_DECODE.get(shape, ())
+        if lo <= tokens <= hi
+    ]
+    if (
+        not tiles
+        or hidden_states.ndim != 2
+        or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+        or hidden_states.stride(1) != 1
+    ):
+        return None
+    num_buffers, n_tiles = tiles[0]
+    # Imported here because warp_pipelined imports this module.
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import warp_pipelined
+
+    # The routed launch divides the gate activation approximately only where
+    # its warp-pipelined kernel took over from A8W4.
+    approximate, _ = warp_pipelined.select_warp_pipelined_gemms(*shape, tokens)
+    intermediate = warp_pipelined.launch_gluon_moe_decode_routes_gate_up_gfx1250(
+        hidden_states,
+        w13_raw,
+        _raw(w13_mx_scale),
+        w13_bias,
+        topk_ids,
+        x_global_scale=getattr(w13_weight, "act_scale", None),
+        y_global_scale=getattr(w2_weight, "act_scale", None),
+        activation=warp_pipelined.make_activation(
+            activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+            swiglu_beta=swiglu_beta,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        ),
+        exact_activation=not approximate,
+        num_buffers=num_buffers,
+    )
+    flat = _launch_decode_routes_down(
+        intermediate,
+        _raw(w2_weight),
+        w2_mx_scale,
+        w2_bias,
+        topk_ids,
+        x_global_scale=getattr(w2_weight, "act_scale", None),
+        out_dtype=out_dtype,
+        n_tiles=n_tiles,
+    )
+    return _weighted_topk_reduce_gfx1250(
+        flat, topk_weights, out=out, out_dtype=out_dtype
+    )
 
 
 # Row pitch in bytes of the scales the decode GEMM epilogue writes. Every
@@ -3355,6 +3523,35 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     topk_weights = topk_weights.to(
         device=hidden_states.device, dtype=torch.float32
     ).contiguous()
+
+    if (
+        activation_dtype == "fp8"
+        and decode
+        and block_m is None
+        and not partial_tdm
+        and 0 < topk_ids.numel() <= 16 * num_experts
+    ):
+        route_free = _route_free_decode_moe(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            w13_weight,
+            w2_weight,
+            w13_mx_scale=w13_mx_scale,
+            w2_mx_scale=w2_mx_scale,
+            w13_bias=w13_bias,
+            w2_bias=w2_bias,
+            activation=activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+            swiglu_beta=swiglu_beta,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            out_dtype=out_dtype,
+            out=out,
+        )
+        if route_free is not None:
+            return route_free
 
     if activation_dtype == "mxfp4":
         (

@@ -1056,3 +1056,420 @@ def _matmul_decode(
             out_smem,
         )
         gl.amd.cdna5.tdm.async_wait(0)
+
+
+@gluon.jit(do_not_specialize=["T"])
+def _matmul_decode_routes(
+    Y,
+    stride_y_m,
+    X,
+    stride_x_m,
+    XGlobalScale,
+    W,
+    stride_w_e,
+    stride_w_k,
+    stride_w_n,
+    WMxScale,
+    stride_w_mx_e,
+    stride_w_mx_k,
+    stride_w_mx_n,
+    B,
+    stride_b_e,
+    TopkIds,
+    T,
+    N: gl.constexpr,
+    K: gl.constexpr,
+    TOPK: gl.constexpr,
+    N_EXPTS_TOT: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    N_TILES: gl.constexpr,
+    W_KPLANE_ROWS: gl.constexpr,
+    INDEX_TYPE: gl.constexpr,
+    NUM_WARPS: gl.constexpr = 4,
+):
+    """``_matmul_decode`` for the down GEMM of up to 16 tokens, taking each
+    expert's rows from the top-k ids instead of a routing launch.
+
+    X and Y are in route order (row ``t * TOPK + k`` is token t's k-th
+    route). Program (route r, N tiles) takes the expert of route r and exits
+    unless r is that expert's first route; its 16 rows are the tokens, each
+    gathered from its route to the expert and written back to every route of
+    that token to the expert. A row's math is the routed launch's, so every
+    output row has the bits the routed down GEMM writes for that route.
+    """
+    gl.static_assert(TOPK <= 32)
+    BLOCK_M: gl.constexpr = 16
+    cfg = MoEConfig(
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+        get_scaled_dot_format_string(X.dtype.element_ty),
+        get_scaled_dot_format_string(W.dtype.element_ty),
+        SCALE_BLOCK=32,
+        NUM_BUFFERS=NUM_BUFFERS,
+        W_TRANSPOSE=True,
+        WITH_X_MX_SCALE=False,
+        WITH_W_MX_SCALE=True,
+        SCALE_PRESHUFFLE=True,
+        index_type=INDEX_TYPE,
+        PARTIAL_TDM=False,
+        NUM_SUBTILES=(1, 1, 1),
+        EVEN_K=K % BLOCK_K == 0,
+        USE_GATHER=True,
+        NUM_WARPS=NUM_WARPS,
+        W_KPLANE_ROWS=W_KPLANE_ROWS,
+    )
+    rows_total = T * TOPK
+    grid_n: gl.constexpr = ((N + BLOCK_N - 1) // BLOCK_N + N_TILES - 1) // N_TILES
+    pid = gl.program_id(0)
+    route = pid // grid_n
+    pid_n = pid - route * grid_n
+
+    ROUTE_LAYOUT: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
+    routes = gl.arange(0, BLOCK_M * TOPK, ROUTE_LAYOUT)
+    ids = gl.load(TopkIds + routes, mask=routes < rows_total, other=-1)
+    expt_id = gl.load(TopkIds + route)
+    earlier = gl.max(((routes < route) & (ids == expt_id)).to(gl.int32), axis=0)
+    if (earlier != 0) | (expt_id < 0) | (expt_id >= N_EXPTS_TOT):
+        return
+    expt_id = expt_id.to(gl.int64)
+
+    n_tile0 = pid_n * N_TILES
+    if N_TILES > 1:
+        ksteps = gl.cdiv(K, BLOCK_K)
+        num_loads = gl.minimum(gl.cdiv(N, BLOCK_N) - n_tile0, N_TILES) * ksteps
+    else:
+        ksteps = None
+    w_desc, w_scale_desc = _create_w_descriptor(
+        cfg,
+        W + expt_id * stride_w_e,
+        WMxScale + expt_id * stride_w_mx_e,
+        n_tile0 * BLOCK_N * stride_w_n,
+        n_tile0 * cfg.BLOCK_N_PRESHUFFLED * stride_w_mx_n,
+        (N - n_tile0 * BLOCK_N).to(gl.int32),
+        K,
+        stride_w_k,
+        stride_w_n,
+        stride_w_mx_n,
+        stride_w_mx_k,
+    )
+    w_buffer, w_scale_buffer = _allocate_w_buffers(cfg, w_desc)
+    for i in gl.static_range(NUM_BUFFERS - 1):
+        if N_TILES > 1:
+            _issue_w_loads(
+                cfg,
+                w_desc,
+                w_scale_desc,
+                w_buffer,
+                w_scale_buffer,
+                i,
+                (i < num_loads).to(gl.int32),
+                ksteps,
+            )
+        else:
+            _issue_w_loads(cfg, w_desc, w_scale_desc, w_buffer, w_scale_buffer, i, 1)
+
+    # Row t of the tile is token t, read from its first route to the expert;
+    # tokens that did not select it read one row past X (zeros).
+    MATCH_LAYOUT: gl.constexpr = gl.BlockedLayout(
+        [1, 1], [32 // TOPK, TOPK], [NUM_WARPS, 1], [1, 0]
+    )
+    tokens = gl.arange(0, BLOCK_M, gl.SliceLayout(1, MATCH_LAYOUT))
+    slots = gl.arange(0, TOPK, gl.SliceLayout(0, MATCH_LAYOUT))
+    token_ids = gl.load(
+        TopkIds + tokens[:, None] * TOPK + slots[None, :],
+        mask=(tokens < T)[:, None],
+        other=-1,
+    )
+    match = token_ids == expt_id.to(gl.int32)
+    first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
+    repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
+    first_route = gl.where(first_slot < TOPK, tokens * TOPK + first_slot, rows_total)
+    IDX_LAYOUT: gl.constexpr = _tdm_index_layout(BLOCK_M, cfg.NUM_WARPS)
+    gathered_m = gl.convert_layout(first_route, IDX_LAYOUT).to(cfg.index_type)
+    x_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=X,
+        shape=(rows_total, K // cfg.DIV_FACTOR_X),
+        strides=(stride_x_m, 1),
+        block_shape=(BLOCK_M, BLOCK_K // cfg.DIV_FACTOR_X),
+        layout=cfg.shared_layout_x,
+    )
+    x_buffer, x_scale_buffer = _allocate_x_buffers(cfg, x_desc)
+    for i in gl.static_range(NUM_BUFFERS - 1):
+        if N_TILES > 1:
+            _issue_x_loads(
+                cfg,
+                x_desc,
+                gl.constexpr(0),
+                x_buffer,
+                x_scale_buffer,
+                gathered_m,
+                i,
+                (i < num_loads).to(gl.int32),
+                ksteps,
+            )
+        else:
+            _issue_x_loads(
+                cfg, x_desc, gl.constexpr(0), x_buffer, x_scale_buffer, gathered_m, i, 1
+            )
+
+    pgm = MoEPipelinedProgram(
+        cfg,
+        x_buffer,
+        w_buffer,
+        x_scale_buffer,
+        w_scale_buffer,
+        x_desc,
+        w_desc,
+        gl.constexpr(0),
+        w_scale_desc,
+        gathered_m,
+        gl.to_tensor(0),
+    )
+    if N_TILES > 1:
+        DST_LAYOUT: gl.constexpr = gl.SliceLayout(
+            1, get_blocked_layout([BLOCK_M, BLOCK_N], Y.dtype, cfg.NUM_WARPS)
+        )
+        dst_rows = gl.convert_layout(first_route, DST_LAYOUT)
+        NB: gl.constexpr = NUM_BUFFERS
+        # X, W and the W scales are separate TDM ops.
+        LOADS: gl.constexpr = 3
+        acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout)
+        for i in gl.static_range(NB - 2):
+            if i < num_loads:
+                pred = (i + NB - 1 < num_loads).to(gl.int32)
+                _issue_x_loads(
+                    cfg,
+                    x_desc,
+                    gl.constexpr(0),
+                    x_buffer,
+                    x_scale_buffer,
+                    gathered_m,
+                    i + NB - 1,
+                    pred,
+                    ksteps,
+                )
+                _issue_w_loads(
+                    cfg,
+                    w_desc,
+                    w_scale_desc,
+                    w_buffer,
+                    w_scale_buffer,
+                    i + NB - 1,
+                    pred,
+                    ksteps,
+                )
+                gl.amd.cdna5.tdm.async_wait((NB - 2 - i) * 1 + (i + 1) * LOADS)
+                x, w, scale_x, scale_w = pgm.issue_local_loads(i)
+                acc = pgm.wmma(x, scale_x, w, scale_w, acc)
+                if i % ksteps == ksteps - 1:
+                    acc = _store_route_tile(
+                        acc,
+                        cfg,
+                        n_tile0 + i // ksteps,
+                        Y,
+                        stride_y_m,
+                        XGlobalScale,
+                        B,
+                        stride_b_e,
+                        expt_id,
+                        N,
+                        dst_rows,
+                        rows_total,
+                        repeats,
+                        match,
+                        slots,
+                        TOPK,
+                    )
+        LOOP_START: gl.constexpr = NB - 2 if NB > 2 else 0
+        for i in range(LOOP_START, num_loads):
+            pred = (i + NB - 1 < num_loads).to(gl.int32)
+            _issue_x_loads(
+                cfg,
+                x_desc,
+                gl.constexpr(0),
+                x_buffer,
+                x_scale_buffer,
+                gathered_m,
+                i + NB - 1,
+                pred,
+                ksteps,
+            )
+            _issue_w_loads(
+                cfg,
+                w_desc,
+                w_scale_desc,
+                w_buffer,
+                w_scale_buffer,
+                i + NB - 1,
+                pred,
+                ksteps,
+            )
+            gl.amd.cdna5.tdm.async_wait((NB - 1) * LOADS)
+            x, w, scale_x, scale_w = pgm.issue_local_loads(i)
+            acc = pgm.wmma(x, scale_x, w, scale_w, acc)
+            if i % ksteps == ksteps - 1:
+                acc = _store_route_tile(
+                    acc,
+                    cfg,
+                    n_tile0 + i // ksteps,
+                    Y,
+                    stride_y_m,
+                    XGlobalScale,
+                    B,
+                    stride_b_e,
+                    expt_id,
+                    N,
+                    dst_rows,
+                    rows_total,
+                    repeats,
+                    match,
+                    slots,
+                    TOPK,
+                )
+        return
+    acc = _decode_pipeline(pgm, K)
+    if XGlobalScale is not None:
+        acc *= gl.load(XGlobalScale).to(gl.float32)
+    BLOCKED_LAYOUT_BIAS: gl.constexpr = get_blocked_layout(
+        [BLOCK_N], gl.float32 if B is None else B.dtype, cfg.NUM_WARPS, 1
+    )
+    offs_bias_n = BLOCK_N * pid_n + gl.arange(0, BLOCK_N, BLOCKED_LAYOUT_BIAS)
+    if B is not None:
+        bias = gl.load(
+            B + expt_id * stride_b_e + offs_bias_n, mask=offs_bias_n < N, other=0
+        )
+    else:
+        bias = gl.full([BLOCK_N], 0, dtype=gl.float32, layout=BLOCKED_LAYOUT_BIAS)
+    bias = gl.convert_layout(bias, gl.SliceLayout(0, cfg.acc_layout))
+    acc += bias[None, :]
+    BLOCKED_LAYOUT_Y: gl.constexpr = get_blocked_layout(
+        [BLOCK_M, BLOCK_N], Y.dtype, cfg.NUM_WARPS
+    )
+    out = gl.convert_layout(acc.to(Y.dtype.element_ty), BLOCKED_LAYOUT_Y)
+    OUTPUT_SHARED_LAYOUT: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=1, per_phase=1, max_phase=1, order=[1, 0]
+    )
+    out_smem = gl.allocate_shared_memory(
+        Y.dtype.element_ty, (BLOCK_M, BLOCK_N), OUTPUT_SHARED_LAYOUT
+    )
+    out_smem.store(out)
+    y_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=Y,
+        shape=(rows_total, N),
+        strides=(stride_y_m, 1),
+        block_shape=(BLOCK_M, BLOCK_N),
+        layout=OUTPUT_SHARED_LAYOUT,
+    )
+    y_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+        y_desc,
+        add_offsets=[0, BLOCK_N * _enforce_wave_uniform_i32(pid_n.to(gl.int32))],
+        clamp_bounds=True,
+    )
+    gl.amd.cdna5.tdm.async_scatter(y_desc, gathered_m, out_smem)
+    gl.amd.cdna5.tdm.async_wait(0)
+    if repeats > 1:
+        # A token that selected the expert in more than one slot.
+        for other in range(TOPK):
+            again = gl.max(
+                gl.where(slots[None, :] == other, match.to(gl.int32), 0), axis=1
+            )
+            again_route = gl.where(
+                (again != 0) & (first_slot != other), tokens * TOPK + other, rows_total
+            )
+            gl.amd.cdna5.tdm.async_scatter(
+                y_desc,
+                gl.convert_layout(again_route, IDX_LAYOUT).to(cfg.index_type),
+                out_smem,
+            )
+            gl.amd.cdna5.tdm.async_wait(0)
+
+
+@gluon.jit
+def _store_route_tile(
+    acc,
+    cfg: MoEConfig,
+    n_tile,
+    Y,
+    stride_y_m,
+    XGlobalScale,
+    B,
+    stride_b_e,
+    expt_id,
+    N,
+    dst_rows,
+    rows_total,
+    repeats,
+    match,
+    slots,
+    TOPK: gl.constexpr,
+):
+    """``_store_decode_tile`` of a down tile to the routes of its tokens;
+    returns a zeroed accumulator for the next tile."""
+    _store_decode_tile(
+        acc,
+        cfg,
+        n_tile,
+        Y,
+        stride_y_m,
+        1,
+        None,
+        XGlobalScale,
+        B,
+        stride_b_e,
+        expt_id,
+        N,
+        N,
+        dst_rows,
+        rows_total,
+        0,
+        0,
+        False,
+        0.0,
+        0.0,
+        0.0,
+        False,
+        0.0,
+        0.0,
+        1,
+    )
+    if repeats > 1:
+        tokens = gl.arange(0, cfg.BLOCK_M, gl.SliceLayout(1, match.type.layout))
+        first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
+        for other in range(TOPK):
+            again = gl.max(
+                gl.where(slots[None, :] == other, match.to(gl.int32), 0), axis=1
+            )
+            again_route = gl.where(
+                (again != 0) & (first_slot != other), tokens * TOPK + other, rows_total
+            )
+            _store_decode_tile(
+                acc,
+                cfg,
+                n_tile,
+                Y,
+                stride_y_m,
+                1,
+                None,
+                XGlobalScale,
+                B,
+                stride_b_e,
+                expt_id,
+                N,
+                N,
+                gl.convert_layout(again_route, dst_rows.type.layout),
+                rows_total,
+                0,
+                0,
+                False,
+                0.0,
+                0.0,
+                0.0,
+                False,
+                0.0,
+                0.0,
+                1,
+            )
+    return gl.zeros((cfg.BLOCK_M, cfg.BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout)
