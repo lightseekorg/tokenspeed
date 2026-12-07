@@ -448,14 +448,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             and self.mapping.moe.ep_size == 1
         ):
             return None
-        if not (
-            self.experts.plan.get("weight_dtype") == "nvfp4"
-            and self.experts.plan.get("solution") == "flashinfer_trtllm"
-        ):
-            return None
-        # TRT-LLM NVFP4 consumes x_quantized alongside BF16 routing input.
-        # Padded hidden rows still require its own quantizer.
-        if self.experts.gemm2_weights_fp4_shuffled.shape[1] != hidden_states.shape[1]:
+        if not self.experts.plan["linear_nvfp4_input"]:
             return None
         return try_router_gemm_nvfp4(
             hidden_states, self.gate.weight, self.experts.w13_input_scale_quant

@@ -2457,6 +2457,13 @@ def moe_plan(
         "supports_defer_topk_reduce": supports_defer_topk_reduce,
         "topk_weights_dtype": topk_weights_dtype,
         "supports_prequantized_input": supports_prequantized_input,
+        # The fused router quantizes logical rows. A provider that pads hidden
+        # width internally needs to quantize those padded rows itself.
+        "linear_nvfp4_input": hidden is not None
+        and any(
+            hidden % alignment == 0
+            for alignment in apply_spec.traits.get("linear_nvfp4_input_alignment", ())
+        ),
         "supports_fp8_per_tensor_input": supports_fp8_per_tensor_input,
         "supports_peer_weights": supports_peer_weights,
         "supports_mixed_tp_ep": supports_mixed_tp_ep,
@@ -2716,6 +2723,7 @@ import tokenspeed_kernel.ops.moe.deep_ep  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.flashinfer_cake  # noqa: E402,F401
+from tokenspeed_kernel.ops.moe import flashinfer_cute_fc1 as flashinfer_cute_fc1
 import tokenspeed_kernel.ops.moe.flashinfer_cutedsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401

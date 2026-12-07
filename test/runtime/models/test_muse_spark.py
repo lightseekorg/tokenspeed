@@ -1783,10 +1783,11 @@ def test_reloaded_gates_refresh_the_cached_coefficients_in_place() -> None:
     assert torch.equal(second[0], expected[0]) and torch.equal(second[1], expected[1])
 
 
+@pytest.mark.parametrize("use_generic_prepare", [False, True])
 def test_experts_combined_prepares_routing_once_per_token_count(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_generic_prepare: bool
 ) -> None:
-    """The experts get the prepared routing when it exists; otherwise one is prepared for next time."""
+    """A selected generic hook replaces the native prepare without changing caching."""
     moe = _stub(MuseSparkMoE)
     moe.expert_quant_kind = "nvfp4"
     moe.iris_state = None
@@ -1799,18 +1800,30 @@ def test_experts_combined_prepares_routing_once_per_token_count(
     moe._reduce_expert_routes = lambda **kwargs: kwargs["routes"]
     seen: list[object] = []
 
-    def experts(**kwargs):
+    def experts_forward(**kwargs):
         seen.append(kwargs["routing_prepared"])
         return torch.zeros(4, 8), None, torch.arange(4, dtype=torch.int32)
 
     prepared_for: list[int] = []
 
     def prepare(experts_module, x_quantized, topk_ids, topk_weights, activation, pdl):
+        assert not use_generic_prepare
         assert experts_module is moe.experts and activation is None
         prepared_for.append(topk_ids.shape[0])
-        return SimpleNamespace(num_tokens=topk_ids.shape[0])
+        return object()
 
-    moe.experts = experts
+    def prepare_generic(plan, experts_module, tokens, top_k):
+        assert use_generic_prepare and experts_module is moe.experts
+        assert top_k == moe.topk
+        prepared_for.append(tokens)
+        return object()
+
+    moe.experts = _stub(module.MoELayer)
+    moe.experts.top_k = moe.topk
+    moe.experts.plan = {
+        "prepare_routing": prepare_generic if use_generic_prepare else None
+    }
+    monkeypatch.setattr(moe.experts, "forward", experts_forward)
     monkeypatch.setattr(module, "prepare_nvfp4_routing", prepare)
     monkeypatch.setattr(module, "pdl_enabled", lambda: False)
 

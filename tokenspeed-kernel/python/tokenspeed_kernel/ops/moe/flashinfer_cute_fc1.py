@@ -1,0 +1,493 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""SM107 NVFP4 MoE with a CuTe FC1 and the native TRT-LLM FC2."""
+
+from __future__ import annotations
+
+import dataclasses
+
+import torch
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+)
+from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import persistent_workspace_region
+
+platform = current_platform()
+
+
+if platform.is_nvidia:
+    from tokenspeed_kernel.ops.communication.peer_weights import ExpertWeightShard
+    from tokenspeed_kernel.ops.moe._triton.sigmoid_topk_routing import (
+        MAX_TOKENS as FUSED_ROUTING_MAX_TOKENS,
+    )
+    from tokenspeed_kernel.ops.moe.flashinfer import (
+        TRTLLM_NVFP4_HIDDEN_ALIGNMENT,
+        flashinfer_trtllm_nvfp4_moe_weights,
+    )
+    from tokenspeed_kernel.ops.moe.routed_norm import moe_finalize_add_shared
+    from tokenspeed_kernel.thirdparty.flashinfer.cute_dsl_trtllm_fc1 import (
+        TILE,
+        Fc1Routing,
+        TrtllmFc1Weights,
+        allocate_fc1_output,
+        launch_trtllm_fc1,
+        route_from_logits,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
+        allocate_native_fc2_operand,
+        launch_native_fc2,
+        native_routing_row_capacity,
+        prepare_native_fc2,
+    )
+
+    def _shared_fc1_norm(gate_scale, up_scale, down_input_scale):
+        # FC1 uses the gate alpha for both projections. The single output
+        # normalizer can also carry the up/gate ratio because up is linear.
+        # A zero gate makes this expert's SwiGLU zero for every finite up scale.
+        down_quant = down_input_scale.reciprocal()
+        if not torch.all(torch.isfinite(down_quant) & (down_quant > 0)):
+            raise ValueError("CuTe FC1 needs finite positive FC2-input scales")
+        active = gate_scale != 0
+        norms = torch.where(active, (up_scale / gate_scale) * down_quant, down_quant)
+        # Choose an active expert if there is one. An all-zero gate can use
+        # any finite positive scale, including the first expert's down scale.
+        shared = norms.gather(0, gate_scale.abs().argmax().reshape(1))
+        if not torch.all(torch.isfinite(shared) & (shared > 0)) or not torch.all(
+            ~active | (norms == shared)
+        ):
+            raise ValueError("CuTe FC1 needs one effective up/gate/FC2-input scale")
+        return shared
+
+    def flashinfer_cutedsl_trtllm_nvfp4_moe_weights(plan: dict, w: torch.nn.Module):
+        """Pack native expert weights and the two FC1 quantization scales."""
+        experts, gate_up_rows, packed_width = w.w13_weight.shape
+        if (
+            gate_up_rows % 256
+            or packed_width * 2 != w._spec.hidden_size
+            or w._spec.hidden_size % 256
+        ):
+            raise ValueError(
+                "CuTe FC1 requires a 256-aligned hidden width and a 128-aligned expert intermediate width"
+            )
+        # CuTe's R128c4 scale layout computes the per-expert byte stride in
+        # int32. The TMA descriptor indexes experts separately.
+        if gate_up_rows * (w._spec.hidden_size // 16) >= 2**31:
+            raise ValueError("CuTe FC1 exceeds the int32 expert scale stride limit")
+        swiglu = w.swiglu_arg
+        if (
+            w.activation not in ("silu", "swiglu")
+            or (
+                swiglu is not None
+                and (swiglu.alpha not in (None, 1.0) or swiglu.limit is not None)
+            )
+            or w.swiglu_beta not in (None, 0.0)
+        ):
+            raise ValueError("CuTe FC1 requires standard unclamped SwiGLU")
+        scale_2 = w.w13_weight_scale_2.detach().float()
+        if scale_2.shape == (experts, 2):
+            gate_scale, up_scale = scale_2.unbind(dim=1)
+        elif scale_2.shape[:1] == (experts,) and scale_2.numel() == experts:
+            gate_scale = up_scale = scale_2.reshape(experts)
+        else:
+            raise ValueError("CuTe FC1 needs one or two gate/up scales per expert")
+        if swiglu is not None and not torch.equal(gate_scale, up_scale):
+            # Native packing folds an explicit SwiGLU alpha into both halves.
+            raise ValueError("Explicit SwiGLU parameters need equal gate/up scales")
+        down_input = w.w2_input_scale.detach().reshape(-1)
+        if down_input.numel() not in (1, experts) or w.w13_input_scale.numel() != 1:
+            raise ValueError(
+                "CuTe FC1 needs one FC1-input and one or per-expert FC2-input scale"
+            )
+        # Match the quantizer's rounded FP32 reciprocal, including when it was
+        # loaded as a singleton with an extra dimension.
+        fc1_input = w.w13_input_scale.detach().reshape(1)
+        input_quant = fc1_input.float().reciprocal()
+        fc1_alpha = (gate_scale / input_quant).contiguous()
+        if not (
+            torch.isfinite(scale_2).all()
+            and torch.all(torch.isfinite(input_quant) & (input_quant > 0))
+            and torch.isfinite(fc1_alpha).all()
+        ):
+            raise ValueError("CuTe FC1 requires finite quantization scales")
+        fc1_norm = _shared_fc1_norm(gate_scale, up_scale, down_input.float())
+        # Native preprocessing broadcasts these against [experts] weight scales.
+        w.w13_input_scale.data = fc1_input
+        w.w2_input_scale.data = down_input
+        prepared = flashinfer_trtllm_nvfp4_moe_weights(plan, w)
+        w.cutedsl_fc1_alpha = torch.nn.Parameter(fc1_alpha, requires_grad=False)
+        w.cutedsl_fc1_norm = torch.nn.Parameter(fc1_norm, requires_grad=False)
+        # Only the fused router's 1..4-token slots survive an invocation.
+        w._moe_backend_state = {}
+        shards = (ExpertWeightShard("cutedsl_fc1_alpha", w.cutedsl_fc1_alpha, True),)
+        return dataclasses.replace(
+            prepared,
+            layout=f"{prepared.layout}+cutedsl-trtllm-fc1-v1",
+            shards=(*prepared.shards, *shards),
+        )
+
+    @dataclasses.dataclass(frozen=True)
+    class _FusedRouterSlot:
+        """Buffers written by moe_sigmoid_bias_topk_routing on its router stream."""
+
+        total_num_padded_tokens: torch.Tensor
+        expanded_idx_to_permuted_idx: torch.Tensor
+        permuted_idx_to_token_idx: torch.Tensor
+        num_tokens_per_expert: torch.Tensor
+        cta_idx_xy_to_batch_idx: torch.Tensor
+        cta_idx_xy_to_mn_limit: torch.Tensor
+        num_non_exiting_ctas: torch.Tensor
+        tile_n = TILE
+
+    @dataclasses.dataclass(frozen=True)
+    class PreparedCuteFc1Routing:
+        routing: _FusedRouterSlot
+
+    def prepare_flashinfer_cutedsl_trtllm_nvfp4_routing(
+        plan: dict, w: torch.nn.Module, num_tokens: int, top_k: int
+    ) -> PreparedCuteFc1Routing | None:
+        """Reserve the layer's small fused-router metadata before graph capture."""
+        if top_k != w._spec.top_k:
+            raise ValueError("Prepared routing top-k must match the model")
+        if (
+            not 0 < num_tokens <= FUSED_ROUTING_MAX_TOKENS
+            or top_k & (top_k - 1)
+            or top_k > 32
+        ):
+            return None
+        slots = w._moe_backend_state
+        if num_tokens in slots:
+            return slots[num_tokens]
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Warm the fused router before graph capture")
+        device = w.gemm1_weights_fp4_shuffled.device
+
+        def ints(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, dtype=torch.int32, device=device)
+
+        # Each token selects distinct experts. At most four tokens reach each
+        # local expert, so one tile per reachable expert covers this router.
+        tiles = min(num_tokens * top_k, w._spec.num_local_experts)
+        with persistent_workspace_region():
+            routing = _FusedRouterSlot(
+                total_num_padded_tokens=ints(1),
+                expanded_idx_to_permuted_idx=ints(num_tokens, top_k),
+                permuted_idx_to_token_idx=ints(tiles * TILE),
+                num_tokens_per_expert=ints(w._spec.num_experts),
+                cta_idx_xy_to_batch_idx=ints(tiles),
+                cta_idx_xy_to_mn_limit=ints(tiles),
+                num_non_exiting_ctas=ints(1),
+            )
+        slots[num_tokens] = PreparedCuteFc1Routing(routing)
+        return slots[num_tokens]
+
+    def quantize_cute_fc1_input(w, x, x_quantized, enable_pdl):
+        """Use the same linear NVFP4 input representation for both routing modes."""
+        if isinstance(x, tuple):
+            if x_quantized is not None:
+                raise ValueError("Specify prequantized input only once")
+            x_quantized = x
+            data = x[0]
+        else:
+            data = x
+            if (
+                x.ndim != 2
+                or x.dtype != torch.bfloat16
+                or x.shape[1] != w._spec.hidden_size
+            ):
+                raise ValueError("CuTe FC1 requires BF16 [tokens, hidden] input")
+            if x_quantized is None:
+                from flashinfer import fp4_quantize
+
+                x_quantized = fp4_quantize(
+                    x,
+                    w.w13_input_scale_quant,
+                    is_sf_swizzled_layout=False,
+                    enable_pdl=enable_pdl,
+                )
+        codes, scales = x_quantized
+        if (
+            codes.dtype != torch.uint8
+            or scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or codes.shape != (data.shape[0], w._spec.hidden_size // 2)
+            or scales.shape != (data.shape[0], w._spec.hidden_size // 16)
+            or not codes.is_contiguous()
+            or not scales.is_contiguous()
+            or codes.device != data.device
+            or scales.device != data.device
+        ):
+            raise ValueError(
+                "CuTe FC1 requires contiguous packed codes and linear E4M3 scales on the input device"
+            )
+        return codes, scales
+
+    def empty_cute_fc1_output(w, data, top_k, weight_dtype, do_finalize):
+        """Return the chosen output representation for a rank with zero rows."""
+        output = data.new_empty((0, w._spec.hidden_size), dtype=torch.bfloat16)
+        if do_finalize:
+            return output
+        return (
+            output,
+            data.new_empty((0, top_k), dtype=weight_dtype),
+            data.new_empty((0,), dtype=torch.int32),
+        )
+
+    def apply_cute_fc1_routes(
+        w, x_quantized, routing: Fc1Routing, *, enable_pdl: bool, do_finalize: bool
+    ):
+        """Compute the local experts for one route table on the calling stream."""
+        num_tokens, top_k = routing.route_weights.shape
+        device = x_quantized[0].device
+        hidden = w._spec.hidden_size
+        intermediate = w.intermediate_size_per_partition
+        rows = routing.source_indices.numel()
+        plan = prepare_native_fc2(
+            num_tokens,
+            top_k,
+            w._spec.num_local_experts,
+            hidden,
+            intermediate,
+            device=device,
+        )
+        fc1_output = allocate_fc1_output(rows, intermediate, device)
+        launch_trtllm_fc1(
+            activation=x_quantized,
+            weights=TrtllmFc1Weights(
+                w.gemm1_weights_fp4_shuffled,
+                w.gemm1_scales_fp4_shuffled,
+                w.cutedsl_fc1_alpha,
+                w.cutedsl_fc1_norm,
+            ),
+            routing=routing,
+            output=fc1_output,
+            enable_pdl=enable_pdl,
+        )
+        # Scratch dies with this invocation. During capture the graph allocator
+        # preserves the addresses and can reuse them across successive layers.
+        output = allocate_native_fc2_operand(rows, hidden, torch.bfloat16, device)[
+            :rows
+        ]
+        scratch = torch.empty(plan.workspace_bytes, dtype=torch.uint8, device=device)
+        launch_native_fc2(
+            plan,
+            activation=fc1_output,
+            weights=w.gemm2_weights_fp4_shuffled,
+            weight_scales=w.gemm2_scales_fp4_shuffled,
+            alpha=w.g2_alphas,
+            output=output,
+            scratch=scratch,
+            routing=routing,
+            num_tokens=num_tokens,
+            top_k=top_k,
+            enable_pdl=enable_pdl,
+        )
+        row_map = routing.expanded_idx_to_permuted_idx.view(-1)
+        if do_finalize:
+            return moe_finalize_add_shared(
+                output, row_map, routing.route_weights, None, hidden
+            )
+        return output, routing.route_weights, row_map
+
+    CUTE_FC1_CAPABILITY = CapabilityRequirement(
+        vendors=frozenset({"nvidia"}),
+        min_arch_version=ArchVersion(10, 7),
+        max_arch_version=ArchVersion(10, 7),
+    )
+    CUTE_FC1_TRAITS = {
+        "weight_dtype": frozenset({"nvfp4"}),
+        "activation": frozenset({"silu", "swiglu"}),
+        "swiglu_form": frozenset({"standard"}),
+        "activation_clamped": frozenset({False}),
+        "supports_deferred_finalize": frozenset({True}),
+        "deferred_finalize_is_slot_sum": frozenset({True}),
+        "supports_ep": frozenset({True}),
+        "supports_all_to_all_ep": frozenset({False}),
+        "supports_mixed_tp_ep": frozenset({True}),
+        "ispp_alignment": frozenset({128}),
+        "hidden_alignment": frozenset({256}),
+        "internal_activation_dtype": frozenset({"input"}),
+        "supports_bias": frozenset({False}),
+        "linear_nvfp4_input_alignment": frozenset({TRTLLM_NVFP4_HIDDEN_ALIGNMENT}),
+    }
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="flashinfer_cutedsl_trtllm_nvfp4_routed_moe_apply",
+        solution="flashinfer_cutedsl",
+        weight_preprocessor=flashinfer_cutedsl_trtllm_nvfp4_moe_weights,
+        capability=CUTE_FC1_CAPABILITY,
+        signatures=format_signatures("x", "dense", {torch.bfloat16, torch.uint8}),
+        traits={
+            **CUTE_FC1_TRAITS,
+            "routing_mode": frozenset({"precomputed_topk"}),
+            "supports_prequantized_input": frozenset({True}),
+            "topk_weights_dtype": frozenset({torch.float32}),
+        },
+        priority=Priority.PERFORMANT + 2,
+    )
+    def flashinfer_cutedsl_trtllm_nvfp4_routed_moe_apply(
+        plan: dict,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        w: torch.nn.Module,
+        router_logits: torch.Tensor | None,
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        num_tokens_global: int | None = None,
+        max_num_tokens_per_gpu: int | None = None,
+        do_finalize: bool = True,
+        enable_pdl: bool = False,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        routing_prepared: PreparedCuteFc1Routing | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply SM107 NVFP4 experts to precomputed BF16 or FP32 route weights and int32 IDs.
+
+        Returns finalized BF16 token rows or, when deferred, the BF16 expert
+        rows, original route weights, and their expanded-to-permuted row map.
+        """
+        if topk_ids is None or topk_weights is None:
+            raise ValueError("CuTe FC1 requires precomputed top-k")
+        if topk_ids.dtype != torch.int32 or topk_weights.dtype not in (
+            torch.float32,
+            torch.bfloat16,
+        ):
+            raise TypeError(
+                "CuTe FC1 requires int32 IDs and BF16 or FP32 route weights"
+            )
+        data = x[0] if isinstance(x, tuple) else x
+        spec = w._spec
+        if (
+            topk_ids.shape != (data.shape[0], spec.top_k)
+            or topk_ids.shape != topk_weights.shape
+            or topk_ids.device != data.device
+            or topk_weights.device != data.device
+        ):
+            raise ValueError(
+                "CuTe FC1 requires [tokens, top_k] IDs and weights on the input device"
+            )
+        if not data.shape[0]:
+            if routing_prepared is not None:
+                raise ValueError("Zero-token CuTe FC1 does not take prepared routing")
+            return empty_cute_fc1_output(
+                w, data, spec.top_k, topk_weights.dtype, do_finalize
+            )
+        # The general sort allocates tiles only for experts on this rank.
+        native_routing_row_capacity(
+            data.shape[0], spec.top_k, spec.num_local_experts, TILE
+        )
+        quantized = quantize_cute_fc1_input(w, x, x_quantized, enable_pdl)
+        if routing_prepared is None:
+            from flashinfer.fused_moe.cute_dsl.moe_utils import moe_sort
+
+            tile_experts, tile_limits, row_map, source, padded, tiles = moe_sort(
+                token_selected_experts=topk_ids,
+                token_final_scales=topk_weights,
+                num_experts=spec.num_experts,
+                top_k=spec.top_k,
+                local_expert_offset=spec.ep_rank * spec.num_local_experts,
+                num_local_experts=spec.num_local_experts,
+                tile_tokens_dim=TILE,
+                enable_pdl=enable_pdl,
+            )
+            divisor = spec.top_k
+        else:
+            if not isinstance(
+                routing_prepared, PreparedCuteFc1Routing
+            ) or routing_prepared is not w._moe_backend_state.get(data.shape[0]):
+                raise ValueError(
+                    "Prepared routing must belong to this layer and token count"
+                )
+            slot = routing_prepared.routing
+            tile_experts, tile_limits = (
+                slot.cta_idx_xy_to_batch_idx,
+                slot.cta_idx_xy_to_mn_limit,
+            )
+            row_map = slot.expanded_idx_to_permuted_idx
+            source = slot.permuted_idx_to_token_idx
+            padded, tiles = slot.total_num_padded_tokens, slot.num_non_exiting_ctas
+            divisor = 1
+        routing = Fc1Routing(
+            total_num_padded_tokens=padded,
+            cta_idx_xy_to_batch_idx=tile_experts,
+            cta_idx_xy_to_mn_limit=tile_limits,
+            num_non_exiting_ctas=tiles,
+            expanded_idx_to_permuted_idx=row_map,
+            source_indices=source,
+            source_divisor=divisor,
+            route_weights=topk_weights,
+        )
+        return apply_cute_fc1_routes(
+            w, quantized, routing, enable_pdl=enable_pdl, do_finalize=do_finalize
+        )
+
+    flashinfer_cutedsl_trtllm_nvfp4_routed_moe_apply._tokenspeed_prepare_routing = (
+        prepare_flashinfer_cutedsl_trtllm_nvfp4_routing
+    )
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="flashinfer_cutedsl_trtllm_nvfp4_moe_apply",
+        solution="flashinfer_cutedsl",
+        weight_preprocessor=flashinfer_cutedsl_trtllm_nvfp4_moe_weights,
+        capability=CUTE_FC1_CAPABILITY,
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            **CUTE_FC1_TRAITS,
+            "routing_mode": frozenset({"kernel_routing"}),
+            "topk_weights_dtype": frozenset({torch.bfloat16}),
+        },
+        priority=Priority.PERFORMANT + 3,
+    )
+    def flashinfer_cutedsl_trtllm_nvfp4_moe_apply(
+        plan: dict,
+        x: torch.Tensor,
+        w: torch.nn.Module,
+        router_logits: torch.Tensor,
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        num_tokens_global: int | None = None,
+        max_num_tokens_per_gpu: int | None = None,
+        do_finalize: bool = True,
+        enable_pdl: bool = False,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Route BF16 token rows with the native router, then compute local experts.
+
+        Optional packed input contains linear NVFP4 codes and scales for the same
+        token rows. Deferred finalize returns expert rows, BF16 weights and row map.
+        """
+        if topk_weights is not None or topk_ids is not None:
+            raise ValueError(
+                "The logits-based CuTe FC1 entry takes no precomputed routes"
+            )
+        if x.shape[0] == 0:
+            return empty_cute_fc1_output(
+                w, x, w._spec.top_k, torch.bfloat16, do_finalize
+            )
+        routing = route_from_logits(w, x, router_logits, enable_pdl)
+        quantized = quantize_cute_fc1_input(w, x, x_quantized, enable_pdl)
+        return apply_cute_fc1_routes(
+            w, quantized, routing, enable_pdl=enable_pdl, do_finalize=do_finalize
+        )

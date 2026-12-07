@@ -187,6 +187,38 @@ declares it.
 
 ## FlashInfer adapters (`flashinfer.py`)
 
+### Opt-in SM107 CuTe FC1 with native FC2
+
+Select `solution="flashinfer_cutedsl"` for standard, unclamped SwiGLU on SM107.
+Automatic selection keeps the native TRT-LLM kernels. For Qwen's logits path,
+FlashInfer's native router selects the experts and produces BF16 weights and
+a token permutation. Callers supplying int32 top-k IDs and FP32 or BF16 weights use
+`moe_sort`, or pass the metadata their fused small-batch router already filled.
+Each route supplies the source token indices or expanded slot indices directly
+to the same gather-GEMM. Both paths support local EP experts, direct BF16
+output, and deferred output for a caller that combines shared experts.
+
+The CuTe FC1 epilogue applies SwiGLU to the shuffled gate/up accumulators and
+writes NVFP4 codes with R128c4 block scales. The standalone TRT-LLM grouped
+GEMM consumes these buffers, the native shuffled FC2 weights, and the checkpoint's
+per-expert FC2 alpha. Its plan caches the native config index and scratch size.
+FC1 and FC2 working tensors belong to the current invocation or CUDA graph.
+Only the optional fused small-batch router keeps layer-owned metadata in the
+memory-saver region, for up to four token counts. Warm the kernels before graph
+capture. Route values can change on replay.
+
+The hidden width must be a multiple of 256 and the intermediate width per
+partition a multiple of 128. FC1 uses one input scale. It dequantizes both
+projections with the gate scale and folds the up/gate scale ratio into the
+output quantizer. For experts with a nonzero gate scale,
+`(up_scale / gate_scale) / fc2_input_scale` must have the same positive,
+finite FP32 value. Equal gate/up scales and a common FC2 input scale satisfy
+this condition. The native weight packer also requires equal gate/up scales
+when the model supplies explicit SwiGLU parameters.
+The provider also accepts linear NVFP4 activation codes and scales produced
+alongside BF16 router input. LoRA, clamped SwiGLU and all-to-all EP require
+other providers.
+
 ### TRT-LLM MXFP4 activation
 
 FlashInfer TRT-LLM MXFP4 defaults to standard SwiGLU (`silu(gate) * up`)
