@@ -64,9 +64,6 @@ from tokenspeed.runtime.models.qwen3_moe import Qwen3MoeForCausalLM  # noqa: E40
 from tokenspeed.runtime.models.qwen3_omni import (  # noqa: E402
     Qwen3OmniMoeForConditionalGeneration,
 )
-from tokenspeed.runtime.models.qwen4_exp import (  # noqa: E402
-    Qwen4ExpForConditionalGeneration,
-)
 
 TP = 2
 
@@ -403,7 +400,6 @@ def _bare(model_cls):
         Qwen3MoeForCausalLM,
         Qwen3OmniMoeForConditionalGeneration,
         DeepseekV41ForCausalLM,
-        Qwen4ExpForConditionalGeneration,
     ],
 )
 def test_capture_is_refused_where_forward_returns_no_taps(model_cls):
