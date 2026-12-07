@@ -267,8 +267,11 @@ def test_filler_rows_get_no_routed_output(fused):
 
 @pytest.mark.usefixtures("process_group")
 def test_direct_staging_skips_the_staging_kernel(monkeypatch):
-    """MegaMHC and the fused router write the launch's inputs into the
-    symmetric buffer; MegaMoE then stages only what they did not write."""
+    """Verify direct activation and routing staging skips full staging.
+
+    MegaMHC and the fused router write the launch's inputs into the symmetric
+    buffer; MegaMoE then stages only what they did not write.
+    """
     from tokenspeed_kernel.ops.moe import (
         EplbDispatch,
         moe_prepare_mega_moe_staging_buffers,

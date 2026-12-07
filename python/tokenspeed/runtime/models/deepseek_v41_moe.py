@@ -501,7 +501,11 @@ class DeepseekV4MoE(nn.Module):
         x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         routing_staged: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run the routed experts; see ``forward_mega_moe`` for the staged inputs."""
+        """Run the routed experts with optional pre-staged MegaMoE inputs.
+
+        See ``forward_mega_moe`` for the ``x_quantized`` and ``routing_staged``
+        staging contract.
+        """
         routing_prepared = None
         if self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing

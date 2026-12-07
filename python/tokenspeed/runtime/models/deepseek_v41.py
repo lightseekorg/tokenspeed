@@ -102,6 +102,7 @@ from tokenspeed_kernel.ops.gemm import (
     warmup_fp8_projections,
 )
 from tokenspeed_kernel.ops.moe import (
+    MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
     deep_gemm,
     mega_gate_warmup_token_counts,
@@ -1029,7 +1030,7 @@ def _try_warmup_mega_mhc_step(
 
 
 def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> None:
-    """Precompile MegaMHC BF16, FP8-quantized and staged shifted join kernels."""
+    """Precompile MegaMHC BF16, FP8, and staged shifted join kernels."""
     warm_counts = _mega_mhc_warmup_counts(max_tokens)
     if not warm_counts:
         return
@@ -2883,9 +2884,12 @@ class DeepseekV41MoE(DeepseekV4MoE):
         return self._fused_topk_output(hidden_states, image_mask, routing_out)
 
     def warmup_router(self, max_tokens: int) -> None:
-        """Compile the fused router's configurations for up to ``max_tokens`` rows."""
+        """Compile fused router configs up to ``max_tokens`` rows.
+
+        Sweeps token counts in ``MEGA_GATE_MIN_TOKENS..max_tokens`` on CUDA.
+        """
         if (
-            max_tokens <= 0
+            max_tokens < MEGA_GATE_MIN_TOKENS
             or not self.gate.weight.is_cuda
             or self._fused_router_kwargs(None) is None
         ):
@@ -2894,6 +2898,7 @@ class DeepseekV41MoE(DeepseekV4MoE):
         config = self.topk.topk_config
 
         def route(hidden: torch.Tensor, image_mask: torch.Tensor | None) -> bool:
+            """Launch the fused router once and report whether a kernel ran."""
             try:
                 moe_topk(
                     None,
@@ -2909,12 +2914,6 @@ class DeepseekV41MoE(DeepseekV4MoE):
                 return False
             return True
 
-        hidden = torch.zeros(
-            (1, weight.shape[1]), dtype=weight.dtype, device=weight.device
-        )
-        # A platform without a fused router skips the sweep.
-        if not route(hidden, None):
-            return
         token_counts = mega_gate_warmup_token_counts(
             max_tokens,
             hidden=weight.shape[1],
@@ -2922,13 +2921,29 @@ class DeepseekV41MoE(DeepseekV4MoE):
             num_sms=torch.cuda.get_device_properties(
                 weight.device
             ).multi_processor_count,
+            min_tokens=MEGA_GATE_MIN_TOKENS,
         )
-        hidden = hidden.new_zeros((max(token_counts), weight.shape[1]))
+        if not token_counts:
+            return
+        probe = torch.zeros(
+            (token_counts[0], weight.shape[1]), dtype=weight.dtype, device=weight.device
+        )
+        # A platform without a fused router skips the full sweep allocation.
+        if not route(probe, None):
+            return
+        if len(token_counts) == 1 and self.gate.bias_vl is None:
+            return
+        hidden = (
+            probe
+            if max(token_counts) == probe.shape[0]
+            else probe.new_zeros((max(token_counts), weight.shape[1]))
+        )
         image_mask = torch.zeros(
             hidden.shape[0], dtype=torch.bool, device=weight.device
         )
         for with_image in (False,) if self.gate.bias_vl is None else (False, True):
-            for tokens in token_counts:
+            counts = token_counts[1:] if not with_image else token_counts
+            for tokens in counts:
                 # Ascending counts: once no fused router serves a batch,
                 # larger batches take the unfused router too.
                 if not route(
@@ -3001,13 +3016,17 @@ def _v41_hc_post_pre(
 ):
     """Prepare a consumer with its own weights at either sublayer boundary.
 
-    Returns the completed residual, optional normalized input, optional
-    consumer coefficients, and the input's E4M3 codes and packed scales when
-    ``quantize_fp8`` asks for them and MegaMHC served the join (else None).
-    With ``fp8_staging``, the FFN's MegaMoE staging buffers, MegaMHC writes
-    the codes and scales there instead and returns their ``x_quantized``
-    views. Missing outputs are computed in the consumer's stream fork,
-    preserving input/coefficient overlap on the local path.
+    Missing outputs are computed in the consumer's stream fork, preserving
+    input/coefficient overlap on the local path.
+
+    Returns:
+        Tuple ``(residual, x, mixes, quantized)`` containing the completed
+        residual, optional normalized input, optional consumer coefficients,
+        and optional quantized outputs. When ``quantize_fp8`` is set and
+        MegaMHC serves the join, ``quantized`` is ``(codes, scales)``; with
+        ``fp8_staging`` (the FFN's MegaMoE staging buffers), MegaMHC writes
+        the codes and scales into those buffers and ``quantized`` is their
+        3-tuple ``x_quantized`` views. Otherwise ``quantized`` is ``None``.
     """
     if pending is None:
         return residual, None, None, None

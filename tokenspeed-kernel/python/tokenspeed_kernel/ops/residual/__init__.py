@@ -894,11 +894,11 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     ]
     | None
 ):
-    """``try_mhc_shifted_post_pre_norm`` that also quantizes the normalized input.
+    """Shifted mHC post/pre-norm join that also quantizes the input to FP8.
 
-    Takes the same arguments and has the same contract. Returns the five
-    outputs of ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3
-    codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
+    Takes the same arguments and has the same contract as
+    ``try_mhc_shifted_post_pre_norm``. Returns the five outputs of
+    ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3 codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
     strided ``(1, T padded to 4)`` as ``fp8_projection`` reads them; or None
     for unsupported inputs. H must also be a multiple of 128 (always true
     given the multiple of 1024).

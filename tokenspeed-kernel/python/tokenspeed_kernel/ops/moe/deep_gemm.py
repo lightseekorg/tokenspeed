@@ -67,6 +67,7 @@ if _HAS_DEEP_GEMM:
     )
     from tokenspeed_kernel.thirdparty.cuda.mega_gate import (
         MEGA_GATE_MAX_TOKENS,
+        MEGA_GATE_MIN_TOKENS,
         bf16_mega_gate,
         is_bf16_mega_gate_available,
     )
@@ -867,7 +868,9 @@ if _HAS_MEGA_GATE:
             }
         ),
         traits={
-            # Warmup compiles every configuration up to this many tokens.
+            # Warmup compiles every configuration across this token span; small
+            # decode batches keep the faster linear + top-k split path.
+            "tokens_min": frozenset({MEGA_GATE_MIN_TOKENS}),
             "tokens_max": frozenset({MEGA_GATE_MAX_TOKENS}),
             "experts": frozenset(range(4, 513, 4)),
             "hidden_alignment": frozenset({256}),
@@ -896,8 +899,10 @@ if _HAS_MEGA_GATE:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """BF16 router GEMM and sqrt-softplus top-k in one DeepGEMM launch.
 
-        Returns FP32 weights and INT64 ids; ``out``, when given, is written
-        in place and returned (see ``bf16_mega_gate``).
+        Returns:
+            Tuple ``(topk_weights, topk_ids)`` with FP32 weights and INT64
+            logical IDs. When ``out`` is given, writes into it in place and
+            returns it (see ``bf16_mega_gate``).
         """
         if hash_indices_table is not None or input_ids is not None:
             raise ValueError("deep_gemm_bf16_mega_gate does not route by hash")

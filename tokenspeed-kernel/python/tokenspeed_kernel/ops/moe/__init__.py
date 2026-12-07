@@ -61,6 +61,7 @@ __all__ = [
     "latent_moe_expert_shared",
     "latent_moe_input_projections",
     "try_latent_moe_input_projections",
+    "MEGA_GATE_MIN_TOKENS",
     "mega_gate_warmup_token_counts",
     "moe_apply",
     "moe_plan",
@@ -437,7 +438,7 @@ def record_expert_load(
     override: str | None = None,
     solution: str | None = None,
 ) -> None:
-    """Count non-negative physical expert routes on live rows into ``physical_load``.
+    """Count non-negative physical expert routes on live rows in place.
 
     Args:
         topk_ids: Physical expert ids shaped ``[rows, top_k]`` (int32 or int64).
@@ -2741,12 +2742,15 @@ def moe_prepare_input_buffers(
 class MegaMoEStagingBuffers:
     """A MegaMoE launch's symmetric-buffer inputs, written by their producers.
 
-    The FP8 activation codes ``x`` ``[tokens, hidden]`` and their group-32
-    UE8M0 scales packed four per int32 ``[tokens, hidden // 128]``: ``x_sf``
-    as the routed experts read them, and ``shared_x_sf`` as the fused shared
-    expert reads them, MN-major for ``shared_block_m``, the BLOCK_M MegaMoE
-    runs this token count with. ``topk_weights`` (FP32) and ``topk_idx``
-    (INT64) take the routing, ``[tokens, top_k]``.
+    Attributes:
+        x: FP8 activation codes shaped ``[tokens, hidden]``.
+        x_sf: Routed-expert group-32 UE8M0 scales packed four per int32,
+            shaped ``[tokens, hidden // 128]``.
+        shared_x_sf: Fused shared-expert scales in MN-major layout for
+            ``shared_block_m``.
+        shared_block_m: MegaMoE ``BLOCK_M`` tile size used for ``shared_x_sf``.
+        topk_weights: FP32 routing weights shaped ``[tokens, top_k]``.
+        topk_idx: INT64 routing expert IDs shaped ``[tokens, top_k]``.
     """
 
     x: torch.Tensor
@@ -2791,8 +2795,16 @@ def moe_prepare_mega_moe_staging_buffers(
     return hook(plan, w, num_tokens)
 
 
+from tokenspeed_kernel.thirdparty.cuda.mega_gate import MEGA_GATE_MIN_TOKENS
+
+
 def mega_gate_warmup_token_counts(
-    max_tokens: int, *, hidden: int, num_experts: int, num_sms: int
+    max_tokens: int,
+    *,
+    hidden: int,
+    num_experts: int,
+    num_sms: int,
+    min_tokens: int = 1,
 ) -> list[int]:
     """Token counts that compile every fused BF16 MegaGate router configuration.
 
@@ -2805,6 +2817,7 @@ def mega_gate_warmup_token_counts(
         hidden: Router input width.
         num_experts: Routed expert count.
         num_sms: SM count of the router's device.
+        min_tokens: Smallest batch count to warm (inclusive, >= 1).
 
     Returns:
         Ascending token counts, one per kernel configuration.
@@ -2815,7 +2828,11 @@ def mega_gate_warmup_token_counts(
 
     return list(
         _token_counts(
-            max_tokens, hidden=hidden, num_experts=num_experts, num_sms=num_sms
+            max_tokens,
+            hidden=hidden,
+            num_experts=num_experts,
+            num_sms=num_sms,
+            min_tokens=min_tokens,
         )
     )
 

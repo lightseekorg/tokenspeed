@@ -38,6 +38,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError
 from tokenspeed_kernel.thirdparty.cuda import mega_gate as mega_gate_mod
 from tokenspeed_kernel.thirdparty.cuda.mega_gate import (
     MEGA_GATE_MAX_TOKENS,
+    MEGA_GATE_MIN_TOKENS,
     _mega_gate_candidates,
     _mega_gate_heuristic_key,
     bf16_mega_gate,
@@ -123,6 +124,7 @@ def _separated_inputs(tokens, hidden, experts, top_k, seed):
 def test_bf16_mega_gate_matches_fp32_reference(
     tokens: int, experts: int, top_k: int, with_bias: bool
 ) -> None:
+    """Verify bf16_mega_gate matches FP32 reference across shapes and bias."""
     hidden_states, gate_weight = _separated_inputs(
         tokens, 1024, experts, top_k, tokens + experts + top_k + int(with_bias)
     )
@@ -145,6 +147,7 @@ def test_bf16_mega_gate_matches_fp32_reference(
 
 
 def test_bf16_mega_gate_image_bias_and_out_buffers() -> None:
+    """Verify image bias selection and in-place ``out`` buffer writes."""
     tokens, hidden, experts, top_k = 12, 512, 32, 4
     gate_weight = torch.zeros(experts, hidden, device="cuda", dtype=torch.bfloat16)
     gate_weight[:, :experts] = torch.eye(experts, device="cuda", dtype=torch.bfloat16)
@@ -223,6 +226,7 @@ def test_bf16_mega_gate_unpadded_exact_out() -> None:
 
 
 def test_bf16_mega_gate_validation_and_registry_guards() -> None:
+    """Verify input validation and registry trait bounds for bf16_mega_gate."""
     hidden = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16)
 
@@ -279,7 +283,25 @@ def test_bf16_mega_gate_validation_and_registry_guards() -> None:
             gate_weight=weight,
             image_bias=torch.zeros(16, device="cuda"),
         )
-    # Selection resolves to deep_gemm_bf16_mega_gate by default on SM100.
+    # Default selection rejects small decode batches below MEGA_GATE_MIN_TOKENS
+    # and resolves to deep_gemm_bf16_mega_gate starting at MEGA_GATE_MIN_TOKENS.
+    small_hidden = torch.randn(
+        MEGA_GATE_MIN_TOKENS - 1, 256, device="cuda", dtype=torch.bfloat16
+    )
+    with pytest.raises(NoKernelFoundError):
+        moe_topk(
+            None,
+            4,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            hidden_states=small_hidden,
+            gate_weight=weight,
+        )
+    prefill_hidden = torch.randn(
+        MEGA_GATE_MIN_TOKENS, 256, device="cuda", dtype=torch.bfloat16
+    )
     w, idx = moe_topk(
         None,
         4,
@@ -287,13 +309,17 @@ def test_bf16_mega_gate_validation_and_registry_guards() -> None:
         "topk",
         True,
         1.0,
-        hidden_states=hidden,
+        hidden_states=prefill_hidden,
         gate_weight=weight,
     )
-    assert w.shape == (4, 4) and idx.shape == (4, 4)
+    assert w.shape == (MEGA_GATE_MIN_TOKENS, 4) and idx.shape == (
+        MEGA_GATE_MIN_TOKENS,
+        4,
+    )
 
 
 def test_bf16_mega_gate_heuristic_warmup_covers_all_configs() -> None:
+    """Verify warmup token counts cover every reachable heuristic config."""
     for hidden, experts, num_sms in (
         (5120, 384, 148),
         (5120, 128, 148),
@@ -317,6 +343,7 @@ def test_bf16_mega_gate_heuristic_warmup_covers_all_configs() -> None:
 
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty:UserWarning")
 def test_bf16_mega_gate_cuda_graph_replay_and_workspace_region() -> None:
+    """Verify CUDA graph capture guards, workspace region use, and replay."""
     torch.manual_seed(11)
     hidden, experts, top_k = 512, 64, 8
     weight = (torch.randn(experts, hidden, device="cuda") * 0.1).bfloat16()
@@ -351,7 +378,7 @@ def test_bf16_mega_gate_cuda_graph_replay_and_workspace_region() -> None:
         with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=cold_stream):
             with pytest.raises(RuntimeError, match="before graph capture"):
                 route(16)
-        assert cold_key not in mega_gate_mod._INITIALIZED_STREAMS
+        assert cold_key not in mega_gate_mod._initialized_streams
         assert not entered
 
         # Only a stream's first launch enters the workspace region.

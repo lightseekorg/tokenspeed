@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Optional DeepGEMM BF16 MoE router: fused router GEMM and sqrt-softplus top-k."""
+"""Optional DeepGEMM BF16 MoE router with fused sqrt-softplus top-k."""
 
 from __future__ import annotations
 
@@ -37,8 +37,10 @@ _MAX_EXPERTS = 512
 _MAX_TOPK = 32
 _HIDDEN_ALIGNMENT = 256
 _EXPERT_ALIGNMENT = 4
-# The largest batch the router serves. Warmup compiles every configuration up
-# to it (mega_gate_warmup_token_counts); larger batches take the unfused router.
+# Small batches below MEGA_GATE_MIN_TOKENS run faster via dsv4_linear_fp32 +
+# cuda_sqrt_softplus_topk in CUDA-graph decode on SM103; larger batches up to
+# MEGA_GATE_MAX_TOKENS warm and dispatch deep_gemm.bf16_mega_gate.
+MEGA_GATE_MIN_TOKENS = 1024
 MEGA_GATE_MAX_TOKENS = 65536
 # Constants of DeepGEMM's sm100_bf16_mega_gate configuration heuristic.
 _KERNEL_EXPERT_ALIGNMENT = 128
@@ -158,7 +160,7 @@ def _mega_gate_heuristic_key(
 def _mega_gate_transition_points(
     max_tokens: int, candidates: list[_Candidate], num_sms: int
 ) -> list[int]:
-    """Token counts at and next to every point where the heuristic can change."""
+    """Return token counts around every heuristic transition point."""
     wave_groups = sorted(
         {wg for *_, wg in candidates}
         | {
@@ -208,25 +210,32 @@ def _mega_gate_transition_points(
 
 @lru_cache(maxsize=None)
 def mega_gate_warmup_token_counts(
-    max_tokens: int, *, hidden: int, num_experts: int, num_sms: int
+    max_tokens: int,
+    *,
+    hidden: int,
+    num_experts: int,
+    num_sms: int,
+    min_tokens: int = 1,
 ) -> tuple[int, ...]:
     """One token count per DeepGEMM ``bf16_mega_gate`` configuration.
 
     DeepGEMM passes the token count as a runtime argument and specializes only
     on the tuple ``(num_gate_threads, num_mma_ctas, num_split_k,
-    num_expert_groups)`` its heuristic picks. Launching once per tuple up to
-    ``min(max_tokens, MEGA_GATE_MAX_TOKENS)`` compiles every configuration a
-    served batch can select, so serving launches exact token counts without
-    new JIT compilations.
+    num_expert_groups)`` its heuristic picks. Launching once per tuple across
+    ``[min_tokens, min(max_tokens, MEGA_GATE_MAX_TOKENS)]`` compiles every
+    configuration a served batch can select, so serving launches exact token
+    counts without new JIT compilations.
 
     Args:
         max_tokens: Largest batch a forward can route.
         hidden: Router input width.
         num_experts: Routed expert count.
         num_sms: SM count of the device the router runs on.
+        min_tokens: Smallest batch count to warm (inclusive, >= 1).
 
     Returns:
-        Ascending token counts, one per configuration (cached per shape).
+        Ascending token counts, one per configuration (cached per shape), or
+        ``()`` when ``max_tokens < min_tokens``.
     """
     if hidden <= 0 or hidden % _HIDDEN_ALIGNMENT != 0:
         raise ValueError(
@@ -243,18 +252,30 @@ def mega_gate_warmup_token_counts(
         )
     if num_sms <= 0:
         raise ValueError(f"num_sms must be positive, got {num_sms}")
-    if max_tokens <= 0:
+    if min_tokens <= 0:
+        raise ValueError(f"min_tokens must be positive, got {min_tokens}")
+    if max_tokens <= 0 or max_tokens < min_tokens:
         return ()
     limit = min(max_tokens, MEGA_GATE_MAX_TOKENS)
     candidates = _mega_gate_candidates(hidden, num_experts, num_sms)
     if not candidates:
-        return (1,)
+        return (min_tokens,)
+    points = sorted(
+        {
+            min_tokens,
+            *(
+                point
+                for point in _mega_gate_transition_points(limit, candidates, num_sms)
+                if point >= min_tokens
+            ),
+        }
+    )
     first_count: dict[tuple[int, int, int, int], int] = {}
-    for token_count in _mega_gate_transition_points(limit, candidates, num_sms):
+    for token_count in points:
         key = _mega_gate_heuristic_key(token_count, candidates, num_sms)
         if key is not None and key not in first_count:
             first_count[key] = token_count
-    return tuple(first_count.values()) or (1,)
+    return tuple(first_count.values()) or (min_tokens,)
 
 
 @lru_cache(maxsize=1)
@@ -276,14 +297,17 @@ def is_bf16_mega_gate_available() -> bool:
     return True
 
 
-_STREAM_LOCK = threading.Lock()
-_INITIALIZED_STREAMS: set[tuple[int, int]] = set()
+# Process-wide DeepGEMM stream-barrier registry: DeepGEMM caches one barrier per
+# (device, cuda_stream) in its C++ state, so we track initialized streams here
+# to ensure each stream's first launch runs inside persistent_workspace_region.
+_stream_lock = threading.Lock()
+_initialized_streams: set[tuple[int, int]] = set()
 
 
 def _launch_in_stream_workspace(
     device: torch.device, launch: Callable[[], tuple[torch.Tensor, torch.Tensor]]
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run ``launch``, the first time on each stream inside the workspace region.
+    """Run ``launch`` inside the workspace region on a stream's first call.
 
     DeepGEMM caches one zeroed score barrier per CUDA stream at the first
     launch on that stream. That launch runs inside the runtime's persistent
@@ -296,7 +320,7 @@ def _launch_in_stream_workspace(
         device.index if device.index is not None else torch.cuda.current_device()
     )
     stream_key = (device_index, int(torch.cuda.current_stream(device).cuda_stream))
-    if stream_key in _INITIALIZED_STREAMS:
+    if stream_key in _initialized_streams:
         return launch()
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
@@ -304,12 +328,12 @@ def _launch_in_stream_workspace(
             "graph capture, so its per-stream barrier is allocated in the "
             "workspace region"
         )
-    with _STREAM_LOCK:
-        if stream_key in _INITIALIZED_STREAMS:
+    with _stream_lock:
+        if stream_key in _initialized_streams:
             return launch()
         with persistent_workspace_region():
             result = launch()
-        _INITIALIZED_STREAMS.add(stream_key)
+        _initialized_streams.add(stream_key)
         return result
 
 
@@ -434,6 +458,7 @@ def bf16_mega_gate(
         api.set_pdl(pdl_enabled())
 
     def launch() -> tuple[torch.Tensor, torch.Tensor]:
+        """Invoke DeepGEMM ``bf16_mega_gate`` with TokenSpeed routing args."""
         # DeepGEMM takes and returns (ids, weights).
         return api.bf16_mega_gate(
             x=hidden_states,

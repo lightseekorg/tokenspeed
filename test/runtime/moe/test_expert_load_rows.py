@@ -207,6 +207,7 @@ def test_layer_expert_load_record_gpu_honors_mask_and_window_without_recompiles(
     id_dtype: torch.dtype,
     windowed: bool,
 ):
+    """Verify GPU load recording honors masks and toggles without recompiles."""
     from tokenspeed_kernel.ops.moe._triton import expert_load
 
     mapping = Mapping(

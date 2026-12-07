@@ -60,6 +60,7 @@ from tokenspeed_kernel.ops.gemm import (
     mm,
 )
 from tokenspeed_kernel.ops.moe import (
+    MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
     mega_gate_warmup_token_counts,
     moe_topk,
@@ -5930,6 +5931,7 @@ def _cpu_staging(rows, hidden, top_k):
 
 
 def test_v41_fused_router_takes_image_bias_and_fills_staging_views(monkeypatch):
+    """Verify fused router image bias, staging views, and unfused fallbacks."""
     calls = []
     monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
     monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk(calls))
@@ -5963,7 +5965,7 @@ def test_v41_fused_router_takes_image_bias_and_fills_staging_views(monkeypatch):
     hashed = _router_moe(tid2eid=torch.zeros(8, 2, dtype=torch.int32))
     assert hashed._fused_router_kwargs(None) is None
 
-    # Non-fused top-k selection (e.g. rl-bitwise / --router-topk torch) skips MegaGate.
+    # Non-fused top-k (e.g. rl-bitwise / --router-topk torch) skips MegaGate.
     with monkeypatch.context() as non_fused_ctx:
         non_fused_ctx.setitem(global_server_args_dict, "router_topk", "torch")
         assert _router_moe(renormalize=False)._fused_router_kwargs(None) is None
@@ -5971,9 +5973,12 @@ def test_v41_fused_router_takes_image_bias_and_fills_staging_views(monkeypatch):
 
 @pytest.mark.parametrize("placement", ["none", "eplb", "static"])
 def test_v41_mega_moe_stages_routing_only_without_placement(monkeypatch, placement):
-    """MegaMHC's staged activations always reach MegaMoE; the fused router
-    writes its routing too unless an expert placement maps the router's ids,
-    which EPLB staging or static dispatch then maps and counts."""
+    """Verify MegaMoE direct staging defers routing when placement is active.
+
+    MegaMHC's staged activations always reach MegaMoE; the fused router writes
+    its routing directly unless an expert placement maps the router's ids,
+    which EPLB staging or static dispatch then maps and counts.
+    """
     from test.runtime.moe.test_expert_location_updater import _placement
 
     from tokenspeed_kernel.ops.moe import EplbDispatch
@@ -6047,6 +6052,7 @@ def test_v41_mega_moe_stages_routing_only_without_placement(monkeypatch, placeme
 
 
 def test_v41_hc_join_writes_mega_moe_staging_buffers(monkeypatch):
+    """Verify shifted HC join targets MegaMoE staging buffers and falls back."""
     rows, hidden = 2, 256
     residual = torch.randn(rows, 4, hidden, dtype=torch.bfloat16)
     x = torch.randn(rows, hidden, dtype=torch.bfloat16)
@@ -6105,6 +6111,7 @@ def test_v41_hc_join_writes_mega_moe_staging_buffers(monkeypatch):
 
 
 def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
+    """Verify router and static load-recording warmup sweeps and dedup."""
     calls = []
     monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
     # The CPU test has no device to ask for its SM count.
@@ -6114,34 +6121,50 @@ def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
         lambda device: SimpleNamespace(multi_processor_count=148),
     )
     moe = _router_moe(experts=256, hidden=1024, bias_vl=torch.ones(256))
+    # Batches smaller than MEGA_GATE_MIN_TOKENS never invoke the fused router.
+    moe.warmup_router(MEGA_GATE_MIN_TOKENS - 1)
+    assert not calls
+
     moe.warmup_router(4096)
     counts = mega_gate_warmup_token_counts(
-        4096, hidden=1024, num_experts=256, num_sms=148
+        4096,
+        hidden=1024,
+        num_experts=256,
+        num_sms=148,
+        min_tokens=MEGA_GATE_MIN_TOKENS,
     )
     launched = [
         (kwargs["hidden_states"].shape[0], "image_bias" in kwargs)
         for _, kwargs in calls
     ]
     assert launched == [
-        (1, False),
         *((tokens, False) for tokens in counts),
         *((tokens, True) for tokens in counts),
     ]
 
     # Batches no fused kernel serves end the sweep; larger ones would too.
     calls.clear()
-    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls, max_fused_rows=300))
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls, max_fused_rows=3000))
     moe.warmup_router(4096)
-    served = [tokens for tokens in counts if tokens <= 300]
-    first_unserved = counts[len(served)]
+    served = [tokens for tokens in counts if tokens <= 3000]
+    if len(served) < len(counts):
+        first_unserved = counts[len(served)]
+        expected = [
+            *served,
+            first_unserved,
+            *served,
+            first_unserved,
+        ]
+    else:
+        expected = [*served, *served]
     launched = [kwargs["hidden_states"].shape[0] for _, kwargs in calls]
-    assert launched == [1, *served, first_unserved, *served, first_unserved]
+    assert launched == expected
 
-    # A platform without a fused router stops after one row.
+    # A platform without a fused router stops at the initial probe count.
     calls.clear()
     monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls, max_fused_rows=0))
     moe.warmup_router(4096)
-    assert [kwargs["hidden_states"].shape[0] for _, kwargs in calls] == [1]
+    assert [kwargs["hidden_states"].shape[0] for _, kwargs in calls] == [counts[0]]
 
     # post_quant_warmup deduplicates identical CUDA routers and static load
     # recording warmups, using fallback token limits.
@@ -6209,6 +6232,7 @@ def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
     reason="requires an SM100-family GPU",
 )
 def test_v41_fused_router_matches_the_unfused_router(monkeypatch):
+    """Verify fused MegaGate matches unfused V4 routing at M >= min tokens."""
     from tokenspeed_kernel.thirdparty.cuda.mega_gate import is_bf16_mega_gate_available
 
     if not is_bf16_mega_gate_available():
@@ -6219,7 +6243,7 @@ def test_v41_fused_router_matches_the_unfused_router(monkeypatch):
     config.num_experts_per_tok = 2
     config.moe_intermediate_size = 128
     torch.manual_seed(29)
-    tokens, experts = 12, config.n_routed_experts
+    tokens, experts = MEGA_GATE_MIN_TOKENS, config.n_routed_experts
     hidden = (torch.randn(tokens, config.hidden_size, device="cuda") * 0.05).bfloat16()
     gate_weight = (
         torch.randn(experts, config.hidden_size, device="cuda") * 0.05
@@ -6243,6 +6267,10 @@ def test_v41_fused_router_matches_the_unfused_router(monkeypatch):
         moe.gate.weight.copy_(gate_weight)
         moe.gate.e_score_correction_bias.copy_(bias)
     moe.gate.bias_vl = nn.Parameter(bias_vl, requires_grad=False)
+
+    # Small batches below MEGA_GATE_MIN_TOKENS keep the unfused router.
+    small = moe._compute_topk_output(hidden[:12], None)
+    assert small.router_logits is not None
 
     for mask in (None, image_mask):
         fused = moe._compute_topk_output(hidden, mask)

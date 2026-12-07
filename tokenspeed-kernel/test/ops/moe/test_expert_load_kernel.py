@@ -54,6 +54,7 @@ def test_record_expert_load_cpu_parity_and_validation(
     id_dtype: torch.dtype,
     load_dtype: torch.dtype,
 ) -> None:
+    """Verify CPU expert-load recording parity, toggles, and validation."""
     ids = torch.tensor(
         [[0, 2, -1, 1], [3, -1, 3, 2], [0, 1, 2, 3], [2, 2, 1, 0]],
         dtype=id_dtype,
@@ -101,6 +102,7 @@ def test_record_expert_load_gpu_matches_reference_and_captures_graph(
     load_dtype: torch.dtype,
     toggle_mode: str,
 ) -> None:
+    """Verify GPU load recording parity and CUDA graph replay toggling."""
     torch.manual_seed(17)
     rows, top_k, physical_experts = 97, 8, 48
     backing_ids = torch.randint(-2, physical_experts, (rows, top_k + 4), device="cuda")
@@ -125,7 +127,8 @@ def test_record_expert_load_gpu_matches_reference_and_captures_graph(
     record_expert_load(topk_ids[:0], live_rows, physical_load, recording_enabled=toggle)
     assert torch.equal(physical_load, expected)
 
-    # Verify CUDA Graph capture & replay accumulate deterministically, including toggling.
+    # Verify CUDA Graph capture and replay accumulate deterministically,
+    # including toggling.
     initial = physical_load.clone()
     step_when_enabled = _reference_record_expert_load(
         topk_ids, live_rows, torch.zeros_like(physical_load), None
@@ -149,10 +152,11 @@ def test_record_expert_load_does_not_recompile_across_batches(
     id_dtype: torch.dtype,
     with_toggle: bool,
 ) -> None:
+    """Verify Triton load recording does not recompile across batch shapes."""
     from tokenspeed_kernel.ops.moe._triton import expert_load
 
     num_experts = 64
-    # Intentionally slice at unaligned offsets to exercise do_not_specialize_on_alignment.
+    # Slice at unaligned offsets to exercise do_not_specialize_on_alignment.
     load_bank = torch.zeros(3 * num_experts + 5, dtype=torch.int64, device="cuda")
     ids_bank = torch.randint(0, num_experts, (1024, 20), dtype=id_dtype, device="cuda")
     live_bank = torch.ones(1050, dtype=torch.bool, device="cuda")
@@ -194,12 +198,13 @@ def test_record_expert_load_does_not_recompile_across_batches(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_record_expert_load_handles_offsets_past_2pow31() -> None:
+    """Verify 64-bit offsets past 2^31 bytes and elements stay exact."""
     free_bytes, _ = torch.cuda.mem_get_info()
-    # Need >2 GiB int64 load pool + >8 GiB int32 strided ids pool (~10.5 GiB total).
+    # Need >2 GiB int64 load pool + >8 GiB int32 strided ids (~10.5 GiB).
     if free_bytes < 12 * (1 << 30):
         pytest.skip("requires >= 12 GiB free GPU memory for 2^31 offset test")
 
-    # 1) Element & byte offset > 2^31 into physical_load (int64 elements * 8 bytes).
+    # 1) Byte offset > 2^31 into physical_load (int64 elements * 8 bytes).
     big_num_experts = (1 << 28) + 8  # > 2^31 bytes from base
     big_load = torch.zeros(big_num_experts, dtype=torch.int64, device="cuda")
     tail_idx = big_num_experts - 3

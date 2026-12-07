@@ -215,7 +215,7 @@ def shifted_post_pre_norm_quantize_fp8(
     y_shared_sf_out=None,
     shared_sf_block_m=None,
 ):
-    """``shifted_post_pre_norm`` that also returns the input's FP8 codes and scales.
+    """Shifted post/pre-norm join that also returns FP8 codes and scales.
 
     The extra outputs are E4M3 ``[T,H]`` codes and int32 ``[T,H/128]`` packed
     group-32 UE8M0 scales, strided ``(1, T padded to 4)``: the layout

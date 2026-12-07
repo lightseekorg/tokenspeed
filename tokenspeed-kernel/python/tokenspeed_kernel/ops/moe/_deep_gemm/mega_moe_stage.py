@@ -140,8 +140,8 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
             mask=token_mask,
         )
         if HAS_SHARED:
-            # The fused shared expert reads the same scales MN-major, rows grouped
-            # by the MegaMoE BLOCK_M and transposed within each 128 for UTCCP.
+            # The fused shared expert reads scales MN-major, grouped by
+            # MegaMoE's BLOCK_M and transposed within each 128 for UTCCP.
             m_block = token_ids // shared_block_m
             m_in_block = token_ids % shared_block_m
             shared_rows = m_block * ((shared_block_m + 127) // 128 * 128) + (

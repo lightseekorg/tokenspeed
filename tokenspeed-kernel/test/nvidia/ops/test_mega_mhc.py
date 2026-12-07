@@ -273,9 +273,12 @@ def test_shifted_mhc_unsupported_returns_none(monkeypatch, case):
 
 
 def test_shifted_mhc_direct_staging_needs_a_capable_mega_mhc(monkeypatch):
-    """A mega_mhc without the MegaMoE staging keywords keeps its other joins and
+    """Verify direct staging requires capable mega_mhc signatures or docs.
+
+    A mega_mhc without the MegaMoE staging keywords keeps its other joins and
     declines direct staging; bindings that list the keywords only in their
-    docstring take it."""
+    docstring take it.
+    """
     from tokenspeed_kernel.thirdparty.cuda import mega_mhc as native
 
     real_api = native._api()

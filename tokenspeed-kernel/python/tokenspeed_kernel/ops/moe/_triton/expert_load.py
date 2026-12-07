@@ -59,17 +59,17 @@ def _record_expert_load_kernel(
     stride_ids_k,
     stride_mask,
     stride_load,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    HAS_RECORDING_ENABLED: tl.constexpr,
+    block_m: tl.constexpr,
+    block_k: tl.constexpr,
+    has_recording_enabled: tl.constexpr,
 ) -> None:
-    if HAS_RECORDING_ENABLED:
+    if has_recording_enabled:
         if not tl.load(recording_enabled_ptr).to(tl.int1):
             return
-    row_offs = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(
+    row_offs = tl.program_id(0).to(tl.int64) * block_m + tl.arange(0, block_m).to(
         tl.int64
     )
-    col_offs = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K).to(
+    col_offs = tl.program_id(1).to(tl.int64) * block_k + tl.arange(0, block_k).to(
         tl.int64
     )
     row_mask = row_offs < rows
@@ -133,8 +133,8 @@ def triton_record_expert_load(
         topk_ids.stride(1),
         live_rows.stride(0),
         physical_load.stride(0),
-        BLOCK_M=_BLOCK_M,
-        BLOCK_K=_BLOCK_K,
-        HAS_RECORDING_ENABLED=recording_enabled is not None,
+        block_m=_BLOCK_M,
+        block_k=_BLOCK_K,
+        has_recording_enabled=recording_enabled is not None,
         num_warps=4,
     )

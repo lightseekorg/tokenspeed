@@ -32,7 +32,9 @@ from test.ci_system.ci_register import register_cuda_ci
 import pytest
 import torch
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=30, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 @torch.inference_mode()
@@ -166,6 +168,7 @@ def _check_mega_gate_release() -> None:
     reason="requires native CUDA VMM memory-saver hooks",
 )
 def test_mega_gate_barriers_survive_release() -> None:
+    """Verify MegaGate per-stream barriers survive memory-saver releases."""
     memory_saver = pytest.importorskip("torch_memory_saver")
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("requires an SM100-family GPU")

@@ -366,9 +366,12 @@ def _stage_routing(weights, ids, *, live_requests, routing_prepared):
 @pytest.mark.parametrize("tokens", [1, 37, 64, 1500])
 @pytest.mark.parametrize("eplb", [False, True])
 def test_routing_only_staging_matches_full_staging(tokens, eplb):
-    """With its activations staged by a producer, a launch stages only its
-    routes: the same ids and weights full staging writes, EPLB mapped and
-    counted, and filler rows masked."""
+    """Verify routing-only staging matches full staging with EPLB and masking.
+
+    With its activations staged by a producer, a launch stages only its routes:
+    the same ids and weights full staging writes, EPLB mapped and counted, and
+    filler rows masked.
+    """
     torch.manual_seed(tokens)
     hidden = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16)
     weights = torch.rand(tokens, 6, device="cuda", dtype=torch.float32)
@@ -408,6 +411,7 @@ def test_routing_only_staging_matches_full_staging(tokens, eplb):
 
 
 def test_routing_only_staging_does_not_recompile():
+    """Verify routing-only staging does not recompile across token counts."""
     weights = torch.rand(1500, 6, device="cuda", dtype=torch.float32)
     ids = torch.randint(0, 384, (1500, 6), device="cuda", dtype=torch.int32)
     counts = torch.ones(2, device="cuda", dtype=torch.int32)
