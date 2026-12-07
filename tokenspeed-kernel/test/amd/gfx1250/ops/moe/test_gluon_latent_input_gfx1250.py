@@ -97,6 +97,24 @@ def test_decode_matches_reference(tokens: int) -> None:
         torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
 
 
+# Past 64 tokens the whole-reduction tiles stream the weight past the cache
+# (".cs") and write the bits of cached weight loads.
+@pytest.mark.parametrize("tokens", [65, 288, 321])
+def test_decode_streamed_weight_matches_cached(
+    monkeypatch: pytest.MonkeyPatch, tokens: int
+) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import latent_input_decode
+
+    assert latent_input_decode._STREAMED_WEIGHT_MIN_TOKENS == 65
+    _packed, views = _weights()
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    streamed = _project(hidden, views, "gluon_latent_input_decode_gfx1250")
+    monkeypatch.setattr(latent_input_decode, "_STREAMED_WEIGHT_MIN_TOKENS", 1 << 30)
+    cached = _project(hidden, views, "gluon_latent_input_decode_gfx1250")
+    for got, expected in zip(streamed, cached, strict=True):
+        assert torch.equal(got, expected)
+
+
 def test_decode_batch_sizes_share_binaries() -> None:
     """Only the row-tile bucket specializes the decode kernels. Warm each
     bucket and integer class once; every other batch size reuses them."""
