@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaRetainedHistory,
     KdaRetainedRecords,
+    apply_kda_output_norm,
     kda_fused_paged_verify,
     resolve_kda_batched_retained_commit,
 )
@@ -676,6 +677,64 @@ def test_retained_gfx1250_wide_panels(batch):
     )
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 speculative windows")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            dict(capacity=32, width=6, initial_length=24, accepted_rounds=(3, 2)),
+            id="replay_past_staged",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=8,
+                accepted_rounds=(2, 8),
+                lengths=[8, 3, 0, 8],
+                strided=False,
+            ),
+            id="partial_windows",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=5,
+                accepted_rounds=(8,),
+                lengths=[8, 5, 8, 1, 8, 8],
+                projected=False,
+                null_row=True,
+            ),
+            id="raw_gate_null_row",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=6,
+                initial_length=7,
+                accepted_rounds=(6, 1),
+                lengths=[6] * 9 + [2],
+                lower_bound=None,
+                strided=False,
+            ),
+            id="whole_head",
+        ),
+    ],
+)
+def test_retained_gfx1250_verify_windows(case):
+    """Six- and eight-token windows over every value split."""
+    _case(
+        **{
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
+    )
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 projection GEMM crossover")
 def test_retained_gfx950_large_projected_gate():
     _case(
@@ -845,6 +904,169 @@ def test_public_retained_verify_preserves_output_norm(width, state_dtype):
         lower_bound=-5.0,
         state_dtype=state_dtype,
         output_norm=True,
+    )
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="the gfx1250 verify applies the norm")
+@pytest.mark.parametrize(
+    "batch,width,null_row",
+    [
+        pytest.param(1, 8, False, id="eight-splits"),
+        pytest.param(3, 8, True, id="four-splits-null-row"),
+        pytest.param(8, 8, False, id="two-splits"),
+        pytest.param(48, 6, False, id="whole-head"),
+    ],
+)
+def test_retained_gfx1250_output_norm_matches_the_separate_norm(batch, width, null_row):
+    """The verify's own gated output norm is bit for bit the separate norm of
+    its plain output, whether split programs or one program per head own the
+    head, eagerly and over graph replays that reuse the split arrival counts."""
+    torch.manual_seed(1250)
+    heads, dim, capacity, accepted = 12, 128, 16, 3
+    tokens = batch * width
+    live = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
+    source = live.clone()
+    if null_row:
+        source[-1] = 0
+    state = torch.randn(batch + 1, heads, dim, dim, device="cuda") * 0.02
+    conv = torch.randn(batch + 1, 3 * heads * dim, 3, device="cuda").bfloat16()
+    u = torch.randn(batch, heads, capacity, dim, device="cuda") * 0.02
+    key = torch.nn.functional.normalize(torch.randn_like(u), dim=-1)
+    decay = torch.rand_like(key) * 0.2 + 0.7
+    length = replay_length(batch)
+    length.fill_(accepted)
+    history = KdaRetainedHistory(
+        u,
+        key,
+        decay,
+        length,
+        live,
+        torch.arange(batch, device="cuda", dtype=torch.int64),
+    )
+    qkv_ring = make_qkv_ring(history, batch, 3 * heads * dim, width=width)
+    starts = torch.arange(0, tokens + 1, width, device="cuda", dtype=torch.int32)
+    mixed = (
+        torch.randint(-8, 9, (tokens, 3 * heads * dim), device="cuda").bfloat16()
+        * 0.125
+    )
+    kwargs = dict(
+        mixed_qkv=mixed,
+        qkv_ring=qkv_ring,
+        conv_weights=torch.randint(-3, 4, (3 * heads * dim, 4), device="cuda").float()
+        * 0.125,
+        raw_g=None,
+        f_a_out=torch.randint(-2, 3, (tokens, dim), device="cuda").bfloat16() * 0.125,
+        f_b_weight=torch.randint(-2, 3, (heads * dim, dim), device="cuda").bfloat16()
+        * 0.125,
+        beta_logits=torch.randn(tokens, heads, device="cuda").bfloat16(),
+        A_log=torch.randn(heads, device="cuda") * 0.1 - 2,
+        dt_bias=torch.randn(heads, dim, device="cuda") * 0.1,
+        state_pool=state,
+        read_indices=source,
+        query_start_loc=starts,
+        retained_history=history,
+        num_heads=heads,
+        head_dim=dim,
+        draft_token_num=width,
+        lower_bound=-5.0,
+    )
+    # The gate is a column view of the input projection, as in the layer.
+    norm = KdaOutputNorm(
+        gate=torch.randn(tokens, 4 * heads * dim, device="cuda").bfloat16()[
+            :, heads * dim : 2 * heads * dim
+        ],
+        weight=torch.randn(dim, device="cuda").bfloat16(),
+        eps=1e-5,
+    )
+    prepare_history(
+        state,
+        history,
+        source,
+        starts,
+        draft_token_num=width,
+        conv=conv,
+        qkv_ring=qkv_ring,
+    )
+    expected = apply_kda_output_norm(VERIFY(**kwargs), norm)
+    fused = VERIFY(**kwargs, output_norm=norm)
+    assert fused.shape == expected.shape == (tokens, heads * dim)
+    assert torch.equal(fused, expected)
+    if null_row:
+        assert not fused[-width:].any()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = VERIFY(**kwargs, output_norm=norm)
+    for _ in range(2):
+        replayed.zero_()
+        graph.replay()
+        assert torch.equal(replayed, expected)
+
+
+# From 16 requests the gfx1250 verify takes the chunked WMMA kernel; these
+# cases route smaller batches to it too: projected and raw gates, bounded and
+# unbounded decay, strided arenas, histories that fit or fold, partial and
+# empty windows, a null row, BF16 state and the fused output norm.
+@pytest.mark.skipif(not is_cdna5(), reason="the gfx1250 WMMA verify")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(dict(capacity=8, width=4, initial_length=2), id="fits"),
+        pytest.param(
+            dict(capacity=8, width=4, initial_length=6, strided=False),
+            id="folded",
+        ),
+        pytest.param(
+            dict(capacity=16, width=1, initial_length=5, lower_bound=None),
+            id="width1-unbounded",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=5,
+                lengths=[8, 5, 8, 1, 8, 8],
+                projected=False,
+                null_row=True,
+                accepted_rounds=(8,),
+            ),
+            id="raw-gate-null-row",
+        ),
+        pytest.param(
+            dict(capacity=16, width=6, initial_length=7, lengths=[6, 3, 0, 6] * 4),
+            id="partial-windows",
+        ),
+        pytest.param(
+            dict(capacity=8, width=4, initial_length=2, state_dtype=torch.bfloat16),
+            id="bf16-state",
+        ),
+        pytest.param(
+            dict(capacity=8, width=4, initial_length=2, output_norm=True),
+            id="output-norm",
+        ),
+        # Bounds whose window decay product nears FP32 underflow: -9.5 over
+        # 8 tokens keeps the k_i / G_i mixes, -12 takes the reductions.
+        pytest.param(
+            dict(capacity=16, width=8, initial_length=3, lower_bound=-9.5),
+            id="steep-ratio-bound",
+        ),
+        pytest.param(
+            dict(capacity=16, width=8, initial_length=3, lower_bound=-12.0),
+            id="steeper-bound",
+        ),
+    ],
+)
+def test_retained_gfx1250_wmma_verify(monkeypatch, case):
+    monkeypatch.setattr(DECODE, "_KDA_WMMA_MIN_BATCH", 1)
+    _case(
+        **{
+            "accepted_rounds": (2, 1),
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
     )
 
 

@@ -301,8 +301,13 @@ def gluon_kda_retained_verify_gfx1250(
     head_dim: int,
     draft_token_num: int,
     lower_bound: float | None,
+    output_norm: KdaOutputNorm | None = None,
 ) -> torch.Tensor:
-    """Launch AMD gfx1250 Gluon retained verify kernel over pre-convolution ring and records."""
+    """Launch AMD gfx1250 Gluon retained verify kernel over pre-convolution ring and records.
+
+    With ``output_norm`` the kernel also applies it and returns
+    ``apply_kda_output_norm`` of the attention output.
+    """
     if (
         state_pool.ndim != 4
         or state_pool.shape[1:] != (num_heads, head_dim, head_dim)
@@ -345,6 +350,7 @@ def gluon_kda_retained_verify_gfx1250(
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
+        output_norm=output_norm,
     )
 
 
@@ -414,7 +420,7 @@ def _gluon_kda_fused_paged_verify_vmajor_gfx950(*args, **kwargs) -> torch.Tensor
 def _gluon_kda_fused_paged_verify_vmajor_gfx1250(*args, **kwargs) -> torch.Tensor:
     """The gfx1250 registered fused verify (``_gluon_kda_fused_paged_verify``)."""
     return _gluon_kda_fused_paged_verify(
-        gluon_kda_retained_verify_gfx1250, *args, **kwargs
+        gluon_kda_retained_verify_gfx1250, *args, fuses_norm=True, **kwargs
     )
 
 
