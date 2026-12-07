@@ -1157,7 +1157,7 @@ def _qsa_tensors(g, final: bool, experts: str, geo: qref.Geometry) -> dict:
 
 
 # Rows at different positions. 2998 needs the top-k (749 complete blocks).
-# Q6 merges at most 2 rows of tasks at once (qsa.MERGE_ROWS): 2 rows, and 4
+# Q6 merges at most 4 rows of tasks at once (qsa.merge_rows): 2 rows, and 4
 # and 8 rows with either experts' format, and with an FP8 KV cache.
 @pytest.mark.parametrize(
     ("geo", "lengths", "final", "experts", "kv_dtype"),

@@ -47,7 +47,9 @@ A model can also have small portable kernels around its layer monokernels
 (`triton.py`). `qwen4_exp_mtp_fuse_inputs` runs the Qwen4-Exp MTP draft
 input (two Gemma RMSNorms, two BF16 linears and the stream add) for a decode
 step's rows in one launch instead of six: the same math as the MTP head's
-`_fuse_inputs`.
+`_fuse_inputs`. A program owns 16 output columns of one 4-row tile (the
+tile's 4 rows times 4 streams fill a 16-row MFMA operand), so every row
+count runs one binary and a row's bits do not depend on the batch.
 
 ## How a model uses the ops
 

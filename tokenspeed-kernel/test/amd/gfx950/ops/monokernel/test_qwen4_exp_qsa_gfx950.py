@@ -27,7 +27,7 @@ import dataclasses
 
 import pytest
 import torch
-from utils import is_cdna4
+from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -67,11 +67,6 @@ STEP = 7
 TAG = launch_tag(STEP, 0)
 
 
-@gluon.constexpr_function
-def _score_pages(plan):
-    return plan.plan.dims.score_pages
-
-
 @gluon.jit
 def _select(mb, length, PLAN: gl.constexpr):
     """One row's Q4 task of this CTA."""
@@ -94,7 +89,7 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
         qsa.prologue_stage(mb, task, 0, weights, row, "q2")
     task, active = schedule.stage_task(PLAN, "q3")
     if active:
-        qsa.score_stage(mb, task, 0, row, 1, _score_pages(PLAN), "q3")
+        qsa.score_stage(mb, task, row, "q3")
     _select(mb, row.length(), PLAN)
     task, active = schedule.stage_task(PLAN, "q5")
     if active:
@@ -112,9 +107,10 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
 # the gather of the earlier page address them.
 # An FP8 E4M3 KV cache (unit scale) holds the k and v rounded once from FP32.
 # At 140003 tokens a Q3 task scores two key tiles over pages it stages in
-# LDS, and the top-k runs over five chunks. At 300003 tokens of the
-# 1048576-position geometry a Q3 task scores three key tiles and the top-k
-# runs over ten chunks.
+# LDS, and the top-k runs over five chunks of 8192 blocks. At 300003 tokens
+# of the 1048576-position geometry a Q3 task scores three key tiles and the
+# top-k runs over 19 chunks of 4096 blocks; at 600003, over 19 of 8192. The
+# shorter contexts run chunks of 1024 blocks.
 @pytest.mark.parametrize(
     ("geo", "L", "far", "kv_dtype"),
     [
@@ -136,6 +132,7 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
         (qref.QWEN4_35B_1M, 2603, None, torch.bfloat16),
         (qref.QWEN4_35B_1M, 36003, None, torch.bfloat16),
         (qref.QWEN4_35B_1M, 300003, None, torch.float8_e4m3fn),
+        (qref.QWEN4_35B_1M, 600003, None, torch.float8_e4m3fn),
         (qref.QWEN4_35B, 2603, None, torch.float8_e4m3fn),
         pytest.param(qref.QWEN4_35B, 2603, None, torch.bfloat16, id="qwen4-fp8-proj"),
     ],
@@ -561,3 +558,210 @@ def test_topk_rows_select_their_own_blocks(blocks):
         assert torch.all((pairs >> 32) == launch_tag(STEP, 0))
         row_scores = scores[r, : lengths[r] // 4]
         assert (pairs & 0xFFFFFFFF).tolist() == _tokenspeeds_blocks(row_scores)
+
+
+@gluon.jit
+def _score_kernel(scratch, step, cache, PLAN: gl.constexpr):
+    """Q3 of every row of the launch."""
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
+    task, active = schedule.stage_task(PLAN, "q3")
+    if active:
+        qsa.score_stage(mb, task, qsa.Cache(*cache), "q3")
+
+
+class _ScoreRequests:
+    """Requests of ``chain`` rows each for Q3 alone: a compressed key cache
+    with every request's blocks on its own shuffled pages, and each row's
+    index queries and index key. A request ``lengths[i]`` tokens long has
+    its last ``chain`` tokens in the launch (at most ``SCORE_ROWS``: one
+    group)."""
+
+    def __init__(self, geo, chain, lengths, seed):
+        self.dims, self.chain, self.lengths = geo.qsa_dims(), chain, lengths
+        g = torch.Generator().manual_seed(seed)
+        pages = -(-max(lengths) // 256)
+        count = len(lengths)
+        # Page 0 is unused (TokenSpeed's dummy page).
+        self.table = (
+            (torch.randperm(count * pages, generator=g) + 1).int().view(count, pages)
+        ).cuda()
+        self.compressed = (
+            (torch.randn(count * pages + 1, 64, 1, IDX, generator=g) * 0.3)
+            .bfloat16()
+            .cuda()
+        )
+        self.iq = (
+            (torch.randn(count, chain, 4, IDX, generator=g) * 0.3).bfloat16().cuda()
+        )
+        self.ck = (torch.randn(count, chain, IDX, generator=g) * 0.3).bfloat16().cuda()
+
+    def blocks(self, request, token):
+        """The complete blocks of a row."""
+        return (self.lengths[request] - self.chain + token + 1) // 4
+
+    def launch(self, requests):
+        """Q3 of ``requests`` in one launch: the scratch pairs of each row's
+        score region, ``[rows, max_blocks]``."""
+        chain, dev = self.chain, "cuda"
+        rows = len(requests) * chain
+        plan = qsa_plan(self.dims, False, rows, chain, "mxfp4", False).only(("q3",))
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=dev)
+        for i, request in enumerate(requests):
+            for t in range(chain):
+                row = i * chain + t
+                iq, ck = self.iq[request, t], self.ck[request, t]
+                fill(scratch, plan, "iq", iq.view(torch.int32), TAG, row=row)
+                fill(scratch, plan, "ck", ck.view(torch.int32), TAG, row=row)
+        seq_len = torch.tensor(
+            [self.lengths[r] for r in requests], dtype=torch.int32, device=dev
+        )
+        table = self.table[requests].contiguous()
+        # Q3 reads the lengths, the QSA page tables and the compressed keys.
+        positions = torch.zeros(3, rows, dtype=torch.int64, device=dev)
+        none_table = torch.zeros(len(requests), 1, dtype=torch.int32, device=dev)
+        kv = torch.zeros(1, 2, HEAD, dtype=torch.bfloat16, device=dev)
+        raw_key = torch.zeros(1, 4, 1, IDX, dtype=torch.bfloat16, device=dev)
+        rope_position = torch.zeros(1, 3, dtype=torch.int64, device=dev)
+        _score_kernel[(plan.grid,)](
+            scratch,
+            torch.full((1,), STEP, dtype=torch.int32, device=dev),
+            (
+                torch.zeros(1, 64, device=dev),
+                positions,
+                positions.stride(0),
+                seq_len,
+                none_table,
+                none_table.stride(0),
+                PAGE,
+                kv,
+                kv,
+                kv.stride(0),
+                table,
+                table.stride(0),
+                none_table,
+                none_table.stride(0),
+                self.compressed,
+                self.compressed.stride(0),
+                raw_key,
+                raw_key.stride(0),
+                rope_position,
+                rope_position.stride(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+            ),
+            plan.key,
+            num_warps=8,
+        )
+        torch.cuda.synchronize()
+        start = plan.offset("isc")
+        return torch.stack(
+            [
+                scratch[start + r * plan.row_pairs :][: self.dims.max_blocks]
+                for r in range(rows)
+            ]
+        )
+
+    def reference(self, request, token):
+        """The row's block scores by TokenSpeed's math. The block that a
+        token of the launch completes has that token's index key (the cache
+        holds another key there)."""
+        first = self.lengths[request] - self.chain
+        blocks = self.blocks(request, token)
+        b = torch.arange(blocks, device="cuda")
+        slots = self.table[request][b // 64].long() * 64 + b % 64
+        keys = self.compressed.view(-1, IDX)[slots].float()
+        if blocks and 4 * blocks - 1 >= first:
+            keys[-1] = self.ck[request, 4 * blocks - 1 - first].float()
+        return torch.relu(keys @ self.iq[request, token].float().T).sum(-1)
+
+
+def _check_scores(case, requests, pairs, alone):
+    """``pairs`` of a launch of ``requests`` hold each row's scores of its
+    own complete blocks and nothing else; ``alone`` has each request's rows
+    from a launch of that request only."""
+    tag = launch_tag(STEP, 0)
+    for i, request in enumerate(requests):
+        for t in range(case.chain):
+            row = pairs[i * case.chain + t]
+            blocks = case.blocks(request, t)
+            # A request selects only among more than TOPK_BLOCKS blocks, and
+            # the rows of a group share its tiles: the group has scores once
+            # its last row has that many (the rows are one group).
+            scored = blocks if case.blocks(request, case.chain - 1) > 512 else 0
+            assert not torch.any(row[scored:]), (request, t)
+            assert torch.all((row[:scored] >> 32) == tag), (request, t)
+            if not scored:
+                continue
+            got = (row[:scored] & 0xFFFFFFFF).to(torch.int32).view(torch.float32)
+            torch.testing.assert_close(
+                got, case.reference(request, t), rtol=1e-4, atol=1e-4
+            )
+            # A score depends neither on the other requests of the launch
+            # nor on the task that computes it.
+            assert torch.equal(row, alone[request][t]), (request, t)
+
+
+# The tasks share out the blocks of all row groups, in group order:
+# - 8 requests from no selection to 1040000 tokens: a task's run lies in one
+#   group or crosses into the next, and the first group has no blocks;
+# - 6 requests (their slots of staged pages round up to 8): three groups of
+#   513 or 514 blocks between two long ones, where one task's run (1999
+#   blocks from block 249875 of the first) spans all five; the last
+#   group has no blocks;
+# - rows of a request in one group, at every place of the launch's tokens in
+#   a block: the block a token completes comes from that token's mailbox;
+# - 2 and 3 requests of 2 to 4 rows; Qwen3.8 Flash Next's 262144 positions;
+# - no request with more than TOPK_BLOCKS blocks: nothing to score.
+@pytest.mark.parametrize(
+    ("geo", "chain", "lengths"),
+    [
+        (
+            qref.QWEN4_35B_1M,
+            1,
+            (400, 2100, 9000, 40001, 131075, 300003, 524288, 1040000),
+        ),
+        (qref.QWEN4_35B_1M, 1, (1000000, 2052, 2056, 2059, 1040000, 2048)),
+        (qref.QWEN4_35B_1M, 4, (1040000,)),
+        (qref.QWEN4_35B_1M, 4, (1040001,)),
+        (qref.QWEN4_35B_1M, 4, (1040002,)),
+        (qref.QWEN4_35B_1M, 4, (1040003,)),
+        (qref.QWEN4_35B_1M, 4, (300003, 2054)),
+        (qref.QWEN4_35B_1M, 3, (2051, 700001)),
+        (qref.QWEN4_35B_1M, 2, (2048, 2049, 100000)),
+        (qref.FLASH_NEXT, 1, (400, 2100, 9000, 40001, 131075, 250003, 262143, 5000)),
+        (qref.QWEN4_35B, 4, (36003, 2600)),
+        (qref.QWEN4_35B_1M, 1, (2051, 400, 2047, 1)),
+    ],
+    ids=lambda value: "" if isinstance(value, int) else getattr(value, "name", None),
+)
+def test_score_runs_share_the_blocks_of_all_groups(geo, chain, lengths):
+    case = _ScoreRequests(geo, chain, lengths, seed=sum(lengths))
+    requests = list(range(len(lengths)))
+    alone = [case.launch([r]) for r in requests]
+    _check_scores(case, requests, case.launch(requests), alone)
+
+
+def test_score_stage_compiles_once_for_all_lengths():
+    """The requests' lengths, and with them the run of every task and the
+    groups it crosses, are runtime values: one kernel serves them all."""
+    lengths = [
+        (2049, 2052, 524288, 2060),
+        (1040000, 400, 300003, 8191),
+        (2048, 2047, 400, 1),
+        (131073, 131072, 131071, 131070),
+    ]
+    cases = [_ScoreRequests(qref.QWEN4_35B_1M, 1, case, seed=7) for case in lengths]
+    requests = list(range(4))
+    alone = [[case.launch([r]) for r in requests] for case in cases]
+    pairs = cases[0].launch(requests)
+    _check_scores(cases[0], requests, pairs, alone[0])
+    with assert_no_triton_compile(_score_kernel):
+        for case, rows in zip(cases[1:], alone[1:], strict=True):
+            _check_scores(case, requests, case.launch(requests), rows)

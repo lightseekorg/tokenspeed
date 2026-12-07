@@ -53,20 +53,19 @@ def _qwen4_exp_mtp_fuse_inputs_kernel(
     H: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    TILES: tl.constexpr,
 ):
-    """Columns ``BN pid ..`` of every row's MTP draft input.
+    """Columns ``BN program_id(0) ..`` of 4 rows' MTP draft input.
 
-    MFMA row ``m`` of tile ``t`` (``TILES`` 16-row tiles, a power of two)
-    is stream ``(m % 16) // 4`` of row ``4 t + m % 4``. Rows at or past
-    ``rows`` are padding. Each row's sums and products do not depend on
-    ``rows`` or ``TILES``, so a row's result equals its one-row launch.
+    A program owns one 16-row MFMA tile: MFMA row ``m`` is stream ``m // 4``
+    of row ``4 program_id(1) + m % 4``. Rows at or past ``rows`` are
+    padding. Each row's sums and products do not depend on ``rows`` or on
+    the rows it shares a tile with, so a row's result equals its one-row
+    launch.
     """
-    pid = tl.program_id(0)
-    n = pid * BN + tl.arange(0, BN)
-    m = tl.arange(0, 16 * TILES)
-    r = (m // 16) * 4 + m % 4
-    s = (m % 16) // 4
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    m = tl.arange(0, 16)
+    r = tl.program_id(1) * 4 + m % 4
+    s = m // 4
     live = r < rows
     token = tl.load(ids + r, mask=live, other=0).to(tl.int64)
     e_row = emb + token * emb_stride
@@ -75,8 +74,8 @@ def _qwen4_exp_mtp_fuse_inputs_kernel(
 
     # The rows' sums of squares: the embedding row, and each stream's part
     # of the hidden row (its norm spans all 4 streams).
-    sum_e = tl.zeros([16 * TILES], tl.float32)
-    sum_h = tl.zeros([16 * TILES], tl.float32)
+    sum_e = tl.zeros([16], tl.float32)
+    sum_h = tl.zeros([16], tl.float32)
     for k0 in range(0, H, BK):
         k = k0 + kk
         xe = tl.load(e_row[:, None] + k[None, :], mask=live[:, None], other=0.0)
@@ -86,17 +85,15 @@ def _qwen4_exp_mtp_fuse_inputs_kernel(
         sum_e += tl.sum(xe * xe, 1)
         sum_h += tl.sum(xh * xh, 1)
     # Each row's total over its 4 streams, back on all 4 of its MFMA rows.
-    per_row = tl.sum(tl.reshape(sum_h, [TILES, 4, 4]), 1)
-    total_h = tl.reshape(
-        tl.broadcast_to(per_row[:, None, :], [TILES, 4, 4]), [16 * TILES]
-    )
+    per_row = tl.sum(tl.reshape(sum_h, [4, 4]), 0)
+    total_h = tl.reshape(tl.broadcast_to(per_row[None, :], [4, 4]), [16])
     inv_e = tl.rsqrt(sum_e * (1.0 / H) + EPS)
     inv_h = tl.rsqrt(total_h * (1.0 / (4 * H)) + EPS)
 
     # Gemma RMSNorm (FP32 rows times rsqrt, times the FP32 1 + weight, one
     # BF16 cast), then the two BF16 linears with FP32 accumulation.
-    acc_e = tl.zeros([16 * TILES, BN], tl.float32)
-    acc_h = tl.zeros([16 * TILES, BN], tl.float32)
+    acc_e = tl.zeros([16, BN], tl.float32)
+    acc_h = tl.zeros([16, BN], tl.float32)
     for k0 in range(0, H, BK):
         k = k0 + kk
         xe = tl.load(e_row[:, None] + k[None, :], mask=live[:, None], other=0.0)
@@ -138,13 +135,10 @@ def triton_qwen4_exp_mtp_fuse_inputs(
     """See :func:`tokenspeed_kernel.ops.model.qwen4_exp.monokernel.qwen4_exp_mtp_fuse_inputs`."""
     size = embedding.shape[1]
     rows = input_ids.shape[0]
-    # Tiles of 4 rows, bucketed: 4 rows share one compile, 8 another.
-    tiles = triton.next_power_of_2(-(-rows // _TILE_ROWS))
-    # The 8-row bucket's operand tiles are twice as tall, so pipeline its K
-    # loop over two stages instead of NVIDIA's default three, which exceed
-    # sm100's shared memory; AMD pipelines two stages by default.
-    pipeline = {"num_stages": 2} if tiles > 1 else {}
-    _qwen4_exp_mtp_fuse_inputs_kernel[(size // 16,)](
+    # One program per 16 output columns and 4-row tile. A program's time is
+    # its own instruction chain over K, not the weight bytes, so a second
+    # tile costs less as programs of its own than as taller operands.
+    _qwen4_exp_mtp_fuse_inputs_kernel[(size // 16, triton.cdiv(rows, _TILE_ROWS))](
         input_ids,
         embedding,
         embedding.stride(0),
@@ -160,11 +154,9 @@ def triton_qwen4_exp_mtp_fuse_inputs(
         EPS=eps,
         H=size,
         BN=16,
-        TILES=tiles,
         # 512 beats 256 cold (fewer, longer weight runs).
         BK=512,
         num_warps=4,
-        **pipeline,
     )
 
 

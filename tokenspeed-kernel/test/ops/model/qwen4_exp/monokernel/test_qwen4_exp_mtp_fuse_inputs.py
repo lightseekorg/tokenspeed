@@ -96,7 +96,7 @@ def test_mtp_fuse_inputs_matches_the_model_math(rows):
     assert (got != ref).float().mean().item() < 1e-3
 
 
-@pytest.mark.parametrize("rows", [4, 8])
+@pytest.mark.parametrize("rows", [4, 5, 8])
 def test_rows_equal_one_row_launches(rows):
     kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
     ops = _operands(rows, 7)
@@ -108,10 +108,10 @@ def test_rows_equal_one_row_launches(rows):
 
 
 def test_row_count_does_not_recompile():
-    """Row counts compile once per bucket of 4-row tiles (1-4, 5-8)."""
+    """Every row count shares one binary: a program owns one 4-row tile and
+    the grid grows with the rows."""
     kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
     _run(kernel, _operands(1, 0))
-    _run(kernel, _operands(5, 5))
     with assert_no_triton_compile(_qwen4_exp_mtp_fuse_inputs_kernel):
-        for rows in (2, 3, 4, 1, 6, 7, 8):
+        for rows in (2, 3, 4, 5, 6, 7, 8):
             _run(kernel, _operands(rows, rows))

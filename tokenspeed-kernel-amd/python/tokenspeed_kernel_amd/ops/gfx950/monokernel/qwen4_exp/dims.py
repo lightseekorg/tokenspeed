@@ -57,12 +57,12 @@ TILE_ROWS = 64  # projection rows of a B1 / Q1 / P1 task
 INDEX_ROWS = 640
 # The indexer's selection (qsa.py Q3 / Q4): blocks of 4 tokens; a Q4 task
 # holds a chunk of blocks, and a row's chunks come in groups of 8 (a thread
-# of a Q4 task sums the digit counts of a group's chunks); a Q3 task stages
-# pages of 64 compressed keys.
+# of a Q4 task sums the digit counts of a group's chunks); Q3 has a task per CTA,
+# which stages pages of 64 compressed keys.
 INDEX_COMPRESS = 4
 SELECT_CHUNK = 8192
 SELECT_GROUP = 8
-SCORE_TASKS = 255
+SCORE_TASKS = GRID
 SCORE_PAGE = 64
 
 
@@ -304,11 +304,12 @@ class QsaDims(Dims):
         """Q4 tasks a row: chunks of ``SELECT_CHUNK`` blocks."""
         return self.max_blocks // SELECT_CHUNK
 
-    @property
-    def score_pages(self) -> int:
-        """Pages of compressed keys a Q3 task's run of blocks spans at most,
-        a power of two."""
-        run = -(-self.max_blocks // SCORE_TASKS)
+    def score_pages(self, groups: int) -> int:
+        """Pages of compressed keys of one row group that a Q3 task's run of
+        blocks spans at most in a launch of ``groups`` row groups, a power
+        of two: a task scores a ``SCORE_TASKS``-th of all groups' blocks,
+        and at most one group's."""
+        run = min(self.max_blocks, -(-groups * self.max_blocks // SCORE_TASKS))
         return _pow2(-(-(run + SCORE_PAGE - 1) // SCORE_PAGE))
 
     @property
@@ -379,7 +380,8 @@ class QsaDims(Dims):
                 f"than {INDEX_COMPRESS * GRID // 8 * SELECT_CHUNK}"
             )
         if 2 * self.merge_tasks > 96:
-            # Q6's tasks of 2 rows fit on the CTAs before C1's (layer.C1_BASE).
+            # Q6's tasks of 2 rows (qsa.MERGE_ROWS) fit on the CTAs before
+            # C1's (layer.C1_BASE).
             reasons.append(f"{self.heads} query heads: Q6 tasks exceed CTAs 0-95")
         return reasons
 

@@ -243,9 +243,12 @@ def qsa_plan(
     plan runs the stages up to Q2 only: every row writes its K / V and, when
     accepted, its index key (``launch_gluon_qwen4_exp_qsa_layer_gfx950``).
     """
-    # Q6 takes the CTAs before C1's (at most qsa.MERGE_ROWS rows of tasks):
-    # C1's weights then stream while Q6 runs.
+    # Q6 takes the CTAs before C1's, and wraps to those after C1's when it
+    # runs more rows of tasks at once than fit there (qsa.merge_rows): C1's
+    # weights then stream while Q6 runs.
+    merges = dims.merge_tasks * qsa.merge_rows(dims, rows)
     assert dims.merge_tasks * qsa.MERGE_ROWS <= C1_BASE
+    assert merges <= GRID - dims.column_tasks
     attention = qsa.stages(
         {
             "q1": 28,
@@ -253,7 +256,7 @@ def qsa_plan(
             "q3": 0,
             "q4": 20,
             "q5": 68,
-            "q6": 0,
+            "q6": (C1_BASE - max(merges, C1_BASE)) % GRID,
         },
         rows,
         chain,
@@ -313,12 +316,6 @@ def _prologue_tasks(plan):
 def _select_chunks(plan):
     """Q4's tasks a row (``QsaDims.select_chunks``)."""
     return plan.plan.dims.select_chunks
-
-
-@gluon.constexpr_function
-def _score_pages(plan):
-    """Pages a Q3 task stages (``QsaDims.score_pages``)."""
-    return plan.plan.dims.score_pages
 
 
 @gluon.constexpr_function
@@ -605,26 +602,24 @@ def _prologue(mb, weights, cache, PLAN: gl.constexpr):
 
 
 @gluon.jit
+def _attention_task(task, PAIRS: gl.constexpr, CHAIN: gl.constexpr):
+    """``(row, task of the row, token of its request)`` of Q5 task ``task``
+    of a plan of ``PAIRS`` (row, KV head) pairs."""
+    pair = task % PAIRS
+    row = pair // qsa.KV_HEADS
+    split = (pair % qsa.KV_HEADS) * qsa.SPLITS + task // PAIRS
+    return row, split, row % CHAIN
+
+
+@gluon.jit
 def _attention_stages(mb, cache, PLAN: gl.constexpr):
-    """Q3-Q6, one row per task, on the operands of that row."""
+    """Q3 (a run of the launch's blocks per task), then Q4-Q6, one row per
+    task, on the operands of that row."""
     G: gl.constexpr = schedule.grid(PLAN)
     CHAIN: gl.constexpr = schedule.chain(PLAN)
-    # Q3 runs a task per group of up to SCORE_ROWS rows of a request.
-    GROUPS: gl.constexpr = (CHAIN + qsa.SCORE_ROWS - 1) // qsa.SCORE_ROWS
-    first, rounds = schedule.stage_rounds(PLAN, "q3")
-    for i in range(rounds):
-        group = (first + i * G) // qsa.SCORE_TASKS
-        tok = group % GROUPS * qsa.SCORE_ROWS
-        row = group // GROUPS * CHAIN + tok
-        qsa.score_stage(
-            mb.row(row),
-            (first + i * G) % qsa.SCORE_TASKS,
-            tok,
-            cache.row(row, CHAIN),
-            CHAIN,
-            _score_pages(PLAN),
-            "q3",
-        )
+    task, active = schedule.stage_task(PLAN, "q3")
+    if active:
+        qsa.score_stage(mb, task, cache, "q3")
     task, active = schedule.stage_task(PLAN, "q4")
     if active:
         row, chunk, _ = schedule.row_task(PLAN, task, _select_chunks(PLAN))
@@ -637,16 +632,40 @@ def _attention_stages(mb, cache, PLAN: gl.constexpr):
     # across Q5's registers, and they spilled.
     PAIRS: gl.constexpr = schedule.stage_tasks(PLAN, "q5") // qsa.SPLITS
     first, rounds = schedule.stage_rounds(PLAN, "q5")
-    for i in gl.static_range(_max_rounds(PLAN, "q5")):
-        if i < rounds:
-            task = first + i * G
-            pair = task % PAIRS
-            row = pair // qsa.KV_HEADS
-            split = (pair % qsa.KV_HEADS) * qsa.SPLITS + task // PAIRS
-            tok = row % CHAIN
+    ROUNDS: gl.constexpr = _max_rounds(PLAN, "q5")
+    if ROUNDS == 2:
+        # Both rounds' tasks in one call: the gathers of the second issue
+        # with those of the first.
+        row, split, tok = _attention_task(first, PAIRS, CHAIN)
+        if rounds == 2:
+            row_b, split_b, _ = _attention_task(first + G, PAIRS, CHAIN)
+            if (row_b == row) & (split_b // qsa.SPLITS == split // qsa.SPLITS):
+                qsa.attention_stage_pair(
+                    mb.row(row), split, split_b, tok, cache.row(row, CHAIN), CHAIN, "q5"
+                )
+            else:
+                qsa.attention_stage(
+                    mb.row(row), split, tok, cache.row(row, CHAIN), CHAIN, "q5"
+                )
+                qsa.attention_stage(
+                    mb.row(row_b),
+                    split_b,
+                    row_b % CHAIN,
+                    cache.row(row_b, CHAIN),
+                    CHAIN,
+                    "q5",
+                )
+        elif rounds == 1:
             qsa.attention_stage(
                 mb.row(row), split, tok, cache.row(row, CHAIN), CHAIN, "q5"
             )
+    else:
+        for i in gl.static_range(ROUNDS):
+            if i < rounds:
+                row, split, tok = _attention_task(first + i * G, PAIRS, CHAIN)
+                qsa.attention_stage(
+                    mb.row(row), split, tok, cache.row(row, CHAIN), CHAIN, "q5"
+                )
     task, active = schedule.stage_task(PLAN, "q6")
     if active:
         # Task t merges tasks t, t + TASKS, ... of the attended rows.
