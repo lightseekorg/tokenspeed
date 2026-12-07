@@ -120,8 +120,9 @@ Qwen3.8-Flash-Next decode batches.
   (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
   so a few rows past a power of two do not take the next bucket's tiles. Each
   entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts its
-  model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8 and
-  Qwen3.8-Flash-Next TP1/TP2 shapes; table comments note the exceptions.
+  model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8,
+  Qwen3.8-Flash-Next TP1/TP2 and Qwen4-35B-A3B TP1 shapes; table comments
+  note the exceptions.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -277,6 +278,58 @@ counters or reduce kernel.
   direct-to-LDS loads per 64-wide K step, the loads' cost adds to the MFMA
   time instead of overlapping it whatever the pipeline depth (3-7 stages), and
   the texture data unit is busy about 68% of the kernel.
+
+### gfx950 per-head BF16 GEMM (MLA absorption and value projection)
+
+`gluon_bmm_a16w16_heads_gfx950` (`gemm/fp16/heads.py`) computes
+`C[m, h] = A[m, h] @ W[h]` for every head in one launch: the MLA query
+absorption (`w_kc`) and value projection (`w_vc`) of a prefill chunk. The
+absorbing MLA prologue's gfx950 solution (`gluon_mla_absorb_prologue_gfx950`
+of `attention.mla_absorb_prologue`, past 8192 token-heads) and
+`attention.mla_project_value_fp8` call it.
+
+#### Contract
+
+- `A` is `[M, H, K]` BF16 with unit inner stride and any token and head
+  strides (the absorption reads `q_nope` inside `q_b_proj`'s rows); `W` is
+  `[H, K, N]` BF16 with K contiguous (the absorbed weights' gfx950 layout);
+  `C` is `[M, H, N]` with unit inner stride. Every row, head and weight
+  column starts 16-byte aligned; the launcher refuses others.
+- Only the `(N, K)` of `_HEADS_CONFIGS` run: GLM-5.3's absorption (512, 192)
+  and value projection (256, 512).
+- The FP32 accumulator is rounded to BF16 once; a BF16 `C` stores it, an
+  E4M3 `C` converts that BF16 value (exactly what an FP8 store of a BF16
+  result writes, as the MLA prologue's store conversion does).
+- `quant_group=128` instead writes E4M3 codes and FP32 scales
+  `[M, H * N / 128]` in the token-group quantizer's reciprocal form on the
+  BF16 result (`scale = max(amax, 1e-10) / 448`, `code = e4m3(clamp(y * (1 /
+  scale)))`), bit for bit as `fp8_group_quantize_into` writes them: the input
+  of the block-FP8 output projection, so the BF16 projection is never
+  materialized.
+- With the plain epilogue the absorption may also make the NoPE MLA write
+  of its rows (`MLAWriteFold`): the query's RoPE channels and the latent
+  rows into their cache slots (paged or flat, optional write mask), bytes
+  as `apply_rope_mla_set_kv_buffer_triton` writes them without rotation,
+  including its `sanitize` clamp.
+- M is a runtime argument (no recompiles across row counts); tile offsets
+  are int32 from per-program int64 bases, and the launcher bounds a tile's
+  row span below 2^31 bytes; latent rows and cache slots address in int64.
+- A row's bits depend only on that row and the weight; every output sums its
+  K tiles in order, so it may differ from a library `bmm` by one BF16 step.
+
+#### Algorithm
+
+- Program `pid` (after an XCD remap that keeps one head's programs on one
+  XCD, so its weight stays in that L2) computes head `pid // (row tiles *
+  column tiles)`, then a row tile, then a column tile, over all of K.
+- A and W tiles go straight to LDS `NUM_STAGES - 1` K tiles ahead of the
+  `16x16x32` MFMA that reads them, as in the pipelined GEMM; the short K walk
+  (6-16 tiles) is unrolled and issues no loads past the last tile.
+- 128x256 tiles with 32-deep K tiles in three stages hold 72 KB of LDS, so
+  two programs share a CU and one's epilogue overlaps the other's loads.
+- The E4M3 query and the quantized value projection leave from the
+  epilogue, so no BF16 intermediate is written and read back, as a library
+  BF16 `bmm` followed by the prologue or the quantizer would.
 
 ### gfx950 single- and few-row BF16 GEMV
 
@@ -606,7 +659,38 @@ which MFMA supports. Rounding the scales to E8M0 would change the numerical
 contract. Each block product receives its activation scale and then its
 weight scale before accumulation. This order avoids requiring a product of
 scales that could overflow or underflow even when the scaled block result
-is representable.
+is representable. Two paths are exceptions: the moderate-M block-scale
+kernel below, and this kernel's 256x256 tiles when each 128-column half of
+the tile shares one weight scale (`N` a multiple of 128). They multiply each
+block product by the precomputed product of the two scales, which measured
+faster. The results differ only when `a_scale * b_scale` leaves the FP32
+normal range, which needs an activation group maximum times a weight block
+maximum above ~10^43 or below ~10^-33 (the token-group quantizer floors
+activation scales at 1e-10/448), and by at most one FP32 rounding per term
+otherwise. Smaller tiles keep the order above.
+
+#### FP32 block scales at large M
+
+The FP32 configuration (tile, waves, K splits) comes from a shape-derived
+policy with measured overrides for the GLM-5.3 attention projections
+(`_FP32_TUNED_CONFIGS`, inclusive row ranges per `(N, K)`). With `N` a
+multiple of 128, every 128- and 256-column tile, including the shifted last
+one, starts on a weight-scale block, so each column half uses one scalar
+weight scale per K group from a table staged in LDS once (K up to 8192)
+instead of per-column scale loads, which measured faster for 128x128 tiles
+(the 64x64 four-wave pipeline has no such path).
+
+A 256x256 launch whose last wave of workgroups is mostly idle still costs
+about one full tile time for that wave. When the rows past the last whole
+wave need at most half a wave of tiles and the single launch would need that
+extra wave, the launcher runs the whole-wave rows as one 256x256 launch and
+dispatches the remaining rows separately through the same selection (often a
+moderate-M or split-K launch); see `_fp32_full_wave_rows`.
+
+At full waves the 256x256 tiles are bound by the eight-wave schedule rather
+than by one unit: the MFMA pipe is far from saturated, LDS bank conflicts
+stall the waves, and the waves spend much of their lifetime waiting on
+dependencies.
 
 ### gfx950 per-token x per-channel FP8 projection
 
@@ -667,8 +751,9 @@ to E8M0 or inherit the native path's exact-upcast arithmetic. Scale strides
 are unrestricted. Values require unit inner stride; unaligned rows use
 ordinary loads into the same shared-memory ring instead of direct-to-LDS
 copies. Neither form rearranges weights or creates a persistent weight copy.
-Public FP32 selection uses decode for measured short and moderate reductions;
-longer reductions retain the existing GEMM selection.
+Public FP32 selection prefers the block-scale decode projection below where
+it is measured faster; otherwise it uses this decode kernel for short and
+moderate reductions, and longer reductions retain the existing GEMM selection.
 This selection policy does not restrict the raw decoder's supported shapes
 or change native E8M0 selection.
 
@@ -704,6 +789,154 @@ dense BF16 decode protocol above: write-through FP32 partials, a relaxed
 arrival counter, and a reduction in split order by the last arrival, so
 results are deterministic and the launch is HIP-graph safe. An XCD remap
 keeps the M tiles that share a weight tile on one XCD's L2.
+
+### gfx950 FP8 block-scale decode projection
+
+`gluon_mm_fp8_blockscale_decode_gfx950` serves the canonical FP32 block-scale
+contract (DeepSeek block FP8: E4M3 weights with one FP32 scale per 128x128
+block, activations with one FP32 scale per row and 128-column group) for
+decode batches, such as the GLM-5.3 attention projections; it supports up to
+512 rows, but the moderate-M kernel below is selected from 32 or 64 rows on
+the measured shapes. It can take the activations as BF16 and quantize them
+itself, which removes the standalone quantization launch ahead of every such
+projection.
+
+#### Contract
+
+- The operation computes BF16 `A @ B.T` for an E4M3 weight `[N, K]` with FP32
+  scales `[ceil(N/128), K/128]` and `1 <= M <= 512` activation rows, `K` a
+  multiple of 128, `N * K < 2**31`, and one row tile's activation rows over
+  one K slice fitting the 144 KiB LDS staging budget.
+- `A` is E4M3 `[M, K]` with FP32 scales `[M, K/128]`, or BF16 `[M, K]`
+  without scales. BF16 rows are quantized per 128-column group exactly as the
+  standalone token-group quantizer's reciprocal form does (scale
+  `max(amax, 1e-10) / 448`, codes `clamp(x * (1 / scale))`); the quantizer's
+  division form, which it uses below 8192 groups, can differ by one code step
+  in rare elements.
+- Values need unit inner stride and 16-byte aligned rows; scale strides are
+  unrestricted. Output is BF16 with unit inner stride and any row stride.
+- `M` is a runtime argument and is not specialized. The configuration comes
+  from the smallest M bucket (4, 8, ..., 512) covering `M`: measured per
+  bucket for the GLM-5.3 projection shapes, a heuristic up to 64 rows
+  otherwise; the measured table also records which buckets quantize BF16 rows
+  in the kernel and which ones are faster on the other FP32 kernels. `K` is a
+  compile-time model constant; the split-K count is a per-bucket constant.
+- Split-K launches need zeroed int32 arrival counters
+  (`gluon_mm_fp8_blockscale_decode_num_counters_gfx950`) and leave them
+  zeroed (`splitk.py` protocol), so they are HIP-graph safe.
+- Through `mm(quant="mxfp8", block_size=[128, 128])`, the registered
+  `gluon_mm_fp8_blockscale_gfx950` declares the `a16_activations` feature
+  (as the per-channel FP8 GEMV does): `mm` passes BF16 activations through
+  unquantized, and the kernel wrapper quantizes them first only for shapes
+  where that measured faster.
+  `mm_activation_scale_layout` reports `"online"` for it, so block-FP8 linear
+  layers pass their BF16 input straight through. A producer that already
+  wrote E4M3 rows with K-major FP32 group scales (the GLM attention's input
+  norm, q-latent norm and value projection, see the runtime's
+  `takes_group_fp8_rows`) hands those instead; measured no slower than the
+  in-kernel quantization at any row count.
+- Split-K FP32 partials are per-stream scratch cached across launches
+  (`tokenspeed_kernel_amd._scratch.stream_scratch`), allocated inside the
+  region the runtime registers with `tokenspeed_kernel.workspace`
+  (`set_zeroed_state_region`, forwarded by `add_state_region_setter`), so a
+  memory release leaves no ordinary allocator segment behind; captured
+  launches take theirs from the graph's pool. The general FP32-scale path's
+  `[splits, M, N]` partials, whose size follows M, use one per-stream buffer
+  that grows to the largest launch (`growing_stream_scratch`).
+
+#### Algorithm
+
+A workgroup owns 16 to 128 output columns of one row tile and one K slice
+(all of K unless split). Its waves split the slice and the columns: in step
+`i` the waves of K slice `w` take the 128-column K tile `i * WAVES + w`, each
+for its own 16-32 columns, so a workgroup reads several adjacent tiles of
+each weight row per step and its column waves share the staged activations.
+Weight tiles load from global memory straight into the scaled MFMA operand
+registers (32 bytes of one row a lane), a configurable number of steps ahead
+of their use, so no LDS round trip or barrier sits on the weight
+path; decode projections are weight-latency bound and the 16-column tiles put
+a workgroup on (nearly) every CU.
+
+A prologue stages the activation rows in LDS once per workgroup. Their loads
+are issued before the first weight steps, so the in-order load counter lets
+the prologue run while the weight is in flight. BF16 rows are quantized on
+the way: each lane holds 8 values of one row, a 16-lane reduction gives the
+group maximum, and only the row bucket's rows are processed. E4M3 rows and
+their scales are copied with 16-byte loads.
+
+Each K tile is one `v_mfma_scale_f32_16x16x128_f8f6f4` (unit scales) per
+16x16 output tile. Its FP32 partial is multiplied by the row's activation
+scale and then by the weight block scale before joining the wave's
+accumulator, in the same order as the other FP32 kernels. A batched MFMA
+layout with the waves on the batch axis keeps the waves' partial sums apart,
+and one cross-wave sum in a fixed order produces the output: results are
+deterministic and do not depend on the other rows of the launch. Larger
+batches split K across workgroups so the staged rows fit LDS and every CU has
+work: each split writes its FP32 partial through to memory and bumps the
+tile's counter, and the last arrival sums the partials in split order and
+writes BF16 (no second launch).
+
+### gfx950 FP8 block-scale moderate-M projection
+
+`gluon_mm_fp8_blockscale_midm_gfx950` serves the same FP32 block-scale
+contract with E4M3 activations from 32 up to 1024, 1536 or 2048 rows
+(speculative verify and chunked-prefill batches of the GLM-5.3 attention
+projections), where the decode kernel's direct weight loads and once-staged
+activation rows stop paying off and the large-M kernel's 128- and 256-row
+tiles leave too few workgroups. (Fused q_a/kv_a stops at 1536 rows, the last
+row count whose 128x128 tiles fit one wave of workgroups.)
+
+#### Contract
+
+- The operation computes BF16 `A @ B.T` for E4M3 `A [M, K]` with FP32 scales
+  `[M, K/128]` and an E4M3 weight `[N, K]` with FP32 scales
+  `[ceil(N/128), K/128]`, `1 <= M <= 2048`, `K >= 256` a multiple of 128.
+- Values need unit inner stride and 16-byte aligned rows, and A and B must
+  each span less than 2 GiB from their base pointers (load offsets are
+  32-bit, checked on the host); scale strides are unrestricted. Output is
+  BF16 with unit inner stride and any row stride.
+- `M` is a runtime argument and is not specialized. The configuration comes
+  from the smallest M bucket (32, 64, ..., 1024, 1536, 2048) covering `M`:
+  measured
+  per bucket for the GLM-5.3 projection shapes (only those are selected by
+  `mm`), a 64- or 128-row default otherwise. `K` is a compile-time model
+  constant; the split-K count is a per-bucket constant.
+- Split-K launches need zeroed int32 arrival counters
+  (`gluon_mm_fp8_blockscale_midm_num_counters_gfx950`) and leave them zeroed
+  (`splitk.py` protocol), so they are HIP-graph safe.
+
+#### Algorithm
+
+A workgroup owns one `BLOCK_M x BLOCK_N` output tile (32-128 rows, 32-128
+columns inside one 128-row weight-scale block) and one K slice; its waves
+split the tile. Both operands of each 128-deep K step go through a ring of
+LDS slots with direct-to-LDS loads, `STAGES - 1` steps ahead. The copy layout
+puts eight lanes on one 128-byte row: the vector L1 does one tag lookup per
+64 bytes, so these loads cost 16 lookups per KiB, whereas a load straight
+into the MFMA operand layout (one row per lane, as the decode kernel does
+for weights) costs 64, which limits a CU's load rate; FP32 per-row scale loads
+cost one lookup per lane as well. The combined scale factors of the whole
+K slice are therefore computed once from row-contiguous loads into an LDS
+table that each step reads, while the next step's operands are read from
+LDS into registers during the current step's MFMAs. One barrier per step
+publishes the step's copy and frees the slot the next copy overwrites.
+
+Each step is one `v_mfma_scale_f32_16x16x128_f8f6f4` (unit scales) per 16x16
+output tile; its FP32 partial is multiplied by the row's combined factor
+`a_scale * b_scale` and added to the accumulator, one FMA per output (see
+"FP32 block scales" above for how this differs from scaling twice). Rows past
+`M` are not copied (an output row depends only on its own A row; the store
+drops those rows), weight rows past `N` are clamped, and
+stores are masked. Split-K writes FP32 partials through to memory and the
+last arrival sums them in split order, keeping its own partial in registers
+(deterministic, no second launch). Program ids are renumbered so the row
+tiles that read one weight tile run on one XCD and share its L2.
+
+At these sizes the kernel is bound by the memory pipeline rather than the
+FP32 scaling: replacing the per-group scaling with chained accumulation
+(as per-channel or E8M0 scales would allow) measured only slightly faster
+with the selected tiles; at 1024 rows it would speed up 256-row tiles enough
+for them to pay off.
 
 ### gfx950 dense MXFP4 linear (dynamic MXFP4 activations)
 
@@ -1141,6 +1374,55 @@ one row. The span is a multiple of the tile and a runtime argument, so
 batch-size changes do not recompile the scorer. Only the first program of a
 KPool row writes its `row_ends_out`.
 
+### gfx950 standard-cache DSA decode scoring
+
+`gluon_dsa_decode_topk_standard_gfx950` scores decode rows against the
+standard fp8_scaled pages, then hands the logits to the radix top-k. It
+outranks the multi-row `fp8_rows` decode leaf for E4M3 queries: faster at
+every measured shape (32 or 64 heads, 1-8 rows a request, 1-64 requests)
+except 64 heads with 4-8 rows a request at one or two requests. Prefill E4M3
+queries keep the multi-row leaf, which is faster there.
+
+#### Contract
+
+- Queries are BF16 or FP8 E4M3 (with FP32 per-head `q_scales`)
+  `[tokens, 32 | 64, 128]`, `tokens = requests * q_len_per_req` with
+  `q_len_per_req` 1 to 8; weights are BF16 or FP32 with a contiguous head
+  axis; pages hold 64 rows of 128 FP8 key bytes then their 64 FP32 scales,
+  packed or page-planar with a padded page stride, at any plane size.
+- Row `j` of request `r` writes `logits[r * q_len_per_req + j, s]` for its
+  first `seq_lens[r] - (q_len_per_req - 1) + j` positions and nothing else,
+  each `softmax_scale * key_scale * sum_h w[h] * relu(q[h] . k)` with the
+  heads added in FP32 as in the multi-row scorers.
+
+#### Algorithm
+
+The grid is a fixed number of programs per compute unit, never the block
+table's width (which follows `max_model_len`). Every program reads all the
+requests' lengths, splits the batch's pages, request after request, into one
+equal run per program, and scores its run; a run that ends inside a request
+continues in the next one, so a long request takes more programs rather than
+longer ones. Per request part, the program loads the part's page ids into
+LDS (a VMEM page-id load would wait behind the in-flight key copies on the
+in-order vector-memory counter), copies each 8 KiB page and its scales into
+LDS once with a four-stage async-copy pipeline, and multiplies it against
+all the request's rows: MFMA row `m` is query row `m // 32`, head `m % 32`.
+Up to four rows, four waves split two rows by two 32-key halves, two
+programs per CU; eight BF16 rows take eight waves and one program per CU,
+eight E4M3 rows four waves of two rows each. BF16 queries widen each key once
+per wave that reads it; FP8 queries take the FP8 MFMA. The page base is a
+64-bit scalar and in-page offsets are 32-bit, so planes past 2 GiB keep the
+buffer copies. The query loads behind the first page copies, off the page-id
+-> key chain. Row, request and table sizes are runtime arguments; the request
+count is bucketed to a power of two of at least 64 lanes and `q_len_per_req`
+to a power of two.
+
+BF16 decode is bound by issue, not HBM: per 64-key page a wave runs 16
+`32x32x16` MFMAs and about 120 VALU instructions (32 FP8-to-BF16 converts,
+the ReLU and head-weight sums); without them the copy pipeline streams close
+to the HBM rate. A request's lengths, page ids and keys are three dependent
+global round trips before the first page is scored.
+
 ### gfx950 standard-cache DSA scoring over a bf16 index-K plane
 
 `gluon_dsa_decode_topk_bf16_gfx950` and `gluon_dsa_prefill_topk_bf16_gfx950`
@@ -1207,6 +1489,112 @@ softmax, and split reduction are shared across these inputs. Ordinary
 shared-memory stores and loads use compiler-inferred synchronization, including
 the selected-index and single-buffer KV handoffs.
 
+### gfx950 union-tile sparse MLA prefill
+
+`gluon_dsa_prefill_union_gfx950` (`dsa/union_prefill.py`) serves
+`dsa_prefill` for native FP8 (query and latent cache of one FP8 dtype) with
+512 latent and 64 RoPE dims, under `--dsa-slot-order selection`. It is
+GLM-5.3's long-context prefill core. Its staging layouts, gather and
+per-tile products live in `dsa/tile128.py`, which the 128-key-tile decode
+core below shares.
+
+#### Contract
+
+- `q` is `[tokens, heads, 576]` (or `[batch, q_len, heads, 576]`), the
+  cache dense `[slots, 576]` (or paged), `topk_slots` int32 `[tokens, topk]`
+  with -1 holes, `topk_lens` int32 `[tokens]`. A row's live slots (its first
+  `topk_lens` columns, not -1) must be distinct, as a top-k's are. Output is
+  BF16 `[tokens, heads, 512]`; with `return_lse` also the natural-log LSE of
+  the scaled scores. A row without live keys gets zeros and an LSE of -inf.
+- A row's result depends on its neighbours' selections at FP8-probability
+  rounding level (the tiles, and so the online-softmax steps, hold their
+  keys too), so the core declares `slot_order` `selection` only and no
+  `batch_invariant` feature. It is deterministic: equal inputs give equal
+  bits.
+- Numerics: FP8 score and value MFMAs, FP32 softmax, probabilities scaled by
+  2^8 (`FP8_PROBABILITY_LOG2_SCALE`) before their FP8 conversion; the row
+  sums are FP32. The one-row-a-program core scales them by 448 instead.
+- The pool must hold under 2^27 slots (a slot and four membership bits pack
+  into a positive int32); query, selection, union and output offsets are
+  32-bit (the launcher checks each stays under 2 GiB). Pools under 2^32
+  bytes gather with unsigned 32-bit buffer offsets, larger ones with 64-bit
+  global copies.
+
+#### Algorithm
+
+Adjacent prefill rows select mostly the same keys (GLM-5.3's layer-0
+indexer: the union of two consecutive rows' top-2048 is 1.09 times one row,
+of four 1.18 times). A program takes
+`ROWS` consecutive rows, as many as fill the 32 rows of a 32x32 MFMA block
+(two rows of 16 heads, four of 8; more than 32 heads take head groups of one
+row), and walks the union of their selections in 128-key tiles:
+
+1. `gluon_dsa_prefill_union_build_gfx950` builds each group's union once per
+   launch. First the entries whose slot falls in a one-in-eight hash sample
+   set the slot's bit in an 8 KB LDS sketch; those that find it set count
+   the group's repeated slots (false repeats stay under 1/64), and one
+   reduction chooses:
+   - More than one sampled entry in 16 repeats a slot: every live entry
+     joins an LDS hash table (`slot << 4 | bits` words, at most a quarter
+     full where 64 KB allows), claiming an empty word by compare-and-swap
+     or ORing its bit into its slot's word, through the extern library's
+     masked LDS atomics (three probes unconditionally, then a loop until
+     none is pending); then each entry whose slot no lower row selected
+     writes `slot << ROWS | bits` in row-major entry order (first
+     selection order), positions from one scan.
+   - Otherwise the union is the rows' live entries in row order, one row
+     bit each, at their own positions when every entry is live (one
+     coalesced store) or compacted by a scan. A slot two rows share
+     appears twice, one gather more in the core (about 80 ps an entry);
+     deduplicating costs the build 3-8 ps an entry, so below about 1/16
+     repeated entries it costs more than it saves.
+
+   The count does not depend on the order of the atomic updates, and the
+   union's order not on the slot values or the build's timing, so pools of
+   any size reproduce the same bits. An entry's first probe is its slot's
+   Fibonacci hash, which spreads a run of consecutive slots evenly over the
+   table; each later probe is a fresh word, murmur3's finalizer of the slot
+   plus the probe number in golden-ratio steps. Double hashing (a fixed odd
+   stride on from the first word) took hundreds of probes on strided slot
+   sets (arithmetic progressions, every 64th slot): their first words fall
+   on a lattice that the strides keep landing on. Sixteen waves of a
+   program at 8 waves a SIMD (`waves_per_eu`) let two programs share a CU;
+   the 4-row build otherwise took registers for one.
+2. The attention gathers each tile's 128 rows from the pool into LDS once
+   for all `ROWS` rows (asynchronous buffer copies; the tile's entries reach
+   the gather and mask layouts through LDS, prefetched a tile ahead). The
+   four waves split the keys for the score product (one 32x32x64 FP8 MFMA
+   chain of nine steps a wave) and the value columns for the value product
+   (32 of each 128-column phase), so each staged byte is read once per
+   product; row `m` masks the keys without its row's membership bit.
+3. Bank-conflict-free LDS: latent rows of 512 bytes with a 16-byte pad
+   after every two, keys `c` and `c + 16` of each 32 paired in one 1 KB
+   gather chunk, so the score product's 16-byte reads of 16 consecutive keys
+   and the value product's transposed 8-byte reads fall in distinct banks;
+   the RoPE rows (64 bytes, gathered 16 bytes a lane) and the probabilities
+   (8-byte pad a row) likewise.
+4. Each wave's row maxima meet through LDS behind one barrier; the row sums
+   stay per wave until the end; operands load a step ahead of their MFMA
+   (scheduling barriers pin the interleave). Two programs share a CU (about
+   78 KB of LDS and 236 VGPRs each); groups map to XCDs in contiguous ranges
+   so neighbouring groups' shared keys hit in L2.
+
+At GLM-5.3's prefill shape (8192 rows, top-2048, union of two rows 1.09
+times one row) the core with its build is faster than the one-row core at 16
+and at 8 heads over every prefix length measured. Rows that share almost no
+keys (the kernel benchmark's extend selections over a 131K-token prefix,
+whose adjacent rows share 1-2% of their slots by chance) gain nothing from
+the union: there the build keeps the rows' entries (about 24 us at 16 heads,
+39 at 8, for 8192 rows) and the pair runs 2.4% and 4.0% slower than the
+one-row core (1459 against 1424 us, 1465 against 1408). The core has one
+program per group and no split of the keys, so launches of a few hundred
+rows leave most CUs idle: at drift-model selections (unions of 1.09 and
+1.27 times one row) 64 rows take 52 against 30 us at 16 heads and 64
+against 22 at 8, and the union core catches up near 256 rows at 16 heads
+and between 256 and 512 at 8. The build depends only on the selection,
+which GLM-5.3 shares across about 3.6 layers: building it once per
+selection would save most of its cost.
+
 ### gfx950 128-key-tile sparse MLA decode
 
 `_dsa_sparse_decode_fp8_kernel` (`dsa/attention.py`) is the core the gfx950
@@ -1264,10 +1652,10 @@ rows (two 8-head groups, two KV stages), the union core only matches this
 core, and building the unions, with the prefill build or with a hash build
 inside the core, costs more than either core.
 
-### DeepSeek V4 selected prefill
+### DeepSeek V4.1 dense prefill
 
 The gfx950 and gfx1250 packages provide dense-workspace selected prefill
-(`dsv4_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
+(`dsv41_dense_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
 
 #### Contract
 
@@ -1410,30 +1798,42 @@ Algorithm:
 ### gfx950 DSA decode top-k across workgroups
 
 `_dsa_topk_indices` in `dsa/sparse_mla.py` selects the decode top-k of up to
-32 query rows with two kernels that spread each row over many workgroups;
-larger batches, prefill and decode logits of at most 16384 columns keep one
-workgroup per row. The second launch costs ~1.8 us, so the split pays off only
-on rows past ~9K candidates (~12K from 16 rows); on short rows it is 0.5-2 us
-slower, and rows of at most `topk` candidates take ~4.2 us instead of ~2.4 us.
+32 query rows (72 for a top-2048, as MTP verify batches reach) with
+workgroups that spread each row; larger batches, prefill and decode logits of
+at most 16384 columns keep one workgroup per row. Below 12 rows it runs two
+kernels (`_dsa_multi_cta_histogram_kernel`, `_dsa_multi_cta_select_kernel`,
+below); from 12 rows one (`_dsa_sampled_multi_cta_topk_kernel`, next
+section), which reads the logits once. The row count is a measured
+crossover: at 4-8 rows the two kernels are faster, since the single kernel's
+fixed latency outweighs a read of the logits; at 12 rows the two tie on real
+GLM-5.3 logits and the single kernel wins on logits crowded like the decode
+traces'; from 16 rows the single kernel is faster.
 
 #### Contract
 
 - Inputs and outputs are the one-workgroup top-k's: FP32 logits
   `[rows, pages * page_size]` whose rows start 16-byte aligned (otherwise the
   one-workgroup kernel runs), and each row's global KV slots in any order,
-  padded with -1 past its length. Exact ties at the k-th value take any of the
-  tied keys.
+  padded with -1 past its length. Exact ties at the k-th value take tied keys
+  in the two-kernel version's listing order (below); where it lists past a
+  tile's chunk, in atomic arrival order.
 - Batch rows and row lengths are runtime values. Rows 1-8 use 2048-column
-  workgroups and rows 9-32 4096-column ones, each one compiled variant.
+  workgroups and rows 9-72 4096-column ones, each one compiled variant. From
+  36 to 72 rows a top-2048 over 100K-250K keys runs faster split than one
+  workgroup a row; at 96 rows the split loses at 100K and wins at 250K, and
+  from 128 it is slower.
 - A per-stream workspace holds each row's histogram and counters and is back
   to zero after every call, so graph replays reuse it.
 
-#### Algorithm
+#### Two kernels (1-11 rows)
 
 A row's workgroup `t` of `n` takes every `n`-th run of 64 columns, so keys
 crowded into a few runs spread evenly. The histogram kernel counts the
 12-bit key prefixes of its runs in LDS and adds the nonzero bins, and the sums
-of each 64-bin run, to the row's global histogram with device atomics.
+of each 64-bin run, to the row's global histogram with device atomics. Its
+grid holds about two workgroups per CU over the batch, each taking several
+of the row's tiles when the row has more: every workgroup past that only adds
+another flush of device atomics.
 
 The select kernel's workgroups find the threshold bin from the run sums and
 then the bins of one run, each wave on its own copy with a DPP wave scan.
@@ -1446,6 +1846,64 @@ listed keys with system-scope loads, counts their next 12 bits in LDS, and
 either ranks the few keys sharing the resulting 24-bit prefix in LDS or
 counts their last 8 bits, then emits the rest of the row's top-k and zeroes
 the row's histogram and counters.
+
+#### One sampled kernel (12-72 rows)
+
+`_dsa_sampled_multi_cta_topk_kernel` reads the logits once and takes no
+per-key atomics. Its per-call scratch is a list of 8192 keys and slots a row
+(64 KiB), against ~10 bytes a row per logits column for the two kernels.
+
+1. **Sizing.** Each of `CUs` CTAs (one a CU) reads the batch's row lengths,
+   sets tiles per CTA to the batch's 4096-key tiles over the CTAs (at least
+   2), and gives a row CTAs in proportion to its tiles, so the CTAs of 100K
+   and 280K rows end together. Each XCD takes an equal, contiguous range of
+   the batch's CTAs, so a row's CTAs share an L2 and every XCD works however
+   few CTAs the batch needs.
+2. **Sampled bound.** Each CTA of a row longer than the list (8192 keys)
+   reads the same sample, 8-key runs every 128 keys, and takes the largest
+   key sharing the 24-bit prefix of its rank-256 smallest key with two
+   12-bit LDS histograms. Past 131K keys the stride doubles to 256 and the
+   rank halves to 128, so the first 8192 sampled keys stay in registers;
+   past 262K keys the rest of the sample streams through each histogram in
+   batches of 8192. About 4096 of the row's keys lie at or below the bound:
+   2826-5270 on 8992 real GLM-5.3 decode rows of 186K-910K keys from every
+   indexer layer (natural text and random-word prompts). The rank must stay
+   large because a row's top keys cluster in position (recent tokens,
+   repeated passages): doubling the stride without a cap, so a fixed-size
+   sample takes ever fewer runs, kept fewer than topk keys on 0.4-1.8% of
+   186K-246K-key rows with 4096 keys in 16-key runs, and on 5.6% of
+   524K-910K-key rows with 8192 keys in 8-key runs. Each such row costs
+   whole-row radix passes, which outweighed the kernel's gain end to end. Its
+   first tile loads meanwhile.
+3. **Listing.** A CTA streams its tiles (one prefetched), ranks the keys at
+   or below the bound with one block scan and lists them with their
+   positions in LDS (past 4095, directly to the row's list). No tile waits on
+   a gather: once the tiles are done, one atomic reserves the CTA's places in
+   the row's list and one block-table gather maps its positions to slots.
+   The arrival atomic also sums the listed counts.
+4. **Selection.** The last CTA to arrive loads the row's list (system-scope
+   loads past the caches) and finds the k-th smallest key with 12-bit radix
+   passes whose digits start at the keys' highest differing bit, so the
+   crowded candidates spread over the histogram; once at most 64 keys share
+   the bits found so far they rank themselves in LDS. It emits the keys below
+   the threshold and the tied ones that fit, and re-zeroes the counters.
+
+Recovery, each in its own function:
+
+- **Bound off the row** (fewer than `topk` keys listed, or more than the
+  list holds): the last CTA runs 12/12/8-bit radix passes over the whole row
+  (`_select_multi_cta_row`).
+- **Excess ties** (`_emit_ties_in_listing_order`): the tied keys the two
+  kernels pick, so a row selects alike on both sides of the 12-row
+  threshold. They list a row's keys in the threshold's top-12-bit bucket by
+  tiles of 64-key runs (a tile every n-th run), each tile its first chunk at
+  its slots and the rest in an overflow list (taken here in tile order), and
+  visit them in one compacted list or in groups of 16 tiles' chunks, then the
+  overflow lists, each list in the rank order of its 4-key vectors. One read
+  over those tiles records both orders for the tied keys and picks the
+  first; rows with 4096 or more ties pick by three more radix reads. Real
+  GLM-5.3 decode rows tie across the k-th place at 0.14% (8 of 5600 rows), so
+  the extra read is rare.
 
 ### gfx950 DSA prefill top-k
 
@@ -1624,6 +2082,44 @@ split and no reduction. Tiles follow rows of 96 heads on 256 CUs: three
 32-head programs per row through 85 rows, two 48-head programs through 128,
 three 32-head programs through 170, then 32-head programs of two waves.
 
+### gfx950 DSA prefill top-k compile keys
+
+A long prefill scores and selects in row tiles bounded by the logits
+workspace, so per call the tile's row count, the logits width (the prefix)
+and the row offset of each tile's slice of `row_starts`, `row_ends` and
+`lens_out` all vary. None of them keys a compile once the startup warmup of
+the selection kernels has run (see the prefill top-k above):
+
+- The prefill scorers take the logits stride as a runtime value and do not
+  specialize on the alignment of the row-bound slices.
+- The one-block plan's tiles follow the logits width: four variants (up to
+  90K columns, then compact finals of 4096, 8192 and 16384 columns), each
+  warmed at both residencies. Decode, which is not warmed, launches
+  `_dsa_oneblock_manual_radix_topk_kernel` with two resident workgroups per
+  CU (`waves_per_eu=8`) whatever its row count: grids of at most one
+  workgroup per CU lose little to the register bound.
+
+### gfx950 DSA top-k in ascending position order
+
+`gluon_dsa_decode_topk_standard_gfx950`,
+`gluon_dsa_prefill_topk_standard_gfx950` and the multi-row prefill leaves
+(`gluon_dsa_prefill_topk_fp8_rows_gfx950`,
+`gluon_dsa_prefill_topk_mxfp4_rows_gfx950`) declare `slot_order`
+`{"selection", "sorted"}`. Under `"sorted"` each row's selection is emitted in
+ascending token position order (decode: global slots ordered by position;
+prefill: workspace rows ascending), the same set as `"selection"`.
+
+- The trivial top-k (rows of at most `topk` candidates) already emits
+  positions in order. Otherwise the selection kernels (multi-CTA, one-block,
+  persistent) take `EMIT_POSITIONS` and write positions instead of slots, and
+  `_dsa_sort_topk_kernel` (one 16-wave workgroup per row) rewrites the row in
+  place: it sets one bit per selected position in an LDS bitmap of 2^18
+  positions, counts each word's bits below it with a block scan, and stores
+  each position's slot at its count of selected positions below it; longer
+  rows take one bitmap segment per 2^18 positions. The block-table gather of
+  the slots is issued before the ranking and waited on after it.
+- One launch per call; rows, lengths and table widths are runtime values.
+
 ### DeepSeek V4.1 CSA2 index selection
 
 CSA2 picks, for each query, the KV rows its sparse attention reads. The
@@ -1764,7 +2260,7 @@ sort is needed.
 `gluon_dsv41_selected_attention_gfx950` reads the page-planar SWA
 (E4M3 values, E8M0 per 32) and global (E2M1 values, E4M3 per 16) caches
 directly and runs one online softmax over both segments with a single sink.
-Dense-workspace prefill calls are forwarded to `dsv4_prefill`.
+Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
 
 #### Contract
 
@@ -3304,7 +3800,14 @@ block and a stage-2 tile one W2 column slice of it. On the N16 bank:
 `gluon_mxfp4_a4w4_moe_apply_gfx950` runs the experts of MXFP4 checkpoints that
 quantize activations to MXFP4 at runtime (`internal_activation_dtype="mxfp4"`,
 for example Quark MXFP4), with precomputed top-k and SiLU or SwiGLU (optionally
-clamped). It replaces the portable Triton path on gfx950.
+clamped). It replaces the portable Triton path on gfx950. The deferred-finalize
+EP kernel that also serves EP1 at 512 intermediate values a rank
+(`gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply`) is selected only by
+callers that defer the finalize (Muse Spark), so callers that finalize, such as
+GLM-5.3 at TP4, take this kernel, which runs their MoE block faster. That
+kernel is several times further from the checkpoint semantics below (relative
+RMS error 3.1% vs 0.17% on random TP4-shaped experts), so the switch changes
+TP4 outputs.
 
 #### Contract
 
@@ -3914,7 +4417,8 @@ whole row once.
 ### gfx950 Qwen4 hyper-connection mix
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for the
-HC4 / H2560 / R320 stream at every row count. Decode batches (1 to 192 rows)
+HC4 / H2560 / R320 (Qwen3.8-Flash-Next) and HC4 / H2048 / R256
+(Qwen4-35B-A3B) streams at every row count. Decode batches (1 to 192 rows)
 run as two Gluon launches: a split-K down projection and an up projection
 whose epilogue applies the gate. Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
@@ -3924,10 +4428,10 @@ never reaches memory.
 #### Contract
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
-  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 10240
-  and `R` equal to 256 plus a power of two of at least 32. Returns the mixed
-  `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the input
-  dtype.
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 1024
+  and `R` equal to 256, or 256 plus a power of two of at least 32. Returns
+  the mixed `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the
+  input dtype.
 - Numerics follow the GEMM-plus-epilogue path: both projections accumulate in
   FP32 and are rounded to the input dtype before the scale/SiLU and the
   sigmoid gate, so only the accumulation order differs (at most one ulp).
@@ -3940,8 +4444,9 @@ never reaches memory.
 #### Algorithm
 
 The down projection splits `K = 4 * H` into 1024-deep slices, one per
-workgroup, with 16-wide weight tiles: about 200 workgroups each stream 32 KB
-of weight, which keeps every CU busy and the last split's reduction small.
+workgroup, with 16-wide weight tiles: each workgroup streams 32 KB of weight
+(about 200 workgroups at H2560/R320, about 140 at H2048/R256), which keeps
+every CU busy and the last split's reduction small.
 Operands are loaded with 16-byte coalesced loads, all issued before the
 first MFMA; the conversion to the MFMA operand layout broadcasts a shared
 operand through LDS rather than re-reading it per wave. Each split writes an
@@ -3950,13 +4455,14 @@ sums the partials, applies scale and SiLU, and writes the activation (and
 inject logits).
 
 The up projection gives each workgroup 16 hidden columns of all four
-branches as one MFMA tile, one branch per wave, with the 320-deep reduction
-loaded as a 256 + 64 pair so every load is in flight at once. The epilogue
+branches as one MFMA tile, one branch per wave, with the rank reduction
+loaded as a 256-deep head plus the optional tail (64 at R320, none at R256)
+so every load is in flight at once. The epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 
 The prefill up projection tiles 128 rows by 32 hidden columns of all four
-branches, streaming the 320-deep rank in 32-deep slices through three LDS
+branches, streaming the rank (320 or 256) in 32-deep slices through three LDS
 stages while the normalized branches load into registers in a layout that
 holds every branch of eight columns in one lane, so the branch sum needs no
 cross-lane traffic. Three four-wave programs share a CU, so one program's

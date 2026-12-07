@@ -214,6 +214,7 @@ def _check_prefill_scores(captured_logits, heads, **launch) -> None:
         page_size=_PAGE,
         q_scales=q_scales,
         index_k_format="mxfp4",
+        slot_order="selection",
         **launch,
     )
     logits = torch.cat(captured_logits)
@@ -266,6 +267,7 @@ def test_prefill_warmup_covers_every_tile():
             q_scales=q_scales[:tokens],
             index_k_format="mxfp4",
             warm_variants=warm_variants,
+            slot_order="selection",
         )
 
     # Each tile in turn: the widest, the narrower chunk, the 8-row tile.

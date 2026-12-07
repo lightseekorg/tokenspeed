@@ -11,7 +11,7 @@ scheduler (`tokenspeed-scheduler`) and the Python runtime.
 A coordinated peer reader matches a digest of the serving model namespace,
 immutable weight generation, and the active recipe's state encoding. An explicit
 shared serving name lets replicas mount the same weights at different paths.
-Compute precision, fusion and parallelism are local choices. The transfer planner
+Compute precision, fusion, and parallelism are local choices. The transfer planner
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
@@ -74,7 +74,7 @@ uncertain landing also waits the configured target quarantine before
 TargetRetired. A confirmed clean completion can close earlier. Loss of the
 replica's control collective requires external recovery.
 
-The host uses TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS for this bound, for
+The host uses `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS` for this bound, for
 orphaned holder grants after the 30-second window, and for Disk staging.
 The default is 300000 ms; explicit values must be positive. A deployment must
 bound the time from its final submission check through any last physical
@@ -274,7 +274,11 @@ the same location can encode different IDs on Device and Host. Placement,
 eviction's shadow fit and snapshot sizing all use the destination pool's
 packing. Cyclic owner counts stay the same across tiers, so transfers still
 keep the Device block's owner bucket. Every empty parent returns to the shared
-pool; no capacity is reserved for State or history.
+pool; no capacity is reserved for State or history. Peer Host landing admission
+charges each block's aligned local bytes to its owning ranks. Replicated
+blocks count on every rank. The entire boundary must fit on each rank before
+eviction or transfer. Warm dependencies count during allocation, and new
+destinations stay charged until their transfer and Ready holds release them.
 Mirrored ranks must agree on Host packing as well as parent counts. Startup
 compares both before allocating pinned memory and refuses incompatible local
 payload geometry rather than giving the same block ID different meanings.
@@ -597,31 +601,30 @@ not a position-indexed row:
 
 ```
 slot 0  input checkpoint   a claimed prefix hit (shared, immutable) |
-                           the block the request's previous forward wrote |
-                           a fresh zeroed block: no history, the zero state |
-                           null: read slot 1 instead
+                           a published checkpoint rotated out of slot 1 |
+                           null: start from zero (no history) or read slot 1
 slot 1  live               the block this request's forwards write
 ```
 
-A forward reads slot 0 when it holds a block and slot 1 otherwise, and always
-writes slot 1; the rule is the same for prefill, decode, and verify, so the
-runtime needs no "first chunk" or "first decode" signal
+A forward reads slot 0 when it holds a block and slot 1 otherwise (or the zero
+state when the request has no history), and always writes slot 1; the rule is
+the same for prefill, decode, and verify, so the runtime needs no "first chunk"
+or "first decode" signal
 (`layers/attention/backends/state/checkpoint.py`, `compute_state_block_indices`;
 the decode prep tape and `verify_state_blocks` spell the same `where`). A
-prefill chunk therefore reads one block and writes another ("write-to-new"),
-and a request holds its two blocks from its first admission on: a prompt with
-no checkpoint to resume from gets a fresh block in slot 0, zeroed by the plan
-like any fresh page, so the zero state is a block like any other and no
-rotation ever needs a block the admission did not already grant. At the next
-admission the scheduler **rotates**: slot 0 leaves the table (the prefix
-index keeps it alive if it was published), slot 1 moves to slot 0, and a
-fresh block becomes slot 1. When the prompt end is published (the prefix
-cache is on), the first decode step still sees the prompt-end state in slot 0
-and writes a fresh slot 1; from the second step on -- from the first, with
-nothing to publish -- slot 0 is null and decode evolves slot 1 in place. A
-null slot 0 also means "read slot 1" for the rows the runtime fabricates
-(capture dummies) and for the decode role's landing row. Speculative verify
-commits the accepted state into slot 1 unconditionally
+cold-start prompt leaves slot 0 null and acquires only slot 1; non-publishing
+intermediate prefill chunks release slot 0 and evolve slot 1 in place
+(`kRelease`). When a chunk end (junction or checkpoint boundary) or a fused
+prompt end publishes its state (prefix caching on), the scheduler **rotates**
+(`kRotate`): slot 0 leaves the table (the prefix index keeps it alive if it was
+published), slot 1 moves to slot 0, and a fresh block becomes slot 1; if the
+pool has no spare State block, the rotation degrades to `kRelease` and skips
+State publication at that boundary so a pool sized at one State block per live
+request never wedges. From the second decode step on -- from the first, with
+nothing to publish or after a tight-pool fallback -- slot 0 is null and decode
+evolves slot 1 in place. A null slot 0 also means "read slot 1" for the rows
+the runtime fabricates (capture dummies) and for the decode role's landing row.
+Speculative verify commits the accepted state into slot 1 unconditionally
 (`commit_state_pages`).
 
 A slot's state block is a whole snapshot, so the token count that keys it
@@ -777,8 +780,8 @@ the existing `attention_state` region and follow its `weights` release/resume
 lifecycle. Each upload has fresh host staging storage so overlapping forwards
 cannot overwrite metadata whose transfer is still in flight.
 
-For PD landing into a partial history block, follow the
-[block-table export contract](#block-tables-and-exported-page-ids) above.
+For PD landing into a partial history block, follow the preceding
+[block-table export contract](#block-tables-and-exported-page-ids) in this document.
 
 PD moves exactly one block per state group: `latest_snapshot` is slot 1 of
 the prefill's final state, landing in the decode's slot 1 (its slot 0 stays
@@ -1166,7 +1169,7 @@ the writer's cyclic owner. Its bytes must be replicated within that owner
 subgroup; startup rejects head-partitioned fields in a page-sharded group.
 Replicated state groups keep the full rank in their keys.
 
-## block vs. page
+## `block` vs. `page`
 
 **`block` is the general concept; `page` is its specialization under
 KV-cache-based attention.** A block is one addressable cache unit of a
@@ -1188,7 +1191,7 @@ Naming rule: reach for a `block` word by default; a `page` word asserts that
 the consumer is paged KV-cache attention, and is wrong anywhere that
 assertion doesn't hold.
 
-## page_table vs. block_table
+## `page_table` vs. `block_table`
 
 The two names are distinct concepts, not synonyms:
 
@@ -1377,6 +1380,7 @@ already exported to its transfers. Ordinary fused/D publication deduplicates;
 an owner that will write past a published tail follows the reserved copy-in
 contract below.
 
+<a id="the-coordinator-layer-csrccachecoordinator"></a>
 ## The coordinator layer (`csrc/cache/coordinator/`)
 
 The coordinator is the scheduler's *sole* entry point into the cache
@@ -1850,7 +1854,11 @@ Its responsibilities:
   dropping it loses nothing a prefetch cannot read back. A checkpoint ranks
   clean by its State; one whose victim would also take a dirty page (above it
   or under it) ranks with the dirty Host-only cache instead. Evictions in the
-  clean class count as `HostEvictionStats::clean`.
+  clean class count as `HostEvictionStats::clean`. With
+  `--kvstore-evict-tail-checkpoints-first`, the local write-back LRU segment
+  planner ranks dirty Host-only partial-page checkpoints before other dirty
+  Host-only entries. Both classes keep their existing retention and access
+  order. A tail can resume only a prompt that shares its partial page.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
   The boundary tree counts each node's closed-group duplicates as entries
@@ -1934,15 +1942,19 @@ Its responsibilities:
   holds the history it needs. Disk feeds only Host -- no admission probe
   reads it. Two transfers run through `DiskTransferManager`:
   * *Cleaning* copies dirty Host entries (those the Disk lacks) to Disk ahead
-    of need. A write-back's ACK queues the keys it published on Host; each
-    plan writes the oldest still-dirty ones, each with the dirty Host pages
-    above it nearest the root first, into Disk blocks `DiskCache` places
-    (free capacity, then the Disk's LRU through the shared
-    `TierEvictionPlanner`). The write holds its Host sources and Disk
-    destinations until every owner finished it, then publishes the Disk
-    entries with the Host entries' metadata; a Host placement can then drop
-    the Host copy without loss. The write-back segment plan
-    (`AcquireHostSegments`) ranks a victim as clean only when Disk holds
+    of need whenever Host's empty plus legally reclaimable Disk-clean whole
+    parents fall below the reserve target (derived from `max_write_host_blocks`
+    converted to whole LCM parents). Both GDS and LRU discover dirty candidates
+    from current residency in their active Host eviction order rather than
+    queuing write-back ACKs; each plan writes each candidate's dirty history
+    before State into Disk blocks `DiskCache` places (free capacity, then the
+    Disk's LRU through the shared `TierEvictionPlanner`, stopping at the first
+    infeasible row so discarded rows never trigger Disk evictions). The write
+    holds its Host sources, required Disk prerequisites, and Disk destinations
+    until every owner finishes it, then revalidates its dependencies and
+    publishes the Disk entries with the Host entries' metadata; a Host
+    placement can then drop the Host copy without loss. The write-back segment
+    plan (`AcquireHostSegments`) ranks a victim as clean only when Disk holds
     every entry its expansion takes, and counts these evictions separately.
     Block-by-block Host placement also reclaims safe Disk-backed copies
     before ordinary dirty candidates. Cleaning never removes a Host entry.
@@ -2760,7 +2772,11 @@ K and V pages ride in two of the target's MLA planes, and the group packs as
 many pages as fit one such plane at a 16-byte-aligned stride, so a parent is
 the draft-less target's. KVP leaves that group unsharded, since PD cannot
 transfer K/V head rows out of a page-sharded group, and the draft's MHA config
-is built without KVP.
+is built without KVP. An MLA block draft whose every layer slides, such as
+Kimi-K3.1's DFlash2 drafts, owns the same group, with each layer's latent
+pages riding in one of the target's MLA planes. KVP leaves it unsharded too,
+since MLA DCP decode reads no sliding window, and the draft's MLA config is
+built without KVP.
 
 Capacity has three shapes, all on the base class. The default is the flat
 product (`parents × tightest packing × P`). A probe arena is the third and
@@ -2778,7 +2794,7 @@ to the scheduler's own `CapacityModel` (`recipes/scheduler_bridge.py` →
 group's demand at the configured concurrency and whose `LcmBlocksNeededFor`
 folds it by packing. The per-request working set — decode reservation,
 overlap-protected step, the blocks a tail handover holds for one admission, a
-State group's two slots, a sliding group's lookback and resident window — is
+State group's live slot, a sliding group's lookback and resident window — is
 therefore defined once, in
 C++, and the `Scheduler` bounds single requests against the pool with the
 same model (`docs/design/scheduler.md` §1.4). No recipe restates any of it.
@@ -3308,7 +3324,7 @@ packing fold lives on the Python side of the contract
 per-forward mapping only subdivides `block_granularity → kernel_page_size`
 and never touches packing. No refactor is needed here.
 
-### Principle 4 — page_table vs. block_table: fixed in Python's own naming
+### Principle 4 — `page_table` vs. `block_table`: fixed in Python's own naming
 
 * C++ keeps its single generic `BlockTable` container — per this doc's
   vocabulary that is the correct name for the scheduler-side container; the
@@ -3528,10 +3544,14 @@ including those used by Index-K. The model passes its canonical Top-K and
 positions to `prepare_sparse_kv_access`, which returns projection destinations:
 hot rows for decode, or ordinary history rows
 for a field on device. The router substitutes the prepared hot read indices
-and write locations at leaf dispatch. An offloaded compute access requires a
-prepare for the same step and forward family. Index-K and shared-selection
-consumers keep canonical history IDs; models use the returned destinations
-without accessing the engine's tags or constructing physical field IDs.
+and write locations at leaf dispatch; custom sparse attention paths that invoke
+their own kernel directly can query `offloads_sparse_kv(layer)` and
+`sparse_kv_read_indices(layer, selection)` to obtain the same prepared hot-row
+mapping without reaching into private adapter state. An offloaded compute access
+requires a prepare for the same step and forward family. Index-K and
+shared-selection consumers keep canonical history IDs; models use the returned
+destinations without accessing the engine's tags or constructing physical field
+IDs.
 
 **Lookup and replacement.** Each field has a request-private LRU permutation
 over ordinary hot slots. A resolve processes the multi-query selection union
@@ -3591,7 +3611,8 @@ and mixed-arena sleep/wake are unsupported. Eager and CUDA-graph decode
 use the same batch, access, and accepted-writeback hooks; execution details are
 in `unified_path.md`, "Sparse KV offloading".
 
-## Diagnosing prefix cache misses
+<a id="diagnosing-prefix-cache-misses"></a>
+## Prefix cache miss diagnostics
 
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
@@ -3949,29 +3970,38 @@ and reserves a complete Host boundary transactionally. A failed boundary evicts
 nothing. Existing warm Host dependencies are protected during allocation;
 admission probes again after I/O. Arrival alone is not checkpoint reuse.
 
-GDS cleaning derives useful dirty closures from the current Host policy order,
-then writes their history before State. It maintains a free-plus-clean reserve
-bounded by Host parents and the configured write credits. Candidate selection
-is plan-local; each cleaning pass rediscovers copies made dirty by Disk loss.
-Both policies respect the write-operation limit and reserve foreground read
-capacity. Cleaning length and reuse gates apply to the candidate tip, never
-to its required ancestors. GDS rediscovers a gated candidate on a later pass;
-the queue-based policy keeps cold entries in its bounded reuse queue.
-A published Disk tip remains eligible when its lost ancestor copies need
-cleaning again: new Disk entries do not inherit Host's tier-local reuse bit.
-GDS does not queue write-back ACK notifications: its candidates come from
-residency, so unused notifications consume neither queue space nor the dropped
-cleaning counter. Legacy cleaning retains its bounded FIFO and drop accounting.
-Rank compressed paths before expanding candidate keys, and stop visiting
-candidates when the write credits are filled. A selected closure can still be
-long; this does not bound all cleaning CPU work by the number of writes.
-Published Disk prerequisites remain held during placement and I/O. Pending
-writes do not count as prerequisites, and failed placement keeps only the
-dependency-ordered prefix. Maintenance source handles let peer no-write-back
-demotion reach queued and issued cleaning; issued buffers retire at ACK and
-demoted results are not published. A newer real use cancels an older demotion.
-Failed reads invalidate only their exact source incarnation, even if another
-I/O owner still holds its bytes.
+Both GDS and LRU cleaning derive useful dirty closures from the current Host
+residency in their active Host eviction order, then write their history before
+State. Both maintain a free-plus-clean reserve of whole LCM parents bounded by
+Host capacity and the configured write credits (`max_write_host_blocks`
+converted to whole parents via ceiling division by the densest Host packing).
+Candidate selection is plan-local; each cleaning pass rediscovers copies made
+dirty by Disk loss. Both policies respect the write-operation limit and reserve
+foreground read capacity. Cleaning length and reuse gates apply to the
+candidate tip, never to its required ancestors, and gated candidates are
+rediscovered from residency on a later pass once they qualify. A published Disk
+tip remains eligible when its lost ancestor copies need cleaning again: new
+Disk entries do not inherit Host's tier-local reuse bit. Neither policy queues
+write-back ACK notifications (`QueueCleaning` is a compatibility no-op and
+`max_queued_cleanings` / the queued-cleanings gauge remain for config/metric
+compatibility and report zero), so unused notifications consume neither queue
+space nor the dropped cleaning counter. Rank compressed paths / checkpoints
+before expanding candidate keys, and place candidate branches incrementally
+until write credits are filled so later branches never pin Disk parents away
+from higher-priority branches. Published Disk prerequisites remain held during placement and I/O; under LRU,
+history Device prerequisites strictly remain on Device and tail lifetimes stay
+valid across both issue and ACK, while State prerequisites may independently
+fall back to Disk. Cleaning skips Disk eviction of counted Disk-clean Host
+parents (and stops when Disk is saturated by clean reserve), preventing
+clean-reserve thrashing. Pending writes do not count as prerequisites, and
+failed placement stops at the first infeasible row so only the
+dependency-ordered prefix commits Disk evictions. Repeated Disk write errors
+enter an exponential tick cooldown that probes periodically and resets on any
+successful Disk write. Maintenance
+source handles let peer no-write-back demotion reach queued and issued
+cleaning; issued buffers retire at ACK and demoted results are not published.
+A newer real use cancels an older demotion. Failed reads invalidate only their
+exact source incarnation, even if another I/O owner still holds its bytes.
 
 `host_cache_stats().gds_evictions` and serving metrics distinguish logical
 loss, fresh rejection, Device releases, Host reservations and optional-copy

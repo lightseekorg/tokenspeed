@@ -54,6 +54,16 @@ and the receiver polls until no marker remains, restores the markers, and
 advances a three-stage counter. Fusions sharing the one-shot mailbox keep its
 per-512-element stage counters; the TP8 two-shot owns its mailboxes and
 counters.
+On gfx1250, generic BF16 all-reduces at TP2, TP4 and TP8 own such a mailbox,
+sized from the prepared capacities up to 2688 KiB, the measured crossover with
+RCCL. Staged and producer-direct payloads of whole 512-element tiles within it
+reduce through Lamport, and larger producer-direct payloads keep the pull. The
+choice depends only on the payload size, so every rank picks the same protocol.
+The wave32 Lamport poll uses one wave per workgroup. The pull
+reads peer memory, which is slow across trays, so for a group spanning trays
+`AutoBackend` hands out producer-direct outputs only while the mailbox serves
+the payload. Other payloads stay ordinary tensors and take the ordinary
+all-reduce route, which is RCCL past the staged limit.
 The TP8 two-shot's phases are device functions taking the stage, so a fused
 kernel that produces the partials itself reuses its mailbox layout and
 reduction. Muse's sliding attention tail does this: in one launch, attention
@@ -125,6 +135,46 @@ separate launch. Routes without the row-owned kernel (the sentinel mailbox,
 the staged pull, the symmetric-memory Triton fallback) run that quantizer
 after their launches instead.
 
+`quantized_residual_rmsnorm.py` is the same row-owned exchange for prefill
+rows, where the fabric dominates, with quantized payloads in both halves
+(behind `quantized_allreduce_residual_rmsnorm`, selected by the runtime's
+`--allreduce-quantization` for rows past `--comm-fusion-max-num-tokens`).
+Per 32 (or 128) elements a sender encodes INT8 or FP8 E4M3 codes and an FP32
+scale, about 1.1 bytes per element instead of 2; the owner sums the decoded
+peer partials and its own BF16 partial in FP32 rank order and encodes the sum
+again, and every rank decodes the same codes, rounds them to BF16 and adds its
+residual, so residual streams stay identical across ranks. Codes have no free
+value for a Lamport marker, so each row carries a flag its sender sets to the
+launch's epoch once the row's stores complete. Programs take rows from one
+work counter per phase (send, reduce, normalize) instead of a fixed share:
+the fabric serves CUs unevenly (with fixed shares the last program finished
+the first phase well after the first), and a row moves on as soon as its
+flags are set. Once some program has more than one slot to send, only the
+first programs to start send (half of them; three quarters for the MoE
+combine below) and the rest normalize: fewer concurrent senders use the
+links better, and the local normalization runs under the transfers instead
+of after them. The flags of one launch order every mailbox reuse in the next,
+so launches need no barrier and may change row counts. Everything the state
+holds, mailboxes, flags, epochs and counters, lives on the heap; callers
+reserve its bytes before the heap exists.
+
+At 128 rows the row-owned BF16 kernel is still faster than the quantized one.
+Relative Frobenius error of the reduced rows against the FP32 sum, for TP4
+partials of GLM-5.3's o_proj (real weights) and for heavy-tailed MoE-like
+partials: BF16 rounding alone 3.0e-3 / 2.8e-3; int8 g32 7.5e-3 / 1.3e-2; int8
+g128 8.9e-3 / 2.5e-2; fp8 g32 3.2e-2 / 8.6e-3; fp8 g128 3.4e-2 / 1.1e-2.
+Against a residual stream three times the update's RMS the new residual's
+error is 1.4e-3 / 1.8e-3 for int8 g32 (BF16: 6.7e-4 / 4.4e-4).
+
+A MoE layer's output can enter the quantized kernel unfinalized
+(`run_moe_combine`, behind `quantized_moe_combine_allreduce_residual_rmsnorm`
+and the runtime's deferred MoE combine): where phases 1 and 2 read a row of
+the partial, they compute it from the row's top-k route rows, weights and
+shared-expert row with `moe_finalize_add_shared`'s arithmetic, so the outputs
+are bitwise those of the separate finalize followed by `run`. The kernel then
+reads `top_k + 1` BF16 rows per partial row from local memory; that traffic
+mostly hides under the fabric, so the folded launch measured faster than the
+finalize and the reduction as two launches.
 
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
@@ -180,6 +230,9 @@ distributed initialization, decides whether one heap can map every rank: a
 world on one host can, and across hosts only gfx1250 with every GPU in one
 fabric domain. Hosts are told apart by boot id, and the hostnames Iris uses
 must group ranks the same way. Context creation refuses a world it cannot map.
+Across hosts in a mapped world, Iris serves all-reduces and their
+producer-direct outputs. Column all-gathers stay off Iris there: they are
+unvalidated across the gfx1250 fabric.
 
 The heap is built on the caller's current GPU, not on Iris's rank % visible
 GPUs, so ranks may start past GPU 0.

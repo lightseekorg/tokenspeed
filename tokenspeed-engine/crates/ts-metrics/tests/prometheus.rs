@@ -778,7 +778,7 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     );
     engine.peer.increment("landed_tokens", 8);
     engine.peer.holder_event("read_released");
-    engine.peer.decision("adaptive_recompute");
+    engine.peer.decision("lookup_miss");
     let completed = engine.peer.queue_read("a".into(), 0, 64);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
@@ -810,7 +810,7 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
         ),
         (
             "tokenspeed:peer_decisions_total{",
-            r#"reason="adaptive_recompute""#,
+            r#"reason="lookup_miss""#,
         ),
     ] {
         assert!(text.lines().any(|line| line.starts_with(metric)
@@ -1105,6 +1105,119 @@ fn classified_samples_keep_video_separate_from_images_and_text() {
         assert!(text.contains(&format!(
             "tokenspeed:classified_tpot_seconds_bucket{{app_key=\"\",dp_rank=\"0\",le=\"{bound}\",model_name=\"m\",request_type=\"text\"}} {count}.0"
         )), "{text}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn completed_forward_counts_separate_mixed_rows_and_ignore_idle_padding() {
+    let directory = scratch_dir("completed-forwards");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    metrics.record_target_forward_dispatch();
+    metrics.record_target_forward_dispatch();
+    metrics.record_forward_completed(2, 0, 4096);
+    metrics.record_forward_completed(1, 3, 128);
+    metrics.record_forward_completed(0, 5, 0);
+    metrics.record_forward_completed(0, 0, 0);
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    let value = |name: &str, phase: Option<&str>| -> f64 {
+        text.lines()
+            .find(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && phase.is_none_or(|phase| line.contains(&format!("phase=\"{phase}\"")))
+            })
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_batches_total",
+            Some("prefill")
+        ),
+        2.0
+    );
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_requests_total",
+            Some("prefill")
+        ),
+        3.0
+    );
+    assert_eq!(
+        value("tokenspeed:completed_forward_batches_total", Some("decode")),
+        2.0
+    );
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_requests_total",
+            Some("decode")
+        ),
+        8.0
+    );
+    assert_eq!(
+        value("tokenspeed:computed_prefill_tokens_total", None),
+        4224.0
+    );
+    assert_eq!(
+        value("tokenspeed:target_forward_dispatches_total", None),
+        2.0
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn host_cache_occupancy_replaces_gauges_and_reports_empty_pool() {
+    let directory = scratch_dir("host-cache-occupancy");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".into(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for expected in [[100, 20, 6500, 1000], [100, 100, 0, 0], [0, 0, 0, 0]] {
+        metrics.record_host_cache_blocks(expected[0], expected[1], expected[2], expected[3]);
+        let text = render(&directory).expect("Prometheus rendering is required for this test");
+        for (state, count) in ["total", "free", "cached", "pinned"]
+            .into_iter()
+            .zip(expected)
+        {
+            let metric = if matches!(state, "total" | "free") {
+                "tokenspeed:host_cache_blocks{"
+            } else {
+                "tokenspeed:host_cache_entries{"
+            };
+            let line = text
+                .lines()
+                .find(|line| {
+                    line.starts_with(metric) && line.contains(&format!("state=\"{state}\""))
+                })
+                .unwrap();
+            let value: f64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert_eq!(value, f64::from(count));
+        }
     }
     std::fs::remove_dir_all(directory).unwrap();
 }

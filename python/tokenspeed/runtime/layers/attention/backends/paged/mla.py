@@ -24,7 +24,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.attention.mla import (
     mla_decode_query_rows,
     mla_decode_with_kvcache,
@@ -34,6 +33,7 @@ from tokenspeed_kernel.ops.attention.mla import (
     supports_mla_decode_query_blocks,
     supports_mla_decode_query_rows,
 )
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     kvp_decode_visible_lengths,
 )

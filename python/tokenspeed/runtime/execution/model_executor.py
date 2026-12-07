@@ -827,16 +827,18 @@ class ModelExecutor:
                 )
 
                 DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
-            self.drafter = DrafterImpl(
-                spec_num_tokens=config.spec_num_tokens,
-                spec_num_steps=config.spec_num_steps,
-                draft_model_runner=draft_model_runner,
-                runtime_states=self.runtime_states,
-                input_buffers=self.input_buffers,
-                attn_backend=draft_attn_backend,
-                token_to_kv_pool=draft_token_to_kv_pool,
-                vocab_size=config.vocab_size,
-            )
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self.drafter = DrafterImpl(
+                    spec_num_tokens=config.spec_num_tokens,
+                    spec_num_steps=config.spec_num_steps,
+                    draft_model_runner=draft_model_runner,
+                    runtime_states=self.runtime_states,
+                    input_buffers=self.input_buffers,
+                    attn_backend=draft_attn_backend,
+                    token_to_kv_pool=draft_token_to_kv_pool,
+                    vocab_size=config.vocab_size,
+                )
+                self.drafter.bind_memory_saver_adapter(self.memory_saver_adapter)
             self.drafter.wire_target(self.model_runner.model)
             MultimodalRuntime.wire_drafter(
                 self.input_buffers, self.model_runner.model_config
@@ -3269,14 +3271,6 @@ class ModelExecutor:
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
                 next_input_ids = None
                 spec_candidate_tokens = None
-                if (
-                    capture_next_input_ids
-                    and self.drafter is not None
-                    and num_extends > 0
-                ):
-                    next_input_ids = self.runtime_states.future_input_map.index_select(
-                        0, self.input_buffers.req_pool_indices_buf[:num_extends]
-                    ).to("cpu", non_blocking=True)
 
                 # The candidate-vs-target compare reads the window as a chain.
                 if (
@@ -3340,6 +3334,16 @@ class ModelExecutor:
             # Enqueued behind the output copies; the next forward or task completes the rest.
             if self.drafter is not None and total_tokens > 0:
                 self.drafter.finish_round(ctx, self.forward_step.last_graph_bs)
+            if capture_next_input_ids and num_extends > 0 and self.drafter is not None:
+                # Prefill bootstrap completion covers the drafter's KV and
+                # candidates (e.g. EAGLE-Harness writes future_input_map in
+                # complete_round).
+                if total_tokens > 0:
+                    self.drafter.complete_round()
+                next_input_ids = self.runtime_states.future_input_map.index_select(
+                    0, self.input_buffers.req_pool_indices_buf[:num_extends]
+                ).to("cpu", non_blocking=True)
+                copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
 

@@ -190,6 +190,35 @@ impl ActivePages {
     }
 }
 
+const HOST_CACHE_REFRESH: Duration = Duration::from_secs(1);
+
+/// A coherent Host snapshot; never walk pinned entries on every round, even idle.
+#[derive(Default)]
+struct HostCacheSample {
+    taken_at: Option<Instant>,
+}
+
+impl HostCacheSample {
+    fn read(
+        &mut self,
+        now: Instant,
+        shared_l2: bool,
+        take: impl FnOnce() -> [i32; 4],
+    ) -> Option<[i32; 4]> {
+        // Shared clients count proxy reservations, not the physical pool's bytes.
+        if shared_l2
+            || self
+                .taken_at
+                .is_some_and(|at| now.duration_since(at) < HOST_CACHE_REFRESH)
+        {
+            return None;
+        }
+        let snapshot = take();
+        self.taken_at = Some(now);
+        Some(snapshot)
+    }
+}
+
 /// Rooms reserved by admitted PD requests that have not yet reached
 /// [`TransferPeer::register`] (same-round admissions, `grammar_queue`, EPD
 /// `staged`, `withheld`). Dropping a [`RoomLease`] releases its room
@@ -670,6 +699,10 @@ pub struct Subsystems {
     /// on the executors' reports every round, and flushes delete the tier's
     /// namespace. `None` without the tier.
     pub l3: Option<ts_l3::Executor>,
+    /// With peer prefix sharing, this rank's part of it: started over the
+    /// loop's scheduler, which its endpoint serves between rounds. `None`
+    /// without. Declared before `disk` to match [`EventLoop`] drop order.
+    pub peer: Option<Peer>,
     /// With the Disk tier (`docs/rfcs/0006-disk-tier.md`), this rank's
     /// executor and file: the replica agrees on what the executors finished
     /// every round. `None` without the tier, which excludes L3.
@@ -679,10 +712,6 @@ pub struct Subsystems {
     /// With a shared L2 pool as the Host tier, this rank's client of the
     /// pool's owner. `None` without one.
     pub shared_l2: Option<Box<dyn PoolClient + Send>>,
-    /// With peer prefix sharing, this rank's part of it: started over the
-    /// loop's scheduler, which its endpoint serves between rounds. `None`
-    /// without.
-    pub peer: Option<Peer>,
 }
 
 /// Fences issued through the forward queue, and the prefix every replica
@@ -716,12 +745,14 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The L3 tier: this rank's executor and the replica's agreement.
     l3: Option<Tier>,
     l3_metrics: Option<L3Metrics>,
+    /// Peer sharing drops before `disk` so its push workers release their
+    /// executor and staging-ring references before `DiskTier` closes.
+    peer: Option<Peer>,
     /// The Disk tier: this rank's executor and the replica's agreement.
     disk: Option<DiskTier>,
     disk_metrics: Option<DiskMetrics>,
     /// The shared L2 pool: this rank's client and the writes in flight there.
     shared_l2: Option<Pool>,
-    peer: Option<Peer>,
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
     /// Admissions waiting for their grammars to compile, in arrival order.
@@ -780,6 +811,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     reported_load: Option<Load>,
     /// The scheduler's active page count, reused across rounds.
     active_pages: ActivePages,
+    host_cache_sample: HostCacheSample,
     /// Rounds since the last round in which any rank scheduled prefill work:
     /// the prefill-delay gate's counter. Reset by an all-idle round too, so
     /// a prompt arriving at an idle engine sees an ALL attempt point.
@@ -900,6 +932,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             last_load_report: None,
             reported_load: None,
             active_pages: ActivePages::default(),
+            host_cache_sample: HostCacheSample::default(),
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
@@ -1383,7 +1416,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// The round's plan, dispatched, and the forwards older than the
     /// in-flight depth committed. Returns whether the data plane, the L3
-    /// executor or a shared L2 pool's client got work.
+    /// executor, a shared L2 pool's client, or the transfer peer got work.
     fn plan_and_dispatch(
         &mut self,
         stop: &mut bool,
@@ -1410,11 +1443,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        if debug {
-            if let Some(batch) = plan.remote_decode() {
-                tracing::debug!(rids = ?batch.request_ids, "remote decode planned");
-            }
-        }
         // The storage operations start on the L3 executor at once, apart
         // from the device work.
         let storage_work = match (&self.l3, &self.disk) {
@@ -1428,6 +1456,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             Some(shared_l2) => shared_l2.dispatch(&plan, self.in_flight.len())?,
             None => false,
         };
+        // Completed prefill sources already passed their completion fence;
+        // publish them directly from the control thread off the forward FIFO.
+        let remote_decode_work = self.dispatch_remote_decode(&plan)?;
         // Counted here because `execute` below always runs this plan.
         let cache_ops = plan.cache_ops();
         self.cache_ops.dispatched(&cache_ops);
@@ -1573,7 +1604,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             0
         };
         self.commit_down_to(depth, events, outputs, released)?;
-        Ok(device_work || storage_work || shared_l2_work)
+        Ok(device_work || storage_work || shared_l2_work || remote_decode_work)
+    }
+
+    fn dispatch_remote_decode(&mut self, plan: &ExecutionPlan) -> Result<bool, LoopError> {
+        let Some(remote_decode) = plan.remote_decode_transfer() else {
+            return Ok(false);
+        };
+        tracing::debug!(rids = ?remote_decode.request_ids, "remote decode planned");
+        let transfer = self.transfer.as_mut().ok_or_else(|| {
+            LoopError::Transfer(PdError::Peer(
+                "remote decode planned without a transfer peer".into(),
+            ))
+        })?;
+        transfer.send_remote_decode(crate::batch_rows(remote_decode))?;
+        Ok(true)
     }
 
     /// Export a round's snapshot on both serving and paused paths. The
@@ -1627,6 +1672,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 total_pages,
                 self.config.kv_token_capacity,
             );
+            if let Some([total, free, cached, pinned]) =
+                self.host_cache_sample
+                    .read(Instant::now(), self.shared_l2.is_some(), || {
+                        [
+                            sizes.host_total_blocks,
+                            sizes.host_free_blocks,
+                            sizes.host_cached_entries,
+                            self.scheduler.host_pinned_entries(),
+                        ]
+                    })
+            {
+                metrics.record_host_cache_blocks(total, free, cached, pinned);
+            }
             match self.outputs.role() {
                 crate::output::Role::Prefill => metrics.record_prefill_queues(
                     sizes.bootstrapping as i64,
@@ -1770,6 +1828,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// every rank, frozen or not: the attention-DP ranks forward in step,
     /// so their counts, and the steps that follow, stay rank-identical.
     fn note_forward(&mut self, forwarded: bool) -> Result<(), LoopError> {
+        if forwarded {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_target_forward_dispatch();
+            }
+        }
         if let Some(controller) = self.eplb.as_mut() {
             let before = controller.recording();
             let due = controller.note_round(forwarded);
@@ -2574,15 +2637,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && self.in_flight.is_empty()
                 && self.copies_confirmed_at.is_none()
             {
-                let reduced = {
-                    let mesh = &mut self.ranks.mesh;
-                    ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                        mesh.all_reduce(world, row, Reduce::Max)
-                    })?
-                };
                 // The registered worker applies pin/release under the same scheduler lock.
                 // Cache transitions additionally require the replica to have no live leases.
-                reduced
+                let mesh = &mut self.ranks.mesh;
+                ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                    mesh.all_reduce(world, row, Reduce::Max)
+                })?
             } else {
                 self.ranks.mesh.all_reduce(world, row, Reduce::Max)?
             };
@@ -4301,6 +4361,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
+            if let Some(metrics) = &self.metrics {
+                let prefill_requests = batch.num_extends;
+                let prefill_tokens = batch.input_lengths[..prefill_requests]
+                    .iter()
+                    .map(|&length| i64::from(length))
+                    .sum();
+                metrics.record_forward_completed(
+                    prefill_requests,
+                    batch.request_ids.len() - prefill_requests,
+                    prefill_tokens,
+                );
+            }
             self.forwards_completed += 1;
             if self
                 .copies_confirmed_at
@@ -4761,6 +4833,39 @@ mod tests {
         };
         assert_eq!(prefix_hit_delta(&mut previous, hits), hits);
         assert_eq!(prefix_hit_delta(&mut previous, hits), Default::default());
+    }
+
+    #[test]
+    fn host_cache_sampling_bounds_walks_and_excludes_shared_proxy_counts() {
+        let mut sample = HostCacheSample::default();
+        let start = Instant::now();
+        let mut walks = 0;
+        let mut take = || {
+            walks += 1;
+            [100, 25, 150, 30]
+        };
+        assert_eq!(
+            sample.read(start, false, &mut take),
+            Some([100, 25, 150, 30])
+        );
+        for millis in 0..1000 {
+            assert_eq!(
+                sample.read(start + Duration::from_millis(millis), false, &mut take),
+                None
+            );
+        }
+        assert_eq!(
+            sample.read(start + HOST_CACHE_REFRESH, false, &mut take),
+            Some([100, 25, 150, 30])
+        );
+        // Suppression applies even when a physical sample would be due.
+        assert_eq!(
+            sample.read(start + 2 * HOST_CACHE_REFRESH, true, &mut take),
+            None
+        );
+        let mut shared = HostCacheSample::default();
+        assert_eq!(shared.read(start, true, &mut take), None);
+        assert_eq!(walks, 2);
     }
 
     #[test]

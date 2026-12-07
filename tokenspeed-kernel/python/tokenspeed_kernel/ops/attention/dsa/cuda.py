@@ -44,21 +44,31 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     rank_major_scores,
     select_through_threshold,
 )
-from tokenspeed_kernel.ops.attention.dsv4.cuda import (
-    has_persistent_topk,
-    persistent_topk,
-)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
     pdl_enabled,
 )
-from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
+try:
+    from tokenspeed_kernel.thirdparty.cuda.dsv4_attention import (
+        has_persistent_topk,
+        persistent_topk,
+    )
+except ImportError:
+
+    def has_persistent_topk() -> bool:
+        return False
+
+    persistent_topk = error_fn
+
 __all__ = [
+    "has_persistent_topk",
     "has_ragged_decode_topk",
+    "persistent_topk",
     "ragged_decode_topk",
 ]
 

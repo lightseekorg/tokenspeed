@@ -137,7 +137,8 @@ class KVOffloadAdapter:
             return self.router.write_locations(layer, mode)
         if mode.is_extend():
             raise ValueError("KV offloading supports decode only, not local prefill")
-        self._seed(name, positions)
+        if not self.engine.fields[name].prefetched:
+            self._seed(name, positions)
         mapped, writes = self.engine.resolve(
             name, topk, positions, self.router.write_locations(layer, mode)
         )

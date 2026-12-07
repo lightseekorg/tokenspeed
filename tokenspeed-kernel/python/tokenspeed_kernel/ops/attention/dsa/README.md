@@ -251,25 +251,27 @@ leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
 candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
+Decode, prefill, KVP candidate selection and the decode fallback use the
+process PDL setting. With PDL enabled, each CTA waits before reading scores
+or row bounds and signals the next grid, including on empty and short rows.
+Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
+
 GVR samples each row to place a threshold bracket, counts the whole row into
 256 bins in one pass and refines only the bin that crosses rank K, so most rows
-take one or two reads. A launch plan compiles in about a second, and kernel
-warmup compiles every plan the server can later pick:
+take one or two reads. A launch plan compiles in about a second. Which plans
+are ready for serving depends on the leaves reached during startup:
 
 - A decode plan is fixed by the row count, the row stride, K and the envelope
   (`max_seq_len`, the block-table capacity, which stays fixed while the server
-  runs). A warmup decode forward at the largest batch therefore first runs
-  every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no
-  decode (an aggregated server without a drafter) compile each batch size on
-  its first decode before serving, which CUDA graph capture's eager runs make
-  for the capture sizes. Serving never compiles: a batch without a decode plan
-  then (an eager batch above the largest CUDA graph, or a mixed batch) selects
-  each row's causal window through the prefill plans below, which the first
-  decode plan's compile also compiles; that costs a few microseconds per layer
-  over a decode plan. A server that runs no decode before serving (aggregated,
-  `--disable-cuda-graph` and no drafter) compiles the KPool decode's K = 512
-  prefill plans on its first decode; the DSA decode leaves use the plans the
-  prefill leaf's warmup compiled.
+  runs). A warmup decode forward at the largest batch first runs every smaller
+  multiple of `q_len_per_req` rows. CUDA graph capture also runs eager decode
+  for each capture size. A serving batch without a decode plan uses the
+  prefill plans below; an eager decode that compiles a plan also warms them.
+  When startup runs only prefill (aggregated, `--disable-cuda-graph`, no
+  drafter), KPool prefill warms its FP32 fallback for the configured pool count.
+  DSA warms the fallback only if startup reaches GVR: a short prefill that
+  selects all candidates without scoring bypasses it. In that case the first
+  eager serving call that needs an unwarmed prefill plan can compile it.
 - A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
   148 on B200, up to two waves, more), K and a power-of-two bucket of the
   longest row; the bucket stops at 32K. BF16 rows strided past 64K take a
@@ -438,6 +440,12 @@ batch-invariant. With ascending positions, a request's verify rows gather the
 keys they share at about the same time, which the 64-key-tile decode core
 turns into L2 hits.
 
+The top-k leaves establish the order: besides the CuTe DSL decode leaf, the
+gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
+`gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
+and order a row's selection by position in one extra launch (see the
+tokenspeed-kernel-amd ops README).
+
 ## Hopper BF16 paged scoring
 
 `dsa_paged_score` takes consecutive `q_len_per_req` query rows per request and
@@ -501,6 +509,27 @@ same order) and of `quantize_index_query_weights`, so the plane's bytes and
 the query and weights are bit-identical to the two separate launches. Mixed
 rounds and prefill keep the separate write; decode rounds of the K3 decode
 chain, KV-parallel or not, run the fused decode front below instead.
+
+A GLM-DSA indexer layer (`GlmDsaIndexer.forward_unrotated`) leaves its key
+LayerNorm and its key and query RoPE to the write:
+`index_k_layernorm_rope_fp8_scatter` (`kvcache/triton.py`) runs, per row,
+`index_k_layernorm_fp8_scatter`'s LayerNorm (one warp), then `apply_rope`'s
+rotation of the leading `rotary_dim` lanes of the key (rounded to the key
+dtype) and of every query head, then the same quantization and scatter. One
+launch replaces the LayerNorm, the dtype casts, the RoPE launch and the
+quantize and scatter launches, in decode and prefill rounds alike. A token's
+key runs in one program and its query heads in others beside it (blocks of
+four heads), so the query adds no latency to the key's chain.
+
+Where the platform registers both paged top-k scorers for E4M3 queries (AMD),
+GLM-DSA hands them FP8 index queries (`index_query_fp8`), as DeepSeek-V3.2's
+indexer quantizes its query: one FP32 scale `max(amax, 1e-10) / 448` per
+(token, head), codes `RNE(x / scale)`. A decode round quantizes them in the
+same launch, `index_k_layernorm_rope_fp8_scatter_and_quantize_query`, from the
+rotated BF16 values (bit-identical to `quantize_fp8`'s token-group-128
+division path); prefill and mixed rounds quantize the rotated query with
+`quantize_fp8`. On NVIDIA the BF16 query goes to the top-k leaf, which
+quantizes it itself.
 
 ## KVP decode candidates (`cute_dsl_dsa_decode_index_candidates`)
 
@@ -836,7 +865,7 @@ The head-sharded KVP prefill gathers every rank's query heads, attends the
 rank's pages with all of them, and sends each head's output and LSE to the
 rank owning the head. Through `dsa_prefill` that takes a relayout of the
 gathered heads to `[tokens, ranks * heads]` and a repack of the partials by
-`dispatch_dcp_attention_partials` (`dsv4/_triton/dcp.py`).
+`dispatch_dcp_attention_partials` (`mla/_triton/dcp.py`).
 `dsa_prefill_dcp_records` skips both. It reads the query rank-major,
 `[ranks, tokens, heads, dim]`, as an all-gather lands it, and returns the
 int32 records `[ranks, tokens, heads, kv_lora_rank / 2 + 1]` that the

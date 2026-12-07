@@ -310,6 +310,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("drop_short_prompt_end_checkpoints", &tokenspeed::SchedulerConfig::drop_short_prompt_end_checkpoints)
         .def_rw("demote_superseded_state_checkpoints",
                 &tokenspeed::SchedulerConfig::demote_superseded_state_checkpoints)
+        .def_rw("evict_host_tail_checkpoints_first", &tokenspeed::SchedulerConfig::evict_host_tail_checkpoints_first)
         .def_rw("prefix_cache_evict_policy", &tokenspeed::SchedulerConfig::prefix_cache_evict_policy)
         .def_rw("prefix_cache_gds_prefill_cost", &tokenspeed::SchedulerConfig::prefix_cache_gds_prefill_cost)
         .def_rw("prefix_cache_gds_disk_block_costs", &tokenspeed::SchedulerConfig::prefix_cache_gds_disk_block_costs)
@@ -441,10 +442,12 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("Host", tokenspeed::PeerLandingTier::kHost);
     nb::class_<tokenspeed::PeerConfig>(m, "PeerConfig")
         .def(nb::init<std::string, std::uint64_t, std::int32_t, std::int64_t, std::int64_t, std::int64_t, std::int32_t,
-                      tokenspeed::PeerLandingTier, std::int32_t, std::int64_t, bool>(),
+                      tokenspeed::PeerLandingTier, std::int64_t, std::int64_t, bool, std::vector<std::int64_t>,
+                      std::int32_t>(),
              nb::arg("name"), nb::arg("incarnation"), nb::arg("max_leases"), nb::arg("soft_pin_us"),
              nb::arg("hard_pin_us"), nb::arg("lookup_timeout_us"), nb::arg("min_fetch_tokens"), nb::arg("landing_tier"),
-             nb::arg("max_host_landing_blocks"), nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"))
+             nb::arg("max_host_landing_bytes"), nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"),
+             nb::arg("host_block_bytes"), nb::arg("host_rank_count"))
         .def_ro("name", &tokenspeed::PeerConfig::name)
         .def_ro("incarnation", &tokenspeed::PeerConfig::incarnation)
         .def_ro("max_leases", &tokenspeed::PeerConfig::max_leases)
@@ -453,7 +456,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("lookup_timeout_us", &tokenspeed::PeerConfig::lookup_timeout_us)
         .def_ro("min_fetch_tokens", &tokenspeed::PeerConfig::min_fetch_tokens)
         .def_ro("landing_tier", &tokenspeed::PeerConfig::landing_tier)
-        .def_ro("max_host_landing_blocks", &tokenspeed::PeerConfig::max_host_landing_blocks)
+        .def_ro("max_host_landing_bytes", &tokenspeed::PeerConfig::max_host_landing_bytes)
         .def_ro("host_ready_timeout_us", &tokenspeed::PeerConfig::host_ready_timeout_us);
     scheduler_config.def_rw("peer_config", &tokenspeed::SchedulerConfig::peer_config);
     nb::enum_<tokenspeed::StorageKind>(m, "StorageKind")
@@ -1199,6 +1202,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             "__init__",
             [](SharedL2Pool* self, const tokenspeed::SchedulerConfig& config, std::int32_t num_lcm_blocks,
                std::int32_t headroom_lcm_blocks) {
+                if (config.evict_host_tail_checkpoints_first) {
+                    throw std::invalid_argument(
+                        "--kvstore-evict-tail-checkpoints-first requires a local write-back Host cache");
+                }
                 // A rank's default window counts its own requests; the pool
                 // counts every rank's, so it takes no default.
                 if (!config.checkpoint_retention_requests) {
