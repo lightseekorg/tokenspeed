@@ -126,6 +126,16 @@ _MID_M_SPLIT_K = (5, 4, 2)
 _LDS_BYTES = 320 * 1024
 # Requested TDM buffers; _dense_num_buffers caps them by K and LDS.
 _DENSE_BUFFERS = 8
+# Projections, as (N, K) of their weights, that the dense kernel streams with
+# non-temporal (".cs") weight loads from this many rows on: each weight is read
+# once, and caching it evicts the activation rows every program rereads. Kimi
+# K3.1 TP8 at 288 rows, run back to back over cold weights: QKVFAB 41.7 ->
+# 33.8 us, DSA projection 46.1 -> 29.9, latent up 33.9 -> 27.0, output
+# projection 15.0 -> 13.7, q_b 11.0 -> 10.5, shared down 9.8 -> 8.2.
+_DENSE_STREAMED_WEIGHTS = frozenset(
+    {(6288, 7168), (3808, 7168), (7168, 3584), (7168, 1536), (6400, 1536), (7168, 768)}
+)
+_DENSE_STREAMED_MIN_ROWS = 17
 _WARP_BASES_1 = ()
 _WARP_BASES_2 = ((0, 1),)
 _WARP_BASES_N4 = ((0, 1), (0, 2))
@@ -269,6 +279,7 @@ def _wmma_tdm_dense_kernel(
     NUM_XCDS: gl.constexpr = 1,
     PARTITIONED: gl.constexpr = False,
     SIGMOID_COLUMNS: gl.constexpr = False,
+    B_CACHE_MODIFIER: gl.constexpr = "",
 ):
     """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
 
@@ -394,7 +405,9 @@ def _wmma_tdm_dense_kernel(
     for tile in gl.static_range(min(NUM_BUFFERS - 1, num_k_tiles)):
         offset = (k_base + tile) * BLOCK_K
         gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(tile))
-        gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(
+            b_desc, [0, offset], b_smem.index(tile), cache_modifier=B_CACHE_MODIFIER
+        )
 
     # The loop reads tile t + 1 from LDS while tile t's WMMAs run, and splits
     # each K tile into two halves with separate accumulators, so neither the
@@ -418,7 +431,12 @@ def _wmma_tdm_dense_kernel(
             offset = (k_base + tile + NUM_BUFFERS - 1) * BLOCK_K
             buffer = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
             gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(buffer))
-            gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(buffer))
+            gl.amd.cdna5.tdm.async_load(
+                b_desc,
+                [0, offset],
+                b_smem.index(buffer),
+                cache_modifier=B_CACHE_MODIFIER,
+            )
         if tile + 1 < num_k_tiles:
             # Wait for tile + 1 only; later tiles' A/B pairs stay in flight.
             gl.amd.cdna5.tdm.async_wait(
@@ -892,6 +910,12 @@ def _launch_wmma_tdm_dense_tiles(
         NUM_XCDS=num_xcds,
         PARTITIONED=partitioned,
         SIGMOID_COLUMNS=sigmoid_columns is not None,
+        B_CACHE_MODIFIER=(
+            ".cs"
+            if m >= _DENSE_STREAMED_MIN_ROWS
+            and (n, A.shape[1]) in _DENSE_STREAMED_WEIGHTS
+            else ""
+        ),
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
