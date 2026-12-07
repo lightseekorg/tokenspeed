@@ -813,10 +813,9 @@ def dsa_decode_projected_value(
             group for an FP8 block-scale GEMM, bit for bit as the token-group
             quantizer's reciprocal form does (scale ``max(amax, 1e-10) /
             448``, codes ``clamp(x * (1 / scale))``). ``out`` is unchanged by
-            them. Every leaf of this op fills them in its own launch (on
-            gfx950, an epilogue of the projected reduction), so there is no
-            separate quantization; ``value_head_dim`` must be a multiple of
-            128.
+            them. gfx950's leaf fills them in its own launch, an epilogue of
+            the projected reduction; gfx1250's runs that quantizer after its
+            launch. ``value_head_dim`` must be a multiple of 128.
         fp8_scales_out: Optional contiguous FP32 ``[tokens, heads *
             value_head_dim / 128]`` scales, one a row and group.
         Others: As for :func:`dsa_decode`.
