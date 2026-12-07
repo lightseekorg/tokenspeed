@@ -1004,22 +1004,21 @@ def nvidia_rsag_reduce_scatter_kernel(
     blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
     sync_threads()
 
-    numel = numel // NUMEL_PER_THREAD
+    numel_vec = numel // NUMEL_PER_THREAD
+    offset_vec = tl.cast(offset // NUMEL_PER_THREAD, tl.int64)
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
     block_start = pid * BLOCK_SIZE
 
-    while block_start < numel:
+    while block_start < numel_vec:
         thread_offset = block_start + tid
-        mask = thread_offset < numel
+        mask = thread_offset < numel_vec
+        thread_offset64 = tl.cast(thread_offset, tl.int64)
         in_ptr = (
             multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
+            + (offset_vec + thread_offset64) * 2
         )
-        out_ptr = (
-            output_ptr.to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
-        )
+        out_ptr = output_ptr.to(tl.pointer_type(tl.uint64)) + thread_offset64 * 2
         x, y, z, w = multimem_ld_reduce_128(in_ptr, mask)
         local_st_128(out_ptr, x, y, z, w, mask)
         block_start += tl.num_programs(axis=0) * BLOCK_SIZE
@@ -1043,21 +1042,20 @@ def nvidia_rsag_all_gather_kernel(
     blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
     sync_threads()
 
-    numel = numel // NUMEL_PER_THREAD
+    numel_vec = numel // NUMEL_PER_THREAD
+    offset_vec = tl.cast(offset // NUMEL_PER_THREAD, tl.int64)
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
     block_start = pid * BLOCK_SIZE
 
-    while block_start < numel:
+    while block_start < numel_vec:
         thread_offset = block_start + tid
-        mask = thread_offset < numel
-        in_ptr = (
-            input_ptr.to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
-        )
+        mask = thread_offset < numel_vec
+        thread_offset64 = tl.cast(thread_offset, tl.int64)
+        in_ptr = input_ptr.to(tl.pointer_type(tl.uint64)) + thread_offset64 * 2
         out_ptr = (
             multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
+            + (offset_vec + thread_offset64) * 2
         )
         x, y, z, w = local_ld_128(in_ptr, mask)
         multimem_st_128(out_ptr, x, y, z, w, mask)
@@ -1124,10 +1122,15 @@ def nvidia_create_rsag_state(
 
 def nvidia_rsag_multimem_reduce_scatter(
     state: TritonRSAGState,
+    output: torch.Tensor,
     local_num_tokens: int,
     local_token_offset: int,
-    num_blocks: int | None = None,
+    num_blocks: int | None,
 ) -> None:
+    if local_num_tokens > 0:
+        assert (
+            output.is_contiguous() and output.data_ptr() % 16 == 0
+        ), f"output must be contiguous and 16B-aligned, got ptr={output.data_ptr()}"
     num_elts = local_num_tokens * state.hidden_dim
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
         num_elts, num_blocks=num_blocks
@@ -1136,7 +1139,7 @@ def nvidia_rsag_multimem_reduce_scatter(
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     grid = (num_blocks, 1, 1)
     nvidia_rsag_reduce_scatter_kernel[grid](
-        output_ptr=state.comm_buff,
+        output_ptr=output,
         multicast_ptr=symm_mem_hdl.multicast_ptr,
         signal_pad_ptr=symm_mem_hdl.signal_pad_ptrs_dev,
         numel=local_num_tokens * state.hidden_dim,
@@ -1150,8 +1153,15 @@ def nvidia_rsag_multimem_reduce_scatter(
 
 
 def nvidia_rsag_multimem_all_gather(
-    state: TritonRSAGState, local_num_tokens: int, local_token_offset: int
+    state: TritonRSAGState,
+    input_tensor: torch.Tensor,
+    local_num_tokens: int,
+    local_token_offset: int,
 ) -> None:
+    if local_num_tokens > 0:
+        assert (
+            input_tensor.is_contiguous() and input_tensor.data_ptr() % 16 == 0
+        ), f"input_tensor must be contiguous and 16B-aligned, got ptr={input_tensor.data_ptr()}"
     num_elts = local_num_tokens * state.hidden_dim
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
         num_elts
@@ -1160,7 +1170,7 @@ def nvidia_rsag_multimem_all_gather(
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     grid = (num_blocks, 1, 1)
     nvidia_rsag_all_gather_kernel[grid](
-        input_ptr=state.comm_buff,
+        input_ptr=input_tensor,
         multicast_ptr=symm_mem_hdl.multicast_ptr,
         signal_pad_ptr=symm_mem_hdl.signal_pad_ptrs_dev,
         numel=local_num_tokens * state.hidden_dim,
@@ -1276,13 +1286,18 @@ def nvidia_rsag_reduce_scatter(
     num_blocks = nvidia_rsag_reduce_scatter_num_blocks(
         token_list_in_group, state.hidden_dim
     )
-    nvidia_rsag_multimem_reduce_scatter(
-        state, local_num_tokens, local_token_offset, num_blocks=num_blocks
+    # Always write directly into a fresh output tensor so the caller never
+    # aliases state.comm_buff (satisfies safe=True without an extra clone).
+    _ = safe
+    output = torch.empty(
+        (local_num_tokens, state.hidden_dim),
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
     )
-    output = state.comm_buff[
-        local_token_offset : (local_token_offset + local_num_tokens), :
-    ]
-    return output.clone() if safe else output
+    nvidia_rsag_multimem_reduce_scatter(
+        state, output, local_num_tokens, local_token_offset, num_blocks=num_blocks
+    )
+    return output
 
 
 def nvidia_rsag_all_gather(
@@ -1308,10 +1323,16 @@ def nvidia_rsag_all_gather(
         state, hidden_states.shape[-1]
     )
     try:
-        state.comm_buff[
-            local_token_offset : (local_token_offset + local_num_tokens), :
-        ].copy_(hidden_states)
-        nvidia_rsag_multimem_all_gather(state, local_num_tokens, local_token_offset)
+        src = hidden_states
+        if local_num_tokens > 0 and (
+            not src.is_contiguous() or src.data_ptr() % 16 != 0
+        ):
+            # clone() forces a fresh 16B-aligned allocation; contiguous() is a
+            # no-op on already-contiguous misaligned views.
+            src = src.clone(memory_format=torch.contiguous_format)
+        nvidia_rsag_multimem_all_gather(
+            state, src, local_num_tokens, local_token_offset
+        )
         output = state.comm_buff[:total_num_tokens, :]
         return output.clone() if safe else output
     finally:

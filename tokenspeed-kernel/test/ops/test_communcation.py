@@ -160,6 +160,32 @@ def check_all_gather(
     assert result.shape == expected.shape
     torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
+    # Non-contiguous input view (column slice with row stride > hidden_size) must also work.
+    if local_tokens > 0:
+        padded = torch.empty(
+            (local_tokens, hidden_size + 16), dtype=torch.bfloat16, device=device
+        )
+        non_contig = padded[:, :hidden_size].copy_(local)
+        if local_tokens > 1:
+            assert not non_contig.is_contiguous()
+    else:
+        non_contig = local
+    result_nc = all_gather(rsag, non_contig, token_list_in_group=tokens)
+    torch.testing.assert_close(result_nc, expected, atol=0, rtol=0)
+
+    # Contiguous but non-16B-aligned input view must be re-aligned before 128b loads.
+    if local_tokens > 0:
+        flat = torch.empty(
+            local_tokens * hidden_size + 1, dtype=torch.bfloat16, device=device
+        )
+        misaligned = flat[1:].view(local_tokens, hidden_size)
+        misaligned.copy_(local)
+        assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
+    else:
+        misaligned = local
+    result_ma = all_gather(rsag, misaligned, token_list_in_group=tokens)
+    torch.testing.assert_close(result_ma, expected, atol=0, rtol=0)
+
 
 def check_row_reduce_scatter(rank: int, world_size: int, device) -> None:
     # A state of its own: the op's barrier uses channel 0 of the buffer's signal pad.
@@ -306,6 +332,11 @@ def check_reduce_scatter(
     )
 
     assert result.shape == expected.shape
+    if current_platform().is_nvidia and tokens[rank] > 0:
+        assert (
+            result.untyped_storage().data_ptr()
+            != rsag.comm_buff.untyped_storage().data_ptr()
+        )
     torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
