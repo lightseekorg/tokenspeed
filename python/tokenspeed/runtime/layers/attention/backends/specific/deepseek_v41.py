@@ -2259,6 +2259,162 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_selections[key] = (positions, requests, result)
         return result
 
+    def fused_index_selection(
+        self,
+        layer_id: int,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ):
+        """An index source's decode selection for a kernel outside this
+        backend (a decode monokernel's attention front) to run: the scoring
+        geometry and the outputs select_global's replicated-cache decode
+        fills, which the forward's later readers (forward_v41,
+        decode_core_inputs, its Reuse and Reindex layers) take as this
+        layer's selection. The caller's kernel must fill the outputs before
+        any of them runs. Returns a
+        ``tokenspeed_kernel.ops.model.deepseek_v41.monokernel.IndexSelection``."""
+        from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+            IndexSelection,
+        )
+
+        owner, source = self.spec.kv_owners[layer_id], self.spec.index_sources[layer_id]
+        if (
+            not forward_mode.is_decode()
+            or self.kvp_size > 1
+            or source != layer_id
+            or owner < 0
+        ):
+            raise ValueError("V4.1 fused selection needs a decode index source")
+        share = self.sparse_topk
+        record = share.decode
+        reindex = source != owner
+        candidates = (
+            record.candidates if record is not None and record.owner == owner else None
+        )
+        if reindex and candidates is None:
+            raise RuntimeError("V4.1 Reindex is missing candidate-source selections")
+        metadata = self.query_metadata(forward_mode)
+        source_table = metadata.block_tables[self._owner_group(owner)]
+        index_cache = self.cache_pool.index_k(owner)
+        table = source_table[:, : max(0, index_cache.shape[0] - 1)]
+        ratio = self.spec.compress_ratios[owner]
+        n = positions.numel()
+        geometry = self._selection_geometry(
+            positions,
+            request_indices,
+            source_table,
+            table,
+            ratio,
+            0,
+            n,
+            None,
+            forward_mode,
+        )
+        produce = layer_id == self.spec.candidate_source
+        capacity = min(self.spec.candidate_topk, table.shape[1] * 8)
+        i32 = {"dtype": torch.int32, "device": self.device}
+        rows = torch.empty((n, self.spec.index_topk), **i32)
+        lens = torch.empty(n, **i32)
+        slots = torch.empty((n, self.spec.index_topk), **i32)
+        blocks = torch.empty((n, capacity if produce else 0), **i32)
+        block_lens = torch.empty(n, **i32)
+        slot_table, slot_ratio, pages = self._global_slot_table(owner, forward_mode)
+        if produce:
+            candidates = V41Candidates(positions, request_indices, blocks, block_lens)
+        share.decode = V41Selection(
+            owner,
+            source,
+            positions,
+            request_indices,
+            rows,
+            lens,
+            candidates,
+            slots,
+        )
+        key = (layer_id, forward_mode, id(positions), id(request_indices))
+        self._prepared_selections[key] = (positions, request_indices, (slots, lens))
+        return IndexSelection(
+            kind="reindex" if reindex else "produce" if produce else "full",
+            cache=index_cache,
+            table=geometry.table,
+            visible=geometry.lengths,
+            candidates=(
+                self._candidate_blocks(candidates, positions, request_indices)
+                if reindex
+                else None
+            ),
+            slot_table=slot_table,
+            ratio=slot_ratio,
+            slot_pages=int(pages),
+            positions=positions,
+            requests=request_indices,
+            rows_out=rows,
+            lens_out=lens,
+            slots_out=slots,
+            blocks_out=blocks,
+            block_lens=block_lens,
+            group=self.spec_num_tokens,
+        )
+
+    def fused_compressor_write(
+        self,
+        owner: int,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ):
+        """A KV source's decode compressor write for a kernel outside this
+        backend (a decode monokernel's attention front) to run, as compress
+        and write_global run it: the step's pair plan, the compressor tail
+        and the owner's caches and block table. Returns a
+        ``tokenspeed_kernel.ops.model.deepseek_v41.monokernel.CompressorWrite``."""
+        from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+            CompressorWrite,
+        )
+
+        if (
+            not forward_mode.is_decode()
+            or self.kvp_size > 1
+            or self.spec.kv_owners[owner] != owner
+        ):
+            raise ValueError("V4.1 fused compressor needs a decode KV source")
+        gid = self._owner_group(owner)
+        ratio = self.spec.compress_ratios[owner]
+        metadata = self.query_metadata(forward_mode)
+        if metadata.global_write_floor is not None:
+            raise ValueError("V4.1 fused compressor has no write floor")
+        # New global rows make any history held by the prefill workspace stale.
+        self._prefill_kv_batch = None
+        plan = metadata.compressor
+        return CompressorWrite(
+            active=plan.active,
+            pair_positions=plan.pair_positions,
+            pair_requests=plan.pair_requests,
+            previous=plan.previous,
+            read_slots=plan.read_slots,
+            write_slots=plan.write_slots,
+            tail=self.cache_pool.compressor_tail(owner) if ratio == 2 else None,
+            positions=positions,
+            requests=request_indices,
+            table=metadata.block_tables[gid],
+            pages=int(self.cache_pool.arena.cache_group_page_counts[gid]),
+            glb=self.cache_pool.global_kv(owner),
+            idx=self.cache_pool.index_k(owner),
+        )
+
+    def _candidate_blocks(self, candidates, positions, requests):
+        """The candidate blocks of the query rows, as select_global reads them."""
+        n = positions.numel()
+        if positions is candidates.positions and requests is candidates.request_indices:
+            return candidates.block_ids[:n]
+        index = self._selection_rows(candidates, positions, requests)
+        return (
+            candidates.block_ids[index.clamp_min(0)]
+            .masked_fill(index[:, None] < 0, -1)
+            .contiguous()
+        )
+
     def prepare_decode_index_geometry(
         self, forward_mode: ForwardMode, *, index_heads: int
     ) -> None:

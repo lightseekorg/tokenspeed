@@ -76,7 +76,6 @@ import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention.dsv41 import (
     IndexKeyInput,
     IndexQueryInput,
-    PreparedIndexQuery,
     allocate_fp8_output,
     index_query_rope_weights,
     prepare_fused_decode_weights,
@@ -3025,8 +3024,9 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def _front(self, ctx, rows: V41RowPlan, entry):
         """The first launch of a decode step's layer: the monokernel's
-        attention front from ``entry()``'s boundary, then an index or KV
-        source's compressor and indexer. Returns the attention core's
+        attention front from ``entry()``'s boundary (a KV source's front
+        also writes its compressed rows, an index source's selects its
+        top-k rows). Returns the attention core's
         operands for the FFN launch (the rotated query first) and the
         boundary's (residual, mixes, tap), or None when the rows are not the
         decode window (nothing ran)."""
@@ -3038,11 +3038,24 @@ class DeepseekV41DecoderLayer(nn.Module):
             return None
         residual, x, codes, scales, mixes, captured = entry()
         swa = backend.cache_pool.swa(self.layer_id)
-        q, index = self.monokernel.run_front(
-            self.layer_id, codes, scales, positions, slots, swa, x
+        select = compress = None
+        if attn.compressor is not None:
+            # The front writes this step's compressed rows, then scores them.
+            compress = backend.fused_compressor_write(
+                self.layer_id, positions, requests, mode
+            )
+        if attn.indexer is not None:
+            # The index geometry builds on the auxiliary stream.
+            stream = torch.cuda.current_stream()
+            for event in self.monokernel.geometry_events:
+                if event is not None:
+                    stream.wait_event(event)
+            select = backend.fused_index_selection(
+                self.layer_id, positions, requests, mode
+            )
+        q = self.monokernel.run_front(
+            self.layer_id, codes, scales, positions, slots, swa, x, select, compress
         )
-        if attn.compressor is not None or attn.indexer is not None:
-            self._front_sources(ctx, rows, x, index)
         swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
             self.layer_id, positions, requests, mode
         )
@@ -3062,58 +3075,6 @@ class DeepseekV41DecoderLayer(nn.Module):
             attn.head_dim**-0.5,
         )
         return core, (residual, mixes, captured)
-
-    def _front_sources(self, ctx, rows: V41RowPlan, x, index) -> None:
-        """A fronted KV or index source's compressor write and index
-        selection, as _attention runs them for a decode step (on the
-        auxiliary stream, which orders them after the decode index geometry
-        build), from the attention input ``x`` and the front's indexer query
-        ``index`` (packed codes, exponents and scaled head weights)."""
-        attn = self.attn
-        backend, mode = ctx.attn_backend, ctx.forward_mode
-        positions, requests = rows.source.positions, rows.source.request_indices
-        fork = attn.stream_fork
-        overlap = fork.aux_stream is not None and fork.aux_stream.device == x.device
-        if overlap:
-            for tensor in (x, positions, requests, *(index or ())):
-                tensor.record_stream(fork.aux_stream)
-        prepared = None
-        with fork.scope(enable=overlap, overlap=True) as scope:
-            with scope.branch():
-                attn._write_global_kv(
-                    x, positions, requests, backend, mode, key_rows=None
-                )
-                if attn.indexer is not None:
-                    index_q = index_weights = None
-                    if backend.indexer_needs_scores(
-                        self.layer_id,
-                        rows.query.positions,
-                        rows.query.request_indices,
-                        mode,
-                    ):
-                        index_q = PreparedIndexQuery(index[0], index[1])
-                        index_weights = index[2]
-                    prepared = backend.prepare_global_selection(
-                        self.layer_id,
-                        index_q,
-                        index_weights,
-                        positions,
-                        requests,
-                        mode,
-                        None,
-                        projected_partition=None,
-                    )
-        if overlap and prepared is not None:
-            consumer = torch.cuda.current_stream()
-            for tensor in prepared:
-                if tensor is not None:
-                    tensor.record_stream(consumer)
-            record = backend.sparse_topk.decode
-            for tensor in (record.logical_rows, record.lengths):
-                tensor.record_stream(consumer)
-            if record.candidates is not None:
-                for tensor in (record.candidates.block_ids, record.candidates.lengths):
-                    tensor.record_stream(consumer)
 
     def _attention_sublayer(
         self,
@@ -3643,6 +3604,11 @@ class DeepseekV41Model(nn.Module):
         # Decode builds the index sources' geometry on the auxiliary stream,
         # off the index layers' chains, and joins the builds at the end.
         geometry_builds = [] if ctx.forward_mode.is_decode() else None
+        if self.monokernel is not None:
+            # A fronted index source waits for the builds before its selection.
+            self.monokernel.geometry_events = (
+                geometry_builds if geometry_builds is not None else []
+            )
         if geometry_builds is not None:
             geometry_builds.append(
                 self._index_geometry_branch(

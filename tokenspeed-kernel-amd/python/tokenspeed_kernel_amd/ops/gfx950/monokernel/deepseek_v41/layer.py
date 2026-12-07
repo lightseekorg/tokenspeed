@@ -51,10 +51,12 @@ from tokenspeed_kernel_amd._extern import extern_compile_options
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    compress,
     core,
     experts,
     front,
     head,
+    index,
     moe_input,
     router,
     seam,
@@ -489,29 +491,77 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
 
 # The attention front (a layer's first launch): qkv on CTAs 0..139, the
 # norms on CTAs past them, so they and the wq_b weights start at once. An
-# index source's front adds the indexer's query: its weights on CTAs 64..95,
-# its projection past wqb on CTAs 128..255.
-FRONT_ORDER = ("qkv", "qn", "kv", "iqw", "wqb", "iqb")
+# index source's front adds the indexer's query (its weights on CTAs
+# 64..95, its projection past wqb on CTAs 128..255) and the top-k
+# selection: the scores and the chunks' selects on every CTA, the candidate
+# source's block select and the final selects past them.
+# A KV source's front runs its compressor first: the projection on CTAs
+# 96..127 (no wait), a row's pool and cache writes on CTAs 232.., the tail
+# writes on CTAs 200...
+FRONT_ORDER = (
+    "qkv",
+    "qn",
+    "kv",
+    "iqw",
+    "cpj",
+    "wqb",
+    "iqb",
+    "cwr",
+    "ctl",
+    "isc",
+    "isl",
+    "ibm",
+    "ibs",
+    "imr",
+)
 FRONT_BASES = {"qkv": 0, "qn": 144, "kv": 196, "wqb": 0}
 INDEX_BASES = {"iqb": 128, "iqw": 64}
+COMPRESS_BASES = {"cpj": 96, "cwr": 232, "ctl": 200}
+SELECT_BASES = {"isc": 0, "isl": 0, "imr": 224}
+PRODUCE_BASES = {**SELECT_BASES, "ibm": 128, "ibs": 192}
+# The selections an index source's front runs: a Full source scores its
+# visible rows, the candidate source (``produce``) also selects the Reindex
+# sources' candidate blocks, a Reindex source scores its candidates.
+SELECTS = (None, "full", "produce", "reindex")
 
 
 @functools.cache
-def front_plan(dims: Dims, rows: int, chain: int, index: bool) -> Plan:
+def front_plan(
+    dims: Dims, rows: int, chain: int, select: str | None, compress_ratio: int
+) -> Plan:
     """The attention front's plan for ``rows`` token rows of requests of
-    ``chain`` tokens, with the indexer's query when ``index``. It exchanges
-    nothing with other ranks."""
+    ``chain`` tokens; for an index source (``select`` one of ``SELECTS``)
+    with the indexer's query and the top-k selection, for a KV source
+    (``compress_ratio`` 1 or 2, else 0) with its compressor first. It
+    exchanges nothing with other ranks."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
         )
+    if select not in SELECTS:
+        raise ValueError(f"select must be one of {SELECTS}, got {select}")
+    if compress_ratio and select not in ("full", "produce"):
+        raise ValueError("a KV source's front runs its index source's selection")
     stages = front.stages(FRONT_BASES, rows, dims.world)
-    if index:
+    regions = front.regions()
+    if select is not None:
+        produce = select == "produce"
         stages += front.index_stages(INDEX_BASES)
+        if compress_ratio:
+            stages += compress.stages(COMPRESS_BASES, rows, compress_ratio)
+            regions += compress.regions()
+        stages += index.stages(
+            PRODUCE_BASES if produce else SELECT_BASES,
+            rows,
+            produce,
+            compress_ratio > 0,
+            1 if select == "reindex" else chain,
+        )
+        regions += index.regions()
     return Plan(
         grid=GRID,
         stages=stages,
-        regions=front.regions(),
+        regions=regions,
         rows=rows,
         chain=chain,
         world=1,
@@ -526,6 +576,8 @@ def gluon_deepseek_v41_front_gfx950(
     layer,
     front_ops,
     index_ops,
+    select_ops,
+    compress_ops,
     swa_page_stride,
     swa_pages,
     trace_buf,
@@ -533,6 +585,8 @@ def gluon_deepseek_v41_front_gfx950(
     Q_EPS: gl.constexpr,
     KV_EPS: gl.constexpr,
     IQ_SCALE: gl.constexpr,
+    SELECT_DIMS: gl.constexpr,
+    COMPRESS_DIMS: gl.constexpr,
 ):
     H: gl.constexpr = schedule.dims(PLAN).hidden
     G: gl.constexpr = schedule.grid(PLAN)
@@ -566,6 +620,14 @@ def gluon_deepseek_v41_front_gfx950(
         if active:
             front.iqw_stage(mb, task, iops, H, "iqw")
         gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "cpj"):
+        cmp_ops = compress.CompressOps(
+            *compress_ops, COMPRESS_DIMS[0], COMPRESS_DIMS[1], COMPRESS_DIMS[2]
+        )
+        task, active = schedule.stage_task(PLAN, "cpj")
+        if active:
+            compress.cpj_stage(mb, task, cmp_ops, H, "cpj")
+        gl.amd.hint.sched_barrier()
     if wqb_rounds > 0:
         front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb")
     if WQB > G:
@@ -578,6 +640,39 @@ def gluon_deepseek_v41_front_gfx950(
         task, active = schedule.stage_task(PLAN, "iqb")
         if active:
             front.iqb_stage(mb, task, ops, iops, front.iqb_weights(task, iops), "iqb")
+    if schedule.has_stage(PLAN, "cwr"):
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "cwr")
+        if active:
+            compress.cwr_stage(mb, task, cmp_ops, ops, "cwr")
+        if schedule.has_stage(PLAN, "ctl"):
+            gl.amd.hint.sched_barrier()
+            task, active = schedule.stage_task(PLAN, "ctl")
+            if active:
+                compress.ctl_stage(mb, task, cmp_ops, "ctl")
+    if schedule.has_stage(PLAN, "isc"):
+        sops = index.SelectOps(*select_ops, SELECT_DIMS[0], SELECT_DIMS[1])
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "isc")
+        if active:
+            index.isc_stage(mb, task, sops, schedule.has_stage(PLAN, "cwr"), "isc")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "isl")
+        if active:
+            index.isl_stage(mb, task, sops, "isl")
+        if schedule.has_stage(PLAN, "ibm"):
+            gl.amd.hint.sched_barrier()
+            task, active = schedule.stage_task(PLAN, "ibm")
+            if active:
+                index.ibm_stage(mb, task, sops, "ibm")
+            gl.amd.hint.sched_barrier()
+            task, active = schedule.stage_task(PLAN, "ibs")
+            if active:
+                index.ibs_stage(mb, task, sops, "ibs")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "imr")
+        if active:
+            index.imr_stage(mb, task, sops, "imr")
     trace.flush(table, trace_buf)
 
 
@@ -588,11 +683,15 @@ def launch_gluon_deepseek_v41_front_gfx950(
     layer: int,
     front_ops: tuple,
     index_ops: tuple | None,
+    select_ops: tuple | None,
+    compress_ops: tuple | None,
     swa_page_stride: int,
     swa_pages: int,
     q_eps: float,
     kv_eps: float,
     iq_scale: float,
+    select_dims: tuple[int, int],
+    compress_dims: tuple[int, float, float],
     trace_buf: torch.Tensor | None,
 ) -> None:
     """Run one attention front launch of ``plan`` on this rank.
@@ -606,12 +705,18 @@ def launch_gluon_deepseek_v41_front_gfx950(
         front_ops: ``front.FrontOps``'s fields in order.
         index_ops: ``front.IndexOps``'s tensor fields in order for a plan
             with the indexer's query, else None.
+        select_ops: ``index.SelectOps``'s fields but the last two, in
+            order, for a plan with the selection, else None.
+        compress_ops: ``compress.CompressOps``'s fields but the last three,
+            in order, for a plan with the compressor, else None.
         swa_page_stride: Bytes between pages of the SWA cache (``front_ops``'s
             ``swa``).
         swa_pages: Pages of the SWA cache.
         q_eps: The q norm's epsilon.
         kv_eps: The kv norm's epsilon.
         iq_scale: The indexer's head weight scale (with ``index_ops``).
+        select_dims: ``index.SelectOps``'s ``(CAND, RATIO)``.
+        compress_dims: ``compress.CompressOps``'s ``(RATIO, EPS, K_EPS)``.
         trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
     """
     gluon_deepseek_v41_front_gfx950[(plan.grid,)](
@@ -620,6 +725,8 @@ def launch_gluon_deepseek_v41_front_gfx950(
         layer,
         front_ops,
         index_ops if index_ops is not None else (scratch,),
+        select_ops if select_ops is not None else (scratch,),
+        compress_ops if compress_ops is not None else (scratch,),
         swa_page_stride,
         swa_pages,
         trace_buf,
@@ -627,6 +734,8 @@ def launch_gluon_deepseek_v41_front_gfx950(
         q_eps,
         kv_eps,
         iq_scale,
+        select_dims,
+        compress_dims,
         num_warps=NUM_WARPS,
         **extern_compile_options(),
     )

@@ -38,7 +38,9 @@ from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "CompressorWrite",
     "FusedFfnLayer",
+    "IndexSelection",
     "deepseek_v41_ffn_compile",
     "deepseek_v41_ffn_decode",
     "deepseek_v41_front_compile",
@@ -75,6 +77,89 @@ class FusedFfnLayer:
     front: Any
     front_compile: Any
     front_pairs: int
+
+
+@dataclass(frozen=True)
+class IndexSelection:
+    """An index source's top-k selection for its attention front: the
+    geometry the regular ``index_topk`` scores with and the outputs it fills.
+
+    Attributes:
+        kind: ``"full"`` (score the visible rows), ``"produce"`` (also select
+            the candidate blocks) or ``"reindex"`` (score the candidates).
+        cache: The owner's MXFP4 index cache, uint8 ``[pages, 64, 68]``.
+        table: int32 ``[rows, pages]`` a row's index cache pages (-1 none).
+        visible: int32 ``[rows]`` a row's visible index rows.
+        candidates: int32 ``[rows, blocks]`` a Reindex row's candidate
+            blocks, else None.
+        slot_table: The owner's int32 block table ``[requests, pages]``.
+        ratio: Raw tokens a global cache row.
+        slot_pages: The owner's global cache pages.
+        positions: int64 ``[rows]`` and ``requests`` int ``[rows]``.
+        rows_out: int32 ``[rows, 512]`` the selected logical rows,
+            position-sorted, then -1; ``lens_out`` int32 ``[rows]``.
+        slots_out: int32 ``[rows, 512]`` their global cache slots (-1 none).
+        blocks_out: int32 ``[rows, capacity]`` the candidate source's
+            selected blocks, position-sorted, then -1; ``block_lens`` int32
+            ``[rows]`` (unused but for ``"produce"``).
+        group: Consecutive rows of one request (a decode step's tokens a
+            request), whose Full scores read the same keys.
+    """
+
+    kind: str
+    cache: torch.Tensor
+    table: torch.Tensor
+    visible: torch.Tensor
+    candidates: torch.Tensor | None
+    slot_table: torch.Tensor
+    ratio: int
+    slot_pages: int
+    positions: torch.Tensor
+    requests: torch.Tensor
+    rows_out: torch.Tensor
+    lens_out: torch.Tensor
+    slots_out: torch.Tensor
+    blocks_out: torch.Tensor
+    block_lens: torch.Tensor
+    group: int
+
+
+@dataclass(frozen=True)
+class CompressorWrite:
+    """A KV source's compressor write for its attention front: the step's
+    pair plan and the caches the regular ``compress`` and ``write_global``
+    fill.
+
+    Attributes:
+        active: bool ``[rows]`` a pair ends at the row (ratio 2).
+        pair_positions, pair_requests: int64 ``[rows]`` the pair's start
+            position (-1 none) and request (ratio 2).
+        previous: int64 ``[rows]`` the pair's first row in the step, else -1.
+        read_slots, write_slots: int64 ``[rows]`` the tail slots the pair
+            reads and the row writes (-1 none).
+        tail: The FP32 compressor tail ``[pages, 2, 2, 512]`` (ratio 2), else
+            None.
+        positions, requests: int64 ``[rows]`` the rows' positions and
+            requests (ratio 1).
+        table: The owner's int32 block table ``[requests, pages]``;
+            ``pages`` its cache pages.
+        glb: The owner's global cache, uint8 ``[pages, 64, 288]``.
+        idx: Its index cache, uint8 ``[pages, 64, 68]``.
+    """
+
+    active: torch.Tensor
+    pair_positions: torch.Tensor
+    pair_requests: torch.Tensor
+    previous: torch.Tensor
+    read_slots: torch.Tensor
+    write_slots: torch.Tensor
+    tail: torch.Tensor | None
+    positions: torch.Tensor
+    requests: torch.Tensor
+    table: torch.Tensor
+    pages: int
+    glb: torch.Tensor
+    idx: torch.Tensor
 
 
 def _select(mode: str, max_rows: int):
@@ -119,7 +204,12 @@ def prepare_deepseek_v41_ffn(
               (cosines, then sines); for an index source, ``index``: the
               indexer's ``wqb`` E4M3 ``[32 x 128, 1280]`` and ``wqb_s``
               ``[32 x 128, 40]``, ``wp`` (``weights_proj``) BF16 ``[32, H]``
-              and the head weight ``scale``;
+              and the head weight ``scale``; for a KV source,
+              ``compress``: the compressor's BF16 projection ``w``
+              (``wkv_wgate`` ``[1024, H]`` at ``ratio`` 2, ``wkv``
+              ``[512, H]`` at 1), its norm ``norm`` ``[512]`` and ``eps``,
+              the indexer's key projection ``wk`` ``[128, 512]`` and key
+              norm ``k_norm`` ``[128]`` and ``k_eps``;
             * ``head`` (optional): the output projections that a launch from
               the attention output runs first (``proj``): ``woa`` BF16
               ``[groups, 1024, 4096]``, ``wob`` E4M3 ``[H, groups 1024]`` and
@@ -296,11 +386,13 @@ def deepseek_v41_front_decode(
     layer_index: int,
     x: torch.Tensor | None,
     index_out: tuple | None,
+    select: IndexSelection | None,
+    compress: CompressorWrite | None,
 ) -> None:
     """One decode step of a packed layer's attention front: wq_a_wkv, the q
     and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
-    launch; for an index source also the indexer's query. It exchanges
-    nothing with other ranks.
+    launch; for an index source also the indexer's query and its top-k
+    selection. It exchanges nothing with other ranks.
 
     Args:
         layer: From :func:`prepare_deepseek_v41_ffn`, packed with ``front``.
@@ -322,6 +414,11 @@ def deepseek_v41_front_decode(
             ``[rows, 32, 64]``, UE8M0 exponents int32 ``[rows, 32]`` (four
             bytes a head, little-endian) and the scaled FP32 head weights
             ``[rows, 32]``; else None.
+        select: With ``index_out``, the top-k selection the front runs
+            from the indexer's query.
+        compress: For a layer packed with ``front``'s ``compress``, the
+            compressor write the front runs (before the selection), else
+            None.
     """
     layer.front(
         weights=layer.weights,
@@ -338,22 +435,40 @@ def deepseek_v41_front_decode(
         layer_index=layer_index,
         x=x,
         index_out=index_out,
+        select=select,
+        compress=compress,
     )
 
 
 def deepseek_v41_front_compile(
-    layer: FusedFfnLayer, rows: int, device: torch.device, index: bool
+    layer: FusedFfnLayer,
+    rows: int,
+    device: torch.device,
+    select: str | None,
+    select_shapes: tuple[int, ...],
 ) -> None:
     """Compile the attention front for ``rows`` rows without running it.
 
     Args:
-        layer: A layer packed with ``front`` (with its ``index`` for
-            ``index``); every layer shares its binaries.
+        layer: A layer packed with ``front`` (with its ``index`` for a
+            ``select``); every layer shares its binaries.
         rows: The launch's token rows (at most ``layer.max_rows``).
         device: The device to compile for.
-        index: Whether the front also projects the indexer's query.
+        select: None, or the :class:`IndexSelection` ``kind`` the front runs.
+        select_shapes: With ``select``, the index table's pages, the
+            candidate blocks a Reindex row, the candidate capacity, the
+            global cache's ratio and the rows of a request; else ().
+
+    A ``select`` of a layer packed with ``compress`` compiles its front with
+    the compressor.
     """
-    layer.front_compile(weights=layer.weights, rows=rows, device=device, index=index)
+    layer.front_compile(
+        weights=layer.weights,
+        rows=rows,
+        device=device,
+        select=select,
+        select_shapes=select_shapes,
+    )
 
 
 # Register the backends (side-effect imports).

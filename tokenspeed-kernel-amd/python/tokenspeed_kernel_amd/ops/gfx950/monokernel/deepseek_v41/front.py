@@ -125,8 +125,9 @@ def index_stages(bases: dict[str, int]) -> tuple[Stage, ...]:
             int(IQ_HEADS) * int(IQ_DIM) // int(COLUMNS),
             iqb,
             reads=("qw", "qflag"),
+            writes=("iqf",),
         ),
-        Stage("iqw", int(IQ_HEADS), iqw),
+        Stage("iqw", int(IQ_HEADS), iqw, writes=("iqf",)),
     )
 
 
@@ -574,17 +575,23 @@ def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
         packed = _e2m1(gl.div_rn(lo, scale)) | (_e2m1(gl.div_rn(hi, scale)) << 4)
         live = r < R
         unit = r * IQ_HEADS + head
-        gl.store(
-            iops.q_out + unit * (IQ_DIM // 2) + group * (COLUMNS // 2) + p,
+        # Write-through: the selection's score tasks read them in this launch.
+        cdna4.buffer_store(
             packed.to(gl.uint8),
+            iops.q_out,
+            (unit * (IQ_DIM // 2) + group * (COLUMNS // 2) + p).to(gl.int32),
             mask=live,
+            cache=".wt",
         )
         er = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, pl))
-        gl.store(
-            iops.s_out + (er * IQ_HEADS + head) * 4 + group,
+        cdna4.buffer_store(
             exponent.to(gl.uint8),
+            iops.s_out,
+            ((er * IQ_HEADS + head) * 4 + group).to(gl.int32),
             mask=er < R,
+            cache=".wt",
         )
+    mb.raise_flag("iqf", task)
     mb.stamp(STAGE, trace.END)
 
 
@@ -609,5 +616,8 @@ def iqw_stage(mb, task, iops, H: gl.constexpr, STAGE: gl.constexpr):
     mb.stamp(STAGE, trace.READY)
     weight = acc.to(gl.bfloat16).to(gl.float32)
     weight = (weight * iops.SCALE).to(gl.bfloat16).to(gl.float32)
-    gl.store(iops.w_out + r * IQ_HEADS + task, weight, mask=r < R)
+    cdna4.buffer_store(
+        weight, iops.w_out, (r * IQ_HEADS + task).to(gl.int32), mask=r < R, cache=".wt"
+    )
+    mb.raise_flag("iqf", IQ_HEADS * IQ_DIM // COLUMNS + task)
     mb.stamp(STAGE, trace.END)

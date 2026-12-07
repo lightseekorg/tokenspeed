@@ -124,8 +124,12 @@ class DeepseekV41Monokernel:
         # A window-only layer's attention core operands for the global rows.
         self._no_global: tuple[torch.Tensor, ...] = ()
         self.index_outputs: tuple[torch.Tensor, ...] = ()
-        # The fronted layers that project the indexer's query in the front.
-        self._indexed: set[int] = set()
+        # The fronted index sources' selection kinds (the front projects the
+        # indexer's query and selects the layer's top-k rows).
+        self._indexed: dict[int, str] = {}
+        # The index geometry builds a step's index fronts wait for (set by
+        # the model's forward).
+        self.geometry_events: list = []
 
     def pack(self) -> None:
         """Pack every layer from the loaded weights."""
@@ -146,7 +150,15 @@ class DeepseekV41Monokernel:
             and not layer.attn.wo_a_fp8
             and layer.attn.indexer_reads_fp8
         }
-        self._indexed = {i for i in self._fronted if layers[i].attn.indexer is not None}
+        self._indexed = {
+            i: (
+                "reindex"
+                if not layers[i].attn.is_kv_source
+                else ("produce" if i == config.candidate_source_layer_id else "full")
+            )
+            for i in self._fronted
+            if layers[i].attn.indexer is not None
+        }
         # Fronted layers that attend only their SWA window (no global cache).
         self._window_only = {
             i for i in self._fronted if layers[i].attn.compress_ratio == 0
@@ -206,6 +218,21 @@ class DeepseekV41Monokernel:
                     "wqb_s": attn.wq_b.weight_scale_inv,
                     "cos_sin": attn.rotary_emb.cos_sin_cache,
                 }
+                compressor = attn.compressor
+                if compressor is not None:
+                    tensors["front"]["compress"] = {
+                        "w": (
+                            compressor.wkv_wgate.weight
+                            if compressor.ratio == 2
+                            else compressor.wkv.weight
+                        ),
+                        "ratio": compressor.ratio,
+                        "norm": compressor.norm.weight,
+                        "eps": compressor.norm.variance_epsilon,
+                        "wk": attn.indexer.wk.weight,
+                        "k_norm": attn.indexer.k_norm.weight,
+                        "k_eps": attn.indexer.k_norm.variance_epsilon,
+                    }
                 if attn.indexer is not None:
                     tensors["front"]["index"] = {
                         "wqb": attn.indexer.wq_b.weight,
@@ -332,10 +359,23 @@ class DeepseekV41Monokernel:
                         core_widths=core_widths,
                     )
             if fronted:
-                deepseek_v41_front_compile(fronted[0], r, device, False)
-            if self._indexed:
+                deepseek_v41_front_compile(fronted[0], r, device, None, ())
+            config = self.model.config
+            for i in {kind: i for i, kind in self._indexed.items()}.values():
+                kind = self._indexed[i]
+                owner = i if kind != "reindex" else config.candidate_source_layer_id
                 deepseek_v41_front_compile(
-                    self.layers[min(self._indexed)], r, device, True
+                    self.layers[i],
+                    r,
+                    device,
+                    kind,
+                    (
+                        4096,
+                        config.candidate_topk_blocks,
+                        config.candidate_topk_blocks,
+                        config.compress_ratios[owner],
+                        self.rows[0],
+                    ),
                 )
         dist.barrier(
             group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
@@ -423,14 +463,16 @@ class DeepseekV41Monokernel:
         slots: torch.Tensor,
         swa: torch.Tensor,
         x: torch.Tensor,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        select,
+        compress,
+    ) -> torch.Tensor:
         """Launch layer ``layer_id``'s attention front (a layer that
-        :meth:`fronts`) from its input's E4M3 codes and scales (and, for an
-        index source, the BF16 input ``x``): it writes the rows' SWA records
-        into ``swa`` at ``slots``. Returns the rotated query ``[rows, heads,
-        512]`` and, for an index source, the indexer's packed query: E2M1
-        codes ``[rows, 32, 64]``, exponent words ``[rows, 32]`` and scaled
-        FP32 head weights ``[rows, 32]`` (else None)."""
+        :meth:`fronts`) from its input's E4M3 codes and scales: it writes the
+        rows' SWA records into ``swa`` at ``slots``; an index source's also
+        projects the indexer's query from the BF16 input ``x`` and fills its
+        top-k ``select`` (an ``IndexSelection``), after a KV source's
+        ``compress`` (a ``CompressorWrite``). Returns the rotated query
+        ``[rows, heads, 512]``."""
         rows = codes.shape[0]
         q, qc, qs = (t[:rows] for t in self.front_outputs)
         index = None
@@ -451,5 +493,7 @@ class DeepseekV41Monokernel:
             layer_index=layer_id,
             x=x if index is not None else None,
             index_out=index,
+            select=select,
+            compress=compress,
         )
-        return q, index
+        return q

@@ -34,6 +34,8 @@ from tokenspeed_kernel.signature import format_signatures
 # Only an absent AMD package skips the registration; an import error inside
 # an installed one propagates.
 if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
+    # The package defines its dataclasses before it imports this module.
+    from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import CompressorWrite
     from tokenspeed_kernel_amd._extern import extern_compile_options
     from tokenspeed_kernel_amd._triton import compile_ahead
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
@@ -48,6 +50,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         head as _dsv41_head,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        index as _dsv41_index,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         layer as _dsv41_layer,
@@ -90,8 +95,33 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # and head weight scale, or None.
         index: tuple | None
         index_scale: float
+        # A KV source's compressor (w, norm, wk, k_norm), its (ratio, eps,
+        # k_eps), or None.
+        compress: tuple | None
+        compress_dims: tuple
         # The output projections (woa, wob, wob_s), or None.
         head: tuple | None
+
+    @dataclass(frozen=True)
+    class _IndexSelectionShape:
+        """An ``IndexSelection``'s fields, for compiling ahead."""
+
+        kind: str
+        cache: torch.Tensor
+        table: torch.Tensor
+        visible: torch.Tensor
+        candidates: torch.Tensor | None
+        slot_table: torch.Tensor
+        ratio: int
+        slot_pages: int
+        positions: torch.Tensor
+        requests: torch.Tensor
+        rows_out: torch.Tensor
+        lens_out: torch.Tensor
+        slots_out: torch.Tensor
+        blocks_out: torch.Tensor
+        block_lens: torch.Tensor
+        group: int
 
     def _require(cond: bool, what: str) -> None:
         if not cond:
@@ -160,6 +190,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 )
         front, front_eps = _pack_front(t.get("front"), H, world)
         index, index_scale = _pack_index((t.get("front") or {}).get("index"), H)
+        compress, compress_dims = _pack_compress(
+            (t.get("front") or {}).get("compress"), H
+        )
         return _Weights(
             dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
             hc=(fn, scale, base),
@@ -172,6 +205,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             front_eps=front_eps,
             index=index,
             index_scale=index_scale,
+            compress=compress,
+            compress_dims=compress_dims,
             head=_pack_head(t.get("head"), H, world),
         )
 
@@ -224,6 +259,180 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 f"indexer query {name}",
             )
         return tuple(index[name] for name in want), float(index["scale"])
+
+    def _pack_compress(compress: dict | None, H: int):
+        if compress is None:
+            return None, (0, 0.0, 0.0)
+        ratio = compress["ratio"]
+        _require(ratio in (1, 2), "the compressor's ratio")
+        bf16 = torch.bfloat16
+        want = {
+            "w": (bf16, (512 * ratio, H)),
+            "norm": (bf16, (512,)),
+            "wk": (bf16, (128, 512)),
+            "k_norm": (bf16, (128,)),
+        }
+        for name, (dtype, shape) in want.items():
+            tensor = compress[name]
+            _require(
+                tensor.dtype == dtype
+                and tensor.shape == shape
+                and tensor.is_contiguous(),
+                f"compressor {name}",
+            )
+        return tuple(compress[name] for name in want), (
+            ratio,
+            float(compress["eps"]),
+            float(compress["k_eps"]),
+        )
+
+    def _compress_ops(weights, comp, x, rows: int) -> tuple:
+        """``compress.CompressOps``'s fields (its constants apart) for a
+        ``CompressorWrite``, with fresh scratch."""
+        ratio = weights.compress_dims[0]
+        w, norm, wk, k_norm = weights.compress
+        tail = comp.tail
+        _require((tail is not None) == (ratio == 2), "the compressor tail")
+        if tail is not None:
+            _require(
+                tail.dtype == torch.float32
+                and tail.shape[1:] == (2, 2, 512)
+                and tail.stride(3) == 1,
+                "the compressor tail",
+            )
+        for cache, width in ((comp.glb, 288), (comp.idx, 68)):
+            _require(
+                cache.dtype == torch.uint8
+                and cache.shape[1:] == (64, width)
+                and cache.stride(1) == width
+                and cache.stride(2) == 1,
+                "a page-planar global cache",
+            )
+        _require(
+            comp.table.dtype == torch.int32 and comp.table.stride(1) == 1,
+            "the owner's block table",
+        )
+        for t in (
+            comp.pair_positions,
+            comp.pair_requests,
+            comp.previous,
+            comp.read_slots,
+            comp.write_slots,
+            comp.positions,
+            comp.requests,
+        ):
+            _require(t.dtype == torch.int64 and t.shape == (rows,), "the pair plan")
+        tail = tail if tail is not None else comp.glb
+        return (
+            x,
+            w,
+            norm,
+            wk,
+            k_norm,
+            torch.empty(rows, 512 * ratio, dtype=torch.float32, device=x.device),
+            comp.active.view(torch.uint8),
+            comp.pair_positions,
+            comp.pair_requests,
+            comp.previous,
+            comp.read_slots,
+            comp.write_slots,
+            tail,
+            tail.stride(0) if ratio == 2 else 0,
+            tail.stride(1) if ratio == 2 else 0,
+            tail.stride(2) if ratio == 2 else 0,
+            tail.shape[0] if ratio == 2 else 0,
+            comp.positions,
+            comp.requests,
+            comp.table,
+            comp.table.stride(0),
+            comp.table.shape[0],
+            comp.table.shape[1],
+            comp.pages,
+            comp.glb,
+            comp.glb.stride(0),
+            comp.idx,
+            comp.idx.stride(0),
+        )
+
+    def _select_ops(select, index_out, rows: int) -> tuple[tuple, tuple]:
+        """``index.SelectOps``'s fields (its constants apart) for an
+        ``IndexSelection``, with fresh scratch."""
+        _require(
+            select.kind in ("full", "produce", "reindex")
+            and (select.candidates is None) == (select.kind != "reindex"),
+            "the selection's kind",
+        )
+        iq, iqs, iqw = index_out
+        cache, table, visible = select.cache, select.table, select.visible
+        _require(
+            cache.dtype == torch.uint8
+            and cache.shape[1:] == (64, 68)
+            and cache.stride(1) == 68
+            and cache.stride(2) == 1
+            and table.dtype == torch.int32
+            and table.shape[0] == rows
+            and table.stride(1) == 1
+            and visible.dtype == torch.int32
+            and visible.shape == (rows,)
+            and visible.is_contiguous()
+            and select.slot_table.dtype == torch.int32
+            and select.slot_table.stride(1) == 1,
+            "the selection's geometry",
+        )
+        device = iq.device
+        f32 = {"dtype": torch.float32, "device": device}
+        i32 = {"dtype": torch.int32, "device": device}
+        cand = select.candidates
+        if cand is not None:
+            _require(
+                cand.dtype == torch.int32
+                and cand.shape[0] == rows
+                and cand.stride(1) == 1,
+                "the candidate blocks",
+            )
+            width = cand.shape[1] * 8
+        else:
+            width = table.shape[1] * 64
+        c = _dsv41_index.chunks(rows)
+        produce = select.kind == "produce"
+        blocks = select.blocks_out
+        ops = (
+            iq,
+            iqs.view(torch.uint8),
+            iqw,
+            cache,
+            cache.stride(0),
+            cache.shape[0],
+            table,
+            table.stride(0),
+            table.shape[1],
+            visible,
+            cand if cand is not None else table,
+            cand.stride(0) if cand is not None else 0,
+            torch.empty(rows, width, **f32),
+            width,
+            torch.empty(rows, c * 512, **f32),
+            torch.empty(rows, c * 512, **i32),
+            torch.empty(rows, c, **f32),
+            torch.empty(rows * c, 512, **i32),
+            torch.empty(rows * c, **i32),
+            select.rows_out,
+            select.lens_out,
+            select.slots_out,
+            select.positions,
+            select.requests,
+            select.slot_table,
+            select.slot_table.stride(0),
+            select.slot_table.shape[0],
+            select.slot_table.shape[1],
+            select.slot_pages,
+            torch.empty(rows, width // 8 if produce else 1, **f32),
+            torch.empty(rows, **i32),
+            blocks,
+            select.block_lens,
+            blocks.shape[1],
+        )
+        return ops, (cand.shape[1] if cand is not None else -1, select.ratio)
 
     def _pack_head(head: dict | None, H: int, world: int):
         if head is None:
@@ -375,8 +584,13 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # Every FFN plan lays the mailbox out alike (``ffn_plan``).
         front_pairs = 0
         if weights.front is not None:
+            # An index source's front has the selection's regions too.
             front_pairs = _dsv41_layer.front_plan(
-                weights.dims, max_rows, 1, weights.index is not None
+                weights.dims,
+                max_rows,
+                1,
+                "produce" if weights.index is not None else None,
+                weights.compress_dims[0],
             ).scratch_pairs
         return weights, plan.scratch_pairs, front_pairs
 
@@ -488,19 +702,38 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         layer_index: int,
         x: torch.Tensor | None,
         index_out: tuple | None,
+        select: Any,
+        compress: Any,
     ) -> None:
         """Launch one layer's attention front for one decode step on this
         rank: the rotated query to q_out, its normed latent's E4M3 codes and
         exponents to qc_out and qs_out, and the rows' SWA records into swa;
         with index_out, the indexer's packed query and head weights from the
-        BF16 input x. The arguments are those of deepseek_v41_front_decode,
-        with the packed weights in place of the layer."""
+        BF16 input x, and the select's top-k selection. The arguments are
+        those of deepseek_v41_front_decode, with the packed weights in place
+        of the layer."""
         _require(weights.front is not None, "no attention front")
         _require(index_out is None or weights.index is not None, "no indexer query")
+        _require(
+            (index_out is None) == (select is None), "an indexer query and selection"
+        )
+        _require(
+            (compress is None) == (weights.compress is None or select is None),
+            "a KV source's compressor write",
+        )
         wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
         rows = x8.shape[0]
-        plan = _dsv41_layer.front_plan(weights.dims, rows, 1, index_out is not None)
+        chain = 1 if select is None or rows % select.group else select.group
+        plan = _dsv41_layer.front_plan(
+            weights.dims,
+            rows,
+            chain,
+            None if select is None else select.kind,
+            0 if compress is None else weights.compress_dims[0],
+        )
         index_ops = None
+        select_ops, select_dims = None, (-1, 1)
+        compress_ops = None
         if index_out is not None:
             iq, iqs, iqw = index_out
             _require(
@@ -517,6 +750,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 "the indexer query's operands",
             )
             index_ops = (x, *weights.index, iq, iqs.view(torch.uint8), iqw)
+            select_ops, select_dims = _select_ops(select, index_out, rows)
+            if compress is not None:
+                compress_ops = _compress_ops(weights, compress, x, rows)
         _dsv41_layer.launch_gluon_deepseek_v41_front_gfx950(
             plan,
             scratch,
@@ -540,10 +776,14 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 qs_out,
             ),
             index_ops,
+            select_ops,
+            compress_ops,
             swa.stride(0),
             swa.shape[0],
             *weights.front_eps,
             weights.index_scale,
+            select_dims,
+            weights.compress_dims,
             None,
         )
 
@@ -671,7 +911,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         traits=_TRAITS,
     )
     def gluon_deepseek_v41_front_compile_gfx950(
-        weights: _Weights, rows: int, device: torch.device, index: bool
+        weights: _Weights,
+        rows: int,
+        device: torch.device,
+        select: str | None,
+        select_shapes: tuple[int, ...],
     ) -> None:
         """Compile the attention front for rows token rows without running it.
 
@@ -679,8 +923,12 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             weights: The packed weights from the prepare entry point.
             rows: The launch's token rows.
             device: The device to compile for.
-            index: Whether the front also projects the indexer's query.
+            select: None, or the selection kind the front runs.
+            select_shapes: With select, the index table's pages, the
+                candidate blocks a Reindex row, the candidate capacity and
+                the global cache's ratio.
         """
+        index = select is not None
         _require(not index or weights.index is not None, "no indexer query")
         H = weights.dims.hidden
         heads = _dsv41_front.local_heads(weights.dims.world)
@@ -689,17 +937,83 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         rows_i64 = torch.empty(rows, dtype=torch.int64, device=device)
         swa = torch.empty(1, 64, 528, dtype=torch.uint8, device=device)
         wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
-        plan = _dsv41_layer.front_plan(weights.dims, rows, 1, index)
+        c_ratio = weights.compress_dims[0] if index else 0
+        group = select_shapes[4] if index else 1
+        chain = 1 if rows % group else group
+        plan = _dsv41_layer.front_plan(weights.dims, rows, chain, select, c_ratio)
         index_ops = (torch.empty(16, dtype=torch.int64, device=device),)
+        select_ops, select_dims = index_ops, (-1, 1)
+        compress_ops = index_ops
         if index:
             u8 = {"dtype": torch.uint8, "device": device}
+            i32 = {"dtype": torch.int32, "device": device}
+            f32 = {"dtype": torch.float32, "device": device}
+            index_out = (
+                torch.empty(rows, 32, 64, **u8),
+                torch.empty(rows, 32, **i32),
+                torch.empty(rows, 32, dtype=torch.float32, device=device),
+            )
             index_ops = (
                 torch.empty(rows, H, dtype=torch.bfloat16, device=device),
                 *weights.index,
-                torch.empty(rows, 32, 64, **u8),
-                torch.empty(rows, 32, 4, **u8),
-                torch.empty(rows, 32, dtype=torch.float32, device=device),
+                index_out[0],
+                index_out[1].view(torch.uint8),
+                index_out[2],
             )
+            # Placeholders that specialize as the serving operands do.
+            pages, cand_blocks, capacity, ratio, group = select_shapes
+            produce = select == "produce"
+            select_ops, select_dims = _select_ops(
+                _IndexSelectionShape(
+                    kind=select,
+                    cache=torch.empty(32, 64, 68, **u8),
+                    table=torch.empty(rows, pages, **i32),
+                    visible=torch.empty(rows, **i32),
+                    candidates=(
+                        torch.empty(rows, cand_blocks, **i32)
+                        if select == "reindex"
+                        else None
+                    ),
+                    slot_table=torch.empty(48, pages, **i32),
+                    ratio=ratio,
+                    slot_pages=33,
+                    positions=rows_i64,
+                    requests=rows_i64,
+                    rows_out=torch.empty(rows, 512, **i32),
+                    lens_out=torch.empty(rows, **i32),
+                    slots_out=torch.empty(rows, 512, **i32),
+                    blocks_out=torch.empty(rows, capacity if produce else 0, **i32),
+                    block_lens=torch.empty(rows, **i32),
+                    group=group,
+                ),
+                index_out,
+                rows,
+            )
+            if c_ratio:
+                i64 = {"dtype": torch.int64, "device": device}
+                pairs = [torch.empty(rows, **i64) for _ in range(7)]
+                compress_ops = _compress_ops(
+                    weights,
+                    CompressorWrite(
+                        active=torch.empty(rows, dtype=torch.bool, device=device),
+                        pair_positions=pairs[0],
+                        pair_requests=pairs[1],
+                        previous=pairs[2],
+                        read_slots=pairs[3],
+                        write_slots=pairs[4],
+                        tail=(
+                            torch.empty(32, 2, 2, 512, **f32) if c_ratio == 2 else None
+                        ),
+                        positions=pairs[5],
+                        requests=pairs[6],
+                        table=torch.empty(48, pages, **i32),
+                        pages=33,
+                        glb=torch.empty(32, 64, 288, **u8),
+                        idx=torch.empty(32, 64, 68, **u8),
+                    ),
+                    index_ops[0],
+                    rows,
+                )
         compile_ahead(
             _dsv41_layer.gluon_deepseek_v41_front_gfx950,
             torch.empty(16, dtype=torch.int64, device=device),
@@ -723,12 +1037,16 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 torch.empty(rows, 40, dtype=torch.uint8, device=device),
             ),
             index_ops,
+            select_ops,
+            compress_ops,
             swa.stride(0),
             swa.shape[0],
             None,
             plan.key,
             *weights.front_eps,
             weights.index_scale,
+            select_dims,
+            weights.compress_dims,
             num_warps=_dsv41_layer.NUM_WARPS,
             **extern_compile_options(),
         )

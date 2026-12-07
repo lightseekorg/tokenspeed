@@ -69,9 +69,12 @@ seam. With `--decode-monokernel`, every decoder layer of a decode step of
 FFN launch from the rotated query. A layer entered from the previous
 launch's boundary takes its input from it; the others (the first layer, and
 the layers after an Engram write or a stage end) compute it with the
-regular mHC entry. An index source's front also projects its indexer's
-query (packed for the scorer); between the launches, an index or KV source
-runs its compressor and its index selection with the regular code. The attention
+regular mHC entry. A KV source's front also writes its compressed rows
+(the compressor, the index key and both cache packs), and an index source's
+projects its indexer's query and selects its top-k rows (the scores, the
+radix selects, the candidate source's block select and the global slots),
+which the backend records as the layer's selection
+(`fused_compressor_write`, `fused_index_selection`). The attention
 backend hands the core its operands (`decode_core_inputs`: the window's
 slots, the global cache and the layer's top-k selection, which a Reuse layer
 takes from its index source; a window-only layer has no global rows). Other
@@ -132,6 +135,13 @@ The front's stages, in plan order (`layer.FRONT_BASES`):
 | `wqb` | `front.py` | heads x 16 (256 at TP4, two rounds at TP2) | 32 query columns, rounded to BF16, then the RoPE of each head's dims 448... |
 | `iqw` | `front.py` | 32 (an index source) | A head's `weights_proj` column of every row, rounded to BF16, scaled and rounded again: the scorer's FP32 head weight. |
 | `iqb` | `front.py` | 128 (an index source) | 32 columns of the indexer's `wq_b` (a quarter head), rounded to BF16, the RoPE of the head's dims 64.., then their MXFP4 group as the scorer packs it. |
+| `cpj` | `compress.py` | 32 (ratio 2) or 16 (a KV source) | 32 columns of the compressor's BF16 projection, four K splits added in order. |
+| `cwr` | `compress.py` | 1 a row (a KV source) | The row's latent (the gated pool of its pair and its norm at ratio 2, the norm at 1), its RoPE'd global row and its index key (`wk`, the key norm, the RoPE), packed into the caches at its slot. |
+| `ctl` | `compress.py` | 1 a row (ratio 2) | The row's projection into the compressor tail, after every row's pool. |
+| `isc` | `index.py` | rows / group x S | Every S-th 512-key chunk of a group's scored keys (a request's rows of a Full source share the keys): the head weights' sum of the ReLU of the MXFP4 products, to the logits. |
+| `isl` | `index.py` | rows x C | The top 512 of a C-th of a row's logits (the radix select), and a full chunk's least pick. |
+| `ibm`, `ibs` | `index.py` | rows x C, 1 a row (the candidate source) | The 8-row blocks' maxima, then the row's best blocks: the Reindex sources' candidates. |
+| `imr` | `index.py` | 1 a row | The top 512 of the chunks' picks at or above their least full-chunk pick, position-sorted, and their global slots. |
 
 ## Placement
 
