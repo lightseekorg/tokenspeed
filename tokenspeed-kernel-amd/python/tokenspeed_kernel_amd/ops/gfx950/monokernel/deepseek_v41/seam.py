@@ -131,7 +131,7 @@ def tail_stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, .
             "join",
             tasks(hidden),
             join,
-            reads=("mpart", "mflag", "fmx"),
+            reads=("mpart", "mflag", "spart", "sflag", "fmx"),
             writes=("yw2", "yflag2", "sp2"),
         ),
         Stage("amix", rows, amix, reads=("sp2",)),
@@ -314,6 +314,8 @@ def seam_stage(
         fr = gl.arange(0, RP, gl.SliceLayout(1, jl))[:, None]
         fs = gl.arange(0, W, gl.SliceLayout(0, jl))[None, :]
         mb.poll_flags("mflag", mb.row_offset(fr) + fs * (H // 64) + task // 2)
+        # A flag a shd task (64 columns).
+        mb.poll_flags("sflag", fs * (H // 64) + task // 2 + fr * 0)
     else:
         fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
         src = gl.arange(0, W, fl)
@@ -325,12 +327,17 @@ def seam_stage(
     wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
     total = gl.zeros([RP, COLUMNS], gl.float32, cl)
     for p in gl.static_range(W):
-        got = mb.load_words(
-            PART,
-            (2 * mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[None, :],
-        )
+        at = (2 * mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[None, :]
+        got = _words_to_cols(mb.load_words(PART, at))
+        if JOIN:
+            # The rank's routed and shared partials added and rounded.
+            got = (
+                (got + _words_to_cols(mb.load_words("spart", at)))
+                .to(gl.bfloat16)
+                .to(gl.float32)
+            )
         # Rank order 0, 1, .. from +0.0, as the regular path's fold.
-        total += _words_to_cols(got)
+        total += got
     a = total.to(gl.bfloat16).to(gl.float32)
     # res'[o] = post[o] * a, then an FMA a input stream (mhc_post).
     outs = ()

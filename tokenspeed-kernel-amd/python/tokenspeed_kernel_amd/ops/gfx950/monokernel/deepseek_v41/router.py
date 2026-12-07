@@ -36,7 +36,11 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims, moe_input
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    dims,
+    moe_input,
+    seam,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 cdna4 = gl.amd.cdna4
@@ -66,7 +70,7 @@ def stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
             "router",
             router_tasks(hidden),
             router,
-            reads=("xw", "xflag"),
+            reads=("rs", "yw", "yflag"),
             writes=("lg",),
         ),
         Stage("topk", rows, topk, reads=("lg",), writes=("rt",)),
@@ -80,8 +84,10 @@ class RouterOps:
 
 
 @gluon.jit
-def router_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of router, for every row."""
+def router_stage(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
+    """Task ``task`` of router, for every row: its slice of the MoE input
+    ``x = bf16(y rs w)`` from the seam's ``y`` (as xq computes it, so the
+    router does not wait on xq)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -102,24 +108,40 @@ def router_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     bn = b * BLOCK + gl.arange(0, BLOCK, layout=gl.SliceLayout(0, dot_b))[None, :]
     # The weight tile issues before the poll.
     w = cdna4.buffer_load(ops.gate_w, bn * H + k0 + bk)
+    xl: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [NW, 1], [1, 0])
+    xk = gl.arange(0, SLICE, layout=gl.SliceLayout(0, xl))
+    nw = gl.load(nops.norm_w + k0 + xk).to(gl.float32)[None, :]
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    q = gl.arange(0, SLICE // moe_input.COLUMNS, lanes)
-    mb.poll_flags("xflag", s * (SLICE // moe_input.COLUMNS) + q)
+    q = gl.arange(0, SLICE // seam.COLUMNS, lanes)
+    mb.poll_flags("yflag", s * (SLICE // seam.COLUMNS) + q)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    xr = gl.arange(0, RP, layout=gl.SliceLayout(1, xl))
+    rs = mb.poll("rs", mb.row_offset(gl.minimum(xr, R - 1))).to(
+        gl.float32, bitcast=True
+    )
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
-    # The rows' x of the slice, BF16 from xw's words.
-    xbf = (mb._words("xw")).to(gl.pointer_type(gl.bfloat16), bitcast=True)
+    # The rows' y of the slice (BF16 pairs as words), then x as xq rounds it.
     # Wave w multiplies rows 16 w .. 16 w + 15: each row's MFMA chain is
     # the regular partial's.
-    rows = gl.arange(0, 16 * NW, layout=gl.SliceLayout(1, dot_a))[:, None]
-    ak = gl.arange(0, SLICE, layout=gl.SliceLayout(0, dot_a))[None, :]
-    a = cdna4.buffer_load(
-        xbf,
-        4 * mb.row_offset(rows) + moe_input.x16_word(H) * 2 + k0 + ak,
-        mask=rows < R,
-        other=0.0,
-        cache=".cv",
+    yw = mb.load_words(
+        "yw",
+        (2 * mb.row_offset(gl.minimum(xr, R - 1)) + k0 // 2)[:, None]
+        + xk[None, :] // 2,
     )
+    y = gl.where(
+        (xk % 2 == 0)[None, :],
+        (yw << 16).to(gl.float32, bitcast=True),
+        (yw & -65536).to(gl.float32, bitcast=True),
+    )
+    x = ((y * rs[:, None]) * nw).to(gl.bfloat16)
+    # Through LDS into the MFMA rows; rows past the launch's are not stored.
+    x_smem = gl.allocate_shared_memory(
+        gl.bfloat16, [16 * NW, SLICE], gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    )
+    x_smem.slice(0, RP, 0).store(x)
+    gl.barrier()
+    a = x_smem.load(dot_a)
     acc = cdna4.mfma(a, w, gl.zeros([16 * NW, BLOCK], gl.float32, mfma))
     out_rows = gl.arange(0, 16 * NW, layout=gl.SliceLayout(1, mfma))[:, None]
     cn = gl.arange(0, BLOCK, layout=gl.SliceLayout(0, mfma))[None, :]

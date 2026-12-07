@@ -85,8 +85,8 @@ ORDER = (
     "aput",
     "seam",
     "nrm",
-    "xq",
     "router",
+    "xq",
     "shu",
     "topk",
     "sha",
@@ -103,8 +103,8 @@ ORDER_TAIL = (
     "aput",
     "seam",
     "nrm",
-    "xq",
     "router",
+    "xq",
     "shu",
     "topk",
     "mix",
@@ -134,7 +134,9 @@ BASES = {
     "topk": 140,
     "sha": 160,
     "up": 0,
-    "shd": 0,
+    # Past the CTAs of the routed up tasks (a launch's experts come first):
+    # the routed down tasks there do not wait behind it.
+    "shd": 176,
     "down": 0,
     "red": 96,
     "mix": 200,
@@ -242,8 +244,8 @@ def ffn_plan(
         rows=rows,
         chain=chain,
         world=dims.world,
-        peers=seam.PEERS + experts.PEERS + engram.PEERS,
-        flags=seam.FLAGS + experts.FLAGS + engram.FLAGS,
+        peers=seam.PEERS + shared.PEERS + experts.PEERS + engram.PEERS,
+        flags=seam.FLAGS + shared.FLAGS + experts.FLAGS + engram.FLAGS,
         dims=dims,
     )
 
@@ -352,15 +354,15 @@ def gluon_deepseek_v41_ffn_gfx950(
         if active:
             moe_input.nrm_stage(mb.row(task), H, RMS_EPS_C, "nrm")
     gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "router"):
+        task, active = schedule.stage_task(PLAN, "router")
+        if active:
+            router.router_stage(mb, task, rops, nops, H, "router")
+    gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "xq"):
         task, active = schedule.stage_task(PLAN, "xq")
         if active:
             moe_input.xq_stage(mb, task, nops, H, "xq")
-    gl.amd.hint.sched_barrier()
-    if schedule.has_stage(PLAN, "router"):
-        task, active = schedule.stage_task(PLAN, "router")
-        if active:
-            router.router_stage(mb, task, rops, H, "router")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "shu"):
         task, rounds = schedule.stage_rounds(PLAN, "shu")
@@ -388,13 +390,20 @@ def gluon_deepseek_v41_ffn_gfx950(
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "up"):
         task, rounds = schedule.stage_rounds(PLAN, "up")
+        if schedule.rows(PLAN) > 1:
+            rounds = gl.minimum(
+                rounds,
+                experts.live_rounds(
+                    mb, task, 2 * INTER // experts.up_n(schedule.rows(PLAN))
+                ),
+            )
         for i in range(rounds):
             experts.up_stage(mb, task + i * G, eops, H, INTER, "up")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "shd"):
         task, active = schedule.stage_task(PLAN, "shd")
         if active:
-            shared.shd_stage(mb, task, sops, H, INTER, "shd")
+            shared.shd_stage(mb, task, sops, H, INTER, RANK, "shd")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "down"):
         task, rounds = schedule.stage_rounds(PLAN, "down")

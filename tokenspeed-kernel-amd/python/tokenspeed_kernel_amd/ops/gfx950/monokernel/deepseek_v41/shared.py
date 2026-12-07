@@ -51,7 +51,7 @@ cdna4 = gl.amd.cdna4
 SPLITS = gl.constexpr(5)  # the regular GEMM's K splits of the up projection
 UP_COLUMNS = gl.constexpr(32)  # gate / up columns of a shu task
 ACT_COLUMNS = gl.constexpr(32)  # intermediate columns of a sha task
-DOWN_COLUMNS = gl.constexpr(32)  # output columns of a shd task
+DOWN_COLUMNS = gl.constexpr(64)  # output columns of a shd task
 LIMIT = gl.constexpr(dims.SWIGLU_LIMIT)
 
 
@@ -69,8 +69,14 @@ def regions(hidden: int, inter: int) -> tuple[tuple[str, int], ...]:
         ("shp", int(SPLITS) * 2 * inter),  # FP32 [split][gate | up column]
         ("hsw", -(-hsw_words(inter) // 2)),  # words
         ("hflag_s", inter // int(ACT_COLUMNS)),  # row 0: a flag a sha task
-        ("sd", hidden // 2),  # BF16 pairs of the shared expert's output
+        # [source rank][H / 2 words]: the ranks' shared expert outputs (words)
+        ("spart", 4 * hidden // 4),
+        ("sflag", 4 * (hidden // int(DOWN_COLUMNS))),  # row 0: [rank][shd task]
     )
+
+
+PEERS = ("spart", "sflag")
+FLAGS = ("sflag",)
 
 
 def stages(
@@ -91,7 +97,7 @@ def stages(
             hidden // int(DOWN_COLUMNS),
             shd,
             reads=("hsw", "hflag_s"),
-            writes=("sd",),
+            writes=("spart", "sflag"),
         ),
     )
 
@@ -425,8 +431,18 @@ def sha_stage(mb, task, INTER: gl.constexpr, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def shd_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of shd: output columns ``32 task ..`` of every row."""
+def shd_stage(
+    mb,
+    task,
+    ops,
+    H: gl.constexpr,
+    INTER: gl.constexpr,
+    RANK: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Task ``task`` of shd: output columns ``64 task ..`` of every row, this
+    rank's partial to every rank's ``spart`` (the fold adds it to the
+    rank's routed partial, off the routed experts' path)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -450,6 +466,7 @@ def shd_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.con
     h8 = mb._words("hsw").to(gl.pointer_type(gl.uint8), bitcast=True)
     sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
     wl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [NW, 1], [1, 0])
+    W: gl.constexpr = schedule.world(mb.plan)
     for t in gl.static_range((R + 15) // 16):
         a_smem, s_smem = _stage_groups(
             h8,
@@ -467,7 +484,10 @@ def shd_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.con
         word = gl.convert_layout(word, wl)
         wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))[:, None]
         wc = gl.arange(0, DOWN_COLUMNS // 2, gl.SliceLayout(0, wl))[None, :]
-        mb.put(
-            "sd", mb.row_offset(wr) + task * (DOWN_COLUMNS // 2) + wc, word, mask=wr < R
+        index = (
+            2 * mb.row_offset(wr) + RANK * (H // 2) + task * (DOWN_COLUMNS // 2) + wc
         )
+        for p in gl.static_range(W):
+            mb.store_words_peer("spart", p, index, word, mask=wr < R)
+    mb.raise_flag_peers("sflag", RANK * (H // DOWN_COLUMNS) + task)
     mb.stamp(STAGE, trace.END)

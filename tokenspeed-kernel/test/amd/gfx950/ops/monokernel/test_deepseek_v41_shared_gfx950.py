@@ -170,8 +170,9 @@ def test_shared_expert_matches_regular_kernels(rows):
     want = _regular_mm(
         got_codes.view(torch.float8_e4m3fn), got_scales.contiguous(), w2, w2_s
     )
+    # Rank 0's partial in spart (every peer is this rank here).
     sd = torch.stack(
-        [payloads(scratch, plan, "sd", H // 2, tag, row=r) for r in range(rows)]
+        [words(scratch, plan, "spart", H // 2, row=r) for r in range(rows)]
     ).view(torch.bfloat16)
     torch.testing.assert_close(
         sd.float(),

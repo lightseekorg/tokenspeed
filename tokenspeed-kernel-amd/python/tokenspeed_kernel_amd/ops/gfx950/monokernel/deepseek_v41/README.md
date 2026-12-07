@@ -96,14 +96,14 @@ One launch has 256 CTAs of 8 warps. The stages, in plan order:
 | `seam` | `seam.py` | 160 | The ranks' partials folded in rank order; the attention post (`mhc_post`'s FMA order); the FFN input's collapse `y` (rounded to BF16, as `mhc_apply_pre`); partial sums of `y^2`, the 24 mixes and the streams' squares. |
 | `nrm` | `moe_input.py` | 1 a row | The FFN norm's scale. |
 | `xq` | `moe_input.py` | 40 | The MoE input `bf16(y rs w)` as BF16, MXFP4 and group-32 E4M3, as words under a flag a task. |
-| `router` | `router.py` | 240 | 16 experts over a 512-wide K slice: one BF16 MFMA chain from zero (the regular split-K router's partial). |
+| `router` | `router.py` | 240 | 16 experts over a 512-wide K slice of `x`, which it computes from the seam's `y` and nrm's scale as xq does: one BF16 MFMA chain from zero (the regular split-K router's partial). |
 | `shu` | `shared.py` | 180 at TP4, 360 at TP2 (two rounds) | 32 of the shared expert's gate / up columns over one of the regular MXFP8 GEMM's 5 K splits. |
 | `topk` | `router.py` | 1 a row | The slices summed in order, sqrt-softplus scores, top 6 with the bias, renormalized x 1.5. |
 | `sha` | `shared.py` | 18 | The splits summed in order, SwiGLU (limit 10), group-32 E4M3. |
 | `up` | `experts.py` | rows x 6 x 18 (x 9 past one row) | A route's 64 interleaved gate / up columns at one row: the regular stage 1's MXFP4 chain over K, SwiGLU and MXFP4 quantization. Past one row, 128 columns of one of the launch's distinct experts, for every row that picked it (one MFMA row a pick, the same chain); the tasks past the last distinct expert do nothing. |
-| `shd` | `shared.py` | 160 | The shared expert's down projection of 32 columns. |
-| `down` | `experts.py` | rows x 80 (x 40 past one row) | 64 output columns of a row (128 past one row): the 6 routes' chains, each rounded to BF16 and weighted, in route order (the regular slot-parallel stage 2), plus the shared expert's output; the partial to every rank. |
-| `red` | `experts.py` | 80 | The ranks' MoE partials folded in rank order: the launch's output. |
+| `shd` | `shared.py` | 80 | The shared expert's down projection of 64 columns, this rank's partial to every rank. |
+| `down` | `experts.py` | rows x 80 (x 40 past one row) | 64 output columns of a row (128 past one row): the 6 routes' chains, each rounded to BF16 and weighted, in route order (the regular slot-parallel stage 2); the routed partial to every rank. |
+| `red` | `experts.py` | 80 | Each rank's routed and shared partials added and rounded, folded in rank order: the launch's output. |
 | `mix` | `seam.py` | 1 a row | The FFN sublayer's mixes (sigmoid, softmax, 20 Sinkhorn steps). Last: only an output. |
 
 A launch from the rotated query starts with the attention core and the
