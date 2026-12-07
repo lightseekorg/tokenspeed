@@ -173,12 +173,24 @@ def triton_kpool_decode_append(
 
 @functools.lru_cache(maxsize=1)
 def _load_gvr_topk():
-    from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
-        gvr_decode_topk,
-        has_gvr_topk,
-    )
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
 
-    return gvr_decode_topk, has_gvr_topk
+    return cute_dsl
+
+
+def _use_gvr_topk(topk_pools: int) -> bool:
+    # The FP32 prefill fallback stores four int32 indices per vector.
+    return topk_pools % 4 == 0 and _load_gvr_topk().has_gvr_topk()
+
+
+def warmup_dense_kpool_decode_fallback(topk_pools: int, device: torch.device) -> None:
+    """Warm the first dense decode of a server that only prefills during startup."""
+    if _use_gvr_topk(topk_pools):
+        from tokenspeed_kernel.platform import pdl_enabled
+
+        _load_gvr_topk().warmup_gvr_prefill_topk(
+            topk_pools, torch.float32, device, pdl=pdl_enabled()
+        )
 
 
 @triton.jit(
@@ -316,8 +328,7 @@ def _select_pools_dense(
             )
         elif use_gvr_topk:
             assert pool_indices is not None
-            gvr_decode_topk, _ = _load_gvr_topk()
-            gvr_decode_topk(
+            _load_gvr_topk().gvr_decode_topk(
                 logits,
                 pool_lens[start:end],
                 q_len_per_req=1,
@@ -486,8 +497,7 @@ def dense_kpool_decode_topk(
         num_tokens,
         q_len_per_req,
     )
-    _, has_gvr_topk = _load_gvr_topk()
-    use_gvr = logical_topk is None and has_gvr_topk()
+    use_gvr = logical_topk is None and _use_gvr_topk(topk_pools)
     if use_gvr or logical_topk is not None or torch.cuda.is_current_stream_capturing():
         max_num_pools = max(index_block_table.shape[1] * int(page_size), 1)
         if max_seq_len is not None:

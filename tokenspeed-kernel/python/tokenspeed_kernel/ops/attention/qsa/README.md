@@ -183,6 +183,11 @@ before producer-owned reads and signals after output stores.
 
 ## PrimTS plan preparation
 
+On SM100 and SM103, PrimTS QSA supports E4M3 FP8 Q and KV with BF16 output.
+The kernel API takes the FP8 query descale as `q_scale`. Set
+`TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY=1` with `--kv-cache-dtype fp8_e4m3`
+to cast the prepared target Q to E4M3 at unit scale before sparse attention.
+
 FlashInfer 0.7.6rc1 PrimTS supports D256 FP4 KV with BF16 Q on SM100/SM103.
 It consumes the logical candidate metadata shared with BF16 QSA and reads the
 packed cache through HND views. For D256 FlatKV, every K and V head holds

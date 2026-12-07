@@ -73,6 +73,7 @@ __all__ = [
     "gvr_prefill_topk",
     "has_cute_dsl_decode_topk",
     "has_gvr_topk",
+    "warmup_gvr_prefill_topk",
 ]
 
 
@@ -165,7 +166,7 @@ def _gvr_workspace(device: torch.device) -> torch.Tensor:
     default (``_ws_keep``, the int32 view GVR allocates otherwise), so launches
     that take the default, such as GVR's prefill warmup, share it.
     """
-    index = device.index
+    index = torch.cuda.current_device() if device.index is None else device.index
     workspace = _gvr_host._ws_keep.get(index)
     if workspace is None:
         if torch.cuda.is_current_stream_capturing():
@@ -197,11 +198,12 @@ def gvr_decode_topk(
     may be selected. The row count fixes GVR's decode plan, so under kernel
     warmup the call first runs every smaller multiple of ``q_len_per_req`` rows
     of ``logits`` that is not compiled yet: a warmup decode at the largest batch
-    compiles every batch. Otherwise a batch compiles on its first decode before
-    serving, as the CUDA graph batches do. Serving never compiles: a batch
-    without a decode plan then, such as an eager batch above the largest CUDA
-    graph, selects through GVR's prefill plans, compiled along with the first
-    decode plan (``_gvr_decode_topk_via_prefill``).
+    compiles every batch. CUDA graph capture also prepares its decode batch sizes.
+    A serving batch without a decode plan, such as an eager batch above the
+    largest CUDA graph, selects through GVR's prefill plans
+    (``_gvr_decode_topk_via_prefill``). Once those plans are warm, serving does
+    not compile new per-batch decode plans. A prefill-only startup that bypasses
+    GVR can leave the first eager serving call to compile prefill plans.
 
     Args:
         logits: FP32 or BF16 ``[requests * q_len_per_req, columns]`` scores with
@@ -226,8 +228,7 @@ def gvr_decode_topk(
             plan; run one eager call (kernel warmup) before capture.
     """
     workspace = _gvr_workspace(logits.device)
-    # GVR's 16-bit kernels take no PDL.
-    pdl = logits.dtype == torch.float32 and pdl_enabled()
+    pdl = pdl_enabled()
     if not _gvr_host.varlen_ready(
         logits, out, q_len_per_req, max_seq_len=max_seq_len, pdl=pdl
     ):
@@ -242,9 +243,7 @@ def gvr_decode_topk(
         if not torch.cuda.is_current_stream_capturing():
             # The plans of serving's batches without a decode plan
             # (_gvr_decode_topk_via_prefill); once per top-k width and dtype.
-            _gvr_host.warmup_prefill(
-                out.shape[1], _GVR_PREFILL_WARMUP_COLUMNS, dtype=logits.dtype
-            )
+            warmup_gvr_prefill_topk(out.shape[1], logits.dtype, logits.device, pdl=pdl)
     if is_warming_up():
         for rows in range(q_len_per_req, logits.shape[0], q_len_per_req):
             if not _gvr_host.varlen_ready(
@@ -287,12 +286,12 @@ def _gvr_decode_topk_via_prefill(
 ) -> torch.Tensor:
     """``gvr_decode_topk`` of a serving batch without a decode plan.
 
-    Serving never compiles a kernel per batch shape
-    (``tokenspeed_kernel.compile_monitor``; ``ops/gemm`` routes its eager rows
-    alike), and GVR's decode plans follow the row count. Its prefill plans
-    follow only the row count's tier and a power-of-two bucket of
-    ``max_seq_len``, all compiled before serving. Each row selects among its
-    causal window ``[0, n)``: the same exact selection.
+    GVR's decode plans follow the row count. This fallback uses prefill plans,
+    keyed by the row count's tier and a power-of-two bucket of ``max_seq_len``.
+    Once those plans are warm, new serving batch shapes need no decode-plan
+    compilation. A startup that never reaches GVR may leave prefill plans
+    unwarmed. Each row selects among its causal window ``[0, n)``: the same
+    exact selection.
     """
     offsets = torch.arange(
         1 - q_len_per_req, 1, device=seq_lens.device, dtype=torch.int32
@@ -312,6 +311,27 @@ def _gvr_decode_topk_via_prefill(
 # Decode warms the prefill plans with the same width, so a role that also
 # prefills compiles them once.
 _GVR_PREFILL_WARMUP_COLUMNS = 1 << 20
+
+
+def warmup_gvr_prefill_topk(
+    topk: int, dtype: torch.dtype, device: torch.device, *, pdl: bool
+) -> None:
+    """Warm the prefill and decode fallback plans for this K, score dtype and PDL mode.
+
+    Args:
+        topk: Number of selected elements per row.
+        dtype: Logits score dtype (``torch.float32`` or ``torch.bfloat16``).
+        device: Target CUDA device on which to allocate the workspace and compile.
+        pdl: Whether to compile plans with Programmatic Dependent Launch enabled.
+
+    Returns:
+        None.
+    """
+    with torch.cuda.device(device):
+        _gvr_workspace(device)
+        _gvr_host.warmup_prefill(
+            topk, _GVR_PREFILL_WARMUP_COLUMNS, dtype=dtype, pdl=pdl
+        )
 
 
 def gvr_prefill_topk(
@@ -350,16 +370,16 @@ def gvr_prefill_topk(
             warmup) before capture.
     """
     workspace = _gvr_workspace(logits.device)
+    pdl = pdl_enabled()
     if is_warming_up():
-        _gvr_host.warmup_prefill(
-            out.shape[1], _GVR_PREFILL_WARMUP_COLUMNS, dtype=logits.dtype
-        )
+        warmup_gvr_prefill_topk(out.shape[1], logits.dtype, logits.device, pdl=pdl)
     _gvr_host.run_prefill(
         logits,
         row_starts,
         row_ends,
         out,
         max_row_len=max_row_keys,
+        pdl=pdl,
         workspace=workspace,
     )
     return out

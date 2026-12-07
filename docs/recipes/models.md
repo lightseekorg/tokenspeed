@@ -1,13 +1,32 @@
 # Model recipes
 
 Choose a model, your hardware, and the features you need to generate a launch
-command. Each command starts from a validated configuration in the model's
-recipe page, which also explains the configuration and its tuning options.
+command. Hardware without a command for the selected model is unavailable.
+Each model's recipe page has the same builder for that model and explains the
+configuration and its tuning options.
 
 <RecipeBuilder />
 
 The commands are templates. Validate exact model IDs, checkpoint formats, and
 backend choices against the build you deploy.
+
+## Supported hardware
+
+The builder offers four hardware platforms. A command for one platform also
+applies to the GPUs that share its architecture:
+
+| Hardware | Vendor | Also applies to |
+| --- | --- | --- |
+| GB200 | NVIDIA | B200 (SM100) |
+| GB300 | NVIDIA | B300 (SM103) |
+| Vera Rubin | NVIDIA | SM107 GPUs |
+| MI355X | AMD | MI350X (gfx950) |
+
+Each configuration states the GPU count and node layout that its command
+expects. Recipes for other hardware, such as
+[Kimi K3 on Hopper](../guides/kimi-k3-hopper-pd.md) and
+[Qwen3-0.6B on Ascend NPU](qwen3.md#qwen3-06b-on-ascend-npu), are fixed
+procedures on their own pages.
 
 ## All recipes
 
@@ -16,7 +35,7 @@ Beam heading). Keep them when you edit this list. -->
 
 ### Muse Spark Open
 
-[Serve Muse Spark Open on AMD or NVIDIA](muse-spark-open.md) with MXFP4 on
+[Serve Muse Spark Open on AMD or NVIDIA](muse-spark-open.md): Use MXFP4 on
 MI355X GPUs or NVFP4 on B300 GPUs.
 
 ### Inkling

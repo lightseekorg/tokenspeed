@@ -45,12 +45,45 @@ from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (  # noqa: E402
     _causal_row_lengths,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
+from tokenspeed_kernel.platform import pdl_enabled  # noqa: E402
 
 if not cute_dsl.has_gvr_topk():
     pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7", allow_module_level=True)
 
 # Block-table capacity: the envelope every call of a server shares.
 WIDTH = 1 << 17
+
+
+@pytest.fixture(params=[False, True], ids=["pdl-off", "pdl-on"])
+def pdl_mode(request):
+    previous = pdl_enabled()
+    pdl_enabled(request.param)
+    try:
+        yield
+    finally:
+        pdl_enabled(previous)
+
+
+def test_deterministic_gvr_rejects_pdl():
+    from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+        gvr_topk_decode_self_sampling_host as host,
+    )
+
+    logits = torch.zeros(1, 4096, device="cuda")
+    out = torch.empty(1, 512, dtype=torch.int32, device="cuda")
+    ends = torch.full((1,), 4096, dtype=torch.int32, device="cuda")
+    starts = torch.zeros_like(ends)
+    opts = {"deterministic": True, "pdl": True}
+    assert not host.varlen_ready(logits, out, max_seq_len=4096, **opts)
+    assert not host.prefill_ready(logits, out, max_row_len=4096, **opts)
+    with pytest.raises(ValueError, match="deterministic mode does not support PDL"):
+        host.run_varlen(logits, ends, out, max_seq_len=4096, **opts)
+    with pytest.raises(ValueError, match="deterministic mode does not support PDL"):
+        host.run_prefill(logits, starts, ends, out, max_row_len=4096, **opts)
+    with pytest.raises(ValueError, match="deterministic mode does not support PDL"):
+        host.warmup_varlen(512, 4096, **opts)
+    with pytest.raises(ValueError, match="deterministic mode does not support PDL"):
+        host.warmup_prefill(512, 4096, **opts)
 
 
 def _fill(logits: torch.Tensor, row_lengths: torch.Tensor, seed: int) -> None:
@@ -108,7 +141,7 @@ def test_decode_selects_the_top_of_each_window(dtype, q_len_per_req, topk) -> No
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_decode_warmup_compiles_every_smaller_batch(dtype) -> None:
+def test_decode_warmup_compiles_every_smaller_batch(dtype, pdl_mode) -> None:
     q_len_per_req = 2
     logits, seq_lens, _ = _decode_case([3000] * 6, q_len_per_req, dtype, seed=7)
     with kernel_warmup(enabled=True):
@@ -125,7 +158,7 @@ def test_decode_warmup_compiles_every_smaller_batch(dtype) -> None:
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_serving_decode_without_a_plan_selects_through_prefill_plans(
-    dtype, monkeypatch
+    dtype, monkeypatch, pdl_mode
 ) -> None:
     q_len_per_req = 3
     logits, seq_lens, _ = _decode_case([5000] * 2, q_len_per_req, dtype, seed=21)
@@ -210,11 +243,21 @@ def test_prefill_selects_the_top_of_each_range(dtype, topk) -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_prefill_warmup_compiles_every_plan(dtype) -> None:
+def test_prefill_warmup_compiles_every_plan(dtype, pdl_mode) -> None:
     logits, row_starts, row_ends = _prefill_case([0, 0], [2100, 3000], dtype, seed=3)
     with kernel_warmup(enabled=True):
         _prefill_select(logits, row_starts, row_ends, 2048)
     with assert_no_cute_compile():
+        # A prefill with only short rows must find its launcher during capture.
+        scores, starts, ends = _prefill_case([0, 1], [0, 15], dtype, seed=17)
+        short_out = torch.empty(2, 2048, dtype=torch.int32, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cute_dsl.gvr_prefill_topk(
+                scores, starts, ends, max_row_keys=15, out=short_out
+            )
+        graph.replay()
+        _prefill_check(scores, starts, ends, short_out)
         # Row counts within a wave, within two waves and past them; longest
         # rows in each width bucket, and BF16 rows strided past 64K.
         for rows, length in ((3, 2500), (200, 9000), (400, 30_000), (40, WIDTH)):
@@ -231,3 +274,60 @@ def test_prefill_warmup_compiles_every_plan(dtype) -> None:
                     row_ends[row : row + 1],
                     out[row : row + 1],
                 )
+
+
+def test_kpool_prefill_warms_gvr_for_first_serving_decode(monkeypatch):
+    from ops.test_kpool_select import (
+        _DIM,
+        _KV_PAGE,
+        _PAGE,
+        _POOL,
+        _assert_selection,
+        _reference,
+        _setup,
+    )
+    from tokenspeed_kernel.ops.attention.kpool import (
+        kpool_decode_topk,
+        kpool_prefill_topk,
+    )
+
+    # An aggregate worker with graphs disabled may only execute prefill at startup.
+    k = 256
+    q, cache, pooled_k, weights, lengths, index_table, kv_table = _setup(
+        [4101], seed=55
+    )
+    geometry = dict(
+        pool_size=_POOL,
+        page_size=_PAGE,
+        kv_page_size=_KV_PAGE,
+        topk_pools=k,
+        softmax_scale=_DIM**-0.5,
+    )
+    with kernel_warmup(enabled=True):
+        kpool_prefill_topk(
+            q,
+            cache,
+            weights,
+            lengths - 1,
+            torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+            index_table,
+            kv_table,
+            **geometry,
+        )
+    monkeypatch.setattr(compile_monitor, "_serving", False)
+    compile_monitor.mark_serving()
+    with assert_no_cute_compile():
+        actual = kpool_decode_topk(
+            q, cache, weights, lengths, index_table, kv_table, **geometry
+        )
+    expected = _reference(
+        q,
+        pooled_k,
+        weights,
+        lengths,
+        torch.zeros_like(lengths),
+        index_table,
+        kv_table,
+        topk=k,
+    )
+    _assert_selection(actual, expected)
