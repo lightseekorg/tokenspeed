@@ -27,6 +27,7 @@ from tokenspeed_kernel.ops.metadata.block_table_rows import (
     BLOCK_TABLE_ROW_FIELDS,
     expand_block_table_rows,
 )
+from tokenspeed_kernel.ops.metadata.draft_round import prepare_draft_round
 from tokenspeed_kernel.ops.metadata.k_row_lengths import (
     expand_k_row_lengths,
     expand_k_row_requests,
@@ -49,4 +50,5 @@ __all__ = [
     "expand_k_row_lengths",
     "expand_k_row_requests",
     "gather_last_accepted_rows",
+    "prepare_draft_round",
 ]
