@@ -3231,9 +3231,11 @@ _PREFILL_DOWN_TILES = {
 # 8192 tokens: one M tile per swizzle group (GROUP_M 1), so an expert's N
 # tiles run back to back on one XCD, took 3-6% off both projections; 32-row
 # down tiles another 7% at 1024 tokens (18 rows per expert) but lost from
-# 2048 tokens (37 rows) on.
+# 2048 tokens (37 rows) on. Four gate/up warps (32x128 per warp instead of
+# 32x64, so fewer LDS operand reads per WMMA) took another 2-3% off gate/up
+# at 1024 and 8192 tokens; at 3072 tokens they measured 0-1% faster.
 _PREFILL_FP8_SHAPE_TILES = {
-    (896, 3584, 384, 16, True): ({"group_m": 1}, {"group_m": 1}, 32),
+    (896, 3584, 384, 16, True): ({"group_m": 1, "num_warps": 4}, {"group_m": 1}, 32),
 }
 
 # MXFP4 activations (A4W4) take eight warps, a two-buffer ring and the XCD
