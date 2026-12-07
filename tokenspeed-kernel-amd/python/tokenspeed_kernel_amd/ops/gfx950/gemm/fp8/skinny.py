@@ -25,16 +25,21 @@ accumulation and a BF16 result. Each program owns one 64-column weight slab of
 one K slice and reads it from HBM once; all M rows (one row tile) multiply
 against it with the unscaled FP8 MFMA (``v_mfma_f32_32x32x64_f8f6f4``).
 
-Each K slice stores an FP32 partial, and a second launch sums the partials in
-split order, then applies both scales. The split count is fixed per weight
-shape and the MFMA order depends only on K, so a row's bits do not depend on
-the other rows of the launch.
+With one K slice (``SPLIT_K == 1``) the program applies both scales to its
+accumulator and stores BF16 itself. With several, each K slice stores an FP32
+partial and a second launch sums the partials in split order, then applies both
+scales. The split count is fixed per weight shape and CU count (``_split_k``)
+and the MFMA order depends only on K, so a row's bits do not depend on the
+other rows of the launch.
 """
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16._launch import num_cus
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import _get_partial_scratch
 
 cdna4 = gl.amd.cdna4
@@ -57,9 +62,10 @@ SKINNY_FP8_PARTIAL_M = SKINNY_FP8_ROW_TILES[-1]
 # Rows one reduce program sums: four waves x 64 lanes x 4 FP32 values (one
 # 16-byte load) cover 1024 values, 16 rows of the 64-column reduce tile.
 SKINNY_FP8_REDUCE_M = 16
-# The fewest rows the kernel takes, for every configured shape; the warm-up
-# compiles with it.
-SKINNY_FP8_MIN_M = 17
+# The row count the warm-up compiles with (M is a runtime argument, so any
+# count in a row tile gives the same binary); not a floor on the rows a shape
+# takes, which _SKINNY_FP8_ROWS sets.
+SKINNY_FP8_WARMUP_M = 17
 # Alignment in bytes of every tensor's base address: the direct-to-LDS loads
 # need it, and it keeps the stores and scale loads vectorized. The kernels
 # state it (multiple_of) instead of specializing their pointers on it.
@@ -69,11 +75,13 @@ _POINTER_ALIGN_BYTES = gl.constexpr(16)
 def _launch_metadata(grid, kernel, args):
     m, n, k = args["M"], args["N"], args["K"]
     split_k = args["SPLIT_K"]
+    # Every column tile reads its A slice; partials are FP32, or the BF16
+    # output itself with one slice.
+    stored = m * n * 2 if split_k == 1 else m * n * split_k * 4
     return {
         "name": f"{kernel.name} [M={m}, N={n}, K={k}, SPLIT_K={split_k}]",
         "flops8": 2 * m * n * k,
-        # Every column tile reads its A slice; partials are FP32.
-        "bytes": n // args["BLOCK_N"] * m * k + n * k + m * n * split_k * 4,
+        "bytes": n // args["BLOCK_N"] * m * k + n * k + stored,
     }
 
 
@@ -128,12 +136,23 @@ def _w_shared_layout():
 # any storage. The kernels advance every base in int64 and state the alignment.
 @gluon.jit(
     launch_metadata=_launch_metadata,
-    do_not_specialize=("M", "a_ptr", "b_ptr", "partial_ptr"),
+    do_not_specialize=(
+        "M",
+        "a_ptr",
+        "b_ptr",
+        "partial_ptr",
+        "a_scale_ptr",
+        "b_scale_ptr",
+        "c_ptr",
+    ),
 )
 def gluon_mm_fp8_skinny_gfx950(
     a_ptr,
     b_ptr,
     partial_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    c_ptr,
     M,
     N: gl.constexpr,
     K: gl.constexpr,
@@ -145,11 +164,12 @@ def gluon_mm_fp8_skinny_gfx950(
     """Stream B once per program; see the module docstring.
 
     Program ``pid``, in launch order, computes column tile
-    ``pid // SPLIT_K`` over K slice ``pid % SPLIT_K`` and stores its unscaled
-    FP32 partial at ``partial_ptr[split, row, column]``, a
-    ``[SPLIT_K, PARTIAL_M, N]`` array, for
-    ``gluon_mm_fp8_skinny_reduce_gfx950``. A and B tiles go straight to LDS
-    two K tiles ahead of the MFMA that reads them, through a real K loop.
+    ``pid // SPLIT_K`` over K slice ``pid % SPLIT_K``. With one slice it
+    scales the accumulator by ``a_scale[row] * b_scale[column]`` and stores
+    BF16 to ``c_ptr``; with several it stores its unscaled FP32 partial at
+    ``partial_ptr[split, row, column]``, a ``[SPLIT_K, PARTIAL_M, N]`` array,
+    for ``gluon_mm_fp8_skinny_reduce_gfx950``. A and B tiles go straight to
+    LDS two K tiles ahead of the MFMA that reads them, through a real K loop.
     """
     BLOCK_K: gl.constexpr = _BLOCK_K
     gl.static_assert(BLOCK_M == 64 or BLOCK_M == 128, "row tiles are 64 or 128")
@@ -165,8 +185,30 @@ def gluon_mm_fp8_skinny_gfx950(
     K_TILES: gl.constexpr = K_SLICE // BLOCK_K
 
     pid = gl.program_id(axis=0)
-    tile = pid // SPLIT_K
-    split = pid % SPLIT_K
+    if SPLIT_K == 1:
+        tile = pid
+        # The launch's second grid axis has one program, so this is zero at
+        # run time. A literal zero would fold the base additions away, and
+        # the alignment hints on them with it.
+        split = gl.program_id(axis=1)
+    else:
+        tile = pid // SPLIT_K
+        split = pid % SPLIT_K
+
+    # With one K slice every program reads the same activation K tile at the
+    # same time, a hot spot of L2 channels (measured 3-5% of the 128-row
+    # tile); the programs start at different K tiles of the slice instead,
+    # and wrap. The tile follows the output column, not the row count, so a
+    # row's bits stay independent of the other rows.
+    if SPLIT_K == 1:
+        start = tile % K_TILES
+    else:
+        start = 0
+    # A weight read once streams without allocating in the caches (measured
+    # 2-6% faster at 8-128 rows of the 12352 x 2048 and 9216 x 2048 weights).
+    # Split weights keep the default policy: it measured 4% faster at 128
+    # rows of Muse Spark's 4608 x 8192 slice.
+    B_CACHE: gl.constexpr = ".cg" if SPLIT_K == 1 else ""
 
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
@@ -232,32 +274,43 @@ def gluon_mm_fp8_skinny_gfx950(
         # tile t, then waits for tile t + 1.
         for t in gl.static_range(NUM_STAGES - 1):
             async_copy.buffer_load_to_shared(
-                smem_a.index(t), a_base, a_offs + t * BLOCK_K, mask=a_mask
+                smem_a.index(t),
+                a_base,
+                a_offs + ((start + t) % K_TILES) * BLOCK_K,
+                mask=a_mask,
             )
             async_copy.commit_group()
             async_copy.buffer_load_to_shared(
-                smem_b.index(t), b_base, b_offs + t * BLOCK_K
+                smem_b.index(t),
+                b_base,
+                b_offs + ((start + t) % K_TILES) * BLOCK_K,
+                cache_modifier=B_CACHE,
             )
             async_copy.commit_group()
         # Tile 0 is complete once only tile 1's two groups are pending.
         async_copy.wait_group(2)
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
-        k = (NUM_STAGES - 1) * BLOCK_K
+        k_tile = (start + NUM_STAGES - 1) % K_TILES
         issue = NUM_STAGES - 1
         use = 0
         for _ in tl.range(0, K_TILES - (NUM_STAGES - 1)):
             async_copy.buffer_load_to_shared(
-                smem_a.index(issue), a_base, a_offs + k, mask=a_mask
+                smem_a.index(issue), a_base, a_offs + k_tile * BLOCK_K, mask=a_mask
             )
             async_copy.commit_group()
             a = smem_a.index(use).load(dot_a)
-            async_copy.buffer_load_to_shared(smem_b.index(issue), b_base, b_offs + k)
+            async_copy.buffer_load_to_shared(
+                smem_b.index(issue),
+                b_base,
+                b_offs + k_tile * BLOCK_K,
+                cache_modifier=B_CACHE,
+            )
             async_copy.commit_group()
             b = smem_b.index(use).permute((1, 0)).load(dot_b)
             # No MX scales: the per-row and per-channel scales apply in the reduce.
             acc = cdna4.mfma_scaled(a, no_scale_a, "e4m3", b, no_scale_b, "e4m3", acc)
             async_copy.wait_group(2)
-            k += BLOCK_K
+            k_tile = (k_tile + 1) % K_TILES
             issue = (issue + 1) % NUM_STAGES
             use = (use + 1) % NUM_STAGES
         # The last two tiles: the first is complete, the second after a full wait.
@@ -273,31 +326,42 @@ def gluon_mm_fp8_skinny_gfx950(
         # buffer tile t - 1 left, then multiplies tile t.
         for t in gl.static_range(NUM_STAGES - 1):
             async_copy.buffer_load_to_shared(
-                smem_b.index(t), b_base, b_offs + t * BLOCK_K
+                smem_b.index(t),
+                b_base,
+                b_offs + ((start + t) % K_TILES) * BLOCK_K,
+                cache_modifier=B_CACHE,
             )
             async_copy.commit_group()
             async_copy.buffer_load_to_shared(
-                smem_a.index(t), a_base, a_offs + t * BLOCK_K, mask=a_mask
+                smem_a.index(t),
+                a_base,
+                a_offs + ((start + t) % K_TILES) * BLOCK_K,
+                mask=a_mask,
             )
             async_copy.commit_group()
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
-        k = (NUM_STAGES - 1) * BLOCK_K
+        k_tile = (start + NUM_STAGES - 1) % K_TILES
         issue = NUM_STAGES - 1
         use = 0
         for _ in tl.range(0, K_TILES - (NUM_STAGES - 1)):
             # Tile t is complete once only the next tile's two groups are pending.
             async_copy.wait_group(2)
-            async_copy.buffer_load_to_shared(smem_b.index(issue), b_base, b_offs + k)
+            async_copy.buffer_load_to_shared(
+                smem_b.index(issue),
+                b_base,
+                b_offs + k_tile * BLOCK_K,
+                cache_modifier=B_CACHE,
+            )
             async_copy.commit_group()
             b = smem_b.index(use).permute((1, 0)).load(dot_b)
             async_copy.buffer_load_to_shared(
-                smem_a.index(issue), a_base, a_offs + k, mask=a_mask
+                smem_a.index(issue), a_base, a_offs + k_tile * BLOCK_K, mask=a_mask
             )
             async_copy.commit_group()
             a = smem_a.index(use).load(dot_a)
             # No MX scales: the per-row and per-channel scales apply in the reduce.
             acc = cdna4.mfma_scaled(a, no_scale_a, "e4m3", b, no_scale_b, "e4m3", acc)
-            k += BLOCK_K
+            k_tile = (k_tile + 1) % K_TILES
             issue = (issue + 1) % NUM_STAGES
             use = (use + 1) % NUM_STAGES
         for t in gl.static_range(NUM_STAGES - 1):
@@ -309,17 +373,37 @@ def gluon_mm_fp8_skinny_gfx950(
 
     offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
     offs_cn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, mfma))
-    # [SPLIT_K, PARTIAL_M, N] in int64 once; the tile offsets stay int32.
-    partial_base = gl.multiple_of(
-        partial_ptr + split.to(gl.int64) * (PARTIAL_M * N) + tile * BLOCK_N,
-        _POINTER_ALIGN_BYTES,
-    )
-    cdna4.buffer_store(
-        ptr=partial_base,
-        offsets=offs_cm[:, None] * N + offs_cn[None, :],
-        stored_value=acc,
-        mask=offs_cm[:, None] < M,
-    )
+    if SPLIT_K == 1:
+        # The reduce's scaling, on the whole K sum: the same order for every M.
+        a_scale = cdna4.buffer_load(
+            ptr=gl.multiple_of(a_scale_ptr, _POINTER_ALIGN_BYTES),
+            offsets=offs_cm,
+            mask=offs_cm < M,
+            other=0.0,
+        )
+        b_scale = cdna4.buffer_load(
+            ptr=gl.multiple_of(b_scale_ptr + tile * BLOCK_N, _POINTER_ALIGN_BYTES),
+            offsets=offs_cn,
+        )
+        total = acc * a_scale[:, None] * b_scale[None, :]
+        cdna4.buffer_store(
+            ptr=gl.multiple_of(c_ptr + tile * BLOCK_N, _POINTER_ALIGN_BYTES),
+            offsets=offs_cm[:, None] * N + offs_cn[None, :],
+            stored_value=total.to(c_ptr.dtype.element_ty),
+            mask=offs_cm[:, None] < M,
+        )
+    else:
+        # [SPLIT_K, PARTIAL_M, N] in int64 once; the tile offsets stay int32.
+        partial_base = gl.multiple_of(
+            partial_ptr + split.to(gl.int64) * (PARTIAL_M * N) + tile * BLOCK_N,
+            _POINTER_ALIGN_BYTES,
+        )
+        cdna4.buffer_store(
+            ptr=partial_base,
+            offsets=offs_cm[:, None] * N + offs_cn[None, :],
+            stored_value=acc,
+            mask=offs_cm[:, None] < M,
+        )
 
 
 @gluon.jit(
@@ -382,21 +466,71 @@ def gluon_mm_fp8_skinny_reduce_gfx950(
     )
 
 
-# (SPLIT_K, last row count) by (N, K), from SKINNY_FP8_MIN_M rows: the weight
-# shapes this kernel serves; every other shape keeps the existing FP8 GEMMs.
-# One split count per weight, whatever the row tile, so a row's bits do not
-# depend on M.
-_SKINNY_FP8_CONFIGS: dict[tuple[int, int], tuple[int, int]] = {
+# (first row, last row) by (N, K): the weight shapes this kernel serves and the
+# rows where it measured faster than the existing FP8 GEMMs for each; every
+# other shape keeps those. The K split is not in the table: _split_k derives it
+# from the shape and the CU count.
+_SKINNY_FP8_ROWS: dict[tuple[int, int], tuple[int, int]] = {
     # Muse Spark's TP4 QKV slice.
-    (4608, 8192): (2, 128),
+    (4608, 8192): (17, 128),
     # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj: six splits
     # put 240 programs on the 40 column tiles; with the token quantizer it
     # beats the Triton row-wise GEMM and the BF16 GEMM at 32-64 rows.
-    (2560, 6144): (6, 128),
+    (2560, 6144): (17, 128),
     # The QSA indexer's q/k projection: faster than the Triton row-wise GEMM
     # at 32-128 rows.
-    (640, 2560): (2, 128),
+    (640, 2560): (17, 128),
+    (2048, 4096): (1, 128),
+    (12352, 2048): (1, 128),
+    (9216, 2048): (1, 128),
+    (640, 2048): (1, 128),
 }
+
+# Cost model of _split_k, in clocks of one program: its weight slab streams
+# from HBM at about 15 bytes a clock and its activation slice from L2 at about
+# 50 (each CU keeps 32 KB of loads in flight, whatever their source), and a
+# split's reduce launch costs about 1.9 us (4000 clocks at 2.1 GHz).
+_HBM_BYTES_PER_CLOCK = 15
+_L2_BYTES_PER_CLOCK = 50
+_REDUCE_CLOCKS = 4000
+
+
+@functools.lru_cache(maxsize=None)
+def _feasible_split_k(N: int, K: int, cus: int) -> int | None:
+    """K slices of one weight shape: the split that fits every program in one
+    round of the CUs (a second round costs a whole program) and costs least,
+    for a 64-row tile, the fewest slices on a tie; None when no split of K
+    into whole three-tile slices fits."""
+    tiles = N // SKINNY_FP8_BLOCK_N
+    k_tiles = K // SKINNY_FP8_BLOCK_K
+    best = None
+    for split in range(1, k_tiles // _NUM_STAGES + 1):
+        if k_tiles % split or tiles * split > cus:
+            continue
+        slice_bytes = K // split
+        clocks = (
+            slice_bytes
+            * (
+                SKINNY_FP8_BLOCK_N / _HBM_BYTES_PER_CLOCK
+                + SKINNY_FP8_ROW_TILES[0] / _L2_BYTES_PER_CLOCK
+            )
+            + (split > 1) * _REDUCE_CLOCKS
+        )
+        if best is None or clocks < best[0]:
+            best = (clocks, split)
+    return None if best is None else best[1]
+
+
+def _split_k(N: int, K: int, cus: int) -> int:
+    """The K split of ``_feasible_split_k``.
+
+    Raises:
+        ValueError: when no split of K into whole three-tile slices fits.
+    """
+    split = _feasible_split_k(N, K, cus)
+    if split is None:
+        raise ValueError(f"skinny FP8 GEMM: no K split of [{N}, {K}] fits {cus} CUs")
+    return split
 
 
 # The kernels keep tile offsets in int32, and buffer loads and stores take
@@ -404,7 +538,7 @@ _SKINNY_FP8_CONFIGS: dict[tuple[int, int], tuple[int, int]] = {
 # (and per split, so SPLIT_K does not enter): the FP8 rows of A and the
 # weight slab, a split's FP32 partial, and the reduce's BF16 rows of C, in
 # bytes, for every configured shape.
-for _n, _k in _SKINNY_FP8_CONFIGS:
+for _n, _k in _SKINNY_FP8_ROWS:
     if (
         max(
             SKINNY_FP8_PARTIAL_M * _k,
@@ -432,9 +566,15 @@ for _tile in SKINNY_FP8_ROW_TILES:
 
 
 def supports_gluon_mm_fp8_skinny_gfx950(M: int, N: int, K: int) -> bool:
-    """Whether the skinny FP8 GEMM has a measured config for this problem."""
-    config = _SKINNY_FP8_CONFIGS.get((N, K))
-    return config is not None and SKINNY_FP8_MIN_M <= M <= config[1]
+    """Whether the skinny FP8 GEMM has a measured config for this problem and
+    a K split that fits the current device's CUs (a partitioned GPU reports
+    fewer), so selection declines to another FP8 GEMM where it cannot launch."""
+    rows = _SKINNY_FP8_ROWS.get((N, K))
+    return (
+        rows is not None
+        and rows[0] <= M <= rows[1]
+        and _feasible_split_k(N, K, num_cus(torch.cuda.current_device())) is not None
+    )
 
 
 def launch_gluon_mm_fp8_skinny_gfx950(
@@ -497,24 +637,40 @@ def launch_gluon_mm_fp8_skinny_gfx950(
         raise ValueError(
             f"skinny FP8 GEMM out must be contiguous [{M}, {N}] BF16 on {A.device}"
         )
-    split_k, _ = _SKINNY_FP8_CONFIGS[(N, K)]
+    split_k = _split_k(N, K, num_cus(A.device.index))
     num_tiles = N // SKINNY_FP8_BLOCK_N
     _check_aligned(A=A, A_scales=A_scales, B=B, B_scales=B_scales, out=out)
-    partials = _get_partial_scratch(
-        A.device, num_tiles, split_k, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M
+    # One K slice stores the output itself; the partials are the scratch's
+    # to hold only when there are several.
+    partials = (
+        out
+        if split_k == 1
+        else _get_partial_scratch(
+            A.device, num_tiles, split_k, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M
+        )
     )
     row_tile = next(tile for tile in SKINNY_FP8_ROW_TILES if M <= tile)
-    gluon_mm_fp8_skinny_gfx950[(num_tiles * split_k,)](
+    gluon_mm_fp8_skinny_gfx950[(num_tiles * split_k, 1)](
         A,
         B,
         partials,
+        A_scales,
+        B_scales,
+        out,
         M,
-        *_main_constexprs(N, K, row_tile),
+        *_main_constexprs(N, K, row_tile, split_k),
         num_warps=_main_warps(row_tile),
     )
-    gluon_mm_fp8_skinny_reduce_gfx950[(-(-M // SKINNY_FP8_REDUCE_M) * num_tiles,)](
-        partials, A_scales, B_scales, out, M, *_reduce_constexprs(N, K), num_warps=4
-    )
+    if split_k > 1:
+        gluon_mm_fp8_skinny_reduce_gfx950[(-(-M // SKINNY_FP8_REDUCE_M) * num_tiles,)](
+            partials,
+            A_scales,
+            B_scales,
+            out,
+            M,
+            *_reduce_constexprs(N, split_k),
+            num_warps=4,
+        )
     return out
 
 
@@ -535,13 +691,11 @@ def _main_warps(row_tile: int) -> int:
     return 8 if row_tile == 128 else 4
 
 
-def _main_constexprs(N: int, K: int, row_tile: int) -> tuple:
-    split_k, _ = _SKINNY_FP8_CONFIGS[(N, K)]
+def _main_constexprs(N: int, K: int, row_tile: int, split_k: int) -> tuple:
     return (N, K, row_tile, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M, split_k)
 
 
-def _reduce_constexprs(N: int, K: int) -> tuple:
-    split_k = _SKINNY_FP8_CONFIGS[(N, K)][0]
+def _reduce_constexprs(N: int, split_k: int) -> tuple:
     return (N, SKINNY_FP8_PARTIAL_M, split_k, SKINNY_FP8_REDUCE_M, SKINNY_FP8_BLOCK_N)
 
 
@@ -558,13 +712,13 @@ def warm_gluon_mm_fp8_skinny_gfx950(N: int, K: int, device: torch.device) -> Non
         K: Reduction width of that shape.
         device: The GPU the kernels run on.
     """
-    if (N, K) not in _SKINNY_FP8_CONFIGS:
+    if (N, K) not in _SKINNY_FP8_ROWS:
         raise ValueError(f"skinny FP8 GEMM has no config for [{N}, {K}]")
     if (N, K, device) in _warmed:
         return
     codes = torch.empty((SKINNY_FP8_PARTIAL_M, K), dtype=_FP8, device=device)
     weight = torch.empty((N, K), dtype=_FP8, device=device)
-    split_k = _SKINNY_FP8_CONFIGS[(N, K)][0]
+    split_k = _split_k(N, K, num_cus(device.index))
     partials = torch.empty(
         (split_k, SKINNY_FP8_PARTIAL_M, N), dtype=torch.float32, device=device
     )
@@ -577,19 +731,25 @@ def warm_gluon_mm_fp8_skinny_gfx950(N: int, K: int, device: torch.device) -> Non
             gluon_mm_fp8_skinny_gfx950,
             codes,
             weight,
-            partials,
-            SKINNY_FP8_MIN_M,
-            *_main_constexprs(N, K, row_tile),
+            # One K slice has no partials: the launch passes the output, and
+            # the pointer's dtype is part of the binary's key.
+            out if split_k == 1 else partials,
+            scales,
+            scales,
+            out,
+            SKINNY_FP8_WARMUP_M,
+            *_main_constexprs(N, K, row_tile, split_k),
             num_warps=_main_warps(row_tile),
         )
-    compile_ahead(
-        gluon_mm_fp8_skinny_reduce_gfx950,
-        partials,
-        scales,
-        scales,
-        out,
-        SKINNY_FP8_MIN_M,
-        *_reduce_constexprs(N, K),
-        num_warps=4,
-    )
+    if split_k > 1:
+        compile_ahead(
+            gluon_mm_fp8_skinny_reduce_gfx950,
+            partials,
+            scales,
+            scales,
+            out,
+            SKINNY_FP8_WARMUP_M,
+            *_reduce_constexprs(N, split_k),
+            num_warps=4,
+        )
     _warmed.add((N, K, device))

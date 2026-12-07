@@ -569,14 +569,20 @@ output's MFMA chain is fixed by the constexprs alone.
   with unit inner stride.
 - Each E4M3 value upcasts exactly to `x`'s dtype, products sum in FP32, the
   row scale multiplies the sum once, and the output rounds once.
-- `gemm.mv_fp8_weight` selects it up to 32 rows, where it measured faster
+- `gemm.mv_fp8_weight` selects it up to 64 rows, where it measured faster
   than the BF16 GEMVs on 8192-hidden MLP, output-projection and LM-head
-  shards (MI355X, cold weights); larger calls run as 32-row chunks.
+  shards (MI355X, cold weights), and launches it 32 rows at a time (one
+  launch past 32 rows measured slower). The streaming GEMM below takes the
+  rows of a wide weight where it measured faster.
 - `gemm.mm` also selects it, as `gluon_mm_fp8_channel_gemv_gfx950`, for the
   16-bit rows of an online-quantized per-channel FP8 call
   (`mm(x, w.t(), B_scales=s, quant="fp8")`, a W8A8 linear's decode rows) at
   the weight shapes and rows of `_A16W8_PREFERRED_MAX_M`, where it measured
-  faster than the token quantizer plus the FP8 GEMM it stands in for. It has
+  faster than the token quantizer plus the FP8 GEMM it stands in for (the
+  Qwen4 input projection and QKV up to 20 rows, the output projection up to
+  16, the indexer up to 32; graph replay measured the chain slower than the
+  GEMV in graph replay up to 32 / 64 rows of the last two, but not in the
+  server's eager profile, so those stay). It has
   the `a16_activations` feature: `mm` hands it the rows unquantized, so the
   result is the weight-only product above (no activation rounding) and the
   quantizer launch is skipped. Kernel warmup compiles every row bucket it
@@ -604,13 +610,73 @@ TP1 FP8 projections) take a 128-wide K step (256 at 1-4 rows of the
 CU; at decode rows these tiles beat the generic rule and the BF16 GEMVs of
 the same shapes.
 
+### gfx950 weight-only FP8 streaming GEMM
+
+`gluon_mm_a16w8_stream_gfx950` (`gemm/fp16/stream_a16w8.py`) computes
+`(x @ w.T) * s` like the FP8-weight GEMV, for a wide weight (an LM head) and up
+to 64 rows in one pass over the weight.
+
+#### Contract
+
+- `x` is a contiguous `[M, K]` BF16 or FP16 activation, `w` a contiguous
+  `[N, K]` `float8_e4m3fn` weight, `s` a contiguous FP32 `[N]`, `out` a
+  contiguous `[M, N]` destination in `x`'s dtype, all 16-byte aligned; `N` a
+  multiple of 8 above 16, `K` a multiple of 512 whose 16-row activation slice
+  fits the register budget. The launcher refuses other tensors.
+- `gemm.mv_fp8_weight` selects it for the `(N, K)` row ranges in
+  `_STREAM_A16W8_ROWS` (the Qwen4-35B-A3B draft LM head 248320 x 2048 at
+  17-64 rows), and only for 16-byte aligned operands and output. Cold-cache
+  graph replay on MI350X over four weight placements, against the GEMV's
+  32-row launches: 0.90-0.94x at 17 rows, 0.80-0.83x at 28-32, 0.47-0.53x at
+  33-64 rows (one pass instead of two; 113-126 us at 33-64 rows, 97-106 us at
+  17-32); at 8-16 rows the two tie (0.95-1.05x) and the GEMV keeps them.
+- Every output sums its 128-wide K slices (one per wave of four, in K order
+  within a wave) and adds the waves' partials as `(w0 + w2) + (w1 + w3)`, the
+  order of the GEMV with a 128-wide K step at four waves. For the draft LM
+  head that is the GEMV's step at 1-32 rows, so `mv_fp8_weight` gives a row
+  the same bits at every batch size. `M` is a runtime argument; one binary
+  per weight shape and row tile (16, 32 or 64 rows);
+  `compile_gluon_mm_a16w8_stream_gfx950` compiles them during kernel warmup.
+- Bases advance once per program in int64; a program's weight slabs and a row
+  tile's outputs are int32 byte offsets from them, which the launcher checks.
+
+#### Algorithm
+
+- What limited the GEMV past 16 rows (ablation, 248320 x 2048, us): every one
+  of its 3880 programs re-reads all rows of the activation from L2. At 32 rows
+  the kernel took 128.6, its weight loads alone 107.5, its activation loads
+  alone 75.3, its MFMAs alone 15.7; at 64 rows (128-wide K step) 291.9 /
+  119.3 / 142.8 / 28.6.
+- One persistent program per CU owns a contiguous range of 16-column weight
+  slabs. The activation is loaded once into registers in the MFMA operand
+  layout; the four waves split every 512-wide K iteration into 128-wide
+  slices, wave `w` keeping slice `w` of every row (256 VGPRs at 64 rows).
+- Slabs go global -> LDS through non-temporal buffer copies in a two-slab
+  ring; the slab's 16 scales ride in the same commit group. A slab sits in
+  LDS as rows of 128 contiguous bytes per wave whose 16-byte units are
+  XOR-swizzled by row / 2, so each copy still writes 16 contiguous bytes a
+  lane and the `16x16x32` B operand reads (8 bytes of 16 rows) hit distinct
+  banks. The E4M3 values upcast exactly (`v_cvt_scalef32_pk_bf16_fp8`).
+- The waves' partials meet once per slab through a 4 x BLOCK_M x 16 FP32 LDS
+  buffer read back with the four partials of an output in one lane; the
+  compiler's own `gl.sum` lowering ran as piecewise LDS rounds with 16-36
+  barriers a slab when LDS is this full.
+- Outputs wait in LDS and a program writes them in as few flushes as LDS
+  holds: one up to 32 rows at K = 2048, two at 33-64. Ablation at 64 rows:
+  storing every slab's 64 x 16 outputs as it finishes cost 30 us of 136 (no
+  store at all: 106); a flush in mid-stream costs about 5 us, the final one
+  about 4. Deeper rings (3-4 slabs) measured no faster. A weight-prefetch in
+  VGPRs (two slabs ahead) with all outputs staged ran 125-135 us at 64 rows:
+  its per-slab LDS conversion and barriers set the pace at one wave a SIMD.
+
 ### gfx950 skinny FP8 projection
 
 `gluon_mm_fp8_skinny_gfx950` (`gfx950/gemm/fp8/skinny.py`) multiplies a few
 FP8 rows by an FP8 weight whose read dominates the launch: `gemm.mm` selects
 it for an FP8 call with row and channel scales at the measured weight
-shape and 17-128 rows. It quantizes nothing; callers decide which rows are
-FP8.
+shapes and rows (at most 128). It quantizes nothing; `mm` quantizes 16-bit rows
+per token first (`quantize_fp8`, one more launch), and callers with FP8 rows
+pass them as they are.
 
 #### Contract
 
@@ -622,20 +688,23 @@ FP8.
   `max(amax / 448, 1e-12)` and codes `x / scale` rounded once to nearest even,
   both by IEEE FP32 division. The token quantizer, the weight conversion
   (`prepare_fp8_channel_weight`) and the layer boundary's FP8 copy share it.
-- Configs exist for `[4608, 8192]`, `[2560, 6144]` and `[640, 2560]` at
-  17-128 rows; they are the problem filter. Within its measured rows an
-  online-quantized call takes the FP8-weight GEMV instead (it ranks above).
-  It offers the `weight_streaming` feature. Offset, strided or unaligned
-  operands decline it through the traits. One split count per
-  weight shape, so a row's bits do not depend on `M` or on the other rows;
-  results are deterministic.
+- Rows exist for `[4608, 8192]`, `[2560, 6144]` and `[640, 2560]` (17-128
+  rows) and for Qwen4-35B-A3B's TP1 `[2048, 4096]` (GDN `out_proj`, attention
+  `o_proj`), `[12352, 2048]` (merged GDN input projection), `[9216, 2048]`
+  (attention QKV) and `[640, 2048]` (QSA indexer) at 1-128 rows
+  (`_SKINNY_FP8_ROWS`); they are the problem filter. Within its measured rows
+  an online-quantized call takes the FP8-weight GEMV instead (it ranks above;
+  only the Qwen3.8 and Qwen4-35B-A3B shapes of `_A16W8_PREFERRED_MAX_M`, up to
+  their rows there). A shape also declines when no K split fits one round of
+  the device's CUs (a partitioned GPU). It offers the `weight_streaming`
+  feature. Offset, strided or unaligned operands decline it through the
+  traits. One split count per weight shape and CU count, so a row's bits do
+  not depend on `M` or on the other rows; results are deterministic.
 
 #### Algorithm
 
-- A program owns one 64-column weight slab of one K slice (`SPLIT_K` 2 for
-  `[4608, 8192]` and `[640, 2560]`, 6 for `[2560, 6144]`, whose 40 column
-  tiles would otherwise fill a sixth of the CUs) and streams it once from
-  HBM through
+- A program owns one 64-column weight slab of one K slice and streams it once
+  from HBM through
   a three-buffer LDS ring of direct-to-LDS loads, two 256-byte K tiles ahead.
   It multiplies all rows of its row tile by the unscaled
   `v_mfma_f32_32x32x64_f8f6f4` (zero scale operands to the scaled MFMA
@@ -647,8 +716,26 @@ FP8.
   128 rows each iteration issues tile t + 2 before it reads tile t and waits
   for tile t + 1 at its end; at 64 rows the wait comes first, the faster
   order at that tile.
-- Each split stores an FP32 partial; a second launch sums them in split order
-  and only then applies `A_scales[row] * B_scales[column]`.
+- The K split (`_split_k`) is derived from the shape and the CU count, not
+  tabulated: the split that puts every program in ONE round of the CUs (a
+  second round costs a whole program) at the least modelled program time,
+  weight slab at ~15 B/clk from HBM plus activation slice at ~50 B/clk from
+  L2 (each CU keeps 32 KB of loads in flight) plus ~4000 clocks for a reduce
+  launch when there is one, the fewest slices on a tie. It gives 2 for
+  `[4608, 8192]`, `[640, 2560]` and `[640, 2048]`, 6 for `[2560, 6144]` (its
+  40 column tiles would otherwise fill a sixth of the CUs), 4 for
+  `[2048, 4096]` (128 programs), and 1 for `[12352, 2048]` and `[9216, 2048]`
+  (193 and 144 programs; two slices would be a second round).
+- With several splits each stores an FP32 partial; a second launch sums them
+  in split order and only then applies `A_scales[row] * B_scales[column]`.
+  With one split the program applies the same scaling to its accumulator and
+  stores BF16 itself: no partials, no reduce launch (2.2 us at 32 rows), the
+  same bits as the split path would give at that split.
+- One split also means every program reads the same activation K tile at the
+  same time, an L2 hot spot: programs start at K tile `tile % K_TILES` and
+  wrap (3-5% faster at 128 rows, a tie below; a function of the output
+  column, so a row's bits do not depend on the rows). One-split weights are
+  read with the `.cg` cache hint (2-6% faster at 8-128 rows).
 - The A tile's load layout lists its row lane bases in the order of the
   padded LDS layout's row bases, so each wave writes contiguous padded runs.
   Direct-to-LDS loads refuse other orders. B tiles are swizzled `[N, K]`, so
@@ -776,8 +863,13 @@ activation row (the token quantizer's) and per weight output channel.
   adds them. Small integer codes with power-of-two scales are bit exact.
 - `gemm.mm` selects it for an FP8 call with row and channel scales (the
   online-quantized calls of `mm(quant="fp8")` included) at the weight shapes
-  and row counts of `FP8_CHANNEL_PREFERRED_MIN_M`, where it measured faster
-  than the Triton row-wise GEMM.
+  and row counts of `FP8_CHANNEL_PREFERRED_MIN_M` (and at most
+  `FP8_CHANNEL_PREFERRED_MAX_M` rows where listed), where it measured faster
+  than the Triton row-wise GEMM. The Qwen4 input projection takes it from
+  2048 rows and the output projection from 4097 to 8192 rows: 0.88x and 0.90x
+  of the Triton GEMM's quantizer + GEMM time at 8192 rows in the server
+  (two GPUs, 0.87-0.88 and 0.88-0.93), 0.72-0.95x and 0.82-0.89x in the
+  harness.
 
 #### Algorithm
 
