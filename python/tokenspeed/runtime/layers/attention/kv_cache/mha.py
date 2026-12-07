@@ -71,6 +71,15 @@ class MHATokenToKVPool(CachePool):
     requires_page_zeroing = True
 
     def zero_new_blocks(self, new_page_ids: Mapping[str, np.ndarray]) -> None:
+        """Zero every arena field of newly granted pages.
+
+        Args:
+            new_page_ids: Cache group id to this rank's local page ids. An
+                empty mapping does nothing.
+
+        The arena is shared by every view over it, so this also clears those
+        pages for a draft view of the same arena.
+        """
         if new_page_ids:
             self.arena.zero_blocks(new_page_ids)
 
