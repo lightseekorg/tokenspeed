@@ -67,7 +67,10 @@ from tokenspeed.runtime.execution.accept_simulation import (
     simulated_accept_lengths,
     simulated_output_tokens,
 )
-from tokenspeed.runtime.execution.breakable_cuda_graph import active_forward
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    active_forward,
+    eager_padded_forward,
+)
 from tokenspeed.runtime.execution.context import ForwardContext, InputLogprobRows
 from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
@@ -141,6 +144,7 @@ from tokenspeed.runtime.layers.hyperconnection import (
     register_workspace_region as register_hc_workspace_region,
 )
 from tokenspeed.runtime.layers.logits_processor import (
+    LogitsMetadata,
     LogitsProcessorOutput,
     prepare_logits_communication,
 )
@@ -1180,6 +1184,25 @@ class ModelExecutor:
             drafter=self.drafter,
             graph_supported=self._graph_support.prefill_graph,
         )
+        # Eager extends padded to a row tile; see TOKENSPEED_EAGER_PREFILL_PAD_TILE.
+        self._eager_pad_tile: int = (
+            envs.TOKENSPEED_EAGER_PREFILL_PAD_TILE.get()
+            if self.config.pp_size == 1
+            and self.config.data_parallel_size == 1
+            and not self.config.model_is_mrope
+            and narrowing_prefill_model(self.model_runner.model) is None
+            else 0
+        )
+        self._eager_pad_max_rows: int = envs.TOKENSPEED_EAGER_PREFILL_PAD_MAX_ROWS.get()
+        self._eager_pad_min_fill: float = (
+            envs.TOKENSPEED_EAGER_PREFILL_PAD_MIN_FILL.get()
+        )
+        if self._eager_pad_tile > 0:
+            logger.info(
+                f"Eager extends pad to multiples of {self._eager_pad_tile:d} rows "
+                f"up to {self._eager_pad_max_rows:d} at fill >= "
+                f"{self._eager_pad_min_fill:.3f}"
+            )
 
         # Eager warmup can be DP-asymmetric; prewarm RSAG under uniform dummy inputs.
         # The prefill role never decodes: a DECODE-shaped dummy would need the
@@ -1780,6 +1803,9 @@ class ModelExecutor:
             and mode.is_extend()
             and self.config.data_parallel_size == 1
         ):
+            padded_rows = self._eager_padded_rows(ctx, model_kwargs)
+            if padded_rows is not None:
+                return self._run_eager_padded(ctx, input_ids, positions, padded_rows)
             # The same execution metadata as replay, sized to eager's physical
             # input extent. This neither pads requests nor captures new graphs.
             self.attn_backend.prepare_prefill_metadata(
@@ -1791,6 +1817,87 @@ class ModelExecutor:
             positions,
             multimodal_context=self._active_multimodal_context,
             **model_kwargs,
+        )
+
+    def _eager_padded_rows(
+        self, ctx: ForwardContext, model_kwargs: Mapping[str, object]
+    ) -> int | None:
+        """The rows an eager pure extend runs padded to, or None to run it as is."""
+        tile = self._eager_pad_tile
+        rows = ctx.input_num_tokens
+        if (
+            tile <= 0
+            or rows % tile == 0
+            or ctx.num_extends != ctx.bs
+            or ctx.query_shard is not None
+            or ctx.draft_narrowing is not None
+            or self._active_multimodal_context is not None
+            or model_kwargs
+        ):
+            return None
+        padded_rows = -(-rows // tile) * tile
+        if (
+            padded_rows > self._eager_pad_max_rows
+            or rows < self._eager_pad_min_fill * padded_rows
+        ):
+            return None
+        return padded_rows
+
+    def _run_eager_padded(
+        self,
+        ctx: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        padded_rows: int,
+    ):
+        """An eager extend over ``padded_rows`` rows, under the prefill-graph padding contract.
+
+        The tail rows carry what a padded bucket replay gives them: zero
+        embeddings, input id 1 and position 0. Breaks narrow to the real rows
+        and land their outputs back at ``padded_rows`` with a zero tail
+        (:func:`eager_padded_forward`), so the tail stays zero through every
+        layer and writes no cache. The logits tail sees the real rows only.
+        """
+        graph = self.prefill_graph
+        text_model = graph.text_model
+        rows = ctx.input_num_tokens
+        tail = padded_rows - rows
+        input_embeds = graph._compute_input_embeddings(
+            input_ids, ctx, request_token_history=None
+        )
+        input_embeds = torch.cat(
+            (input_embeds, input_embeds.new_zeros(tail, input_embeds.shape[1]))
+        )
+        padded_ids = torch.cat((input_ids, input_ids.new_ones(tail)))
+        padded_positions = torch.cat((positions, positions.new_zeros(tail)))
+        self.attn_backend.prepare_prefill_metadata(
+            padded_rows, ctx.bs, ctx.forward_mode, capture=False
+        )
+        expert_load_rows = graph._expert_load_rows
+        ctx.input_num_tokens = padded_rows
+        try:
+            if expert_load_rows is not None:
+                expert_load_rows.mark_padded(
+                    padded_global_num_tokens=[padded_rows] * self.config.world_size,
+                    live_global_num_tokens=[rows] * self.config.world_size,
+                )
+            with eager_padded_forward(rows, padded_rows):
+                hidden_states, aux_hidden_states = graph.inner_model(
+                    padded_ids, padded_positions, ctx, input_embeds=input_embeds
+                )
+        finally:
+            if expert_load_rows is not None:
+                expert_load_rows.clear()
+            ctx.input_num_tokens = rows
+        hidden_states = hidden_states[:rows]
+        if aux_hidden_states is not None:
+            aux_hidden_states = [a[:rows] for a in aux_hidden_states]
+        return text_model.logits_processor(
+            input_ids,
+            hidden_states,
+            text_model.lm_head,
+            LogitsMetadata.from_forward_context(ctx),
+            aux_hidden_states,
         )
 
     def _model_input_kwargs(

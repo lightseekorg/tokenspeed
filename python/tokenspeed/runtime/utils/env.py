@@ -439,6 +439,13 @@ class Envs:
     TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
     TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
+    # Eager extends without a prefill graph run padded to a multiple of this
+    # many rows (0: off), so row-tiled fast paths (Kimi-K3's TP8 Iris row
+    # sharding takes multiples of 2048) still engage; only up to MAX_ROWS,
+    # and only when the real rows fill at least MIN_FILL of the padded ones.
+    TOKENSPEED_EAGER_PREFILL_PAD_TILE = EnvInt(0)
+    TOKENSPEED_EAGER_PREFILL_PAD_MAX_ROWS = EnvInt(8192)
+    TOKENSPEED_EAGER_PREFILL_PAD_MIN_FILL = EnvFloat(0.875)
 
     # Qwen4-Exp QSA
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")

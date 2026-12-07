@@ -5826,10 +5826,13 @@ class KimiLinearModel(nn.Module):
                     ctx.attn_backend.decode_window_locations(),
                 )
             )
+        cache_locs = cache_locs[: ctx.input_num_tokens]
+        # A padded forward's filler rows past the write span have no slot.
+        rows = cache_locs.shape[0]
         ctx.dspark_context_producer.write_context(
-            projected_context,
-            positions,
-            cache_locs[: ctx.input_num_tokens],
+            projected_context[:rows],
+            positions[:rows],
+            cache_locs,
         )
 
     def _forward_decode_chain(
