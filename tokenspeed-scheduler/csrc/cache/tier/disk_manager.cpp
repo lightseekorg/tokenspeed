@@ -672,17 +672,18 @@ void DiskTransferManager::StartCleaning() {
         // full chains only for validated branches.
         const std::int32_t page = store.PrefixGranularity();
         std::vector<std::size_t> swa_groups;
-        std::int32_t max_sink_pages = 0;
+        std::int64_t max_sink_pages = 0;
         for (const std::size_t g : store.MatchOrder()) {
             if (store.GroupIsState(g) || store.Groups()[g].Matcher().IsPrefixClosed()) continue;
             swa_groups.push_back(g);
             const std::int32_t sink_blocks = store.Groups()[g].Allocator().KeptHeadBlocks();
             if (sink_blocks > 0) {
-                const std::int32_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
-                max_sink_pages = std::max(max_sink_pages, (sink_blocks + per_page - 1) / per_page);
+                const std::int64_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
+                const std::int64_t pages = (static_cast<std::int64_t>(sink_blocks) + per_page - 1) / per_page;
+                max_sink_pages = std::max(max_sink_pages, pages);
             }
         }
-        const std::int32_t max_sink_tokens = max_sink_pages * page;
+        const std::int64_t max_sink_tokens = max_sink_pages * static_cast<std::int64_t>(page);
 
         enum class HdStatus : std::uint8_t { kDisk, kHostDirty, kBad };
         const auto device_cleanable = [&](std::size_t g, const CacheKey& key, bool is_state) -> bool {
@@ -773,7 +774,7 @@ void DiskTransferManager::StartCleaning() {
                     if (all_dev) running.device_full_split = n->boundary_tokens;
                     if (any_bad) running.max_bad_host_disk_tokens = n->boundary_tokens;
                     if (any_dirty) running.max_dirty_full_tokens = n->boundary_tokens;
-                    if (max_sink_tokens > 0 && n->boundary_tokens <= max_sink_tokens) {
+                    if (max_sink_tokens > 0 && static_cast<std::int64_t>(n->boundary_tokens) <= max_sink_tokens) {
                         running.sink_tip = n;
                     }
                 }
@@ -1681,6 +1682,8 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
                     coordinator_.Disk().CacheDiskBlock(ticket.disk_blocks[i], key, *metadata);
                 }
             }
+        } else {
+            dropped_cleanings_ += ticket.keys.size();
         }
         operations_.erase(it);
         return;

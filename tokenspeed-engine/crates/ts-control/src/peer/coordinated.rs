@@ -689,7 +689,7 @@ impl Control {
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
                 let reply = match v.stage {
-                    PINNED | CLOSED => self.offers.vote(i, v, s, now),
+                    PINNED | CLOSED => self.offers.vote(i, v, s, self.replica_can_serve_disk, now),
                     READY | DONE | FREEZE => self
                         .attempts
                         .get_mut(&v.key.lease)

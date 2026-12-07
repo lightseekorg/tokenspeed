@@ -151,16 +151,16 @@ stay held until it reports. Cancellation drops queued chunks, and io_uring
 skips further attempts once an issued request completes.
 
 `Executor::close(timeout)` immediately closes queue admission, cancels queued
-work, delivers cancellation callbacks, and waits up to `timeout` for worker
-threads and active callbacks to retire (worker joins run on a background reaper
-thread). A close from a worker or active cancellation callback returns
-`CalledFromWorker` / `CalledFromCallback` (unless `Unretired` or `ReaperFailed`
-is already known); an expired deadline returns retryable `TimedOut`. Once all
-workers and callbacks finish and kernel I/O retires, any recorded fault returns
-a drained error (`BackendBreakdown`, `WorkerPanic`, or `CallbackPanic`, for
-which `is_memory_safe_to_unmap()` is true) and attached memory leases
-(`Executor::retain_until_retired`, such as the peer staging ring and Host pool
-reference) are released.
+work, delivers cancellation callbacks synchronously on the first close caller,
+and waits up to `timeout` for worker threads and active callbacks to retire
+(worker joins run on a background reaper thread). A close from a worker or active
+cancellation callback returns `CalledFromWorker` / `CalledFromCallback` (unless
+`Unretired` or `ReaperFailed` is already known); an expired deadline returns
+retryable `TimedOut`. Once all workers and callbacks finish and kernel I/O
+retires, any recorded fault returns a drained error (`BackendBreakdown`,
+`WorkerPanic`, or `CallbackPanic`, for which `is_memory_safe_to_unmap()` is true)
+and attached memory leases (`Executor::retain_until_retired`, such as the peer
+staging ring and Host pool reference) are released.
 
 On `io_uring`, teardown retires any armed wake `PollAdd` before
 `IORING_UNREGISTER_BUFFERS` (preventing Linux 5.10 stalls) and retries
@@ -304,7 +304,12 @@ the Device-plus-Host contract.
   local hit. The replica invalidates only Disk rows with a confirmed I/O
   failure from an owner.
 - **A Disk degrades**. Four consecutive hard-fault jobs in either direction,
-  or an executor breakdown, disable Disk across the replica. Reads and
+  or an executor breakdown, disable Disk across the replica. Each direction
+  tracks its own consecutive hard-fault streak: a successful job in that
+  direction resets its streak, while soft/cancelled failures preserve it;
+  confirmed EOF marks the affected Disk row unreadable without incrementing the
+  breaker streak, and caller memory faults (`EFAULT`) fail the job without
+  implicating the Disk row or breaker. When Disk degrades, reads and
   cleaning stop, indexed Disk entries emit their normal removal events, and
   peer offers use Device and Host. Queued I/O is cancelled. In-flight
   operations still drain after ordinary degradation. Completions release
@@ -325,10 +330,13 @@ the Device-plus-Host contract.
   failures. If the Disk tier cannot confirm retirement, it retains both
   allocations. The peer holder checks active jobs and unknown
   retirement fences before rejecting new work on a degraded executor.
-  On holder shutdown, a read without confirmed retirement keeps its staging
-  slot quarantined and the ring mapped. For a transport fence within the
-  shutdown budget, the holder waits until it expires and releases the ring.
-  A fence beyond the deadline causes immediate retention of the mapped ring.
+  On holder shutdown or job unwind, a read without confirmed retirement keeps
+  its staging slot quarantined and the ring mapped until the executor callback
+  confirms retirement (reclaiming both on retirement, or retaining the ring
+  permanently if the callback is dropped unretired). For a transport fence
+  within the shutdown budget, the holder waits until it expires and releases the
+  ring. A fence beyond the deadline causes immediate retention of the mapped
+  ring.
 - **A transient io_uring submit error**. The executor reaps completions and
   retries through `SubmitRetry`. A signal interrupt (`EINTR`) retries
   immediately, including when no submissions are pending. Resource errors

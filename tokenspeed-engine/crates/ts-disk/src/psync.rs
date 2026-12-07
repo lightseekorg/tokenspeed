@@ -73,7 +73,7 @@ impl Drop for WorkerTeardown<'_> {
                     panic = dispatch::panic_message(extra.as_ref()),
                     "disk cancellation callback panicked during psync teardown"
                 );
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(extra)));
+                dispatch::discard_panic(extra);
             }
         }
     }
@@ -215,9 +215,14 @@ fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &BounceMemory) -> Result<()
     };
     let (moved, result) = transfer_raw(fd, bounce_chunk, issue);
     if chunk.direction == Direction::Read && moved > 0 {
-        bounce
+        let copy = bounce
             .copy_to_caller(0, chunk.address, moved)
-            .map_err(IoError::Os)?;
+            .map_err(IoError::Os);
+        // Preserve backing-file errors (EOF or hard I/O faults) over any
+        // caller-memory copy fault while still delivering valid prefix bytes.
+        if result.is_ok() {
+            copy?;
+        }
     }
     result
 }
@@ -1048,6 +1053,38 @@ mod tests {
             })
             .1,
             Ok(())
+        );
+    }
+
+    #[test]
+    fn bounced_read_preserves_eof_over_inaccessible_destination() {
+        let scratch = ScratchFile::new("bounced-eof-over-efault");
+        let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.0)
+            .unwrap()
+            .set_len(ALIGNMENT as u64)
+            .unwrap();
+        let bounce = BounceMemory::map(2 * ALIGNMENT).unwrap();
+        let chunk = Chunk {
+            job: 0,
+            io_index: 0,
+            direction: Direction::Read,
+            file_offset: 0,
+            // Invalid destination address: copy_to_caller would fail with EFAULT,
+            // but the backing file's confirmed EOF must take precedence.
+            address: ALIGNMENT,
+            len: 2 * ALIGNMENT,
+            piece: 0,
+        };
+        assert_eq!(
+            transfer_bounced(file.raw_fd(), chunk, &bounce),
+            Err(IoError::Short {
+                expected: 2 * ALIGNMENT,
+                done: ALIGNMENT,
+                eof: true,
+            })
         );
     }
 }

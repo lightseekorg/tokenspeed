@@ -248,6 +248,20 @@ const PAUSED_IDLE_SLEEP: Duration = Duration::from_millis(1);
 /// (`Scheduler::CanClearCacheRetainingStorage`).
 const LOCAL_CLEAR_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Terminal outcome of one [`EventLoop::clear_cache`] attempt once it stops
+/// yielding for in-flight storage retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearResult {
+    /// Cache indexes were cleared across every rank.
+    Cleared,
+    /// Refused because a non-storage resource, quarantined Disk ticket, or
+    /// backend purge prevented clearing.
+    Refused,
+    /// Pending storage I/O did not retire within the clear drain budget and
+    /// could not be isolated via retained-storage recovery.
+    DrainTimedOut,
+}
+
 /// A failure of a data-plane operation; serving cannot continue.
 #[derive(Debug, thiserror::Error)]
 #[error("data plane: {0}")]
@@ -754,6 +768,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     mixed_peer_memory: Option<bool>,
     /// Accepted cache clear waiting for native completions between rounds.
     cache_clear_started: Option<Instant>,
+    /// Drain budget for non-L3 cache clears (`LOCAL_CLEAR_DRAIN_TIMEOUT` in production).
+    local_clear_drain_timeout: Duration,
     /// Warm-up drives its clear directly between serving rounds, without a
     /// queued frontend control request. Keep that demand alive while it waits.
     startup_cache_clear: bool,
@@ -890,6 +906,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             peer_release_deadline: None,
             mixed_peer_memory: None,
             cache_clear_started: None,
+            local_clear_drain_timeout: LOCAL_CLEAR_DRAIN_TIMEOUT,
             startup_cache_clear: false,
             deferred_flushes: 0,
             withheld: Vec::new(),
@@ -952,15 +969,24 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.startup_cache_clear = true;
             loop {
                 match self.clear_cache()? {
-                    Some(true) => break,
-                    Some(false) if !self.converge(!self.scheduler.disk_has_quarantined())? => {
+                    Some(ClearResult::Cleared) => break,
+                    Some(ClearResult::DrainTimedOut) => {
+                        self.startup_cache_clear = false;
+                        return Err(LoopError::Scheduler(
+                            "warm-up cache clear timed out: pending storage I/O did not retire within drain budget"
+                                .into(),
+                        ));
+                    }
+                    Some(ClearResult::Refused)
+                        if !self.converge(!self.scheduler.disk_has_quarantined())? =>
+                    {
                         self.startup_cache_clear = false;
                         return Err(LoopError::Scheduler(
                             "warm-up cache clear refused: unretired Disk I/O holds cache blocks"
                                 .into(),
                         ));
                     }
-                    Some(false) | None => {}
+                    Some(ClearResult::Refused) | None => {}
                 }
                 if self.round(stop.load(Ordering::Relaxed))? {
                     self.startup_cache_clear = false;
@@ -970,6 +996,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.startup_cache_clear = false;
         }
         Ok(false)
+    }
+
+    /// Override the non-L3 cache-clear drain timeout (for testing).
+    #[doc(hidden)]
+    pub fn set_local_clear_drain_timeout(&mut self, timeout: Duration) {
+        self.local_clear_drain_timeout = timeout;
     }
 
     /// The frontend, for attaching one after [`Self::warm_up`].
@@ -2671,7 +2703,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         let flushed = if want_flush {
             match self.clear_cache()? {
-                Some(flushed) => flushed,
+                Some(ClearResult::Cleared) => true,
+                Some(ClearResult::Refused | ClearResult::DrainTimedOut) => false,
                 None => {
                     // No frontend admission runs inside this gate. Restore the
                     // original head before yielding so weights_busy() and the
@@ -2915,7 +2948,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// One clear attempt: None yields to the normal round so native I/O can
     /// retire. Explicit unsafe access or the drain deadline selects recovery.
-    fn clear_cache(&mut self) -> Result<Option<bool>, LoopError> {
+    fn clear_cache(&mut self) -> Result<Option<ClearResult>, LoopError> {
         let result = self.advance_cache_clear()?;
         if result.is_some() {
             self.cache_clear_started = None;
@@ -2923,7 +2956,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(result)
     }
 
-    fn advance_cache_clear(&mut self) -> Result<Option<bool>, LoopError> {
+    fn advance_cache_clear(&mut self) -> Result<Option<ClearResult>, LoopError> {
         let has_storage_owners = self.scheduler.storage_pending();
         let storage_path = !self.converge(!has_storage_owners)?;
         // Ordinary clear keeps the original indexed-pin semantics, including
@@ -2945,7 +2978,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             if !can_clear {
                 tracing::debug!("cache flush refused: non-storage resources remain held");
             }
-            return Ok(Some(false));
+            return Ok(Some(ClearResult::Refused));
         }
         let unsafe_current = self.scheduler.storage_blocking_quarantined() > 0
             || self
@@ -2955,7 +2988,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Historical unsafe flags/tickets protect their own addresses. They
         // do not force every later clear into another private namespace.
         if !self.converge(!unsafe_current)? {
-            return self.clear_cache_retaining_storage().map(Some);
+            return Ok(Some(if self.clear_cache_retaining_storage()? {
+                ClearResult::Cleared
+            } else {
+                ClearResult::Refused
+            }));
         }
         if self.cache_clear_started.is_none() {
             if storage_path {
@@ -2967,11 +3004,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if !self.converge(!pending)? {
             let budget = match &self.l3 {
                 Some(l3) => l3.executor.config().clear_cache_drain_timeout,
-                None => LOCAL_CLEAR_DRAIN_TIMEOUT,
+                None => self.local_clear_drain_timeout,
             };
             let expired = self.cache_clear_started.expect("clear started").elapsed() >= budget;
             if !self.converge(!expired)? {
-                return self.clear_cache_retaining_storage().map(Some);
+                return Ok(Some(if self.clear_cache_retaining_storage()? {
+                    ClearResult::Cleared
+                } else {
+                    ClearResult::DrainTimedOut
+                }));
             }
             return Ok(None);
         }
@@ -2987,7 +3028,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             if !can_finish {
                 tracing::debug!("cache clear refused after storage drain: references remain held");
             }
-            return Ok(Some(false));
+            return Ok(Some(ClearResult::Refused));
         }
         if let Some(l3) = &self.l3 {
             // A failed backend purge logs its own error.
@@ -2996,7 +3037,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 if !deleted {
                     tracing::debug!("cache flush refused at L3 namespace deletion");
                 }
-                return Ok(Some(false));
+                return Ok(Some(ClearResult::Refused));
             }
         }
         let cleared = if retaining {
@@ -3004,7 +3045,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             self.scheduler.clear_cache()
         };
-        self.converge(cleared).map(Some)
+        Ok(Some(if self.converge(cleared)? {
+            ClearResult::Cleared
+        } else {
+            ClearResult::Refused
+        }))
     }
 
     /// Isolate old native I/O, then allow L3 in a fresh namespace using only

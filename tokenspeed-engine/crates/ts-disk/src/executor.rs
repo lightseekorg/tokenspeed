@@ -567,9 +567,7 @@ impl Executor {
                     panic = dispatch::panic_message(payload.as_ref()),
                     "disk worker thread panicked during start rollback"
                 );
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    drop(payload);
-                }));
+                dispatch::discard_panic(payload);
             }
         }
         let mut state = self.lifecycle.state.lock();
@@ -905,9 +903,7 @@ impl Executor {
                             panic = dispatch::panic_message(payload.as_ref()),
                             "disk cancellation callback panicked during close"
                         );
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            drop(payload);
-                        }));
+                        dispatch::discard_panic(payload);
                     }
                 }
             }
@@ -989,11 +985,7 @@ impl Executor {
                         let worker_name = worker.thread().name().unwrap_or("<unnamed>").to_owned();
                         if let Err(payload) = worker.join() {
                             let panic_msg = dispatch::panic_message(payload.as_ref()).to_owned();
-                            let _ =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                                    drop(payload)
-                                }));
-                            worker_panics.push((worker_name, panic_msg));
+                            worker_panics.push((worker_name, panic_msg, payload));
                             lifecycle
                                 .state
                                 .lock()
@@ -1026,12 +1018,13 @@ impl Executor {
                         }
                     };
                     drop_leases_contained(leases);
-                    for (worker_name, panic_msg) in worker_panics {
+                    for (worker_name, panic_msg, payload) in worker_panics {
                         tracing::error!(
                             worker = worker_name.as_str(),
                             panic = panic_msg.as_str(),
                             "disk worker thread panicked"
                         );
+                        dispatch::discard_panic(payload);
                     }
                 })
         };
@@ -1083,7 +1076,7 @@ fn drop_lease_contained(lease: Box<dyn std::any::Any + Send + Sync>) {
             panic = dispatch::panic_message(payload.as_ref()),
             "retained disk memory lease destructor panicked during shutdown"
         );
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+        dispatch::discard_panic(payload);
     }
 }
 
@@ -1171,7 +1164,7 @@ impl Drop for ExitNotice<'_> {
                     panic = dispatch::panic_message(extra.as_ref()),
                     "disk cancellation callback panicked during worker exit"
                 );
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(extra)));
+                dispatch::discard_panic(extra);
             }
         }
         let unretired = self.shared.unretired();
@@ -1541,7 +1534,7 @@ mod tests {
         );
         // Caught panic payload is dropped inside an unwind guard so a
         // panicking payload destructor is contained without aborting.
-        assert_eq!(dropped.try_recv(), Ok(()));
+        assert_eq!(dropped.recv_timeout(timeout), Ok(()));
         assert_eq!(
             closed.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -1885,5 +1878,32 @@ mod tests {
             assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Err(IoError::Cancelled)]);
             assert_eq!(executor.stats().cancelled_jobs, 1);
         }
+    }
+
+    #[test]
+    fn worker_panic_payload_reentering_close_does_not_deadlock_reaper() {
+        struct CloseOnDrop(Arc<Executor>);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.close(Duration::from_secs(5));
+            }
+        }
+
+        let timeout = Duration::from_secs(5);
+        let (tx, rx) = mpsc::channel::<Arc<Executor>>();
+        let (executor, _) = executor_with_worker(move |_| {
+            let held = rx.recv_timeout(timeout).unwrap();
+            panic::panic_any(CloseOnDrop(held));
+        });
+        let executor = Arc::new(executor);
+        tx.send(executor.clone()).unwrap();
+        let start = Instant::now();
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "reaper waited on CloseOnDrop: {:?}",
+            start.elapsed()
+        );
     }
 }

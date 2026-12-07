@@ -119,8 +119,10 @@ class DiskTierTuning:
             ("host_blocks_fraction", self.host_blocks_fraction),
             ("write_host_blocks_fraction", self.write_host_blocks_fraction),
         ):
-            if isinstance(value, bool):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{name} must be a number in (0, 1]")
+        if not isinstance(self.require_reuse_for_cleaning, bool):
+            raise ValueError("require_reuse_for_cleaning must be a boolean")
 
     @classmethod
     def from_json(cls, text: str | None) -> DiskTierTuning:

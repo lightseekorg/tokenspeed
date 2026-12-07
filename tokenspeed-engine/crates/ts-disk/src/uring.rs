@@ -563,6 +563,7 @@ pub(crate) struct Ring {
     buffers: Buffers,
     r_disabled: bool,
     wake_poll_armed: bool,
+    wake_poll_sq_sequence: Option<u64>,
     has_submitted: bool,
     sq_tail: u64,
     sq_head: u64,
@@ -671,21 +672,27 @@ impl Drop for RingTeardown<'_> {
             return;
         }
         if ring.buffers.registered_fixed {
+            if ring.wake_poll_armed
+                && ring
+                    .wake_poll_sq_sequence
+                    .is_some_and(|seq| seq >= ring.sq_head)
+            {
+                // The kernel never consumed the PollAdd SQE, so no wake poll
+                // request is active in the kernel and fixed buffers can be
+                // unregistered directly without entering the ring.
+                ring.wake_poll_armed = false;
+                ring.wake_poll_sq_sequence = None;
+            }
             if ring.wake_poll_armed {
-                if has_unconsumed_sqes {
-                    // Unconsumed data SQEs were cancelled above; never call
-                    // io_uring_enter again on this ring or they could run.
-                    self.shared.mark_unretired();
-                    std::mem::forget(ring);
-                    return;
-                }
                 let eventfd = self
                     .shared
                     .eventfd
                     .as_ref()
                     .expect("the io_uring backend wakes through an eventfd")
                     .as_raw_fd();
-                if let Err(error) = ring.retire_wake_poll(self.shared, eventfd) {
+                if let Err(error) =
+                    ring.retire_wake_poll(self.shared, eventfd, !has_unconsumed_sqes)
+                {
                     tracing::error!(%error, "retiring io_uring wake poll during teardown failed");
                 }
                 if ring.wake_poll_armed {
@@ -844,6 +851,7 @@ impl Ring {
             buffers,
             r_disabled,
             wake_poll_armed: false,
+            wake_poll_sq_sequence: None,
             has_submitted: false,
             sq_tail: 0,
             sq_head: 0,
@@ -924,7 +932,12 @@ impl Ring {
         }
     }
 
-    fn retire_wake_poll(&mut self, shared: &Shared, eventfd: RawFd) -> io::Result<()> {
+    fn retire_wake_poll(
+        &mut self,
+        shared: &Shared,
+        eventfd: RawFd,
+        allow_submit: bool,
+    ) -> io::Result<()> {
         let mut signalled = false;
         let mut retries = 0usize;
         while self.wake_poll_armed {
@@ -942,7 +955,12 @@ impl Ring {
                 }
                 signalled = true;
             }
-            match self.submit_and_wait() {
+            let wait = if allow_submit {
+                self.submit_and_wait()
+            } else {
+                self.wait_for_events_without_submit()
+            };
+            match wait {
                 Ok(_) => {
                     if self.reap_completions_for_wake(eventfd)? {
                         return Ok(());
@@ -964,10 +982,23 @@ impl Ring {
         Ok(())
     }
 
+    fn wait_for_events_without_submit(&self) -> io::Result<usize> {
+        const IORING_ENTER_GETEVENTS: u32 = 1;
+        let ring = self.ring.as_ref().expect("ring open");
+        // SAFETY: to_submit == 0 instructs io_uring_enter not to consume any
+        // unconsumed SQEs from the SQ ring, only to wait for the already-armed
+        // PollAdd CQE on the signalled eventfd.
+        unsafe {
+            ring.submitter()
+                .enter::<libc::sigset_t>(0, 1, IORING_ENTER_GETEVENTS, None)
+        }
+    }
+
     fn reap_completions_for_wake(&mut self, eventfd: RawFd) -> io::Result<bool> {
         for (user_data, result) in self.reap_completions() {
             if user_data == WAKE_UP {
                 self.wake_poll_armed = false;
+                self.wake_poll_sq_sequence = None;
                 if result < 0 {
                     return Err(io::Error::from_raw_os_error(-result));
                 }
@@ -1059,7 +1090,7 @@ impl Ring {
             }
             if stop {
                 if self.wake_poll_armed {
-                    self.retire_wake_poll(shared, eventfd)?;
+                    self.retire_wake_poll(shared, eventfd, true)?;
                 }
                 return Ok(None);
             }
@@ -1132,9 +1163,11 @@ impl Ring {
                     let poll = opcode::PollAdd::new(types::Fd(eventfd), libc::POLLIN as _)
                         .build()
                         .user_data(WAKE_UP);
+                    let seq = self.sq_tail;
                     // SAFETY: Shared owns the fd and the poll has no write buffer.
                     unsafe { submission.push(&poll) }.expect("the ring has room for the wake-up");
                     self.wake_poll_armed = true;
+                    self.wake_poll_sq_sequence = Some(seq);
                     self.has_submitted = true;
                     self.sq_tail += 1;
                 }
@@ -1170,6 +1203,7 @@ impl Ring {
             for (user_data, result) in completions {
                 if user_data == WAKE_UP {
                     self.wake_poll_armed = false;
+                    self.wake_poll_sq_sequence = None;
                     if result < 0 {
                         wake_error.get_or_insert_with(|| io::Error::from_raw_os_error(-result));
                         continue;
@@ -1216,10 +1250,10 @@ impl Ring {
                             }
                         }
                     }
-                    Err(IoError::Short { done, .. })
-                        if done > inflight.done && (done - inflight.done) % ALIGNMENT == 0 =>
-                    {
-                        // O_DIRECT can resume after aligned progress.
+                    Err(IoError::Short {
+                        done, eof: false, ..
+                    }) if done > inflight.done && (done - inflight.done) % ALIGNMENT == 0 => {
+                        // O_DIRECT can resume after aligned progress when not at EOF.
                         inflight.done = done;
                         inflight.retries = 0;
                         None
@@ -1233,6 +1267,10 @@ impl Ring {
                     retries.push_back(inflight);
                 }
             }
+            if let Some(error) = wake_error {
+                return Err(error);
+            }
+            let delay = delay?;
             let mut finished = Vec::new();
             if !outcomes.is_empty() {
                 let mut queues = shared.queues.lock();
@@ -1244,10 +1282,6 @@ impl Ring {
             if let Some(payload) = dispatch::report_catching(finished) {
                 return Ok(Some(payload));
             }
-            if let Some(error) = wake_error {
-                return Err(error);
-            }
-            let delay = delay?;
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
@@ -1265,26 +1299,48 @@ impl Ring {
         if n > remaining {
             return Err(IoError::Os(libc::EIO));
         }
-        if n != 0 && inflight.route.bounced() && inflight.chunk.direction == Direction::Read {
-            let pool = self
-                .buffers
-                .bounce_pool
-                .as_ref()
-                .expect("bounce routes have a pool");
-            pool.copy_to_caller(
-                slot * self.max_io_bytes,
-                inflight.chunk.address + inflight.done,
-                n,
-            )
-            .map_err(IoError::Os)?;
-            #[cfg(test)]
-            self.bounce_copies
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        let copy_result =
+            if n != 0 && inflight.route.bounced() && inflight.chunk.direction == Direction::Read {
+                let pool = self
+                    .buffers
+                    .bounce_pool
+                    .as_ref()
+                    .expect("bounce routes have a pool");
+                let res = pool
+                    .copy_to_caller(
+                        slot * self.max_io_bytes,
+                        inflight.chunk.address + inflight.done,
+                        n,
+                    )
+                    .map_err(IoError::Os);
+                #[cfg(test)]
+                if res.is_ok() {
+                    self.bounce_copies
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                res
+            } else {
+                Ok(())
+            };
         if n != remaining {
-            return short_io(self.fd, inflight.chunk, inflight.done + n);
+            let aligned_progress = n > 0 && n % ALIGNMENT == 0;
+            let short = match short_io(self.fd, inflight.chunk, inflight.done + n) {
+                Err(IoError::Os(_)) if aligned_progress => Err(IoError::Short {
+                    expected: inflight.chunk.len,
+                    done: inflight.done + n,
+                    eof: false,
+                }),
+                other => other,
+            };
+            // Preserve confirmed backing-file EOF over a destination EFAULT
+            // while still delivering any valid prefix bytes to accessible memory.
+            if matches!(short, Err(IoError::Short { eof: true, .. })) {
+                return short;
+            }
+            copy_result?;
+            return short;
         }
-        Ok(())
+        copy_result
     }
 
     fn reap_completions(&mut self) -> Vec<(u64, i32)> {
@@ -3880,5 +3936,223 @@ mod tests {
             assert!(!queues.job_unretired(*id));
             assert_eq!(rx.try_recv().unwrap().outcome, Err(IoError::Cancelled));
         }
+    }
+
+    #[test]
+    fn transient_enter_error_preserves_sqes_for_the_next_submit() {
+        let scratch = ScratchFile::new("transient-enter-error");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let payload = vec![0x6b; ALIGNMENT];
+        std::fs::write(&scratch.0, &payload).unwrap();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring = Ring::new(&file, &pieces, DEPTH, MAX_IO_BYTES).unwrap();
+        let mut attempts = 0usize;
+        ring.wait = Some(Box::new(move |ring, _| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+            }
+            ring.submit_and_wait(1)
+        }));
+        let (executor, _) = ring_executor(&file, &pieces);
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                tx.send(report.outcome).unwrap();
+            })
+            .unwrap();
+        let _file_lifetime = spawn_ring(&executor, file, ring);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), Ok(()));
+        executor.close(timeout).unwrap();
+        let mut actual = vec![0u8; ALIGNMENT];
+        memory.read_at(0, &mut actual);
+        assert_eq!(actual, payload);
+    }
+
+    #[test]
+    fn stalled_first_enter_releases_fixed_buffer_leases_as_backend_breakdown() {
+        let scratch = ScratchFile::new("stalled-first-enter");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring = Ring::new(&file, &pieces, DEPTH, MAX_IO_BYTES).unwrap();
+        let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+        ring.wait = Some(Box::new(|_, _| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }));
+        let (executor, shared) = ring_executor(&file, &pieces);
+        let lease = Arc::new(());
+        let weak_lease = Arc::downgrade(&lease);
+        executor.retain_until_retired(lease);
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                tx.send(report.outcome).unwrap();
+            })
+            .unwrap();
+        let file_lifetime = spawn_ring(&executor, file, ring);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), Err(IoError::Cancelled));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
+        assert!(!shared.unretired());
+        drop(executor);
+        assert!(weak_lease.upgrade().is_none());
+        assert!(ring_lifetime.upgrade().is_none());
+        assert!(file_lifetime.upgrade().is_none());
+    }
+
+    #[test]
+    fn teardown_retires_consumed_wake_poll_without_submitting_unconsumed_data_sqes() {
+        let scratch = ScratchFile::new("consumed-wake-unconsumed-data");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let payload = vec![0x3e; ALIGNMENT];
+        std::fs::write(&scratch.0, &payload).unwrap();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring = Ring::new(&file, &pieces, DEPTH, MAX_IO_BYTES).unwrap();
+        let ring_lifetime = Arc::downgrade(&ring.bounce_copies);
+        let (wake_armed_tx, wake_armed) = mpsc::channel();
+        let (fail_next_tx, fail_next) = mpsc::channel();
+        let mut calls = 0usize;
+        ring.wait = Some(Box::new(move |ring, _| {
+            calls += 1;
+            if calls == 1 {
+                // First enter submits the PollAdd SQE into the kernel.
+                ring.submit()?;
+                wake_armed_tx.send(()).unwrap();
+                fail_next.recv_timeout(Duration::from_secs(5)).unwrap();
+                // Wake poll is now armed and consumed; fail after next push.
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            // Second enter sees unconsumed data SQE pushed beside consumed PollAdd;
+            // fail fatally without submitting the data SQE.
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }));
+        let (executor, shared) = ring_executor(&file, &pieces);
+        let lease = Arc::new(());
+        let weak_lease = Arc::downgrade(&lease);
+        executor.retain_until_retired(lease);
+        let file_lifetime = spawn_ring(&executor, file, ring);
+        let timeout = Duration::from_secs(10);
+        wake_armed.recv_timeout(timeout).unwrap();
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                tx.send(report.outcome).unwrap();
+            })
+            .unwrap();
+        fail_next_tx.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), Err(IoError::Cancelled));
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::BackendBreakdown);
+        assert!(err.is_memory_safe_to_unmap());
+        assert!(!shared.unretired());
+        drop(executor);
+        assert!(weak_lease.upgrade().is_none());
+        assert!(ring_lifetime.upgrade().is_none());
+        assert!(file_lifetime.upgrade().is_none());
+        // The unconsumed data SQE must never have run into caller memory.
+        let mut actual = vec![0u8; ALIGNMENT];
+        memory.read_at(0, &mut actual);
+        assert_eq!(actual, vec![0u8; ALIGNMENT]);
+    }
+
+    #[test]
+    fn fatal_enter_publishes_degradation_before_reporting_ready_cqe() {
+        let scratch = ScratchFile::new("fatal-enter-ready-cqe");
+        let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
+        let payload = vec![0x7a; ALIGNMENT];
+        std::fs::write(&scratch.0, &payload).unwrap();
+        let memory = Memory::map(ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring = Ring::new(&file, &pieces, DEPTH, MAX_IO_BYTES).unwrap();
+        ring.wait = Some(Box::new(|ring, _| {
+            ring.submit_and_wait(2)?;
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        }));
+        let (executor, shared) = ring_executor(&file, &pieces);
+        let callback_shared = shared.clone();
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(read_job(memory.address(), 0, ALIGNMENT), move |report| {
+                let degraded = callback_shared.queues.lock().degraded();
+                let broken = callback_shared.queues.lock().broken();
+                tx.send((report.outcome, degraded, broken)).unwrap();
+            })
+            .unwrap();
+        let _file_lifetime = spawn_ring(&executor, file, ring);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            rx.recv_timeout(timeout).unwrap(),
+            (Ok(()), true, true),
+            "ready CQE callback must observe degraded/broken after fatal enter"
+        );
+        assert_eq!(
+            executor.close(timeout).unwrap_err(),
+            CloseError::BackendBreakdown
+        );
+    }
+
+    #[test]
+    fn aligned_eof_short_read_with_sibling_failure_reports_both_rows_failed() {
+        let scratch = ScratchFile::new("aligned-eof-two-rows");
+        let file = DiskFile::create(&scratch.0, (3 * ALIGNMENT) as u64).unwrap();
+        let memory = Memory::map(3 * ALIGNMENT).unwrap();
+        let pieces = Pieces::new(&[(memory.address(), memory.size())]).unwrap();
+        let mut ring = Ring::new(&file, &pieces, DEPTH, 2 * ALIGNMENT).unwrap();
+        // Truncate to 1 block so row 0 (2 blocks) gets aligned partial progress
+        // at EOF and row 1 (1 block past EOF) returns 0 in the same CQE batch.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.0)
+            .unwrap()
+            .set_len(ALIGNMENT as u64)
+            .unwrap();
+        let mut first_wait = true;
+        ring.wait = Some(Box::new(move |ring, _| {
+            if std::mem::take(&mut first_wait) {
+                ring.submit_and_wait(3)
+            } else {
+                ring.submit_and_wait(1)
+            }
+        }));
+        let (executor, _) = ring_executor(&file, &pieces);
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![
+                        Io {
+                            file_offset: 0,
+                            address: memory.address(),
+                            len: 2 * ALIGNMENT,
+                        },
+                        Io {
+                            file_offset: (2 * ALIGNMENT) as u64,
+                            address: memory.address() + 2 * ALIGNMENT,
+                            len: ALIGNMENT,
+                        },
+                    ],
+                },
+                move |report| tx.send(report).unwrap(),
+            )
+            .unwrap();
+        let _file_lifetime = spawn_ring(&executor, file, ring);
+        let timeout = Duration::from_secs(10);
+        let report = rx.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            report.outcome,
+            Err(IoError::Short { eof: true, .. })
+        ));
+        assert_eq!(
+            report.rows,
+            [crate::RowOutcome::Failed, crate::RowOutcome::Failed]
+        );
+        executor.close(timeout).unwrap();
     }
 }

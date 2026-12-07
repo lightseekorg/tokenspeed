@@ -130,16 +130,23 @@ impl DiskFile {
     }
 }
 
-/// Confirm EOF after an unaligned short direct read, which cannot be retried.
+/// Confirm EOF after a short direct read.
 pub(crate) fn reached_eof(fd: RawFd, end: u64) -> Result<bool, IoError> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat accepts any descriptor and writes a stat on success.
-    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-        return Err(IoError::Os(
-            io::Error::last_os_error()
-                .raw_os_error()
-                .expect("fstat sets errno"),
-        ));
+    let mut retries = 0usize;
+    loop {
+        // SAFETY: fstat accepts any descriptor and writes a stat on success.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
+            break;
+        }
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .expect("fstat sets errno");
+        if errno == libc::EINTR && retries < 64 {
+            retries += 1;
+            continue;
+        }
+        return Err(IoError::Os(errno));
     }
     // SAFETY: fstat succeeded.
     let stat = unsafe { stat.assume_init() };

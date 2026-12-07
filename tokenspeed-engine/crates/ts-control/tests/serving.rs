@@ -134,6 +134,9 @@ enum Tiers {
     /// A Host L2 tier that what the Device evicts is written back to.
     HostL2WriteBack,
     DiskQuarantined,
+    /// A Disk tier disabled with a still-pending issued write that never
+    /// retires (not marked quarantined), exercising clear drain timeout.
+    DiskStalledDisabled,
     /// `HostL2WriteBack` beside `ForcedRetraction`'s snapshot pool and
     /// retractions, on 64 usable Full blocks, few enough that restores evict
     /// cache.
@@ -183,7 +186,7 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
         }
-        Tiers::DiskQuarantined => {
+        Tiers::DiskQuarantined | Tiers::DiskStalledDisabled => {
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 65\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
@@ -2044,6 +2047,8 @@ struct Setup {
     l3_clear_cache_drain_timeout: Option<Duration>,
     /// L3: optional owner-specific budgets for agreement coverage.
     l3_clear_cache_drain_timeouts: Vec<Duration>,
+    /// Non-L3 (Disk / peer Host) clear drain budget override for tests.
+    local_clear_drain_timeout: Option<Duration>,
     /// The polls each rank's cache ops wait after the first before they are
     /// acknowledged; none when unset.
     cache_ack_polls: Option<fn(usize) -> usize>,
@@ -2184,11 +2189,11 @@ struct RankSpec {
 /// Connect `spec`'s rank to the others, build its loop over `device`,
 /// `store` and the frontend `frontend` makes, and run it until the ranks
 /// stop.
-// A real cleaning ticket whose backend broke after receiving the plan.
-fn seed_quarantined_disk_write(scheduler: &mut Scheduler) {
+// A real cleaning ticket whose backend broke (quarantined) or stalled (disabled).
+fn seed_disk_write(scheduler: &mut Scheduler, quarantine: bool) {
     let tick = StorageRound {
         tick: Some(StorageTickView {
-            now_us: 1,
+            now_us: 0,
             allow_forward: true,
             allow_storage: true,
             queued_operations: 0,
@@ -2255,14 +2260,18 @@ fn seed_quarantined_disk_write(scheduler: &mut Scheduler) {
         .advance_head(
             &StorageRound {
                 disk_degraded: true,
-                disk_quarantined: vec![ops[0].op_id],
+                disk_quarantined: if quarantine {
+                    vec![ops[0].op_id]
+                } else {
+                    Vec::new()
+                },
                 ..StorageRound::default()
             },
             &[],
         )
         .unwrap();
     assert!(scheduler.storage_pending());
-    assert!(!scheduler.storage_progress_pending());
+    assert_eq!(scheduler.storage_progress_pending(), !quarantine);
 }
 
 fn run_rank<F: Frontend>(
@@ -2298,8 +2307,10 @@ fn run_rank<F: Frontend>(
         tiers
     };
     let mut scheduler = new_scheduler(tiers, role, kv_shard_count, &setup);
-    if matches!(tiers, Tiers::DiskQuarantined) {
-        seed_quarantined_disk_write(&mut scheduler);
+    match tiers {
+        Tiers::DiskQuarantined => seed_disk_write(&mut scheduler, true),
+        Tiers::DiskStalledDisabled => seed_disk_write(&mut scheduler, false),
+        _ => {}
     }
     let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
     let Setup {
@@ -2448,6 +2459,9 @@ fn run_rank<F: Frontend>(
             peer: None,
         },
     );
+    if let Some(timeout) = setup.local_clear_drain_timeout {
+        event_loop.set_local_clear_drain_timeout(timeout);
+    }
     if event_loop.warm_up(startup::requests(&startup, STARTUP_OUTPUT_TOKENS), stop)? {
         return Ok(());
     }
@@ -2987,6 +3001,34 @@ fn quarantined_disk_tickets_refuse_flush_and_settle_startup_without_draining() {
         .as_ref()
         .unwrap_err()
         .contains("unretired Disk I/O"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn stalled_disabled_disk_write_fails_warm_up_after_drain_timeout() {
+    let started = Instant::now();
+    let ranks = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskStalledDisabled,
+        Setup {
+            device_pages: Some(9),
+            l3_host_blocks: Some(64),
+            local_clear_drain_timeout: Some(Duration::from_millis(50)),
+            startup: vec![startup::Phase {
+                batch: 1,
+                prompt_len: 16,
+            }],
+            ..Setup::default()
+        },
+        vec![Vec::new()],
+        no_reaction,
+    );
+    let err = ranks[0]
+        .outcome
+        .as_ref()
+        .expect_err("stalled disabled Disk write must fail warm-up instead of looping forever");
+    assert!(err.contains("timed out"), "unexpected error: {err}");
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 

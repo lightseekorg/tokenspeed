@@ -347,9 +347,11 @@ public:
         auto first_page_to_link = static_cast<std::size_t>(completed.first_new_prefix_page);
         for (; first_page_to_link > 0; --first_page_to_link) {
             parent = Find(ContentHash{page_hashes[first_page_to_link - 1]});
-            if (parent != nullptr && (parent->parent != nullptr || first_page_to_link == 1)) {
+            if (parent != nullptr && parent->boundary_tokens > 0 &&
+                (parent->parent != nullptr || first_page_to_link == 1)) {
                 break;
             }
+            parent = nullptr;
         }
         for (std::size_t page = first_page_to_link; page < page_hashes.size(); ++page) {
             parent = &findOrAdd(ContentHash{page_hashes[page]}, parent,

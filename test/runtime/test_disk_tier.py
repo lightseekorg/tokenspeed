@@ -180,10 +180,18 @@ def test_integer_tuning_rejects_nonintegers(value):
 
 
 @pytest.mark.parametrize("key", ["host_blocks_fraction", "write_host_blocks_fraction"])
-@pytest.mark.parametrize("value", [True, False])
-def test_fraction_tuning_rejects_booleans(key, value):
+@pytest.mark.parametrize("value", [True, False, "0.5", None])
+def test_fraction_tuning_rejects_non_numbers(key, value):
     with pytest.raises(ValueError, match=key):
         DiskTierTuning(**{key: value})
+
+
+@pytest.mark.parametrize("value", ["false", 1, 0, None])
+def test_require_reuse_for_cleaning_rejects_non_booleans(value):
+    with pytest.raises(
+        ValueError, match="require_reuse_for_cleaning must be a boolean"
+    ):
+        DiskTierTuning(require_reuse_for_cleaning=value)
 
 
 def test_the_scheduler_limits_take_their_shares_of_the_host_pool():

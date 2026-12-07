@@ -569,7 +569,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         for (h, c) in offers.iter_mut().zip(&caches) {
             let mut grant = None;
             for (rank, v) in votes.iter().enumerate() {
-                grant = h.vote(rank, v, &mut c.lock(), now).or(grant);
+                grant = h.vote(rank, v, &mut c.lock(), true, now).or(grant);
             }
             assert_eq!(grant, Some(Message::Grant(key.clone(), new.clone(), ok)));
         }
@@ -644,7 +644,9 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         for (rank, (a, h)) in readers.iter_mut().zip(&mut offers).enumerate() {
             let mut ack = None;
             for (member, v) in closed.iter().enumerate() {
-                ack = h.vote(member, v, &mut caches[rank].lock(), now + 1).or(ack);
+                ack = h
+                    .vote(member, v, &mut caches[rank].lock(), true, now + 1)
+                    .or(ack);
             }
             assert_eq!(caches[rank].lock().peer_stats().pinned_blocks, 0);
             let Some(Message::Ack(k, id, d, c)) = ack else {

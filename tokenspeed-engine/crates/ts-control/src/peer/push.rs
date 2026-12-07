@@ -557,6 +557,84 @@ impl Slots {
         let _pool = self.pool.lock();
         self.returned.notify_all();
     }
+    fn release_quarantined_read(&self, slot: usize, serial: u64) {
+        let mut pool = self.pool.lock();
+        if pool
+            .owners
+            .get(&slot)
+            .is_some_and(|o| o.serial == serial && o.quarantined && o.reusable_at.is_none())
+        {
+            pool.owners.remove(&slot);
+            pool.free.push(slot);
+            self.returned.notify_all();
+        }
+    }
+}
+
+/// Coordinates staging slot and ring retention for an in-flight Disk read.
+/// If the push worker abandons waiting (panic unwind, shutdown timeout, or
+/// broken executor), the slot stays quarantined and the ring stays retained
+/// until the executor callback confirms retirement. If the callback is dropped
+/// without confirming retirement, the ring is retained for the process.
+struct ReadLeaseInner {
+    abandoned: bool,
+    retired: bool,
+    callback_dropped: bool,
+    ring: Option<Arc<Memory>>,
+}
+
+struct ReadLease {
+    slots: Arc<Slots>,
+    slot: usize,
+    serial: u64,
+    inner: Mutex<ReadLeaseInner>,
+}
+
+impl ReadLease {
+    fn new(slots: Arc<Slots>, slot: usize, serial: u64) -> Arc<Self> {
+        Arc::new(Self {
+            slots,
+            slot,
+            serial,
+            inner: Mutex::new(ReadLeaseInner {
+                abandoned: false,
+                retired: false,
+                callback_dropped: false,
+                ring: None,
+            }),
+        })
+    }
+
+    fn retire(&self) {
+        let (release_slot, retained_ring) = {
+            let mut inner = self.inner.lock();
+            inner.retired = true;
+            (inner.abandoned, inner.ring.take())
+        };
+        if release_slot {
+            self.slots.release_quarantined_read(self.slot, self.serial);
+        }
+        drop(retained_ring);
+    }
+}
+
+struct CallbackReadLease(Arc<ReadLease>);
+
+impl Drop for CallbackReadLease {
+    fn drop(&mut self) {
+        let leaked_ring = {
+            let mut inner = self.0.inner.lock();
+            if inner.retired {
+                None
+            } else {
+                inner.callback_dropped = true;
+                inner.ring.take()
+            }
+        };
+        if let Some(ring) = leaked_ring {
+            std::mem::forget(ring);
+        }
+    }
 }
 
 /// CPU manipulation has exclusive ownership. Only a submitted I/O (or an
@@ -570,6 +648,10 @@ struct SlotGuard<'a> {
 impl SlotGuard<'_> {
     fn index(&self) -> usize {
         self.slot
+    }
+
+    fn serial(&self) -> u64 {
+        self.serial
     }
 
     fn set_cutoff(&self, cutoff: Option<Instant>) -> bool {
@@ -613,6 +695,21 @@ impl SlotGuard<'_> {
         {
             owner.reusable_at = None;
             owner.quarantined = true;
+        }
+    }
+
+    /// Releases a slot whose Disk read already confirmed retirement and never
+    /// started an RDMA write, even during a panic unwind.
+    fn release_retired_read(self) {
+        let mut pool = self.slots.pool.lock();
+        if pool
+            .owners
+            .get(&self.slot)
+            .is_some_and(|o| o.serial == self.serial && !o.quarantined)
+        {
+            pool.owners.remove(&self.slot);
+            pool.free.push(self.slot);
+            self.slots.returned.notify_all();
         }
     }
 }
@@ -991,7 +1088,7 @@ struct ReadCompletionGate {
 /// Shared holder state accessed by worker threads and the dispatcher.
 struct HolderState {
     source: PushSource,
-    slots: Slots,
+    slots: Arc<Slots>,
     running: Mutex<HashMap<JobKey, Arc<Running>>>,
     fenced: Mutex<FencedJobs>,
     /// Active `(incarnation, offer_id)` authorizations mapped to the holder
@@ -1163,12 +1260,12 @@ impl Holder {
         }
         let state = Arc::new(HolderState {
             source,
-            slots: Slots::new(
+            slots: Arc::new(Slots::new(
                 slots,
                 max_inflight_slots_per_job(slots),
                 (0..slots).collect(),
                 bound,
-            ),
+            )),
             running: Mutex::new(HashMap::new()),
             fenced: Mutex::new(FencedJobs::default()),
             active_offers: Mutex::new(HashMap::new()),
@@ -1554,11 +1651,16 @@ impl Holder {
         for worker in workers.drain(..) {
             let _ = worker.join();
         }
-        let (latest, permanent) = self.state.slots.pending_retirement(Instant::now());
+        let (latest, permanent) = self.state.slots.pending_retirement(self.state.slots.now());
         if permanent {
-            std::mem::forget(self.state.source.ring.clone());
-            tracing::error!("peer push shutdown retains the staging ring for a quarantined slot");
-        } else if let Some(until) = latest {
+            // Each abandoned unretired read already retains a ring clone in its
+            // `ReadLease` until its executor callback confirms retirement (or
+            // forgets it permanently if the callback is dropped unretired).
+            tracing::warn!(
+                "peer push shutdown left staging slot(s) awaiting Disk retirement; retaining ring until retirement"
+            );
+        }
+        if let Some(until) = latest {
             if until > deadline {
                 std::mem::forget(self.state.source.ring.clone());
                 tracing::warn!(
@@ -1797,15 +1899,30 @@ impl HolderState {
             job_id: JobId,
             completed: bool,
             ring: &'a Arc<Memory>,
+            lease: Arc<ReadLease>,
         }
         impl Drop for InflightRead<'_> {
             fn drop(&mut self) {
                 if !self.completed {
                     self.executor.cancel(self.job_id);
                     if let Some(slot) = self.slot.take() {
+                        let mut inner = self.lease.inner.lock();
+                        if inner.retired {
+                            drop(inner);
+                            slot.release_retired_read();
+                            return;
+                        }
+                        inner.abandoned = true;
                         slot.quarantine_unretired_read();
-                        // The kernel may still write after the holder is dropped.
-                        std::mem::forget(self.ring.clone());
+                        if inner.callback_dropped {
+                            // The executor dropped the callback without
+                            // confirming retirement; keep the ring mapped.
+                            std::mem::forget(self.ring.clone());
+                        } else {
+                            // Keep the ring mapped until the callback confirms
+                            // retirement (or drops unretired).
+                            inner.ring = Some(self.ring.clone());
+                        }
                     }
                 }
             }
@@ -1838,14 +1955,26 @@ impl HolderState {
                     wave.push(slot_guard);
                 }
                 if !wave.is_empty() && !stopped(ok) {
+                    let leases: Vec<Arc<ReadLease>> = wave
+                        .iter()
+                        .map(|slot_guard| {
+                            ReadLease::new(
+                                self.slots.clone(),
+                                slot_guard.index(),
+                                slot_guard.serial(),
+                            )
+                        })
+                        .collect();
                     let jobs: Vec<_> = wave
                         .iter()
+                        .zip(&leases)
                         .enumerate()
-                        .map(|(wave_index, slot_guard)| {
+                        .map(|(wave_index, (slot_guard, lease))| {
                             let index = next_block + wave_index;
                             let slot_idx = slot_guard.index();
                             let range = blocks[index].range;
                             let done = done.clone();
+                            let callback_lease = CallbackReadLease(lease.clone());
                             #[cfg(test)]
                             let gate = self.read_completion_gate.clone();
                             #[cfg(test)]
@@ -1875,6 +2004,7 @@ impl HolderState {
                                     if let Some(before_read_completion) = before_read_completion {
                                         before_read_completion(index, report);
                                     }
+                                    callback_lease.0.retire();
                                     let _ = done.send((index, slot_idx, read));
                                     #[cfg(test)]
                                     if let Some(after_read_completion) = after_read_completion {
@@ -1892,7 +2022,9 @@ impl HolderState {
                             {
                                 submitted_reads = ids.len();
                             }
-                            for (job_id, slot_guard) in ids.into_iter().zip(wave) {
+                            for ((job_id, slot_guard), lease) in
+                                ids.into_iter().zip(wave).zip(leases)
+                            {
                                 inflight.insert(
                                     slot_guard.index(),
                                     InflightRead {
@@ -1901,6 +2033,7 @@ impl HolderState {
                                         job_id,
                                         completed: false,
                                         ring: &self.source.ring,
+                                        lease,
                                     },
                                 );
                                 #[cfg(test)]
@@ -1977,8 +2110,8 @@ impl HolderState {
                 };
                 entry.completed = true;
                 let mut slot_guard = entry.slot.take();
-                // Reacquire exclusive CPU access before reading or packing bytes.
-                ok &= read && slot_guard.as_ref().is_some_and(|g| g.set_cutoff(None));
+                // The completion callback already confirmed Disk read retirement.
+                ok &= read;
                 if !stopped(ok) {
                     let base = (ring + slot_idx * self.source.slot_bytes) as u64;
                     let range_size = blocks[index].range.size;
@@ -4791,12 +4924,12 @@ mod tests {
         };
         let state = HolderState {
             source,
-            slots: Slots::new(
+            slots: Arc::new(Slots::new(
                 num_slots,
                 num_slots,
                 (0..num_slots).rev().collect(),
                 Duration::from_secs(300),
-            ),
+            )),
             running: Mutex::new(HashMap::new()),
             fenced: Mutex::new(FencedJobs::default()),
             active_offers: Mutex::new(HashMap::new()),
@@ -5314,13 +5447,13 @@ mod tests {
             (1, 1, true, false),
         ] {
             let (mut state, ring, _temp) = coalescing_state_with_queue_depth(4096, 2, 1, 4);
-            state.slots.max_per_job = max_per_job;
+            Arc::get_mut(&mut state.slots).unwrap().max_per_job = max_per_job;
             let expected = seed_disk(&state, 8192);
             let start = Instant::now();
             let deadline = start + Duration::from_secs(5);
             let clock = Arc::new(Mutex::new(start));
             let mut job = Running::new(None);
-            state.slots.clock = Some(clock.clone());
+            Arc::get_mut(&mut state.slots).unwrap().clock = Some(clock.clone());
             let mut release_worker_tx = None;
             if max_per_job == 2 {
                 let (retired, second_read) = mpsc::channel();
@@ -5559,7 +5692,7 @@ mod tests {
         const BLOCK_BYTES: usize = 4096;
         let (mut state, ring, _temp) =
             coalescing_state_with_queue_depth(BLOCK_BYTES, DISK_BLOCKS, 1, DISK_BLOCKS);
-        state.slots.max_per_job = 8;
+        Arc::get_mut(&mut state.slots).unwrap().max_per_job = 8;
         let disk_bytes = seed_disk(&state, DISK_BLOCKS * BLOCK_BYTES);
         let writer = Arc::new(RecordingWriter {
             ring,
@@ -5623,7 +5756,7 @@ mod tests {
         const BLOCK_BYTES: usize = 4096;
         let (mut state, ring, _temp) =
             coalescing_state_with_queue_depth(BLOCK_BYTES, DISK_BLOCKS, 8, DISK_BLOCKS);
-        state.slots.max_per_job = 8;
+        Arc::get_mut(&mut state.slots).unwrap().max_per_job = 8;
         let disk_bytes = seed_disk(&state, DISK_BLOCKS * BLOCK_BYTES);
         let (first_write_started_tx, first_write_started) = mpsc::channel();
         let (release_writes_tx, release_writes) = mpsc::channel();
@@ -5795,7 +5928,7 @@ mod tests {
     #[test]
     fn failed_read_wave_retires_its_issued_sibling_and_returns_all_slots() {
         let (mut state, ring, temp) = coalescing_state(4096, 4);
-        state.slots.max_per_job = 2;
+        Arc::get_mut(&mut state.slots).unwrap().max_per_job = 2;
         let writer = Arc::new(RecordingWriter {
             ring,
             after_write: None,
@@ -5861,7 +5994,7 @@ mod tests {
         let (mut state, _, _temp) = coalescing_state(4096, 1);
         let now = Instant::now();
         let clock = Arc::new(Mutex::new(now));
-        state.slots.clock = Some(clock.clone());
+        Arc::get_mut(&mut state.slots).unwrap().clock = Some(clock.clone());
         let deadline = now + Duration::from_secs(5);
         let cutoff = deadline + state.slots.bound;
         let (cancel_tx, cancelled) = mpsc::channel();
@@ -5905,7 +6038,7 @@ mod tests {
     #[test]
     fn multi_block_read_wave_transfers_cancels_and_releases_slots() {
         let (mut state, ring, _temp) = coalescing_state(4096, 4);
-        state.slots.max_per_job = 2;
+        Arc::get_mut(&mut state.slots).unwrap().max_per_job = 2;
         let disk_bytes = seed_disk(&state, 16384);
         let expected: Vec<_> = disk_bytes
             .chunks_exact(4096)
@@ -6641,16 +6774,84 @@ mod tests {
             worker_exit,
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
         ));
-        let slots = &holder.state.slots;
+        let slots = holder.state.slots.clone();
         slots.pool.lock().reap(Instant::now() + slots.bound);
         assert_eq!(slots.free_count(), 0);
         assert!(!slots.has_available_slots());
         let ring = Arc::downgrade(&holder.state.source.ring);
         drop(holder);
+        // While the read callback has not confirmed retirement, the ring stays mapped.
         assert!(ring.upgrade().is_some());
         release.send(()).unwrap();
         executor.close(Duration::from_secs(5)).unwrap();
+        // Once the executor confirms retirement, both the staging slot and ring are reclaimed.
+        assert_eq!(slots.free_count(), 1);
+        assert!(slots.has_available_slots());
+        assert!(ring.upgrade().is_none());
         assert_eq!(writes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn writer_panic_reclaims_sibling_read_slot_and_ring_after_retirement() {
+        struct PanickingWriter;
+        impl PageWriter for PanickingWriter {
+            fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
+                panic!("simulated writer panic");
+            }
+        }
+
+        let (mut state, ring, _temp) = coalescing_state_with_queue_depth(4096, 2, 2, 2);
+        let now = Instant::now();
+        let clock = Arc::new(Mutex::new(now));
+        {
+            let slots = Arc::get_mut(&mut state.slots).unwrap();
+            slots.max_per_job = 2;
+            slots.clock = Some(clock.clone());
+        }
+        state.source.writer = Arc::new(PanickingWriter);
+        let _ = seed_disk(&state, 8192);
+        let mut job = Running::new(None);
+        let completions = hold_read_completions(&mut job);
+        let items = [full_block_push_item(1), full_block_push_item(2)];
+        let deadline = now + Duration::from_secs(10);
+
+        let held_second = thread::scope(|scope| {
+            let push = scope.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.run("writer-panic", deadline, &items, &job)
+                }))
+            });
+            let first = completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            let second = completions.recv_timeout(DISK_TEST_TIMEOUT).unwrap();
+            // Let one read complete so the writer panics while the sibling read
+            // is still held before retirement.
+            first.release.send(()).unwrap();
+            assert!(push.join().unwrap().is_err());
+            // Slot for `first` is fenced for `bound`; slot for `second` is
+            // quarantined awaiting Disk read retirement.
+            assert_eq!(state.slots.free_count(), 0);
+            assert!(!state.slots.has_available_slots());
+            second
+        });
+
+        let ring_weak = Arc::downgrade(&ring);
+        drop(ring);
+        let slots = state.slots.clone();
+        let executor = state.source.executor.clone();
+        drop(state);
+        assert!(ring_weak.upgrade().is_some());
+
+        // Release the sibling read: its slot returns immediately and the ring
+        // is no longer leaked once the executor closes.
+        held_second.release.send(()).unwrap();
+        executor.close(DISK_TEST_TIMEOUT).unwrap();
+        assert_eq!(slots.free_count(), 1);
+        assert!(slots.has_available_slots());
+        assert!(ring_weak.upgrade().is_none());
+
+        // After the transport fence expires, the panicked write's slot returns too.
+        *clock.lock() = now + slots.bound;
+        assert_eq!(slots.free_count(), 2);
     }
 
     fn holder_with_failing_writer(slot_bytes: usize, num_slots: usize, bound: Duration) -> Holder {

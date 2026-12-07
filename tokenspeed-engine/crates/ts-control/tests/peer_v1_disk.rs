@@ -572,10 +572,13 @@ impl MultiRankReplica {
                     fid,
                     rank
                 )));
+                // Reserve one trailing aligned scratch block beyond
+                // `HOST_LCM_BLOCKS` so test fence/fault reads target registered
+                // memory outside every scheduler Host block and peer ring slot.
                 let host = Arc::new(parking_lot::Mutex::new(
-                    Memory::map(HOST_LCM_BLOCKS * BLOCK_BYTES).unwrap(),
+                    Memory::map((HOST_LCM_BLOCKS + 1) * BLOCK_BYTES).unwrap(),
                 ));
-                let h_layout = host_layout(HOST_LCM_BLOCKS, width, rank);
+                let h_layout = host_layout(HOST_LCM_BLOCKS + 1, width, rank);
                 let d_layout = host_layout(DISK_LCM_BLOCKS, width, rank);
                 let tier = DiskTier::start(
                     &DiskSettings {
@@ -2049,15 +2052,19 @@ fn test_disk_read(address: usize) -> Job {
     }
 }
 
+fn test_scratch_address(host: &parking_lot::Mutex<Memory>) -> usize {
+    host.lock().address() + HOST_LCM_BLOCKS * BLOCK_BYTES
+}
+
 fn fence_disk_reads(replica: &MultiRankReplica) {
     for rank in &replica.ranks {
         let (tier, host, _, _) = rank.disk.as_ref().unwrap();
         let (executor, _, _, _) = tier.push_source().unwrap();
-        // The one-worker read FIFO processes callbacks in order. Block id 0
-        // is registered but reserved outside the scheduler's allocation.
+        // The one-worker read FIFO processes callbacks in order. Target the
+        // trailing registered scratch block outside scheduler Host allocations.
         let (tx, rx) = mpsc::channel();
         executor
-            .submit(test_disk_read(host.lock().address()), move |report| {
+            .submit(test_disk_read(test_scratch_address(host)), move |report| {
                 tx.send(report.outcome).unwrap()
             })
             .unwrap();
@@ -2205,7 +2212,7 @@ fn degradation_on_one_rank_disables_disk_for_the_replica() {
     // Confirmed EOF fails each row on the non-leader without degrading Disk.
     let (tier, host, file, _) = holder.ranks[3].disk.as_ref().unwrap();
     let (faulting, _, _, _) = tier.push_source().unwrap();
-    let fault_address = host.lock().address();
+    let fault_address = test_scratch_address(host);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&file.0)
