@@ -91,6 +91,14 @@ TokenSpeed fills the recent ring for the accepted tokens.
 An MTP draft step (one row per request) stages its index key in the QSA
 indexer's draft scratch instead of the ring, tagged with its position. A
 block member that an earlier draft step staged comes from there.
+
+The prefix launch of an MTP draft's first step (``accepted``) is the one
+launch of chained rows that writes the ring. A ring page holds one block's
+keys and rope position, so the rows after a block's last row write over what
+that row reads for its compressed key (the block's members before the
+launch, the block's rope position). No order holds between the rows' tasks,
+so the block's last row makes those writes itself, after its reads
+(:func:`_ring_ahead`).
 """
 
 from __future__ import annotations
@@ -679,11 +687,21 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
             mask=(a < 3) & (slot == 0) & recent_ok,
         )
     elif cache.staged_k is None:
-        gl.store(ring_row + (L % COMPRESS) * IDX_DIM + d, k3.to(gl.bfloat16), mask=keep)
+        own = keep
+        if schedule.chain(mb.plan) > 1:
+            # A row whose block follows one that a row of this launch
+            # completes leaves its ring writes to that row
+            # (:func:`_ring_ahead`).
+            own = keep & ~(
+                (L % COMPRESS < COMPRESS - 1) & (tok > L % COMPRESS) & (L >= COMPRESS)
+            )
+        gl.store(ring_row + (L % COMPRESS) * IDX_DIM + d, k3.to(gl.bfloat16), mask=own)
         # A block's first token writes the block's rope position to the ring
         # page. (``start`` can point at a row of this launch instead.)
         header = cache.rope_position + ring * cache.rope_stride
-        gl.store(header + a, pos, mask=(a < 3) & (L % COMPRESS == 0) & keep)
+        gl.store(header + a, pos, mask=(a < 3) & (L % COMPRESS == 0) & own)
+        if schedule.chain(mb.plan) > 1:
+            _ring_ahead(mb, L, tok, completes & (L >= 0), cache)
     else:
         # A verify writes no ring: TokenSpeed commits the accepted tokens'
         # staged keys after acceptance.
@@ -692,6 +710,57 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
         gl.store(cache.staged_logical + a, (L + a * 0).to(gl.int64), mask=a < 1)
         recent_loc = gl.where(recent_ok, ring * 64 + L % 64, 0)
         gl.store(cache.staged_recent + a, recent_loc + a * 0, mask=a < 1)
+
+
+@gluon.jit
+def _ring_ahead(mb, L, tok, completes, cache):
+    """The ring writes of the request's rows after a row that ``completes``
+    its block, in a launch of chained rows that writes the ring (the prefix
+    launch of a draft's first step): the raw keys of the up to ``COMPRESS -
+    1`` rows that follow in the launch, and the next block's rope position.
+
+    Those rows' keys go to the ring slots of this block's members before
+    the launch, and the next block's position replaces this block's on the
+    ring page. This row reads both for its compressed key. So it writes them
+    itself, after its reads: a row of another CTA could write before them.
+    """
+    CHAIN: gl.constexpr = schedule.chain(mb.plan)
+    IDX_K_OFF: gl.constexpr = schedule.dims(mb.plan).qkv_n + IDX_HEADS * IDX_DIM
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    d = gl.arange(0, IDX_DIM, lanes)
+    a = gl.arange(0, 4, lanes)
+    for f in gl.static_range(1, _rows_ahead(CHAIN) + 1):
+        there = completes & (tok + f < CHAIN)
+        kept = there
+        if cache.accepted is not None:
+            kept = there & (L + f < gl.load(cache.accepted))
+        # A row past the request's reads this row (and writes nothing).
+        ahead = gl.where(there, f, 0)
+        got = mb.poll("qp", mb.row_offset(ahead) + (IDX_K_OFF + d) // 2)
+        key = mx.bf16_half(got, IDX_K_OFF + d).to(gl.bfloat16)
+        rpage = gl.load(cache.recent_table + (L + ahead) // 64)
+        ring = gl.where(rpage > 0, rpage, 0).to(gl.int64)
+        slot = (L + f) % COMPRESS
+        gl.store(
+            cache.raw_key + ring * cache.raw_stride + slot * IDX_DIM + d,
+            key,
+            mask=(d >= 0) & kept,
+        )
+        if f == 1:
+            # The row after a block's last is the next block's first.
+            pos = gl.load(cache.positions + ahead + gl.minimum(a, 2) * cache.pos_stride)
+            gl.store(
+                cache.rope_position + ring * cache.rope_stride + a,
+                pos,
+                mask=(a < 3) & kept,
+            )
+
+
+@gluon.constexpr_function
+def _rows_ahead(chain):
+    """Rows after a block's last row whose ring writes that row makes
+    (:func:`_ring_ahead`): up to the row before the next block's last."""
+    return min(chain, COMPRESS) - 1
 
 
 @gluon.jit

@@ -1680,6 +1680,113 @@ def test_qsa_layer_draft_first_step_writes_accepted_index_keys(
         assert torch.equal(caught_up[name], accepted_steps[name]), name
 
 
+# First verified positions whose launch has rows after a block's last row:
+# 997 (999 completes; 1000 is the next block's first, on the same ring page),
+# 1502 (two rows after 1503), 2051 (the first row completes, three rows
+# after it) and 1021 (1023 completes a ring page, a compressed-key page and
+# a KV page: 1024 is on the next pages).
+@pytest.mark.parametrize(
+    ("geo", "start"),
+    _cases([997, 1021, 1502, 2051], [997, 1021, 1502, 2051]),
+)
+def test_qsa_layer_draft_first_step_reads_the_ring_before_later_rows_write_it(
+    geo, start
+):
+    """A prefix launch whose rows are all accepted, from ``start``. The row
+    that completes a block pools the block's members before the launch from
+    the ring page, and reads the block's rope position there. The rows after
+    it write their keys to those members' ring slots, and the next block's
+    first row its rope position over the block's: the compressed key must
+    come from the ring as the launch found it, and the ring must end as
+    after one-row decode steps.
+
+    The rows run on different CTAs, in no fixed order, so the launch repeats
+    from the same caches: a row that wrote before the completing row's reads
+    showed in about one launch in 100000."""
+    width = geo.width
+    chain, page, max_pos, launches = 4, 256, 4096, 2000
+    g = torch.Generator().manual_seed(300 + start)
+    dev = "cuda"
+    fused = prepare_qwen4_exp_qsa_layer(
+        max_rows=chain, tensors=_qsa_tensors(g, False, "bf16", geo), dense_tiled=False
+    )
+    scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
+    h = (torch.randn(chain, width, generator=g) * 3).bfloat16().cuda()
+
+    def table(pages: int) -> torch.Tensor:
+        return (torch.randperm(pages, generator=g) + 1).view(1, pages).int().cuda()
+
+    full_table, qsa_table, recent_table = (
+        table(max_pos // page),
+        table(max_pos // 256),
+        table(max_pos // 64),
+    )
+    ring_pages = max_pos // 64 + 1
+    slots = (max_pos // page + 1) * page
+    initial = {
+        "k_cache": torch.randn(slots, 2, 256, generator=g).bfloat16().cuda(),
+        "v_cache": torch.randn(slots, 2, 256, generator=g).bfloat16().cuda(),
+        "compressed": (torch.randn(max_pos // 256 + 1, 64, 1, 128, generator=g) * 0.1)
+        .bfloat16()
+        .cuda(),
+        "raw_key": torch.randn(ring_pages, 4, 1, 128, generator=g).bfloat16().cuda(),
+        "rope_position": torch.zeros(ring_pages, 3, dtype=torch.int64, device=dev),
+    }
+    ring = int(recent_table[0, start // 64])
+    initial["rope_position"][ring] = (start // 4) * 4
+    cos_sin = _cos_sin(max_pos)
+    step = torch.zeros(1, dtype=torch.int32, device=dev)
+
+    def launch(state, first, n, limit):
+        L = torch.arange(start + first, start + first + n, device=dev)
+        prefix = limit is not None
+        step.add_(1)
+        qwen4_exp_qsa_layer_decode(
+            fused,
+            h[first : first + n],
+            None if prefix else torch.empty_like(h[:n]),
+            chain=n,
+            cos_sin=cos_sin,
+            positions=L[None].expand(3, -1).contiguous(),
+            seq_len=(L[-1:] + 1).int(),
+            full_table=full_table,
+            page_size=page,
+            k_cache=state["k_cache"],
+            v_cache=state["v_cache"],
+            qsa_table=qsa_table,
+            recent_table=recent_table,
+            compressed=state["compressed"],
+            raw_key=state["raw_key"],
+            rope_position=state["rope_position"],
+            staging=None,
+            draft=None,
+            accepted=limit,
+            scratch=scratch,
+            step=step,
+            layer_index=0,
+            mixed_out=None,
+            advance_step=False,
+        )
+        torch.cuda.synchronize()
+
+    decode = {k: v.clone() for k, v in initial.items()}
+    for t in range(chain):
+        launch(decode, t, 1, None)
+    index = ("compressed", "raw_key", "rope_position")
+    # The steps wrote a compressed key and the next block's ring entries.
+    assert all(not torch.equal(decode[name], initial[name]) for name in index)
+    state = {k: v.clone() for k, v in initial.items()}
+    limit = torch.full((1,), start + chain, dtype=torch.int32, device=dev)
+    for i in range(launches):
+        for name in index:
+            state[name].copy_(initial[name])
+        launch(state, 0, chain, limit)
+        for name in index:
+            assert torch.equal(state[name], decode[name]), (name, i)
+    for name in ("k_cache", "v_cache"):
+        assert torch.equal(state[name], decode[name]), name
+
+
 def _shapes(geo: qref.Geometry, kind: str) -> dict:
     """A layer's prepare tensors as empty CPU tensors of their shapes: the
     dimension checks read shapes only."""
