@@ -31,6 +31,11 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (
 
 _GFX1250_SCALE_N_BLOCK = 128
 
+# (K, N) of the gate/up weights the FP8 SiTU MoE stores in 64-byte K planes:
+# Kimi K3 TP8. Its prefill gate/up steps K one plane at a time, and the decode
+# gate/up kernels load the planes of a K tile together.
+_KPLANE_GATE_UP_SHAPES = frozenset({(3584, 768)})
+
 
 def _release_parameter(module: torch.nn.Module, name: str) -> None:
     if hasattr(module, name):
@@ -257,9 +262,17 @@ def preprocess_gluon_mxfp4_gfx1250_situ_moe_weights(
 
     That MoE runs its down projection with the decode tiles and
     ``_PREFILL_DOWN_TILES``. When both step K by the same width and tile N
-    exactly, the down weight is stored in K planes of that width.
+    exactly, the down weight is stored in K planes of that width. The gate/up
+    weight of the shapes in ``_KPLANE_GATE_UP_SHAPES`` is stored in 64-byte K
+    planes.
     """
     preprocess_gluon_mxfp4_gfx1250_moe_weights(plan, w)
+    w13 = w.w13_weight_triton_tensor
+    if (int(w13.shape[1]) * 2, int(w13.shape[2])) in _KPLANE_GATE_UP_SHAPES:
+        w.w13_weight_triton_tensor = kplane_mxfp4_weight_gfx1250(w13, 64)
+        w._gluon_w13_is_kplane = True
+        del w13
+        torch.cuda.empty_cache()
     w2 = w.w2_weight_triton_tensor
     k = int(w2.shape[1]) * 2
     n = int(w2.shape[2])
