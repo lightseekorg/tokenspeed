@@ -133,7 +133,7 @@ class KVEventsConfig(BaseModel):
 
 
 def kv_events_enabled(config: str | None) -> bool:
-    """Whether ``--kv-events-config`` turns the scheduler's KV events on."""
+    """Whether ``--kv-events-config`` sets ``enable_kv_cache_events``."""
     if not config:
         return False
     return KVEventsConfig.from_cli(config).enable_kv_cache_events

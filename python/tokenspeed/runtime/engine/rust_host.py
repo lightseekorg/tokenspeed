@@ -57,16 +57,17 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
+from typing import Any
 
 import msgspec
 import torch
 import torch.distributed as dist
-from tokenspeed_engine.scheduler import Scheduler, SharedL2Config
+from tokenspeed_engine.scheduler import AttnKind, Scheduler, SharedL2Config
 from tokenspeed_kernel.compile_monitor import compile_stats
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 
@@ -168,7 +169,7 @@ from tokenspeed.runtime.pd.host_peer import (
     mooncake_library,
     mooncake_protocol,
 )
-from tokenspeed.runtime.pd.kv_events import KVEventsConfig, kv_events_enabled
+from tokenspeed.runtime.pd.kv_events import KVEventsConfig
 from tokenspeed.runtime.plugins.registry import (
     TraceProvider,
     get_trace_provider,
@@ -237,6 +238,18 @@ def host_binary() -> str:
     return str(tokenspeed_engine.host_binary())
 
 
+def _publishing_kv_events_config(config_cli: str | None) -> KVEventsConfig | None:
+    """Parse ``--kv-events-config`` and return it when a publishing backend is active."""
+    if not config_cli:
+        return None
+    kv_events_config = KVEventsConfig.from_cli(config_cli)
+    if not kv_events_config.enable_kv_cache_events:
+        return None
+    if kv_events_config.publisher not in (None, "zmq"):
+        return None
+    return kv_events_config
+
+
 def resolve_rank_kv_events(
     config_cli: str | None,
     *,
@@ -252,16 +265,33 @@ def resolve_rank_kv_events(
     same scheduler without recording or draining KV events, and ``"null"``
     disables both publishing and scheduler-side recording.
     """
-    if not config_cli:
-        return False, None
-    kv_events_config = KVEventsConfig.from_cli(config_cli)
-    if not kv_events_config.enable_kv_cache_events:
-        return False, None
-    if kv_events_config.publisher not in (None, "zmq"):
+    kv_events_config = _publishing_kv_events_config(config_cli)
+    if kv_events_config is None:
         return False, None
     if attn_tp_rank != 0 or (has_pp and pp_rank != 0):
         return False, None
     return True, kv_events_config
+
+
+def validate_kv_events_cache_groups(
+    config_cli: str | None,
+    cache_groups: Sequence[Any],
+) -> None:
+    """Reject unsupported cache layouts symmetrically on every rank.
+
+    Non-leader ranks disable ``enable_kv_cache_events``, so they would skip
+    ``SchedulerConfig::Validate``'s Full-group check and enter
+    ``collective_addresses()`` while the leader throws. Validating here
+    ensures every rank fails fast with the same error before any collective.
+    """
+    if _publishing_kv_events_config(config_cli) is None or not cache_groups:
+        return
+    if not any(group.attn_kind == AttnKind.Full for group in cache_groups):
+        raise ValueError(
+            "Scheduler: KV cache events require a continuous Full/history cache group; "
+            "State-only, SWA-only, and State + SWA layouts are unsupported. "
+            "Disable enable_kv_cache_events to use these layouts without KV event routing."
+        )
 
 
 def rust_host_refusals(server_args: ServerArgs) -> list[str]:
@@ -272,10 +302,13 @@ def rust_host_refusals(server_args: ServerArgs) -> list[str]:
     # they run no scheduler.
     if server_args.disaggregation_mode not in ("null", "prefill", "decode"):
         refusals.append(f"--disaggregation-mode {server_args.disaggregation_mode}")
-    if kv_events_enabled(server_args.kv_events_config):
-        publisher = KVEventsConfig.from_cli(server_args.kv_events_config).publisher
-        if publisher not in (None, "null", "zmq"):
-            refusals.append(f"the KV event publisher {publisher!r}")
+    if server_args.kv_events_config:
+        kv_events_config = KVEventsConfig.from_cli(server_args.kv_events_config)
+        if (
+            kv_events_config.enable_kv_cache_events
+            and kv_events_config.publisher not in (None, "null", "zmq")
+        ):
+            refusals.append(f"the KV event publisher {kv_events_config.publisher!r}")
     return refusals
 
 
@@ -1727,6 +1760,9 @@ class HostBootstrap:
                     host_rank_count=server_args.mapping.attn.tp_size,
                 )
             specs = device.specs
+            validate_kv_events_cache_groups(
+                server_args.kv_events_config, specs.cache_groups
+            )
             geometry = specs.cache_geometry
             # With --shared-l2-config, the config of the pool the device
             # build joined; else None.

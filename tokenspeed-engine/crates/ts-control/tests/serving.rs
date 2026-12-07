@@ -11672,9 +11672,24 @@ fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
     }
 }
 
+fn free_consecutive_tcp_ports() -> u16 {
+    for _ in 0..64 {
+        let first = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = first.local_addr().unwrap().port();
+        if let Some(next) = port.checked_add(1) {
+            if let Ok(second) = std::net::TcpListener::bind(("0.0.0.0", next)) {
+                drop(second);
+                drop(first);
+                return port;
+            }
+        }
+    }
+    panic!("could not find two consecutive free TCP ports");
+}
+
 #[test]
 fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
-    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+    let make_script = || {
         // Tight Device capacity (12 usable pages, 16 tokens/page) with HostL2:
         // "first" caches 4 pages on Device and backs them up to Host L2;
         // "second" hits the 48-token prefix on Device; "evict-a"/"evict-b"
@@ -11687,79 +11702,183 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
         script[20] = vec![add("evict-a", 10_000, 96, 2)];
         script[30] = vec![add("evict-b", 20_000, 96, 2)];
         script[40] = vec![add("reload", 1, 64, 2)];
+        script
+    };
+
+    for (layout, in_flight_depth, endpoint, scripts) in [
+        (Layout::Tp(2), 1, ipc("kv-events"), vec![make_script()]),
+        (Layout::Pp(2), 2, ipc("kv-events"), vec![make_script()]),
+        (
+            Layout::TpDp { tp: 2, dp: 2 },
+            1,
+            format!("tcp://*:{}", free_consecutive_tcp_ports()),
+            vec![make_script(), make_script()],
+        ),
+    ] {
+        let (world, tp_size, num_engines) = layout.sizes();
         let ranks = run_scripted(
             layout,
-            1,
+            in_flight_depth,
             Tiers::HostL2,
             Setup {
                 device_pages: Some(13),
-                kv_events_endpoint: Some(ipc("kv-events")),
+                kv_events_endpoint: Some(endpoint),
                 ..Setup::default()
             },
-            vec![script],
+            scripts,
             no_reaction,
         );
-        assert_eq!(ranks.len(), 2);
-        for rid in ["first", "second", "evict-a", "evict-b", "reload"] {
-            assert_scripted_tokens(&ranks[0], rid, 2);
-        }
+        assert_eq!(ranks.len(), world);
 
-        let expected_released: Vec<String> = {
-            let mut rids: Vec<_> = ranks[0]
-                .released
-                .iter()
-                .map(|(rid, _)| rid.clone())
-                .collect();
-            rids.sort();
-            rids
-        };
-        assert_eq!(
-            expected_released,
-            vec!["evict-a", "evict-b", "first", "reload", "second"]
-        );
+        for engine in 0..num_engines {
+            let leader_idx = engine * tp_size;
+            let leader = &ranks[leader_idx];
+            for rid in ["first", "second", "evict-a", "evict-b", "reload"] {
+                assert_scripted_tokens(leader, rid, 2);
+            }
 
-        for (idx, rank) in ranks.iter().enumerate() {
-            assert_eq!(rank.outcome, Ok(()), "{layout:?} rank {idx}");
-            let mut rids: Vec<_> = rank.released.iter().map(|(rid, _)| rid.clone()).collect();
-            rids.sort();
-            assert_eq!(rids, expected_released, "{layout:?} rank {idx}");
+            let expected_released: Vec<String> = {
+                let mut rids: Vec<_> = leader.released.iter().map(|(rid, _)| rid.clone()).collect();
+                rids.sort();
+                rids
+            };
             assert_eq!(
-                rank.prefill_prefixes, ranks[0].prefill_prefixes,
-                "{layout:?} rank {idx} diverged in prefix reuse"
+                expected_released,
+                vec!["evict-a", "evict-b", "first", "reload", "second"],
+                "{layout:?} engine {engine}"
             );
-            assert!(
-                rank.prefill_prefixes
-                    .iter()
-                    .any(|(rid, prefix)| rid == "second" && *prefix == 48),
-                "{layout:?} rank {idx} missed Device prefix cache: {:?}",
-                rank.prefill_prefixes
-            );
-            assert!(
-                rank.prefill_prefixes
-                    .iter()
-                    .any(|(rid, prefix)| rid == "reload" && *prefix == 48),
-                "{layout:?} rank {idx} missed Host L2 reload prefix cache: {:?}",
-                rank.prefill_prefixes
-            );
-            // Leader drained every round; follower never recorded any KV events.
-            assert_eq!(
-                rank.remaining_kv_events, 0,
-                "{layout:?} rank {idx} left undrained KV events"
-            );
-        }
 
-        let leader_stats = ranks[0]
-            .kv_events_progress
-            .as_ref()
-            .expect("replica leader should run the KV event publisher")
-            .snapshot();
-        assert!(
-            leader_stats.completed_batches >= 3,
-            "{layout:?} leader published too few KV event batches across store/evict/reload: {leader_stats:?}"
-        );
-        assert!(
-            ranks[1].kv_events_progress.is_none(),
-            "{layout:?} follower should not run a KV event publisher"
-        );
+            for offset in 0..tp_size {
+                let idx = leader_idx + offset;
+                let rank = &ranks[idx];
+                assert_eq!(rank.outcome, Ok(()), "{layout:?} rank {idx}");
+                let mut rids: Vec<_> = rank.released.iter().map(|(rid, _)| rid.clone()).collect();
+                rids.sort();
+                assert_eq!(rids, expected_released, "{layout:?} rank {idx}");
+                assert_eq!(
+                    rank.prefill_prefixes, leader.prefill_prefixes,
+                    "{layout:?} rank {idx} diverged in prefix reuse"
+                );
+                assert_eq!(
+                    rank.cache_ops, leader.cache_ops,
+                    "{layout:?} rank {idx} diverged in Host L2 cache ops"
+                );
+                assert!(
+                    rank.cache_ops.contains(&CacheOpKind::WriteBack),
+                    "{layout:?} rank {idx} did not write back to Host L2: {:?}",
+                    rank.cache_ops
+                );
+                assert!(
+                    rank.cache_ops.contains(&CacheOpKind::LoadBack),
+                    "{layout:?} rank {idx} did not reload from Host L2: {:?}",
+                    rank.cache_ops
+                );
+                assert!(
+                    rank.prefill_prefixes
+                        .iter()
+                        .any(|(rid, prefix)| rid == "second" && *prefix == 48),
+                    "{layout:?} rank {idx} missed Device prefix cache: {:?}",
+                    rank.prefill_prefixes
+                );
+                assert!(
+                    rank.prefill_prefixes
+                        .iter()
+                        .any(|(rid, prefix)| rid == "reload" && *prefix == 48),
+                    "{layout:?} rank {idx} missed Host L2 reload prefix cache: {:?}",
+                    rank.prefill_prefixes
+                );
+                // Leader drained every round; follower never recorded any KV events.
+                assert_eq!(
+                    rank.remaining_kv_events, 0,
+                    "{layout:?} rank {idx} left undrained KV events"
+                );
+                if offset == 0 {
+                    let leader_stats = rank
+                        .kv_events_progress
+                        .as_ref()
+                        .expect("replica leader should run the KV event publisher")
+                        .snapshot();
+                    assert!(
+                        leader_stats.completed_batches >= 3,
+                        "{layout:?} leader rank {idx} published too few KV event batches: {leader_stats:?}"
+                    );
+                } else {
+                    assert!(
+                        rank.kv_events_progress.is_none(),
+                        "{layout:?} follower rank {idx} should not run a KV event publisher"
+                    );
+                }
+            }
+        }
     }
+}
+
+#[test]
+#[should_panic(expected = "a KV event publisher requires LoopConfig.kv_events = true")]
+fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
+    let setup = Setup::default();
+    let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
+        Tiers::DeviceOnly,
+        Role::Plain,
+        1,
+        false,
+        &setup,
+    )));
+    let listener = Listener::bind("127.0.0.1").unwrap();
+    let address = format!("127.0.0.1:{}", listener.port().unwrap());
+    let mesh = Mesh::connect(0, listener, &[address], Duration::from_secs(5)).unwrap();
+    let replica = Group::new(1, vec![0], 0).unwrap();
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: ipc("kv-events-miswired"),
+            replay_endpoint: None,
+            buffer_steps: 10,
+            max_queue_size: 8,
+            topic: "kv-events".to_owned(),
+        },
+        0,
+    )
+    .unwrap();
+    let mut config = loop_config(1, false, &setup);
+    config.kv_events = false;
+    let frontend = ScriptedFrontend {
+        input: None,
+        script: VecDeque::new(),
+        react: no_reaction,
+        reacted: Vec::new(),
+        replies: Arc::new(Mutex::new(Vec::new())),
+        finished: Arc::new(Mutex::new(Vec::new())),
+        outputs: Arc::new(Mutex::new(Vec::new())),
+    };
+    let device = fake_device(Layout::Single, 0, &setup);
+    let _loop = EventLoop::new(
+        scheduler,
+        device,
+        frontend,
+        OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Plain,
+            false,
+            FinishLog {
+                enabled: false,
+                request_stats: false,
+            },
+            false,
+            None,
+        ),
+        config,
+        Ranks {
+            mesh,
+            replica,
+            pp: None,
+            dp: None,
+            ep: None,
+        },
+        Subsystems {
+            kv_events: Some(publisher),
+            ..Subsystems::default()
+        },
+    );
 }
