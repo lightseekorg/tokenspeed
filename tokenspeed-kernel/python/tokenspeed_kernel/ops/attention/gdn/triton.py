@@ -975,7 +975,7 @@ def _launch_gdn_tree_verify_chunked(
     # One tile of the tree's size: 16 rows (the smallest tl.dot operand) or 32.
     T_BLOCK = max(16, triton.next_power_of_2(T))
     # gfx950 tiles for 32-row trees; 16-row ones keep the tiles they had.
-    amd_32 = current_platform().is_amd and T_BLOCK == 32
+    amd_32 = current_platform().is_cdna4 and T_BLOCK == 32
     arguments = dict(
         A_log=A_log,
         a=a,

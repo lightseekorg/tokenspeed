@@ -610,7 +610,7 @@ def gdn_decode_step(
 # Measured up to 16 nodes on Blackwell and up to 32 on gfx950, where the 17- to 32-node
 # chunked verify (one 32-row tile) is 3.6x faster than the step-by-step one.
 GDN_TREE_VERIFY_CHUNKED_MIN_NODES = 8
-GDN_TREE_VERIFY_CHUNKED_MAX_NODES = 32 if current_platform().is_amd else 16
+GDN_TREE_VERIFY_CHUNKED_MAX_NODES = 32 if current_platform().is_cdna4 else 16
 
 
 def gdn_tree_verify_needs_node_states(num_nodes: int) -> bool:
