@@ -2383,10 +2383,10 @@ class ServerArgs:
                 raise ValueError(
                     "--synthetic-acceptance-length does not support draft trees"
                 )
-            if self.dp_sampling or self.enable_output_logprobs:
+            if self.enable_output_logprobs:
                 raise ValueError(
                     "--synthetic-acceptance-length does not support "
-                    "--dp-sampling or --enable-output-logprobs"
+                    "--enable-output-logprobs"
                 )
             logger.warning(
                 f"Synthetic acceptance length {length:.4f} enabled for benchmarking. "
@@ -2490,10 +2490,7 @@ class ServerArgs:
                     self.sampling_backend == "flashinfer"
                     or self._block_verifies_on_triton
                 )
-                or self.dp_sampling
-                or self.mapping.has_attn_dp
                 or self.pipeline_parallel_size != 1
-                or self.disaggregation_mode != "null"
             ):
                 raise ValueError(
                     f"--speculative-rejection-sample-method "
@@ -2501,8 +2498,7 @@ class ServerArgs:
                     "requires a DSPARK, EAGLE3 or DFLASH chain "
                     "(--speculative-eagle-topk 1), --enable-speculative-sampling, "
                     "the flashinfer sampling backend (or triton for block), and "
-                    "aggregate TP without attention DP, DP sampling, pipeline "
-                    "parallelism, or PD disaggregation"
+                    "no pipeline parallelism"
                 )
             if self.speculative_rejection_sample_method == "synthetic":
                 # vLLM's draft_sample_method=probabilistic with
@@ -2598,22 +2594,12 @@ class ServerArgs:
         under block verification the dense q every DFLASH draft then records)
         or a draft-prob backend (a dense q); only the loaded checkpoint says
         which, so the drafter refuses the wrong pairing when it binds the
-        verifier. The prefill role of a disaggregated deployment never
-        verifies a chain of its own and its drafted candidates ship to the
-        decode node without q, so there the flag would only allocate the
-        per-slot distribution buffer; it is refused. The sentinel threshold is
+        verifier. The prefill role accepts these settings but disables
+        verification state in its runtime configs. The sentinel threshold is
         validated here once for every layer below: at least 1.0 so no real
         probability reads as the sentinel, and at most 2**20 so the fp32
         sentinel ``threshold + 1.0`` stays distinguishable from it.
         """
-        if self.disaggregation_mode == "prefill":
-            raise ValueError(
-                "--enable-speculative-sampling has no effect on the prefill role "
-                "of a disaggregated deployment: it never verifies a chain and its "
-                "candidates reach the decode node without their draft "
-                "distribution, so the flag would only cost the draft_probs "
-                "buffer. Pass it to the decode role only."
-            )
         if self.speculative_algorithm is None:
             raise ValueError(
                 "--enable-speculative-sampling needs speculative decoding: pass "
