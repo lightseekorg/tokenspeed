@@ -60,6 +60,13 @@ def host_resources(root: Path = Path("/")) -> tuple[int, int]:
     Starts from its CPU affinity and the machine's memory, then applies the
     cgroup v2 limits of its own group and every ancestor, so a Slurm step or
     a container reports its share rather than the node.
+
+    Args:
+        root: Filesystem root holding ``proc`` and ``sys/fs/cgroup``; the
+            default reads this host's.
+
+    Returns:
+        The CPU count and the memory in bytes.
     """
     cpus = len(os.sched_getaffinity(0))
     meminfo = (root / "proc/meminfo").read_text()
