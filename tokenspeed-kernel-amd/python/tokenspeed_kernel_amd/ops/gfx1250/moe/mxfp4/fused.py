@@ -3247,13 +3247,39 @@ _PREFILL_MXFP4_ACTIVATION_DOWN_TILES = {
 # at 16 Kimi K3 requests, while a single request has too few programs to pair.
 _DECODE_PAIR_N_TILES_PROGRAMS_PER_CU = 16
 
+# N tiles per decode down program by batch size, where measured per shape:
+# median of three rounds of graph replays over rotated random weights on
+# MI450. Kimi K3 TP8, us at 1 / 2 / 4 N tiles: 4 tokens 5.48 / 6.10 / 8.02,
+# 8 9.74 / 8.76 / 10.14, 16 14.42 / 14.30 / 13.01, 32 22.39 / 21.03 / 23.25,
+# 48 28.71 / 26.30 / 24.96, 288 50.81 / 47.03 / 43.30; the whole layer at 48
+# tokens 80.0 -> 79.1 us, 128 110.4 -> 108.6, 288 136.3 -> 131.6.
+# Key: (experts, hidden, intermediate per partition, top-k).
+_DECODE_DOWN_N_TILES: dict[
+    tuple[int, int, int, int], tuple[tuple[int, int, int], ...]
+] = {
+    (896, 3584, 384, 16): (
+        (1, 4, 1),
+        (5, 8, 2),
+        (9, 24, 4),
+        (25, 40, 2),
+        (41, 1 << 30, 4),
+    ),
+}
+
+
 def _decode_down_n_tiles(
     rows: int,
     num_experts: int,
     n: int,
     block_n: int,
     device: torch.device,
+    k: int | None = None,
+    top_k: int | None = None,
 ) -> int:
+    if k is not None and top_k:
+        for lo, hi, n_tiles in _DECODE_DOWN_N_TILES.get((num_experts, n, k, top_k), ()):
+            if lo <= rows // top_k <= hi:
+                return n_tiles
     block_m = _resolve_block_m(True, rows, num_experts)
     n_tiles = triton.cdiv(n, block_n)
     programs = RaggedTensorMetadata.n_blocks(num_experts, rows, block_m) * n_tiles
@@ -3612,6 +3638,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 int(w2_raw.shape[-1]),
                 down_tiles["block_n"],
                 hidden_states.device,
+                k=int(w13_raw.shape[-1]) // 2,
+                top_k=int(topk_ids.shape[1]),
             )
     else:
         if activation_dtype == "fp8":

@@ -401,6 +401,44 @@ def test_kimi_k3_tp_situ_paired_down_tiles_match_gfx1250(
     torch.testing.assert_close(paired, single, atol=0, rtol=0)
 
 
+def test_kimi_k3_tp8_decode_down_n_tiles_follow_measurements_gfx1250() -> None:
+    device = torch.device("cuda")
+    tokens = (1, 4, 6, 8, 16, 24, 32, 40, 48, 288)
+    assert [
+        fused._decode_down_n_tiles(t * 16, 896, 3584, 128, device, k=384, top_k=16)
+        for t in tokens
+    ] == [1, 1, 2, 2, 4, 4, 2, 2, 4, 4]
+
+
+# A program streaming four N tiles writes the bits of four programs.
+def test_kimi_k3_tp_situ_four_down_tiles_match_gfx1250(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    num_tokens = 4
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
+        num_tokens
+    )
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+
+    def apply() -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        ).clone()
+
+    single = apply()
+    monkeypatch.setitem(fused._DECODE_DOWN_N_TILES, (16, 3584, 384, 16), ((1, 64, 4),))
+    four = apply()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(single).item() > 0
+    torch.testing.assert_close(four, single, atol=0, rtol=0)
+
+
 def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
