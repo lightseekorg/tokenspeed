@@ -316,7 +316,17 @@ _GVR_PREFILL_WARMUP_COLUMNS = 1 << 20
 def warmup_gvr_prefill_topk(
     topk: int, dtype: torch.dtype, device: torch.device, *, pdl: bool
 ) -> None:
-    """Warm the prefill and decode fallback plans for this K, score dtype and PDL mode."""
+    """Warm the prefill and decode fallback plans for this K, score dtype and PDL mode.
+
+    Args:
+        topk: Number of selected elements per row.
+        dtype: Logits score dtype (``torch.float32`` or ``torch.bfloat16``).
+        device: Target CUDA device on which to allocate the workspace and compile.
+        pdl: Whether to compile plans with Programmatic Dependent Launch enabled.
+
+    Returns:
+        None.
+    """
     with torch.cuda.device(device):
         _gvr_workspace(device)
         _gvr_host.warmup_prefill(

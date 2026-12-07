@@ -951,6 +951,7 @@ def test_gvr_topk_waits_for_scores_and_lengths(
         ends[0] = short
         scores.normal_()
         logits.fill_(float("nan"))
+        lo.fill_(columns)
         hi.zero_()
         graph.replay()
         assert torch.equal(out[0, :short], torch.arange(short, device="cuda"))
