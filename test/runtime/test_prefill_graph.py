@@ -229,6 +229,9 @@ class TestPrefillCaptureStreamTest:
 
             def __init__(self):
                 self.num_warmup = 2
+                self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+                    False, device="cuda"
+                )
                 self._pool = None
                 self._handoff_storage = {}
                 self._outputs: list[torch.Tensor] | None = None
@@ -1529,8 +1532,9 @@ class TestNarrowingPrefillGraphTest:
         rows = torch.arange(256, device="cuda")
         routes = rows[:, None]
         load = LayerExpertLoad(torch.zeros_like(rows), load_rows)
-        encoder = self.mod.BreakableCapture()
-        decoder = self.mod.BreakableCapture()
+        saver = TorchMemorySaverAdapter.create(False, device="cuda")
+        encoder = self.mod.BreakableCapture(memory_saver_adapter=saver)
+        decoder = self.mod.BreakableCapture(memory_saver_adapter=saver)
         with encoder:
             encoder_seen = counts.clone()
             load.record(routes)
@@ -1603,6 +1607,9 @@ def test_encoder_replay_reads_producers_and_releases_their_storage(optional):
     class Encoder(PrefillGraph):
         def __init__(self, source):
             self._pool = None
+            self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+                False, device="cuda"
+            )
             self._encoder_handoff_storage = {}
             self.num_warmup = 1
             self.source = source
@@ -2011,6 +2018,9 @@ def test_all_capture_stages_warm_the_execution_stream():
             fresh = torch.ones_like(x)
             owner = PrefillGraph.__new__(PrefillGraph)
             owner.num_warmup = 2
+            owner.memory_saver_adapter = TorchMemorySaverAdapter.create(
+                False, device="cuda"
+            )
             owner._pool = None
             owner._ctx = None
             owner._handoff_storage = {}

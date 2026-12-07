@@ -1210,6 +1210,9 @@ class HostDataPlane:
             for tag in tags:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
+            if release:
+                # Return eager cache before the replica reports release complete.
+                self._device.empty_cache()
 
     def describe_resumed_peer_cache(self, weight_version: str):
         return self._device.describe_resumed_peer_cache(weight_version)

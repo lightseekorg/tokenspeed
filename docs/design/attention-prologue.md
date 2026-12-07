@@ -17,6 +17,8 @@ For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
 can write the query prefix directly from FP32 accumulation to FP8. The same
 MLA prologue entry completes its activation-dtype tail and writes latent KV
 directly in one row-parallel launch, without an intermediate key tensor.
+DSA decode can complete the same tail and KV write in its fused index-K
+write/query-packing launch, leaving the prepared FP8 prefix untouched.
 
 ## One entry per attention shape
 

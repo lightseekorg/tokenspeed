@@ -187,6 +187,45 @@ from the row's target predictions at column `L - 1`, and `L` past the verify
 width counts as the width. One Triton program writes one row, so a captured
 step pays one launch for the override; the CPU path is the torch reference.
 
+## Vocabulary-parallel top-k
+
+`VocabParallelTopK` and ordinary sampling share the `vocab_shard_topk` entry.
+Dispatch uses the requested mask, softcap and additional outputs. On
+SM 10.0, 10.3 and 10.7, uncapped, unmasked pair output with at least 8192 shard
+columns and `9 <= k <= 2048` uses GVR at any row count for BF16, FP16 and FP32;
+narrower shards, `k <= 8`, and `k > 2048` stay on Triton. The lower cutoffs
+(`n >= 8192`, `k >= 9`) are measured SM 10.0 / SM 10.3 performance choices,
+while `k <= 2048` matches the validated GVR envelope. Hopper (SM 9.0) and
+other architectures use the portable Triton implementation. GVR's underlying
+prefill engine also has SM90 plans, but its vocabulary adapter has not been
+validated on Hopper and is registered for SM 10.0, 10.3 and 10.7.
+
+Candidate buffers and selection sizes derive from `k`. Each tile selects a
+power-of-two candidate count, at least four for GVR's output alignment and
+no larger than the padded tile width; the final kernel writes exactly `k`
+pairs. Non-power-of-two `k` uses the same path.
+
+Each GVR tile holds up to 32768 columns for 16-bit logits
+and 28672 for FP32. For 16-bit inputs
+the selection key encodes the scaled score, rounded to the logits dtype, and
+the reversed local column index. For FP32 inputs GVR selects on the upper 24
+bits of the ordered score. If it selected only part of the cutoff bin, the
+remaining eight bits and the token ID determine which members survive.
+When a block keeps every lane, the correction merges its candidates
+incrementally instead of compiling one tile-wide sorting network.
+
+The final kernel merges tile winners and writes descending scores and global
+token IDs into the FP32 rows that the tensor-parallel all-gather consumes.
+Lower token IDs win ties.
+
+The fixed shard width and process PDL setting determine the GVR prefill plans.
+Each GVR call prepares all three row tiers for that setting once, so startup
+warmup compiles them regardless of the dummy batch size and later eager batches
+and CUDA graph replay reuse them. Captured graphs retain their PDL setting.
+Masking, softcapping before selection and full-logit outputs use Triton. The
+ordinary sampler's 64/128-candidate selections use the same capability and
+static shape rules.
+
 ## Full-vocabulary binary scores
 
 `full_vocab_sum` folds `[rows, blocks]` FP32 partials in block order, starting
