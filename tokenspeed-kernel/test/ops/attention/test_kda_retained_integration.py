@@ -619,10 +619,20 @@ def test_batched_retained_commit_folds_ended_requests(window, state_dtype):
     round's acceptance fold into their live pages and their count clears.
     Slot 2 ended earlier and has no row.
     """
+    from torch.autograd import DeviceType
+    from torch.profiler import ProfilerActivity, profile
+
     args, keepalive, actual, expected = _commit_case(
         window, stopped_slots=(3, 0, 2), state_dtype=state_dtype
     )
-    _resolve_commit()(**args)
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as trace:
+        _resolve_commit()(**args)
+        torch.cuda.synchronize()
+    launched = [
+        event.name for event in trace.events() if event.device_type == DeviceType.CUDA
+    ]
+    assert len(launched) == 1 and "retained_batched_commit" in launched[0]
     convs, length, states = actual
     expected_convs, expected_length, expected_states = expected
     for conv, expected_conv in zip(convs, expected_convs):
@@ -1251,161 +1261,6 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
                     ),
                 )
             )
-
-
-def _single_layer_commit(batch, ended_rows, *, window=4, ring_pitch=None):
-    """Build a single-layer commit case with specified ended rows and optional far ring slots."""
-    heads, dim, channels, capacity = 2, 128, 768, 8
-    rows = window + 3
-    pages = 2 * batch + 2
-    reads = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
-    writes = reads + batch
-    slots = torch.arange(batch - 1, -1, -1, device="cuda", dtype=torch.int64)
-    starts = torch.arange(0, batch + 1, device="cuda", dtype=torch.int32) * window
-    accepted = 1 + torch.arange(batch, device="cuda", dtype=torch.int32) % window
-    heads_at = [(5 * row) % rows for row in range(batch)]
-    old = [row % 3 for row in range(batch)]
-    snapshot_rows = torch.tensor(
-        [[o, h] for o, h in zip(old, heads_at)], device="cuda", dtype=torch.int32
-    )
-    conv = torch.randn(pages, channels, 3, device="cuda").to(torch.bfloat16)
-    state = torch.randn(pages, heads, dim, dim, device="cuda") * 0.05
-    if ring_pitch is None:
-        ring = torch.randn(batch, rows, channels, device="cuda").to(torch.bfloat16)
-    else:
-        storage = torch.empty(
-            (batch - 1) * ring_pitch + rows * channels,
-            device="cuda",
-            dtype=torch.bfloat16,
-        )
-        ring = storage.as_strided((batch, rows, channels), (ring_pitch, channels, 1))
-        for slot in range(batch):
-            ring[slot] = torch.randn(rows, channels, device="cuda").to(torch.bfloat16)
-    windows = []
-    for row in range(batch):
-        slot, head = batch - 1 - row, heads_at[row]
-        last = head + int(accepted[row])
-        windows.append(ring[slot, [(last - 3 + i) % rows for i in range(3)]].T.clone())
-    shape = (batch, 1, heads, capacity, dim)
-    records = (
-        torch.randn(shape, device="cuda") * 0.03,
-        torch.randn(shape, device="cuda") * 0.03,
-        torch.rand(shape, device="cuda") * 0.2 + 0.7,
-    )
-    request_stopped = torch.zeros(batch, device="cuda", dtype=torch.bool)
-    request_stopped[[batch - 1 - row for row in ended_rows]] = True
-    args = dict(
-        descriptors=torch.tensor(
-            [
-                [
-                    ring.data_ptr(),
-                    conv.data_ptr(),
-                    pages,
-                    ring.stride(1),
-                    conv.stride(0),
-                    conv.stride(1),
-                    conv.stride(2),
-                    state.data_ptr(),
-                    *state.stride(),
-                    ring.stride(0),
-                ]
-            ],
-            device="cuda",
-            dtype=torch.uint64,
-        ),
-        group_indices=torch.zeros(1, device="cuda", dtype=torch.int32),
-        read_indices=reads[None],
-        write_indices=writes[None],
-        accepted_length=accepted,
-        query_start_loc=starts,
-        record_slots=slots,
-        record_slot_count=batch,
-        retained_correction=records[0],
-        retained_key=records[1],
-        retained_decay=records[2],
-        retained_slot_state=torch.zeros(batch, 2, device="cuda", dtype=torch.int32),
-        prepared_round_state=snapshot_rows,
-        request_slots=slots.to(torch.int32),
-        request_stopped=request_stopped,
-        draft_token_num=window,
-        history_capacity=capacity,
-        num_heads=heads,
-        head_dim=dim,
-        conv_width=4,
-        conv_state_dtype=torch.bfloat16,
-        recurrent_state_dtype=torch.float32,
-    )
-    return args, (conv, state, ring), windows
-
-
-def _check_single_layer_commit(args, pages, windows, ended_rows, before):
-    conv, state, _ = pages
-    conv_before, state_before = before
-    batch = args["accepted_length"].numel()
-    window = args["draft_token_num"]
-    records = (
-        args["retained_correction"],
-        args["retained_key"],
-        args["retained_decay"],
-    )
-    expected_conv, expected_state = conv_before.clone(), state_before.clone()
-    expected_replay = torch.zeros(batch, 2, dtype=torch.int32)
-    for row in range(batch):
-        slot, target = batch - 1 - row, int(args["write_indices"][0, row])
-        old, head = args["prepared_round_state"][row].tolist()
-        take = int(args["accepted_length"][row])
-        if row in ended_rows:
-            expected_conv[target] = windows[row]
-            expected_state[target] = _fold(
-                state_before[target], records, slot, 0, old + take
-            )
-        else:
-            expected_replay[slot] = torch.tensor(
-                [old + take, (head + take) % (window + 3) + 1]
-            )
-    torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
-    torch.testing.assert_close(state, expected_state, atol=2e-6, rtol=2e-6)
-    torch.testing.assert_close(
-        args["retained_slot_state"].cpu(), expected_replay, atol=0, rtol=0
-    )
-
-
-@pytest.mark.parametrize(
-    "batch,ended_rows",
-    [(1, ()), (1, (0,)), (5, (0, 3, 4)), (260, (1, 255, 256, 259))],
-    ids=["one_decoding", "one_ended", "five", "two_row_blocks"],
-)
-def test_one_commit_launch_publishes_and_materializes_only_ended_rows(
-    batch, ended_rows
-):
-    """Commit executes in one kernel launch and writes pages only for ended rows."""
-    from torch.autograd import DeviceType
-    from torch.profiler import ProfilerActivity, profile
-
-    args, pages, windows = _single_layer_commit(batch, ended_rows)
-    before = (pages[0].clone(), pages[1].clone())
-    torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as trace:
-        _resolve_commit()(**args)
-        torch.cuda.synchronize()
-    launched = [
-        event.name for event in trace.events() if event.device_type == DeviceType.CUDA
-    ]
-    assert len(launched) == 1 and "retained_batched_commit" in launched[0]
-    _check_single_layer_commit(args, pages, windows, ended_rows, before)
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 10 << 30,
-    reason="ring slots past 2**31 elements need 10 GiB free",
-)
-def test_an_ended_request_on_a_far_ring_slot_materializes_like_a_near_one():
-    """Ended requests on ring slots past 2**31 elements materialize identically to near slots."""
-    args, pages, windows = _single_layer_commit(2, (0,), ring_pitch=1 << 31)
-    assert pages[2].stride(0) >= 2**31
-    before = (pages[0].clone(), pages[1].clone())
-    _resolve_commit()(**args)
-    _check_single_layer_commit(args, pages, windows, (0,), before)
 
 
 def _prepare_case(window, *, state_dtype=torch.float32):

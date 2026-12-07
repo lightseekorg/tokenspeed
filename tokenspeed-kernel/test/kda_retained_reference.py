@@ -687,18 +687,7 @@ def materialize(case):
     )
     assert fold is not None
     descriptors = torch.tensor(
-        [
-            [
-                ring.data_ptr(),
-                conv.data_ptr(),
-                state.shape[0],
-                ring.stride(1),
-                *conv.stride(),
-                state.data_ptr(),
-                *state.stride(),
-                ring.stride(0),
-            ]
-        ],
+        [_descriptor(ring, conv, state)],
         dtype=torch.uint64,
         device=state.device,
     )
