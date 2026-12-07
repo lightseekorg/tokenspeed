@@ -1429,6 +1429,10 @@ fn request(fd: RawFd, inflight: InFlight, address: usize, remaining: usize) -> s
     }
 }
 
+// memlock is shared across the real registration tests.
+#[cfg(test)]
+pub(crate) static FIXED_BUFFER_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1448,9 +1452,6 @@ mod tests {
     const DEPTH: usize = 2;
     const MAX_IO_BYTES: usize = 2 * ALIGNMENT;
     const PIECE_LEN: usize = 5 * ALIGNMENT;
-
-    // memlock is shared across the real registration tests.
-    static FIXED_BUFFER_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     fn has_memlock(mapping_bytes: &[usize]) -> bool {
         // SAFETY: sysconf takes a constant and does not dereference a pointer.
@@ -3950,6 +3951,7 @@ mod tests {
 
     #[test]
     fn transient_enter_error_preserves_sqes_for_the_next_submit() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
         let scratch = ScratchFile::new("transient-enter-error");
         let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
         let payload = vec![0x6b; ALIGNMENT];
@@ -3983,6 +3985,7 @@ mod tests {
 
     #[test]
     fn stalled_first_enter_releases_fixed_buffer_leases_as_backend_breakdown() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
         let scratch = ScratchFile::new("stalled-first-enter");
         let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
         let memory = Memory::map(ALIGNMENT).unwrap();
@@ -4017,6 +4020,7 @@ mod tests {
 
     #[test]
     fn teardown_retires_consumed_wake_poll_without_submitting_unconsumed_data_sqes() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
         let scratch = ScratchFile::new("consumed-wake-unconsumed-data");
         let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
         let payload = vec![0x3e; ALIGNMENT];
@@ -4073,6 +4077,7 @@ mod tests {
 
     #[test]
     fn fatal_enter_publishes_degradation_before_reporting_ready_cqe() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
         let scratch = ScratchFile::new("fatal-enter-ready-cqe");
         let file = DiskFile::create(&scratch.0, ALIGNMENT as u64).unwrap();
         let payload = vec![0x7a; ALIGNMENT];
@@ -4109,6 +4114,7 @@ mod tests {
 
     #[test]
     fn aligned_eof_short_read_with_sibling_failure_reports_both_rows_failed() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
         let scratch = ScratchFile::new("aligned-eof-two-rows");
         let file = DiskFile::create(&scratch.0, (3 * ALIGNMENT) as u64).unwrap();
         let memory = Memory::map(3 * ALIGNMENT).unwrap();
@@ -4168,6 +4174,7 @@ mod tests {
 
     #[test]
     fn aligned_short_read_fstat_eio_with_sibling_soft_error_fails_row_and_trips_breaker() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
         let scratch = ScratchFile::new("aligned-short-fstat-eio");
         let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
         let rw_len = (2 * ALIGNMENT).max(page_size);

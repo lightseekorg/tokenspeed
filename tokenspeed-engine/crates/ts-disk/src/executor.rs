@@ -1782,6 +1782,8 @@ mod tests {
             (Backend::Psync, 2, "ts-disk-io-1"),
             (Backend::IoUring, 1, "ts-disk-uring"),
         ] {
+            let _fixed =
+                (backend == Backend::IoUring).then(|| crate::uring::FIXED_BUFFER_TESTS.lock());
             let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
             std::fs::remove_file(&path).unwrap();
             let _reset = ResetHook;
