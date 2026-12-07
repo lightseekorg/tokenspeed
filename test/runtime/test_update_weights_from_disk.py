@@ -319,7 +319,25 @@ def test_peer_disk_load_uses_one_resolved_checkpoint(tmp_path, monkeypatch, comp
     if complete:
         state.require_usable()
         assert runner.model_config.model_path == str(folder)
-        assert runner.peer_checkpoint_format == "safetensors"
+        first_id = runner.peer_checkpoint_id
+        assert first_id is not None
+        # The publisher replaces the checkpoint in the same directory. The
+        # running model keeps its old identity until it actually reloads.
+        updated = {name: tensor * 2 for name, tensor in source.items()}
+        save_file(updated, str(folder / "model.safetensors"))
+        assert runner.peer_checkpoint_id == first_id
+        ok, message = handle.update_weights(req)
+        assert ok, message
+        handle.commit_weight_update(True)
+        assert runner.peer_checkpoint_id != first_id
+        torch.testing.assert_close(
+            model.model.embed_tokens.weight, updated["model.embed_tokens.weight"]
+        )
+        second_id = runner.peer_checkpoint_id
+        ok, message = handle.update_weights(req)
+        assert ok, message
+        handle.commit_weight_update(True)
+        assert runner.peer_checkpoint_id == second_id
     else:
         assert "missing checkpoint weights" in message
         with pytest.raises(RuntimeError, match="restart"):

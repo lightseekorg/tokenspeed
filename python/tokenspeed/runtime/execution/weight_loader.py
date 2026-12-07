@@ -18,6 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import hashlib
+import json
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +59,34 @@ class LoadedModel:
 
     model: torch.nn.Module
     checkpoint_shapes: dict[str, tuple[int, ...]]
+    peer_checkpoint_id: str | None
+
+
+def loaded_peer_checkpoint_id(
+    sources: list[str], server_args: ServerArgs, load_format: str
+) -> str:
+    """Identify the files this load consumed; a dummy load has no shared identity."""
+    from tokenspeed.runtime.cache.l3.identity import checkpoint_id
+
+    if not sources:
+        return secrets.token_hex(32)
+    ids = [
+        checkpoint_id(
+            path,
+            hf_config=None,
+            revision="",
+            load_format=load_format,
+            model_loader_extra_config=server_args.model_loader_extra_config,
+            ext_yaml=str(server_args.ext_yaml or ""),
+            fresh_fingerprint=True,
+        )
+        for path in sources
+    ]
+    return (
+        ids[0]
+        if len(ids) == 1
+        else hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    )
 
 
 def weights_region(
@@ -248,4 +279,18 @@ class WeightLoader:
         else:
             # Rank-local state and custom formats need not use checkpoint shapes.
             shapes = {}
-        return LoadedModel(model=model, checkpoint_shapes=dict(shapes))
+        peer_checkpoint_id = None
+        if (
+            device == "npu"
+            and server_args.enable_memory_saver
+            and server_args.peer_prefix_port is not None
+            and not is_draft_worker
+        ):
+            peer_checkpoint_id = loaded_peer_checkpoint_id(
+                loader.checkpoint_sources, server_args, server_args.load_format
+            )
+        return LoadedModel(
+            model=model,
+            checkpoint_shapes=dict(shapes),
+            peer_checkpoint_id=peer_checkpoint_id,
+        )

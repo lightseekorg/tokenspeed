@@ -35,7 +35,10 @@ from tokenspeed.runtime.execution.model_update import (
     model_update_adapter_for,
 )
 from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
-from tokenspeed.runtime.execution.weight_loader import WeightLoader
+from tokenspeed.runtime.execution.weight_loader import (
+    WeightLoader,
+    loaded_peer_checkpoint_id,
+)
 from tokenspeed.runtime.execution.weight_update_group import (
     _assert_not_split,
     _no_default_group_split,
@@ -148,7 +151,7 @@ class ModelRunner:
         self.model_config = model_config
         self.server_args = server_args
         # A committed WeightStore target uses its version instead of a file identity.
-        self.peer_checkpoint_format: str | None = server_args.load_format
+        self.peer_checkpoint_id: str | None = None
         self.device = server_args.device
         self.gpu_id = gpu_id
         self.global_rank = global_rank
@@ -250,6 +253,7 @@ class ModelRunner:
         )
         self.model = loaded.model
         self._disk_reload_shapes = loaded.checkpoint_shapes
+        self.peer_checkpoint_id = loaded.peer_checkpoint_id
         if not self.is_draft_worker:
             validate_output_vocabulary(self.model, self.model_config.vocab_size)
         self._model_forward_accepts_spec_step_idx = self._forward_accepts_kwarg(
@@ -523,22 +527,6 @@ class ModelRunner:
             logger.exception("update_weights_from_distributed failed")
             return False, str(e)
 
-    def remappable_peer_checkpoint_id(self) -> str | None:
-        """Identify the loaded target when building a fresh peer registration."""
-        if self.peer_checkpoint_format == "dummy":
-            # A bootstrap model has no shareable KV, even under a real version label.
-            import secrets
-
-            return secrets.token_hex(32)
-        if self.server_args.model_update_config is not None:
-            # The declared WeightStore version already names the target.
-            return None
-        from tokenspeed.runtime.cache.l3.factory import model_checkpoint_id
-
-        return model_checkpoint_id(
-            self.server_args, self.model_config, load_format=self.peer_checkpoint_format
-        )
-
     def update_weights_from_mooncake(
         self,
         version: int,
@@ -572,11 +560,7 @@ class ModelRunner:
             )
         device_module = torch.get_device_module(self.device)
         managed_npu = self.device == "npu" and self.server_args.enable_memory_saver
-        if (
-            managed_npu
-            and self.server_args.peer_prefix_port is not None
-            and self.peer_checkpoint_format == "dummy"
-        ):
+        if managed_npu and self.server_args.peer_prefix_port is not None:
             require_complete = True
         preserve_update_error = False
         try:
@@ -653,6 +637,9 @@ class ModelRunner:
             shapes = None
             weights = None
 
+            peer_checkpoint_id = None
+            loader = None
+
             def _prepare_disk_load(*, fail_by_raising: bool) -> tuple[bool, str] | None:
                 """Validate disk reloadability and open the checkpoint tensor stream.
 
@@ -662,7 +649,7 @@ class ModelRunner:
                 preflight), failures raise ``ValueError``; otherwise, returns
                 ``(False, message)`` on validation failure or ``None`` on success.
                 """
-                nonlocal ignored_disk_names, shapes, weights, model_path
+                nonlocal ignored_disk_names, shapes, weights, model_path, loader
                 if require_complete:
                     ignored_disk_names = (
                         self.model.weight_discard_ignored_disk_checkpoint_names()
@@ -772,6 +759,10 @@ class ModelRunner:
                         # Report NPU copy failures in the complete session before
                         # any rank enters post-load hooks.
                         torch.npu.synchronize(self.gpu_id)
+                if remappable_peer:
+                    peer_checkpoint_id = loaded_peer_checkpoint_id(
+                        loader.checkpoint_sources, self.server_args, load_format
+                    )
             if consumed == 0:
                 return False, (
                     f"no checkpoint tensors found at {model_path!r}; "
@@ -800,7 +791,7 @@ class ModelRunner:
 
         self.model_config.model_path = model_path
         if remappable_peer:
-            self.peer_checkpoint_format = load_format
+            self.peer_checkpoint_id = peer_checkpoint_id
         self._disk_reload_shapes = shapes or {}
         logger.info(f"weights reloaded from {model_path!s} ({consumed:d} tensors)")
         return True, (

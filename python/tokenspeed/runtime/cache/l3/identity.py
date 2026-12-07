@@ -199,6 +199,28 @@ def l3_checkpoint_id(
     model_loader_extra_config: dict,
     ext_yaml: str,
 ) -> str:
+    """Resolve the L3 checkpoint identity, reusing process-local fingerprints."""
+    return checkpoint_id(
+        model_path,
+        hf_config=hf_config,
+        revision=revision,
+        load_format=load_format,
+        model_loader_extra_config=model_loader_extra_config,
+        ext_yaml=ext_yaml,
+        fresh_fingerprint=False,
+    )
+
+
+def checkpoint_id(
+    model_path: str,
+    *,
+    hf_config: Any,
+    revision: str,
+    load_format: str,
+    model_loader_extra_config: dict,
+    ext_yaml: str,
+    fresh_fingerprint: bool,
+) -> str:
     """Return an immutable identity for the loaded checkpoint bytes.
 
     ``--revision`` may be a moving branch or omitted. Two instances that
@@ -255,11 +277,20 @@ def l3_checkpoint_id(
         fmt = raw_fmt
     extra_json = json.dumps(extra_for_id, sort_keys=True, separators=(",", ":"))
     ext_digest = _extensible_fingerprint(ext_yaml, load_format=fmt)
+    # A live reload can replace files under the same path. Its caller retains
+    # the result with the loaded weights for the lifetime of that registration.
+    local_fingerprint = (
+        _hash_local_checkpoint if fresh_fingerprint else _local_checkpoint_fingerprint
+    )
     if _is_object_store_uri(model_path):
+        object_fingerprint = (
+            _hash_object_store_checkpoint
+            if fresh_fingerprint
+            else _object_store_checkpoint_fingerprint
+        )
         normalized_uri = model_path.rstrip("/")
         return _checkpoint_id_with_load_format(
-            "objstore-"
-            + _object_store_checkpoint_fingerprint(normalized_uri, fmt, extra_json),
+            "objstore-" + object_fingerprint(normalized_uri, fmt, extra_json),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
@@ -274,7 +305,7 @@ def l3_checkpoint_id(
                 ext_digest=ext_digest,
             )
         return _checkpoint_id_with_load_format(
-            "local-" + _local_checkpoint_fingerprint(model_path, fmt, extra_json),
+            "local-" + local_fingerprint(model_path, fmt, extra_json),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
@@ -298,7 +329,7 @@ def l3_checkpoint_id(
                 ext_digest=ext_digest,
             )
         return _checkpoint_id_with_load_format(
-            "local-" + _local_checkpoint_fingerprint(model_dir, fmt, extra_json),
+            "local-" + local_fingerprint(model_dir, fmt, extra_json),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
@@ -854,8 +885,7 @@ def _list_object_store_versions(uri: str) -> tuple[tuple[str, str], ...]:
     return tuple(entries)
 
 
-@functools.cache
-def _object_store_checkpoint_fingerprint(
+def _hash_object_store_checkpoint(
     normalized_uri: str, load_format: str, extra_config_json: str
 ) -> str:
     """Hash remote version tokens for metadata, custom code, and selected weights."""
@@ -900,15 +930,14 @@ def _object_store_checkpoint_fingerprint(
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-@functools.cache
-def _local_checkpoint_fingerprint(
+_object_store_checkpoint_fingerprint = functools.cache(_hash_object_store_checkpoint)
+
+
+def _hash_local_checkpoint(
     model_dir: str, load_format: str, extra_config_json: str
 ) -> str:
     """Hash config/index/quant-config bytes and the selected weight files.
 
-    Cached by directory path, load format, and loader extra-config so a
-    process that resolves the same local checkpoint more than once (target
-    plus draft, or a repeated prefix rebuild) does not re-read every shard.
     ``hf_quant_config.json`` is hashed with ``config.json``: ModelOpt
     mixed-precision maps, group sizes, and KV quantization live there,
     not in the weight tensors. ``consolidated.safetensors.index.json`` is
@@ -954,6 +983,9 @@ def _local_checkpoint_fingerprint(
         hasher.update(rel.encode())
         _update_file_digest(hasher, path)
     return hasher.hexdigest()
+
+
+_local_checkpoint_fingerprint = functools.cache(_hash_local_checkpoint)
 
 
 def _sharded_state_pattern(extra_config: dict) -> str:

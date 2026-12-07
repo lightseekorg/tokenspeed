@@ -252,6 +252,7 @@ class BaseModelLoader(ABC):
 
     def __init__(self, load_config: LoadConfig) -> None:
         self.load_config = load_config
+        self.checkpoint_sources: list[str] = []
 
     @abstractmethod
     def download_model(self, model_config: ModelConfig) -> None:
@@ -490,6 +491,7 @@ class DefaultModelLoader(BaseModelLoader):
             source.fall_back_to_pt,
             source.weight_files,
         )
+        self.checkpoint_sources.append(hf_folder)
         hf_weights_files.sort()
         # Filtered models can consume different shard lists on different ranks.
         # Keep their independent prefetch rather than assign reads to absent peers.
@@ -578,6 +580,7 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
         mapping: Mapping,
     ) -> Generator[_PreparedWeights, None, None]:
+        self.checkpoint_sources.clear()
         # Draft (NextN/MTP) models embedded in the target checkpoint expose
         # ``checkpoint_weight_name_filter`` so only the shards holding their
         # weights are read instead of the whole checkpoint.
@@ -596,6 +599,12 @@ class DefaultModelLoader(BaseModelLoader):
                 weight_files,
             )
             bind_checkpoint_dir(hf_folder)
+            # File-based side tables and the primary stream must come from the
+            # same Hub snapshot. A streamer's remote objects keep their URI.
+            from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
+
+            if not is_object_store_uri(model_path):
+                model_path = hf_folder
         # A model that reads a stage-specific checkpoint subset names its own
         # group; otherwise the caller says which ranks load this model at all.
         checkpoint_load_group = getattr(model, "checkpoint_load_group", None)
@@ -779,6 +788,10 @@ class ExtensibleModelLoader:
         load_config.load_format = LoadFormat.AUTO
         self.base_lm_loader = DefaultModelLoader(load_config)
         self.ext_yaml = load_config.ext_yaml
+
+    @property
+    def checkpoint_sources(self) -> list[str]:
+        return self.base_lm_loader.checkpoint_sources
 
     @property
     def checkpoint_shapes(self) -> dict[str, tuple[int, ...]]:
@@ -971,6 +984,7 @@ class ShardedStateLoader(BaseModelLoader):
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
+        self.checkpoint_sources = [local_model_path]
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -1192,6 +1206,11 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
             index_weight_map=index_weight_map,
             concurrency=self.concurrency,
             memory_limit=self.memory_limit,
+        )
+        self.checkpoint_sources.append(
+            source.model_or_path
+            if is_object_store_uri(source.model_or_path)
+            else hf_folder
         )
         return _PreparedWeights(
             weights=(

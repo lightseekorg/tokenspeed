@@ -43,7 +43,7 @@ class AscendMemorySaverDeviceHandle(DeviceHandle):
         if success and self._rebuild_peer_geometry is not None:
             runner = self._executor.model_runner
             if runner.server_args.model_update_config is not None:
-                runner.peer_checkpoint_format = None
+                runner.peer_checkpoint_id = None
         # A partial load or a repeated version string can change the target too.
         # The host flushed its prefix index before loading. Never expose these
         # backed-up bytes through a new transfer registration.

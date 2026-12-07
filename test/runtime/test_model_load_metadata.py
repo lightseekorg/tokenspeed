@@ -106,6 +106,55 @@ def _startup_runner(source, startup_format, model_type, monkeypatch):
     return runner
 
 
+def test_remappable_bootstrap_identifies_loaded_snapshot_with_updater(
+    tmp_path, monkeypatch
+):
+    cache = tmp_path / "models--org--model"
+    (cache / "refs").mkdir(parents=True)
+    a, b = [cache / "snapshots" / (c * 40) for c in ("a", "b")]
+    _write_checkpoint(a, scale=1)
+    expected = _write_checkpoint(b, scale=2)
+    resolved = iter((b, a))
+    monkeypatch.delenv("TOKENSPEED_USE_MODELSCOPE", raising=False)
+    monkeypatch.setattr(
+        loader_module,
+        "download_weights_from_hf",
+        lambda *args, **kwargs: str(next(resolved)),
+    )
+    monkeypatch.setattr(
+        loader_module,
+        "download_safetensors_index_file_from_hf",
+        lambda *args, **kwargs: None,
+    )
+
+    class WithSideTable(_CheckpointLinear):
+        def bind_checkpoint_dir(self, folder):
+            self.side_table_dir = folder
+
+    def load(path, fmt="safetensors"):
+        runner = _startup_runner(path, fmt, WithSideTable, monkeypatch)
+        runner.device = "npu"
+        runner.server_args.enable_memory_saver = True
+        runner.server_args.peer_prefix_port = 7100
+        runner.server_args.model_update_config = '{"backend":"weight_store"}'
+        runner.server_args.weight_memory_policy = "cpu_backup"
+        runner.model_config.hf_config = SimpleNamespace(_commit_hash=a.name)
+        monkeypatch.setattr(
+            weight_loader, "DeviceConfig", lambda _: SimpleNamespace(device="cpu")
+        )
+        runner.load_model()
+        return runner
+
+    hub = load("org/model")
+    assert hub.model.side_table_dir == str(b)
+    assert torch.equal(hub.model.weight, expected["weight"].T)
+    assert hub.peer_checkpoint_id is not None
+    assert hub.peer_checkpoint_id == load(b).peer_checkpoint_id
+    assert hub.peer_checkpoint_id != load(a).peer_checkpoint_id
+    dummy_id = load(a, "dummy").peer_checkpoint_id
+    assert dummy_id is not None and dummy_id != load(a, "dummy").peer_checkpoint_id
+
+
 @pytest.mark.parametrize(
     "startup_format,source_kind",
     [

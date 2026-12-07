@@ -311,7 +311,6 @@ def _runner(server_args, global_rank=3, is_draft_worker=False):
     runner = object.__new__(ModelRunner)
     runner.mapping = Mapping(rank=global_rank, world_size=8)
     runner.server_args = server_args
-    runner.peer_checkpoint_format = server_args.load_format
     runner.global_rank = global_rank
     runner.device = "cuda"
     runner.gpu_id = 0
@@ -847,17 +846,19 @@ def test_ascend_mooncake_stream_reaches_npu_with_shared_draft(
 @pytest.mark.parametrize(
     "partial,global_commit", [(True, False), (False, False), (False, True)]
 )
-def test_dummy_peer_joins_weightstore_namespace_only_after_complete_commit(
-    sdk, monkeypatch, partial, global_commit
+@pytest.mark.parametrize("startup_format", ["dummy", "safetensors"])
+def test_peer_weightstore_load_requires_complete_replica_commit(
+    sdk, monkeypatch, startup_format, partial, global_commit
 ):
     monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock())
     monkeypatch.setattr(torch.cuda, "synchronize", mock.Mock())
     monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
     sdk.partial = partial
     args = _model_update_args(
-        enable_memory_saver=True, peer_prefix_port=7100, load_format="dummy"
+        enable_memory_saver=True, peer_prefix_port=7100, load_format=startup_format
     )
     runner = _runner(args)
+    runner.peer_checkpoint_id = "bootstrap-id"
     runner.model = _TinyDiscardModel()
     runner.device = "npu"
     state = WeightMemoryState(policy="cpu_backup", models=[runner.model])
@@ -871,15 +872,22 @@ def test_dummy_peer_joins_weightstore_namespace_only_after_complete_commit(
         fence_l2_transfers_before_forward=False,
     )
 
-    assert (
-        runner.remappable_peer_checkpoint_id()
-        != _runner(args).remappable_peer_checkpoint_id()
-    )
     success, message = handle.update_weights(_mooncake_req(11))
     assert success is not partial, message
-    assert runner.remappable_peer_checkpoint_id() is not None
+    if partial:
+        assert "missing checkpoint weights" in message
+    assert runner.peer_checkpoint_id == "bootstrap-id"
     handle.commit_weight_update(global_commit)
-    assert (runner.remappable_peer_checkpoint_id() is None) is global_commit
+    if global_commit:
+        assert runner.peer_checkpoint_id is None
+        sdk.partial = True
+        success, message = handle.update_weights(_mooncake_req(12))
+        assert not success and "missing checkpoint weights" in message
+        handle.commit_weight_update(False)
+        with pytest.raises(RuntimeError, match="restart"):
+            state.require_usable()
+    else:
+        assert runner.peer_checkpoint_id == "bootstrap-id"
 
 
 def test_ascend_backup_sdk_accepts_partial_updates_without_a_discard_contract(

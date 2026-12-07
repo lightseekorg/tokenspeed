@@ -632,6 +632,10 @@ requires identical layouts. A custom state recipe supplies its ABI and, when
 present, the retained DFlash draft's weight identity and layout.
 CPU-backed target weights preserve reusable KV across a same-checkpoint sleep.
 Disk reloads require released KV, a complete flushed load and an agreed version.
+The worker retains the identity of its loaded checkpoint across remaps, including
+when a WeightStore updater is configured. A dummy bootstrap uses a private
+identity. Only a complete, replica-wide WeightStore commit moves a worker into
+the shared store version.
 Call `resume_scheduler` after restoring all memory regions.
 Separate calls to restore KV and graph memory leave scheduler dispatch paused.
 
