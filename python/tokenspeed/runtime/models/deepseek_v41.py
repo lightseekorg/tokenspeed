@@ -1650,6 +1650,14 @@ class DeepseekV41Attention(nn.Module):
             return "packed"
         return "swizzled" if "swizzled" in layouts else "canonical"
 
+    @property
+    def indexer_reads_fp8(self) -> bool:
+        """Whether the indexer, if any, projects its query from the q
+        latent's group-32 E4M3 codes."""
+        return self.indexer is None or isinstance(
+            self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
+        )
+
     def _uses_fused_attention(self, ctx: ForwardContext) -> bool:
         mode = ctx.forward_mode
         return (
@@ -2910,26 +2918,38 @@ class DeepseekV41DecoderLayer(nn.Module):
         from the attention's unreduced output. With ``join_next`` and a
         launch packed with the next layer's boundary, the launch also
         computes that boundary (``V41HCJoined``). A layer packed with the
-        attention front, entered from such a boundary, runs as two launches:
-        the front (projections, norms, RoPE and this step's SWA rows), then
-        the FFN launch from the rotated query (the attention core, the output
-        projections and the FFN half)."""
+        attention front runs as two launches: the front (projections, norms,
+        RoPE and this step's SWA rows), then the FFN launch from the rotated
+        query (the attention core, the output projections and the FFN half).
+        Its input is the previous launch's joined boundary, or else the
+        regular attention entry computes it; between the launches an index
+        or KV source runs its compressor and indexer with the regular code."""
         core = None
-        if (
-            isinstance(pending_post, V41HCJoined)
-            and self.monokernel.fronts(self.layer_id)
-            and rows.keep_rows is None
-        ):
-            core = self._front(ctx, rows, pending_post)
+        if self.monokernel.fronts(self.layer_id) and rows.keep_rows is None:
+            if isinstance(pending_post, V41HCJoined):
+                joined = pending_post
+
+                def entry():
+                    return (
+                        hidden_states,
+                        joined.x,
+                        joined.codes,
+                        joined.scales,
+                        (joined.pre, joined.post, joined.comb),
+                        hidden_states.mean(dim=1) if capture_input else None,
+                    )
+
+            else:
+
+                def entry():
+                    return self._front_entry(
+                        hidden_states, pre_mix, pending_post, capture_input
+                    )
+
+            core = self._front(ctx, rows, entry)
         if core is not None:
-            residual = hidden_states
-            attn_pre, post, comb = (
-                pending_post.pre,
-                pending_post.post,
-                pending_post.comb,
-            )
+            core, (residual, (attn_pre, post, comb), captured) = core
             partial = core[0]
-            captured = residual.mean(dim=1) if capture_input else None
         else:
             residual, partial, (attn_pre, post, comb), _, captured = (
                 self._attention_sublayer(
@@ -2962,27 +2982,72 @@ class DeepseekV41DecoderLayer(nn.Module):
             return residual2, ffn_pre, joined, captured
         return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
 
-    def _front(self, ctx, rows: V41RowPlan, joined: V41HCJoined):
-        """The first launch of a decode step's layer from the joined
-        boundary: the monokernel's attention front. Returns the attention
-        core's operands for the FFN launch (the rotated query first), or None
-        when the rows are not the decode window (nothing ran)."""
+    def _front_entry(self, hidden_states, pre_mix, pending_post, capture_input):
+        """The attention entry of a fronted layer the previous launch left no
+        boundary for (the first layer, an Engram write or a stage end before
+        it), as _attention_sublayer computes it: the completed residual, the
+        attention input, its group-32 E4M3 codes and scales, the sublayer's
+        (pre, post, comb) mixes and the input tap."""
+        residual, x, mixes, _ = _v41_hc_post_pre(
+            hidden_states,
+            pre_mix,
+            pending_post,
+            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            packed_weight=(
+                self.hc_attn_packed_weight
+                if hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+                else None
+            ),
+            norm=self.attn_norm,
+            hc_norm_eps=self.norm_eps,
+            hc_eps=self.hc_eps,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            prefer_overlap=False,
+            quantize_fp8=False,
+        )
+        captured = residual.mean(dim=1) if capture_input else None
+        if mixes is None:
+            mixes = v41_hc_mixes(
+                residual,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+            )
+        if x is None:
+            x, codes, scales = _v41_hc_input_fp8(residual, pre_mix, self.attn_norm)
+        else:
+            codes, scales = v41_quantize_fp8(x)
+        return residual, x, codes, scales, mixes, captured
+
+    def _front(self, ctx, rows: V41RowPlan, entry):
+        """The first launch of a decode step's layer: the monokernel's
+        attention front from ``entry()``'s boundary, then an index or KV
+        source's compressor and indexer. Returns the attention core's
+        operands for the FFN launch (the rotated query first) and the
+        boundary's (residual, mixes, tap), or None when the rows are not the
+        decode window (nothing ran)."""
         attn = self.attn
         backend, mode = ctx.attn_backend, ctx.forward_mode
         positions, requests = rows.source.positions, rows.source.request_indices
         slots = backend.decode_swa_slots(positions, requests, mode)
         if slots is None:
             return None
-        # The core's operands first: the backend refuses a layer it cannot
-        # serve before the front writes this step's SWA rows.
+        residual, x, codes, scales, mixes, captured = entry()
+        swa = backend.cache_pool.swa(self.layer_id)
+        q, qc, qs = self.monokernel.run_front(
+            self.layer_id, codes, scales, positions, slots, swa
+        )
+        if attn.compressor is not None or attn.indexer is not None:
+            self._front_sources(ctx, rows, x, qc, qs)
         swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
             self.layer_id, positions, requests, mode
         )
-        swa = backend.cache_pool.swa(self.layer_id)
-        q, _, _ = self.monokernel.run_front(
-            self.layer_id, joined.codes, joined.scales, positions, slots, swa
-        )
-        return (
+        if glb is None:
+            glb, glb_slots, glb_lens = self.monokernel.no_global(q.shape[0])
+        core = (
             q,
             swa,
             swa_slots,
@@ -2995,6 +3060,60 @@ class DeepseekV41DecoderLayer(nn.Module):
             attn.rotary_emb.inverse_cos_sin_cache,
             attn.head_dim**-0.5,
         )
+        return core, (residual, mixes, captured)
+
+    def _front_sources(self, ctx, rows: V41RowPlan, x, qc, qs) -> None:
+        """A fronted KV or index source's compressor write and index
+        selection, as _attention runs them for a decode step (on the
+        auxiliary stream, which orders them after the decode index geometry
+        build), from the attention input ``x`` and the front's q latent codes
+        ``qc`` and scales ``qs``."""
+        attn = self.attn
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        positions, requests = rows.source.positions, rows.source.request_indices
+        fork = attn.stream_fork
+        overlap = fork.aux_stream is not None and fork.aux_stream.device == x.device
+        if overlap:
+            for tensor in (x, qc, qs, positions, requests):
+                tensor.record_stream(fork.aux_stream)
+        prepared = None
+        with fork.scope(enable=overlap, overlap=True) as scope:
+            with scope.branch():
+                attn._write_global_kv(
+                    x, positions, requests, backend, mode, key_rows=None
+                )
+                if attn.indexer is not None:
+                    index_q = index_weights = None
+                    if backend.indexer_needs_scores(
+                        self.layer_id,
+                        rows.query.positions,
+                        rows.query.request_indices,
+                        mode,
+                    ):
+                        index_q, index_weights = attn.indexer(
+                            x, qc, qs, positions, attn.rotary_emb
+                        )
+                    prepared = backend.prepare_global_selection(
+                        self.layer_id,
+                        index_q,
+                        index_weights,
+                        positions,
+                        requests,
+                        mode,
+                        None,
+                        projected_partition=None,
+                    )
+        if overlap and prepared is not None:
+            consumer = torch.cuda.current_stream()
+            for tensor in prepared:
+                if tensor is not None:
+                    tensor.record_stream(consumer)
+            record = backend.sparse_topk.decode
+            for tensor in (record.logical_rows, record.lengths):
+                tensor.record_stream(consumer)
+            if record.candidates is not None:
+                for tensor in (record.candidates.block_ids, record.candidates.lengths):
+                    tensor.record_stream(consumer)
 
     def _attention_sublayer(
         self,

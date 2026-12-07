@@ -2490,18 +2490,25 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         decode monokernel's attention core) for layer ``layer_id``, whose SWA
         rows a kernel outside it wrote at :meth:`decode_swa_slots`: the
         window's int32 read slots and lengths, the global cache and the
-        layer's int32 global selection (its source's) and lengths, as
-        forward_v41's decode reads them."""
-        if self.kvp_size > 1 or self.spec.index_sources[layer_id] == layer_id:
-            raise ValueError("V4.1 decode core inputs need a local Reuse layer")
+        layer's int32 global selection (its source's, or for an index source
+        the one :meth:`prepare_global_selection` prepared) and lengths, as
+        forward_v41's decode reads them. A window-only layer has no global
+        cache: the last three are None."""
+        if self.kvp_size > 1:
+            raise ValueError("V4.1 decode core inputs need a local KV cache")
+        metadata = self.query_metadata(forward_mode)
         owner = self.spec.kv_owners[layer_id]
         if owner < 0:
-            raise ValueError("V4.1 decode core inputs need a global cache")
-        metadata = self.query_metadata(forward_mode)
+            return metadata.swa_read_slots, metadata.swa_read_lens, None, None, None
         prepared = self._prepared_selections.pop(
             (layer_id, forward_mode, id(positions), id(request_indices)), None
         )
         if prepared is None:
+            if self.spec.index_sources[layer_id] == layer_id:
+                raise ValueError(
+                    "V4.1 decode core inputs of an index source need its "
+                    "prepared selection"
+                )
             global_slots, global_lens = self.select_global(
                 layer_id,
                 None,

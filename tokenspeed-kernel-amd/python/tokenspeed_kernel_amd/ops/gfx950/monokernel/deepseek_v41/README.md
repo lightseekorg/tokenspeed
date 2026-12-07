@@ -64,14 +64,18 @@ their launchers (`launch_gluon_deepseek_v41_ffn_gfx950`,
 
 `python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` is the runtime
 seam. With `--decode-monokernel`, every decoder layer of a decode step of
-`k * tokens_per_request <= 24` rows runs its attention sublayer with the
-regular code (its output left unreduced) and its FFN half as the launch. A
-layer entered from the previous launch's boundary that scores no index,
-writes no compressed KV, has a BF16 `wo_a` and runs without KV parallelism
-(29 of the 40 layers) runs as two launches instead: the front, then the FFN
-launch from the rotated query. The attention backend hands the core its
-operands (`decode_core_inputs`: the window's slots, the global cache and the
-layer's top-k selection, which a Reuse layer takes from its index source).
+`k * tokens_per_request <= 24` rows runs as two launches when it has a BF16
+`wo_a` and runs without KV parallelism (all 40 layers): the front, then the
+FFN launch from the rotated query. A layer entered from the previous
+launch's boundary takes its input from it; the others (the first layer, and
+the layers after an Engram write or a stage end) compute it with the
+regular mHC entry. Between the launches, an index or KV source runs its
+compressor and its indexer's selection with the regular code. The attention
+backend hands the core its operands (`decode_core_inputs`: the window's
+slots, the global cache and the layer's top-k selection, which a Reuse layer
+takes from its index source; a window-only layer has no global rows). Other
+layers run their attention sublayer with the regular code (its output left
+unreduced) and their FFN half as the launch.
 Other forwards run the regular layers: past 24 rows (4 requests' DSpark
 verify blocks) the regular path's sorted MoE streams each expert once, and
 the launch's down projection, which streams a weight copy for each row's

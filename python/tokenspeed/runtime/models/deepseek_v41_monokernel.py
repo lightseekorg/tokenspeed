@@ -113,6 +113,7 @@ class DeepseekV41Monokernel:
         self._joining: set[int] = set()
         # The layers packed with the attention front and output projections.
         self._fronted: set[int] = set()
+        self._window_only: set[int] = set()
         self.launches = 0
         # Set by prepare().
         self.state: MonokernelState | None = None
@@ -120,6 +121,8 @@ class DeepseekV41Monokernel:
         self.outputs: list[tuple[torch.Tensor, ...]] = []
         self.front_scratch: torch.Tensor | None = None
         self.front_outputs: tuple[torch.Tensor, ...] = ()
+        # A window-only layer's attention core operands for the global rows.
+        self._no_global: tuple[torch.Tensor, ...] = ()
 
     def pack(self) -> None:
         """Pack every layer from the loaded weights."""
@@ -130,17 +133,19 @@ class DeepseekV41Monokernel:
             i for i in range(len(layers) - 1) if layers[i + 1].engram is None
         }
         # Layers whose attention runs as the front launch and the FFN launch
-        # from the attention output: their input is a joined boundary, and
-        # they score no index and write no compressed KV of their own. The
-        # attention core reads a whole local KV cache (no KV parallelism).
+        # from the rotated query: a BF16 wo_a, and an indexer that reads the
+        # front's q latent codes. The attention core reads a whole local KV
+        # cache (no KV parallelism).
         self._fronted = {
             i
-            for i in range(1, len(layers))
+            for i, layer in enumerate(layers)
             if self.mapping.attn.kvp_size == 1
-            and i - 1 in self._joining
-            and not layers[i].attn.is_index_source
-            and not layers[i].attn.is_kv_source
-            and not layers[i].attn.wo_a_fp8
+            and not layer.attn.wo_a_fp8
+            and layer.attn.indexer_reads_fp8
+        }
+        # Fronted layers that attend only their SWA window (no global cache).
+        self._window_only = {
+            i for i in self._fronted if layers[i].attn.compress_ratio == 0
         }
         for i, layer in enumerate(layers):
             ffn = layer.ffn
@@ -211,6 +216,12 @@ class DeepseekV41Monokernel:
         launch from the attention output (it was packed with them)."""
         return layer_id in self._fronted
 
+    def no_global(self, rows: int) -> tuple[torch.Tensor, ...]:
+        """The attention core's global cache, slots and lengths for a
+        window-only layer: a placeholder page and no rows."""
+        glb, slots, lens = self._no_global
+        return glb, slots[:rows], lens[:rows]
+
     def joins(self, layer_id: int) -> bool:
         """Whether layer ``layer_id``'s launch can end with the next layer's
         attention boundary (it was packed with it)."""
@@ -273,15 +284,26 @@ class DeepseekV41Monokernel:
                 torch.zeros(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
                 torch.zeros(rows, 40, dtype=torch.uint8, device=device),
             )
+            self._no_global = (
+                torch.zeros(1, 64, 288, dtype=torch.uint8, device=device),
+                torch.zeros(rows, 0, dtype=torch.int32, device=device),
+                torch.zeros(rows, dtype=torch.int32, device=device),
+            )
         # A launch waits on its peers and a cold compile can outlast the
         # poll bound: every rank compiles every binary, then the ranks meet.
         fronted = [self.layers[i] for i in sorted(self._fronted)]
+        # The attention core's (window, global) widths: window-only layers
+        # attend no global rows.
+        widths = {
+            (128, 0 if i in self._window_only else self.index_topk)
+            for i in self._fronted
+        }
         for r in self.rows:
             for join in (False, True) if self._joining else (False,):
                 deepseek_v41_ffn_compile(
                     self.layers[0], r, device, self.rank, join, False, None
                 )
-                if fronted:
+                for core_widths in sorted(widths):
                     deepseek_v41_ffn_compile(
                         fronted[0],
                         r,
@@ -289,7 +311,7 @@ class DeepseekV41Monokernel:
                         self.rank,
                         join,
                         proj=True,
-                        core_widths=(128, self.index_topk),
+                        core_widths=core_widths,
                     )
             if fronted:
                 deepseek_v41_front_compile(fronted[0], r, device)

@@ -245,7 +245,10 @@ def att_stage(mb, task, ops, STAGE: gl.constexpr):
                 + qd[None, :]
             ),
         )
-    if tile < ST:
+    if ops.GLB_W == 0:
+        # A window-only layer: every tile is the window's.
+        valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows)
+    elif tile < ST:
         valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows)
     else:
         valid = _glb_tile(ops, row, tile - ST, kv_shared, glb_raw, score_rows)
