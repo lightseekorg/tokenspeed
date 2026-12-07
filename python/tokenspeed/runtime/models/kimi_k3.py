@@ -2422,7 +2422,7 @@ def _attnres_scores(like: torch.Tensor, slot: int) -> torch.Tensor:
             2,
             3,
             _ATTNRES_SCORE_BLOCKS,
-            ATTNRES_FAST_PATH_MAX_TOKENS,
+            ATTNRES_SPLIT_MAX_TOKENS,
             dtype=torch.float32,
             device=like.device,
         )
