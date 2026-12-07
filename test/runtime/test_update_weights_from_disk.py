@@ -278,6 +278,40 @@ def test_backup_partial_disk_update_preserves_omitted_parameters(
         torch.testing.assert_close(parameter, expected)
 
 
+@pytest.mark.parametrize("loader_fails", [False, True])
+def test_disk_copy_failure_aborts_before_post_load_without_a_peer(
+    tmp_path, monkeypatch, loader_fails
+):
+    model = make_qwen3_model(tied=True)
+    runner = _runner(model, tmp_path)
+    runner.device = "cuda"
+    update = tmp_path / "update"
+    _write_qwen3_checkpoint(update, qwen3_checkpoint(), "safetensors")
+    backend = mock.Mock()
+    backend.synchronize.side_effect = RuntimeError("device copy failed")
+    monkeypatch.setattr(torch, "get_device_module", lambda _: backend)
+    if loader_fails:
+
+        def fail_load(weights):
+            next(iter(weights))
+            raise ValueError("checkpoint stream failed")
+
+        monkeypatch.setattr(model, "load_weights", fail_load)
+
+    with mock.patch.object(
+        model, "end_weight_update", wraps=model.end_weight_update
+    ) as commit:
+        ok, message = runner.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(model_path=str(update))
+        )
+    assert not ok
+    assert (
+        "checkpoint stream failed" if loader_fails else "device copy failed"
+    ) in message
+    commit.assert_not_called()
+    assert not model._weight_update_active
+
+
 @pytest.mark.parametrize("complete", [False, True])
 @pytest.mark.parametrize("device", ["cuda", "npu"])
 def test_peer_disk_load_uses_one_resolved_checkpoint(

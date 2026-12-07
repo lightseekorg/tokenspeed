@@ -382,9 +382,10 @@ def test_runner_turns_an_sdk_error_into_a_failed_result(sdk, monkeypatch):
     torch.cuda.empty_cache.assert_called_once_with()
 
 
-@pytest.mark.parametrize("device,peer_port", [("npu", None), ("cuda", 7100)])
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("peer_port", [None, 7100])
 @pytest.mark.parametrize("sdk_fails", [False, True])
-def test_coordinated_update_preserves_first_mooncake_error(
+def test_saver_preserves_first_mooncake_error(
     sdk, monkeypatch, sdk_fails, device, peer_port
 ):
     runner = _runner(

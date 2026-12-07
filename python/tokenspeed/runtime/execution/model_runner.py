@@ -563,9 +563,6 @@ class ModelRunner:
             self.server_args.enable_memory_saver
             and self.server_args.peer_prefix_port is not None
         )
-        synchronize_before_hooks = remappable_peer or (
-            self.server_args.enable_memory_saver and self.device == "npu"
-        )
         preserve_update_error = False
         try:
             with weight_update_session(
@@ -576,13 +573,13 @@ class ModelRunner:
                 ),
             ):
                 result = self.model_update.update(models, version, snapshot=snapshot)
-                if synchronize_before_hooks:
+                if self.server_args.enable_memory_saver:
                     # Agree queued copy errors before deriving state on any rank.
                     device_module.synchronize(self.gpu_id)
             device_module.synchronize(self.gpu_id)
             return True, f"applied model version {version}: {result}"
         except Exception as e:  # noqa: BLE001 - surface to the control plane
-            preserve_update_error = synchronize_before_hooks
+            preserve_update_error = self.server_args.enable_memory_saver
             logger.exception("update_weights_from_mooncake failed")
             return False, str(e)
         finally:
@@ -630,6 +627,7 @@ class ModelRunner:
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
         try:
+            device_module = torch.get_device_module(self.device)
             remappable_peer = (
                 self.server_args.enable_memory_saver
                 and self.server_args.peer_prefix_port is not None
@@ -761,11 +759,17 @@ class ModelRunner:
                             rejected,
                         )
                     )
-                finally:
-                    if self.device == "npu" or remappable_peer:
-                        # Report device copy failures in the complete session before
-                        # any rank enters post-load hooks.
-                        torch.get_device_module(self.device).synchronize(self.gpu_id)
+                except Exception:
+                    # Drain earlier copies without replacing the loader's error.
+                    try:
+                        device_module.synchronize(self.gpu_id)
+                    except Exception:
+                        logger.exception(
+                            "Device synchronization after a failed disk load"
+                        )
+                    raise
+                # Observe asynchronous copy errors before post-load hooks.
+                device_module.synchronize(self.gpu_id)
                 if remappable_peer:
                     peer_checkpoint_id = loaded_peer_checkpoint_id(
                         loader.checkpoint_sources, self.server_args, load_format
@@ -781,8 +785,7 @@ class ModelRunner:
                     f"the KV-cache scales loaded at startup ({consumed} checkpoint "
                     "tensors had reached the model)"
                 )
-            if self.device != "cpu":
-                torch.get_device_module(self.device).synchronize(self.gpu_id)
+            device_module.synchronize(self.gpu_id)
         except Exception as e:  # noqa: BLE001 - surface to the control plane
             logger.exception("update_weights_from_disk failed")
             if consumed == 0:
