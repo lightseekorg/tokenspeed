@@ -3273,14 +3273,6 @@ class ModelExecutor:
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
                 next_input_ids = None
                 spec_candidate_tokens = None
-                if (
-                    capture_next_input_ids
-                    and self.drafter is not None
-                    and num_extends > 0
-                ):
-                    next_input_ids = self.runtime_states.future_input_map.index_select(
-                        0, self.input_buffers.req_pool_indices_buf[:num_extends]
-                    ).to("cpu", non_blocking=True)
 
                 # The candidate-vs-target compare reads the window as a chain.
                 if (
@@ -3344,6 +3336,16 @@ class ModelExecutor:
             # Enqueued behind the output copies; the next forward or task completes the rest.
             if self.drafter is not None and total_tokens > 0:
                 self.drafter.finish_round(ctx, self.forward_step.last_graph_bs)
+            if capture_next_input_ids and num_extends > 0 and self.drafter is not None:
+                # Prefill bootstrap completion covers the drafter's KV and
+                # candidates (e.g. EAGLE-Harness writes future_input_map in
+                # complete_round).
+                if total_tokens > 0:
+                    self.drafter.complete_round()
+                next_input_ids = self.runtime_states.future_input_map.index_select(
+                    0, self.input_buffers.req_pool_indices_buf[:num_extends]
+                ).to("cpu", non_blocking=True)
+                copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
 

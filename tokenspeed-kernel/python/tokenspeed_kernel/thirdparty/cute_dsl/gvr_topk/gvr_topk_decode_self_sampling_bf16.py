@@ -988,6 +988,7 @@ class GvrPackedClampWindowKernel:
         packed_sample_bf16: bool = False,
         dtype=cutlass.BFloat16,
         cluster: bool = False,
+        pdl: bool,
     ) -> None:
         assert dtype == cutlass.BFloat16
         assert blk in (256, 512, 1024) and 1 <= vpt <= 10
@@ -1008,6 +1009,7 @@ class GvrPackedClampWindowKernel:
         self.parts = int(parts)
         self.part_shift = self.parts.bit_length() - 1
         self.stage_output = bool(stage_output)
+        self.pdl = pdl
         self.cluster = bool(cluster) and self.parts > 1
         self.packed_sample_bf16 = bool(packed_sample_bf16)
         self.resident_sample = self.blk * 4 * self.vpt >= 16384
@@ -1651,6 +1653,8 @@ class GvrPackedClampWindowKernel:
         ``_row_body``. With ``stage_output`` the staged row is copied to ``out`` at the end.
         Arguments as in ``__call__`` (``envelope`` is ``n``).
         """
+        if cutlass.const_expr(self.pdl):
+            gvr._pdl_wait_and_release()
         thread_index, _, _ = cute.arch.thread_idx()
         block_index, _, _ = cute.arch.block_idx()
         row_index = block_index >> cutlass.Int32(self.part_shift)
@@ -1868,6 +1872,7 @@ class GvrPackedClampWindowKernel:
                 stream=stream,
                 smem=shared_bytes,
                 min_blocks_per_mp=self.minb,
+                use_pdl=self.pdl,
             )
         else:
             self.kern(logits, pre_idx, kv_lens, out, n).launch(
@@ -1876,6 +1881,7 @@ class GvrPackedClampWindowKernel:
                 stream=stream,
                 smem=shared_bytes,
                 min_blocks_per_mp=self.minb,
+                use_pdl=self.pdl,
             )
 
 

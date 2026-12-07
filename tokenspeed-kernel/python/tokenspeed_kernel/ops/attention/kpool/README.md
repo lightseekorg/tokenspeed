@@ -45,7 +45,8 @@ legal when its workspace exceeds the cap.
 
 The dense decode scores each query row's visible pools into an FP32 row as wide
 as the static pool bound, then selects `topk_pools` of them. On SM 10.0, 10.3
-and 10.7 it selects with the DSA family's GVR top-k (`gvr_decode_topk`, DSA
+and 10.7, when `topk_pools` is a multiple of four, it selects with the DSA
+family's GVR top-k (`gvr_decode_topk`, DSA
 README "GVR top-k"), which reads only each row's pools; its launch plans follow
 the row count and that static width, as for the DSA decode leaves. Elsewhere it
 takes the architecture's bounded logical selector or `torch.topk`.
