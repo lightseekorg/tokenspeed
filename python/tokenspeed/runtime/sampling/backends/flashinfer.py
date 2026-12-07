@@ -790,6 +790,12 @@ class FlashInferSamplingBackend(SamplingBackend):
         vocab_mask = sampling_info.vocab_mask
         logits_layout_plan = getattr(logits_output, "logits_layout_plan", None)
         dp_sampling = logits_layout_plan is not None
+        synthetic = self.config.synthetic_acceptance_length is not None
+        synthetic_lengths = (
+            self.synthetic_lengths(candidates, sampling_info.batch_row_offset)
+            if synthetic
+            else None
+        )
 
         if dp_sampling:
             if self._dp_comm is None:
@@ -827,9 +833,15 @@ class FlashInferSamplingBackend(SamplingBackend):
                 pool_indices = torch.nn.functional.pad(
                     sampling_info.req_pool_indices, (0, pad_bs - effective_bs)
                 )[shard]
+                if synthetic_lengths is not None:
+                    synthetic_lengths = torch.nn.functional.pad(
+                        synthetic_lengths, (0, pad_bs - effective_bs), value=1
+                    )
             else:
                 candidates = candidates[shard]
                 pool_indices = sampling_info.req_pool_indices[shard]
+            if synthetic_lengths is not None:
+                synthetic_lengths = synthetic_lengths[shard]
             vocab_mask = slice_dp_vocab_mask(
                 vocab_mask,
                 full_bs=effective_bs,
@@ -954,7 +966,6 @@ class FlashInferSamplingBackend(SamplingBackend):
                 if use_draft_prob
                 else None
             )
-            synthetic = self.config.synthetic_acceptance_length is not None
             if (self._block_verify or synthetic) and draft_probs is None:
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "
@@ -1002,13 +1013,12 @@ class FlashInferSamplingBackend(SamplingBackend):
                     accept_length=accept_length,
                 )
             if synthetic:
-                lengths = self.synthetic_lengths(
-                    candidates, sampling_info.batch_row_offset
-                )
                 self.write_synthetic_outputs(
                     candidates,
-                    self.sample_synthetic_targets(target_probs, lengths, final_coins),
-                    lengths,
+                    self.sample_synthetic_targets(
+                        target_probs, synthetic_lengths, final_coins
+                    ),
+                    synthetic_lengths,
                     predict,
                     accept_index,
                     accept_length,

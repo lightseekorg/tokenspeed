@@ -46,6 +46,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the prepared shard exchange is an NVIDIA NVLink path",
+    exclusive_group="process-groups",
 )
 
 _HEADS_LOCAL = 3

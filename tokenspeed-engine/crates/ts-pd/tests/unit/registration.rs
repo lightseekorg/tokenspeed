@@ -335,9 +335,16 @@ fn deferred_allocation_peer(
     let listener = ts_collective::Listener::bind("127.0.0.1").unwrap();
     let address = format!("127.0.0.1:{}", listener.port().unwrap());
     let mesh = Mesh::connect(0, listener, &[address], Duration::from_secs(2)).unwrap();
+    let queues = Arc::new(Vec::new());
+    let outbox = PrefillOutbox {
+        shared: shared.clone(),
+        queues: queues.clone(),
+        armed_steps: Arc::new(Mutex::new(0)),
+    };
     (
         PrefillPeer {
-            shared: shared.clone(),
+            shared,
+            queues,
             stop: Arc::new(AtomicBool::new(false)),
             bootstrap_timeout,
             order: Vec::new(),
@@ -347,12 +354,7 @@ fn deferred_allocation_peer(
             drain_logged_at: None,
             timeout_logged: false,
         },
-        PrefillOutbox {
-            shared,
-            queues: Arc::new(Vec::new()),
-            staged: Staged::default(),
-            armed_steps: Arc::new(Mutex::new(0)),
-        },
+        outbox,
         mesh,
         Group::new(0, vec![0], 0).unwrap(),
     )

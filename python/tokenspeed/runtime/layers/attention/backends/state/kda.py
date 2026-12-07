@@ -32,15 +32,16 @@ import torch
 from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
 from tokenspeed_kernel.ops.attention.kda import (
     KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
+    KdaFusesProducersMemo,
     KdaOutputNorm,
     KdaPrefillCapacity,
     KdaPrefillConv,
     KdaPrefillPlan,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     build_kda_prefill_plan,
     kda_fused_paged_verify,
-    kda_fused_paged_verify_fuses_producers,
     kda_fused_paged_verify_uses_split_producers,
     kda_materialize_retained_state,
     kda_paged_prefill,
@@ -168,31 +169,21 @@ def _pack_token_spans(
 
 
 class KdaAttnBackend(CapacityPrefillBackend):
-    """Attention backend for KDA linear attention layers (Kimi-K3).
-
-    Everything generic to linear attention -- state paging and cache groups --
-    is inherited. Decode and speculative verify share deferred commitment.
-    Executing requests keep FP32 replay records and one shared accepted count
-    per execution slot (``bind_execution_slots``), outside the cache arena, so
-    the workspace scales with ``max_bs`` rather than resident requests; cache
-    pages hold only dense checkpoints. A decode commit updates live conv
-    windows and advances the shared count (or folds the records and clears the
-    count when the request ends); retraction folds them in one cross-layer
-    launch before imaging. Before each verify round, one launch over every
-    layer readies each live block from its shared count ``H``
-    (``_prepare_retained_history``). Standard decode is a one-token window
-    with one accepted token.
-    KDA also replaces the scan seams: its decay gate is
-    per-channel (a low-rank ``f_a``/``f_b`` projection plus raw beta logits)
-    where GDN's is scalar per head, and its decode/verify kernels can fuse
-    the conv, the gate GEMV and the recurrence into a single launch.
+    """KDA attention backend with pluggable prefill backends (``KDA_PREFILL_BACKENDS``)
+    and retained-history verify using per-execution-slot FP32 records and pre-convolution rings.
     """
 
-    # Execution-slot workspace (never imaged): folded on retraction and cleared
-    # on a slot's first forward.
+    # Execution-slot workspace (never imaged): between materializations a
+    # decoding request's accepted records and its last convolution inputs live
+    # in its execution slot, not in its page. Retraction (fold_deferred_state),
+    # a prefill continuation and the decode commit of an ended request write
+    # both into the dense page before another reader sees it; a fresh slot
+    # starts with count 0 and an unseeded ring.
     workspace_slot_state = (
         "_retained_records",
+        "_retained_slot_state",
         "_replay_length",
+        "_qkv_ring",
     )
     _verify_reads_committed_recurrent_state = True
     _verify_packed_qkv_views = True
@@ -231,6 +222,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._batched_prepare_kernel = None
         self._batched_materialize_kernel = None
         self._verify_split_producers = False
+        self._verify_fused_producers = KdaFusesProducersMemo()
         # RuntimeStates.stopped, bound by the executor (bind_request_stop_flags).
         self._request_stopped: torch.Tensor | None = None
         # INT64 [max_bs]: bound InputBuffers.execution_slots_buf (survives pool rebind).
@@ -304,15 +296,31 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._verify_producer_stream: torch.cuda.Stream | None = None
         self._verify_producer_forks: dict[int, StreamFork] = {}
         self._replay_workspace_ready = False
-        self._retained_qkv: torch.Tensor | None = None
+        # [execution slots, layers, window + 3, conv channels] in the
+        # convolution state's dtype: each executing request's last raw
+        # pre-convolution QKV rows per layer; row r holds the input at
+        # position p with p mod (window + 3) == r.
+        self._qkv_ring: torch.Tensor | None = None
         self._retained_records: torch.Tensor | None = None
-        # INT32 [execution slots, 1]: records accepted since the dense base of
-        # each executing request's live page, one count every layer shares.
-        # The decode commit writes it; prefill and retraction folds clear it
-        # once, after every layer has read it, and a slot's new owner clears
-        # it before its first forward. A verify round applies it only within
+        # INT32 [execution slots, 2]: per execution slot, the records accepted
+        # since the dense base of its request's live page (one count every
+        # layer shares) and the ring state (0: the ring holds no rows and the
+        # page's convolution state is current; else the ring row of the next
+        # candidate plus one). The decode commit writes both; prefill and
+        # retraction folds and slot resets clear both at once, after every
+        # layer has read them. A verify round applies the count only within
         # [0, capacity - window]; past that its prepare folds the records.
+        self._retained_slot_state: torch.Tensor | None = None
+        # Non-owning view into column 0 of _retained_slot_state (_retained_slot_state[:, :1],
+        # stride=(2, 1)), not a separate allocation. Sharing one [slots, 2]
+        # buffer with qkv_ring_state (column 1) keeps both fields paired so commit,
+        # fold, and slot reset update or clear them together; this alias exposes
+        # the count column to KdaRetainedHistory readers.
         self._replay_length: torch.Tensor | None = None
+        # INT32 [max_bs, 2]: the prepare's per-row snapshot of the applied
+        # count and the ring row of the first candidate, which the round's
+        # verify and commit read.
+        self._prepared_round_state: torch.Tensor | None = None
         # INT64 [max_bs]: the verify round's decode execution slots, left-aligned
         # so a captured graph reads them at fixed addresses.
         self._decode_execution_slots: torch.Tensor | None = None
@@ -321,6 +329,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # The recurrent state dtype every layer shares (validate_cache_pool).
         self._retained_state_dtype: torch.dtype | None = None
         self._retained_histories: dict[tuple[int, int], KdaRetainedHistory] = {}
+        self._qkv_rings: dict[tuple[int, int], KdaQkvRing] = {}
         self._replay_descriptors: torch.Tensor | None = None
         self._replay_group_indices: torch.Tensor | None = None
         self._descriptor_row_by_layer: dict[int, int] = {}
@@ -422,6 +431,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def _reset_graph_state(self) -> None:
         super()._reset_graph_state()
         self._retained_histories: dict[tuple[int, int], KdaRetainedHistory] = {}
+        self._qkv_rings: dict[tuple[int, int], KdaQkvRing] = {}
 
     def _history_for_rows(self, layer_id, live_indices, record_slots):
         row = self._descriptor_row_by_layer[layer_id]
@@ -447,6 +457,22 @@ class KdaAttnBackend(CapacityPrefillBackend):
             self._retained_histories[key] = history
         return history
 
+    def _layer_qkv_ring(self, layer_id: int) -> torch.Tensor:
+        """The layer's [record slots, window + 3, channels] pre-convolution ring rows."""
+        return self._qkv_ring[:, self._descriptor_row_by_layer[layer_id]]
+
+    def _qkv_ring_rows(self, layer_id: int, batch_size: int) -> KdaQkvRing:
+        """The layer's pre-convolution ring with the first batch_size rows' heads."""
+        key = (layer_id, batch_size)
+        ring = self._qkv_rings.get(key)
+        if ring is None:
+            ring = KdaQkvRing(
+                self._layer_qkv_ring(layer_id),
+                self._prepared_round_state[:batch_size, 1],
+            )
+            self._qkv_rings[key] = ring
+        return ring
+
     @override
     def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
         if (
@@ -463,11 +489,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def reset_execution_workspace(
         self, execution_slots: torch.Tensor, *, stream: torch.Stream
     ) -> None:
-        """Zero accepted counts for fresh execution slots so prior records are unread."""
+        """Zero accepted counts and ring states for fresh execution slots."""
         super().reset_execution_workspace(execution_slots, stream=stream)
-        if self._replay_length is not None:
+        if self._retained_slot_state is not None:
             with stream_scope(stream):
-                self._replay_length.index_fill_(0, execution_slots, 0)
+                self._retained_slot_state.index_fill_(0, execution_slots, 0)
 
     @override
     def deferred_decode_state_groups(self) -> frozenset[str]:
@@ -485,12 +511,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
-        """Fold each victim's accepted records into its State block in one launch.
-
-        Each group in ``state_folds`` maps to an ``(n, 2)`` int32 CPU tensor of
-        ``(page_id, execution_slot)``. Clears the listed execution slots' shared
-        counts once after the cross-layer fold completes.
-        """
+        """Fold listed victim slots' records and seeded ring taps into live pages, then reset replay state."""
         if self._retained_records is None or not state_folds:
             return
         group_starts = [0]
@@ -529,7 +550,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 max_group_rows=max_group_rows,
             )
             kda_reset_retained_length(
-                self._replay_length,
+                self._retained_slot_state,
                 write_indices=pages,
                 record_slots=slots,
                 page_count=self._state_page_count(),
@@ -546,6 +567,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         """Launch the cross-layer fold over CSR-grouped ``(page, slot)`` rows."""
         correction, key, decay = self._retained_records.unbind(2)
         _, _, heads, capacity, dim = correction.shape
+        conv, _ = self._state_components(self._state_layer_ids()[0])
         self._batched_materialize_kernel(
             descriptors=self._replay_descriptors,
             group_indices=self._replay_group_indices,
@@ -557,10 +579,12 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
-            replay_length=self._replay_length,
+            retained_slot_state=self._retained_slot_state,
             history_capacity=capacity,
+            draft_token_num=self.speculative_num_draft_tokens,
             num_heads=heads,
             head_dim=dim,
+            conv_state_dtype=conv.dtype,
             recurrent_state_dtype=self._retained_state_dtype,
         )
 
@@ -586,20 +610,29 @@ class KdaAttnBackend(CapacityPrefillBackend):
             # Extend rows lead the forward; padding rows read the padding slot.
             slots = self._execution_slots[: live_indices.numel()]
             history = self._history_for_rows(layer_id, live_indices, slots)
+            # A continued request's slot may hold accepted records and, in a
+            # seeded ring, the convolution inputs its page lacks: the records
+            # go into the gathered state and the ring's last three inputs
+            # over the taps the gather copied into the live page, before the
+            # prefill convolution reads them.
             kda_materialize_retained_state(
                 recurrent,
                 history=history,
                 source_indices=source_indices,
                 recurrent_layout=self.kda_recurrent_layout,
+                conv_pool=conv_states,
+                qkv_ring=self._layer_qkv_ring(layer_id),
+                retained_slot_state=self._retained_slot_state,
             )
             # The scan starts from the gathered logical state and stores a
             # dense one into the live page, so these rows' execution slots
-            # hold no accepted records any more. Every layer's gather reads
-            # the count they share, so it clears once, after the last layer's
-            # gather, in a launch ordered behind it.
+            # hold no accepted records any more, and their rings no rows the
+            # page's convolution state lacks. Every layer's gather reads the
+            # count and ring state they share, so they clear once, after the
+            # last layer's gather, in a launch ordered behind it.
             if layer_id == self._state_layer_ids()[-1]:
                 kda_reset_retained_length(
-                    self._replay_length,
+                    self._retained_slot_state,
                     write_indices=live_indices,
                     record_slots=slots,
                     page_count=recurrent_states.shape[0],
@@ -611,13 +644,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return self._state_components(self._state_layer_ids()[0])[1].shape[0]
 
     def _allocate_replay_workspace(self) -> None:
-        """Allocate max_bs * T original QKV rows before eager or graph execution.
-
-        Batch refreshes reuse these buffers; binding a pool resets them.
-        """
+        """Allocate per-slot retained records, pre-convolution rings, replay state, and commit descriptors."""
         if self._replay_workspace_ready:
             return
-        rows = self.max_bs * self.speculative_num_draft_tokens
         layer_ids = tuple(self._state_layer_ids())
         self._descriptor_row_by_layer = {
             layer_id: row for row, layer_id in enumerate(layer_ids)
@@ -657,8 +686,12 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 dtype=torch.float32,
                 device=self.device,
             )
-            self._replay_length = torch.zeros(
-                (self._record_slot_count, 1), dtype=torch.int32, device=self.device
+            self._retained_slot_state = torch.zeros(
+                (self._record_slot_count, 2), dtype=torch.int32, device=self.device
+            )
+            self._replay_length = self._retained_slot_state[:, :1]
+            self._prepared_round_state = torch.zeros(
+                (self.max_bs, 2), dtype=torch.int32, device=self.device
             )
             self._decode_execution_slots = torch.zeros(
                 self.max_bs, dtype=torch.int64, device=self.device
@@ -671,27 +704,35 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     layer_id: StreamFork(self._verify_producer_stream)
                     for layer_id in layer_ids
                 }
-            payload_shape = (len(layer_ids), rows)
-            self._retained_qkv = torch.empty(
-                (*payload_shape, first_conv.shape[1]),
-                dtype=self.dtype,
+            # The convolution's 3 past inputs and one window per execution slot
+            # and layer, in the convolution state's dtype: verify reads the
+            # same values the page holds.
+            self._qkv_ring = torch.zeros(
+                (
+                    self._record_slot_count,
+                    len(layer_ids),
+                    self.speculative_num_draft_tokens + 3,
+                    first_conv.shape[1],
+                ),
+                dtype=first_conv.dtype,
                 device=self.device,
             )
             descriptors = []
             for row, layer in enumerate(layer_ids):
                 conv, recurrent = self._state_components(layer)
-                qkv = self._retained_qkv[row]
+                ring = self._qkv_ring[:, row]
                 descriptors.append(
                     [
-                        qkv.data_ptr(),
+                        ring.data_ptr(),
                         conv.data_ptr(),
                         conv.shape[0],
-                        qkv.stride(0),
+                        ring.stride(1),
                         conv.stride(0),
                         conv.stride(1),
                         conv.stride(2),
                         recurrent.data_ptr(),
                         *recurrent.stride(),
+                        ring.stride(0),
                     ]
                 )
             addresses.copy_(
@@ -731,7 +772,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     max_group_rows=1,
                 )
                 kda_reset_retained_length(
-                    self._replay_length,
+                    self._retained_slot_state,
                     write_indices=pad_page,
                     record_slots=pad_slot,
                     page_count=self._state_page_count(),
@@ -809,6 +850,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         """Launch the batched prepare over [groups, rows] source and live pages."""
         correction, key, decay = self._retained_records.unbind(2)
         _, _, heads, capacity, dim = correction.shape
+        conv, _ = self._state_components(self._state_layer_ids()[0])
         self._batched_prepare_kernel(
             descriptors=self._replay_descriptors,
             group_indices=self._replay_group_indices,
@@ -820,11 +862,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
-            replay_length=self._replay_length,
+            retained_slot_state=self._retained_slot_state,
+            prepared_round_state=self._prepared_round_state[: record_slots.numel()],
             history_capacity=capacity,
             draft_token_num=self.speculative_num_draft_tokens,
             num_heads=heads,
             head_dim=dim,
+            conv_state_dtype=conv.dtype,
             recurrent_state_dtype=self._retained_state_dtype,
         )
 
@@ -836,9 +880,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         self._ensure_verify_scratch(max_bs, draft_token_num)
         payload_bytes = (
-            self._retained_qkv.nbytes
+            self._qkv_ring.nbytes
             + self._retained_records.nbytes
-            + self._replay_length.nbytes
+            + self._retained_slot_state.nbytes
         )
         metadata_bytes = sum(
             tensor.nbytes
@@ -846,6 +890,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 self._replay_descriptors,
                 self._replay_group_indices,
                 self._decode_execution_slots,
+                self._prepared_round_state,
             )
             if tensor is not None
         )
@@ -905,15 +950,15 @@ class KdaAttnBackend(CapacityPrefillBackend):
         lower_bound: float | None,
         output_norm: KdaOutputNorm | None,
     ) -> torch.Tensor:
-        """Write private candidates; acceptance publishes the selected prefix."""
-        qkv = self._retained_qkv[self._descriptor_row_by_layer[layer_id]]
+        """Run retained verify (fused or split producers) reading/writing the slot's pre-convolution ring."""
+        qkv_ring = self._qkv_ring_rows(layer_id, batch_size)
         rows = batch_size * draft_token_num
         heads = value_dim // attn_tp_size // head_v_dim
         # Preserve main's small-batch fused producers within the retained path.
         split = self._verify_split_producers and not (
             g_raw is None
             and bias is None
-            and kda_fused_paged_verify_fuses_producers(
+            and self._verify_fused_producers(
                 self.dtype,
                 recurrent_layout=self.kda_recurrent_layout,
                 num_heads=heads,
@@ -922,59 +967,72 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 batch_size=batch_size,
             )
         )
+        live_indices = self.forward_metadata.state_out_blocks_by_group[
+            self._state_group_for(layer_id)
+        ]
+        history = self._retained_history(layer_id, live_indices)
+        query_start_loc = self.forward_metadata.query_start_loc[: batch_size + 1]
+        read_indices = state_in_blocks[:batch_size]
         split_producers = {}
         if split:
+            verify_rows = mixed_qkv[:rows]
+            if live_indices.shape[0] == batch_size:
+                # The history's own vectors are these rows already: its
+                # record slots are self._decode_execution_slots[:batch_size].
+                live_rows, slot_rows = live_indices, history.record_slots
+            else:
+                live_rows = live_indices[:batch_size]
+                slot_rows = self._decode_execution_slots[:batch_size]
             fork = self._verify_producer_forks[layer_id]
             with fork.scope(enable=True) as producer_fork:
                 with producer_fork.branch():
                     g_raw = self._kda_gate(g_raw, f_a_out, f_b_weight)[:rows]
                 conv_qkv = kda_verify_conv_update(
-                    mixed_qkv[:rows],
+                    verify_rows,
                     conv_weights,
-                    conv_comp,
-                    state_in_blocks[:batch_size],
+                    read_indices,
+                    live_indices=live_rows,
+                    qkv_ring=qkv_ring,
+                    record_slots=slot_rows,
+                    page_count=ssm_comp.shape[0],
                     num_heads=heads,
                     head_dim=head_v_dim,
                     draft_token_num=draft_token_num,
                     recurrent_layout=self.kda_recurrent_layout,
                     bias=bias,
-                    original_qkv=qkv[:rows, : mixed_qkv.shape[-1]],
-                    query_start_loc=self.forward_metadata.query_start_loc[
-                        : batch_size + 1
-                    ],
+                    query_start_loc=query_start_loc,
                 )
             # Eager allocations on the producer stream stay live through
             # the consumer's verify. Graph capture owns its allocations.
             if not torch.cuda.is_current_stream_capturing():
                 consumer_stream = torch.cuda.current_stream()
                 g_raw.record_stream(consumer_stream)
-            split_producers = {"g_raw": g_raw, "conv_qkv": conv_qkv}
+            split_producers = {
+                "g_raw": g_raw,
+                "conv_qkv": conv_qkv,
+            }
         else:
             if bias is not None:
                 raise ValueError("fused KDA convolution does not support a bias")
             # The registered kernel owns an absent gate's projection.
             split_producers = {"g_raw": None if g_raw is None else g_raw[:rows]}
-        # FP32 records belong to execution slots.
-        live_indices = self.forward_metadata.state_out_blocks_by_group[
-            self._state_group_for(layer_id)
-        ]
         retained_records = KdaRetainedRecords(
-            history=self._retained_history(layer_id, live_indices),
-            original_qkv=None if split else qkv[:rows, : mixed_qkv.shape[-1]],
-            query_start_loc=self.forward_metadata.query_start_loc[: batch_size + 1],
+            history=history,
+            # The split convolution producer already read and wrote the ring.
+            qkv_ring=None if split else qkv_ring,
+            query_start_loc=query_start_loc,
         )
         num_value_heads = value_dim // attn_tp_size // head_v_dim
         fused_out = kda_fused_paged_verify(
             mixed_qkv,
             conv_weights,
-            conv_comp,
             f_a_out,
             f_b_weight,
             beta_raw,
             A_log,
             dt_bias,
             state_pool=ssm_comp,
-            read_indices=state_in_blocks[:batch_size],
+            read_indices=read_indices,
             num_heads=num_value_heads,
             head_dim=head_v_dim,
             draft_token_num=draft_token_num,
@@ -1016,8 +1074,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 "(bind_request_stop_flags)"
             )
         correction, key, decay = self._retained_records.unbind(2)
-        # Reuse the refreshed [groups, padded_bs] page bank; launch 1 updates
-        # conv (and folds stopped requests), launch 2 publishes shared counts.
+        # Reuse the refreshed [groups, padded_bs] page bank; one launch
+        # publishes each continuing request's accepted count and next ring
+        # head without writing a block, and materializes both states for
+        # requests that ended in this forward.
         self._batched_replay_kernel(
             descriptors=self._replay_descriptors,
             group_indices=self._replay_group_indices,
@@ -1030,7 +1090,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_correction=correction,
             retained_key=key,
             retained_decay=decay,
-            replay_length=self._replay_length,
+            retained_slot_state=self._retained_slot_state,
+            prepared_round_state=self._prepared_round_state[:bs],
             request_slots=self._decode_request_slots[:bs],
             request_stopped=self._request_stopped,
             draft_token_num=draft_token_num,
@@ -1038,7 +1099,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             num_heads=state.shape[1],
             head_dim=state.shape[2],
             conv_width=conv.shape[-1] + 1,
-            activation_dtype=self.dtype,
             conv_state_dtype=conv.dtype,
             recurrent_state_dtype=state.dtype,
         )

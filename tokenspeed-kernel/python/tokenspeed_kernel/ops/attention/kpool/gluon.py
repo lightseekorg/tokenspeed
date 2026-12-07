@@ -127,34 +127,42 @@ def _gather_gluon_topk_kernel(
     payloads,
     selected_values,
     selected_payloads,
-    values_stride: tl.constexpr,
-    selected_stride: tl.constexpr,
-    payloads_stride: tl.constexpr,
-    output_stride: tl.constexpr,
-    payload_offset: tl.constexpr,
+    values_stride,
+    selected_stride,
+    payloads_stride,
+    output_stride,
+    payload_offset,
     HAS_PAYLOADS: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    # Window widths and offsets follow the batch's longest prefix, so strides
+    # and payload_offset stay runtime values. Rows follow the token count;
+    # advance each row base in int64.
+    row = tl.program_id(0).to(tl.int64)
+    values += row * values_stride
+    selected_positions += row * selected_stride
+    payloads += row * payloads_stride
+    selected_values += row * output_stride
+    selected_payloads += row * output_stride
     ranks = tl.arange(0, BLOCK)
     selected_len = tl.load(selected_lens + row).to(tl.int32)
     rank_valid = ranks < selected_len
     positions = tl.load(
-        selected_positions + row * selected_stride + ranks,
+        selected_positions + ranks,
         mask=rank_valid & (ranks < TOPK),
         other=0,
     ).to(tl.int32)
     position_valid = rank_valid & (ranks < TOPK) & (positions >= 0)
     selected = tl.load(
-        values + row * values_stride + positions,
+        values + positions,
         mask=position_valid,
         other=-float("inf"),
     ).to(tl.float32)
     valid = position_valid
     if HAS_PAYLOADS:
         payload = tl.load(
-            payloads + row * payloads_stride + positions,
+            payloads + positions,
             mask=valid,
             other=-1,
         ).to(tl.int32)
@@ -162,12 +170,12 @@ def _gather_gluon_topk_kernel(
         payload = positions + payload_offset
     valid &= payload >= 0
     tl.store(
-        selected_values + row * output_stride + ranks,
+        selected_values + ranks,
         tl.where(valid, selected, -float("inf")),
         mask=ranks < TOPK,
     )
     tl.store(
-        selected_payloads + row * output_stride + ranks,
+        selected_payloads + ranks,
         tl.where(valid, payload, -1),
         mask=ranks < TOPK,
     )

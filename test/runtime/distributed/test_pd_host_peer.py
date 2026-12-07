@@ -51,6 +51,10 @@ from test.runtime.cache_pd_test_utils import segment as make_segment  # noqa: E4
 
 from tokenspeed_engine import BootstrapServer  # noqa: E402
 
+from tokenspeed.runtime.execution.device import (  # noqa: E402
+    DecodeTransferPeer,
+    TransferPeer,
+)
 from tokenspeed.runtime.pd.cache_protocol import (  # noqa: E402
     build_cache_fields_by_producer_step,
 )
@@ -305,9 +309,8 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
         _prefill_settings(_server_args(8998), kv_args, _topology(0), "127.0.0.1"),
     )
     assert prefill.mode == "prefill"
-    # The device fence passed: the host reads the stream off the plan it
-    # staged.
-    prefill.execute(object(), landing_fences=())
+    assert isinstance(prefill, TransferPeer)
+    assert not isinstance(prefill, DecodeTransferPeer)
     prefill.release_cache_registration()
     prefill.restore_cache_registration()
     decode = HostDecodePeer(
@@ -325,9 +328,9 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
         ),
     )
     assert decode.mode == "decode"
+    assert isinstance(decode, DecodeTransferPeer)
     decode.execute(object(), landing_fences=())
     assert outbox.calls == [
-        ("remote_stream_ready", []),
         "release_registration",
         "restore_registration",
         ("remote_stream_ready", []),

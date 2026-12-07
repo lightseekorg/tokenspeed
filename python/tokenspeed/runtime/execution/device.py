@@ -532,9 +532,11 @@ class DeviceHandle:
         self._l2 = host_cache_executor
         self._replay_retirements: deque[tuple[Any, int, torch.Tensor | None]] = deque()
         self._completed_replay_retirement = 0
-        # The PD transfer peer's execution face: its transfers move KV-pool
-        # device memory over RDMA, so they need the same ordering against
-        # forwards and page zeroing as everything else behind this handle.
+        # The PD transfer peer held by this handle: on Decode, its receives
+        # write KV-pool device memory over RDMA and order behind forwards and
+        # page zeroing here; on Prefill, completed remote decodes publish on
+        # the control thread and this handle uses the peer for sleep/wake
+        # cache registration lifecycle.
         self._kv_transfer = kv_transfer
         self._role = _resolve_role(kv_transfer)
         # With peer prefix sharing, where the host learns that a plan's
@@ -624,12 +626,12 @@ class DeviceHandle:
         Device-bound copies (``LoadBackOp`` and ``RestoreOp``, ordered behind
         the zeroing and the forwards in flight, which may still write a
         block freed by an abort and granted here; both overwrite their
-        destinations whole), the transfer peer's remote streams (a
-        D-node remote prefill only prepares its slots here), the
-        ``ForwardBatch``, and last the D-node remote prefill's pull, whose
+        destinations whole), a D-node ``remote_prefill``'s slot preparation,
+        the ``ForwardBatch``, and last the D-node remote prefill's pull, whose
         wait on the zeroing fence would otherwise hold the forward's launch
-        until the step in flight ends. The loop hands the round over and
-        does not branch on it.
+        until the step in flight ends. (P-node ``remote_decode`` transfers
+        publish on the control thread off the forward queue.) The loop hands
+        the round over and does not branch on it.
 
         A store's ``request_pool_index`` names the victim's slot, which the
         scheduler frees in the same plan build: the slot's next owner first
@@ -699,7 +701,6 @@ class DeviceHandle:
         }
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
-        remote_decode = execution_plan.remote_decode
         remote_prefill = execution_plan.remote_prefill
         if (
             cache_ops
@@ -708,9 +709,7 @@ class DeviceHandle:
             or folds
             or fence is not None
             or retirement_slots
-            or remote_decode is not None
             or remote_prefill is not None
-            or (planned is not None and self._role is DeviceRole.PD_PREFILL)
         ):
             # The round's tasks besides its forward run behind a pending
             # draft round.
@@ -789,17 +788,7 @@ class DeviceHandle:
                 fence.record(stream)
                 landing_fences.append(fence)
 
-        # The transfer peer's streams: prefills or decodes the peer NODE runs,
-        # handed over asynchronously exactly like the model's ForwardBatch,
-        # completion via the transfer events. They are the plan's own work,
-        # so they go out even on a DP-idle round that runs no batch.
-        if remote_decode is not None:
-            # P role: the prompt's decode happens on the peer, so its KV goes
-            # out, behind the drafter's pending round (settled above), whose
-            # KV goes too. The scheduler emits this only after the final
-            # chunk's result landed, so the forwards that wrote the KV were
-            # launched before it.
-            peer.execute(remote_decode, landing_fences=())
+        # A peer prefill needs destination slots even on a DP-idle round.
         if remote_prefill is not None:
             # D role: the prompt prefills on the peer; pull its KV into the
             # pages this plan admitted (and may be zeroing). The slots are
@@ -2807,9 +2796,12 @@ def build_device_side(
 class TransferPeer(Protocol):
     """Protocol for a PD transfer peer driven by ``DeviceHandle``.
 
-    ``execute`` hands off the plan's remote stream either after device
-    prerequisites finish or together with deferred ``landing_fences``
-    synchronized before CPU-issued RDMA work.
+    ``mode`` is the peer's role, a ``DeviceRole`` value (``"prefill"`` or
+    ``"decode"``). Decode peers additionally implement
+    :class:`DecodeTransferPeer` so ``DeviceHandle`` can hand over
+    ``plan.remote_prefill`` (with deferred ``landing_fences`` synchronized
+    before CPU-issued RDMA work); Prefill peers publish ``plan.remote_decode``
+    directly from the control thread off the forward queue.
 
     Attributes:
         mode: Peer role, a ``DeviceRole`` value (``"prefill"`` or
@@ -2818,6 +2810,11 @@ class TransferPeer(Protocol):
 
     mode: str
 
+
+@runtime_checkable
+class DecodeTransferPeer(TransferPeer, Protocol):
+    """A Decode rank's transfer peer: hands over ``plan.remote_prefill``."""
+
     def execute(
         self,
         op: Any,
@@ -2825,7 +2822,7 @@ class TransferPeer(Protocol):
         landing_fences: Sequence[Any],
         fence_device: tuple[str, int] | None = None,
     ) -> None:
-        """Hand off a plan's remote stream to the transfer peer.
+        """Hand off a plan's remote prefill stream to the transfer peer.
 
         When ``landing_fences`` is empty, device prerequisites are already met
         and the peer may send immediately. Otherwise the call may precede fence
@@ -2833,7 +2830,7 @@ class TransferPeer(Protocol):
         CPU-side transfer work.
 
         Args:
-            op: Remote stream op from the current plan.
+            op: Remote prefill op from the current plan.
             landing_fences: Device events that must complete before transfer
                 writes touch the admitted pages; empty when prerequisites are
                 already satisfied.
@@ -2948,6 +2945,8 @@ def _resolve_role(kv_transfer) -> DeviceRole:
     role = DeviceRole(kv_transfer.mode)
     if role is DeviceRole.PLAIN:
         raise TypeError("kv_transfer must be a prefill or decode transfer peer")
+    if role is DeviceRole.PD_DECODE and not isinstance(kv_transfer, DecodeTransferPeer):
+        raise TypeError("decode kv_transfer must implement execute()")
     return role
 
 

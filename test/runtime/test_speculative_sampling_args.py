@@ -64,11 +64,10 @@ def test_chain_drafters_with_a_draft_prob_verifier_resolve(algorithm, backend):
     assert args.spec_reject_draft_prob_threshold == 1.5
 
 
-def test_decode_role_accepts_the_flag_and_the_prefill_role_refuses_it():
-    args = _args(disaggregation_mode="decode")
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_pd_roles_accept_the_speculative_sampling_flag(role):
+    args = _args(disaggregation_mode=role)
     assert args.enable_speculative_sampling
-    with pytest.raises(ValueError, match="prefill role"):
-        _args(disaggregation_mode="prefill")
 
 
 def test_rl_bitwise_accepts_the_flag_with_a_flashinfer_verifier():
@@ -176,7 +175,7 @@ def test_triton_refuses_synthetic_rules_over_sampled_drafts():
         {"sampling_backend": "flashinfer_full"},
         {"sampling_backend": "triton_full"},
         {"sampling_backend": "greedy"},
-        {"disaggregation_mode": "decode"},
+        {"world_size": 2, "pipeline_parallel_size": 2},
     ],
 )
 def test_block_verification_refuses_unvalidated_execution_modes(changes):
@@ -202,6 +201,84 @@ def test_synthetic_rejection_over_sampled_drafts(algorithm):
         synthetic_acceptance_length=3.36,
     )
     assert explicit.speculative_rejection_sample_method == "synthetic"
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("method", ["block", "synthetic"])
+@pytest.mark.parametrize(
+    "topology",
+    [
+        {},
+        {"world_size": 4, "data_parallel_size": 4, "ep_size": 4},
+        {"world_size": 2, "dp_sampling": True},
+    ],
+)
+def test_sampled_verification_supports_dp_and_pd_roles(role, method, topology):
+    args = _args(
+        speculative_algorithm="DSPARK",
+        speculative_rejection_sample_method=method,
+        synthetic_acceptance_length=3.363 if method == "synthetic" else None,
+        disaggregation_mode=role,
+        **topology,
+    )
+    assert args.enable_speculative_sampling
+    assert args.speculative_rejection_sample_method == method
+    assert args.disaggregation_mode == role
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+def test_prefill_disables_unused_verification_state(tmp_path, role):
+    import torch
+    from transformers import LlamaConfig
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+
+    hf_config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        architectures=["LlamaForCausalLM"],
+    )
+    hf_config.save_pretrained(tmp_path)
+    args = _args(
+        model=str(tmp_path),
+        device="cpu",
+        disaggregation_mode=role,
+        synthetic_acceptance_length=2.6,
+    )
+    args.mapping.rank = 0
+    model_config = ModelConfig(
+        str(tmp_path), model_override_args="{}", server_args=args
+    )
+    executor_config = ModelExecutorConfig.from_server_args(
+        args,
+        model_config,
+        torch.nn.Module(),
+        max_req_pool_size=4,
+        gpu_id=0,
+        global_rank=0,
+        prefix_granularity=1,
+    )
+    sampling_config = SamplingBackendConfig.from_server_args(
+        args,
+        hf_config=hf_config,
+        max_bs=4,
+        max_draft_tokens_per_req=4,
+        device="cpu",
+    )
+    assert args.enable_speculative_sampling
+    assert args.synthetic_acceptance_length == 2.6
+    assert executor_config.enable_speculative_sampling == (role != "prefill")
+    assert sampling_config.enable_speculative_sampling == (role != "prefill")
+    assert sampling_config.synthetic_acceptance_length == (
+        None if role == "prefill" else 2.6
+    )
 
 
 def test_synthetic_rejection_needs_a_length_and_excludes_block():

@@ -175,7 +175,7 @@ def _capture_without_a_gpu(monkeypatch, drafter, capture, observer):
     monkeypatch.setattr(
         Eagle,
         "_run_first_step_eager",
-        lambda self, bs, stream: events.append(("eager step 0", bs)),
+        lambda self, bs, capture: events.append(("eager step 0", bs)),
     )
     drafter.capture_extend_graphs(capture, observer=observer)
     return events

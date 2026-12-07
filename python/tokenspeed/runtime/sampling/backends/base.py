@@ -171,8 +171,11 @@ class SamplingBackendConfig:
         if not isinstance(npu_sampling_top_p_top_k_cap, bool):
             raise ValueError("HF config npu_sampling_top_p_top_k_cap must be a boolean")
 
+        prefill_only = server_args.disaggregation_mode == "prefill"
         return cls(
-            synthetic_acceptance_length=server_args.synthetic_acceptance_length,
+            synthetic_acceptance_length=(
+                None if prefill_only else server_args.synthetic_acceptance_length
+            ),
             sampling_stream=server_args.sampling_stream,
             logprob_order=server_args.logprob_order,
             npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
@@ -183,10 +186,12 @@ class SamplingBackendConfig:
             enable_speculative_sampling=(
                 server_args.enable_speculative_sampling
                 and not server_args.speculative_draft_tree
+                and not prefill_only
             ),
             sampled_draft_trees=(
                 server_args.enable_speculative_sampling
                 and server_args.speculative_draft_tree
+                and not prefill_only
             ),
             spec_reject_draft_prob_threshold=(
                 server_args.spec_reject_draft_prob_threshold

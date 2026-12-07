@@ -35,7 +35,7 @@ import torch
 
 from tokenspeed.runtime.utils import torch_memory_saver_adapter as adapter
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class CpuMemorySaver:
@@ -699,7 +699,7 @@ def _check_v41_prefill_graph_inputs_on_cuda():
                 backend, tables, [rows], [prefix], [0], [rows + prefix]
             )
         ctx = _ctx(backend, rows, ForwardMode.EXTEND)
-        capture = BreakableCapture()
+        capture = BreakableCapture(memory_saver_adapter=saver)
         with active_forward(ctx), capture:
             backend.prepare_prefill_stage(ctx, rows, decoder=True)
             current = backend.prefill_stage.swa_current
@@ -736,7 +736,7 @@ def _check_v41_prefill_graph_inputs_on_cuda():
     with saver.named_region("attention_state"):
         cache._extend(backend, tables, [4], [0], [0], [4])
     ctx = _ctx(backend, 4, ForwardMode.EXTEND)
-    smaller = BreakableCapture(pool=capture.pool)
+    smaller = BreakableCapture(pool=capture.pool, memory_saver_adapter=saver)
     with active_forward(ctx):
         with smaller:
             backend.prepare_prefill_stage(ctx, 4, decoder=True)
@@ -2516,22 +2516,26 @@ def _build_dspark_adaptive_budget_drafter(saver):
 
 
 def _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots):
-    """Pause/resume weights and assert zero (0, 0) bytes and data."""
+    """Release graph scratch and weights, then verify the persistent tensors."""
     import gc
 
     torch.cuda.synchronize()
+    saver.pause(tag="cuda_graph")
     saver.pause(tag="weights")
-    torch.cuda.synchronize()
-    gc.collect()
-    torch.cuda.empty_cache()
-    ordinary_bytes = sum(
-        segment["total_size"]
-        for segment in torch.cuda.memory_snapshot()
-        if segment["device"] == torch.cuda.current_device()
-        and tuple(segment["segment_pool_id"]) == (0, 0)
-    )
-    assert ordinary_bytes == 0, ordinary_bytes
-    saver.resume(tag="weights")
+    try:
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        ordinary_bytes = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary_bytes == 0, ordinary_bytes
+    finally:
+        saver.resume(tag="weights")
+        saver.resume(tag="cuda_graph")
     for tensor, pointer, reference in snapshots:
         assert tensor.data_ptr() == pointer
         torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)

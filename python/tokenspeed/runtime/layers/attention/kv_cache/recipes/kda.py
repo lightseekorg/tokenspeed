@@ -58,21 +58,7 @@ def kda_state_fields(
     recurrent_shape: tuple[int, int, int],
     recurrent_state_dtype: torch.dtype,
 ) -> tuple[CacheFieldSpec, ...]:
-    """Declare a layer's convolution state and dense recurrent checkpoint.
-
-    Args:
-        layer_id: Model layer owning every field.
-        plane_id: Arena plane that packs this layer's state fields.
-        conv_shape: Per-rank convolution history shape.
-        recurrent_shape: Per-rank (heads, value dimension, key dimension).
-        recurrent_state_dtype: Dense-state storage dtype (FP32 or BF16).
-            History and logical-state accumulation remain FP32.
-
-    Returns:
-        The BF16 convolution state and the dense recurrent state of one
-        scheduler-owned state block. Accepted decode records and their count
-        live in the execution-slot workspace (``kda_verify_workspace_bytes``).
-    """
+    """Return paged KDA state field specs (conv_state and recurrent_state) for the runtime layout."""
     return (
         CacheFieldSpec(
             f"layer.{layer_id}.conv_state",
@@ -159,34 +145,24 @@ def kda_execution_slot_bytes(
     *,
     draft_token_num: int,
 ) -> int:
-    """Return one execution slot's retained KDA records over every KDA layer.
-
-    A request keeps its records in its execution slot (a PD decode node's
-    decode permit, the request row on every other role) while it holds the
-    slot; a retraction folds them into its dense page before releasing it.
-    Only ``max_bs`` execution slots exist, so a decode role's extra resident
-    slots, which wait without one, hold no records.
-
-    Args:
-        config: Target attention configuration with model dimensions.
-        groups: Cache declarations containing the target's KDA state fields.
-        draft_token_num: Effective verify width per request; the history
-            capacity (``kda_history_capacity``) must be at least this.
-
-    Returns:
-        Bytes of the slot's FP32 correction, key and decay records for each
-        KDA layer, plus its INT32 accepted count, which every layer shares.
-    """
+    """Return per-execution-slot retained record, QKV ring, and retained-slot-state bytes."""
     linear = config.component(LinearAttnConfig)
     heads, value_dim, key_dim = linear.temporal_state_shape
-    return (
-        _kda_layer_count(groups)
+    layers = _kda_layer_count(groups)
+    records = (
+        layers
         * heads
         * kda_history_capacity(config, draft_token_num)
         * (value_dim + 2 * key_dim)
         * torch.float32.itemsize
-        + torch.int32.itemsize
     )
+    ring = (
+        layers
+        * (draft_token_num + 3)
+        * linear.conv_state_shape[0]
+        * torch.bfloat16.itemsize
+    )
+    return records + ring + 2 * torch.int32.itemsize
 
 
 def kda_verify_workspace_bytes(
@@ -195,36 +171,20 @@ def kda_verify_workspace_bytes(
     *,
     draft_token_num: int,
 ) -> int:
-    """Return retained KDA verify workspace bytes outside the cache arena.
-
-    Args:
-        config: Target attention configuration with model dimensions,
-            activation dtype and maximum batch size. The resident request
-            limit does not enter: records are kept per execution slot.
-        groups: Cache declarations containing the target's KDA state fields.
-        draft_token_num: Effective verify width per request. Use 1 for
-            ordinary single-token decode.
-
-    Returns:
-        Bytes for each execution slot's retained FP32 correction, key and
-        decay records and INT32 accepted count, over
-        ``RequestSlotLayout(max_bs).capacity`` rows (the null row and the
-        CUDA-graph padding row included); plus per-batch QKV, commit
-        descriptors and execution-slot routing used by verify and decode.
+    """Return retained-history workspace bytes: per-execution-slot records, QKV rings,
+    and retained slot state over all slots, plus commit descriptors and prepared round state.
     """
     from tokenspeed_kernel.ops.attention.kda import (
         KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
     )
 
-    linear = config.component(LinearAttnConfig)
     num_layers = _kda_layer_count(groups)
     num_slots = RequestSlotLayout(config.max_bs).capacity
     retained_bytes = num_slots * kda_execution_slot_bytes(
         config, groups, draft_token_num=draft_token_num
     )
-    qkv_row_bytes = linear.conv_state_shape[0] * config.dtype.itemsize
-    qkv_bytes = num_layers * config.max_bs * draft_token_num * qkv_row_bytes
     descriptor_columns = KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS
     metadata_bytes = num_layers * (descriptor_columns * 8 + 4)
     metadata_bytes += config.max_bs * 8
-    return retained_bytes + qkv_bytes + metadata_bytes
+    metadata_bytes += config.max_bs * 2 * 4
+    return retained_bytes + metadata_bytes
