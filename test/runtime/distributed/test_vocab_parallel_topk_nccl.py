@@ -47,7 +47,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=120, suite="runtime-2gpu")
+register_cuda_ci(est_time=120, suite="runtime-2gpu", exclusive_group="process-groups")
 
 VOCAB, HIDDEN, ROWS, TOP_K = 64, 16, 5, 4
 SEED = 3

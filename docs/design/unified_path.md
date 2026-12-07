@@ -417,7 +417,11 @@ from one first bound to that pool:
   memory profile cannot hold it, since a serving arena would not fit either)
   and captures a few entries of each
   ladder -- the widest three, then one a third and one two thirds of the
-  way down -- with a driver-memory delta around each capture. The widest
+  way down -- with a driver-memory delta around each capture. After a
+  ladder's first capture, each delta drops what the allocator's default pool
+  grew by: an eager warmup or attention break can leave a block live in that
+  pool, and the block pins its segment until a later capture frees it, so the
+  raw delta can include whole segments that are not graph memory. The widest
   samples form a window priced at its positive bytes, plus one granule the
   window may hide (readings move in 2 MiB, from the driver's graph memory
   and the allocator's segments alike), over every marginal; each sample

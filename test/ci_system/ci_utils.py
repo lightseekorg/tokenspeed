@@ -162,7 +162,14 @@ def _can_start(
         r.test.exclusive_gpu is not None for r in running
     ):
         return False
-    return len(running) < max_parallel_files
+    return not _waits_for_group(test, running) and len(running) < max_parallel_files
+
+
+def _waits_for_group(test: CIRegistry, running: List[_Attempt]) -> bool:
+    """Whether another file of ``test``'s exclusive group is running."""
+    return test.exclusive_group is not None and any(
+        r.test.exclusive_group == test.exclusive_group for r in running
+    )
 
 
 def run_unittest_files(
@@ -179,8 +186,8 @@ def run_unittest_files(
     ``max_parallel_files`` at once on the runner's GPUs.
 
     Files declaring ``exclusive_gpu`` run first, one at a time and alone; the
-    rest start longest first. Each file's output is printed as one block when
-    it finishes.
+    rest start longest first, at most one file of each ``exclusive_group`` at
+    a time. Each file's output is printed as one block when it finishes.
 
     Args:
         files: Registered test files to run.
@@ -323,15 +330,14 @@ def run_unittest_files(
                                 (test.filename, "retry not run after another failure")
                             )
                     pending.clear()
-            # Start the next files in order; a retry waits out its delay.
-            while pending:
-                due = [p for p in pending if p[3] <= now]
-                if not due:
-                    break
-                index, test, attempt, _ = due[0]
+            # Start due files in order; one waiting for its group lets later ones pass.
+            for entry in [p for p in pending if p[3] <= now]:
+                index, test, attempt, _ = entry
+                if _waits_for_group(test, running):
+                    continue
                 if not _can_start(test, running, max_parallel_files):
                     break
-                pending.remove(due[0])
+                pending.remove(entry)
                 running.append(start(index, test, attempt))
             time.sleep(0.5)
     finally:
