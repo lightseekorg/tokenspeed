@@ -57,7 +57,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -129,6 +130,8 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     can_acquire_all_reduce_outputs,
     reduce_scatter,
+    token_all_gather,
+    token_reduce_scatter,
 )
 from tokenspeed.runtime.distributed.mapping import DenseLayerMapping, Mapping
 from tokenspeed.runtime.distributed.pp_stage import PPStageState, pp_layer_window
@@ -138,8 +141,10 @@ from tokenspeed.runtime.execution.forward_step import (
     get_is_capture_mode,
     get_is_cuda_graph_phase,
 )
+from tokenspeed.runtime.execution.query_shard import scatter_count
 from tokenspeed.runtime.layers.activation import SituAndMul
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.peer_weights import DensePeerWeights
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.dense.w8a8_fp8 import w8a8_fp8_per_channel_mm
 from tokenspeed.runtime.layers.layernorm import (
@@ -207,6 +212,7 @@ from tokenspeed.runtime.models.kimi_k3_comm import (
     K3_SHARED_RS_MAX_TOKENS,
     K3AttnComm,
     K3MoeTailComm,
+    moe_takes_owned_rows,
     project_attention_partial,
 )
 from tokenspeed.runtime.models.kimi_k3_projection import (
@@ -297,7 +303,7 @@ class KimiLinearMLP(nn.Module):
     place because Kimi-K3 runs the AttnRes residual path outside
     ``CommManager`` (see decision D4). EP Kimi can defer the shared-expert
     reduction so one Iris launch reduces it together with the routed latent.
-    Unsharded callers use tp_size=1 and tp_group=None.
+    Unsharded callers use tp_size=1.
     """
 
     def __init__(
@@ -1041,6 +1047,16 @@ class _AttentionPremix:
 
 
 @dataclass
+class _AttentionBankPremix:
+    """A layer's AttnRes attention-input mix over its block snapshots, for the
+    previous layer's gathered MoE tail to apply. ``out`` receives the mixed
+    input if the tail did; the tail then also stored the snapshot it owes."""
+
+    mix: _AttnResMixSpec
+    out: torch.Tensor | None = None
+
+
+@dataclass
 class _GatedProjectionReduce:
     """A layer's attention reduce, ``K3AttnComm.attn_reduce``'s operands, for
     its KDA attention to run with the gated o-projection in one launch.
@@ -1086,6 +1102,8 @@ _K3_SHARDED_RESIDUAL_MIN_TOKENS = 1024
 class _ShardedResidualStream:
     """Per-forward state of a TP8 residual stream kept row-sharded across layers.
 
+    Rank ``r`` keeps rows ``[r * local_rows, ...)``, ``local_rows = ceil(rows /
+    8)``, ``owned_rows`` of them (fewer on the last ranks of an uneven split).
     A MoE tail that finishes its rank's consecutive residual rows can push the
     next layer's mixed, normalized input instead of the residual (``activation``),
     leaving ``prefix_sum`` with this rank's rows only (``sharded``), plus the
@@ -1098,17 +1116,24 @@ class _ShardedResidualStream:
     def __init__(self, group, rank: int, world_size: int, rows: int) -> None:
         self.group = group
         self.rows = rows
-        self.local_rows = rows // world_size
-        self.first_row = rank * self.local_rows
+        self.local_rows = ceil_div(rows, world_size)
+        self.first_row, self.owned_rows = self.owned_span(rows, rank, world_size)
         self.next_mix: _AttnResMixSpec | None = None
         self.activation: torch.Tensor | None = None
         self.projection: torch.Tensor | None = None
         self.sharded = False
         self.sharded_blocks: list[int] = []
 
+    @staticmethod
+    def owned_span(rows: int, rank: int, world_size: int) -> tuple[int, int]:
+        """The first row and the count of the rows ``rank`` keeps of ``rows``."""
+        local_rows = ceil_div(rows, world_size)
+        first_row = min(rank * local_rows, rows)
+        return first_row, min(local_rows, rows - first_row)
+
     def gather(self, prefix: torch.Tensor) -> torch.Tensor:
         """Return every row of a residual that holds this rank's rows."""
-        return all_gather(prefix.contiguous(), self.group, dim=0, backend=None)
+        return K3AttnComm.gather_rows(prefix, self.rows, self.group)
 
     def finish(
         self,
@@ -1134,7 +1159,7 @@ class _ShardedResidualStream:
             prefix = self.gather(prefix)
         for slot in self.sharded_blocks:
             rows = block_residual[
-                slot, self.first_row : self.first_row + self.local_rows
+                slot, self.first_row : self.first_row + self.owned_rows
             ]
             block_residual[slot].copy_(self.gather(rows))
         self.sharded_blocks.clear()
@@ -1917,6 +1942,8 @@ class KimiLinearKDA(nn.Module):
             attnres_partial_args = None
         if precomputed_projection is not None:
             output = precomputed_projection
+        elif self.qkv_parallel is not None:
+            output = self.qkvgb_proj.forward_intermediate(hidden_states, ctx=ctx)
         elif attnres_partial_args is None:
             output, _ = self.qkvgb_proj(hidden_states, ctx=ctx)
         else:
@@ -2225,12 +2252,12 @@ class KimiLinearMoEGate(nn.Module):
         )
 
 
-# Decode-shape ceiling for the split AttnRes fast paths (partial/combine and
-# the scratch that links them). Decode steps carry at most --max-num-seqs
-# tokens (1 token per sequence, no speculative decoding), so any batch above
-# this is a prefill chunk and takes the unsplit path; the scratch buffers are
-# allocated to exactly this many rows. Raise together with --max-num-seqs.
-ATTNRES_FAST_PATH_MAX_TOKENS = 32
+# Largest decode batch routed through split AttnRes. On AMD, larger batches
+# would need a separate partials launch, so they use the fused or ordinary
+# path instead. NVIDIA's split path remains beneficial through 32 rows.
+ATTNRES_SPLIT_MAX_TOKENS = 16 if current_platform().is_amd else 32
+
+
 # On AMD, the cross-stream waits cost more than the attention/AttnRes overlap
 # they buy at every decode size, so AMD never forks. Preserve NVIDIA's policy.
 ATTNRES_STREAM_FORK_THRESHOLD = float("inf") if current_platform().is_amd else 0
@@ -2249,7 +2276,7 @@ _ATTNRES_SCRATCH: list | None = None
 
 
 def _attnres_scratch(
-    like: torch.Tensor, slot: int = 0, cap: int = ATTNRES_FAST_PATH_MAX_TOKENS
+    like: torch.Tensor, slot: int = 0, cap: int = ATTNRES_SPLIT_MAX_TOKENS
 ):
     """Shared (m, s, acc) scratch for the split attn_res mixing (bs <= cap).
 
@@ -2299,12 +2326,17 @@ def prepare_k3_all_reduce_buffers(
     states: dict[tuple[int, ...], "K3IrisState"],
     pull_exchange_max_bytes: int = 0,
     word_max_rows: int = 0,
+    topk_merge_max_rows: int = 0,
+    topk_merge_rider_bytes: int = 0,
 ) -> bool:
     """Prepare and retain each node-local group's Iris buffers before capture.
 
     ``pull_exchange_max_bytes`` sizes the attention group's pull exchange for
-    the KVP decode's gathers and records exchange, and ``word_max_rows`` its
-    word MAX for the greedy argmax and DSpark walk (zero omits either)."""
+    the KVP decode's gathers and records exchange, ``word_max_rows`` its
+    word MAX for the greedy argmax and DSpark walk, and
+    ``topk_merge_max_rows`` its gather-merge of the KVP decode's owned top-k,
+    with ``topk_merge_rider_bytes`` of query riding each row (zero omits
+    any)."""
     if not current_platform().is_cdna4:
         return False
 
@@ -2339,6 +2371,8 @@ def prepare_k3_all_reduce_buffers(
         moe_tail_max_rows,
         pull_exchange_max_bytes=0,
         word_max_rows=0,
+        topk_merge_max_rows=0,
+        topk_merge_rider_bytes=0,
     ):
         if not backend.can_prepare_all_reduce_buffers(group, torch.bfloat16):
             return False
@@ -2347,39 +2381,41 @@ def prepare_k3_all_reduce_buffers(
         )
         state = states.get(group)
         if state is not None:
-            if (
+            all_reduce_too_small = (
                 state.all_reduce.staged_max_numel < staged_max_numel
                 or state.all_reduce.producer_direct_max_numel
                 < producer_direct_max_numel
-                or state.enable_lamport != enable_lamport
-                or (
-                    pull_exchange_max_bytes
-                    and (
-                        state.pull_exchange is None
-                        or state.pull_exchange.max_bytes < pull_exchange_max_bytes
-                    )
-                )
-                or (
-                    attnres_max_rows
-                    and (
-                        state.attnres is None
-                        or state.attnres.max_rows < attnres_max_rows
-                        or state.attnres.max_numel < attnres_max_numel
-                    )
-                )
-                or (
-                    moe_tail_max_rows
-                    and (
-                        state.sharded is None
-                        or state.sharded.output.shape[0] < moe_tail_max_rows
-                    )
-                )
-                or (
-                    word_max_rows
-                    and (
-                        state.word_max is None
-                        or state.word_max.max_rows < word_max_rows
-                    )
+            )
+            pull_exchange_too_small = pull_exchange_max_bytes > 0 and (
+                state.pull_exchange is None
+                or state.pull_exchange.max_bytes < pull_exchange_max_bytes
+            )
+            attnres_too_small = attnres_max_rows > 0 and (
+                state.attnres is None
+                or state.attnres.max_rows < attnres_max_rows
+                or state.attnres.max_numel < attnres_max_numel
+            )
+            moe_tail_too_small = moe_tail_max_rows > 0 and (
+                state.sharded is None
+                or state.sharded.output.shape[0] < moe_tail_max_rows
+            )
+            word_max_too_small = word_max_rows > 0 and (
+                state.word_max is None or state.word_max.max_rows < word_max_rows
+            )
+            topk_merge_too_small = topk_merge_max_rows > 0 and (
+                state.topk_merge is None
+                or state.topk_merge.max_rows < topk_merge_max_rows
+                or state.topk_merge.rider_bytes < topk_merge_rider_bytes
+            )
+            if any(
+                (
+                    all_reduce_too_small,
+                    state.enable_lamport != enable_lamport,
+                    pull_exchange_too_small,
+                    attnres_too_small,
+                    moe_tail_too_small,
+                    word_max_too_small,
+                    topk_merge_too_small,
                 )
             ):
                 raise RuntimeError("Cannot grow a prepared K3 Iris state")
@@ -2398,12 +2434,16 @@ def prepare_k3_all_reduce_buffers(
             all_reduce=backend.iris.state(group, torch.bfloat16),
             pull_exchange_max_bytes=pull_exchange_max_bytes,
             word_max_rows=word_max_rows,
+            topk_merge_max_rows=topk_merge_max_rows,
+            topk_merge_rider_bytes=topk_merge_rider_bytes,
         )
         backend.iris.install(group, state.all_reduce)
         if state.pull_exchange is not None:
             backend.iris.install_pull_exchange(group, state.pull_exchange)
         if state.word_max is not None:
             backend.iris.install_word_max(group, state.word_max)
+        if state.topk_merge is not None:
+            backend.iris.install_topk_merge(group, state.topk_merge)
         states[group] = state
         return True
 
@@ -2461,6 +2501,8 @@ def prepare_k3_all_reduce_buffers(
                 if iris_lamport_word_max_supported(mapping.attn.tp_size)
                 else 0
             ),
+            topk_merge_max_rows=topk_merge_max_rows,
+            topk_merge_rider_bytes=topk_merge_rider_bytes,
         )
     if mapping.moe.tp_ep_size > 1 and not groups_are_equal:
         prepared = (
@@ -2533,12 +2575,13 @@ def _check_k3_expert_placement(
         )
     if not (
         mapping.attn.dp_size > 1
+        and mapping.attn.tp_size == 1
         and mapping.moe.tp_size == 1
         and mapping.moe.ep_size > 1
     ):
         raise ValueError(
-            "Kimi-K3 expert placement requires attention DP with MoE EP only "
-            "(moe tp_size 1)"
+            "Kimi-K3 expert placement requires attention DP with attention TP 1 "
+            "and MoE EP only (moe tp_size 1)"
         )
     if peer_weights is not None:
         raise ValueError(
@@ -2559,6 +2602,21 @@ def _check_k3_expert_placement(
             "router maps ids through this rank's static replica map, not "
             f"{algorithm}"
         )
+
+
+def attn_tp_route_slices(
+    counts: Sequence[int], attn_tp_size: int, attn_dp_size: int
+) -> list[int]:
+    """Rows each expert-parallel rank routes under attention DP.
+
+    ``counts`` is per rank, DP-major and TP-minor, so a replica's ranks share
+    its count; each replica splits into ``attn_tp_size`` consecutive slices.
+    """
+    return [
+        count
+        for dp_rank in range(attn_dp_size)
+        for count in scatter_count(counts[dp_rank * attn_tp_size], attn_tp_size)
+    ]
 
 
 class KimiLinearMoE(nn.Module):
@@ -2599,9 +2657,18 @@ class KimiLinearMoE(nn.Module):
         # Decoder layers inspect this even when attention DP skips native setup.
         self.native_latent_moe: LatentMoELayer | None = None
         if mapping.attn.dp_size > 1 and mapping.moe.tp_ep_size > 1:
-            if not (mapping.attn.dp_size == mapping.moe.ep_size == mapping.world_size):
+            # Each attention-TP rank dispatches a disjoint slice of its replica's
+            # rows, so the expert group spans every attention rank exactly once.
+            if not (
+                mapping.moe.tp_size == 1 and mapping.moe.ep_size == mapping.world_size
+            ):
                 raise ValueError(
-                    "Kimi-K3 attention DP requires attention DP == MoE EP == world size."
+                    "Kimi-K3 attention DP requires MoE TP 1 and "
+                    "MoE EP == world size."
+                )
+            if mapping.attn.tp_size * mapping.attn.dp_size != mapping.world_size:
+                raise ValueError(
+                    "Kimi-K3 attention DP requires attention TP x DP == world size."
                 )
         elif mapping.attn.tp_size != mapping.moe.tp_ep_size:
             raise ValueError("Kimi-K3 attention TP must match the MoE TP x EP group.")
@@ -2645,10 +2712,11 @@ class KimiLinearMoE(nn.Module):
                 layer_index,
                 peer_weights,
             )
-        # Router (gate+topk) and shared experts run on this stream during
-        # graph capture, overlapped with the main-stream routed chain
+        # Router (gate+topk) and shared experts run on this stream,
+        # overlapped with the main-stream routed chain
         # (down_proj -> fused SiTU MoE -> up_proj). Collectives stay on the default
-        # stream (aux-stream collectives can deadlock across ranks).
+        # stream (aux-stream collectives can deadlock across ranks), except the
+        # <=32-row shared reduce-scatter, which stays in the branch.
         self.stream_fork = StreamFork(alt_stream)
         self.num_experts = config.num_experts
         # Routed-expert slots: the router emits slot ids when a placement is set.
@@ -2678,7 +2746,7 @@ class KimiLinearMoE(nn.Module):
             if not (plan.use_trtllm or plan.use_cutedsl or plan.use_cake):
                 raise RuntimeError(
                     "Kimi-K3 SiTU MoE requires the native, FlashInfer TRT-LLM, "
-                    "FlashInfer CuTe DSL (NVFP4), FlashInfer Cake (MXFP4), or "
+                    "CuTe DSL (NVFP4/MXFP4), FlashInfer Cake (MXFP4), or "
                     "Marlin (Hopper W4A16) backend; no portable SiTU Triton fallback "
                     f"exists (selected MoE backend: {moe_backend.value!r})."
                 )
@@ -2719,18 +2787,17 @@ class KimiLinearMoE(nn.Module):
             # FlashInfer TRT-LLM SiTU depends on the expert weight dtype:
             # MXFP4 cubins are w4a8 (MXFP8 activations -> "fp8"), NVFP4 SiTU
             # runs w4a4 with the kernel wrapper quantizing the bf16 input
-            # itself, which the registry models as "input". CuTe DSL NVFP4
-            # SiTU quantizes its bf16 input the same way. MegaMoE follows the
-            # same split by weight dtype.
+            # itself, which the registry models as "input". CuTe DSL SiTU
+            # uses the same activation trait for each weight dtype, as does
+            # MegaMoE.
             internal_activation_dtype_override=(
                 "input"
-                if self.execution_plan.use_native
-                or self.execution_plan.use_marlin
-                or self.execution_plan.use_cutedsl
+                if self.execution_plan.use_native or self.execution_plan.use_marlin
                 else (
                     _k3_trtllm_situ_internal_activation_dtype(quant_config, prefix)
                     if self.execution_plan.use_trtllm
                     or self.execution_plan.use_mega_moe
+                    or self.execution_plan.use_cutedsl
                     or self.execution_plan.use_cake
                     else None
                 )
@@ -2865,28 +2932,37 @@ class KimiLinearMoE(nn.Module):
         shared_parallel = shared_expert_mapping(
             mapping, envs.TOKENSPEED_KIMI_K3_SHARED_EXPERT_TP_SIZE.get()
         )
+        if shared_parallel is not None:
+            shared_tp_rank, shared_tp_size, shared_tp_group = (
+                shared_parallel.tp_rank,
+                shared_parallel.tp_size,
+                shared_parallel.tp_group,
+            )
+        elif mapping.attn.dp_size > 1:
+            # Under attention DP the shared experts shard over their replica's
+            # attention-TP group (TP1 keeps them whole).
+            shared_tp_rank, shared_tp_size, shared_tp_group = (
+                mapping.attn.tp_rank,
+                mapping.attn.tp_size,
+                mapping.attn.tp_group,
+            )
+        else:
+            shared_tp_rank, shared_tp_size, shared_tp_group = (
+                mapping.moe.tp_ep_rank,
+                mapping.moe.tp_ep_size,
+                mapping.moe.tp_ep_group,
+            )
         self.shared_experts = KimiLinearMLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size * config.num_shared_experts,
-            tp_rank=(
-                shared_parallel.tp_rank
-                if shared_parallel is not None
-                else (0 if mapping.attn.dp_size > 1 else mapping.moe.tp_ep_rank)
-            ),
-            tp_size=(
-                shared_parallel.tp_size
-                if shared_parallel is not None
-                else (1 if mapping.attn.dp_size > 1 else mapping.moe.tp_ep_size)
-            ),
-            tp_group=(
-                shared_parallel.tp_group
-                if shared_parallel is not None
-                else (None if mapping.attn.dp_size > 1 else mapping.moe.tp_ep_group)
-            ),
+            tp_rank=shared_tp_rank,
+            tp_size=shared_tp_size,
+            tp_group=shared_tp_group,
             shared_parallel=shared_parallel,
             quant_config=_dense_mlp_quant_config(quant_config),
             prefix=add_prefix("shared_experts", prefix),
-            # TP combines shared partials in the tail; DP keeps complete local outputs.
+            # The tail combines shared partials: TP in its reduction, attention
+            # DP in a reduce-scatter over the replica's attention-TP group.
             reduce_results=False,
             is_shared_expert=True,
             activation_situ_beta=situ_beta,
@@ -2992,8 +3068,12 @@ class KimiLinearMoE(nn.Module):
         same width, so one ``[experts + latent + 2 * shared, hidden]`` weight
         lets a single GEMM replace three. Each module keeps a contiguous row
         view of that tensor, so the rebinding adds no steady-state memory and
-        leaves the separate composition working unchanged.
+        leaves the separate composition working unchanged. A live weight
+        update re-runs this; the packed tensor is written in place so captured
+        CUDA graphs keep its address.
         """
+        if self.mapping.attn.dp_size > 1 and self.mapping.attn.tp_size > 1:
+            return
         modules = (
             self.gate,
             self.routed_expert_down_proj,
@@ -3003,8 +3083,9 @@ class KimiLinearMoE(nn.Module):
         # buffer, which would duplicate every projection in the state dict.
         # Any layout a packed GEMM cannot read is caught downstream by
         # ``packed_projection_weight_view``, leaving the composition in place.
-        self.packed_input_projection_weight = torch.cat(
-            [module.weight for module in modules], dim=0
+        self.packed_input_projection_weight = bind_or_copy(
+            self.packed_input_projection_weight,
+            torch.cat([module.weight for module in modules], dim=0),
         )
         offset = 0
         for module in modules:
@@ -3170,6 +3251,9 @@ class KimiLinearMoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         do_finalize: bool = True,
+        out: torch.Tensor | None = None,
+        *,
+        defer_topk_reduce: bool,
     ) -> torch.Tensor:
         """Run the selected SiTU MoE (kernel-routing or precomputed-TopK)."""
         plan = self.execution_plan
@@ -3186,15 +3270,17 @@ class KimiLinearMoE(nn.Module):
                 "FlashInfer TRT-LLM, FlashInfer CuTe DSL, FlashInfer Cake, or "
                 "Marlin SiTU MoE path."
             )
-        out = self.experts(
+        routed = self.experts(
             hidden_states=routed_in,
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=do_finalize,
+            out=out,
+            defer_topk_reduce=defer_topk_reduce,
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
-        return out
+        return routed
 
     def _routing_output_format(self, ctx: ForwardContext | None) -> TopKOutputFormat:
         """Choose between the selected kernel's two routing entry points."""
@@ -3271,7 +3357,7 @@ class KimiLinearMoE(nn.Module):
         prefix_is_sharded: bool,
         next_mix: _AttnResMixSpec | None,
         attention_gather,
-        attention_mix: _AttentionPremix | None = None,
+        attention_mix: _AttentionPremix | _AttentionBankPremix | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Run native EP, or join TP partials before norm and replicated up-projection.
 
@@ -3313,10 +3399,11 @@ class KimiLinearMoE(nn.Module):
             if lane is not None:
                 outputs = (lane[:, : self.routed_hidden], lane[:, self.routed_hidden :])
         routed_out, shared_out = outputs if outputs is not None else (None, None)
-        self.experts._situ_output_buffer = routed_out
+        experts_out = routed_out if self.experts.supports_out else None
         # The Lamport reduction sums the decode MoE's top-k slot rows itself.
-        self.experts._situ_defer_topk_reduce = (
-            lane is None
+        defer_topk_reduce = (
+            self.experts.supports_defer_topk_reduce
+            and lane is None
             and outputs is not None
             and not prefix_is_sharded
             and self.iris_state is not None
@@ -3366,6 +3453,8 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=True,
+                out=experts_out,
+                defer_topk_reduce=defer_topk_reduce,
             )
         else:
             routed, shared_partial = self._replicated_moe_experts(
@@ -3374,6 +3463,8 @@ class KimiLinearMoE(nn.Module):
                 routing_output_format,
                 num_global_tokens,
                 max_num_tokens_per_gpu,
+                experts_out,
+                defer_topk_reduce,
             )
         # Both producers have joined before the tail reads their symmetric outputs.
         # Its final gather completes before the next producer can reuse the input.
@@ -3449,7 +3540,7 @@ class KimiLinearMoE(nn.Module):
         shared_owned_columns = gather_tail
         reduced = None
         if slot_rows:
-            # The MoE left its top-k slot rows (_situ_defer_topk_reduce).
+            # The MoE left its top-k slot rows (defer_topk_reduce).
             if shared_partial.data_ptr() != shared_out.data_ptr():
                 shared_out.copy_(shared_partial)
             reduced = self.iris_state.reduce_moe(
@@ -3503,27 +3594,47 @@ class KimiLinearMoE(nn.Module):
             norm_weight = norm.weight if norm is not None else None
             eps = norm.variance_epsilon if norm is not None else None
             mix = None
-            if attention_mix is not None:
+            if isinstance(attention_mix, _AttentionBankPremix):
+                from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
+                    K3AttentionBank,
+                )
+
+                spec = attention_mix.mix
+                mix = {
+                    "attention_bank": K3AttentionBank(
+                        spec.block_residual,
+                        spec.res_weight,
+                        spec.rms_weight,
+                        spec.out_norm_weight,
+                        spec.eps,
+                        spec.out_norm_eps,
+                        spec.num_valid_blocks,
+                        spec.block_write_idx,
+                    )
+                }
+            elif attention_mix is not None:
                 from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
                     K3AttentionMix,
                 )
 
-                mix = K3AttentionMix(
-                    attention_mix.weight,
-                    attention_mix.norm_weight,
-                    attention_mix.eps,
-                    *attention_mix.scratch,
-                )
-                if not self.iris_state.can_moe_gather_tail(
-                    *tail_args, norm_weight, mix
-                ):
-                    mix = None
+                mix = {
+                    "attention_mix": K3AttentionMix(
+                        attention_mix.weight,
+                        attention_mix.norm_weight,
+                        attention_mix.eps,
+                        *attention_mix.scratch,
+                    )
+                }
+            if mix is not None and not self.iris_state.can_moe_gather_tail(
+                *tail_args, norm_weight, **mix
+            ):
+                mix = None
             if mix is None:
                 return self.iris_state.moe_gather_tail(
                     *tail_args, norm_weight=norm_weight, eps=eps
                 )
             output, attention_mix.out = self.iris_state.moe_gather_tail(
-                *tail_args, norm_weight=norm_weight, eps=eps, attention_mix=mix
+                *tail_args, norm_weight=norm_weight, eps=eps, **mix
             )
             return output
         if self.routed_expert_norm is not None:
@@ -3539,6 +3650,8 @@ class KimiLinearMoE(nn.Module):
         routing_output_format: TopKOutputFormat,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        experts_out: torch.Tensor | None,
+        defer_topk_reduce: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project, route and run the experts on rows every rank holds whole."""
         precompute_topk = routing_output_format.is_standard()
@@ -3563,6 +3676,8 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=True,
+                out=experts_out,
+                defer_topk_reduce=defer_topk_reduce,
             )
             return routed, shared_partial
         fused_inputs = self._latent_input_projections(
@@ -3655,6 +3770,8 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=True,
+                out=experts_out,
+                defer_topk_reduce=defer_topk_reduce,
             )
         return routed, shared_partial
 
@@ -3664,25 +3781,42 @@ class KimiLinearMoE(nn.Module):
         prefix_sum: torch.Tensor,
         ctx: ForwardContext,
     ) -> torch.Tensor:
-        """Keep dense work local and dispatch/combine only routed expert activations."""
+        """Keep dense work local and dispatch/combine only routed expert activations.
+
+        Each attention-TP rank routes a disjoint slice of its replica's rows
+        (the whole replica at attention TP 1). The shared experts shard over the
+        attention-TP group and read all of the replica's rows; their partial
+        sums reduce-scatter onto the slices, and the outputs gather back.
+        """
         counts = (
             ctx.collective_global_num_tokens
             if ctx.collective_global_num_tokens is not None
             else ctx.global_num_tokens
         )
-        num_tokens = hidden_states.shape[0]
+        replica_tokens = hidden_states.shape[0]
+        replica_rank_start = self.mapping.attn.dp_rank * self.mapping.attn.tp_size
         if (
             counts is None
             or len(counts) != self.mapping.world_size
-            or num_tokens != counts[self.mapping.attn.dp_rank]
+            or replica_tokens != counts[replica_rank_start]
             or prefix_sum.shape != hidden_states.shape
         ):
             raise ValueError(
                 "Kimi-K3 attention DP requires matching collective token counts."
             )
-        max_tokens = max(counts)
+        slice_counts = attn_tp_route_slices(
+            counts, self.mapping.attn.tp_size, self.mapping.attn.dp_size
+        )
+        max_tokens = max(slice_counts)
         if max_tokens == 0:
             return prefix_sum
+        replica_slices = slice_counts[
+            replica_rank_start : replica_rank_start + self.mapping.attn.tp_size
+        ]
+        num_tokens = replica_slices[self.mapping.attn.tp_rank]
+        start = sum(replica_slices[: self.mapping.attn.tp_rank])
+        local_hidden = hidden_states.narrow(0, start, num_tokens)
+        local_prefix = prefix_sum.narrow(0, start, num_tokens)
 
         quant_out = None
         routing_out = None
@@ -3704,10 +3838,12 @@ class KimiLinearMoE(nn.Module):
         # The fused front runs before the fork scope: the scope's fork event is
         # recorded at entry, so an auxiliary branch is only ordered after work
         # enqueued on main before this point, and the shared down projection on
-        # the branch below reads the front's shared_activated.
+        # the branch below reads the front's shared_activated. It projects one
+        # row set for both.
         fused_inputs = None
         if (
             num_tokens > 0
+            and self.mapping.attn.tp_size == 1
             and shared_communication is None
             and hidden_states.is_cuda
             and self.shared_experts.gate_up_proj.weight.dtype == hidden_states.dtype
@@ -3739,11 +3875,11 @@ class KimiLinearMoE(nn.Module):
             shared_activated = None
             if num_tokens > 0:
                 if fused_inputs is None:
-                    router_logits = self.gate(hidden_states)
+                    router_logits = self.gate(local_hidden)
                 else:
                     router_logits, routed_input, shared_activated = fused_inputs
                 topk = self.topk(
-                    hidden_states,
+                    local_hidden,
                     router_logits,
                     output_format=TopKOutputFormat.STANDARD,
                     num_token_non_padded=None,
@@ -3751,7 +3887,7 @@ class KimiLinearMoE(nn.Module):
                     out=routing_out,
                 )
                 if fused_inputs is None:
-                    routed_input, _ = self.routed_expert_down_proj(hidden_states)
+                    routed_input, _ = self.routed_expert_down_proj(local_hidden)
                 topk_ids = topk.topk_ids
                 topk_weights = topk.topk_weights
             else:
@@ -3837,7 +3973,7 @@ class KimiLinearMoE(nn.Module):
                             shared_output, num_tokens
                         )
 
-            if shared_communication is None and num_tokens > 0:
+            if shared_communication is None and replica_tokens > 0:
                 with fork.branch():
                     if shared_activated is None:
                         shared_output = self.shared_experts(
@@ -3862,6 +3998,7 @@ class KimiLinearMoE(nn.Module):
                 num_global_tokens=total_tokens,
                 max_num_tokens_per_gpu=max_tokens,
                 do_finalize=True,
+                defer_topk_reduce=False,
             )
 
             if shared_communication is not None:
@@ -3897,17 +4034,31 @@ class KimiLinearMoE(nn.Module):
             ):
                 projected, _ = self.routed_expert_up_proj(routed_output)
 
-        if num_tokens == 0:
+        # An idle replica still joined the expert-parallel exchange above; all
+        # of its attention-TP ranks skip the replica-local collectives together.
+        if replica_tokens == 0:
             return prefix_sum
-        if projected is not None:
-            return add3(prefix_sum, projected, shared_output)
-        return self.routed_expert_up_proj.forward_add3(
-            routed_output,
-            prefix_sum,
-            shared_output,
-            norm_weight=None,
-            eps=None,
-        )
+        if self.mapping.attn.tp_size > 1:
+            shared_output = token_reduce_scatter(
+                shared_output, self.mapping.attn.tp_group, replica_slices
+            )
+        if num_tokens == 0:
+            output = local_prefix
+        elif projected is not None:
+            output = add3(local_prefix, projected, shared_output)
+        else:
+            output = self.routed_expert_up_proj.forward_add3(
+                routed_output,
+                local_prefix,
+                shared_output,
+                norm_weight=None,
+                eps=None,
+            )
+        if self.mapping.attn.tp_size > 1:
+            output = token_all_gather(
+                output, self.mapping.attn.tp_group, replica_slices
+            )
+        return output
 
     def forward(
         self,
@@ -3920,36 +4071,34 @@ class KimiLinearMoE(nn.Module):
         prefix_is_sharded: bool,
         next_mix: _AttnResMixSpec | None = None,
         attention_gather=None,
-        attention_mix: _AttentionPremix | None = None,
+        attention_mix: _AttentionPremix | _AttentionBankPremix | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Routed + shared experts, accumulated onto ``prefix_sum``.
 
         Reduce routed output and, for small batches, the shared shard inside
         the stream fork. Join before projecting and assembling the output.
         When ``prefix_is_sharded`` is true, ``prefix_sum`` contains this rank's
-        consecutive one-eighth of the token rows. The AMD tail consumes them
-        directly or gathers the residual before a path that expects every row.
-        Given ``next_mix``, the AMD row-sharded tail may return ``(residual,
-        activation, projection)`` instead: this rank's rows of the updated
-        residual, the replicated ``next_mix`` output and its projection by
-        ``next_mix.next_weight`` (None without one). ``attention_gather`` is
+        consecutive rows (``_ShardedResidualStream.owned_span``). The AMD tail
+        consumes them directly or gathers the residual before a path that
+        expects every row; the shared branch injects the column block the
+        attention's row junction stored where it did. Given ``next_mix``, a
+        row-sharded tail may return ``(residual, activation, projection)``
+        instead: this rank's rows of the updated residual, the replicated
+        ``next_mix`` output and its projection by ``next_mix.next_weight``
+        (None without one, and off gfx950). ``attention_gather`` is
         the attention mix's pending gather of ``hidden_states`` (this rank's
         rows are final), joined before any other rows are read. The AMD
         gathered tail may also apply ``attention_mix`` to the returned
         residual, setting its ``out``.
         """
         if prefix_is_sharded and (
-            self.mapping.attn.dp_size > 1
-            or self.mapping.attn.tp_size != 8
-            or self.mapping.moe.tp_size != 8
-            or self.mapping.moe.ep_size != 1
-            or self.mapping.attn.tp_group != self.mapping.moe.tp_ep_group
+            not moe_takes_owned_rows(self.mapping)
             or self.native_latent_moe is not None
-            or hidden_states.shape[0] % 8 != 0
-            or prefix_sum.shape != (hidden_states.shape[0] // 8, hidden_states.shape[1])
+            or prefix_sum.shape[1] != hidden_states.shape[1]
+            or prefix_sum.shape[0] > ceil_div(hidden_states.shape[0], 8)
         ):
             raise ValueError(
-                "A residual with only this rank's rows requires matching TP8 groups and one eighth of the token rows"
+                "A residual with only this rank's rows requires matching TP8 groups and at most an eighth of the token rows, rounded up"
             )
         if self.mapping.attn.dp_size > 1 and self.mapping.moe.tp_ep_size > 1:
             if ctx is None:
@@ -3984,16 +4133,18 @@ class KimiLinearMoE(nn.Module):
             return self.decode_moe.run(hidden_states, prefix_sum)
 
         routing_output_format = self._routing_output_format(ctx)
-        precompute_topk = routing_output_format.is_standard()
         if self.comm is None:
             raise RuntimeError("K3 MoE communication is not initialized")
-        self.experts._situ_output_buffer = None
+        # Wide shared partials land in the Multimem buffer the tail reduces in place.
+        shared_out = self.comm.acquire_shared_output(num_tokens)
 
         # The router, routed latent and shared gate/up read the same activation
         # and reduce over the same width, so one GEMM replaces three. Returns
         # None when the packed weight is unavailable or the shapes are outside
         # the fused kernel, which leaves the separate projections below.
-        fused_inputs = self._latent_input_projections(hidden_states, shared_out=None)
+        fused_inputs = self._latent_input_projections(
+            hidden_states, shared_out=shared_out
+        )
         if fused_inputs is not None:
             router_logits, routed_in, shared_partial = fused_inputs
         else:
@@ -4004,52 +4155,62 @@ class KimiLinearMoE(nn.Module):
             router_logits = self.gate(hidden_states)
             routed_in = shared_partial = None
 
-        # Warm the auxiliary stream serially before capture enables overlap.
-        with self.stream_fork.scope(
-            enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
-        ) as fork:
+        # Eager, prefill-graph and decode-graph forwards overlap the shared branch alike.
+        with self.stream_fork.scope(enable=True) as fork:
+            # Queued ahead of the branch, so the branch cannot delay the latent gather.
+            if routed_in is None:
+                routed_in, _ = self.routed_expert_down_proj(hidden_states)
             with fork.branch():
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
                     output_format=routing_output_format,
                 )
-                if self._topk_ready is not None and precompute_topk and fork._active:
-                    self._topk_ready.record(torch.cuda.current_stream())
+                fork.record_checkpoint()
                 if shared_partial is None:
                     shared_partial = self.shared_experts(
                         hidden_states,
-                        down_out=None,
+                        down_out=shared_out,
                     )
                 if num_tokens <= K3_SHARED_RS_MAX_TOKENS:
                     shared_shard = self.comm.shared_rs(shared_partial)
+                elif prefix_is_sharded and self.comm.row_columns_ready:
+                    self.comm.inject_row_residual(shared_partial)
+                    prefix_sum = None
                 elif not prefix_is_sharded and self.mapping.moe.tp_ep_size > 1:
                     # Beside the routed experts instead of after the join.
                     self.comm.inject_residual(shared_partial, prefix_sum)
                     prefix_sum = None
 
-            if routed_in is None:
-                routed_in, _ = self.routed_expert_down_proj(hidden_states)
-            if self._topk_ready is not None and precompute_topk and fork._active:
-                self._topk_ready.wait(torch.cuda.current_stream())
+            fork.join_checkpoint()
             routed_partial = self._routed_experts(
                 routed_in,
                 topk_output,
                 num_global_tokens,
                 max_num_tokens_per_gpu,
                 do_finalize=not self.comm.defer_finalize,
+                defer_topk_reduce=False,
             )
             routed_latent = self.comm.routed_ar_fusion(routed_partial, num_tokens)
 
-        if prefix_is_sharded:
+        if prefix_is_sharded and prefix_sum is not None:
             prefix_sum = all_gather(
                 prefix_sum, self.mapping.moe.tp_ep_group, dim=0, backend=None
             )
         if num_tokens <= K3_SHARED_RS_MAX_TOKENS:
             return self.comm.up_proj_ag(routed_latent, shared_shard, prefix_sum)
         else:
+            bank = (
+                attention_mix
+                if isinstance(attention_mix, _AttentionBankPremix)
+                else None
+            )
             return self.comm.up_proj_inject_ar(
-                routed_latent, shared_partial, prefix_sum
+                routed_latent,
+                shared_partial,
+                prefix_sum,
+                attention_mix=bank,
+                next_mix=next_mix,
             )
 
 
@@ -4210,6 +4371,12 @@ class KimiLinearDecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
         situ_beta, situ_linear_beta = _situ_betas(config)
+        # A dense MLP on the attention group reduces through the attention reducer.
+        self._dense_reduce_on_attn = (
+            not self.is_moe_layer
+            and mapping.dense.tp_size > 1
+            and mapping.dense.tp_group == mapping.attn.tp_group
+        )
         if self.is_moe_layer:
             # Named for the checkpoint index; not aliased as self.mlp (double
             # registration would duplicate every MoE param in state_dict).
@@ -4241,7 +4408,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 quant_config=_dense_mlp_quant_config(quant_config),
                 prefix=add_prefix("mlp", prefix),
                 is_shared_expert=False,
-                reduce_results=True,
+                reduce_results=not self._dense_reduce_on_attn,
                 activation_situ_beta=situ_beta,
                 activation_situ_linear_beta=situ_linear_beta,
             )
@@ -4285,15 +4452,18 @@ class KimiLinearDecoderLayer(nn.Module):
         # Our attention input, mixed by the previous layer's MoE tail; the
         # next forward consumes it.
         self._premixed_input = None
+        # The attention input our previous layer's MoE tail mixed over the
+        # whole block history (``_AttentionBankPremix``), or None.
+        self._banked_input = None
         # The fused MoE layer tail that runs this layer's decode steps after
         # attention; bound by prepare_communication_runtime.
         self.moe_tail: _MoeTailBinding | None = None
         # Whether the next layer's mlp-side partial rides our sweep too.
         self._hoist_next_mlp = False
         self._mlp_slot = _attnres_mlp_slot(layer_id)
-        # Precomputed rms_w * res_w products (filled in post_load_weights).
-        self._attn_wp = None
-        self._mlp_wp = None
+        # Precomputed rms_w * res_w products (fold_attn_res_weights).
+        self._attn_wp: torch.Tensor | None = None
+        self._mlp_wp: torch.Tensor | None = None
         # True when the PREVIOUS layer precomputes our attn-side block partial.
         self._attn_split = False
         # True when the PREVIOUS layer precomputes our mlp-side block partial.
@@ -4311,6 +4481,34 @@ class KimiLinearDecoderLayer(nn.Module):
             post_attn_layernorm=self.post_attention_layernorm,
             query_sharded=False,
         )
+
+    def fold_attn_res_weights(self) -> None:
+        """Fold the AttnRes ``rms_w * res_w`` products the split kernels take.
+
+        A live weight update re-runs this; the products are written in place
+        so captured CUDA graphs keep their addresses.
+        """
+        self._attn_wp = bind_or_copy(
+            self._attn_wp,
+            (
+                self.self_attention_res_norm.weight.float()
+                * self.self_attention_res_proj.weight.reshape(-1).float()
+            ).to(torch.bfloat16),
+        )
+        self._mlp_wp = bind_or_copy(
+            self._mlp_wp,
+            (
+                self.mlp_res_norm.weight.float()
+                * self.mlp_res_proj.weight.reshape(-1).float()
+            ).to(torch.bfloat16),
+        )
+
+    def dense_mlp(self, h: torch.Tensor) -> torch.Tensor:
+        """The dense MLP's output, reduced over its group."""
+        out = self.mlp(h)
+        if self._dense_reduce_on_attn and out.shape[0]:
+            out, _ = self.k3_comm.reduce_for_attnres(out, None, producer_direct=False)
+        return out
 
     def _reduce_attn_accumulate(
         self,
@@ -4351,7 +4549,7 @@ class KimiLinearDecoderLayer(nn.Module):
         n_tok = hidden_states.shape[0]
         return (
             self._attn_split
-            and 0 < n_tok <= ATTNRES_FAST_PATH_MAX_TOKENS
+            and 0 < n_tok <= ATTNRES_SPLIT_MAX_TOKENS
             and hidden_states.is_cuda
             and self.prev_valid_blocks > 0
         )
@@ -4431,7 +4629,7 @@ class KimiLinearDecoderLayer(nn.Module):
             and hidden_states.is_cuda
             and self.prev_valid_blocks > 0
             and self._mlp_wp is not None
-            and 0 < num_tokens <= ATTNRES_FAST_PATH_MAX_TOKENS
+            and 0 < num_tokens <= ATTNRES_SPLIT_MAX_TOKENS
         ):
             combine = (
                 _sliced_scratch(hidden_states, self._mlp_slot, num_tokens),
@@ -4510,11 +4708,14 @@ class KimiLinearDecoderLayer(nn.Module):
         ctx: "ForwardContext",
         block_residual: torch.Tensor,
         stream: _ShardedResidualStream | None,
+        banked: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one AttnRes launch on each side of the attention collective.
 
         With a sharded ``stream``, the previous MoE tail already mixed this
         layer's input and ``hidden_states`` holds this rank's residual rows.
+        ``banked`` is this layer's input as the previous MoE tail mixed it,
+        snapshot included.
         """
         prefix_sum = hidden_states
         residual_is_sharded = stream is not None and stream.sharded
@@ -4531,6 +4732,8 @@ class KimiLinearDecoderLayer(nn.Module):
                 ] = stream.projection
             stream.activation = None
             stream.projection = None
+        elif banked is not None:
+            h = banked
         else:
             h = _apply_attn_res(
                 prefix_sum,
@@ -4583,7 +4786,7 @@ class KimiLinearDecoderLayer(nn.Module):
             and self.is_moe_layer
             and isinstance(self.block_sparse_moe, KimiLinearMoE)
             and self.block_sparse_moe.native_latent_moe is None
-            and self.mapping.attn.dp_size == 1
+            and moe_takes_owned_rows(self.mapping)
         ):
             mixed = self.k3_comm.mix_for_moe(
                 attn_partial,
@@ -4608,20 +4811,37 @@ class KimiLinearDecoderLayer(nn.Module):
         else:
             if residual_is_sharded:
                 prefix_sum = stream.unshard(prefix_sum, block_residual)
-            prefix_sum, delta = self.k3_comm.reduce_for_attnres(
+            valid_blocks = self.prev_valid_blocks + int(self.is_block_write_layer)
+            reduced = self.k3_comm.reduce_and_mix(
                 attn_partial,
                 None if self.is_block_write_layer else prefix_sum,
-                producer_direct=projection_out is not None,
-            )
-            h = _apply_attn_res(
-                prefix_sum,
                 block_residual,
-                self.mlp_res_proj,
-                self.mlp_res_norm,
-                self.prev_valid_blocks + int(self.is_block_write_layer),
-                out_norm=self.post_attention_layernorm,
-                delta=delta,
+                valid_blocks,
+                (
+                    self.mlp_res_proj.weight.reshape(-1),
+                    self.mlp_res_norm.weight,
+                    self.post_attention_layernorm.weight,
+                ),
+                eps=self.mlp_res_norm.variance_epsilon,
+                out_norm_eps=self.post_attention_layernorm.variance_epsilon,
             )
+            if reduced is not None:
+                prefix_sum, h = reduced
+            else:
+                prefix_sum, delta = self.k3_comm.reduce_for_attnres(
+                    attn_partial,
+                    None if self.is_block_write_layer else prefix_sum,
+                    producer_direct=projection_out is not None,
+                )
+                h = _apply_attn_res(
+                    prefix_sum,
+                    block_residual,
+                    self.mlp_res_proj,
+                    self.mlp_res_norm,
+                    valid_blocks,
+                    out_norm=self.post_attention_layernorm,
+                    delta=delta,
+                )
 
         # Before the MoE: the next layer's PDL combine prefetches this scratch early.
         if not prefix_is_sharded and next_partial_args is None:
@@ -4629,6 +4849,11 @@ class KimiLinearDecoderLayer(nn.Module):
         if self.is_moe_layer:
             num_global_tokens, max_num_tokens_per_gpu = (
                 self.comm_manager.get_num_tokens(ctx)
+            )
+            bank = (
+                self._next_attention_bank(prefix_sum, block_residual, ctx)
+                if stream is None and not prefix_is_sharded
+                else None
             )
             result = self.block_sparse_moe(
                 h,
@@ -4640,15 +4865,39 @@ class KimiLinearDecoderLayer(nn.Module):
                 prefix_is_sharded=prefix_is_sharded,
                 next_mix=stream.next_mix if stream is not None else None,
                 attention_gather=attention_gather,
+                **({} if bank is None else {"attention_mix": bank}),
             )
+            if bank is not None:
+                self._next_attn_mix[0]._banked_input = bank.out
             prefix_sum = (
                 result if stream is None else stream.finish(result, block_residual)
             )
         else:
-            prefix_sum = prefix_sum + self.mlp(h)
+            prefix_sum = prefix_sum + self.dense_mlp(h)
             if stream is not None:
                 stream.finish(prefix_sum, block_residual)
         return prefix_sum, block_residual
+
+    def _next_attention_bank(
+        self,
+        hidden_states: torch.Tensor,
+        block_residual: torch.Tensor,
+        ctx: "ForwardContext",
+    ) -> _AttentionBankPremix | None:
+        """The next layer's attention-input mix for our gathered MoE tail to
+        apply, or None where the next layer would not run
+        ``_forward_fused_attnres_graph`` on it."""
+        if self._next_attn_mix is None:
+            return None
+        nxt = self._next_attn_mix[0]
+        rows = hidden_states.shape[0]
+        if (
+            rows <= ATTNRES_SPLIT_MAX_TOKENS
+            or (nxt.moe_tail is not None and nxt.moe_tail.serves(rows, ctx))
+            or not nxt._fused_attnres_graph_available(hidden_states, block_residual)
+        ):
+            return None
+        return _AttentionBankPremix(nxt.pre_attention_mix(block_residual, rows))
 
     def _next_fallback_attnres_partial_args(
         self,
@@ -4663,7 +4912,7 @@ class KimiLinearDecoderLayer(nn.Module):
         if (
             self._next_attn_mix is None
             or not hidden_states.is_cuda
-            or not 0 < num_tokens <= ATTNRES_FAST_PATH_MAX_TOKENS
+            or not 0 < num_tokens <= ATTNRES_SPLIT_MAX_TOKENS
         ):
             return None
 
@@ -4828,6 +5077,7 @@ class KimiLinearDecoderLayer(nn.Module):
         residual_stream: _ShardedResidualStream | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         premixed, self._premixed_input = self._premixed_input, None
+        banked, self._banked_input = self._banked_input, None
         if self.moe_tail is not None and self.moe_tail.serves(
             hidden_states.shape[0], ctx
         ):
@@ -4845,6 +5095,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 ctx,
                 block_residual,
                 stream,
+                banked,
             )
         if stream is not None:
             # This path mixes and returns every row.
@@ -4861,7 +5112,7 @@ class KimiLinearDecoderLayer(nn.Module):
         )
         num_tokens = h.shape[0]
         split_mix = (
-            0 < num_tokens <= ATTNRES_FAST_PATH_MAX_TOKENS
+            0 < num_tokens <= ATTNRES_SPLIT_MAX_TOKENS
             and h.is_cuda
             and mlp_valid_blocks > 0
         )
@@ -5040,7 +5291,7 @@ class KimiLinearDecoderLayer(nn.Module):
             if next_mix is not None:
                 next_mix[0]._premixed_input = None if premix is None else premix.out
         else:
-            prefix_sum = prefix_sum + self.mlp(h)
+            prefix_sum = prefix_sum + self.dense_mlp(h)
         return prefix_sum, block_residual
 
 
@@ -5301,26 +5552,20 @@ class KimiLinearModel(nn.Module):
         return prefix_sum.clone() if mixed is prefix_sum else mixed
 
     def _sharded_residual_stream(
-        self, hidden_states: torch.Tensor, capturing_streams: bool
+        self, hidden_states: torch.Tensor
     ) -> _ShardedResidualStream | None:
         """Let prefill MoE tails keep the residual row-sharded between layers."""
         rows = hidden_states.shape[0]
         if (
-            not _K3_SHARDED_RESIDUAL_MIN_TOKENS <= rows <= _IRIS_MAX_TOKENS
-            or rows % 8 != 0
-            or capturing_streams
+            rows < _K3_SHARDED_RESIDUAL_MIN_TOKENS
             or get_is_capture_mode()
-            or not current_platform().is_cdna4
+            or not K3AttnComm.keeps_rows_sharded(rows)
         ):
             return None
         mapping = self.mapping
         if (
             mapping.pp_size != 1
-            or mapping.attn.dp_size != 1
-            or mapping.attn.tp_size != 8
-            or mapping.moe.tp_size != 8
-            or mapping.moe.ep_size != 1
-            or mapping.attn.tp_group != mapping.moe.tp_ep_group
+            or not moe_takes_owned_rows(mapping)
             or self.norm is None
         ):
             return None
@@ -5345,6 +5590,18 @@ class KimiLinearModel(nn.Module):
             gather_next_projection=False,
         )
 
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Embed the ids, reducing the vocab shards' rows through the
+        attention reducer, which shares the embedding's group."""
+        if self.embed_tokens.tp_size == 1 or not input_ids.shape[0]:
+            return self.embed_tokens(input_ids)
+        partial = self.embed_tokens(input_ids, reduce_results=False)
+        first = self.layers[self.pp_start_layer]
+        reduced, _ = first.k3_comm.reduce_for_attnres(
+            partial, None, producer_direct=False
+        )
+        return reduced
+
     @torch.no_grad()
     def forward(
         self,
@@ -5362,7 +5619,7 @@ class KimiLinearModel(nn.Module):
         elif input_embeds is not None:
             hidden_states = input_embeds
         else:
-            hidden_states = self.embed_tokens(input_ids)
+            hidden_states = self._embed(input_ids)
 
         if (
             self.decode_final is not None
@@ -5411,36 +5668,67 @@ class KimiLinearModel(nn.Module):
             self._capture_tap(
                 ctx,
                 layer_idx,
-                prefix_sum,
+                (
+                    stream.gather(prefix_sum)
+                    if stream is not None and stream.sharded
+                    else prefix_sum
+                ),
                 block_residual,
                 projected_context,
                 aux_hidden_states,
             )
 
-        stream = KimiLinearModel._sharded_residual_stream(
-            self, prefix_sum, capture_dflash or dspark_context is not None
+        # AttnRes taps mix every row of the snapshots, so the row-sharded stream ends with the first.
+        stream_end = (
+            min(capture_layers)
+            if capture_dflash and self.dflash_aux_stream == "attn_res"
+            else None
         )
+        stream = KimiLinearModel._sharded_residual_stream(self, prefix_sum)
         for layer_idx in range(self.pp_start_layer, self.pp_end_layer):
             layer = self.layers[layer_idx]
             # Tap labels stay checkpoint indices. AttnRes L is produced at
             # L+1's entry on every topology, before that layer mutates snapshots.
             if self.dflash_aux_stream == "attn_res" and layer_idx - 1 in capture_layers:
                 capture_tap(layer_idx - 1)
-            if stream is None:
-                prefix_sum, block_residual = layer(
-                    positions, prefix_sum, ctx, block_residual
+            weights = (
+                nullcontext()
+                if self.peer_weights is None
+                else self.peer_weights.read_dense(
+                    layer_idx, num_tokens=prefix_sum.shape[0]
                 )
-            else:
-                stream.next_mix = (
-                    self.layers[layer_idx + 1].pre_attention_mix(
-                        block_residual, stream.rows
+            )
+            with weights:
+                if stream is None:
+                    prefix_sum, block_residual = layer(
+                        positions, prefix_sum, ctx, block_residual
                     )
-                    if layer_idx + 1 < self.pp_end_layer
-                    else self._output_attn_res_mix(block_residual)
-                )
-                prefix_sum, block_residual = layer(
-                    positions, prefix_sum, ctx, block_residual, residual_stream=stream
-                )
+                elif layer_idx != stream_end:
+                    stream.next_mix = (
+                        self.layers[layer_idx + 1].pre_attention_mix(
+                            block_residual, stream.rows
+                        )
+                        if layer_idx + 1 < self.pp_end_layer
+                        else self._output_attn_res_mix(block_residual)
+                    )
+                    prefix_sum, block_residual = layer(
+                        positions,
+                        prefix_sum,
+                        ctx,
+                        block_residual,
+                        residual_stream=stream,
+                    )
+                else:
+                    stream.next_mix = None
+                    prefix_sum, block_residual = layer(
+                        positions,
+                        prefix_sum,
+                        ctx,
+                        block_residual,
+                        residual_stream=stream,
+                    )
+                    prefix_sum = stream.unshard(prefix_sum, block_residual)
+                    stream = None
             if self.dflash_aux_stream == "prefix" and layer_idx in capture_layers:
                 capture_tap(layer_idx)
             # Clone: the copy must survive the next layer's in-place residual writes.
@@ -5453,11 +5741,9 @@ class KimiLinearModel(nn.Module):
                 )
         if self.decode_chain is not None:
             self.decode_chain.join()
-        if stream is not None and stream.activation is not None:
-            # Mix and norm already applied; the activation borrows collective storage.
-            return stream.activation.clone(), aux_hidden_states
-        if stream is not None:
+        if stream is not None and stream.activation is None:
             prefix_sum = stream.unshard(prefix_sum, block_residual)
+            stream = None
 
         if not self.mapping.is_last_pp_rank:
             # Hand the AttnRes thread state to the next stage: the prefix sum
@@ -5483,6 +5769,9 @@ class KimiLinearModel(nn.Module):
         if dspark_context is not None:
             self._write_dspark_context(ctx, positions, projected_context)
 
+        if stream is not None:
+            # Mix and norm already applied; the activation borrows collective storage.
+            return stream.activation.clone(), aux_hidden_states
         hidden_states = _apply_attn_res(
             prefix_sum,
             block_residual,
@@ -5610,7 +5899,7 @@ class KimiLinearModel(nn.Module):
                 layer.block_sparse_moe.decode_moe.publish(x)
                 ring = True
             else:
-                delta, ring = layer.mlp(x), False
+                delta, ring = layer.dense_mlp(x), False
         out = torch.empty_like(hidden_states)
         if ring:
             self.decode_final.run_ring(prefix, blocks, out)
@@ -5666,9 +5955,34 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 return layer.block_sparse_moe.expert_placement
         return None
 
+    def dense_weight_layers(
+        self,
+    ) -> list[tuple[int, nn.Module, tuple[torch.Tensor, ...]]]:
+        layers = []
+        for index in range(max(1, self.model.pp_start_layer), self.model.pp_end_layer):
+            layer = self.model.layers[index]
+            attn = layer.self_attn
+            absorbed = (
+                tuple(value for value in (attn.w_kc, attn.w_vc) if value is not None)
+                if isinstance(attn, KimiLinearMLAAttention)
+                else ()
+            )
+            layers.append((index, layer, absorbed))
+        return layers
+
     def post_quant_warmup(self) -> None:
-        if self.model.peer_weights is not None:
-            self.model.peer_weights.finalize()
+        controller = self.model.peer_weights
+        if controller is not None:
+            controller.finalize()
+            if self.mapping.dense_weight_sharing_size is not None:
+                dense = DensePeerWeights.from_layers(
+                    self.dense_weight_layers(),
+                    expert_store=controller.store,
+                    partition=controller.partition,
+                    minimum_bytes=1 << 20,
+                    model_identity=f"{global_server_args_dict['model']}@{global_server_args_dict['revision']}:dense",
+                )
+                controller.attach_dense_weights(dense)
 
     def close_peer_weights(self) -> None:
         if self.model.peer_weights is not None:
@@ -5711,6 +6025,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             if self.config.routed_expert_hidden_size is not None
             else self.config.hidden_size
         )
+        topk_merge_rows, topk_merge_rider_bytes = self._kvp_decode_topk_merge()
         prepared = prepare_k3_all_reduce_buffers(
             mapping=self.mapping,
             hidden_size=self.config.hidden_size,
@@ -5723,6 +6038,8 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 if self.mapping.lm_head.tp_group == self.mapping.attn.tp_group
                 else 0
             ),
+            topk_merge_max_rows=topk_merge_rows,
+            topk_merge_rider_bytes=topk_merge_rider_bytes,
         )
         attn_state = self.model.iris_states.get(self.mapping.attn.tp_group)
         moe_state = self.model.iris_states.get(self.mapping.moe.tp_ep_group)
@@ -5745,6 +6062,16 @@ class KimiLinearForCausalLM(BaseCausalLM):
             prepared = moe_comm.prepare(max_num_tokens) or prepared
         if attn_comm is not None:
             prepared = attn_comm.prepare_staged_projection(max_num_tokens) or prepared
+            prepared = attn_comm.prepare_row_junction() or prepared
+            decode_rows = (
+                global_server_args_dict["max_num_seqs"]
+                // self.mapping.attn.dp_size
+                * _decode_verify_width()
+            )
+            prepared = (
+                attn_comm.prepare_attnres_junction(min(max_num_tokens, decode_rows))
+                or prepared
+            )
         prepared = self._prepare_decode_chain() or prepared
         prepared = self._prepare_moe_tail() or prepared
         return bool(shared_mlps) or prepared
@@ -5876,6 +6203,28 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 )
             ),
             default=0,
+        )
+
+    def _kvp_decode_topk_merge(self) -> tuple[int, int]:
+        """Decode rows, and query bytes riding each, that the gather-merge of
+        any attention layer's owned top-k holds, where the KVP group is the
+        attention TP group whose K3 state holds it; zeros where no layer
+        takes it."""
+        from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
+
+        attn = self.mapping.attn
+        if attn.kvp_size == 1 or attn.kvp_group != attn.tp_group:
+            return 0, 0
+        max_rows = max(_decode_graph_rows(), default=0)
+        capacities = [
+            layer.self_attn.kvp_decode_topk_merge_capacity(max_rows)
+            for layer in self.model.layers
+            # PPMissingLayer slots, owned by another pipeline stage, have none.
+            if isinstance(getattr(layer, "self_attn", None), KimiK31SparseMLAAttention)
+        ]
+        return (
+            max((rows for rows, _ in capacities), default=0),
+            max((rider for _, rider in capacities), default=0),
         )
 
     def _prepare_decode_chain(self) -> bool:
@@ -6443,18 +6792,10 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 elif getattr(merged, "fp8_block_quant", False):
                     merged.verify_fp8_load_complete()
 
-        # Fold the AttnRes rms_w * res_w products once; the split kernels take a single wp pointer.
         for layer in self.model.layers:
             if not hasattr(layer, "self_attention_res_norm"):
                 continue  # PPMissingLayer
-            layer._attn_wp = (
-                layer.self_attention_res_norm.weight.float()
-                * layer.self_attention_res_proj.weight.reshape(-1).float()
-            ).to(torch.bfloat16)
-            layer._mlp_wp = (
-                layer.mlp_res_norm.weight.float()
-                * layer.mlp_res_proj.weight.reshape(-1).float()
-            ).to(torch.bfloat16)
+            layer.fold_attn_res_weights()
 
         for layer in self.model.layers:
             if getattr(layer, "is_moe_layer", False):
@@ -6547,6 +6888,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             return None
         return self.language_model.peer_weights_controller()
+
+    def dense_weight_layers(
+        self,
+    ) -> list[tuple[int, nn.Module, tuple[torch.Tensor, ...]]]:
+        if self.language_model is None:
+            raise ValueError("Dense peer weights require a language model")
+        return self.language_model.dense_weight_layers()
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         if self.language_model is None:

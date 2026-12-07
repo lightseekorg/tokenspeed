@@ -2037,6 +2037,8 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     server_args = SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=external,
+        # Read by communication.prepare: no quantized prefill all-reduce here.
+        allreduce_quantization="none",
         chunked_prefill_size=8192,
         attention_backend=None,
         drafter_attention_backend=None,
@@ -2150,6 +2152,7 @@ def test_the_receive_builds_the_pool_exactly_where_the_budget_left_it_out(
     server_args = SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=False,
+        epd_embedding_budget_mib=None,
         mapping=SimpleNamespace(is_first_pp_rank=True),
     )
     facts = SimpleNamespace(

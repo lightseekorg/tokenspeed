@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops._kda_records import (
@@ -32,12 +34,53 @@ from tokenspeed_kernel_amd.ops._kda_records import (
 
 cdna4 = gl.amd.cdna4
 
-# MI355 gate projection crosses over between 64 and 128 rows at T1 and T4.
+# The verify projects the gate in-kernel up to 64 rows and from six tokens per
+# request; other batches run the projection as a GEMM first.
 _INLINE_GATE_MAX_ROWS = 64
+_INLINE_GATE_MIN_TOKENS = 6
+
+
+def _kda_inline_gate(rows: int, tokens_per_sequence: int) -> bool:
+    return (
+        rows <= _INLINE_GATE_MAX_ROWS or tokens_per_sequence >= _INLINE_GATE_MIN_TOKENS
+    )
 
 
 def _kda_value_splits(batch: int) -> int:
     return max(1, min(8, 16 // triton.next_power_of_2(batch)))
+
+
+# Verify programs at their two-wave occupancy: eight-wave programs fit one per
+# CU, four-wave programs two. Eight waves lose from eight tokens per request.
+_EIGHT_WAVE_MAX_TOKENS = 6
+
+
+@functools.cache
+def _num_cus(device: int) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _kda_verify_warps(
+    heads: int, batch: int, value_splits: int, tokens: int, cus: int
+) -> int:
+    """Waves per verify program: eight walk half as many panels while every
+    program still has a CU to itself (5-21 requests at 12 heads on 256 CUs),
+    four past that."""
+    if (
+        tokens <= _EIGHT_WAVE_MAX_TOKENS
+        and value_splits <= 2
+        and heads * batch * value_splits <= cus
+    ):
+        return 8
+    return 4
+
+
+def _kda_staged_records(capacity: int, value_splits: int, tokens: int) -> int:
+    # Staging pays off once a multi-token program replays the records for four
+    # or more panels. Each staged record takes 1.5 KB of LDS per program.
+    if tokens == 1 or value_splits > 2:
+        return 0
+    return min(triton.next_power_of_2(capacity), 16)
 
 
 @gluon.jit
@@ -74,9 +117,11 @@ def _kda_recurrent_step(running, key, query, value, beta, key_query):
 
 
 @gluon.jit
-def _kda_qkvd_indices(head_idx, H: gl.constexpr, D: gl.constexpr):
+def _kda_qkvd_indices(
+    head_idx, H: gl.constexpr, D: gl.constexpr, WARPS: gl.constexpr = 4
+):
     """Map Q/K/V/decay lanes to their input channels."""
-    layout: gl.constexpr = gl.BlockedLayout([2], [64], [4], [0])
+    layout: gl.constexpr = gl.BlockedLayout([4 * D // (64 * WARPS)], [64], [WARPS], [0])
     offsets = gl.arange(0, 4 * D, layout=layout)
     slot_id = offsets // D
     local_offset = offsets - slot_id * D
@@ -112,8 +157,8 @@ def _kda_value_panels(vectors, D: gl.constexpr, VALUE_LAYOUT: gl.constexpr):
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=[
         "MIXED_ROW_STRIDE",
-        "ORIGINAL_QKV_ROW_STRIDE",
-        "CONV_POOL_PAGE_STRIDE",
+        "QKV_RING_SLOT_STRIDE",
+        "QKV_RING_HEAD_STRIDE",
         "GATE_ROW_STRIDE",
         "F_A_ROW_STRIDE",
         "BETA_ROW_STRIDE",
@@ -130,22 +175,20 @@ def _kda_value_panels(vectors, D: gl.constexpr, VALUE_LAYOUT: gl.constexpr):
         "query_stride",
         "slot_count",
         "slot_stride",
-        "stamp_slots",
-        "u_channel_stride",
-        "k_channel_stride",
         "d_page_stride",
         "d_head_stride",
         "d_pos_stride",
-        "d_channel_stride",
         "length_stride",
         "live_stride",
+        "NORM_GATE_ROW_STRIDE",
+        "NORM_EPS",
     ],
 )
 def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     mixed_qkv: tl.const,
-    original_qkv,
+    qkv_ring,
     conv_weights: tl.const,
-    conv_pool: tl.const,
+    qkv_ring_heads: tl.const,
     raw_g: tl.const,
     f_a_out: tl.const,
     f_b_weight: tl.const,
@@ -154,8 +197,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     read_indices: tl.const,
     output,
     correction,
-    metadata,
-    stamps,
     query_start_loc,
     retained_key,
     retained_decay,
@@ -180,9 +221,10 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     read_stride,
     query_stride,
     slot_count,
-    stamp_slots,
     a_log: tl.const,
     dt_bias: tl.const,
+    norm_gate: tl.const,
+    norm_weight: tl.const,
     H: gl.constexpr,
     D: gl.constexpr,
     F_A: gl.constexpr,
@@ -191,26 +233,32 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     BATCH_TOKENS: gl.constexpr,
     VALUE_SPLITS: gl.constexpr,
     MIXED_ROW_STRIDE,
-    ORIGINAL_QKV_ROW_STRIDE,
+    QKV_RING_SLOT_STRIDE,
     CONV_WEIGHT_ROW_STRIDE: gl.constexpr,
     CONV_WEIGHT_COL_STRIDE: gl.constexpr,
-    CONV_POOL_PAGE_STRIDE,
-    CONV_POOL_CHANNEL_STRIDE: gl.constexpr,
-    CONV_POOL_HISTORY_STRIDE: gl.constexpr,
+    QKV_RING_HEAD_STRIDE,
+    QKV_RING_ROW_STRIDE: gl.constexpr,
     GATE_ROW_STRIDE,
     F_A_ROW_STRIDE,
     BETA_ROW_STRIDE,
     CAPACITY: gl.constexpr,
-    STAMP_CAPACITY: gl.constexpr,
+    STAGED_RECORDS: gl.constexpr,
     STATE_POOL_PAGE_STRIDE,
     NUM_POOL_SLOTS,
     HAS_LOWER_BOUND: gl.constexpr,
     LOWER_BOUND,
+    NORM_GATE_ROW_STRIDE,
+    NORM_EPS,
+    WARPS: gl.constexpr = 4,
 ):
     """Verify candidates into request-slot U, normalized K and decay history.
 
     BATCH_TOKENS projects inline gates with one MFMA tile and normalizes Q/K
-    across the window. It supports up to 16 tokens.
+    across the window. It supports up to 16 tokens. The first STAGED_RECORDS
+    accepted records are replayed from LDS, any later ones from global memory.
+    A norm_gate applies the gated output RMSNorm to the BF16 output, which
+    needs one value split. WARPS waves split each state panel's value rows,
+    so eight waves walk half as many 32-row panels as four.
     """
     head_program_idx = gl.program_id(0)
     head_idx = head_program_idx // VALUE_SPLITS
@@ -221,13 +269,13 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     state_layout: gl.constexpr = gl.BlockedLayout(
         [1, 8],
         [4, 16],
-        [4, 1],
+        [WARPS, 1],
         [1, 0],
     )
     key_layout: gl.constexpr = gl.SliceLayout(0, state_layout)
     value_layout: gl.constexpr = gl.SliceLayout(1, state_layout)
     key_offsets = gl.arange(0, D, layout=key_layout)
-    compact_layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+    compact_layout: gl.constexpr = gl.BlockedLayout([1], [64], [WARPS], [0])
     output_offsets = gl.arange(0, D, layout=compact_layout)
     shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
     # The same unswizzled rows, viewed whole for the batched token passes.
@@ -243,7 +291,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                 version=4,
                 instr_shape=[16, 16, 32],
                 transposed=True,
-                warps_per_cta=[1, 4],
+                warps_per_cta=[1, WARPS],
             )
             gate_lhs: gl.constexpr = gl.DotOperandLayout(0, gate_layout, k_width=8)
             gate_rhs: gl.constexpr = gl.DotOperandLayout(1, gate_layout, k_width=8)
@@ -258,7 +306,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
             )
         else:
             projection_layout: gl.constexpr = gl.BlockedLayout(
-                [1, 8], [16, 4], [4, 1], [1, 0]
+                [1, 8], [16, 4], [WARPS, 1], [1, 0]
             )
             gate_rows = gl.arange(0, D, layout=gl.SliceLayout(1, projection_layout))
             f_a_offsets = gl.arange(0, F_A, layout=gl.SliceLayout(0, projection_layout))
@@ -279,19 +327,14 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     output_base = (token_base * H + head_idx) * D
 
     read_idx = gl.load(read_indices + sequence_idx * read_stride)
-    # Issue the record metadata with the read index so the state loads wait on
-    # one round trip rather than two.
-    stamp_slot = sequence_idx.to(gl.int64)
-    generation = stamp_slot * 0
-    stamp_start = generation
-    if metadata is not None:
-        stamp_slot = gl.load(metadata + sequence_idx * 3)
-        generation = gl.load(metadata + sequence_idx * 3 + 1)
-        stamp_start = gl.load(metadata + sequence_idx * 3 + 2)
     recurrent_idx = gl.load(live_indices + sequence_idx.to(gl.int64) * live_stride).to(
         gl.int64
     )
     slot = gl.load(record_slots + sequence_idx.to(gl.int64) * slot_stride).to(gl.int64)
+    # The prepare's snapshot: the ring row of this request's first candidate.
+    qkv_ring_head = gl.load(
+        qkv_ring_heads + sequence_idx.to(gl.int64) * QKV_RING_HEAD_STRIDE
+    ).to(gl.int64)
     # Candidates append after the request slot's accepted records. Every
     # layer shares the slot's count; one outside
     # [0, CAPACITY - TOKENS_PER_SEQUENCE] overflowed, and the prepare folded
@@ -320,17 +363,16 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                 )
         return
 
+    RING: gl.constexpr = TOKENS_PER_SEQUENCE + 3
     valid = (
-        (stamp_slot >= 0)
-        & (stamp_slot < stamp_slots)
-        & (stamp_start >= 0)
-        & (generation >= 0)
+        (qkv_ring_head >= 0)
+        & (qkv_ring_head < RING)
         & (start >= 0)
         & (token_count >= 0)
         & (token_count <= TOKENS_PER_SEQUENCE)
         & (start + token_count <= CAPACITY)
     )
-    gl.device_assert(valid, "invalid replay metadata")
+    gl.device_assert(valid, "invalid retained history bounds")
     if not valid:
         return
     if token_count == 0:
@@ -340,11 +382,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     # masked stores consume those rows.
     last_row = token_base + token_count - 1
 
-    read_page_offset = read_idx.to(gl.int64)
     read_base = recurrent_idx * STATE_POOL_PAGE_STRIDE + head_idx * D * D
     # Widen bounded one-token panels while keeping the same prefetch window.
     panel_rows: gl.constexpr = (
-        32 if TOKENS_PER_SEQUENCE == 1 and VALUE_SPLITS == 1 and HAS_LOWER_BOUND else 16
+        32
+        if TOKENS_PER_SEQUENCE == 1 and VALUE_SPLITS == 1 and HAS_LOWER_BOUND
+        else 4 * WARPS
     )
     panel_count: gl.constexpr = D // panel_rows
     panel_value_offsets = gl.arange(0, panel_rows, layout=value_layout)
@@ -372,24 +415,27 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
 
     # Process Q/K/V/decay together so Q/K/V share convolution loads.
     # Decay lanes use Q as an in-bounds dummy address and skip state writes.
-    qkv_channel, slot_id, local_offset, is_decay = _kda_qkvd_indices(head_idx, H, D)
+    qkv_channel, slot_id, local_offset, is_decay = _kda_qkvd_indices(
+        head_idx, H, D, WARPS
+    )
 
+    # The slot's ring keeps the 3 inputs before the window at rows
+    # (head - 3 + i) mod RING, and takes candidate t at row (head + t) mod RING.
+    qkv_ring_rows = qkv_ring + slot * QKV_RING_SLOT_STRIDE
+    history_row0 = qkv_ring_head - 3
+    history_row0 = gl.where(history_row0 < 0, history_row0 + RING, history_row0)
+    history_row1 = qkv_ring_head - 2
+    history_row1 = gl.where(history_row1 < 0, history_row1 + RING, history_row1)
+    history_row2 = qkv_ring_head - 1
+    history_row2 = gl.where(history_row2 < 0, history_row2 + RING, history_row2)
     qkv_history0 = gl.load(
-        conv_pool
-        + read_page_offset * CONV_POOL_PAGE_STRIDE
-        + qkv_channel * CONV_POOL_CHANNEL_STRIDE
+        qkv_ring_rows + history_row0 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
     qkv_history1 = gl.load(
-        conv_pool
-        + read_page_offset * CONV_POOL_PAGE_STRIDE
-        + qkv_channel * CONV_POOL_CHANNEL_STRIDE
-        + CONV_POOL_HISTORY_STRIDE
+        qkv_ring_rows + history_row1 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
     qkv_history2 = gl.load(
-        conv_pool
-        + read_page_offset * CONV_POOL_PAGE_STRIDE
-        + qkv_channel * CONV_POOL_CHANNEL_STRIDE
-        + 2 * CONV_POOL_HISTORY_STRIDE
+        qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
     qkv_weight_base = conv_weights + qkv_channel * CONV_WEIGHT_ROW_STRIDE
     weight0 = gl.load(qkv_weight_base)
@@ -418,6 +464,11 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
         elif not BATCH_TOKENS:
             f_a_values += (gl.load(f_a_out + load_idx * F_A_ROW_STRIDE + f_a_offsets),)
         beta_inputs += (gl.load(beta_logits + load_idx * BETA_ROW_STRIDE + head_idx),)
+    if norm_gate is not None:
+        # Each token's BF16 output row, complete once every panel has run.
+        output_rows = gl.allocate_shared_memory(
+            gl.float32, [TOKEN_WIDTH, D], shared_layout
+        )
     if raw_g is not None:
         decay_bias = gl.load(dt_bias + decay_channel).to(gl.float32)
     elif BATCH_TOKENS:
@@ -442,18 +493,63 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
             )
         )
 
-    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-        token_idx = token_base + token_offset
-        qkv_input_raw = qkv_inputs[token_offset]
-        if original_qkv is not None:
-            # One value split retains the pre-convolution bytes for commit.
-            gl.store(
-                original_qkv + token_idx * ORIGINAL_QKV_ROW_STRIDE + qkv_channel,
-                qkv_input_raw,
-                mask=(value_split_idx == 0)
-                & (slot_id != 3)
-                & (token_offset < token_count),
+    # Every panel replays the same accepted records, so stage them in LDS
+    # once rather than one dependent round trip per record and panel. Rows
+    # past the slot's records are fetched but never applied.
+    if STAGED_RECORDS > 0:
+        staged_positions = gl.minimum(
+            gl.arange(0, STAGED_RECORDS, layout=gl.SliceLayout(1, state_layout)),
+            CAPACITY - 1,
+        ).to(gl.int64)[:, None]
+        staged_channels = key_offsets.to(gl.int64)[None, :]
+        retained_u = gl.allocate_shared_memory(
+            gl.float32, [STAGED_RECORDS, D], shared_layout
+        )
+        retained_k = gl.allocate_shared_memory(
+            gl.float32, [STAGED_RECORDS, D], shared_layout
+        )
+        retained_d = gl.allocate_shared_memory(
+            gl.float32, [STAGED_RECORDS, D], shared_layout
+        )
+        retained_u.reinterpret(gl.float32, [STAGED_RECORDS, D], rows_layout).store(
+            gl.load(
+                correction
+                + slot * u_slot_stride
+                + head_idx.to(gl.int64) * u_head_stride
+                + staged_positions * u_pos_stride
+                + staged_channels * u_channel_stride
             )
+        )
+        retained_k.reinterpret(gl.float32, [STAGED_RECORDS, D], rows_layout).store(
+            gl.load(
+                retained_key
+                + slot * kg_slot_stride
+                + head_idx.to(gl.int64) * kg_head_stride
+                + staged_positions * kg_pos_stride
+                + staged_channels * k_channel_stride
+            )
+        )
+        retained_d.reinterpret(gl.float32, [STAGED_RECORDS, D], rows_layout).store(
+            gl.load(
+                retained_decay
+                + slot * d_page_stride
+                + head_idx.to(gl.int64) * d_head_stride
+                + staged_positions * d_pos_stride
+                + staged_channels * d_channel_stride
+            )
+        )
+
+    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+        qkv_input_raw = qkv_inputs[token_offset]
+        # One value split retains the pre-convolution bytes for commit, in
+        # the candidate's ring row.
+        kept_row = qkv_ring_head + token_offset
+        kept_row = gl.where(kept_row >= RING, kept_row - RING, kept_row)
+        gl.store(
+            qkv_ring_rows + kept_row * QKV_RING_ROW_STRIDE + qkv_channel,
+            qkv_input_raw.to(qkv_ring.dtype.element_ty),
+            mask=(value_split_idx == 0) & (slot_id != 3) & (token_offset < token_count),
+        )
         qkv_input = qkv_input_raw.to(gl.float32)
         qkv_value = _kda_conv_step(
             qkv_history0,
@@ -502,23 +598,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
         qkv_history1 = qkv_history2
         qkv_history2 = qkv_input
 
-    # Stamp the whole window at once; a guarded pair per token costs a branch
-    # and its memory wait each.
-    if stamps is not None and head_idx == 0 and value_split_idx == 0:
-        stamp_offsets = gl.arange(0, TOKEN_WIDTH, layout=compact_layout)
-        stamp_positions = stamp_start + stamp_offsets
-        stamp = (
-            stamps
-            + (stamp_slot * STAMP_CAPACITY + stamp_positions % STAMP_CAPACITY) * 2
-        )
-        stamp_live = stamp_offsets < token_count
-        gl.store(stamp, stamp_positions, mask=stamp_live)
-        gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
-
     if BATCH_TOKENS:
         # One lane row per token instead of every lane row and warp repeating
         # the window; the per-token path's in-lane order and lane tree remain.
-        norm_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [2, 2], [1, 0])
+        norm_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [4, 16], [2, WARPS // 2], [1, 0]
+        )
         token_rows = shared_vectors.reinterpret(
             gl.float32, [TOKEN_WIDTH, 4 * D], rows_layout
         )
@@ -605,6 +690,8 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
             ).to(gl.float32)
             off_pipe = off_pipe + (prefetch_offsets,)
             raw_pipe = raw_pipe + (prefetch_raw,)
+    if STAGED_RECORDS > 0:
+        gl.barrier()
     for panel_idx in gl.static_range(panel_count):
         if value_split_idx == panel_idx // panels_per_split:
             if VALUE_SPLITS == 1:
@@ -635,6 +722,17 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                     state_pool + read_base + panel_offsets, cache_modifier=".cg"
                 ).to(gl.float32)
 
+            if STAGED_RECORDS > 0:
+                for position in gl.static_range(STAGED_RECORDS):
+                    if position < start:
+                        u = (
+                            retained_u.index(position)
+                            .slice(panel_idx * panel_rows, panel_rows, dim=0)
+                            .load(value_layout)
+                        )
+                        k = retained_k.index(position).load(key_layout)
+                        d = retained_d.index(position).load(key_layout)
+                        running = running * d[None, :] + u[:, None] * k[None, :]
             running = kda_retained_panel(
                 running,
                 correction,
@@ -657,6 +755,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                 d_channel_stride,
                 panel_idx * panel_rows + panel_value_offsets,
                 key_offsets,
+                STAGED_RECORDS,
             )
 
             for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
@@ -675,15 +774,20 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                     beta_value,
                     key_queries[token_offset],
                 )
-                gl.store(
-                    output
-                    + output_base
-                    + token_offset * H * D
-                    + panel_idx * panel_rows
-                    + panel_value_offsets,
-                    panel_out.to(output.dtype.element_ty),
-                    mask=token_offset < token_count,
-                )
+                if norm_gate is not None:
+                    output_rows.index(token_offset).slice(
+                        panel_idx * panel_rows, panel_rows, dim=0
+                    ).store(panel_out.to(output.dtype.element_ty).to(gl.float32))
+                else:
+                    gl.store(
+                        output
+                        + output_base
+                        + token_offset * H * D
+                        + panel_idx * panel_rows
+                        + panel_value_offsets,
+                        panel_out.to(output.dtype.element_ty),
+                        mask=token_offset < token_count,
+                    )
                 gl.store(
                     correction
                     + slot * u_slot_stride
@@ -695,13 +799,519 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                     mask=token_offset < token_count,
                 )
 
+    if norm_gate is not None:
+        # Loaded only now: held across the panels, the gates cost occupancy.
+        norm_scale = gl.load(norm_weight + output_offsets).to(gl.float32)
+        gates = ()
+        for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+            load_idx = gl.minimum(token_base + token_offset, last_row)
+            gates += (
+                gl.load(
+                    norm_gate
+                    + load_idx * NORM_GATE_ROW_STRIDE
+                    + head_idx * D
+                    + output_offsets
+                ),
+            )
+        # Warps own different value rows of every token's output.
+        gl.barrier()
+        for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+            core = output_rows.index(token_offset).load(compact_layout)
+            rstd = gl.rsqrt(gl.sum(core * core, axis=0) / D + NORM_EPS)
+            gate = gates[token_offset].to(gl.float32)
+            normed = core * rstd * norm_scale * (1.0 / (1.0 + gl.exp(-gate)))
+            gl.store(
+                output + output_base + token_offset * H * D + output_offsets,
+                normed.to(output.dtype.element_ty),
+                mask=token_offset < token_count,
+            )
+
+
+@gluon.jit(
+    launch_metadata=kda_records_launch_metadata,
+    # Strides keep their divisibility specialization so the record and state
+    # loads stay 16 bytes wide; pool sizes and batch bounds change per call.
+    do_not_specialize=[
+        "NUM_POOL_SLOTS",
+        "LOWER_BOUND",
+        "slot_count",
+        "NORM_EPS",
+        "max_row",
+    ],
+)
+def gluon_kda_retained_verify_head_gfx950(
+    mixed_qkv: tl.const,
+    qkv_ring,
+    conv_weights: tl.const,
+    qkv_ring_heads: tl.const,
+    f_a_out: tl.const,
+    f_b_weight: tl.const,
+    beta_logits: tl.const,
+    state_pool: tl.const,
+    read_indices: tl.const,
+    output,
+    correction,
+    query_start_loc,
+    retained_key,
+    retained_decay,
+    retained_length,
+    live_indices,
+    record_slots,
+    u_channel_stride,
+    k_channel_stride,
+    d_page_stride,
+    d_head_stride,
+    d_pos_stride,
+    d_channel_stride,
+    length_stride,
+    live_stride,
+    slot_stride,
+    u_slot_stride,
+    u_head_stride,
+    u_pos_stride,
+    kg_slot_stride,
+    kg_head_stride,
+    kg_pos_stride,
+    read_stride,
+    query_stride,
+    slot_count,
+    max_row,
+    a_log: tl.const,
+    dt_bias: tl.const,
+    norm_gate: tl.const,
+    norm_weight: tl.const,
+    H: gl.constexpr,
+    D: gl.constexpr,
+    TOKENS_PER_SEQUENCE: gl.constexpr,
+    TOKEN_WIDTH: gl.constexpr,
+    MIXED_ROW_STRIDE,
+    QKV_RING_SLOT_STRIDE,
+    CONV_WEIGHT_ROW_STRIDE: gl.constexpr,
+    CONV_WEIGHT_COL_STRIDE: gl.constexpr,
+    QKV_RING_HEAD_STRIDE,
+    QKV_RING_ROW_STRIDE: gl.constexpr,
+    F_A_ROW_STRIDE,
+    BETA_ROW_STRIDE,
+    CAPACITY: gl.constexpr,
+    STAGED_RECORDS: gl.constexpr,
+    STATE_POOL_PAGE_STRIDE,
+    NUM_POOL_SLOTS,
+    HAS_LOWER_BOUND: gl.constexpr,
+    LOWER_BOUND,
+    NORM_GATE_ROW_STRIDE,
+    NORM_EPS,
+    WARPS: gl.constexpr,
+):
+    """Verify one request's candidates for one head in one workgroup.
+
+    The head's whole [V, K] state stays in registers: eight lanes share each
+    value row, so row sums take three lane exchanges, and the tokens walk the
+    state once. A wave pair convolves each of Q, K and V, two channels per
+    lane, carrying the three history rows in registers so that the Q and K
+    norms reduce inside one wave, and one MFMA tile projects the window's
+    gates. The first STAGED_RECORDS accepted records are replayed from LDS,
+    any later ones from global memory. Corrections, outputs and records are
+    stored after the last token; a norm_gate applies the gated output RMSNorm.
+    """
+    gl.static_assert(D == 128, "head verify holds one 128 x 128 state")
+    gl.static_assert(WARPS == 8, "head verify lays the state over eight waves")
+    gl.static_assert(TOKEN_WIDTH == 8, "head verify stages eight token rows")
+    head_idx = gl.program_id(0)
+    sequence_idx = gl.program_id(1).to(gl.int64)
+
+    state_layout: gl.constexpr = gl.BlockedLayout([1, 4], [8, 8], [WARPS, 1], [1, 0])
+    key_layout: gl.constexpr = gl.SliceLayout(0, state_layout)
+    value_layout: gl.constexpr = gl.SliceLayout(1, state_layout)
+    key_offsets = gl.arange(0, D, layout=key_layout)
+    value_offsets = gl.arange(0, D, layout=value_layout)
+    compact_layout: gl.constexpr = gl.BlockedLayout([1], [64], [WARPS], [0])
+    output_offsets = gl.arange(0, D, layout=compact_layout)
+    # One token's [Q | K | V | V, channel], a part per wave pair: the fourth
+    # part rereads V and the second wave of a pair repeats the first.
+    token_layout: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [4, 2], [1, 0])
+    staged_layout: gl.constexpr = gl.BlockedLayout([1, 4], [2, 32], [WARPS, 1], [1, 0])
+    # Buffers index as rows; whole-buffer passes view them in two dims.
+    flat1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    flat2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+
+    token_base = gl.load(query_start_loc + sequence_idx * query_stride).to(gl.int64)
+    token_count = (
+        gl.load(query_start_loc + (sequence_idx + 1) * query_stride).to(gl.int64)
+        - token_base
+    )
+    output_base = (token_base * H + head_idx) * D
+    read_idx = gl.load(read_indices + sequence_idx * read_stride)
+    recurrent_idx = gl.load(live_indices + sequence_idx * live_stride).to(gl.int64)
+    slot = gl.load(record_slots + sequence_idx * slot_stride).to(gl.int64)
+    qkv_ring_head = gl.load(qkv_ring_heads + sequence_idx * QKV_RING_HEAD_STRIDE).to(
+        gl.int64
+    )
+    # Candidates append after the request slot's accepted records. Every
+    # layer shares the slot's count; one outside
+    # [0, CAPACITY - TOKENS_PER_SEQUENCE] overflowed, and the prepare folded
+    # its records into the live page, so none apply.
+    start = gl.load(
+        retained_length + slot * length_stride,
+        mask=(slot >= 0) & (slot < slot_count),
+        other=-1,
+    ).to(gl.int64)
+    start = gl.where((start < 0) | (start > CAPACITY - TOKENS_PER_SEQUENCE), 0, start)
+    valid_read = (
+        (read_idx > 0)
+        & (read_idx < NUM_POOL_SLOTS)
+        & (recurrent_idx > 0)
+        & (recurrent_idx < NUM_POOL_SLOTS)
+        & (slot >= 0)
+        & (slot < slot_count)
+    )
+    RING: gl.constexpr = TOKENS_PER_SEQUENCE + 3
+    valid_head = (qkv_ring_head >= 0) & (qkv_ring_head < RING)
+    valid = (
+        valid_head
+        & (start >= 0)
+        & (token_count >= 0)
+        & (token_count <= TOKENS_PER_SEQUENCE)
+        & (start + token_count <= CAPACITY)
+    )
+    gl.device_assert(valid | ~valid_read, "invalid retained history bounds")
+    live = valid_read & valid & (token_count > 0)
+    # The loads issue before the checks resolve, so their indices stay in
+    # bounds; nothing is stored unless the request is live.
+    last_row = gl.minimum(
+        token_base + gl.minimum(gl.maximum(token_count, 1), TOKENS_PER_SEQUENCE) - 1,
+        max_row,
+    )
+    read_idx = gl.where(valid_read, read_idx, 0)
+    recurrent_idx = gl.where(valid_read, recurrent_idx, 0)
+    slot = gl.where((slot >= 0) & (slot < slot_count), slot, 0)
+    qkv_ring_head = gl.where(valid_read & valid_head, qkv_ring_head, 0)
+    start = gl.where(live, start, 0)
+
+    # Issue the inputs, then the accepted records, then the state, and store
+    # nothing until the state has landed: loads and stores retire through one
+    # in-order counter, so the convolution and the gate projection run while
+    # the state streams in only if no store sits behind it.
+    parts = gl.arange(0, 4, layout=gl.SliceLayout(1, token_layout))[:, None]
+    channels = gl.arange(0, D, layout=gl.SliceLayout(0, token_layout))[None, :]
+    conv_channels = gl.minimum(parts, 2) * (H * D) + head_idx * D + channels
+    token_inputs = ()
+    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+        load_row = gl.minimum(token_base + token_offset, last_row)
+        token_inputs += (
+            gl.load(mixed_qkv + load_row * MIXED_ROW_STRIDE + conv_channels),
+        )
+    qkv_ring_rows = qkv_ring + slot * QKV_RING_SLOT_STRIDE
+    history_row0 = qkv_ring_head - 3
+    history_row0 = gl.where(history_row0 < 0, history_row0 + RING, history_row0)
+    history_row1 = qkv_ring_head - 2
+    history_row1 = gl.where(history_row1 < 0, history_row1 + RING, history_row1)
+    history_row2 = qkv_ring_head - 1
+    history_row2 = gl.where(history_row2 < 0, history_row2 + RING, history_row2)
+    history0 = gl.load(
+        qkv_ring_rows + history_row0 * QKV_RING_ROW_STRIDE + conv_channels
+    ).to(gl.float32)
+    history1 = gl.load(
+        qkv_ring_rows + history_row1 * QKV_RING_ROW_STRIDE + conv_channels
+    ).to(gl.float32)
+    history2 = gl.load(
+        qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + conv_channels
+    ).to(gl.float32)
+    weight_base = conv_weights + conv_channels * CONV_WEIGHT_ROW_STRIDE
+    weight0 = gl.load(weight_base)
+    weight1 = gl.load(weight_base + CONV_WEIGHT_COL_STRIDE)
+    weight2 = gl.load(weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
+    weight3 = gl.load(weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
+
+    gate_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, WARPS]
+    )
+    gate_lhs: gl.constexpr = gl.DotOperandLayout(0, gate_layout, k_width=8)
+    gate_rhs: gl.constexpr = gl.DotOperandLayout(1, gate_layout, k_width=8)
+    rhs_k = gl.arange(0, D, layout=gl.SliceLayout(1, gate_rhs))
+    rhs_n = gl.arange(0, D, layout=gl.SliceLayout(0, gate_rhs))
+    f_b_tile = gl.load(
+        f_b_weight + (head_idx * D + rhs_n)[None, :] * D + rhs_k[:, None]
+    )
+    lhs_tokens = gl.arange(0, 16, layout=gl.SliceLayout(1, gate_lhs))
+    lhs_k = gl.arange(0, D, layout=gl.SliceLayout(0, gate_lhs))
+    f_a_tile = gl.load(
+        f_a_out
+        + gl.minimum(token_base + lhs_tokens, last_row)[:, None] * F_A_ROW_STRIDE
+        + lhs_k[None, :]
+    )
+    gate_tokens = gl.arange(0, 16, layout=gl.SliceLayout(1, gate_layout))[:, None]
+    gate_channels = gl.arange(0, D, layout=gl.SliceLayout(0, gate_layout))
+    gate_bias = gl.load(dt_bias + head_idx * D + gate_channels).to(gl.float32)
+    a_value = gl.exp(gl.load(a_log + head_idx).to(gl.float32))
+    beta_inputs = ()
+    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+        beta_inputs += (
+            gl.load(
+                beta_logits
+                + gl.minimum(token_base + token_offset, last_row) * BETA_ROW_STRIDE
+                + head_idx
+            ),
+        )
+
+    # The epilogue gives each token row to one wave.
+    rows_layout: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [WARPS, 1], [1, 0])
+    row_tokens = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout))[
+        :, None
+    ]
+    row_channels = gl.arange(0, D, layout=gl.SliceLayout(0, rows_layout))[None, :]
+    if norm_gate is not None:
+        gates = gl.load(
+            norm_gate
+            + gl.minimum(token_base + row_tokens, last_row) * NORM_GATE_ROW_STRIDE
+            + head_idx * D
+            + row_channels
+        ).to(gl.float32)
+        norm_scale = gl.load(norm_weight + row_channels).to(gl.float32)
+
+    if STAGED_RECORDS > 0:
+        staged_positions = gl.arange(
+            0, STAGED_RECORDS, layout=gl.SliceLayout(1, staged_layout)
+        ).to(gl.int64)[:, None]
+        staged_channels = gl.arange(0, D, layout=gl.SliceLayout(0, staged_layout)).to(
+            gl.int64
+        )[None, :]
+        staged_live = staged_positions < start
+        staged_u = gl.load(
+            correction
+            + slot * u_slot_stride
+            + head_idx.to(gl.int64) * u_head_stride
+            + staged_positions * u_pos_stride
+            + staged_channels * u_channel_stride,
+            mask=staged_live,
+            other=0.0,
+        )
+        staged_k = gl.load(
+            retained_key
+            + slot * kg_slot_stride
+            + head_idx.to(gl.int64) * kg_head_stride
+            + staged_positions * kg_pos_stride
+            + staged_channels * k_channel_stride,
+            mask=staged_live,
+            other=0.0,
+        )
+        staged_d = gl.load(
+            retained_decay
+            + slot * d_page_stride
+            + head_idx.to(gl.int64) * d_head_stride
+            + staged_positions * d_pos_stride
+            + staged_channels * d_channel_stride,
+            mask=staged_live,
+            other=0.0,
+        )
+
+    running = gl.load(
+        state_pool
+        + recurrent_idx * STATE_POOL_PAGE_STRIDE
+        + head_idx * D * D
+        + value_offsets[:, None] * D
+        + key_offsets[None, :],
+        cache_modifier=".cg",
+    ).to(gl.float32)
+    if not live:
+        if not valid_read:
+            for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+                gl.store(
+                    output + output_base + token_offset * H * D + output_offsets,
+                    0.0,
+                    mask=token_offset < token_count,
+                )
+        return
+
+    # Row 4 * token + part.
+    vectors = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH * 4, D], flat1)
+    vector_rows = vectors.reinterpret(gl.float32, [TOKEN_WIDTH * 4, D], flat2)
+    key_rows = ()
+    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+        current = token_inputs[token_offset].to(gl.float32)
+        convolved = _kda_conv_step(
+            history0, history1, history2, current, weight0, weight1, weight2, weight3
+        )
+        # Verify and recovery must normalize the same activation-dtype K.
+        convolved = convolved.to(mixed_qkv.dtype.element_ty).to(gl.float32)
+        inverse_norm = gl.rsqrt(gl.sum(convolved * convolved, axis=1) + 1e-6)[:, None]
+        normalized = convolved * gl.where(
+            parts == 0,
+            inverse_norm * (D**-0.5),
+            gl.where(parts == 1, inverse_norm, 1.0),
+        )
+        vector_rows.slice(4 * token_offset, 4, dim=0).store(normalized)
+        key_rows += (normalized,)
+        history0 = history1
+        history1 = history2
+        history2 = current
+
+    projected = (
+        cdna4.mfma(f_a_tile, f_b_tile, gl.zeros([16, D], gl.float32, gate_layout))
+        .to(mixed_qkv.dtype.element_ty)
+        .to(gl.float32)
+    )
+    decay_tile = _kda_decay(
+        projected, gate_bias[None, :], a_value, HAS_LOWER_BOUND, LOWER_BOUND
+    )
+    decays = gl.allocate_shared_memory(gl.float32, [16, D], flat1)
+    decays.reinterpret(gl.float32, [16, D], flat2).store(decay_tile)
+    if STAGED_RECORDS > 0:
+        retained_u = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
+        retained_k = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
+        retained_d = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
+        retained_u.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_u)
+        retained_k.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_k)
+        retained_d.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_d)
+    # Each token's correction and output, stored once every token has run.
+    deltas = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
+    outputs = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
+    gl.barrier()
+
+    if STAGED_RECORDS > 0:
+        for position in gl.static_range(STAGED_RECORDS):
+            if position < start:
+                u = retained_u.index(position).load(value_layout)
+                k = retained_k.index(position).load(key_layout)
+                d = retained_d.index(position).load(key_layout)
+                running = running * d[None, :] + u[:, None] * k[None, :]
+    running = kda_retained_panel(
+        running,
+        correction,
+        retained_key,
+        retained_decay,
+        slot,
+        head_idx,
+        start,
+        u_slot_stride,
+        u_head_stride,
+        u_pos_stride,
+        u_channel_stride,
+        kg_slot_stride,
+        kg_head_stride,
+        kg_pos_stride,
+        k_channel_stride,
+        d_page_stride,
+        d_head_stride,
+        d_pos_stride,
+        d_channel_stride,
+        value_offsets,
+        key_offsets,
+        STAGED_RECORDS,
+    )
+
+    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+        q_value = vectors.index(token_offset * 4).load(key_layout)
+        k_value = vectors.index(token_offset * 4 + 1).load(key_layout)
+        value = vectors.index(token_offset * 4 + 2).load(value_layout)
+        decay = decays.index(token_offset).load(key_layout)
+        beta_value = beta_inputs[token_offset].to(gl.float32)
+        beta_value = 1.0 / (1.0 + gl.exp(-beta_value))
+        running *= decay[None, :]
+        running, token_out, delta = _kda_recurrent_step(
+            running,
+            k_value,
+            q_value,
+            value,
+            beta_value,
+            gl.sum(k_value * q_value, axis=0),
+        )
+        deltas.index(token_offset).store(delta)
+        outputs.index(token_offset).store(
+            token_out.to(output.dtype.element_ty).to(gl.float32)
+        )
+    gl.store(
+        retained_decay
+        + slot * d_page_stride
+        + head_idx.to(gl.int64) * d_head_stride
+        + (start + gate_tokens) * d_pos_stride
+        + gate_channels.to(gl.int64)[None, :] * d_channel_stride,
+        decay_tile,
+        mask=gate_tokens < token_count,
+    )
+    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+        live = token_offset < token_count
+        gl.store(
+            retained_key
+            + slot * kg_slot_stride
+            + head_idx.to(gl.int64) * kg_head_stride
+            + (start + token_offset) * kg_pos_stride
+            + (parts * 0 + channels).to(gl.int64) * k_channel_stride,
+            key_rows[token_offset],
+            mask=(parts == 1) & live,
+        )
+        kept_row = qkv_ring_head + token_offset
+        kept_row = gl.where(kept_row >= RING, kept_row - RING, kept_row)
+        gl.store(
+            qkv_ring_rows
+            + kept_row * QKV_RING_ROW_STRIDE
+            + parts * (H * D)
+            + head_idx * D
+            + channels,
+            token_inputs[token_offset].to(qkv_ring.dtype.element_ty),
+            mask=(parts < 3) & live,
+        )
+    gl.barrier()
+
+    row_live = row_tokens < token_count
+    gl.store(
+        correction
+        + slot * u_slot_stride
+        + head_idx.to(gl.int64) * u_head_stride
+        + (start + row_tokens) * u_pos_stride
+        + row_channels.to(gl.int64) * u_channel_stride,
+        deltas.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).load(rows_layout),
+        mask=row_live,
+    )
+    core = outputs.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).load(rows_layout)
+    if norm_gate is not None:
+        rstd = gl.rsqrt(gl.sum(core * core, axis=1) / D + NORM_EPS)[:, None]
+        core = core * rstd * norm_scale * (1.0 / (1.0 + gl.exp(-gates)))
+    gl.store(
+        output + output_base + row_tokens * H * D + row_channels,
+        core.to(output.dtype.element_ty),
+        mask=row_live,
+    )
+
+
+# From four to eight tokens per request and four requests onward, one program
+# per request head beats the value-split panels.
+_HEAD_VERIFY_MIN_TOKENS = 4
+_HEAD_VERIFY_MAX_TOKENS = 8
+_HEAD_VERIFY_MIN_BATCH = 4
+
+
+def _kda_head_verify(batch: int, tokens: int, raw_g_given: bool) -> bool:
+    return (
+        batch >= _HEAD_VERIFY_MIN_BATCH
+        and _HEAD_VERIFY_MIN_TOKENS <= tokens <= _HEAD_VERIFY_MAX_TOKENS
+        and not raw_g_given
+    )
+
+
+def kda_retained_verify_fuses_output_norm_gfx950(
+    batch: int, rows: int, draft_token_num: int, raw_g_given: bool
+) -> bool:
+    """Whether verify applies the gated output norm for ``batch`` requests.
+
+    It does once one program owns each head and the gate is projected in the
+    kernel; next to a separate gate projection the norm costs occupancy.
+    """
+    return batch > 0 and (
+        _kda_head_verify(batch, draft_token_num, raw_g_given)
+        or (
+            _kda_value_splits(batch) == 1
+            and not raw_g_given
+            and _kda_inline_gate(rows, draft_token_num)
+        )
+    )
+
 
 def _launch_kda_verify_gfx950(
     *,
     mixed_qkv: torch.Tensor,
-    original_qkv: torch.Tensor | None,
+    qkv_ring: torch.Tensor,
+    qkv_ring_heads: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_pool: torch.Tensor,
     raw_g: torch.Tensor | None,
     f_a_out: torch.Tensor | None,
     f_b_weight: torch.Tensor | None,
@@ -711,8 +1321,6 @@ def _launch_kda_verify_gfx950(
     state_pool: torch.Tensor,
     read_indices: torch.Tensor,
     correction: torch.Tensor,
-    record_metadata: torch.Tensor,
-    record_stamps: torch.Tensor,
     query_start_loc: torch.Tensor,
     num_heads: int,
     head_dim: int,
@@ -723,38 +1331,124 @@ def _launch_kda_verify_gfx950(
     retained_length,
     live_indices,
     record_slots,
+    output_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
 ) -> torch.Tensor:
     batch = read_indices.numel()
+    norm_gate, norm_weight, norm_eps = output_norm or (None, None, 0.0)
+    if output_norm is not None and (
+        not kda_retained_verify_fuses_output_norm_gfx950(
+            batch, mixed_qkv.shape[0], draft_token_num, raw_g is not None
+        )
+        or norm_gate.shape != (mixed_qkv.shape[0], num_heads * head_dim)
+        or norm_gate.stride(-1) != 1
+        or norm_weight.shape != (head_dim,)
+    ):
+        raise ValueError("fused KDA output norm needs one value split per head")
     output = torch.empty(
         (1, mixed_qkv.shape[0], num_heads, head_dim),
         device=mixed_qkv.device,
         dtype=mixed_qkv.dtype,
     )
-    if not batch:
+    if not batch or not mixed_qkv.shape[0]:
         return output
     if (
         conv_weights.shape != (3 * num_heads * head_dim, 4)
-        or conv_pool.ndim != 3
-        or conv_pool.shape[1] < 3 * num_heads * head_dim
-        or conv_pool.shape[2] != 3
-        or conv_pool.stride()[1:] != (3, 1)
+        or qkv_ring.ndim != 3
+        or qkv_ring.shape[1:] != (draft_token_num + 3, 3 * num_heads * head_dim)
+        or qkv_ring.stride(2) != 1
         or state_pool.stride()[1:] != (head_dim * head_dim, head_dim, 1)
     ):
         raise ValueError(
-            "fused KDA verify requires four-tap convolution and V-major state"
+            "fused KDA verify requires four-tap convolution, a window + 3 row "
+            "pre-convolution ring and V-major state"
         )
-    if raw_g is None and mixed_qkv.shape[0] > _INLINE_GATE_MAX_ROWS:
+    if _kda_head_verify(batch, draft_token_num, raw_g is not None):
+        gluon_kda_retained_verify_head_gfx950[(num_heads, batch)](
+            mixed_qkv,
+            qkv_ring,
+            conv_weights,
+            qkv_ring_heads,
+            f_a_out,
+            f_b_weight,
+            beta_logits,
+            state_pool,
+            read_indices,
+            output,
+            correction,
+            query_start_loc,
+            retained_key,
+            retained_decay,
+            retained_length,
+            live_indices,
+            record_slots,
+            correction.stride(3),
+            retained_key.stride(3),
+            retained_decay.stride(0),
+            retained_decay.stride(1),
+            retained_decay.stride(2),
+            retained_decay.stride(3),
+            retained_length.stride(0),
+            live_indices.stride(0),
+            record_slots.stride(0),
+            correction.stride(0),
+            correction.stride(1),
+            correction.stride(2),
+            retained_key.stride(0),
+            retained_key.stride(1),
+            retained_key.stride(2),
+            read_indices.stride(0),
+            query_start_loc.stride(0),
+            correction.shape[0],
+            mixed_qkv.shape[0] - 1,
+            A_log,
+            dt_bias,
+            norm_gate,
+            norm_weight,
+            H=num_heads,
+            D=head_dim,
+            TOKENS_PER_SEQUENCE=draft_token_num,
+            TOKEN_WIDTH=8,
+            MIXED_ROW_STRIDE=mixed_qkv.stride(0),
+            QKV_RING_SLOT_STRIDE=qkv_ring.stride(0),
+            CONV_WEIGHT_ROW_STRIDE=conv_weights.stride(0),
+            CONV_WEIGHT_COL_STRIDE=conv_weights.stride(1),
+            QKV_RING_HEAD_STRIDE=qkv_ring_heads.stride(0),
+            QKV_RING_ROW_STRIDE=qkv_ring.stride(1),
+            F_A_ROW_STRIDE=f_a_out.stride(0),
+            BETA_ROW_STRIDE=beta_logits.stride(0),
+            CAPACITY=correction.shape[2],
+            STAGED_RECORDS=min(triton.next_power_of_2(correction.shape[2]), 16),
+            STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
+            NUM_POOL_SLOTS=state_pool.shape[0],
+            HAS_LOWER_BOUND=lower_bound is not None,
+            LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
+            NORM_GATE_ROW_STRIDE=0 if norm_gate is None else norm_gate.stride(0),
+            NORM_EPS=norm_eps,
+            WARPS=8,
+            num_warps=8,
+            debug=False,
+            sanitize_overflow=False,
+        )
+        return output
+    if raw_g is None and not _kda_inline_gate(mixed_qkv.shape[0], draft_token_num):
         raw_g = torch.nn.functional.linear(f_a_out, f_b_weight)
         f_a_out = None
         f_b_weight = None
     value_splits = _kda_value_splits(batch)
+    warps = _kda_verify_warps(
+        num_heads,
+        batch,
+        value_splits,
+        draft_token_num,
+        _num_cus(mixed_qkv.device.index),
+    )
     gluon_kda_fused_paged_verify_nostore_vmajor_gfx950[
         (num_heads * value_splits, batch)
     ](
         mixed_qkv,
-        original_qkv,
+        qkv_ring,
         conv_weights,
-        conv_pool,
+        qkv_ring_heads,
         raw_g,
         f_a_out,
         f_b_weight,
@@ -763,8 +1457,6 @@ def _launch_kda_verify_gfx950(
         read_indices,
         output,
         correction,
-        record_metadata,
-        record_stamps,
         query_start_loc,
         retained_key,
         retained_decay,
@@ -789,9 +1481,10 @@ def _launch_kda_verify_gfx950(
         read_indices.stride(0),
         query_start_loc.stride(0),
         correction.shape[0],
-        read_indices.numel() if record_stamps is None else record_stamps.shape[0],
         A_log,
         dt_bias,
+        norm_gate,
+        norm_weight,
         H=num_heads,
         D=head_dim,
         F_A=head_dim,
@@ -801,24 +1494,26 @@ def _launch_kda_verify_gfx950(
         BATCH_TOKENS=4 <= draft_token_num <= 16,
         VALUE_SPLITS=value_splits,
         MIXED_ROW_STRIDE=mixed_qkv.stride(0),
-        ORIGINAL_QKV_ROW_STRIDE=(0 if original_qkv is None else original_qkv.stride(0)),
+        QKV_RING_SLOT_STRIDE=qkv_ring.stride(0),
         CONV_WEIGHT_ROW_STRIDE=conv_weights.stride(0),
         CONV_WEIGHT_COL_STRIDE=conv_weights.stride(1),
-        CONV_POOL_PAGE_STRIDE=conv_pool.stride(0),
-        CONV_POOL_CHANNEL_STRIDE=conv_pool.stride(1),
-        CONV_POOL_HISTORY_STRIDE=conv_pool.stride(2),
+        QKV_RING_HEAD_STRIDE=qkv_ring_heads.stride(0),
+        QKV_RING_ROW_STRIDE=qkv_ring.stride(1),
         GATE_ROW_STRIDE=0 if raw_g is None else raw_g.stride(0),
         F_A_ROW_STRIDE=0 if f_a_out is None else f_a_out.stride(0),
         BETA_ROW_STRIDE=beta_logits.stride(0),
         CAPACITY=correction.shape[2],
-        STAMP_CAPACITY=(
-            correction.shape[2] if record_stamps is None else record_stamps.shape[1]
+        STAGED_RECORDS=_kda_staged_records(
+            correction.shape[2], value_splits, draft_token_num
         ),
         STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
         NUM_POOL_SLOTS=state_pool.shape[0],
         HAS_LOWER_BOUND=lower_bound is not None,
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
-        num_warps=4,
+        NORM_GATE_ROW_STRIDE=0 if norm_gate is None else norm_gate.stride(0),
+        NORM_EPS=norm_eps,
+        WARPS=warps,
+        num_warps=warps,
         num_stages=2,
         debug=False,
         sanitize_overflow=False,
@@ -827,6 +1522,7 @@ def _launch_kda_verify_gfx950(
 
 
 __all__ = [
+    "kda_retained_verify_fuses_output_norm_gfx950",
     "launch_gluon_kda_retained_verify_gfx950",
 ]
 
@@ -834,9 +1530,9 @@ __all__ = [
 def launch_gluon_kda_retained_verify_gfx950(
     *,
     mixed_qkv,
-    original_qkv,
+    qkv_ring,
+    qkv_ring_heads,
     conv_weights,
-    conv_pool,
     raw_g,
     f_a_out,
     f_b_weight,
@@ -852,19 +1548,18 @@ def launch_gluon_kda_retained_verify_gfx950(
     retained_length,
     live_indices,
     record_slots,
-    record_metadata,
-    record_stamps,
     num_heads,
     head_dim,
     draft_token_num,
     lower_bound,
+    output_norm=None,
 ):
-    """Verify from prepared live history while reading convolution at source."""
+    """Launch the gfx950 Gluon fused KDA verify kernel with retained records and QKV ring."""
     validate_kda_retained_verify(
         mixed_qkv,
-        original_qkv,
+        qkv_ring,
+        qkv_ring_heads,
         conv_weights,
-        conv_pool,
         raw_g,
         f_a_out,
         f_b_weight,
@@ -880,17 +1575,15 @@ def launch_gluon_kda_retained_verify_gfx950(
         retained_length,
         live_indices,
         record_slots,
-        record_metadata,
-        record_stamps,
         num_heads,
         head_dim,
         draft_token_num,
     )
     return _launch_kda_verify_gfx950(
         mixed_qkv=mixed_qkv,
-        original_qkv=original_qkv,
+        qkv_ring=qkv_ring,
+        qkv_ring_heads=qkv_ring_heads,
         conv_weights=conv_weights,
-        conv_pool=conv_pool,
         raw_g=raw_g,
         f_a_out=f_a_out,
         f_b_weight=f_b_weight,
@@ -901,8 +1594,6 @@ def launch_gluon_kda_retained_verify_gfx950(
         read_indices=read_indices,
         query_start_loc=query_start_loc,
         correction=correction,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
@@ -912,4 +1603,5 @@ def launch_gluon_kda_retained_verify_gfx950(
         retained_length=retained_length,
         live_indices=live_indices,
         record_slots=record_slots,
+        output_norm=output_norm,
     )

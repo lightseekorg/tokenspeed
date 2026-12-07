@@ -132,9 +132,10 @@ def test_kimi3_latent_projection_dispatch_boundaries(
         (2, 7168, 3584, True),
         (4, 7168, 1536, True),
         (64, 1536, 7168, True),
+        (65, 7168, 1536, True),
         # Buckets slower than hipBLASLt and M past the decode band keep torch.
         (8, 8448, 7168, False),
-        (65, 7168, 1536, False),
+        (257, 7168, 1536, False),
     ],
 )
 def test_decode_gemm_routes_measured_k3_shapes(

@@ -1998,10 +1998,14 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("query_width", [None, 1, 4])
-def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None:
+@pytest.mark.parametrize("fp8_query", [False, True], ids=["bf16", "fp8"])
+def test_qsa_passes_logical_selection_to_kernel(
+    query_width: int | None, fp8_query: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
 
     from tokenspeed_kernel.numerics.torch.attention.qsa import (
+        torch_qsa_fp8_single_tile,
         torch_qsa_selected_attention,
     )
     from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
@@ -2012,19 +2016,21 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
 
     if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
         pytest.skip("PrimTS QSA requires SM100 or SM103")
+    cache_dtype = torch.float8_e4m3fn if fp8_query else torch.bfloat16
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY", "1" if fp8_query else "0")
     plan = make_mha_memory_plan(
         size=512,
         prefix_granularity=64,
         layer_num=1,
         kv_heads=1,
         head_dim=256,
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
     )
     _, pool = make_pool(
         MHATokenToKVPool,
         plan,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
         head_num=1,
         head_dim=256,
         layer_num=1,
@@ -2038,16 +2044,18 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         attn_tp_size=1,
     )
     config = replace(
-        _qsa_config(kernel_page_size=64, max_bs=2, spec=4),
+        _qsa_config(kernel_page_size=64, max_bs=2, spec=query_width or 4),
         device="cuda",
+        kv_cache_dtype=cache_dtype,
         context_len=512,
         components=(spec,),
     )
     router = attention_registry.create_paged_router(
         config, AttentionArch.MHA, backend_name="qsa"
     )
-    router.set_cache_pool(pool)
-    router.init_cuda_graph_state(2)
+    root = Qwen4ExpBackend(config, router, None, None)
+    root.set_cache_pool(pool)
+    root.init_cuda_graph_state(2)
     backend = router.leaves[FULL_ATTENTION]
     lengths = (3, 2) if query_width is None else (query_width, query_width)
     rows = sum(lengths)
@@ -2121,7 +2129,7 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         reset_draft_tags=None,
     )
     ctx = ForwardContext(
-        attn_backend=router,
+        attn_backend=root,
         token_to_kv_pool=pool,
         bs=2,
         num_extends=2 if query_width is None else 0,
@@ -2142,12 +2150,30 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         rotary_emb=None,
         qk_norm=None,
     )
+    layer.bind_cache_group(FULL_ATTENTION)
     k, v = pool.get_kv_buffer(0)
     torch.manual_seed(91)
-    k.copy_(torch.randn_like(k) * 0.25)
-    v.copy_(torch.randn_like(v) * 0.25)
+    k.copy_(torch.randn(k.shape, dtype=torch.bfloat16, device=k.device) * 0.25)
+    v.copy_(torch.randn(v.shape, dtype=torch.bfloat16, device=v.device) * 0.25)
     q = torch.randn(rows, 8, 256, dtype=torch.bfloat16, device="cuda")
-    expected = torch_qsa_selected_attention(q, k, v, slots, 1 / 16, 1.0, 1.0).flatten(1)
+    if fp8_query:
+        k_rows = torch.randn(rows, 256, dtype=torch.bfloat16, device=k.device) * 0.25
+        v_rows = torch.randn_like(k_rows) * 0.25
+        prepared = layer.prologue(q, k_rows, v_rows, logical, ctx).q.view_as(q)
+        assert prepared.dtype is torch.bfloat16
+        q = prepared
+        expected = torch_qsa_fp8_single_tile(
+            q.to(torch.float8_e4m3fn),
+            k.to(torch.bfloat16),
+            v.to(torch.bfloat16),
+            slots,
+            1 / 16,
+            1.0,
+        ).flatten(1)
+    else:
+        expected = torch_qsa_selected_attention(
+            q, k, v, slots, 1 / 16, 1.0, 1.0
+        ).flatten(1)
     with kernel_override(
         "attention", "qsa_sparse_attention", "flashinfer_prims_qsa_sparse_attention"
     ):
@@ -2162,13 +2188,13 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         MHATokenToKVPool,
         plan,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
         head_num=1,
         head_dim=256,
         layer_num=1,
         rank=0,
     )
-    router.set_cache_pool(replacement)
+    root.set_cache_pool(replacement)
     ctx.token_to_kv_pool = replacement
     del k, v, pool
     gc.collect()
@@ -3759,7 +3785,7 @@ def test_ple_hot_cache_cli_rejects_targets_without_ple(tmp_path, qwen4_exp):
     )
     config.save_pretrained(tmp_path)
     args = prepare_server_args(["--model", str(tmp_path), "--enable-ple-hot-cache"])
-    with pytest.raises(ValueError, match="requires a Qwen4-Exp target model with PLE"):
+    with pytest.raises(ValueError, match="requires a Qwen4 target model with PLE"):
         load_model_config(args, args.model, draft_of=None)
 
 

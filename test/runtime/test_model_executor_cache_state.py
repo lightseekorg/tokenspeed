@@ -177,6 +177,8 @@ def test_remote_slot_preparation_orders_behind_the_default_stream(monkeypatch):
             trace.append(("wait", stream))
 
     class _Backend:
+        needs_remote_cache_admissions = False
+
         def prepare_remote_cache_slots(self, slots):
             trace.append(("prepare", slots))
 
@@ -191,7 +193,7 @@ def test_remote_slot_preparation_orders_behind_the_default_stream(monkeypatch):
         lambda stream: (trace.append(("on", stream)), nullcontext())[1],
     )
 
-    executor.prepare_remote_cache_slots([3, 5])
+    executor.prepare_remote_cache_slots([3, 5], remote_prefill=SimpleNamespace())
 
     assert trace == [
         ("wait", "default"),

@@ -20,6 +20,8 @@
 
 """Layered convolution, retained recurrence and prefill ownership references."""
 
+from numbers import Integral
+
 import torch
 
 
@@ -92,11 +94,23 @@ def checked_convolution(raw, conv, *, conv_weights, bias, prefill):
             ),
         ).T.reshape_as(raw)
     else:
+        from tokenspeed_kernel.ops.attention.kda import KdaQkvRing
+
+        # Each request's ring holds its taps before row 3, as a first round's
+        # prepare seeds it.
+        ring = torch.zeros(
+            batch, width + 3, channels, device=raw.device, dtype=conv.dtype
+        )
+        ring[:, :3] = conv.transpose(1, 2)
+        heads = torch.full((batch,), 3, device=raw.device, dtype=torch.int32)
         actual = kda_verify_conv_update(
             rows,
             conv_weights,
-            pool,
             pages,
+            live_indices=pages,
+            qkv_ring=KdaQkvRing(ring, heads),
+            record_slots=pages - 1,
+            page_count=pool.shape[0],
             num_heads=channels // (3 * 128),
             head_dim=128,
             draft_token_num=width,
@@ -126,6 +140,7 @@ def kda_prefill_reference(
     dt_bias,
     lower_bound,
     solution,
+    fused_conv=False,
 ):
     """Isolate prefill page ownership using the selected unchanged scan.
 
@@ -133,16 +148,36 @@ def kda_prefill_reference(
     convolution and raw windows are independently checked above. This reference
     tests materialization/store/reset and graph routing, not the scan's internal
     BF16 chunk arithmetic; standalone kernel tests cover that numerical contract.
+    ``fused_conv`` mirrors a forward whose scan applies the convolution itself
+    where it can (``kda_paged_prefill_fuses_conv``), so the scan's own rounded
+    producer values feed the recurrence.
     """
-    from tokenspeed_kernel.ops.attention.kda import kda_paged_prefill
+    from tokenspeed_kernel.ops.attention.kda import (
+        KdaPrefillConv,
+        kda_paged_prefill,
+        kda_paged_prefill_fuses_conv,
+    )
 
     batch, width, _ = raw.shape
     heads, dim = state.shape[1:3]
     convolved, windows = checked_convolution(
         raw, conv, conv_weights=conv_weights, bias=bias, prefill=True
     )
+    scan_conv = None
+    if (
+        fused_conv
+        and bias is None
+        and kda_paged_prefill_fuses_conv(raw.dtype, solution=solution)
+    ):
+        scan_conv = KdaPrefillConv(
+            conv_weights,
+            torch.cat((torch.zeros_like(conv[:1]), conv)),
+            torch.arange(1, batch + 1, device=raw.device, dtype=torch.int32),
+            torch.ones(batch, device=raw.device, dtype=torch.bool),
+        )
     q, k, v = [
-        part.reshape(1, batch * width, heads, dim) for part in convolved.chunk(3, -1)
+        part.reshape(1, batch * width, heads, dim)
+        for part in (raw if scan_conv is not None else convolved).chunk(3, -1)
     ]
     bounds_cpu = torch.arange(batch + 1, dtype=torch.int64) * width
     result = kda_paged_prefill(
@@ -157,9 +192,12 @@ def kda_prefill_reference(
         cu_seqlens=bounds_cpu.to(raw.device),
         cu_seqlens_cpu=bounds_cpu,
         capacity=None,
+        plan=None,
+        plan_layer=0,
         lower_bound=lower_bound,
         solution=solution,
         recurrent_layout="v_major",
+        conv=scan_conv,
     )
     return (
         result.out.reshape(batch, width, heads, dim),
@@ -222,3 +260,25 @@ def kda_torch_reference(
         )
         states.append(state.clone())
     return torch.stack(outputs, 1), torch.stack(states, 1), windows
+
+
+def kda_logical_conv(backend, layer, pages, slots):
+    """Return active conv taps from the slot's QKV ring when seeded, else its page."""
+    scalar = isinstance(pages, Integral)
+    page_ids = [int(pages)] if scalar else pages
+    slot_ids = [int(slots)] if scalar else slots
+    conv = backend.kv_pool.get_component(layer, "conv_state")[page_ids].clone()
+    if backend._qkv_ring is not None:
+        ring = backend._qkv_ring[:, backend._descriptor_row_by_layer[layer]]
+        rows = ring.shape[1]
+        slot_list = (
+            slot_ids.tolist() if isinstance(slot_ids, torch.Tensor) else slot_ids
+        )
+        states = backend._retained_slot_state[slot_ids, 1].tolist()
+        for row, (slot, qkv_ring_state) in enumerate(
+            zip(slot_list, states, strict=True)
+        ):
+            if qkv_ring_state:
+                head = qkv_ring_state - 1
+                conv[row] = ring[slot, [(head - 3 + i) % rows for i in range(3)]].T
+    return conv[0] if scalar else conv

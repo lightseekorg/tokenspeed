@@ -38,6 +38,7 @@ from tokenspeed.runtime.execution.distributed_initializer import (
     DistributedConfig,
     DistributedInitializer,
 )
+from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
 from tokenspeed.runtime.utils.server_args import (
@@ -115,6 +116,11 @@ def load_model_config(
     quantization = server_args.quantization
     dtype = server_args.dtype
     revision = server_args.revision
+    context_length = server_args.max_model_len
+    dflash = draft_of is not None and server_args.speculative_algorithm == "DFLASH"
+    if dflash:
+        # Target sets the context; draft capacity is checked against it below.
+        context_length = None
     if draft_of is not None:
         quantization = server_args.speculative_draft_model_quantization
         # A revision is a branch, tag, or commit of one repository, so only a
@@ -129,13 +135,27 @@ def load_model_config(
         model_path,
         trust_remote_code=server_args.trust_remote_code,
         revision=revision,
-        context_length=server_args.max_model_len,
+        context_length=context_length,
         model_override_args=server_args.hf_overrides,
         dtype=dtype,
         quantization=quantization,
         server_args=server_args,
         is_draft_worker=draft_of is not None,
     )
+    if dflash:
+        # A DeepSeek YaRN draft covers its native table, whatever it declares.
+        hf_config = config.hf_config
+        rope_scaling = getattr(hf_config, "rope_parameters", None)
+        if rope_scaling is None:
+            rope_scaling = getattr(hf_config, "rope_scaling", None)
+        capacity = deepseek_yarn_native_positions(rope_scaling) or config.context_len
+        if capacity < draft_of.context_len:
+            raise ValueError(
+                f"DFlash draft covers {capacity} positions, but the target "
+                f"context is {draft_of.context_len} tokens."
+            )
+        config.context_len = draft_of.context_len
+        hf_config.dflash_target_context_len = draft_of.context_len
     if draft_of is not None:
         # Declared on every draft's config (a draft has no config class that
         # declares it). Only a draft with decode monokernels of a target they
@@ -341,6 +361,7 @@ def scheduler_config_from_args(
         demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
         prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+        evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
         prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
         prefix_cache_gds_disk_block_costs=(
             [

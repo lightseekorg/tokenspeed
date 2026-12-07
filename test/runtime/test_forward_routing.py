@@ -26,12 +26,22 @@ point (``execute``) rather than a hand-built dispatcher.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+import torch
+from tokenspeed_engine.scheduler import (
+    AttnKind,
+    CacheGroupConfig,
+    RequestSpec,
+    Scheduler,
+    SchedulerConfig,
+)
 
 from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
 from tokenspeed.runtime.execution.device import DeviceHandle, DeviceRole
+from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.types import PlannedForward
 
 
@@ -44,15 +54,9 @@ def _execute(handle, plan, planned):
 
 
 class _PrefillPeer:
-    """A P-role transfer peer (``TransferPeer``)."""
+    """A P-role transfer peer (``TransferPeer``, no ``execute``)."""
 
     mode = "prefill"
-
-    def __init__(self, trace) -> None:
-        self._trace = trace
-
-    def execute(self, op) -> None:
-        self._trace.append(("send-kv", op))
 
 
 class _DecodePeer:
@@ -63,7 +67,10 @@ class _DecodePeer:
     def __init__(self, trace) -> None:
         self._trace = trace
 
-    def execute(self, op) -> None:
+    def execute(self, op, *, landing_fences, fence_device=None) -> None:
+        del op, fence_device
+        for fence in landing_fences:
+            fence.synchronize()
         self._trace.append("rdma")
 
 
@@ -83,10 +90,13 @@ def _handle(trace, kv_transfer=None):
             # A drafter's pending round, finished before every task but a
             # forward.
             complete_pending_drafting=lambda: trace.append("settle"),
-            prepare_remote_cache_slots=lambda rows: trace.append(("slots", rows)),
+            prepare_remote_cache_slots=lambda rows, *, remote_prefill: trace.append(
+                ("slots", rows)
+            ),
             reset_remote_prefill_cache_lengths=lambda op: trace.append("seed-lengths"),
         ),
         kv_transfer=kv_transfer,
+        fence_l2_transfers_before_forward=False,
     )
 
 
@@ -187,52 +197,47 @@ def test_decode_node_masks_local_batches_with_the_batch_grammar():
     assert trace[0][1] == "GRAMMAR"
 
 
-def test_prefill_node_sends_remote_decodes_from_the_plan_stream():
-    """P role: a completed prompt's decode happens on the peer, so its KV
-    goes out — on the plan's own stream, beside whatever forward runs."""
+def test_prefill_node_does_not_publish_remote_decodes_on_the_forward_thread():
+    """P role: completed prompts' remote decodes publish on the control thread
+    off the forward queue; DeviceHandle launches only the forward."""
     trace = []
     remote_decode = SimpleNamespace(request_ids=["done"])
 
     pending = _execute(
-        _handle(trace, _PrefillPeer(trace)),
+        _handle(trace, _PrefillPeer()),
         _plan(remote_decode=remote_decode),
         _planned(num_extends=1),
     )
 
-    # The send reads KV that earlier forwards wrote, so it goes behind them
-    # — ahead of this round's batch, whose KV it does not read (the
-    # scheduler held it until the final chunk's result landed). Handed over
-    # without waiting, exactly like the forward itself.
     assert pending is not None
-    assert trace[:2] == ["settle", ("send-kv", remote_decode)]
+    assert len(trace) == 1
+    assert trace[0][0] == "forward"
+    assert trace[0][2]["capture_next_input_ids"] is True
 
 
-def test_remote_decodes_go_out_even_on_an_idle_round():
-    """A DP-idle or frozen round has no batch (planned=None), but the plan's
-    remote decodes are the plan's own work: a rank that reports idle over
-    one must still send it, or the request strands."""
+def test_remote_decode_only_plan_is_a_noop_on_the_device():
+    """A plan carrying only remote_decode performs no device work."""
     trace = []
     remote_decode = SimpleNamespace(request_ids=["done"])
 
     result = _execute(
-        _handle(trace, _PrefillPeer(trace)), _plan(remote_decode=remote_decode), None
+        _handle(trace, _PrefillPeer()), _plan(remote_decode=remote_decode), None
     )
 
     assert result is None
-    assert trace == ["settle", ("send-kv", remote_decode)]
+    assert trace == []
 
 
 def test_prefill_node_captures_next_input_ids_for_the_bootstrap_payload():
     trace = []
-    peer = _PrefillPeer(trace)
+    peer = _PrefillPeer()
 
     pending = _execute(_handle(trace, peer), _plan(), _planned(num_extends=1))
 
     assert pending is not None
-    # A pending draft round finishes before the prefill chunk; the host
-    # armed the chunk's layerwise streaming when it handed the plan over.
-    assert trace[0] == "settle"
-    assert trace[1][2]["capture_next_input_ids"] is True
+    assert len(trace) == 1
+    assert trace[0][0] == "forward"
+    assert trace[0][2]["capture_next_input_ids"] is True
 
 
 def test_a_failed_transfer_submission_fails_the_plan():
@@ -240,17 +245,28 @@ def test_a_failed_transfer_submission_fails_the_plan():
     so a submission that RAISED produces no event: it raises from the plan's
     ``execute`` instead of being swallowed."""
     trace = []
-    peer = _PrefillPeer(trace)
+    peer = _DecodePeer(trace)
 
-    def _boom(op):
-        raise RuntimeError("no bootstrap sender")
+    def _boom(op, *, landing_fences, fence_device=None):
+        del op, landing_fences, fence_device
+        raise RuntimeError("no bootstrap receiver")
 
     peer.execute = _boom
     handle = _handle(trace, peer)
-    with pytest.raises(RuntimeError, match="no bootstrap sender"):
+    executor = handle._executor
+    executor.execution_stream = object()
+    executor.default_stream = SimpleNamespace(wait_stream=lambda stream: None)
+    executor.device_module = SimpleNamespace(
+        Event=lambda: SimpleNamespace(
+            record=lambda stream: None,
+            synchronize=lambda: None,
+        )
+    )
+    remote_prefill = SimpleNamespace(request_pool_indices=[3], num_extends=lambda: 1)
+    with pytest.raises(RuntimeError, match="no bootstrap receiver"):
         _execute(
             handle,
-            _plan(remote_decode=SimpleNamespace(request_ids=["x"])),
+            _plan(remote_prefill=remote_prefill),
             None,
         )
 
@@ -263,7 +279,7 @@ def test_role_values_are_the_disaggregation_modes():
 
 def test_the_attached_peer_fixes_the_role():
     assert _handle([]).role is DeviceRole.PLAIN
-    assert _handle([], _PrefillPeer([])).role is DeviceRole.PD_PREFILL
+    assert _handle([], _PrefillPeer()).role is DeviceRole.PD_PREFILL
     assert _handle([], _DecodePeer([])).role is DeviceRole.PD_DECODE
 
 
@@ -272,3 +288,170 @@ def test_an_unrecognized_transfer_peer_is_refused():
     type fails at startup rather than at the first transfer."""
     with pytest.raises(TypeError, match="transfer peer"):
         _handle([], SimpleNamespace())
+
+
+def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_round():
+    """Prefill bootstrap completes the drafter round before copying
+    ``future_input_map`` and recording the result fence, so KV and bootstrap
+    candidates (such as EAGLE-Harness's verify tree) are both covered by
+    ``copy_event``."""
+    cfg = SchedulerConfig()
+    cfg.prefix_granularity = 16
+    cfg.max_scheduled_tokens = 16
+    cfg.max_batch_size = 4
+    cfg.max_resident_requests = 4
+    cfg.num_device_pages = 8
+    cfg.num_snapshot_pages = 1
+    cfg.disable_l2_cache = True
+    cfg.cache_groups = [
+        CacheGroupConfig(
+            group_id="kv",
+            block_granularity=16,
+            total_pages=8,
+            attn_kind=AttnKind.Full,
+        )
+    ]
+    scheduler = Scheduler(cfg)
+    req = RequestSpec()
+    req.request_id = "r0"
+    req.tokens = [1, 2, 3, 4]
+    scheduler.submit_requests([req])
+    forward_op = scheduler.next_execution_plan().forward[0]
+    slot = forward_op.request_pool_indices[0]
+
+    trace: list[str] = []
+    future_input_map = torch.full((4, 3), -1, dtype=torch.int32)
+
+    class _Event:
+        def record(self) -> None:
+            trace.append("record_event")
+
+    class _Drafter:
+        def prepare_request_state(self, *args) -> None:
+            pass
+
+        def prepare_round_sampling(self, *args) -> None:
+            pass
+
+        def finish_round(self, ctx, graph_bs) -> None:
+            trace.append("finish_round")
+
+        def complete_round(self) -> None:
+            trace.append("complete_round")
+            future_input_map[slot] = torch.tensor([11, 22, 33], dtype=torch.int32)
+
+    class _ForwardStep:
+        draft_overlap = None
+        last_graph_bs = None
+
+        def __call__(self, *, settle, **kwargs):
+            settle()
+            trace.append("forward_step")
+            return (
+                torch.tensor([7], dtype=torch.int32),
+                torch.tensor([1], dtype=torch.int32),
+                None,
+                None,
+                None,
+            )
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cpu"
+    executor.device_module = SimpleNamespace(
+        stream=lambda _s: nullcontext(),
+        Event=_Event,
+    )
+    executor.execution_stream = SimpleNamespace(wait_stream=lambda _s: None)
+    executor.default_stream = object()
+    executor.log_step = 0
+    executor.config = SimpleNamespace(
+        output_length=1,
+        query_shard_size=1,
+        query_shard_rank=0,
+        overlap_schedule_depth=0,
+        spec_algo="eagle_harness",
+        spec_num_tokens=3,
+        grammar_backend="none",
+    )
+    executor.forward_step = _ForwardStep()
+    executor.drafter = _Drafter()
+    executor.dspark_context_producer = None
+    executor.tree_spec = None
+    executor.nan_guard = SimpleNamespace(reset=lambda _bs: None, flags_cpu=None)
+    executor.request_ends = torch.zeros(4, dtype=torch.bool)
+    executor.token_to_kv_pool = None
+    executor.memory_saver_adapter = SimpleNamespace(
+        named_region=lambda _name: nullcontext()
+    )
+    executor._cache_runtime_contract = SimpleNamespace(
+        group_specs=(SimpleNamespace(group_id="kv", attn_kind="full"),),
+        virtual_block_counts={"kv": 8},
+    )
+    executor._validate_page_ids = False
+    executor.attn_backend = SimpleNamespace(
+        skips_incomplete_prefill_outputs=False,
+        reset_request_workspace=lambda *a, **k: None,
+        reset_execution_workspace=lambda *a, **k: None,
+    )
+    executor.model_runner = SimpleNamespace(
+        mapping=SimpleNamespace(requires_forward_coordination=False)
+    )
+    executor.mm_runtime = SimpleNamespace(
+        build_positions_override=lambda **k: None,
+    )
+    executor.sampling_backend = SimpleNamespace(
+        config=SimpleNamespace(synthetic_acceptance_length=None),
+        set_prefill_chunks=lambda *a: None,
+        prepare_step=lambda **k: None,
+        get_packed_output_d2h=lambda *a: None,
+    )
+    executor.runtime_states = SimpleNamespace(
+        vocab_size=128,
+        future_input_map=future_input_map,
+        valid_cache_lengths=torch.zeros(4, dtype=torch.int32),
+        draft_probs=None,
+        future_draft_q=None,
+        bind_stop_criteria=lambda *a: None,
+    )
+    req_pool_indices_buf = torch.tensor([slot, 0, 0, 0], dtype=torch.int64)
+    executor.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=req_pool_indices_buf,
+        state_write_req_pool_indices_buf=req_pool_indices_buf,
+        input_lengths_buf=torch.tensor([4, 0, 0, 0], dtype=torch.int32),
+        input_ids_buf=torch.zeros(16, dtype=torch.int32),
+        extend_prefix_lens_buf=torch.zeros(4, dtype=torch.int32),
+        extend_prefix_lens_cpu=torch.zeros(4, dtype=torch.int32),
+        extend_seq_lens_buf=torch.tensor([4, 0, 0, 0], dtype=torch.int32),
+        extend_seq_lens_cpu=torch.tensor([4, 0, 0, 0], dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros(4, dtype=torch.int32),
+        extend_prompt_lens_cpu=torch.tensor([4, 0, 0, 0], dtype=torch.int32),
+        extend_state_checkpoint_lens_cpu=torch.zeros(4, dtype=torch.int32),
+        fill_input_buffers=lambda **k: None,
+        fresh_execution_slots=lambda: torch.empty(0, dtype=torch.int64),
+        load_round_inputs=lambda *a, **k: None,
+    )
+    executor._reset_valid_cache_length = lambda _op: None
+    executor._state_group_ids = lambda: ()
+    executor._input_logprob_rows = lambda *a: None
+    executor._log_dp_sampling_route = lambda *a: None
+    executor._update_runtime_state = lambda **k: None
+    executor.complete_pending_drafting = lambda: None
+    executor.grammar_runtime = None
+
+    result = executor.execute_forward_op(
+        forward_op,
+        sampling_params_list=[SimpleNamespace()],
+        capture_next_input_ids=True,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[SimpleNamespace()],
+        admission_ids=[1],
+    )
+
+    assert result.next_input_ids is not None
+    assert result.next_input_ids.tolist() == [[11, 22, 33]]
+    assert trace.index("finish_round") < trace.index("complete_round")
+    assert trace[-1] == "record_event"
+    assert trace.index("complete_round") < len(trace) - 1

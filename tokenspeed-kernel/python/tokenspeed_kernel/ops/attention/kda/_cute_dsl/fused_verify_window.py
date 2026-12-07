@@ -23,16 +23,18 @@
 Contract: the split producers (the gate projection ``f_a @ f_b.T`` and
 ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for windows
 of 2 to 16 tokens, in one launch, and with the layer's output norm the gated
-RMSNorm after it. Outputs and records match theirs, the pre-convolution rows
-are retained for commit, and the checkpoint and the convolution state are
-read only.
+RMSNorm after it. Outputs and records match theirs, convolution taps are read
+from the slot's QKV ring, the raw pre-convolution rows are appended to the ring
+for commit, and the checkpoint is read only.
 
 The window math and its shared-memory layout are RecoverSsmVerify's: one CTA
 per (value tile, request, head). The C = 128 / VT tiles of a head form a
 cluster that shares the producers. CTA r convolves q and k channels
 [r VT, (r + 1) VT) and its own v tile, projects the gate for keys
 [r VT, (r + 1) VT), and stores the BF16 rows, rounded as the split producers
-store them, into the token rows of every CTA of the cluster. With the output
+store them, into the token rows of every CTA of the cluster. A whole-head tile
+(VT = 128) instead projects the gate on tensor cores from f_b fragments it
+holds in registers, which keeps its footprint at two CTAs per SM. With the output
 norm, each warp of 32 value channels stores its tokens' sums of squares to
 every CTA of the cluster, and each CTA adds the head's four sums in order,
 as the one-token kernel does. Both exchanges are asynchronous stores that
@@ -40,9 +42,10 @@ the receiving CTA's mbarrier counts, so a CTA waits only for its own rows.
 
 Before the programmatic dependency wait a CTA reads only what the previous
 launch does not write: the batch layout, its checkpoint tile and f_b rows
-(bulk copies into shared memory), the convolution taps and history, and the
-gate and norm parameters. Those loads are first used after the wait, and
-every read of the projection rows is issued right after it.
+(bulk copies into shared memory, or a whole-head tile's MMA fragments into
+registers), the ring taps and history, and the gate and norm parameters. Those
+loads are first used after the wait, and every read of the projection rows is
+issued right after it.
 """
 
 from __future__ import annotations
@@ -53,15 +56,20 @@ import cutlass
 import torch
 from cuda.bindings.driver import CUstream
 from cutlass import BFloat16, Float32, Int32, Int64, const_expr, cute
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
-from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm, KdaRetainedHistory
+from tokenspeed_kernel.ops.attention.kda import (
+    KdaOutputNorm,
+    KdaQkvRing,
+    KdaRetainedHistory,
+)
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_step import (
     _DTYPES,
     CONV_TAPS,
     _bf16,
+    _check_output,
     _check_output_norm,
-    _check_records,
     _silu,
     _transpose_sum,
     fused_verify_step_supported,
@@ -80,15 +88,24 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _round_up,
     _rsqrt,
     _store_if,
+    _unpack,
     _unpack_bf16x4,
     _value_tile_rows,
 )
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 
-__all__ = ["fused_verify_window", "fused_verify_window_supported"]
+__all__ = [
+    "fused_verify_window",
+    "fused_verify_window_serves",
+    "fused_verify_window_supported",
+]
 
 DIM = 128
 GATE_RANK = 128
 MAX_WINDOW = 16
+# Past 16 requests the split producers' GEMM outruns the per-head
+# CUDA-core projection (GB300 W=8: 0.86x at 16, 1.05x at 32).
+CLUSTER_TILE_MAX_BATCH = 16
 # The head's value channels in groups of one warp; the norm adds their sums in order.
 NORM_GROUPS = DIM // 32
 
@@ -104,12 +121,30 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
 
 @dsl_user_op
 def _store_shared_bf16(byte_addr: Int32, value: Float32, *, loc=None, ip=None):
-    """Store an FP32 value that is already a BF16 number as BF16 in shared memory."""
+    """Store an FP32 value in shared memory as BF16, rounded to nearest."""
     _asm(
         None,
         [Int32(byte_addr), Float32(value)],
         "{ .reg .b16 x; cvt.rn.bf16.f32 x, $1; st.shared.b16 [$0], x; }",
         "r,f,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _copy_shared_to_global_b128(
+    live: Int32, src_byte_addr: Int32, dst_byte_addr: Int64, *, loc=None, ip=None
+):
+    """Copy 16 bytes from shared to global memory when live."""
+    _asm(
+        None,
+        [Int32(live), Int32(src_byte_addr), Int64(dst_byte_addr)],
+        "{ .reg .pred p; .reg .b32 a, b, c, d; setp.ne.b32 p, $0, 0; "
+        "@p ld.shared.v4.b32 {a, b, c, d}, [$1]; "
+        "@p st.global.v4.b32 [$2], {a, b, c, d}; }",
+        "r,r,l,~{memory}",
         True,
         loc,
         ip,
@@ -189,6 +224,26 @@ def _pack_bf16x2(low: Float32, high: Float32, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _mma_bf16(a, b, c, *, loc=None, ip=None):
+    """One m16n8k16 BF16 tensor-core product with FP32 accumulation: ``a @ b + c``.
+
+    ``a`` holds a lane's four A words, ``b`` its two B words and ``c`` its four
+    accumulators, in the PTX fragment layout of ``mma.m16n8k16``.
+    """
+    value = _asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [Int32(x) for x in a] + [Int32(x) for x in b] + [Float32(x) for x in c],
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};",
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
+        False,
+        loc,
+        ip,
+    )
+    return _unpack(value, 4, loc, ip)
+
+
+@dsl_user_op
 def _store_shared_f32(byte_addr: Int32, value: Float32, *, loc=None, ip=None):
     _asm(
         None,
@@ -219,10 +274,11 @@ class FusedVerifyWindow(RecoverSsmVerify):
         capacity: int,
         bounded_gate: bool,
         factored: bool,
-        has_metadata: bool,
         gated_norm: bool,
         smem_floor: int,
         copy_records: bool,
+        enable_pdl: bool,
+        compile_row_pitch: bool = False,
     ) -> None:
         super().__init__(
             DIM,
@@ -232,21 +288,35 @@ class FusedVerifyWindow(RecoverSsmVerify):
             capacity,
             bounded_gate,
             factored,
-            has_metadata,
         )
+        self.enable_pdl = enable_pdl
         self.heads = heads
         self.width = heads * DIM
+        # Compile contiguous row pitch as an INT32 constant when enabled to avoid
+        # INT64 stride math on tap/ring addresses (row < R = W + 3 cannot overflow).
+        self.row_pitch = 3 * self.width if compile_row_pitch else None
         self.cluster = DIM // value_tile_rows
         self.gated_norm = gated_norm
+        # Staging a whole head's f_b or ring rows would cost the CTA its second slot per SM.
+        self.tensor_gate = value_tile_rows == DIM
+        # Stage raw QKV ring rows in SMEM for 64-row tiles so stores coalesce into
+        # 16-byte writes after the barrier; candidate t sits at ``token_ring + t * 3 * VT``.
+        self.stage_ring = value_tile_rows == 64
+        if self.stage_ring:
+            self.token_ring = _round_up(self.token_elems, 64)
+            staged = self.token_ring + 3 * value_tile_rows * window
+            self.smem_bytes += 2 * (staged - self.token_elems)
+            self.token_elems = staged
         # Channel c < 3 VT of a CTA: q, k, then v channels value_start + c % VT.
         self.conv_items = (3 * value_tile_rows + THREADS - 1) // THREADS
-        # The CTA's f_b rows, staged before the dependency wait past the
-        # checkpoint rows of the tile, which phase 1 fills only after the
-        # gate projection.
-        weight_words = value_tile_rows * GATE_RANK // 2
-        tile_words = max(self.tile_words, value_tile_rows * DIM + weight_words)
-        self.smem_bytes += 4 * (tile_words - self.tile_words)
-        self.tile_words = tile_words
+        if not self.tensor_gate:
+            # The CTA's f_b rows, staged before the dependency wait past the
+            # checkpoint rows of the tile, which phase 1 fills only after the
+            # gate projection.
+            weight_words = value_tile_rows * GATE_RANK // 2
+            tile_words = max(self.tile_words, value_tile_rows * DIM + weight_words)
+            self.smem_bytes += 4 * (tile_words - self.tile_words)
+            self.tile_words = tile_words
         if copy_records:
             assert value_tile_rows == 64 and self.history_rows > 0
             self.copy_records = True
@@ -278,6 +348,12 @@ class FusedVerifyWindow(RecoverSsmVerify):
         if gated_norm:
             self.norm_words = _round_up(NORM_GROUPS * window, 4)
             self.smem_bytes += 4 * self.norm_words + 16
+
+    def _ring_row_offset(self, row: Int32, qkv_ring_row_stride: Int64):
+        """Elements from a slot's first ring row to its row ``row``."""
+        if self.row_pitch is not None:
+            return row * Int32(self.row_pitch)
+        return Int64(row) * qkv_ring_row_stride
 
     @cute.jit
     def _publish_pairs(self, row_addr: Int32, values, lane: Int32, barrier_addr: Int32):
@@ -316,32 +392,24 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self,
         qkv: cute.Tensor,
         conv_weights: cute.Tensor,
-        conv_states: cute.Tensor,
+        qkv_ring: cute.Tensor,
+        qkv_ring_heads: cute.Tensor,
         f_a: cute.Tensor,
         f_b: cute.Tensor,
         beta: cute.Tensor,
         a_log: cute.Tensor,
         dt_bias: cute.Tensor,
         retained: tuple,
-        ring_capacity: Int64,
         correction: cute.Tensor,
-        original: cute.Tensor,
         out: cute.Tensor,
         query_start_loc: cute.Tensor,
         state_indices: cute.Tensor,
-        metadata: cute.Tensor | None,
-        stamps: cute.Tensor | None,
         gate: cute.Tensor | None,
         norm_weight: cute.Tensor | None,
         lower_bound: Float32,
         norm_eps: Float32,
         stream: CUstream,
     ):
-        metadata_ptr = None
-        stamps_ptr = None
-        if const_expr(self.has_metadata):
-            metadata_ptr = metadata.iterator
-            stamps_ptr = stamps.iterator
         gate_ptr = None
         norm_weight_ptr = None
         gate_token_stride = Int64(0)
@@ -352,33 +420,30 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self.kernel(
             qkv.iterator,
             conv_weights.iterator,
-            conv_states.iterator,
+            qkv_ring.iterator,
+            qkv_ring_heads,
             f_a.iterator,
             f_b.iterator,
             beta.iterator,
             a_log.iterator,
             dt_bias.iterator,
             retained,
-            ring_capacity,
             correction.iterator,
-            original.iterator,
             out.iterator,
             query_start_loc.iterator,
             state_indices.iterator,
-            metadata_ptr,
-            stamps_ptr,
             gate_ptr,
             norm_weight_ptr,
             lower_bound,
             norm_eps,
             qkv.stride[0],
-            conv_states.stride[0],
+            qkv_ring.stride[0],
+            qkv_ring.stride[1],
             f_a.stride[0],
             beta.stride[0],
             correction.stride[0],
             correction.stride[1],
             correction.stride[2],
-            original.stride[0],
             out.stride[0],
             gate_token_stride,
         ).launch(
@@ -387,7 +452,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             cluster=[self.cluster, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -395,33 +460,30 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self,
         qkv,
         conv_weights,
-        conv_states,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
         a_log,
         dt_bias,
         retained: tuple,
-        ring_capacity: Int64,
         correction,
-        original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         gate,
         norm_weight,
         lower_bound: Float32,
         norm_eps: Float32,
         qkv_token_stride: Int64,
-        conv_page_stride: Int64,
+        qkv_ring_slot_stride: Int64,
+        qkv_ring_row_stride: Int64,
         f_a_token_stride: Int64,
         beta_token_stride: Int64,
         correction_slot_stride: Int64,
         correction_head_stride: Int64,
         correction_position_stride: Int64,
-        original_token_stride: Int64,
         out_token_stride: Int64,
         gate_token_stride: Int64,
     ):
@@ -443,6 +505,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
         valid_tokens = Int32(Int64(_load(query_start_loc, request + 1)) - token_start)
         page = Int64(_load(state_indices, request))
         live_page, slot = retained_row(retained, request)
+        # The prepare's snapshot: the ring row of this request's first candidate.
+        qkv_ring_head = Int32(qkv_ring_heads[Int64(request)])
         # A page past the checkpoint pool is padding, like a nonpositive one.
         live = (
             (page > 0)
@@ -498,17 +562,18 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 history_decays,
                 history_us,
             )
-            if tidx == 0:
-                # The gate weights first: the projection reads them before the tile.
-                cute.arch.mbarrier_arrive_and_expect_tx(
-                    shared.weight_barrier, VT * GATE_RANK * 2
-                )
-                _bulk_load(
-                    shared.tile_addr + VT * K * 4,
-                    (f_b + (head * K + value_start) * GATE_RANK).toint(),
-                    VT * GATE_RANK * 2,
-                    Int32(shared.weight_barrier.toint()),
-                )
+            if const_expr(not self.tensor_gate):
+                if tidx == 0:
+                    # The gate weights first: the projection reads them before the tile.
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        shared.weight_barrier, VT * GATE_RANK * 2
+                    )
+                    _bulk_load(
+                        shared.tile_addr + VT * K * 4,
+                        (f_b + (head * K + value_start) * GATE_RANK).toint(),
+                        VT * GATE_RANK * 2,
+                        Int32(shared.weight_barrier.toint()),
+                    )
             self._load_base_tile(
                 shared, retained, live_page, head, value_start, tidx, warp, lane
             )
@@ -517,11 +582,30 @@ class FusedVerifyWindow(RecoverSsmVerify):
         channels = []
         tap_words = []
         past_values = []
-        # Padding pages see a zero history, as the split producer's do; a page
-        # past the pool is padding too, and its address is never formed.
-        in_pool = (page >= 0) & (page < retained[0].shape[0])
-        has_history = (valid_tokens > 0) & in_pool
-        history = conv_states + Int64(in_pool) * page * conv_page_stride
+        # Slot ring layout: 3 prior taps at (head - 3 + i) mod R, candidate t at (head + t) mod R.
+        # Padding rows redirect tap loads to read-only conv_weights at stride 0 (discarded)
+        # rather than predicating, so they never touch live slots or an empty ring.
+        R = W + CONV_TAPS - 1
+        has_history = live
+        history = qkv_ring + slot * qkv_ring_slot_stride
+        taps_base = cute.make_ptr(
+            BFloat16,
+            history.toint() if live else conv_weights.toint(),
+            cute.AddressSpace.gmem,
+            assumed_align=2,
+        )
+        live_pitch = self._ring_row_offset(Int32(live), qkv_ring_row_stride)
+        # A live head already lies in the ring; the clamp only bounds padding.
+        # Scaling the head by ``live`` instead would make the live branch copy
+        # it, and that copy waits for its load ahead of the bulk copies.
+        first_row = cutlass.min(cutlass.max(qkv_ring_head, Int32(0)), Int32(R - 1))
+        past_offsets = []
+        for i in cutlass.range_constexpr(CONV_TAPS - 1):
+            past_row = first_row + Int32(i - (CONV_TAPS - 1))
+            past_row = past_row + Int32(R) * Int32(past_row < 0)
+            if const_expr(self.row_pitch is None):
+                past_row = Int64(past_row)
+            past_offsets.append(past_row * live_pitch)
         for item in cutlass.range_constexpr(self.conv_items):
             c = cutlass.min(item * THREADS + tidx, 3 * VT - 1)
             kind = c // VT
@@ -529,7 +613,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             channels.append(channel)
             tap_words.append(_ldg_b32x2((conv_weights + channel * CONV_TAPS).toint()))
             for i in cutlass.range_constexpr(CONV_TAPS - 1):
-                past_values.append(_load(history, channel * 3 + i))
+                past_values.append(_load(taps_base, past_offsets[i] + channel))
         a_log_value = _load(a_log, head)
         gate_bias_value = _load(dt_bias, head * K + tidx)
         channel = cutlass.min(tidx, VT - 1)
@@ -549,25 +633,22 @@ class FusedVerifyWindow(RecoverSsmVerify):
                     retained, slot, head, value_start, prefetched, warp, lane
                 )
 
-        # The metadata was written before this forward; the previous launch's
-        # rows are not, but their addresses need only the batch layout, so
-        # they are formed before the wait and every row load issues right
-        # after it.
-        stamp_slot = Int64(request)
-        generation = Int64(0)
-        start = Int64(0)
-        if const_expr(self.has_metadata):
-            stamp_slot = Int64(_load(metadata, request * 3))
-            generation = Int64(_load(metadata, request * 3 + 1))
-            start = Int64(_load(metadata, request * 3 + 2))
+        # The previous launch's rows are not ready yet, but their addresses
+        # need only the batch layout, so they are formed before the wait and
+        # every row load issues right after it.
         raw_offsets = []
         for item in cutlass.range_constexpr(self.conv_items):
             for t in cutlass.range_constexpr(W):
                 token = token_start + cutlass.min(t, valid_tokens - 1)
                 raw_offsets.append(token * qkv_token_stride + channels[item])
-        gate_addresses = self._gate_input_addresses(
-            f_a, f_a_token_stride, token_start, valid_tokens, warp, lane
-        )
+        if const_expr(self.tensor_gate):
+            gate_addresses = self._gate_fragment_addresses(
+                f_a, f_a_token_stride, token_start, valid_tokens, lane
+            )
+        else:
+            gate_addresses = self._gate_input_addresses(
+                f_a, f_a_token_stride, token_start, valid_tokens, warp, lane
+            )
         token = token_start + cutlass.min(cutlass.min(tidx, W - 1), valid_tokens - 1)
         beta_offset = token * beta_token_stride + head
         logit_offsets = []
@@ -577,6 +658,10 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 logit_offsets.append(
                     token * gate_token_stride + head * V + value_start + channel
                 )
+
+        gate_weights = None
+        if const_expr(self.tensor_gate):
+            gate_weights = self._gate_weight_fragments(f_b, head, warp, lane)
 
         cute.arch.griddepcontrol_wait()
         if const_expr(self.cluster > 1):
@@ -615,9 +700,9 @@ class FusedVerifyWindow(RecoverSsmVerify):
             ]
             self._convolve(
                 shared,
-                original,
-                original_token_stride,
-                token_start,
+                history,
+                first_row,
+                qkv_ring_row_stride,
                 valid_tokens,
                 live,
                 tidx,
@@ -628,7 +713,12 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 raws,
             )
             if live:
-                self._project_gate(shared, gate_inputs, value_start, warp, lane)
+                if const_expr(self.tensor_gate):
+                    self._project_gate_on_tensor_cores(
+                        shared, gate_weights, gate_inputs, warp, lane
+                    )
+                else:
+                    self._project_gate(shared, gate_inputs, value_start, warp, lane)
                 if const_expr(self.history_channel_start == "gate"):
                     self._start_history_channel(
                         retained, slot, head, count, tidx, history_keys, history_decays
@@ -639,21 +729,21 @@ class FusedVerifyWindow(RecoverSsmVerify):
                     cute.arch.mbarrier_wait(shared.token_barrier, 0)
                     # The v tile is this CTA's own plain stores.
                     cute.arch.barrier()
+                if const_expr(self.stage_ring):
+                    self._store_ring_rows(
+                        shared,
+                        history,
+                        first_row,
+                        qkv_ring_row_stride,
+                        valid_tokens,
+                        head,
+                        value_start,
+                        tidx,
+                    )
                 if tidx < W:
                     shared.sums[self.sums.beta + tidx] = _div(
                         Float32(1.0), Float32(1.0) + _exp(-raw_beta.to(Float32))
                     )
-                if const_expr(self.has_metadata):
-                    # One CTA per request stamps the positions this window records.
-                    if (
-                        (value_tile == 0)
-                        & (head == 0)
-                        & (tidx < W)
-                        & (tidx < valid_tokens)
-                    ):
-                        self._stamp_position(
-                            stamps, stamp_slot, ring_capacity, start, generation, tidx
-                        )
                 decay_steps = self._project_window(
                     shared,
                     tidx,
@@ -860,12 +950,55 @@ class FusedVerifyWindow(RecoverSsmVerify):
         return inputs
 
     @cute.jit
+    def _gate_weight_fragments(self, f_b, head: Int32, warp: Int32, lane: Int32):
+        """This lane's f_b A fragments for ``_project_gate_on_tensor_cores``.
+
+        Per 16-key half of the warp's keys and 16-rank step s: the four ranks
+        from 16 s + 4 (l % 4) of keys l / 4 and l / 4 + 8, as packed BF16 words.
+        """
+        weights = []
+        for half in cutlass.range_constexpr(2):
+            key = head * self.key_dim + 32 * warp + 16 * half + lane // 4
+            rows = [
+                f_b + ((key + 8 * r) * GATE_RANK + 4 * (lane % 4)) for r in range(2)
+            ]
+            weights.append(
+                [
+                    [_ldg_b32x2((row + 16 * step).toint()) for row in rows]
+                    for step in range(GATE_RANK // 16)
+                ]
+            )
+        return weights
+
+    @cute.jit
+    def _gate_fragment_addresses(
+        self,
+        f_a,
+        f_a_token_stride: Int64,
+        token_start: Int64,
+        valid_tokens: Int32,
+        lane: Int32,
+    ):
+        """Addresses of this lane's f_a B fragments for ``_project_gate_on_tensor_cores``.
+
+        Per eight-token column block and 16-rank step s: the four ranks from
+        16 s + 4 (l % 4) of token l / 4, as four BF16 values.
+        """
+        inputs = []
+        for block in cutlass.range_constexpr((self.window + 7) // 8):
+            t = cutlass.min(8 * block + lane // 4, valid_tokens - 1)
+            row = f_a + ((token_start + t) * f_a_token_stride + 4 * (lane % 4))
+            for step in cutlass.range_constexpr(GATE_RANK // 16):
+                inputs.append((row + 16 * step).toint())
+        return inputs
+
+    @cute.jit
     def _convolve(
         self,
         shared,
-        original,
-        original_token_stride: Int64,
-        token_start: Int64,
+        history,
+        first_row: Int32,
+        qkv_ring_row_stride: Int64,
         valid_tokens: Int32,
         live,
         tidx: Int32,
@@ -875,12 +1008,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         pasts,
         window_rows,
     ):
-        """Retain this CTA's pre-convolution channels and publish their convolved rows.
-
-        ``window_rows`` holds each item's W pre-convolution values. The q and k
-        channels go to every CTA of the cluster, the v tile to this one; the
-        window's last valid row stands in for the rows past it.
-        """
+        """Load 3 ring taps and ``W`` raw QKV inputs, run conv1d + SiLU, and populate ``q/k/v``."""
         K = self.key_dim
         W = self.window
         VT = self.value_tile_rows
@@ -890,14 +1018,26 @@ class FusedVerifyWindow(RecoverSsmVerify):
             kind = cutlass.min(c, 3 * VT - 1) // VT
             within = cutlass.min(c, 3 * VT - 1) % VT
             raws = [x.to(Float32) for x in window_rows[item * W : (item + 1) * W]]
-            kept = original + (token_start * original_token_stride + channels[item])
+            kept = history + channels[item]
             for t in cutlass.range_constexpr(W):
-                _store_if(
-                    in_range & Int32(t < valid_tokens),
-                    (kept + t * original_token_stride).toint(),
-                    raws[t],
-                    True,
+                kept_row = first_row + Int32(t)
+                kept_row = kept_row - Int32(W + CONV_TAPS - 1) * Int32(
+                    kept_row >= W + CONV_TAPS - 1
                 )
+                if const_expr(self.stage_ring):
+                    # ``_store_ring_rows`` writes the live rows.
+                    if in_range != 0:
+                        staged = self.token_ring + t * 3 * VT + item * THREADS + tidx
+                        _store_shared_bf16(shared.tokens_addr + staged * 2, raws[t])
+                else:
+                    _store_if(
+                        Int32(live) & in_range & Int32(t < valid_tokens),
+                        (
+                            kept + self._ring_row_offset(kept_row, qkv_ring_row_stride)
+                        ).toint(),
+                        raws[t],
+                        True,
+                    )
             if live & (in_range != 0):
                 convolved = []
                 for t in cutlass.range_constexpr(W):
@@ -930,6 +1070,42 @@ class FusedVerifyWindow(RecoverSsmVerify):
                         _store_shared_bf16(
                             shared.tokens_addr + offset * 2, convolved[t]
                         )
+
+    @cute.jit
+    def _store_ring_rows(
+        self,
+        shared,
+        history,
+        first_row: Int32,
+        qkv_ring_row_stride: Int64,
+        valid_tokens: Int32,
+        head: Int32,
+        value_start: Int32,
+        tidx: Int32,
+    ):
+        """Store ``W`` raw BF16 QKV candidate rows into the slot's ring for active requests."""
+        W = self.window
+        VT = self.value_tile_rows
+        R = W + CONV_TAPS - 1
+        chunks_per_kind = VT // 8
+        chunks = W * 3 * chunks_per_kind
+        for j in cutlass.range_constexpr((chunks + THREADS - 1) // THREADS):
+            chunk = cutlass.min(j * THREADS + tidx, chunks - 1)
+            t = chunk // (3 * chunks_per_kind)
+            kind = chunk % (3 * chunks_per_kind) // chunks_per_kind
+            element = chunk % chunks_per_kind * 8
+            row = first_row + t
+            row = row - Int32(R) * Int32(row >= R)
+            channel = kind * self.width + head * self.key_dim + value_start + element
+            staged = self.token_ring + t * 3 * VT + kind * VT + element
+            _copy_shared_to_global_b128(
+                Int32(j * THREADS + tidx < chunks) & Int32(t < valid_tokens),
+                shared.tokens_addr + staged * 2,
+                (
+                    history
+                    + (self._ring_row_offset(row, qkv_ring_row_stride) + channel)
+                ).toint(),
+            )
 
     @cute.jit
     def _project_gate(
@@ -1004,6 +1180,45 @@ class FusedVerifyWindow(RecoverSsmVerify):
                         )
 
     @cute.jit
+    def _project_gate_on_tensor_cores(
+        self,
+        shared,
+        gate_weights,
+        gate_inputs,
+        warp: Int32,
+        lane: Int32,
+    ):
+        """Project the raw gate of a whole-head tile with BF16 tensor-core MMAs.
+
+        Keys are the MMA rows and tokens its columns: warp w takes keys
+        [32 w, 32 w + 32) as two 16-key tiles over the 128 ranks. Lane l holds
+        the four ranks from 16 s + 4 (l % 4) of each 16-rank step s for f_b keys l / 4
+        and l / 4 + 8 (``gate_weights``) and for f_a token l / 4
+        (``gate_inputs``), so A and B pair the same ranks. The FP32 sums round
+        to BF16 as the split GEMMs do.
+        """
+        K = self.key_dim
+        W = self.window
+        steps = GATE_RANK // 16
+        quad = lane % 4
+        for half in cutlass.range_constexpr(2):
+            key = 32 * warp + 16 * half + lane // 4
+            for block in cutlass.range_constexpr((W + 7) // 8):
+                acc = [Float32(0.0)] * 4
+                for step in cutlass.range_constexpr(steps):
+                    low, high = gate_weights[half][step]
+                    acc = _mma_bf16(
+                        (low[0], high[0], low[1], high[1]),
+                        gate_inputs[block * steps + step],
+                        acc,
+                    )
+                for i in cutlass.range_constexpr(4):
+                    t = 8 * block + 2 * quad + i % 2
+                    if t < W:
+                        offset = self.token_gate + t * K + key + 8 * (i // 2)
+                        _store_shared_bf16(shared.tokens_addr + offset * 2, acc[i])
+
+    @cute.jit
     def _normalize(
         self,
         shared,
@@ -1068,7 +1283,6 @@ def _compile(
     slot_dtype: torch.dtype,
     bounded_gate: bool,
     factored: bool,
-    has_metadata: bool,
     norm_dtype: torch.dtype | None,
     beta_dtype: torch.dtype,
     param_dtype: torch.dtype,
@@ -1076,7 +1290,9 @@ def _compile(
     start_dtype: torch.dtype,
     index_dtype: torch.dtype,
     smem_floor: int,
+    compile_row_pitch: bool,
     copy_records: bool,
+    enable_pdl: bool,
 ):
     tokens = cute.sym_int()
     slots = cute.sym_int()
@@ -1084,9 +1300,10 @@ def _compile(
     width = heads * DIM
     qkv = make_fake_tensor(BFloat16, (tokens, 3 * width), divisibility=8)
     conv_weights = make_fake_tensor(BFloat16, (3 * width, 4), divisibility=4)
-    conv_states = make_fake_tensor(
-        BFloat16, (cute.sym_int(), cute.sym_int(), 3), divisibility=1
+    qkv_ring = make_fake_tensor(
+        BFloat16, (slots, window + CONV_TAPS - 1, 3 * width), divisibility=1
     )
+    qkv_ring_heads = make_fake_tensor(Int32, (batch,), leading_dim=None)
     f_a = make_fake_tensor(BFloat16, (tokens, GATE_RANK), divisibility=8)
     f_b = make_fake_tensor(BFloat16, (width, GATE_RANK), divisibility=8)
     beta = make_fake_tensor(_DTYPES[beta_dtype], (tokens, heads))
@@ -1099,14 +1316,9 @@ def _compile(
     normalized_key = make_fake_tensor(
         Float32, (slots, heads, capacity, DIM), leading_dim=None
     )
-    original = make_fake_tensor(BFloat16, (tokens, 3 * width))
     out = make_fake_tensor(BFloat16, (tokens, width))
     query_start_loc = make_fake_tensor(_DTYPES[start_dtype], (cute.sym_int(),))
     state_indices = make_fake_tensor(_DTYPES[index_dtype], (batch,))
-    metadata = stamps = None
-    if has_metadata:
-        metadata = make_fake_tensor(Int64, (batch, 3))
-        stamps = make_fake_tensor(Int64, (cute.sym_int(), cute.sym_int(), 2))
     gate = norm_weight = None
     if norm_dtype is not None:
         gate = make_fake_tensor(BFloat16, (tokens, width))
@@ -1126,30 +1338,28 @@ def _compile(
         capacity,
         bounded_gate,
         factored,
-        has_metadata,
         norm_dtype is not None,
         smem_floor,
         copy_records,
+        enable_pdl,
+        compile_row_pitch,
     )
     return cute.compile(
         kernel,
         qkv,
         conv_weights,
-        conv_states,
+        qkv_ring,
+        qkv_ring_heads,
         f_a,
         f_b,
         beta,
         a_log,
         dt_bias,
         retained,
-        Int64(0),
         correction,
-        original,
         out,
         query_start_loc,
         state_indices,
-        metadata,
-        stamps,
         gate,
         norm_weight,
         Float32(0.0),
@@ -1179,7 +1389,6 @@ def _record_copy_smem(
     capacity: int,
     bounded_gate: bool,
     factored: bool,
-    has_metadata: bool,
     gated_norm: bool,
 ) -> int:
     """Shared memory of a 64-row-tile CTA that copies its records."""
@@ -1190,10 +1399,10 @@ def _record_copy_smem(
         capacity,
         bounded_gate,
         factored,
-        has_metadata,
         gated_norm,
         0,
         True,
+        False,
     ).smem_bytes
 
 
@@ -1206,7 +1415,6 @@ def _copies_records(
     capacity: int,
     bounded_gate: bool,
     factored: bool,
-    has_metadata: bool,
     gated_norm: bool,
     device: torch.device,
 ) -> bool:
@@ -1227,7 +1435,7 @@ def _copies_records(
         return False
     sms, _ = _two_per_sm(device.index)
     return ctas <= sms and _record_copy_smem(
-        heads, window, capacity, bounded_gate, factored, has_metadata, gated_norm
+        heads, window, capacity, bounded_gate, factored, gated_norm
     ) <= _smem_per_block(device.index)
 
 
@@ -1242,10 +1450,53 @@ def _smem_floor(ctas: int, device: torch.device) -> int:
     return floor if sms < ctas <= 2 * sms else 0
 
 
+def _window_value_tile_rows(
+    batch: int, heads: int, window: int, device: torch.device
+) -> int:
+    """Value tile rows of a launch: ``_value_tile_rows``, retuned for SM107.
+
+    On SM107 (Kimi-K3 TP8 rank, W = 8, graph replay), 32-row tiles stay the
+    fastest while the grid holds at most two CTAs per SM, which
+    ``_smem_floor`` spreads over all SMs (4 requests: 7.9 us, 8.5 us on 64-row
+    tiles; 8 requests: 8.7 us, 9.5 us).
+    """
+    sms, _ = _two_per_sm(device.index)
+    if (
+        window <= 8
+        and current_platform().arch_version == ArchVersion(10, 7)
+        and batch * heads * (DIM // 32) <= 2 * sms
+    ):
+        return 32
+    return _value_tile_rows(batch, heads, window, DIM)
+
+
+def fused_verify_window_serves(
+    batch_size: int, num_heads: int, spec_query_len: int
+) -> bool:
+    """Whether the fused window, rather than the split producers, serves a batch.
+
+    Tiles that split a head over a cluster project the gate on CUDA cores and
+    serve up to ``CLUSTER_TILE_MAX_BATCH`` requests. Whole-head tiles project
+    it on tensor cores and serve every batch.
+
+    Args:
+        batch_size: Requests in the batch (padding included).
+        num_heads: Per-rank head count.
+        spec_query_len: Tokens per request window.
+
+    Returns:
+        True when the batch is small enough for cluster tiles or gets
+        whole-head tiles on the current device.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    tile_rows = _window_value_tile_rows(batch_size, num_heads, spec_query_len, device)
+    return batch_size <= CLUSTER_TILE_MAX_BATCH or tile_rows == DIM
+
+
 def fused_verify_window_supported(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1266,7 +1517,8 @@ def fused_verify_window_supported(
         mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
             before the convolution.
         conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        conv_states: ``[pages, channels, 3]`` BF16 convolution history.
+        qkv_ring: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring and each request's ring head.
         f_a_out: ``[tokens, rank]`` BF16 gate projection input.
         f_b_weight: ``[num_heads * head_dim, rank]`` BF16 gate projection.
         beta_logits: ``[tokens, num_heads]`` beta logits.
@@ -1276,40 +1528,50 @@ def fused_verify_window_supported(
             checkpoint in value-major layout.
         retained_history: Accepted records and per-request live pages.
         query_start_loc: ``[batch + 1]`` token offset of each request.
-        state_indices: ``[batch]`` checkpoint and convolution page of each
-            request.
+        state_indices: ``[batch]`` source checkpoint page of each request.
         num_heads: Per-rank head count.
         head_dim: Head width.
         window: Tokens per request window.
         lower_bound: Bounded-gate lower bound, or None for the softplus gate.
 
     Returns:
-        True when the one-token kernel's layout conditions hold and the window
-        has 2 to 16 tokens.
+        True when the one-token kernel's layout conditions hold, the window
+        has 2 to 16 tokens and fits the record capacity, the ring keeps
+        window + 3 rows and its rows take 16-byte copies.
     """
-    return 2 <= window <= MAX_WINDOW and fused_verify_step_supported(
-        mixed_qkv,
-        conv_weights,
-        conv_states,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        A_log,
-        dt_bias,
-        checkpoint_state,
-        retained_history,
-        query_start_loc,
-        state_indices,
-        num_heads,
-        head_dim,
-        lower_bound,
+    rows = qkv_ring.rows
+    return (
+        2 <= window <= MAX_WINDOW
+        and qkv_ring.window == window
+        and retained_history.correction.shape[2] >= window
+        and rows.stride(-1) == 1
+        and rows.stride(0) % 8 == 0
+        and rows.stride(1) % 8 == 0
+        and rows.data_ptr() % 16 == 0
+        and fused_verify_step_supported(
+            mixed_qkv,
+            conv_weights,
+            qkv_ring,
+            f_a_out,
+            f_b_weight,
+            beta_logits,
+            A_log,
+            dt_bias,
+            checkpoint_state,
+            retained_history,
+            query_start_loc,
+            state_indices,
+            num_heads,
+            head_dim,
+            lower_bound,
+        )
     )
 
 
 def fused_verify_window(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
+    qkv_ring: KdaQkvRing,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -1318,16 +1580,15 @@ def fused_verify_window(
     lower_bound: float | None,
     checkpoint_state: torch.Tensor,
     retained_history,
-    original_qkv: torch.Tensor,
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     num_heads: int,
     head_dim: int,
     window: int,
     out: torch.Tensor,
-    record_metadata: torch.Tensor | None,
-    record_stamps: torch.Tensor | None,
     output_norm: KdaOutputNorm | None,
+    *,
+    _validated: bool = False,
 ) -> torch.Tensor:
     """Run multi-token record verify with the gate and convolution producers fused.
 
@@ -1335,55 +1596,51 @@ def fused_verify_window(
         mixed_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16 q|k|v rows
             before the convolution, request after request.
         conv_weights: ``[3 * num_heads * head_dim, 4]`` BF16 convolution taps.
-        conv_states: ``[pages, channels, 3]`` BF16 committed convolution
-            history; read only.
+        qkv_ring: ``[slots, window + 3, 3 * num_heads * head_dim]`` BF16
+            pre-convolution ring of the layer and each request's ring head
+            (the prepare's snapshot). A request's 3 previous inputs are rows
+            ``(head - 3 + i) mod (window + 3)``; its token t is written to row
+            ``(head + t) mod (window + 3)`` for commit.
         f_a_out: ``[tokens, 128]`` BF16 gate projection input.
         f_b_weight: ``[num_heads * head_dim, 128]`` BF16 gate projection.
         beta_logits: ``[tokens, num_heads]`` beta logits.
         A_log: ``[num_heads]`` gate decay logarithms.
         dt_bias: ``[num_heads * head_dim]`` gate bias.
         lower_bound: Bounded-gate lower bound, or None for the softplus gate.
-        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32
+        checkpoint_state: ``[pages, num_heads, head_dim, head_dim]`` FP32/BF16
             committed checkpoint in value-major layout; read only.
         retained_history: Request-slot FP32 U/normalized-K/decay and accepted
             lengths. Candidates append after each slot's accepted prefix.
-        original_qkv: ``[tokens, 3 * num_heads * head_dim]`` BF16; receives
-            the pre-convolution rows for commit.
         query_start_loc: ``[batch + 1]`` token offset of each request; a
             request has at most ``window`` tokens.
-        state_indices: ``[batch]`` checkpoint and convolution page of each
-            request. Pages at or below 0, or past the checkpoint pool, are
-            padding: zero outputs and no records, though their
-            pre-convolution rows are still retained.
+        state_indices: ``[batch]`` source checkpoint page of each request.
+            Pages at or below 0, or past the checkpoint pool, are padding:
+            zero outputs, no records and no ring rows.
         num_heads: Per-rank head count.
         head_dim: Head width; 128.
         window: Tokens per request window, 2 to 16.
         out: ``[tokens, num_heads * head_dim]`` BF16 verify output, or with
             ``output_norm`` its gated RMSNorm; written.
-        record_metadata: ``[batch, 3]`` int64 record slot, generation and
-            start position per request, or None to record request r at slot
-            r from position 0.
-        record_stamps: ``[slots, capacity, 2]`` int64 start and generation of
-            each record position, written with ``record_metadata``; else None.
         output_norm: The layer's gated output RMSNorm to apply before the
             store, or None to store the verify output.
+        _validated: Internal. Set by the registered wrapper after
+            ``fused_verify_window_supported`` passes so the predicate is not
+            evaluated twice; direct callers leave it False.
 
     Returns:
         ``out``.
 
     Raises:
-        ValueError: If ``fused_verify_window_supported`` rejects the inputs,
-            the record metadata and stamps are not dense INT64 views of the
-            record layout, or the output norm's gate or weight are laid out
-            otherwise.
+        ValueError: If ``fused_verify_window_supported`` rejects the inputs or
+            the output norm's gate or weight are laid out otherwise.
     """
     correction_cache = retained_history.correction
     if mixed_qkv.shape[0] == 0:
         return out
-    if not fused_verify_window_supported(
+    if not _validated and not fused_verify_window_supported(
         mixed_qkv,
         conv_weights,
-        conv_states,
+        qkv_ring,
         f_a_out,
         f_b_weight,
         beta_logits,
@@ -1399,18 +1656,15 @@ def fused_verify_window(
         lower_bound,
     ):
         raise ValueError("CuTe DSL fused KDA verify window cannot address these inputs")
-    _check_records(
-        record_metadata, record_stamps, state_indices.shape[0], correction_cache
-    )
+    _check_output(out, mixed_qkv.shape[0], num_heads * head_dim, mixed_qkv.device)
     _check_output_norm(output_norm, out, head_dim)
     bounded = lower_bound is not None
-    value_tile_rows = _value_tile_rows(
-        state_indices.shape[0], num_heads, window, head_dim
+    value_tile_rows = _window_value_tile_rows(
+        state_indices.shape[0], num_heads, window, mixed_qkv.device
     )
     ctas = state_indices.shape[0] * num_heads * (head_dim // value_tile_rows)
     factored = bounded and window * abs(lower_bound) <= FACTORED_DECAY
     capacity = correction_cache.shape[2]
-    has_metadata = record_metadata is not None
     copy_records = _copies_records(
         value_tile_rows,
         ctas,
@@ -1420,7 +1674,6 @@ def fused_verify_window(
         capacity,
         bounded,
         factored,
-        has_metadata,
         output_norm is not None,
         mixed_qkv.device,
     )
@@ -1434,7 +1687,6 @@ def fused_verify_window(
         retained_history.record_slots.dtype,
         bounded,
         factored,
-        has_metadata,
         None if output_norm is None else output_norm.weight.dtype,
         beta_logits.dtype,
         A_log.dtype,
@@ -1442,30 +1694,27 @@ def fused_verify_window(
         query_start_loc.dtype,
         state_indices.dtype,
         _smem_floor(ctas, mixed_qkv.device),
+        # Compile row pitch only where register pressure allows (32-row or copy-records 64-row).
+        qkv_ring.rows.stride(1) == qkv_ring.rows.shape[2]
+        and (value_tile_rows == 32 or copy_records),
         copy_records,
+        pdl_enabled(),
     )
     kernel(
         mixed_qkv,
         conv_weights,
-        conv_states,
+        qkv_ring.rows,
+        qkv_ring.heads,
         f_a_out,
         f_b_weight,
         beta_logits,
         A_log,
         dt_bias.reshape(-1),
         retained_arguments(checkpoint_state, retained_history),
-        (
-            record_stamps.shape[1]
-            if record_stamps is not None
-            else correction_cache.shape[2]
-        ),
         correction_cache,
-        original_qkv,
         out,
         query_start_loc,
         state_indices,
-        record_metadata,
-        record_stamps,
         None if output_norm is None else output_norm.gate,
         None if output_norm is None else output_norm.weight,
         float(lower_bound) if bounded else 0.0,

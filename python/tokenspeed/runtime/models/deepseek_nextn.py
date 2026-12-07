@@ -26,6 +26,7 @@ import logging
 from collections.abc import Iterable
 
 import torch
+from tokenspeed_kernel.ops.layernorm import nextn_input_rmsnorm
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -35,7 +36,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.layers.layernorm import RMSNorm
-from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.linear import ReplicatedLinear, RowParallelLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
@@ -97,6 +98,10 @@ class DeepseekV3DraftDecoderLayer(DeepseekV3DecoderLayer):
 class DeepseekModelNextN(nn.Module):
     # The draft's decoder layer; a backbone variant swaps in its own.
     decoder_cls: type[nn.Module] = DeepseekV3DraftDecoderLayer
+    # Whether the draft layer's modules are named after its checkpoint layer
+    # (``model.layers.<num_hidden_layers>``), so per-module quantization
+    # entries resolve for it, or keep unprefixed names.
+    decoder_named_after_checkpoint_layer: bool = False
 
     def __init__(
         self,
@@ -107,18 +112,33 @@ class DeepseekModelNextN(nn.Module):
         super().__init__()
         self.mapping = mapping
 
+        # The draft aliases the target's embedding table (set_embed_and_head),
+        # which the DeepSeek-layout targets keep whole on every rank, so the
+        # lookup is unsharded too: a vocab-sharded module would index that
+        # table by shard-local ids, and would need an all-reduce.
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
         )
 
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        self.eh_proj = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+        # Row-parallel over the attention TP group: each rank reads its
+        # 1 / tp_size of the [hidden, 2 * hidden] BF16 weight and builds only
+        # the input columns it multiplies (eh_proj_input); the all-reduce
+        # returns the whole projection, replicated as the decoder's rows are.
+        self.eh_proj = RowParallelLinear(
+            2 * config.hidden_size,
+            config.hidden_size,
+            bias=False,
+            input_is_parallel=True,
+            reduce_results=True,
+            quant_config=None,
+            tp_rank=self.mapping.attn.tp_rank,
+            tp_size=self.mapping.attn.tp_size,
+            tp_group=self.mapping.attn.tp_group,
+        )
 
         self.alt_stream = torch.cuda.Stream()
         self.decoder = self.decoder_cls(
@@ -127,6 +147,11 @@ class DeepseekModelNextN(nn.Module):
             mapping=self.mapping,
             quant_config=quant_config,
             is_nextn=True,
+            prefix=(
+                f"model.layers.{config.num_hidden_layers}"
+                if self.decoder_named_after_checkpoint_layer
+                else ""
+            ),
             alt_stream=self.alt_stream,
         )
 
@@ -144,20 +169,15 @@ class DeepseekModelNextN(nn.Module):
             # A DP idle forward carries no rows and exists only so this
             # rank joins the decoder's MoE collectives; there is no target
             # hidden state to fuse, so feed eh_proj an empty row block.
-            fused = self.eh_proj.weight.new_zeros((0, self.eh_proj.in_features))
+            fused = self.eh_proj.weight.new_zeros(
+                (0, self.eh_proj.input_size_per_partition)
+            )
         else:
             if captured_hidden_states is None:
                 raise ValueError("DeepSeek NextN requires captured_hidden_states.")
-            hidden_states = self.embed_tokens(input_ids)
-            fused = torch.cat(
-                (
-                    self.enorm(hidden_states),
-                    self.hnorm(captured_hidden_states),
-                ),
-                dim=-1,
-            )
+            fused = self.eh_proj_input(input_ids, None, captured_hidden_states)
 
-        hidden_states = self.eh_proj(fused)
+        hidden_states, _ = self.eh_proj(fused)
 
         residual = None
         hidden_states, residual = self.decoder(
@@ -172,6 +192,33 @@ class DeepseekModelNextN(nn.Module):
                 hidden_states, residual, ctx, self.shared_head.norm
             )
         return hidden_states, None
+
+    def eh_proj_input(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor | None,
+        captured_hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        """This rank's input columns of ``eh_proj``.
+
+        The whole input is ``[enorm(embed(input_ids)) | hnorm(hidden)]``, the
+        embedding zeroed at position 0 when ``positions`` is given; one launch
+        gathers, normalizes and keeps the window the rank's weight shard
+        multiplies, bit-identical to the separate lookup, norms and
+        concatenation.
+        """
+        width = self.eh_proj.input_size_per_partition
+        return nextn_input_rmsnorm(
+            self.embed_tokens.weight,
+            input_ids,
+            positions,
+            captured_hidden_states,
+            self.enorm.weight,
+            self.hnorm.weight,
+            self.enorm.variance_epsilon,
+            column_start=self.eh_proj.tp_rank * width,
+            width=width,
+        )
 
 
 class DeepseekNextNWeights:

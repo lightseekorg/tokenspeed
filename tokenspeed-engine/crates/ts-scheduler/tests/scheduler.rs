@@ -1168,6 +1168,7 @@ fn a_remote_decode_carries_the_first_token_and_the_prompt_blocks() {
         }])
         .unwrap();
     let plan = scheduler.next_execution_plan(true, false);
+    assert!(!plan.needs_device());
     let rows = plan
         .remote_decode_transfer()
         .expect("the prompt's KV goes out");

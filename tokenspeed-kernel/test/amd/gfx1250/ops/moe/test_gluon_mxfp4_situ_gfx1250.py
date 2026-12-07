@@ -301,7 +301,6 @@ def test_kimi_k3_tp_situ_is_cuda_graph_capturable_gfx1250() -> None:
         topk_ids=topk_ids,
     ).clone()
     output = torch.empty_like(expected)
-    module._situ_output_buffer = output
 
     def apply() -> torch.Tensor:
         result = kernel_moe_apply(
@@ -311,6 +310,7 @@ def test_kimi_k3_tp_situ_is_cuda_graph_capturable_gfx1250() -> None:
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            out=output,
         )
         assert result.data_ptr() == output.data_ptr()
         return result

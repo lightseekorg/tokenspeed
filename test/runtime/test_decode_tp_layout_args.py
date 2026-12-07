@@ -124,6 +124,9 @@ class TestServerArgs:
         args.validate_tp_batch_invariant_weights(None, ())
         args.validate_tp_batch_invariant_weights("fp8", ("self_attn", "dense_mlp"))
         args.validate_tp_batch_invariant_weights("fp8", ("self_attn", "mlps"))
+        args.validate_tp_batch_invariant_weights("w8a16_fp8_block", ("self_attn",))
+        with pytest.raises(ValueError, match="unquantized o_proj"):
+            args.validate_tp_batch_invariant_weights("w8a16_fp8_block", ())
         with pytest.raises(ValueError, match="unquantized o_proj"):
             args.validate_tp_batch_invariant_weights("fp8", ("dense_mlp",))
         with pytest.raises(ValueError, match="unquantized dense down_proj"):
@@ -421,6 +424,7 @@ class TestModuleRefusals:
                 topk_slots=torch.empty(0, 0, dtype=torch.int32),
                 topk_lens=torch.empty(0, dtype=torch.int32),
                 max_seq_len=0,
+                output_fp8=None,
             )
             is output
         )
@@ -459,7 +463,7 @@ class TestModuleRefusals:
         del attn.attn_mqa
         attn.attn_mqa = Core()
         projected: list[torch.Tensor] = []
-        attn.project_attended_heads = lambda out, ctx, output, gate: (
+        attn.project_attended_heads = lambda out, ctx, output, gate, output_fp8: (
             projected.append(output) or output
         )
 

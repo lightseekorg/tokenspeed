@@ -107,7 +107,6 @@ Scheduler::PeerStats Scheduler::GetPeerStats() const {
     }
     for (const auto& request : requests_) {
         stats.looking_requests += request->Is<fsm::PeerLooking>();
-        stats.landing_requests += request->Is<fsm::PeerLanding>();
     }
     if (peer_host_landings_) stats.landing_requests += peer_host_landings_->NumLandings();
     return stats;
@@ -120,11 +119,14 @@ void Scheduler::handleEvent(const cache::PeerTick& event) {
     if (!event.expire) {
         return;
     }
-    peer_exports_->Expire(peer_now_us_, async_host_peer_ || async_device_peer_);
+    // Registered transfers time offers on the protocol thread. An answer can
+    // reach all ranks before its deadline while a long forward owns the scheduler.
+    const bool protocol_clock = config_.peer_config->versioned_shards || async_host_peer_;
+    peer_exports_->Expire(peer_now_us_, protocol_clock);
     std::erase_if(peer_host_grants_, [](const auto& entry) { return entry.second.expired(); });
     for (const auto& request : requests_) {
         if (const auto* looking = request->GetIf<fsm::PeerLooking>();
-            looking != nullptr && !async_host_peer_ && !async_device_peer_ && peer_now_us_ >= looking->deadline_us) {
+            looking != nullptr && !protocol_clock && peer_now_us_ >= looking->deadline_us) {
             spdlog::debug("[Peer] rid={} lookup {} unanswered; admitted from the local hit", request->Id(),
                           looking->lease.id);
             request->Apply(fsm::FinishPeerLookupEvent{std::nullopt});
@@ -167,36 +169,14 @@ void Scheduler::handleEvent(const cache::PeerLookupAnswered& event) {
             looking->host_grant->lookup_answered = true;
             return;
         }
-        request->Apply(fsm::FinishPeerLookupEvent{event.num_tokens > 0
-                                                      ? std::optional{fsm::PeerHit{.lease = event.lease,
-                                                                                   .num_tokens = event.num_tokens,
-                                                                                   .source_mask = event.source_mask,
-                                                                                   .checkpoint = event.checkpoint}}
-                                                      : std::nullopt});
+        request->Apply(fsm::FinishPeerLookupEvent{
+            event.num_tokens > 0
+                ? std::optional{fsm::PeerHit{
+                      .lease = event.lease, .num_tokens = event.num_tokens, .checkpoint = event.checkpoint}}
+                : std::nullopt});
         return;
     }
     // The request gave the wait up or ended: the soft pin expires at the holder.
-}
-
-void Scheduler::DispatchWait::Observe(std::int64_t us) {
-    recent[next] = us;
-    next = (next + 1) % recent.size();
-    if (next == 0) ready = true;
-}
-
-double Scheduler::DispatchWait::Estimate() const {
-    if (!ready) return 0.0;
-    auto samples = recent;
-    std::ranges::sort(samples);
-    return static_cast<double>(samples[samples.size() / 2]);
-}
-
-void Scheduler::recordPeerDispatch(Request& request) {
-    const auto& sample = *request.peer_dispatch_sample;
-    const auto after_release = peer_now_us_ - sample.release_us;
-    device_dispatch_wait_[sample.batch_class].Observe(sample.fence_wait_us + after_release);
-    spdlog::debug("[PeerFeedback] rid={} release_to_prefill_round_us={}", request.Id(), after_release);
-    request.peer_dispatch_sample.reset();
 }
 
 void Scheduler::handleEvent(const cache::PeerTargetRetired& event) {
@@ -219,29 +199,6 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
         }
     }
     Request* request = findRequest(event.request_id);
-    if (auto attempt = device_attempts_.extract(event.request_id); !attempt.empty()) {
-        const auto& a = attempt.mapped();
-        auto& cost = device_landing_cost_[a.path];
-        const bool ok = event.num_tokens == a.end_tokens;
-        if (event.dispatch_us > 0 && event.dispatch_us <= event.writable_us && event.writable_us <= event.terminal_us &&
-            event.terminal_us <= peer_now_us_) {
-            const auto protocol_us = event.terminal_us - event.writable_us;
-            if (ok) {
-                const double observed = std::clamp(protocol_us / a.nominal_us, 1.0 / 64.0, 64.0);
-                cost.samples = std::min(8, cost.samples + 1);
-                cost.scale += (observed - cost.scale) / cost.samples;
-                if (request) {
-                    request->peer_dispatch_sample = Request::PeerDispatchSample{event.writable_us - event.dispatch_us,
-                                                                                event.terminal_us, a.batch_class};
-                }
-            }
-            cost.failure_us += 0.125 * ((ok ? 0.0 : protocol_us) - cost.failure_us);
-            spdlog::debug("[PeerFeedback] rid={} path={} ok={} fence_us={} protocol_us={} consume_us={} scale={:.4f}",
-                          event.request_id, a.path, ok, event.writable_us - event.dispatch_us, protocol_us,
-                          peer_now_us_ - event.terminal_us, cost.scale);
-        }
-        cost.success_rate += 0.125 * ((ok ? 1.0 : 0.0) - cost.success_rate);
-    }
     if (peer_host_landings_) {
         const auto* prefetch = request == nullptr ? nullptr : request->GetIf<fsm::Prefetching>();
         const bool waiting = prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_);
@@ -299,83 +256,6 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
             active->admission.storage_hold = std::move(saved_base);
         }
     }
-    if (request == nullptr) {
-        return;
-    }
-    if (request->Is<fsm::PdTransferring>()) {
-        // It ended while landing: the reads have stopped, its pages go back.
-        handleEvent(pd::TransferStoppedEvent{event.request_id});
-        return;
-    }
-    const auto* landing = request->GetIf<fsm::PeerLanding>();
-    if (landing == nullptr) {
-        throw std::logic_error("PeerFetchDone for a request that is not landing; state=" + request->StateName());
-    }
-    const std::int32_t end = landing->window.begin + landing->window.size;
-    if (event.num_tokens == end) {
-        peer_landed_tokens_ += static_cast<std::uint64_t>(landing->window.size);
-        request->Apply(fsm::PeerLandedEvent{});
-        return;
-    }
-    request->pending_peer_hit.reset();
-    spdlog::debug("[Peer] rid={} landing confirmed {} of [{}, {}); admitted again from the local hit", request->Id(),
-                  event.num_tokens, landing->window.begin, end);
-    ++peer_failed_landings_;
-    request->Apply(fsm::PeerLandingFailedEvent{&coordinator_});
-}
-
-std::vector<PeerPage> Scheduler::peerLandingDestinations(std::span<const BlockTable> tables, std::int32_t hit_tokens,
-                                                         std::int32_t end_tokens) const {
-    std::vector<PeerPage> destinations;
-    for (std::int32_t i = 0; i < coordinator_.NumGroups(); ++i) {
-        const BlockTable& table = tables[static_cast<std::size_t>(i)];
-        const std::span<const CacheBlockRef> blocks = table.Blocks();
-        const auto add = [&](std::int32_t slot) {
-            destinations.push_back(PeerPage{
-                .group_id = static_cast<std::uint32_t>(i),
-                .slot = slot,
-                .tier = CacheTier::kDevice,
-                .block_id = coordinator_.Allocator(i).ResolveCacheBlockId(*blocks[static_cast<std::size_t>(slot)]),
-            });
-        };
-        if (coordinator_.GroupIsState(static_cast<std::size_t>(i))) {
-            add(kPeerStateSlot);
-            continue;
-        }
-        const std::int32_t block_granularity = coordinator_.GroupBlockGranularity(i);
-        const std::int32_t past_end = std::min(CeilDiv(end_tokens, block_granularity), table.NumBlocks());
-        for (std::int32_t slot = hit_tokens / block_granularity; slot < past_end; ++slot) {
-            if (blocks[static_cast<std::size_t>(slot)]) {
-                add(slot);
-            }
-        }
-    }
-    return destinations;
-}
-
-void Scheduler::excludeLandedPages(AdmissionResult& admission, std::span<const PeerPage> destinations) const {
-    const auto landed = [&](std::size_t group, std::int32_t block_id) {
-        return std::ranges::any_of(
-            destinations, [&](const PeerPage& page) { return page.group_id == group && page.block_id == block_id; });
-    };
-    for (std::size_t i = 0; i < admission.new_page_ids.size(); ++i) {
-        std::erase_if(admission.new_page_ids[i], [&](std::int32_t block_id) { return landed(i, block_id); });
-        for (const auto& [source, destination] : admission.pages_to_copy[i]) {
-            _assert(!landed(i, destination), "a landing's destination is no copy destination");
-        }
-    }
-    for (const BlockTransfer& pair : admission.load_pairs) {
-        _assert(!landed(pair.group_id, coordinator_.Allocator(static_cast<std::int32_t>(pair.group_id))
-                                           .ResolveCacheBlockId(*pair.destination)),
-                "a landing's destination is no load destination");
-    }
-}
-
-bool Scheduler::EnableAsyncDevicePeer(bool adaptive) {
-    if (!peer_exports_ || peer_host_landings_) return false;
-    async_device_peer_ = true;
-    adaptive_device_peer_ = adaptive;
-    return true;
 }
 
 bool Scheduler::EnableAsyncHostPeer() {
@@ -418,7 +298,7 @@ void Scheduler::ApplyPeerExport(const cache::PeerRelease& event, std::int64_t no
 std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens,
                                                              bool& retry) {
     retry = false;
-    if (!async_host_peer_ || !forward_allowed_) return std::nullopt;
+    if (!async_host_peer_ || !forward_allowed_ || !peer_frozen_targets_.empty()) return std::nullopt;
     const auto it = peer_host_grants_.find(lease);
     if (it == peer_host_grants_.end()) return std::nullopt;
     auto grant = it->second.lock();
@@ -445,6 +325,12 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
         peer_host_landings_->Start(prompt, grant->lookup.request_id, lease, grant->lookup.holder, local, &retry);
     if (!started) return std::nullopt;
     peer_host_grants_.erase(it);
+    if (config_.peer_config->versioned_shards) {
+        started->fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
+        started->fetch.tokens.assign(tokens.begin(), tokens.end());
+        peer_target_attempts_.emplace(started->fetch.request_id, lease);
+        peer_target_holds_.emplace(lease, peer_host_landings_->Blocks(started->lease.OperationId()));
+    }
     grant->landing = std::move(started->lease);
     return std::move(started->fetch);
 }
@@ -491,6 +377,15 @@ void Scheduler::startPeerHostLanding(Request& request) {
     spdlog::debug("[Peer] rid={} lands [{}, {}) from {} into Host ({} blocks)", request.Id(),
                   started->fetch.begin_tokens, hit.num_tokens, request.PeerHolder(),
                   started->fetch.destinations.size());
+    if (config_.peer_config->versioned_shards) {
+        peer_target_attempts_.emplace(request.Id(), hit.lease);
+        peer_target_holds_.emplace(hit.lease, peer_host_landings_->Blocks(started->lease.OperationId()));
+        started->fetch.checkpoint = std::move(hit.checkpoint);
+        const auto hashes = request.PromptPrefixHashes(hit.num_tokens / config_.prefix_granularity);
+        started->fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
+        const auto tokens = request.TokenSlice(0, hit.num_tokens);
+        started->fetch.tokens.assign(tokens.begin(), tokens.end());
+    }
     peer_host_fetches_.push_back(std::move(started->fetch));
     // The runtime always reports the landing (PeerFetchDone), after its
     // answers' deadlines or its quarantine: no soft deadline of its own.
@@ -508,7 +403,7 @@ void Scheduler::preparePeer(Request& request) {
         return;
     }
     if (!peer_frozen_targets_.empty() && !request.PeerHolder().empty()) {
-        // A failed read still owns Device pages and may occupy the reader's
+        // A failed read still owns Host blocks and may occupy the reader's
         // transport workers. Do not add landings, including previously answered
         // offers, until TargetRetired releases every frozen target. Normal local
         // admission can use the remaining cache capacity (cache-concepts.md).
@@ -587,152 +482,6 @@ void Scheduler::preparePeer(Request& request) {
         grant->shared_prefix.assign(shared.begin(), shared.end());
         request.GetIf<fsm::PeerLooking>()->host_grant = grant;
         peer_host_grants_.emplace(lease, grant);
-    }
-}
-
-void Scheduler::schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& build,
-                                     std::span<Request* const> candidates, bool new_prompts_sealed) {
-    // Host landings start before admission (preparePeer).
-    if (!peer_exports_ || peer_host_landings_ || new_prompts_sealed) {
-        return;
-    }
-    ProfileSpan profile_span{"Scheduler::schedulePeerLandings"};
-    const std::int64_t kv_token_limit =
-        config_.max_kv_page_num == 0 ? std::numeric_limits<std::int64_t>::max()
-                                     : static_cast<std::int64_t>(build.kv_page_budget) * config_.prefix_granularity;
-    for (Request* request : candidates) {
-        if (req_pool_allocator_.AvailableSlots() == 0 || lone_requests_.ActedInPlan()) {
-            return;
-        }
-        auto* submitted = request->GetIf<fsm::Submitted>();
-        if (submitted == nullptr || !submitted->admission.peer_hit || build.Scheduled(*request)) {
-            continue;
-        }
-        if (!prefillAllowed(*request, build)) {
-            return;
-        }
-        // A reused request id must not displace an older landing awaiting retirement.
-        if (peer_target_attempts_.contains(request->Id())) {
-            submitted->admission.peer_hit.reset();
-            continue;
-        }
-        fsm::PeerHit hit = *submitted->admission.peer_hit;
-        std::size_t path = 0;
-        double nominal_us = 0;
-        bool probe = false;
-        std::size_t batch_class = 0;
-        double local_wait_us = 0.0;
-        if (adaptive_device_peer_) {
-            const auto match = matchPrefixAtAdmission(request);
-            if (match.waits_for_eviction_store) {
-                request->peer_local_reason = "eviction_pending";
-                continue;
-            }
-            const int local = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
-            const int extra = std::max(0, hit.num_tokens - local);
-            const auto host = [](const std::string& endpoint) {
-                return std::string_view(endpoint).substr(0, endpoint.rfind(':'));
-            };
-            const bool remote_node = host(request->PeerHolder()) != host(config_.peer_config->name);
-            path = (hit.source_mask & 7) + (remote_node ? 8 : 0);
-            // Cold-start estimates for Lite17B. Never use the preceding forward
-            // as overlap: HBM grants are made only in this round.
-            constexpr double compute_us_per_token = 80.0;
-            constexpr double margin_us = 20000.0;
-            const double serialization = 1.0 + device_attempts_.size();
-            nominal_us = (80000.0 + extra * (remote_node ? 30.0 : 15.0)) * serialization;
-            const auto& cost = device_landing_cost_[path];
-            // When the batch is already full, A cannot compute until its
-            // next turn. Only work actually placed in this plan can hide a read.
-            const double scheduled_tokens = std::max(0, config_.max_scheduled_tokens - build.token_budget);
-            const double wait_for_local = build.Full(config_.max_batch_size) && !build.operations.empty()
-                                              ? scheduled_tokens * compute_us_per_token
-                                              : 0.0;
-            batch_class = build.Full(config_.max_batch_size) ? 2 : !build.operations.empty();
-            local_wait_us = device_dispatch_wait_[batch_class].Estimate();
-            const double exposed = std::max(0.0, local_wait_us + nominal_us * cost.scale - wait_for_local);
-            const double peer_us = cost.success_rate * exposed + cost.failure_us;
-            const double saved_us = cost.success_rate * extra * compute_us_per_token;
-            if (extra < config_.peer_config->min_fetch_tokens) {
-                request->peer_local_reason = extra == 0 ? "local_caught_up" : "below_min_fetch";
-                continue;
-            }
-            // Explore plausible near-boundary reads only on an idle reader.
-            // Stable assignment avoids repeated draws across admission retries.
-            const double optimistic_us =
-                cost.success_rate * std::max(0.0, (local_wait_us + nominal_us * cost.scale) * 0.25 - wait_for_local) +
-                cost.failure_us;
-            probe = saved_us <= peer_us + margin_us && saved_us > optimistic_us + margin_us &&
-                    device_attempts_.empty() && std::hash<std::string>{}(request->Id()) % 16 == 0;
-            // A failed path gets a bounded chance to recover even when its
-            // success estimate would reject every near-boundary probe.
-            constexpr std::int64_t recovery_interval_us = 30'000'000;
-            probe |= cost.success_rate < 1.0 && device_attempts_.empty() &&
-                     peer_now_us_ - cost.last_attempt_us >= recovery_interval_us &&
-                     extra * compute_us_per_token > nominal_us + margin_us;
-            if (saved_us <= peer_us + margin_us && !probe) {
-                request->peer_local_reason = "adaptive_recompute";
-                // Let regular admission try. If it cannot commit, keep the
-                // hit for another round; no holder is pinned while waiting.
-                continue;
-            }
-        }
-        feedback.admission_failed = false;
-        FirstChunkOutcome outcome = schedulePrefillFirstChunk(
-            build.plan, feedback, request, /*remaining=*/std::numeric_limits<std::int32_t>::max(),
-            config_.decode_input_tokens, kv_token_limit, /*yield_tokens=*/0, /*must_complete=*/false, hit.num_tokens);
-        if (!outcome.event) {
-            if (feedback.admission_failed) {
-                // It waits for room, keeping its hit; its soft pin may lapse.
-                request->peer_local_reason = "page_capacity";
-                feedback.NoteCapacityBlocked(request);
-                return;
-            }
-            // Nothing worth landing (the local hit grew, or the landing would
-            // pass the KV budget): it is admitted locally.
-            submitted->admission.peer_hit.reset();
-            continue;
-        }
-        std::vector<BlockTransfer> load_pairs = outcome.event->TakeLoadPairs();
-        request->Apply(std::move(*outcome.event));
-        if (!load_pairs.empty()) {
-            build.load_backs.push_back(startPrefixLoad(*request, std::move(load_pairs)));
-        }
-        build.scheduled.insert(request);
-
-        const auto& landing = *request->GetIf<fsm::PeerLanding>();
-        if (config_.peer_config->versioned_shards) {
-            peer_target_attempts_.emplace(request->Id(), hit.lease);
-            auto& holds = peer_target_holds_[hit.lease];
-            for (const auto& table : landing.resources.block_tables) {
-                for (const auto& block : table.Blocks())
-                    if (block) holds.push_back(block);
-            }
-        }
-        PeerFetchOperation fetch{.request_id = request->Id(),
-                                 .lease = hit.lease,
-                                 .holder = request->PeerHolder(),
-                                 .begin_tokens = landing.window.begin,
-                                 .end_tokens = landing.window.begin + landing.window.size,
-                                 .destinations = std::move(outcome.peer_destinations)};
-        spdlog::debug("[Peer] rid={} lands [{}, {}) from {} ({} blocks)", request->Id(), fetch.begin_tokens,
-                      fetch.end_tokens, fetch.holder, fetch.destinations.size());
-        if (adaptive_device_peer_) {
-            spdlog::debug("[PeerChoice] rid={} read extra={} path={} nominal_us={:.0f} local_wait_us={:.0f} reason={}",
-                          request->Id(), hit.num_tokens - fetch.begin_tokens, path, nominal_us, local_wait_us,
-                          probe ? "probe" : "score");
-            device_landing_cost_[path].last_attempt_us = peer_now_us_;
-            device_attempts_.emplace(request->Id(), DeviceAttempt{path, nominal_us, batch_class, hit.num_tokens});
-        }
-        if (!hit.checkpoint.empty()) {
-            fetch.checkpoint = std::move(hit.checkpoint);
-            const auto hashes = request->PromptPrefixHashes(fetch.end_tokens / config_.prefix_granularity);
-            const auto tokens = request->TokenSlice(0, fetch.end_tokens);
-            fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
-            fetch.tokens.assign(tokens.begin(), tokens.end());
-        }
-        request->peer_local_reason = nullptr;
-        build.plan.peer_fetches.push_back(std::move(fetch));
     }
 }
 

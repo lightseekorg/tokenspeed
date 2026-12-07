@@ -132,15 +132,17 @@ def environment_digest(requirements: list[str]) -> str:
 
 
 def wheel_cache_root() -> Path | None:
-    # Fork code must not populate a cache subsequently consumed by trusted jobs.
-    # Local source overrides are outside the checkout's content hash.
     root = os.environ.get("CI_WHEEL_CACHE_DIR")
-    if (
-        not root
-        or os.environ.get("TOKENSPEED_CI_FORK_PR") == "true"
-        or os.environ.get("FETCHCONTENT_SOURCE_DIR_XGRAMMAR")
-    ):
+    if not root or os.environ.get("FETCHCONTENT_SOURCE_DIR_XGRAMMAR"):
         return None
+    if os.environ.get("TOKENSPEED_CI_FORK_PR") == "true":
+        # Forks may use a private copy restored by Actions, never a shared host
+        # cache. The workflow must not publish that copy to a trusted scope.
+        temporary = os.environ.get("RUNNER_TEMP")
+        if not temporary or not Path(root).resolve().is_relative_to(
+            Path(temporary).resolve()
+        ):
+            return None
     return Path(root) / "tokenspeed-engine"
 
 
@@ -205,25 +207,28 @@ def prune_wheel_cache(root: Path) -> None:
             continue  # Cleanup is best-effort and must never fail an install.
 
 
-def install_engine(workspace: Path, requirements: list[str]) -> None:
-    """Install the checkout's engine, reusing a cached wheel for identical inputs.
-
-    ``workspace`` is the repository checkout and ``requirements`` its declared
-    build-system requires. A cache miss builds under an exclusive per-key lock
-    and publishes atomically after an import check.
-    """
+def install_build_requirements(workspace: Path, requirements: list[str]) -> None:
     # Resolve the declared build dependencies first, then key their actual
     # versions. PEP 517 isolation would hide a different set from this key.
     with (workspace / "tokenspeed-engine/pyproject.toml").open("rb") as stream:
         dependencies = tomllib.load(stream)["project"]["dependencies"]
     pip("install", *requirements, *dependencies)
+
+
+def cache_key(workspace: Path, requirements: list[str]) -> str:
+    return f"{environment_digest(requirements)}-{source_digest(workspace)}"
+
+
+def install_engine(workspace: Path, requirements: list[str]) -> None:
+    """Reuse a wheel only for identical source and resolved build inputs."""
+    install_build_requirements(workspace, requirements)
     start = time.monotonic()
     root = wheel_cache_root()
     if root is None:
         print("Engine wheel cache disabled; building checkout", flush=True)
         install(workspace / "tokenspeed-engine")
     else:
-        key = f"{environment_digest(requirements)}-{source_digest(workspace)}"
+        key = cache_key(workspace, requirements)
         root.mkdir(parents=True, exist_ok=True)
         destination = root / key
         with (root / f"{key}.lock").open("a") as lock:

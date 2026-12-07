@@ -1089,3 +1089,74 @@ class TestModelNumericsPolicy:
                 vocab_size=65536,
                 hf_config=config,
             )
+
+
+class TestDraftForwardBatchInvariantFlag:
+    """``--enable-draft-forward-batch-invariant`` is an opt-in for DFLASH."""
+
+    @staticmethod
+    def dflash(**overrides):
+        """DFLASH drafting with the rejection sampling the flag is for."""
+        options = dict(
+            model="x",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            sampling_backend="flashinfer",
+            enable_speculative_sampling=True,
+        )
+        options.update(overrides)
+        return ServerArgs(**options)
+
+    def test_off_by_default_also_under_the_bitwise_envelope(self):
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        off = parser.parse_args(["--model", "x"])
+        on = parser.parse_args(
+            ["--model", "x", "--enable-draft-forward-batch-invariant"]
+        )
+        assert not off.enable_draft_forward_batch_invariant
+        assert on.enable_draft_forward_batch_invariant
+        # The envelope does not turn it on: the flag is the opt-in.
+        envelope = ServerArgs(model="x", numerics="rl-bitwise")
+        assert not envelope.enable_draft_forward_batch_invariant
+
+    def test_a_speculative_algorithm_other_than_dflash_is_refused(self):
+        with pytest.raises(
+            ValueError, match="applies to --speculative-algorithm DFLASH"
+        ):
+            ServerArgs(model="x", enable_draft_forward_batch_invariant=True)
+
+    def test_without_a_bitwise_envelope_it_is_refused(self):
+        """The flag replaces two operators only. The draft's other GEMMs plan
+        batch-invariantly under a bitwise envelope alone, so ``auto`` would
+        start and still draft tokens that follow the co-batch."""
+        with pytest.raises(ValueError, match="needs a bitwise numerics envelope"):
+            self.dflash(enable_draft_forward_batch_invariant=True, numerics="auto")
+
+    def test_under_the_bitwise_envelope_it_is_accepted(self):
+        args = self.dflash(
+            enable_draft_forward_batch_invariant=True, numerics="rl-bitwise"
+        )
+        assert args.enable_draft_forward_batch_invariant
+
+    def test_the_flag_reaches_the_runtime_dict(self):
+        from tokenspeed.runtime.utils.env import (
+            global_server_args_dict,
+            global_server_args_dict_update,
+        )
+
+        key = "enable_draft_forward_batch_invariant"
+        previous = global_server_args_dict[key]
+        try:
+            global_server_args_dict_update(ServerArgs(model="x"))
+            assert global_server_args_dict[key] is False
+            global_server_args_dict_update(
+                self.dflash(
+                    enable_draft_forward_batch_invariant=True, numerics="rl-bitwise"
+                )
+            )
+            assert global_server_args_dict[key] is True
+        finally:
+            global_server_args_dict[key] = previous

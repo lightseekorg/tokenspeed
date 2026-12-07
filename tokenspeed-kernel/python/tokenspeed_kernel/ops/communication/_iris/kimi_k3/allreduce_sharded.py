@@ -534,9 +534,9 @@ def iris_k3attn_pull_scatter_published(
     """``iris_k3attn_pull_scatter`` on each owned row tile once peers publish it.
 
     The producers ran ``gluon_mm_a16w16_prefill_publish_rows_gfx950``: owned
-    ``TILE_ROWS``-row tile ``c`` (at most 4) is complete on every peer once
-    ``counters[c]`` reaches ``TARGET_c`` (int32s that wrap). No entry barrier:
-    the publication counts replace it.
+    ``TILE_ROWS``-row tile ``c`` (at most 4, the last possibly partial) is
+    complete on every peer once ``counters[c]`` reaches ``TARGET_c`` (int32s
+    that wrap). No entry barrier: the publication counts replace it.
     """
     PARTITION_ELEMENTS = LOCAL_ROWS * 7168
     TILE_ELEMENTS: gl.constexpr = TILE_ROWS * 7168
@@ -554,7 +554,7 @@ def iris_k3attn_pull_scatter_published(
     pid = gl.program_id(0)
     layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
-    for owned_tile in range(0, LOCAL_ROWS // TILE_ROWS):
+    for owned_tile in range(0, gl.cdiv(LOCAL_ROWS, TILE_ROWS)):
         target = TARGET_0
         if owned_tile == 1:
             target = TARGET_1
@@ -567,7 +567,10 @@ def iris_k3attn_pull_scatter_published(
         while seen - target < 0:
             seen = gl.load(counters + owned_tile, cache_modifier=".cv", volatile=True)
         gl.atomic_add(counters + owned_tile, 0, sem="acquire", scope="sys")
-        for block in range(pid, TILE_ELEMENTS // BLOCK_ELEMENTS, NUM_PROGRAMS):
+        tile_elements = gl.minimum(
+            TILE_ELEMENTS, PARTITION_ELEMENTS - owned_tile * TILE_ELEMENTS
+        )
+        for block in range(pid, gl.cdiv(tile_elements, BLOCK_ELEMENTS), NUM_PROGRAMS):
             _attn_pull_reduce_block(
                 inputs,
                 residual_ptr,
@@ -1229,7 +1232,7 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 def _published_tiles(max_rows: int) -> int:
     # The scatter takes one target per owned tile; 8192 rows own 4 tiles each.
-    return max(1, min(4, max_rows // (8 * _LARGEM_ROW_TILE)))
+    return max(1, min(4, -(-(max_rows // 8) // _LARGEM_ROW_TILE)))
 
 
 @dataclass(frozen=True)
@@ -1381,7 +1384,7 @@ class IrisAllReduceShardedState:
         the caller runs the routed experts. Pass the record to ``moe_tail`` or
         ``moe_tail_mix``, whose scatter then pulls only the routed rows, or to
         ``join_moe_shared`` before any other consumer of the producers. Returns
-        None, launching nothing, unless the rows tile by ``8 * 256``.
+        None, launching nothing, unless the projection can publish its rows.
         """
         rows = shared_out.shape[0] if shared_out.ndim == 2 else 0
         producer = self.pull.producer.data
@@ -1427,7 +1430,7 @@ class IrisAllReduceShardedState:
             not current_platform().is_cdna4
             or torch.cuda.is_current_stream_capturing()
             or rows < PUBLISHED_MIN_ROWS
-            or rows % (8 * _LARGEM_ROW_TILE)
+            or rows % 8
             or rows > self.output.shape[0]
             or out.shape[1] != 7168
             or out.dtype != torch.bfloat16
@@ -1464,7 +1467,7 @@ class IrisAllReduceShardedState:
         ):
             return None
         per_call = 8 * (7168 // _LARGEM_ROW_TILE)
-        for tile in range(rows // (8 * _LARGEM_ROW_TILE)):
+        for tile in range(_published_tiles(rows)):
             count = self._published_counts[tile] + per_call
             self._published_counts[tile] = (count + (1 << 31)) % (1 << 32) - (1 << 31)
         return _PublishedProjection(out, start, tuple(self._published_counts))

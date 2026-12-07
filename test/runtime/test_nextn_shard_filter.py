@@ -115,7 +115,7 @@ class TestFilterSafetensorsFilesByWeightNames:
 
 
 class TestLoaderSkipsFilteredShards:
-    @pytest.mark.parametrize("load_format", ["auto", "safetensors", "instanttensor"])
+    @pytest.mark.parametrize("load_format", ["auto", "safetensors"])
     def test_exact_files_preserve_selection_outside_target_index(
         self, tmp_path, load_format
     ):

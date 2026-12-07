@@ -3,7 +3,7 @@
 With `--enable-metrics`, the `prometheus` reporter and a
 `--kvstore-storage-backend`, every engine rank exports the Mooncake Store L3
 tier's metrics on the node's `/metrics` endpoint
-([Prometheus metrics](../configuration/server.md#prometheus-metrics)). This
+([Prometheus metrics](../configuration/observability.md#prometheus-metrics)). This
 page explains what the series mean and how to alert on them. The design is in
 [asynchronous L3](../design/async-l3-cache.md).
 

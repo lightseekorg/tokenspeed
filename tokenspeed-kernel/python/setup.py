@@ -31,7 +31,8 @@ Dependency handling
 Dependencies are split by purpose:
 
 * requirements/<backend>.txt contains core build and runtime dependencies.
-* requirements/<backend>-thirdparty.txt contains external kernel packages.
+* requirements/<backend>-thirdparty.txt contains external packages built for
+  that backend, such as kernel libraries and Mooncake.
 
 Both files are combined into install_requires and recorded in wheel
 metadata. During a source or editable build, the native build step also
@@ -579,6 +580,7 @@ KERNEL_GROUPS = [
         "attn_res",
         [
             CUDA_CSRC_DIR / "attn_res" / "attn_res_fwd_online_v2.cu",
+            CUDA_CSRC_DIR / "attn_res" / "attn_res_fwd_token.cu",
             CUDA_CSRC_DIR / "attn_res_binding.cu",
         ],
         [],
@@ -1167,6 +1169,7 @@ setup(
             "csrc/fused_mqa_topk/*",
             # Vendored Lamport protocol and FFI headers for the optional JIT extension.
             "csrc/tvm_ffi_utils.h",
+            "csrc/pdl.cuh",
             "csrc/include/**/*.h",
             "csrc/include/**/*.cuh",
         ],

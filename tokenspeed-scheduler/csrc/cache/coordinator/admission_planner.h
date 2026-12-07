@@ -728,7 +728,7 @@ protected:
                 }
                 PrefixAllocation tail = tailAllocation(i);
                 block_demand.blocks_by_bucket = std::move(tail.blocks_by_bucket);
-                block_demand.any_bucket_blocks = growth_blocks + tail.any_bucket_adjustment + zeroStateBlocksNeeded(i);
+                block_demand.any_bucket_blocks = growth_blocks + tail.any_bucket_adjustment;
                 prefix_tail_slots = std::move(tail.tail_slots);
                 if (!prefix_.host.per_group.empty()) {
                     const PrefixAllocation host = hostHitAllocation(i);
@@ -889,32 +889,6 @@ protected:
             reservations.push_back(CopyInReservation{.slot = slot, .bucket = bucket});
         }
         return reservations;
-    }
-
-    // Whether the probe matched a checkpoint for State group i on either
-    // tier, at a page boundary, a tail or (the D role) the prompt end.
-    bool stateCheckpointMatched(std::size_t i) const {
-        const auto any_hit = [](const GroupPrefixProbe& probe) {
-            return std::ranges::any_of(probe.hits, [](std::uint8_t hit) { return hit != 0; });
-        };
-        const auto tier_hit = [&](const PrefixProbe::Tier& tier) {
-            return (!tier.per_group.empty() && any_hit(tier.per_group[i])) ||
-                   (tier.tail && !tier.tail->per_group.empty() && any_hit(tier.tail->per_group[i]));
-        };
-        return tier_hit(prefix_.device) || tier_hit(prefix_.host) ||
-               (prefix_.state_at_prompt_end && any_hit(prefix_.state_at_prompt_end->per_group[i]));
-    }
-
-    // A State group's first rotation without a checkpoint to read starts from
-    // the zero state, held as a fresh zeroed block in slot 0: the table holds
-    // its two blocks from the first admission on, and every later rotation
-    // swaps the released input for the fresh live slot.
-    std::int64_t zeroStateBlocksNeeded(std::size_t i) const {
-        if (geometry_[i].HasTokenSpan() || demands_[i].table->NumBlocks() != 0) {
-            return 0;
-        }
-        const auto* step = std::get_if<StateStep>(&demands_[i].extent);
-        return step != nullptr && step->kind == StateStep::Kind::kRotate && !stateCheckpointMatched(i) ? 1 : 0;
     }
 
     // A Host hit's Device destination must share the Host block's bucket, so

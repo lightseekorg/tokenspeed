@@ -54,7 +54,7 @@ from tokenspeed_kernel.signature import (
     format_signatures,
     tensor_format,
 )
-from tokenspeed_kernel.workspace import zeroed_state
+from tokenspeed_kernel.workspace import add_state_region_setter, zeroed_state
 
 platform = current_platform()
 _FP8_DTYPE = torch.float8_e4m3fn
@@ -82,6 +82,7 @@ _GFX950_CAPABILITY = CapabilityRequirement(
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (
         gluon_rowcta_bf16_gemv_gfx950 as _rowcta_bf16_gemv_impl,
     )
@@ -223,6 +224,9 @@ if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         launch_gluon_mm_mxfp8_gfx950 as _mm_mxfp8_impl,
     )
+
+    # The AMD GEMMs' cached split-K partials follow the zeroed-state region.
+    add_state_region_setter(set_scratch_region)
 
     @register_kernel(
         "gemm",
@@ -800,6 +804,10 @@ if platform.is_amd:
         return _grouped_decode_impl(x, weight, counters=counters, quantize=True)
 
     def _gemv_a16w16_filter(m: int, n: int, k: int) -> bool:
+        # A row-CTA tile measured for this power-of-two row bucket is finer
+        # than the GEMV's 2-4 and 5-16 buckets and keeps those rows.
+        if m > 1 and _supports_rowcta_bf16_gemv(m, n, k):
+            return False
         return _supports_gemv_a16w16(m, n, k) and _prefers_gemv_a16w16(m, n, k)
 
     # Ranked above the decode GEMM: the GEMV's measured buckets are the
@@ -1198,6 +1206,9 @@ if platform.is_amd:
         launch_gluon_mm_mxfp8_gfx950 as _mm_mxfp8_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        quantizes_gluon_mm_fp8_blockscale_gfx950 as _fp8_blockscale_quantizes,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         supports_mxfp8_gemm_shape as _supports_mxfp8_gemm_shape,
     )
 
@@ -1286,6 +1297,9 @@ if platform.is_amd:
         "mm",
         name="gluon_mm_fp8_blockscale_gfx950",
         solution="gluon",
+        # Takes BF16 activations without scales and quantizes them itself
+        # (mm then skips its own activation quantization).
+        features=frozenset({"a16_activations"}),
         capability=_GFX950_CAPABILITY,
         signatures=_FP32_BLOCK_SIGNATURES,
         priority=Priority.SPECIALIZED,
@@ -1309,7 +1323,28 @@ if platform.is_amd:
         block_size: list[int] | None,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Multiply canonical E4M3 matrices with exact FP32 K128 block scales."""
+        """Multiply canonical E4M3 matrices with exact FP32 K128 block scales.
+
+        ``A`` may also be BF16 without ``A_scales``. Decode-sized shapes for
+        which the block-scale decode kernel measured faster that way pass it
+        through, and the kernel quantizes it while it streams the weight;
+        others are quantized here first (``quantize_fp8`` token groups of
+        128), which is what mm does for a kernel without this feature.
+        """
+        if (
+            A_scales is None
+            and A.dtype == torch.bfloat16
+            and block_size is not None
+            and list(block_size) == [128, 128]
+            and not _fp8_blockscale_quantizes(A, B)
+        ):
+            A, A_scales = quantize_fp8(
+                A,
+                granularity="token_group",
+                group_size=block_size[1],
+                scale_encoding="float32",
+                solution="triton",
+            )
         return _mm_fp8_blockscale_impl(
             A,
             B,
@@ -1358,7 +1393,9 @@ if platform.is_amd:
         if block_size is None:
             raise ValueError("gfx950 MXFP8 decode GEMM requires block_size")
         counters = zeroed_state(
-            _mm_mxfp8_decode_counters(A.shape[0], B.shape[0], A.shape[1]),
+            _mm_mxfp8_decode_counters(
+                A.shape[0], B.shape[0], A.shape[1], fp32_scales=False
+            ),
             dtype=torch.int32,
             device=A.device,
         )

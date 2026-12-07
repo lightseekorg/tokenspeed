@@ -112,6 +112,7 @@ def _backend(
             vocab_size=VOCAB,
             device="cuda",
             spec_reject_draft_prob_threshold=reject_threshold,
+            enable_packed_verify=False,
         )
     )
 

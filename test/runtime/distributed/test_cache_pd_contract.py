@@ -381,6 +381,7 @@ def test_pd_derives_ordinary_transfer_metadata_from_physical_plan(
             index_head_dim=128,
             index_n_heads=1,
             index_k_format="fp8_scaled",
+            indexer_logits_dtype=torch.float32,
         )
     spec = classes[family](
         **common,

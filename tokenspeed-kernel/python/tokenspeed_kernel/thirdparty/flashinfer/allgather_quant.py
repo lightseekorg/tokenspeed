@@ -31,7 +31,7 @@ def load_allgather_quant_module():
 
     root = Path(__file__).resolve().parent
     return gen_jit_spec(
-        "tokenspeed_allgather_fp8_quant_v1",
+        "tokenspeed_allgather_fp8_quant_v2",
         [root / "allgather_quant.cu"],
         extra_include_paths=[root.parent, root.parent / "cuda" / "csrc"],
     ).build_and_load()

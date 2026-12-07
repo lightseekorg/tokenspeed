@@ -74,18 +74,20 @@ def test_prefill_kv_limit_reaches_model_initialization_and_can_be_disabled():
         global_server_args_dict.update(original)
 
 
-@pytest.mark.parametrize("rate", ["0", "1", "100"])
-def test_pd_ttft_sampling_percentage(rate):
-    args = prepare_server_args(
-        ["--model", "x", "--ttft-trace-sampling-percentage", rate]
-    )
-    assert args.ttft_trace_sampling_percentage == int(rate)
-
-
-@pytest.mark.parametrize("rate", ["-1", "101"])
-def test_invalid_pd_ttft_sampling_percentage(rate):
-    with pytest.raises(ValueError, match="ttft-trace-sampling-percentage"):
-        prepare_server_args(["--model", "x", "--ttft-trace-sampling-percentage", rate])
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--ttft-trace-sampling-percentage", "1"],
+        ["--ttft-trace-sampling-percentage=1"],
+    ],
+)
+def test_removed_pd_ttft_sampling_argument_is_rejected(capsys, options):
+    with pytest.raises(SystemExit) as error:
+        prepare_server_args(["--model", "x", *options])
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "unrecognized arguments:" in stderr
+    assert "--ttft-trace-sampling-percentage" in stderr
 
 
 def test_request_time_stats_compatibility_flag():
@@ -260,6 +262,26 @@ def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
         )
 
 
+@pytest.mark.parametrize("spec_sampling", [False, True])
+def test_dp_local_cuda_graph_accepts_sonic(spec_sampling):
+    argv = _dp_local_graph_args() + [
+        "--sampling-backend",
+        "sonic",
+        "--data-parallel-size",
+        "16",
+        "--enable-expert-parallel",
+        "--disaggregation-mode",
+        "decode",
+    ]
+    if spec_sampling:
+        argv += ["--enable-speculative-sampling"]
+    args = prepare_server_args(argv)
+    assert args.enable_dp_local_cuda_graph
+    assert not args.enable_dsv41_adaptive_dspark
+    assert args.sampling_backend == "sonic"
+    assert args.enable_speculative_sampling is spec_sampling
+
+
 @pytest.mark.parametrize(
     "options, message",
     [
@@ -269,7 +291,7 @@ def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
         (["--enforce-eager"], "require CUDA graphs"),
         (["--disaggregation-mode", "prefill"], "decode-capable worker"),
         (["--disaggregation-mode", "encode"], "decode-capable worker"),
-        (["--sampling-backend", "flashinfer"], "greedy sampling or adaptive"),
+        (["--sampling-backend", "flashinfer"], "greedy, sonic, or adaptive"),
         (["--tensor-parallel-size", "2"], "attention/dense/MoE/LM-head TP1"),
         (
             ["--world-size", "2", "--data-parallel-size", "2"],
@@ -462,3 +484,30 @@ def test_gds_refuses_disabled_prefix_cache(flags):
         ["--model", "x", "--disable-prefix-caching", "--disable-kvstore"]
     )
     assert not args.enable_prefix_caching
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_dp_local_cuda_graph_accepts_sonic_with_adaptive_dspark(adaptive):
+    """Verify DP-local CUDA graphs allow Sonic with or without adaptive mode."""
+    argv = _dp_local_graph_args() + ["--sampling-backend", "sonic"]
+    if adaptive:
+        argv.extend(["--enable-dsv41-adaptive-dspark", "--disable-prefill-graph"])
+    args = prepare_server_args(argv)
+    assert args.enable_dp_local_cuda_graph is True
+    assert args.sampling_backend == "sonic"
+    assert args.enable_dsv41_adaptive_dspark is adaptive
+    assert args.enable_speculative_sampling is False
+
+
+def test_adaptive_dspark_rejects_sonic_with_speculative_sampling():
+    """Verify adaptive DSpark rejects Sonic with speculative sampling."""
+    with pytest.raises(ValueError):
+        prepare_server_args(
+            _dp_local_graph_args()
+            + [
+                "--sampling-backend",
+                "sonic",
+                "--enable-dsv41-adaptive-dspark",
+                "--enable-speculative-sampling",
+            ]
+        )

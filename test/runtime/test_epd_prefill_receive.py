@@ -19,15 +19,16 @@
 # SOFTWARE.
 
 """The data plane's side of the EPD prefill receive: the receive pools'
-geometry, publishing landed rows onto their items (with the row-shard
-rebuild), reporting copied-out slots, and the invariant that every
-handshaked item a forward scatters was received. The host's receiver
+geometry, copying landed rows onto their items as they land, rebuilding the
+row shards at admission, reporting copied-out slots, and the invariant that
+every handshaked item a forward scatters was received. The host's receiver
 (``ts-pd``'s ``epd::receiver``) is tested in Rust; the rebuild broadcasts
 are recorded instead of run, as no process group exists here.
 """
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 from types import SimpleNamespace
@@ -78,6 +79,7 @@ def _publisher(pools, *, num_deepstack=0, shards=None, device="cpu"):
         dtype=torch.float32,
         device=device,
         shards=shards,
+        budget_bytes=None,
     )
 
 
@@ -172,9 +174,7 @@ def test_publish_copies_each_landed_item_out_of_its_slot():
     rows_a, _ = _land(pools, 1, 5)
     rows_b, _ = _land(pools, 0, 3, base=1000.0)
 
-    publisher.publish(
-        [([first, second], [(0, 1, 0, 5, 5, False), (1, 0, 0, 3, 3, False)])]
-    )
+    publisher.publish([([first, second], [(0, 1, 0, 5, 5), (1, 0, 0, 3, 3)])])
 
     assert torch.equal(first.encoded, rows_a)
     assert torch.equal(second.encoded, rows_b)
@@ -194,7 +194,7 @@ def test_publish_takes_the_deepstack_rows_from_the_same_slot():
     _land(pools, 0, 4, num_deepstack=3, base=500.0)
     rows, deep = _land(pools, 1, 4, num_deepstack=3)
 
-    publisher.publish([([item], [(0, 1, 0, 4, 4, False)])])
+    publisher.publish([([item], [(0, 1, 0, 4, 4)])])
 
     assert torch.equal(item.encoded, rows)
     assert item.encoded_deepstack.shape == (4, HIDDEN * 3)
@@ -213,11 +213,15 @@ def test_a_shard_lands_at_its_rows_and_the_ranks_rebuild_the_rest(monkeypatch):
     assert (start, count) == (3, 2)
     rows, deep = _land(pools, 0, count, num_deepstack=1)
 
-    publisher.publish([([item], [(0, 0, start, count, 5, True)])])
+    publisher.publish([([item], [(0, 0, start, count, 5)])])
 
     assert item.encoded.shape == (5, HIDDEN)
     assert torch.equal(item.encoded[3:5], rows)
     assert torch.equal(item.encoded_deepstack[3:5], deep)
+    # Publishing copies this rank's shard only; the rest is filled once the
+    # replica admits the request.
+    assert calls == []
+    publisher.rebuild([([item], [0])])
     # Each rank's shard comes from that rank, the rows' then the deepstack
     # rows', into the published tensors.
     placed = [
@@ -252,11 +256,60 @@ def test_an_empty_shard_takes_no_slot_but_joins_the_rebuild(monkeypatch):
     # Rank 3 of 4 receives nothing of a 2-row image.
     assert shard_rows(2, 3, 4) == (2, 0)
 
-    publisher.publish([([item], [(0, None, 2, 0, 2, True)])])
+    publisher.publish([([item], [(0, None, 2, 0, 2)])])
 
     assert item.encoded.shape == (2, HIDDEN)
+    assert calls == []
+    publisher.rebuild([([item], [0])])
     assert [(tensor.shape[0], src) for tensor, src, _ in calls] == [(1, 0), (1, 1)]
     assert publisher.released() == []
+
+
+def test_publish_copies_items_as_they_land_and_frees_each_slot():
+    """A request's items arrive across publishes: each copy takes its own
+    slot, and the receiver leases it again while the request still waits for
+    the next item."""
+    pools = ReceivePools(slots=2, slot_bytes=4096, num_deepstack=0, device="cpu")
+    publisher = _publisher(pools)
+    first, second = _item(5), _item(3)
+    rows_a, _ = _land(pools, 1, 5)
+    rows_b, _ = _land(pools, 0, 3, base=1000.0)
+
+    publisher.publish([([first, second], [(0, 1, 0, 5, 5)])])
+    assert torch.equal(first.encoded, rows_a)
+    assert second.encoded is None
+    assert publisher.released() == [1]
+
+    publisher.publish([([first, second], [(1, 0, 0, 3, 3)])])
+    assert torch.equal(second.encoded, rows_b)
+    assert publisher.released() == [0]
+
+
+def test_rebuild_fills_admitted_items_in_request_and_item_order(monkeypatch):
+    """The rebuild's broadcasts must match across the replica: the requests
+    come in admission order and their items in index order, whatever order
+    the items landed in."""
+    pools = ReceivePools(slots=2, slot_bytes=8192, num_deepstack=0, device="cpu")
+    shards = ShardGroup(nccl_group="nccl", group_ranks=(0, 1))
+    publisher = _publisher(pools, shards=shards)
+    calls = _record_broadcasts(monkeypatch)
+    first, second = _item(4), _item(2)
+    # Rank 0 of 2 receives the first half of each image, packed at the slot's
+    # start. The second image landed first.
+    _land(pools, 1, 2)
+    _land(pools, 0, 1)
+    publisher.publish([([first, second], [(1, 0, 0, 1, 2), (0, 1, 0, 2, 4)])])
+    assert calls == []
+
+    publisher.rebuild([([first, second], [0, 1])])
+
+    # One broadcast per item and shard, sourced from that rank.
+    assert [(tensor.shape[0], src) for tensor, src, _ in calls] == [
+        (2, 0),
+        (2, 1),
+        (1, 0),
+        (1, 1),
+    ]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -268,7 +321,7 @@ def test_a_slot_returns_only_once_its_copy_finished():
     # Hold the stream behind a long kernel so the copy is still queued.
     torch.cuda.synchronize()
     torch.cuda._sleep(1 << 30)
-    publisher.publish([([item], [(0, 0, 0, 8, 8, False)])])
+    publisher.publish([([item], [(0, 0, 0, 8, 8)])])
     assert publisher.released() == []
     torch.cuda.synchronize()
     assert publisher.released() == [0]
@@ -282,6 +335,7 @@ def _server_args(mode, *, first_stage=True):
     return SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=False,
+        epd_embedding_budget_mib=None,
         mapping=SimpleNamespace(is_first_pp_rank=first_stage),
     )
 
@@ -415,7 +469,8 @@ def test_the_receive_builds_the_pool_the_budget_left_out(
             pools.rows(
                 0, count, 16 * num_deepstack, torch.bfloat16, deepstack=True
             ).copy_(expected_deep[start : start + count])
-        receive.publisher.publish([([item], [(0, 0, start, count, 7, True)])])
+        receive.publisher.publish([([item], [(0, 0, start, count, 7)])])
+        receive.publisher.rebuild([([item], [0])])
         assert receive.publisher.released() == [0]
         assert receive.publisher.released() == []
         pools.buffer.zero_()
@@ -453,6 +508,48 @@ def test_assert_embeddings_received_accepts_filled_items_and_other_ranks():
     assert_embeddings_received(_publisher_stub(), _context(filled, plain))
     # A rank that does not receive: a no-op even with an un-received item.
     assert_embeddings_received(None, _context(_item(4)))
+
+
+def test_assert_embeddings_received_requires_the_admission_rebuild(monkeypatch):
+    """A sharded item copied out of its slot but not rebuilt holds only this
+    rank's rows: the forward must fail loud instead of scattering them."""
+    calls = _record_broadcasts(monkeypatch)
+    shards = ShardGroup(nccl_group="nccl", group_ranks=(0, 1))
+    publisher = _publisher(None, shards=shards)
+    item = _item(4)
+    item.encoded = torch.zeros(4, HIDDEN)
+    with pytest.raises(RuntimeError, match="epd_rebuild"):
+        assert_embeddings_received(publisher, _context(item))
+    publisher.rebuild([([item], [0])])
+    assert calls, "the rebuild broadcast ran"
+    assert_embeddings_received(publisher, _context(item))
+
+
+def test_the_rebuilt_marker_follows_the_encoded_tensor(monkeypatch):
+    """The rebuilt marker is keyed by the encoded tensor's address, not the
+    item's: an alias that still holds the tensor is marked, a replaced tensor
+    is not, and the marker dies with the tensor."""
+    shards = ShardGroup(nccl_group="nccl", group_ranks=(0, 1))
+    publisher = _publisher(None, shards=shards)
+    calls = _record_broadcasts(monkeypatch)
+    item = _item(4)
+    item.encoded = torch.zeros(4, HIDDEN)
+    alias = _item(4)
+    alias.encoded = item.encoded
+    publisher.rebuild([([item], [0])])
+    assert publisher.rebuilt(item)
+    assert publisher.rebuilt(alias), "the marker follows the encoded tensor"
+    calls.clear()  # the recorder held the tensors alive
+    del item, alias
+    gc.collect()
+    # The marker dies with the tensor it describes.
+    assert publisher._rebuilt == {}, "the rebuilt marker outlived its tensor"
+    # A fresh copy out of a slot is not marked, even at a reused address.
+    fresh = _item(4)
+    fresh.encoded = torch.zeros(4, HIDDEN)
+    assert not publisher.rebuilt(fresh)
+    with pytest.raises(RuntimeError, match="epd_rebuild"):
+        assert_embeddings_received(publisher, _context(fresh))
 
 
 def test_assert_embeddings_received_ignores_items_an_earlier_chunk_prefilled():
@@ -506,8 +603,81 @@ def test_npu_receive_publishes_rows_before_releasing_slot():
     publisher = _publisher(pools, device=device)
     item = _item(8)
     rows, _ = _land(pools, 0, 8)
-    publisher.publish([([item], [(0, 0, 0, 8, 8, False)])])
+    publisher.publish([([item], [(0, 0, 0, 8, 8)])])
     torch.npu.synchronize()
     assert publisher.released() == [0]
     assert publisher.released() == []
     assert torch.equal(item.encoded.cpu(), rows.cpu())
+
+
+def test_embedding_budget_charges_all_images_and_deepstack_until_retired():
+    # float32, width 8 and two deepstack levels consume 96 bytes per row.
+    p = EmbeddingPublisher(
+        None,
+        hidden=8,
+        num_deepstack=2,
+        dtype=torch.float32,
+        device="cpu",
+        shards=None,
+        budget_bytes=384,
+    )
+    assert p.reserve(1, [1, 2])
+    assert not p.reserve(2, [2])
+    assert p.reserve(3, [1])
+    assert not p.reserve(4, [1])
+    p.retire(2)
+    assert not p.reserve(4, [1])
+    p.retire(1)
+    assert p.reserve(4, [1, 2])
+    p.retire(1)
+    assert not p.reserve(5, [1])
+
+
+def test_published_embedding_alias_keeps_credit_after_request_retirement():
+    publisher = EmbeddingPublisher(
+        None,
+        hidden=8,
+        num_deepstack=0,
+        dtype=torch.float32,
+        device="cpu",
+        shards=None,
+        budget_bytes=64,
+    )
+    item = _item(2)
+    assert publisher.reserve(1, [2])
+    publisher.publish([([item], [(0, None, 0, 0, 2)])], admissions=[1])
+    # detach owns the same allocation through an independent tensor object.
+    alias = item.encoded.detach()
+    item.encoded = None
+    publisher.retire(1)
+    assert not publisher.reserve(2, [2])
+    del alias
+    assert publisher.reserve(2, [2])
+
+
+def test_projection_inherits_only_a_rebuilt_sources_proof():
+    from tokenspeed.runtime.multimodal.inputs import (
+        MultimodalForwardContext,
+        MultimodalInputs,
+    )
+
+    publisher = _publisher(None, shards=ShardGroup(nccl_group=None, group_ranks=[]))
+    item = _item(4)
+    context = MultimodalForwardContext(
+        [MultimodalInputs(mm_items=[item])],
+        [0],
+        [2],
+        4,
+        on_embedding_replaced=publisher.propagate_rebuild,
+    )
+    publisher.publish([([item], [(0, None, 0, 0, 4)])])
+    projected = torch.ones((4, HIDDEN))
+    with pytest.raises(RuntimeError, match="rebuilt source"):
+        context.replace_received_encoding(item, projected)
+    publisher.rebuild([([item], [0])])
+    context.replace_received_encoding(item, projected)
+    context.extend_prefix_lens = [2]
+    assert_embeddings_received(publisher, context)
+    item.encoded = torch.zeros_like(projected)
+    with pytest.raises(RuntimeError, match="only this rank"):
+        assert_embeddings_received(publisher, context)
