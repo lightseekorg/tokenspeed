@@ -64,6 +64,7 @@ def _file(
     fail: bool = False,
     est_time: float = 10,
     exclusive_gpu: str | None = None,
+    exclusive_group: str | None = None,
 ) -> CIRegistry:
     """A test file that logs its run interval to ``runs.log`` after sleeping."""
     path = tmp_path / f"test_{name}.py"
@@ -83,6 +84,7 @@ def _file(
         est_time=est_time,
         suite="runtime-1gpu",
         exclusive_gpu=exclusive_gpu,
+        exclusive_group=exclusive_group,
     )
 
 
@@ -149,6 +151,31 @@ def test_exclusive_file_runs_alone_and_first(tmp_path):
     assert not any(_overlap(runs["x"], runs[f"s{i}"]) for i in range(3))
     assert all(runs["x"][1] <= runs[f"s{i}"][0] for i in range(3))
     assert _max_concurrency(runs) == 3
+
+
+def test_one_group_runs_one_file_at_a_time_next_to_other_files(tmp_path):
+    grouped = [
+        _file(tmp_path, f"g{i}", 1.5, est_time=100, exclusive_group="pg")
+        for i in range(2)
+    ]
+    shared = [_file(tmp_path, f"s{i}", 1.5, est_time=50) for i in range(2)]
+
+    assert _run([*grouped, *shared], max_parallel_files=4) == 0
+    runs = _intervals(tmp_path)
+    assert not _overlap(runs["g0"], runs["g1"])
+    assert any(_overlap(runs["g0"], runs[f"s{i}"]) for i in range(2))
+
+
+def test_a_file_waiting_for_its_group_lets_later_files_start(tmp_path):
+    grouped = [
+        _file(tmp_path, f"g{i}", 2, est_time=100 - i, exclusive_group="pg")
+        for i in range(2)
+    ]
+    later = _file(tmp_path, "s", 0.5, est_time=1)
+
+    assert _run([*grouped, later], max_parallel_files=4) == 0
+    runs = _intervals(tmp_path)
+    assert runs["s"][1] <= runs["g1"][0]
 
 
 def test_a_failure_starts_no_new_file(tmp_path):
@@ -322,15 +349,27 @@ def test_registration_reads_exclusive_gpu(tmp_path):
     assert shared.exclusive_gpu is None
 
 
+def test_registration_reads_exclusive_group(tmp_path):
+    (grouped,) = ut_parse_one_file(
+        str(_registration(tmp_path, 'exclusive_group="process-groups"'))
+    )
+
+    assert grouped.exclusive_group == "process-groups"
+    assert grouped.exclusive_gpu is None
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
         'exclusive_gpu=""',
         "exclusive_gpu=True",
         "exclusive_gpu=1",
+        'exclusive_group=""',
+        "exclusive_group=1",
+        'exclusive_gpu="reads device memory", exclusive_group="process-groups"',
     ],
 )
-def test_registration_rejects_an_invalid_exclusive_gpu(tmp_path, arguments):
+def test_registration_rejects_invalid_gpu_sharing_fields(tmp_path, arguments):
     with pytest.raises(ValueError):
         ut_parse_one_file(str(_registration(tmp_path, arguments)))
 
