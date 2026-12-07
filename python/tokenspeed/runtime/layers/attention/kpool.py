@@ -78,21 +78,28 @@ class KPoolPrefillPlan:
     max_num_pools: int
 
 
-# Fewer prefill rows: the selection's time is mostly per scoring window, not
-# per row, so a rank selecting a quarter of the rows saves less than the
-# all-gather of their pool ids costs (MI355X TP4, Gluon prefill selection;
-# docs/design/cache-concepts.md, "Splitting a KPool selection").
-_PREFILL_ROW_SPLIT_MIN_ROWS = 1024
+# Fewer scored (row, pool) pairs, rows times the batch's max_num_pools (the
+# window every row's selection spans): a rank selecting a quarter of the rows
+# saves about three quarters of the selection, which pays for the all-gather
+# of their pool ids, the re-ordering and the extra launches (~0.25 ms a layer
+# in all) from about 2^24 pairs on. MI355X TP4 with the gfx950 row-block
+# selection, whole against split per layer: an 8K chunk with no prefix 0.43
+# against 0.32 ms, 512 rows over a 300K prefix 0.48 against 0.26 ms, but 2K
+# rows over a 16K prefix 0.20 against 0.27 ms (docs/design/cache-concepts.md,
+# "Splitting a KPool selection").
+_PREFILL_SPLIT_MIN_ROW_POOLS = 1 << 24
 
 
 # Fewer decode rows: a rank scoring a quarter of every row's pages saves less
-# than its candidate selection, the all-gather and the merge add (about 30 us
-# a layer on MI355X TP4 with the gfx950 Gluon scorer). The saving grows with
+# than its candidate selection, the all-gather and the merge add (20-30 us a
+# layer on MI355X TP4 with the gfx950 Gluon scorer). The saving grows with
 # the rows' histories, which a captured graph cannot see: a split pays from
-# about 32-72 MTP verify rows at 300K-600K tokens a request, from 128-192 at
-# 150K, and never at 32K. 48 rows loses the least summed over those histories
+# about 32 MTP verify rows at 600K tokens a request, 48 at 300K, 96 at 200K
+# and 160-192 at 150K, and up to 192 rows never at 100K or less. Over logged
+# agentic-coding decode batches (median histories of 145K-180K tokens), 96
+# rows costs the least per step; 48 rows costs about 3 us a layer more
 # (docs/design/cache-concepts.md, "Splitting a KPool selection").
-_DECODE_SPLIT_MIN_ROWS = 48
+_DECODE_SPLIT_MIN_ROWS = 96
 
 
 @dataclass(frozen=True)
@@ -127,7 +134,7 @@ def splits_prefill_rows(
     return (
         tp_size > 1
         and max_num_pools > topk_pools
-        and num_rows >= _PREFILL_ROW_SPLIT_MIN_ROWS
+        and num_rows * max_num_pools >= _PREFILL_SPLIT_MIN_ROW_POOLS
     )
 
 
