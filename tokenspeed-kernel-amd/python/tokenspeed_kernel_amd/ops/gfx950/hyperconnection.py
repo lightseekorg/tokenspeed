@@ -30,6 +30,9 @@ launch, so the ``[rows, 4 * H]`` gate tensor never reaches memory.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable
+
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon
@@ -44,11 +47,24 @@ __all__ = [
     "supports_gluon_hyperconnection_mix_up_prefill_gfx950",
 ]
 
-# Above this many rows the split-K pair loses to a GEMM down projection plus
-# the pipelined up projection: past 192 rows the pair needs a fourth 64-row
-# tile.
-MAX_ROWS = 192
+# Largest decode batch: 256 rows is 64 requests with three speculative tokens.
+# The row count is a runtime value inside each tile bucket; the split-K
+# workspace is sized from the bucket's largest row count (``_workspace``).
+MAX_ROWS = 256
+# Past this many down-projection workgroups (about 2.5 per CU) the split-K pair
+# no longer beats a GEMM down projection plus the pipelined up projection: each
+# extra 64-row tile adds ``n_tiles * split_k`` workgroups that each stream 128
+# KB of activation (the down projection grows by about 0.03 us per row). Cold
+# cache sweeps: at HC4/H2048/R256 the pair wins up to 256 rows (544
+# workgroups; 193 to 256 rows: 25 to 27 us against 30 to 31 us) and breaks even
+# near 400; at HC4/H2560/R320 it wins up to 192 rows (630 workgroups) and loses
+# 1 to 2 us at 256 (840).
+_MAX_DOWN_WORKGROUPS = 640
+_BOUND_BLOCK_M = 64
+_BOUND_BLOCK_N = 16
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
+# Elements between tile counters: 16 int32 are one 64-byte line.
+_COUNTER_STRIDE = 16
 _workspaces: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
@@ -127,6 +143,7 @@ def gluon_hyperconnection_mix_gfx950(
     SPLIT_K: gl.constexpr,
     WARPS_M: gl.constexpr,
     WARPS_N: gl.constexpr,
+    COUNTER_STRIDE: gl.constexpr,
 ):
     """Down projection ``a @ w.T`` with a scale-SiLU epilogue.
 
@@ -135,7 +152,10 @@ def gluon_hyperconnection_mix_gfx950(
     split order (deterministic), rounds the projection to the input dtype as
     a standalone GEMM would, applies ``projection_scale``, writes
     ``silu(.)`` for the first ``LOWRANK`` columns and the scaled inject logits
-    for the rest, and resets the counter.
+    for the rest, and resets the counter. Tile counters sit ``COUNTER_STRIDE``
+    elements apart, one cache line each: arrivals on one line serialize in
+    the memory-side atomic unit, so packed counters cost about 1 us per
+    launch.
     """
     pid = gl.program_id(0)
     split = pid % SPLIT_K
@@ -199,7 +219,9 @@ def gluon_hyperconnection_mix_gfx950(
         # orders every wave's stores before the counter bump.
         wait_vmem()
         gl.barrier()
-        arrived = gl.atomic_add(counter_ptr + tile, 1, sem="relaxed", scope="gpu")
+        arrived = gl.atomic_add(
+            counter_ptr + tile * COUNTER_STRIDE, 1, sem="relaxed", scope="gpu"
+        )
         if arrived != SPLIT_K - 1:
             return
         # Sum in split order; ".cv" bypasses caches holding stale lines from
@@ -213,7 +235,7 @@ def gluon_hyperconnection_mix_gfx950(
                 partial_offsets,
                 cache=".cv",
             )
-        gl.store(counter_ptr + tile, 0)
+        gl.store(counter_ptr + tile * COUNTER_STRIDE, 0)
 
     cm = m_tile * BLOCK_M + offs_cm
     cn = n_tile * BLOCK_N + offs_cn
@@ -554,12 +576,18 @@ def gluon_hyperconnection_mix_up_prefill_gfx950(
 
 
 def _workspace(
-    device: torch.device, split_k: int, block_m: int, block_n: int, n_tiles: int
+    device: torch.device,
+    split_k: int,
+    block_m: int,
+    block_n: int,
+    n_tiles: int,
+    max_rows: int,
+    workspace_region: Callable[[], contextlib.AbstractContextManager[object]],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return FP32 split partials and zeroed arrival counters for a tiling.
 
-    Sized for ``MAX_ROWS`` so one buffer serves every row count of the
-    tiling. The last split of each tile resets its counter, so the counters
+    Sized for ``max_rows``, the largest row count of the bucket the tiling
+    serves, so one buffer serves every row count of the tiling. The last split of each tile resets its counter, so the counters
     are zero again whenever a launch completes; launches sharing a workspace
     (one per device and tiling) must therefore be ordered on one stream, as
     the model's hyper-connection layers are.
@@ -570,7 +598,7 @@ def _workspace(
     warmups before each capture allocate every tiling a graph uses.
     """
     index = torch.cuda.current_device() if device.index is None else device.index
-    key = (index, split_k, block_m, block_n, n_tiles)
+    key = (index, split_k, block_m, block_n, n_tiles, max_rows)
     workspace = _workspaces.get(key)
     if workspace is None:
         if torch.cuda.is_current_stream_capturing():
@@ -578,51 +606,129 @@ def _workspace(
                 "gfx950 hyper-connection mix workspace is not initialized for "
                 "graph capture; run this row count eagerly before capture"
             )
-        tiles = -(-MAX_ROWS // block_m) * n_tiles
-        workspace = (
-            torch.empty(
-                (tiles * split_k * block_m * block_n,),
-                dtype=torch.float32,
-                device=device,
-            ),
-            torch.zeros((tiles,), dtype=torch.int32, device=device),
-        )
+        tiles = -(-max_rows // block_m) * n_tiles
+        # Persistent: the counters must read zero after a memory release, so
+        # both buffers live in the caller's region, which keeps their addresses
+        # and contents (a bucket first reached after warmup grows inside it).
+        with workspace_region():
+            workspace = (
+                torch.empty(
+                    (tiles * split_k * block_m * block_n,),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                torch.zeros(
+                    (tiles * _COUNTER_STRIDE,), dtype=torch.int32, device=device
+                ),
+            )
         _workspaces[key] = workspace
     return workspace
 
 
-# Cold-cache rocprofv3 sweeps at the Qwen3.8 HC4/H2560/R320 shapes. Down:
-# (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N), one K tile per split; 16-wide
-# weight tiles and 1024-deep splits keep both the per-workgroup traffic and the last
-# split's partial reduction small. Up: (BLOCK_M, BLOCK_H, BLOCK_R, WARPS_M).
-def _down_config(rows: int) -> tuple[int, int, int, int, int]:
+# Cold-cache rocprofv3 sweeps (48 rotating weight sets, 400 MB, so every call
+# reads its weights from HBM) at the HC4/H2048/R256 and HC4/H2560/R320 shapes.
+# Down: (largest rows of the tiling, BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M,
+# WARPS_N), one K tile per split. Each split's wait for the tile's other
+# partials is a store, an acknowledgement, an atomic and a reload, so the best
+# tile is the one whose splits arrive together: with the counters on separate
+# lines, 512-deep splits of 16 rows (one wave each, 16 splits) beat 1024-deep
+# ones at the Qwen4 width up to 128 rows (rows 32 to 128: 0.4 to 1.4 us). At the
+# wider Flash-Next width, 20 such splits lose beyond 48 rows, so it keeps the
+# 1024-deep tiling.
+_DOWN_BLOCK_K = 1024
+# Widest hyper-connection width (``hc_count * hidden_size``) given 512-deep splits.
+_MAX_WIDE_SHALLOW_SPLITS = 8192
+
+
+def _down_config(rows: int, wide: int) -> tuple[int, int, int, int, int, int]:
+    """Return the bucket's largest row count and its down projection tiling."""
+    if wide <= _MAX_WIDE_SHALLOW_SPLITS:
+        if rows <= 128:
+            return 128, 16, 16, 512, 1, 1
+        if rows <= 192:
+            return 192, 64, 16, _DOWN_BLOCK_K, 4, 1
+        return MAX_ROWS, 32, 16, _DOWN_BLOCK_K, 2, 1
     if rows <= 32:
-        return 16, 16, 1024, 1, 1
-    return 64, 16, 1024, 4, 1
+        return 32, 16, 16, _DOWN_BLOCK_K, 1, 1
+    return MAX_ROWS, 64, 16, _DOWN_BLOCK_K, 4, 1
 
 
-def _up_config(rows: int) -> tuple[int, int, int, int]:
+def _up_config(rows: int, lowrank: int) -> tuple[int, int, int]:
+    """Return the up projection tiling ``(BLOCK_M, BLOCK_H, WARPS_M)``.
+
+    A rank that is a single power-of-two head (Qwen4: 256) wants about 256
+    workgroups: 16-row tiles to 32 rows, then the row tile that keeps that
+    count. A rank with a tail (Flash-Next: 256 + 64) holds more data in flight
+    per workgroup and does better with fewer, wider tiles.
+    """
+    if _rank_head(lowrank) == lowrank:
+        if rows <= 32:
+            return 16, 16, 1
+        if rows <= 64:
+            return 32, 16, 1
+        if rows <= 128:
+            return 32, 32, 1
+        if rows <= 192:
+            return 32, 16, 1
+        return 64, 32, 1
     if rows <= 16:
-        return 16, 16, 256, 1
+        return 16, 16, 1
     if rows <= 32:
-        return 32, 16, 256, 1
-    return 64, 16, 256, 1
+        return 32, 16, 1
+    if rows <= 48:
+        return 16, 32, 1
+    if rows <= 96:
+        return 32, 32, 1
+    if rows <= 128:
+        return 32, 16, 1
+    if rows <= 192:
+        return 64, 32, 1
+    return 64, 16, 1
+
+
+# Largest rank slice the up projection holds in registers at once.
+_MAX_RANK_HEAD = 256
+
+
+def _rank_head(lowrank: int) -> int:
+    """Leading power-of-two slice of the rank for the up projection.
+
+    The up projection loads the rank as this head plus the remaining tail, so
+    every load is in flight before the first MFMA. The head is the largest
+    power of two not above ``lowrank``, capped at ``_MAX_RANK_HEAD``.
+    """
+    return min(_MAX_RANK_HEAD, 1 << (lowrank.bit_length() - 1))
 
 
 def supports_gluon_hyperconnection_mix_gfx950(
     rows: int, hc_count: int, hidden_size: int, lowrank: int
 ) -> bool:
-    """Whether the two-launch mix supports (and was tuned for) this shape."""
-    wide = hc_count * hidden_size
-    # The down projection splits K into 1024-deep tiles (_down_config). The up
-    # kernel splits the rank into a 256 head and an optional power-of-two tail
-    # that fills at least one 32-deep MFMA K step.
-    tail = lowrank - 256
+    """Whether the two-launch mix supports this shape.
+
+    Batches of 33 rows or more also need a down launch of at most
+    ``_MAX_DOWN_WORKGROUPS`` workgroups, the measured bound of the split-K
+    pair's advantage over the GEMM path, counted for the tiling it was
+    measured with. The down projection gives each split one 512- or
+    ``_DOWN_BLOCK_K``-deep slice of ``hc_count * hidden_size``. The up projection covers the rank with a
+    power-of-two head of at least one 32-deep MFMA K step and an optional
+    power-of-two tail that also fills at least one K step.
+    """
+    if lowrank < 32:
+        return False
+    tail = lowrank - _rank_head(lowrank)
+    # The bound is that of the 64-row, 16-column, 1024-deep tiling it was
+    # measured with, whatever tiling serves the rows.
+    down_workgroups = (
+        -(-rows // _BOUND_BLOCK_M)
+        * -(-(lowrank + hc_count) // _BOUND_BLOCK_N)
+        * (hc_count * hidden_size // _DOWN_BLOCK_K)
+    )
     return (
         1 <= rows <= MAX_ROWS
+        and (rows <= 32 or down_workgroups <= _MAX_DOWN_WORKGROUPS)
         and hc_count == 4
         and hidden_size % 16 == 0
-        and wide % 1024 == 0
+        and (hc_count * hidden_size) % _DOWN_BLOCK_K == 0
         and (tail == 0 or (tail >= 32 and tail & (tail - 1) == 0))
     )
 
@@ -636,12 +742,14 @@ def launch_gluon_hyperconnection_mix_gfx950(
     lowrank: int,
     projection_rows: int,
     projection_scale: float,
+    workspace_region: Callable[[], contextlib.AbstractContextManager[object]],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Mix normalized hyper-connection branches in two launches.
 
     Args:
         normalized: Contiguous ``[rows, hc_count * hidden_size]`` FP16/BF16
-            branches, ``1 <= rows <= MAX_ROWS``.
+            branches, within the rows ``supports_gluon_hyperconnection_mix_gfx950``
+            accepts (at most ``MAX_ROWS``).
         projection_weight: Contiguous ``[stored_rows, wide]`` fused mix-down /
             inject weight; ``stored_rows`` is ``projection_rows`` or that
             rounded up to eight rows by model-loading padding, which is never
@@ -653,6 +761,9 @@ def launch_gluon_hyperconnection_mix_gfx950(
         projection_rows: Logical weight rows: ``lowrank``, or ``lowrank +
             hc_count`` with inject logits.
         projection_scale: Scale applied to the down and inject projections.
+        workspace_region: Factory of the allocation scope entered around each
+            new persistent split-K workspace; a runtime that releases memory
+            passes a scope that preserves the storage.
 
     Returns:
         The mixed ``[rows, hidden_size]`` tensor and the ``[rows, hc_count]``
@@ -677,8 +788,10 @@ def launch_gluon_hyperconnection_mix_gfx950(
     ):
         raise ValueError(
             "GFX950 hyper-connection mix requires contiguous FP16/BF16 tensors, "
-            f"1..{MAX_ROWS} rows, four branches, a wide dimension divisible by "
-            "1024 and a rank of 256, or 256 plus a power of two of at least 32"
+            f"up to {MAX_ROWS} rows within the split-K launch bound, four branches, a wide dimension divisible by "
+            f"{_DOWN_BLOCK_K} and a rank of a power-of-two head (at most "
+            f"{_MAX_RANK_HEAD}) of at least 32 plus an optional power-of-two "
+            "tail of at least 32"
         )
     device = normalized.device
     dtype = normalized.dtype
@@ -690,10 +803,12 @@ def launch_gluon_hyperconnection_mix_gfx950(
     )
     mixed = torch.empty((rows, hidden_size), dtype=dtype, device=device)
 
-    block_m, block_n, block_k, warps_m, warps_n = _down_config(rows)
+    bucket_rows, block_m, block_n, block_k, warps_m, warps_n = _down_config(rows, wide)
     split_k = wide // block_k
     n_tiles = -(-projection_rows // block_n)
-    partial, counters = _workspace(device, split_k, block_m, block_n, n_tiles)
+    partial, counters = _workspace(
+        device, split_k, block_m, block_n, n_tiles, bucket_rows, workspace_region
+    )
     gluon_hyperconnection_mix_gfx950[(-(-rows // block_m) * n_tiles * split_k,)](
         normalized,
         projection_weight,
@@ -716,11 +831,12 @@ def launch_gluon_hyperconnection_mix_gfx950(
         SPLIT_K=split_k,
         WARPS_M=warps_m,
         WARPS_N=warps_n,
+        COUNTER_STRIDE=_COUNTER_STRIDE,
         num_warps=warps_m * warps_n,
         **extern_compile_options(),
     )
 
-    block_m, block_h, block_r, warps_m = _up_config(rows)
+    block_m, block_h, warps_m = _up_config(rows, lowrank)
     gluon_hyperconnection_mix_up_gfx950[
         (-(-rows // block_m) * (hidden_size // block_h),)
     ](
@@ -737,7 +853,7 @@ def launch_gluon_hyperconnection_mix_gfx950(
         HC=hc_count,
         BLOCK_M=block_m,
         BLOCK_H=block_h,
-        BLOCK_R=block_r,
+        BLOCK_R=_rank_head(lowrank),
         WARPS_M=warps_m,
         num_warps=warps_m * hc_count,
     )

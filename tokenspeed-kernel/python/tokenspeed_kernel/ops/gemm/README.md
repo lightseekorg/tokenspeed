@@ -135,8 +135,8 @@ GEMM. All are `mv` kernels of the same kind, and each warm hook compiles
 every binary (tile config, row tile or row-tile count) the weight's measured
 rows use. On the `mm` side, the narrow split-K GEMM
 (`gluon_mm_a16w16_narrow_gfx950`, the hyper-connection projection's
-6144-8192 rows; `warm_gluon_mm_a16w16_narrow`) is selected like the large-M
-prefill GEMM.
+6144-8192 rows, which the gfx950 mix sends through `mm`;
+`warm_gluon_mm_a16w16_narrow`) is selected like the large-M prefill GEMM.
 `warm_gluon_mm_a16w16_decode`
 does the same for the gfx950 decode GEMM: it compiles every config the weight
 has, measured or derived from its shape, whose row buckets a startup may not
@@ -160,7 +160,10 @@ weights of the target, the MTP draft and the vision tower with the row counts
 each sees (decode rows, prefill chunks, four times that for the draft fc) and
 fails when a row range selects `torch_mm`. Ranges that still do are
 `xfail(strict=True)` with the reason; closing one makes the test pass
-unexpectedly, which fails until the mark is removed.
+unexpectedly, which fails until the mark is removed. Past the rows its
+split-K kernels serve, the gfx950 hyper-connection mix sends its down
+projection through `mm` (`residual/gluon.py`), and the test also profiles
+the mix's launches for Tensile kernels.
 `TOKENSPEED_KERNEL_OVERRIDE_GEMM_MM=<kernel>` forces a kernel but cannot
 forbid one.
 

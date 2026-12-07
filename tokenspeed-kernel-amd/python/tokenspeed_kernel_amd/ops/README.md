@@ -4862,7 +4862,10 @@ A launch does four things:
 2. **Gate/up GEMM** with fused SiLU-and-mul, requantizing the intermediate to
    MXFP4.
 3. **Down GEMM**, writing BF16 per-route rows.
-4. **Combine** in slot order, skipped with `do_finalize=False`.
+4. **Combine** in slot order, skipped with `do_finalize=False`. In Qwen4
+   hyper-connection models the deferred finalize runs inside the next
+   combine-norm launch (`triton_hyperconnection_finalize_combine_norm`,
+   bitwise the same), one launch shorter.
 
 Both GEMMs are scaled `e2m1 x e2m1` MFMAs that load weights straight into
 registers. Every schedule computes each route row on its own and combines in
@@ -5427,9 +5430,11 @@ whole row once.
 
 ### gfx950 Qwen4 hyper-connection mix
 
-`gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for the
-HC4 / H2560 / R320 (Qwen3.8-Flash-Next) and HC4 / H2048 / R256
-(Qwen4-35B-A3B) streams at every row count. Decode batches (1 to 192 rows)
+`gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for HC4
+Qwen4-style streams (registered for H2048 / H2560 and R256 / R320) at every
+row count. Decode batches (1 to 256 rows, i.e. 64 requests with three
+speculative tokens, as far as the down launch stays within 640 workgroups:
+256 rows at H2048 / R256, 192 at H2560 / R320)
 run as two Gluon launches: a split-K down projection and an up projection
 whose epilogue applies the gate. Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
@@ -5439,41 +5444,68 @@ never reaches memory.
 #### Contract
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
-  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; `4 * H` divisible by 1024
-  and `R` equal to 256, or 256 plus a power of two of at least 32. Returns
-  the mixed `[rows, H]` and the inject logits `[rows, 4]` (or `None`) in the
-  input dtype.
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`. Decode batches need
+  `4 * H` divisible by 1024 (one split per K slice: 512 deep for the
+  small-row tiles at `4 * H <= 8192`, 1024 deep for the remaining tiles) and
+  `R` a
+  power-of-two head of 32 to 256 (the largest power of two not above `R`,
+  capped at 256) plus an optional power-of-two tail of at least 32, so each
+  part fills whole 32-deep MFMA K steps: e.g. 128, 160, 256, 288, 320, 512.
+  Prefill batches need `H` divisible by 256 and `R` divisible by 32 and at
+  least 96. Returns the mixed `[rows, H]` and the inject logits `[rows, 4]`
+  (or `None`) in the input dtype.
 - Numerics follow the GEMM-plus-epilogue path: both projections accumulate in
   FP32 and are rounded to the input dtype before the scale/SiLU and the
   sigmoid gate, so only the accumulation order differs (at most one ulp).
   Split partials are summed in split order, so results are deterministic.
-- Row counts are runtime arguments within three decode tile buckets (up to
-  16, up to 32, up to 192 rows) and one prefill tile.
+- Row counts are runtime arguments within the decode tile buckets (down
+  projection at `4 * H <= 8192`: up to 128, 192 and 256 rows, otherwise up to
+  32 and 256; up projection at a single 256 head: up to 32, 64, 128, 192 and
+  256 rows, with a tail: up to 16, 32, 48, 96, 128, 192 and 256) and one
+  prefill tile. The workgroup bound is where the
+  split-K pair stops beating the GEMM path (cold cache, rows 193 to 256 at
+  H2048 / R256: about 25 us against 30 us; 256 rows at H2560 / R320: 1 to 2 us
+  slower; both break even near 400 rows at H2048 / R256): the down projection
+  grows by about 0.03 us per row, since each extra 64-row tile adds
+  `n_tiles * split_k` workgroups that each stream 128 KB of activation. Per-bucket
+  workspaces are sized from the bucket's largest row count.
 - The split-K workspace (FP32 partials and self-resetting arrival counters)
   is shared per device and tiling, so launches must be ordered on one stream.
 
 #### Algorithm
 
-The down projection splits `K = 4 * H` into 1024-deep slices, one per
-workgroup, with 16-wide weight tiles: each workgroup streams 32 KB of weight
-(about 200 workgroups at H2560/R320, about 140 at H2048/R256), which keeps
-every CU busy and the last split's reduction small.
-Operands are loaded with 16-byte coalesced loads, all issued before the
-first MFMA; the conversion to the MFMA operand layout broadcasts a shared
-operand through LDS rather than re-reading it per wave. Each split writes an
+The down projection splits `K = 4 * H` into slices, one per workgroup, with
+16-wide weight tiles. At `4 * H <= 8192` (Qwen4, H2048 / R256) up to 128 rows
+use 512-deep slices of 16 rows, one wave each (`17 * 16` workgroups per 16
+rows; 192 rows use four-wave 64-row tiles, 256 rows two-wave 32-row tiles of
+1024-deep slices); at H2560 / R320 the 20 slices of 512 lose beyond 48 rows,
+so it keeps 1024-deep slices (`4 * H / 1024` splits of `ceil((R + 4) / 16)`
+tiles: 210 workgroups at H2560 / R320 at 33 to 64 rows). The kernel is
+bound by its chain of memory round trips, not by CU count: after the loads
+(about 2.6 us cold) each split's wait for the tile's other partials is a
+store, its acknowledgement, an atomic and a reload (about 2 us). Operands are
+loaded with 16-byte coalesced loads, all issued before the first MFMA; the
+conversion to the MFMA operand layout broadcasts a shared operand through LDS
+rather than re-reading it per wave (loading in the MFMA layout directly costs
+1 to 5 us: 64-byte row segments per load instruction). Each split writes an
 FP32 partial through to memory and bumps a per-tile counter; the last split
 sums the partials, applies scale and SiLU, and writes the activation (and
-inject logits).
+inject logits). The tile counters sit 64 bytes apart: arrivals on one line
+serialize in the memory-side atomic unit, and packed counters (34 per line
+at 8 rows) cost about 0.9 us per launch at 8 rows and 0.4 us at 32.
 
-The up projection gives each workgroup 16 hidden columns of all four
-branches as one MFMA tile, one branch per wave, with the rank reduction
-loaded as a 256-deep head plus the optional tail (64 at R320, none at R256)
-so every load is in flight at once. The epilogue
+The up projection gives each workgroup 16 hidden columns (32 for the wide
+buckets) of all four branches as one MFMA tile, one branch per wave, with
+the rank loaded as a power-of-two head and tail (256 + 64 for R320, a single
+256 head for R256) so every load is in flight at once. A single 256 head
+wants about 256 workgroups (16-row tiles up to 32 rows, 32-row tiles to 64,
+then 32 x 32 or 32 x 16 tiles, 64 x 32 from 193 rows); a rank with a tail
+prefers fewer, wider tiles. The epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 
 The prefill up projection tiles 128 rows by 32 hidden columns of all four
-branches, streaming the rank (320 or 256) in 32-deep slices through three LDS
+branches, streaming the rank in 32-deep slices through three LDS
 stages while the normalized branches load into registers in a layout that
 holds every branch of eight columns in one lane, so the branch sum needs no
 cross-lane traffic. Three four-wave programs share a CU, so one program's

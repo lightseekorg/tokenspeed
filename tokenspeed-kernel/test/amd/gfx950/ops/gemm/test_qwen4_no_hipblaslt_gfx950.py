@@ -43,8 +43,10 @@ one turns the test into an unexpected pass, which fails until its mark is
 removed here. A new Qwen4 serving shape or row range that falls to ``torch_mm``
 fails without a mark.
 
-The hyper-connection mix's down projection, past the 256 rows its own
-split-K kernels serve, is a dense GEMM, so its weights are in the table.
+The hyper-connection mix runs its own split-K kernels up to 256 rows; past
+that its down projection goes through ``mm`` (``residual/gluon.py``), so its
+weights are in the table and a profile of the mix's launches is checked for
+Tensile kernels as well.
 """
 
 from __future__ import annotations
@@ -53,12 +55,17 @@ import functools
 
 import pytest
 import torch
+from torch import profiler
 from utils import is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel.ops import gemm as gemm_ops  # noqa: E402
+from tokenspeed_kernel.ops.residual import (  # noqa: E402
+    gated_residual_mix,
+    pad_gated_residual_projection_weight,
+)
 
 # name -> (N, K, row segments). The segments tile 1..the most rows served; a
 # trailing "!" marks a range that still selects torch_mm (the open work).
@@ -194,3 +201,75 @@ def test_qwen4_serving_gemm_avoids_hipblaslt(
         m for m in _rows(lo, hi) if _selected_kernel(pool[:m], weight) == "torch_mm"
     ]
     assert not on_torch, f"{name} ({n} x {k}) rows {on_torch[:12]} select torch_mm"
+
+
+def _launched_tensile_kernels(run) -> list[str]:
+    run()
+    torch.cuda.synchronize()
+    with profiler.profile(activities=[profiler.ProfilerActivity.CUDA]) as prof:
+        run()
+        torch.cuda.synchronize()
+    return sorted(
+        {
+            event.name
+            for event in prof.events()
+            if event.device_type == torch.autograd.DeviceType.CUDA
+            and event.name.startswith("Cijk_")
+        }
+    )
+
+
+_HC_STILL_HIPBLASLT = (
+    "past 256 rows the mix's down projection goes through mm, which keeps "
+    "hipBLASLt outside the narrow split-K GEMM's 6144-8192 rows of the "
+    "264-row projection (see hc_down_inject / hc_down_final above)"
+)
+
+
+def _hc_cases():
+    for lowrank_rows, kind in (((256, 260), "mix_inject"), ((256, 256), "mix_only")):
+        for rows in (1, 256, 257, 8192):
+            served = rows <= 256 or (kind == "mix_inject" and 6144 <= rows <= 8192)
+            marks = (
+                []
+                if served
+                else [pytest.mark.xfail(strict=True, reason=_HC_STILL_HIPBLASLT)]
+            )
+            yield pytest.param(rows, lowrank_rows, marks=marks, id=f"{rows}-{kind}")
+
+
+@pytest.mark.parametrize("rows,lowrank_rows", list(_hc_cases()))
+def test_hyperconnection_mix_launches_no_hipblaslt_kernel(rows: int, lowrank_rows):
+    hc_count, hidden_size = 4, 2048
+    lowrank, projection_rows = lowrank_rows
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    wide = hc_count * hidden_size
+    normalized = torch.randn(
+        (rows, wide), dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    projection = 0.02 * torch.randn(
+        (projection_rows, wide),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    projection = pad_gated_residual_projection_weight(
+        projection, projection_rows=projection_rows
+    )
+    up = 0.02 * torch.randn(
+        (wide, lowrank), dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+
+    def run():
+        return gated_residual_mix(
+            normalized,
+            projection,
+            up,
+            hc_count,
+            hidden_size,
+            lowrank,
+            projection_rows=projection_rows,
+            weights_independent=True,
+        )
+
+    assert _launched_tensile_kernels(run) == []

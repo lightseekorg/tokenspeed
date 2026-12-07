@@ -150,6 +150,20 @@ def set_gated_residual_workspace_region(
     _WORKSPACE_REGION = region
 
 
+def gated_residual_workspace_region() -> AbstractContextManager[object]:
+    """Return the registered persistent-workspace context manager.
+
+    See :func:`set_gated_residual_workspace_region`. Every backend of the
+    gated hyper-connection mix allocates its process-wide workspaces inside
+    it, so the runtime's one registration covers CuTe and gfx950 alike.
+
+    Returns:
+        A new context manager from the registered factory, to enter around
+        one workspace allocation.
+    """
+    return _WORKSPACE_REGION()
+
+
 def _workspace_for_plan(
     device: torch.device,
     projection_rows: int,
