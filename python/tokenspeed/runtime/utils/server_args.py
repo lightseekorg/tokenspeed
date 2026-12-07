@@ -3524,7 +3524,6 @@ class ServerArgs:
         the policy for an installed draft. Target-only peers do
         not load or restore a draft.
         """
-        ascend_saver = self.device == "npu" and self.enable_memory_saver
         peer_saver = self.enable_memory_saver and self.peer_prefix_port is not None
         companions = {
             "--model-update-sdk-module": self.model_update_sdk_module,
@@ -3533,8 +3532,13 @@ class ServerArgs:
         }
         if self.model_update_config is None:
             if (
-                peer_saver or (ascend_saver and self.weight_memory_policy == "discard")
-            ) and self.model_update_draft_weights == "retain":
+                self.enable_memory_saver
+                and (
+                    self.peer_prefix_port is not None
+                    or self.weight_memory_policy == "discard"
+                )
+                and self.model_update_draft_weights == "retain"
+            ):
                 companions.pop("--model-update-draft-weights")
             given = [flag for flag, value in companions.items() if value is not None]
             if given:

@@ -382,10 +382,15 @@ def test_runner_turns_an_sdk_error_into_a_failed_result(sdk, monkeypatch):
     torch.cuda.empty_cache.assert_called_once_with()
 
 
+@pytest.mark.parametrize("device,peer_port", [("npu", None), ("cuda", 7100)])
 @pytest.mark.parametrize("sdk_fails", [False, True])
-def test_ascend_saver_preserves_first_mooncake_error(sdk, monkeypatch, sdk_fails):
-    runner = _runner(_model_update_args(enable_memory_saver=True))
-    runner.device = "npu"
+def test_coordinated_update_preserves_first_mooncake_error(
+    sdk, monkeypatch, sdk_fails, device, peer_port
+):
+    runner = _runner(
+        _model_update_args(enable_memory_saver=True, peer_prefix_port=peer_port)
+    )
+    runner.device = device
     backend = mock.Mock()
     if sdk_fails:
         sdk.fail_with = RuntimeError("SDK submission failed")
@@ -401,7 +406,7 @@ def test_ascend_saver_preserves_first_mooncake_error(sdk, monkeypatch, sdk_fails
     monkeypatch.setattr(torch, "get_device_module", lambda _: backend)
 
     assert runner.update_weights_from_mooncake(
-        4, [mock.MagicMock()], require_complete=False
+        4, [_TinyDiscardModel()], require_complete=False
     ) == (False, expected)
     backend.empty_cache.assert_called_once_with()
 

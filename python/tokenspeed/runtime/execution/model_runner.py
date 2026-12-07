@@ -559,30 +559,30 @@ class ModelRunner:
                 "--model-update-config (target runner only)"
             )
         device_module = torch.get_device_module(self.device)
-        managed_npu = self.device == "npu" and self.server_args.enable_memory_saver
         remappable_peer = (
             self.server_args.enable_memory_saver
             and self.server_args.peer_prefix_port is not None
         )
-        if remappable_peer:
-            require_complete = True
+        synchronize_before_hooks = remappable_peer or (
+            self.server_args.enable_memory_saver and self.device == "npu"
+        )
         preserve_update_error = False
         try:
             with weight_update_session(
                 models,
-                require_complete=require_complete,
+                require_complete=require_complete or remappable_peer,
                 cpu_group=pg_manager.get_process_group(
                     "gloo", self.mapping.world_group
                 ),
             ):
                 result = self.model_update.update(models, version, snapshot=snapshot)
-                if managed_npu or remappable_peer:
+                if synchronize_before_hooks:
                     # Agree queued copy errors before deriving state on any rank.
                     device_module.synchronize(self.gpu_id)
             device_module.synchronize(self.gpu_id)
             return True, f"applied model version {version}: {result}"
         except Exception as e:  # noqa: BLE001 - surface to the control plane
-            preserve_update_error = managed_npu or remappable_peer
+            preserve_update_error = synchronize_before_hooks
             logger.exception("update_weights_from_mooncake failed")
             return False, str(e)
         finally:
@@ -630,13 +630,13 @@ class ModelRunner:
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
         try:
-            ascend_saver = self.device == "npu" and self.server_args.enable_memory_saver
             remappable_peer = (
                 self.server_args.enable_memory_saver
                 and self.server_args.peer_prefix_port is not None
             )
             require_complete = remappable_peer or (
-                ascend_saver and self.server_args.weight_memory_policy == "discard"
+                self.server_args.enable_memory_saver
+                and self.server_args.weight_memory_policy == "discard"
             )
             has_peer_weights = self.mapping.moe_weight_sharing_size is not None
             coordinated_restore = require_complete or has_peer_weights
@@ -781,10 +781,8 @@ class ModelRunner:
                     f"the KV-cache scales loaded at startup ({consumed} checkpoint "
                     "tensors had reached the model)"
                 )
-            if self.device == "npu":
-                torch.npu.synchronize(self.gpu_id)
-            elif self.device != "cpu":
-                torch.cuda.synchronize(torch.device(f"cuda:{self.gpu_id}"))
+            if self.device != "cpu":
+                torch.get_device_module(self.device).synchronize(self.gpu_id)
         except Exception as e:  # noqa: BLE001 - surface to the control plane
             logger.exception("update_weights_from_disk failed")
             if consumed == 0:

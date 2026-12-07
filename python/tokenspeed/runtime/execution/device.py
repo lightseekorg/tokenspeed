@@ -2585,10 +2585,8 @@ def build_device_side(
 
         def identity_for_version(version: str) -> bytes:
             abi = state_abi
-            if server_args.enable_memory_saver:
-                checkpoint = target.peer_checkpoint_id
-                if checkpoint is not None:
-                    abi = {**abi, "target_checkpoint": checkpoint}
+            if target.peer_checkpoint_id is not None:
+                abi = {**abi, "target_checkpoint": target.peer_checkpoint_id}
             return peer_semantic_id(
                 server_args.served_model_name,
                 model_config.revision,
