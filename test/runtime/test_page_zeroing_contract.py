@@ -174,6 +174,28 @@ class TestZeroCachePagesContractTest:
         assert (target_seen) == ([pages])
         assert (draft_seen) == ([{"history": [4], "state": [9]}])
 
+    def test_draft_view_over_target_arena_is_cleared_once(self):
+        """A draft view sharing the target's arena is cleared by the target's
+        call; zeroing it again would repeat the upload and the launch."""
+        arena = object()
+        target_seen = []
+        draft_seen = []
+        target = types.SimpleNamespace(
+            requires_page_zeroing=True,
+            arena=arena,
+            zero_new_blocks=lambda pages: target_seen.append(_as_lists(pages)),
+        )
+        draft = types.SimpleNamespace(
+            requires_page_zeroing=True,
+            arena=arena,
+            zero_new_blocks=lambda pages: draft_seen.append(_as_lists(pages)),
+        )
+        pages = {"history": [4], "state": [9]}
+
+        assert (self._call(target, pages, draft)) is None
+        assert (target_seen) == ([pages])
+        assert (draft_seen) == ([])
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="zero_blocks is a GPU kernel")
 def test_mha_pool_zeroes_reused_pages_in_every_field():

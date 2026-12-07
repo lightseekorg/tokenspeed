@@ -2790,12 +2790,23 @@ class ModelExecutor:
             return False
 
         with nvtx_range("zero_cache_pages", color="purple"):
-            sanitized = sanitize(self.token_to_kv_pool, pages)
+            target_pool = self.token_to_kv_pool
+            sanitized = sanitize(target_pool, pages)
             draft_pool = self.draft_token_to_kv_pool
-            if draft_pool is not None and getattr(
-                draft_pool,
-                "requires_page_zeroing",
-                False,
+            # zero_new_blocks clears every field of the given pages in the
+            # pool's arena, so a draft view over the target's arena has
+            # nothing left to clear.
+            target_arena = getattr(target_pool, "arena", None)
+            draft_shares_cleared_arena = (
+                isinstance(pages, Mapping)
+                and callable(getattr(target_pool, "zero_new_blocks", None))
+                and target_arena is not None
+                and getattr(draft_pool, "arena", None) is target_arena
+            )
+            if (
+                draft_pool is not None
+                and not draft_shares_cleared_arena
+                and getattr(draft_pool, "requires_page_zeroing", False)
             ):
                 draft_pages = pages
                 if isinstance(pages, Mapping):
