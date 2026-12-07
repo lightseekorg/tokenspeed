@@ -565,8 +565,13 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
         .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .host_total_blocks = scheduler.HostPoolTotalBlocks(),
+        .host_free_blocks = scheduler.HostPoolFreeBlocks(),
+        .host_cached_entries = scheduler.HostPoolCachedBlocks(),
     };
 }
+
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
 

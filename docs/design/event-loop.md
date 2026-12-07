@@ -1105,6 +1105,33 @@ use the existing CPU-backed persistent-buffer regions. Their addresses and
 contents survive the `weights` release/resume lifecycle; KV payload bytes keep
 the separate discard-and-rebuild policy. These allocation scopes do not add
 another execution path or change the draining order.
+For optional lifecycle diagnostics, `TOKENSPEED_MEMORY_SAVER_TRACE=1` emits
+`TOKENSPEED_MEMORY_SAVER` JSON before/after pause and resume. Each record reports
+allocator segment, allocated and active bytes by primary/persistent-buffer
+owner. Multi-pool savers also identify each pool's tag and CPU-backup policy
+(`scope=tag_policy`). The single-pool saver pinned on ROCm reports owner totals
+(`scope=owner`); its tag, backup policy, backend and device fields are unknown
+(`null`), because the pool snapshot cannot attribute those bytes. The record's
+lifecycle tag does not narrow a single pool's contents. Device objects in
+multi-pool metadata are serialized as strings without dropping the record.
+Reading uninitialized pools does not initialize CUDA. CPU-backed segment
+capacity can explain offload growth,
+but is not resident host RSS; correlate it with process PSS across the same
+phase. Graph-private pools and Host L2 allocations are outside this registry.
+A missing snapshot is emitted as an error, never a zero-byte observation;
+diagnostic failure does not prevent the requested memory release. Serialization
+failures emit a minimal `observation_error` record; an unavailable log sink must
+not block the lifecycle operation or replace an allocation exception. Pinned-host
+allocator observation supports both CUDA and ROCm through Torch's CUDA namespace.
+The same record carries process-wide Torch pinned-host allocator statistics.
+`TOKENSPEED_PINNED_HOST` startup records bracket the separate prefix-L2,
+retraction-snapshot and slot-state allocations. They report payload bytes and
+before/after allocator totals, including rounding and reusable cached segments.
+Deltas identify the owner only while other pinned allocations are idle; these
+are allocator bytes, not RSS, and must not be added to process PSS. Torch
+allocator totals exclude Host buffers registered outside the Torch allocator.
+Unsupported platforms, an uninitialized CUDA context and failed observations are explicit.
+
 Per-forward packed cache tables join the same pool when built, including
 their shared-storage views retained by the backend after the last decode.
 Live forwards and prefill capture use the same managed table factory; target
@@ -2263,3 +2290,59 @@ be replaced individually while other members of that world continue. Independent
 engine instances use independent launchers, GPU assignments and rendezvous
 ports; restarting one must not require resources assigned to another instance.
 Allocation and multi-node restart coordination remain the caller's responsibility.
+
+## Completed forward accounting
+
+The engine records `tokenspeed:completed_forward_batches_total` and
+`tokenspeed:completed_forward_requests_total` after the target-model data plane
+completes a forward. Both carry `phase="prefill"` or `phase="decode"`; a mixed
+batch contributes only its actual rows to each phase. Idle DP padding and draft
+model forwards are excluded. The difference in decode request rows divided by
+the difference in decode batches gives the mean cuts per completed decode
+forward, without weighting slow forwards more heavily.
+
+`tokenspeed:computed_prefill_tokens_total` sums extend input lengths at that same
+completion boundary. It includes recomputation, and does not infer executed work
+from request usage or cache-hit totals. A forward that fails before completion
+cannot report its partially executed kernels. Compare successful whole-run
+snapshots and report failures separately. Sum across attention-DP ranks, retaining
+the engine role; do not add mirrored TP or PP observations as independent work.
+These counters are available through the existing Prometheus exporter and metric
+relay when metrics are enabled. A series appears after its first nonzero work.
+
+Host capacity is exported as `tokenspeed:host_cache_blocks` with
+`state=total|free` on each logical DP owner. Units are physical Host LCM parent
+blocks. Occupied parents equal `total - free`; a partially used parent counts
+as occupied. Multiply by the startup log's Host bytes/block for reserved or
+occupied-parent storage, not copied payload bytes or resident RAM.
+`tokenspeed:host_cache_entries{state=cached|pinned}` counts per-group cache
+entries separately. Pinned entries are a subset of cached entries; one parent
+can contain many entries, so entry counts may exceed physical block capacity.
+Neither metric reports process RSS or host-memory residency. These four values
+are sampled together at most once per second, including while idle, because
+counting pinned entries walks the Host index. They may be up to one second old.
+Shared-L2 clients do not export these gauges: their local Host allocators hold
+proxy reservations, not physical storage. Read shared-pool capacity at its owner;
+client proxy counts must not be summed or converted to physical bytes.
+
+With cache event logging enabled, `host_transfer_completed` records cover
+write-back, prefix-load, snapshot-store, and snapshot-restore batches. Each
+physical rank reports `direction`, `phase`, `operation_count`, `elapsed_ns`,
+`l2_rows`, `l2_bytes`, `pool_rows`, and `pool_bytes` through the existing bounded
+asynchronous cache log. Timing starts before submission and freezes when the
+existing completion event is first polled ready, before later event queries
+or ACK construction and observation formatting; it includes prerequisite-stream
+wait and polling delay, and is not CUDA kernel time. No extra device wait is
+introduced. Payload bytes exclude padding and slot-state blob copies, although
+snapshot latency includes the blob operation. A batch record can cover several
+operations; do not add its bytes to the per-request copy observations. Failed
+submissions produce no success record, and observation losses remain explicit.
+
+`tokenspeed:target_forward_dispatches_total` counts target-model dispatches per
+DP owner, including idle participation required by a collective. It excludes
+cache-only work and draft-model forwards. On a decode-only replica whose DP
+ranks share one EP collective, first verify that all ranks have the same delta;
+then summed completed decode request visits divided by one rank's dispatch delta
+is the mean global cuts per target-model round. Do not sum the replicated
+round denominator or use this formula across independent EP groups. The batch
+interval must end drained, since dispatch and completion are different fences.
