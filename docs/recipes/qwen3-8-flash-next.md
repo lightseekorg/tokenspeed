@@ -22,33 +22,31 @@ Before you start, prepare the following resources:
 
 - A TokenSpeed environment with the `ts` command available. For installation
   instructions, see [Getting started](../guides/getting-started.md).
-- For the NVIDIA example, four NVIDIA GPUs and access to the
+- On NVIDIA, four GPUs of one supported platform and access to the
   `Qwen/Qwen3.8-Flash-Next-FP8` checkpoint.
-- For the AMD examples, one or two AMD MI350X/MI355X (gfx950) GPUs and access
-  to the `amd/Qwen3.8-Flash-Next-Quark-MXFP4` checkpoint.
+- On AMD, one or two MI350X/MI355X (gfx950) GPUs and access to the
+  `amd/Qwen3.8-Flash-Next-Quark-MXFP4` checkpoint.
+
+## Launch the server
+
+Select your hardware, a configuration, and the features you need. The builder
+prints the launch command and the request that verifies the server. Hardware
+without a command for this model is unavailable.
+
+<RecipeBuilder :models="['qwen3-8-flash-next']" />
+
+After startup, [verify that the server is ready](#verify-the-server).
 
 ## Start on NVIDIA
 
-1. Start the FP8 checkpoint with tensor parallelism across four GPUs and three
-   MTP speculative steps:
-
-   ```bash
-   ts serve \
-       --model Qwen/Qwen3.8-Flash-Next-FP8 \
-       --trust-remote-code \
-       --tensor-parallel-size 4 \
-       --quantization fp8 \
-       --moe-backend flashinfer_trtllm \
-       --speculative-algorithm MTP \
-       --speculative-num-steps 3
-   ```
-
-2. After startup, [verify that the server is ready](#verify-the-server).
+The NVIDIA command starts the FP8 checkpoint with tensor parallelism across
+four GPUs and three MTP speculative steps.
 
 ### Tune MoE routing on SM107
 
-On SM107, also set `FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN=0` (FlashInfer
-0.7.4) in the server's environment. It changes which routing kernels FlashInfer
+On Vera Rubin (SM107), turn on **Fused MoE routing kernel** in the builder. The
+option sets `FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN=0` (FlashInfer 0.7.4) in
+the server's environment. It changes which routing kernels FlashInfer
 runs for this model's routes (512 experts, top-10, softmax). By default, from
 32 to 256 tokens per MoE call, FlashInfer splits routing into a
 block-per-token top-k kernel and a permutation kernel; with the variable set,
@@ -104,34 +102,10 @@ including the MTP layer, in BF16.
 For multi-turn agentic traffic with long, mostly reused prompts, serve one
 replica per GPU at TP1.
 
-1. Start the server. Replace `<N>` with the maximum sequence count and the
-   matching CUDA graph capture size, `<host GB per GPU>` with the Host KV cache
-   capacity in GB per GPU, and `<per-concurrency flags below>` with the flags
-   from the table row that matches your target concurrency:
-
-   ```bash
-   ts serve \
-       --model amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
-       --trust-remote-code \
-       --tensor-parallel-size 1 \
-       --quantization mxfp4 \
-       --max-model-len 262144 \
-       --max-num-seqs <N> \
-       --max-cudagraph-capture-size <N> \
-       --mamba-ssm-dtype bfloat16 \
-       --kvstore-size <host GB per GPU> \
-       --kvstore-write-policy write_back \
-       --enable-state-checkpoint-in-forward \
-       --checkpoint-retention-requests 0 \
-       --retraction-snapshot-host-gb 4 \
-       --speculative-algorithm MTP \
-       --speculative-num-steps 3 \
-       --speculative-eagle-topk 1 \
-       --speculative-num-draft-tokens 4 \
-       <per-concurrency flags below>
-   ```
-
-2. After startup, [verify that the server is ready](#verify-the-server).
+In the launch command, replace `<N>` with the maximum sequence count and the
+matching CUDA graph capture size, and `<host GB per GPU>` with the Host KV
+cache capacity in GB per GPU. Select your **Target concurrency** in the
+builder to add the matching flags.
 
 - The Host KV cache, not device kernels, decides throughput here: the next
   turn of a conversation reuses its earlier prompt after the Device cache has
@@ -146,7 +120,7 @@ replica per GPU at TP1.
 - Set `--max-num-seqs` above the target concurrency; the following settings
   were tuned with about twice the concurrency.
 
-Choose the flags for your target concurrency from the following table:
+The **Target concurrency** option adds the flags in the following table:
 
 | Concurrency | Per-concurrency flags |
 | --- | --- |
@@ -174,24 +148,10 @@ Choose the flags for your target concurrency from the following table:
 
 ### Serve on two GPUs
 
-1. Start the MXFP4 checkpoint with tensor parallelism across two GPUs:
+The two-GPU command starts the MXFP4 checkpoint with tensor parallelism across
+two GPUs.
 
-   ```bash
-   ts serve \
-       --model amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
-       --trust-remote-code \
-       --tensor-parallel-size 2 \
-       --quantization mxfp4 \
-       --max-num-seqs 16 \
-       --max-cudagraph-capture-size 16 \
-       --kvstore-size 32 \
-       --speculative-algorithm MTP \
-       --speculative-num-steps 3
-   ```
-
-2. After startup, [verify that the server is ready](#verify-the-server).
-
-The preceding configuration caps the batch at 16 sequences for latency; raise
+This configuration caps the batch at 16 sequences for latency; raise
 `--max-num-seqs` and `--max-cudagraph-capture-size` together for throughput.
 Keep ReplaySSM, the default.
 
@@ -207,13 +167,9 @@ trigger.
 
 ## Verify the server
 
-After starting any configuration, query the readiness endpoint from another
-terminal. If you changed the server's host or port, replace `127.0.0.1:8000`
-with your values:
-
-```bash
-curl --fail http://127.0.0.1:8000/readiness
-```
+After starting any configuration, run the builder's readiness request from
+another terminal. If you changed the server's host or port, replace
+`127.0.0.1:8000` with your values.
 
 When the server is ready, `curl` exits with status 0. HTTP errors produce a
 nonzero exit status.

@@ -9,8 +9,7 @@ a compatible DFlash draft to Kimi K2.6.
 - A working TokenSpeed installation that supports your checkpoint, quantization,
   and backend choices. For installation and setup instructions, see
   [Getting started](../guides/getting-started.md).
-- Four NVIDIA GPUs for `--tensor-parallel-size 4`, with support for NVFP4
-  quantization and the selected MLA and MoE backends.
+- Four NVIDIA GPUs of one supported platform for `--tensor-parallel-size 4`.
 - Access to `nvidia/Kimi-K2.5-NVFP4` or `nvidia/Kimi-K2.6-NVFP4`, and permission
   to run the checkpoint's remote code. The commands pass `--trust-remote-code`.
 - `curl` for the verification requests.
@@ -18,73 +17,28 @@ a compatible DFlash draft to Kimi K2.6.
 Validate exact model IDs, checkpoint formats, and backend choices against the
 build you deploy.
 
-## Start the target model
+<a id="start-the-target-model"></a>
+## Launch the server
 
-The K2.5 command uses a 262144-token context, an FP8 KV cache, NVFP4
-quantization, expert parallelism, and the `kimi_k25` reasoning and `kimik2`
-tool-call parsers. It serves the model as `kimi-k2.5` on all interfaces at TCP
-port `8000`.
+Select the model and your hardware. The builder prints the launch command and the request that verifies the
+server. Hardware without a command for the selected model is unavailable.
 
-For K2.6, keep the same parameter shape and change the checkpoint and parser
-only if the model card requires a different value.
+<RecipeBuilder :models="['kimi-k2-5', 'kimi-k2-6']" />
 
-1. Start the server:
+Both commands use a 262144-token context, an FP8 KV cache, NVFP4 quantization,
+expert parallelism, and the `kimi_k25` reasoning and `kimik2` tool-call
+parsers. They serve the model as `kimi-k2.5` or `kimi-k2.6` on all interfaces
+at TCP port `8000`.
 
-   ```bash
-   tokenspeed serve nvidia/Kimi-K2.5-NVFP4 \
-     --served-model-name kimi-k2.5 \
-     --trust-remote-code \
-     --max-model-len 262144 \
-     --kv-cache-dtype fp8 \
-     --quantization nvfp4 \
-     --tensor-parallel-size 4 \
-     --enable-expert-parallel \
-     --chunked-prefill-size 8192 \
-     --max-num-seqs 256 \
-     --attention-backend trtllm_mla \
-     --moe-backend flashinfer_trtllm \
-     --reasoning-parser kimi_k25 \
-     --tool-call-parser kimik2 \
-     --host 0.0.0.0 \
-     --port 8000
-   ```
-
-2. After startup completes, [verify the server](#verify-the-server).
-
+<a id="optional-add-a-dflash-draft-to-kimi-k2-6"></a>
 ## Optional: Add a DFlash draft to Kimi K2.6
 
-To enable a compatible DFlash draft model, keep the target launch shape and add
-the draft model path plus DFlash speculative decoding options. This example
-uses `tokenspeed_mla` for target attention and `fa4` for drafter attention.
-
-1. Replace `/path/to/kimi-k2.6-dflash` with the path to your compatible DFlash
-   draft model, and then start the server:
-
-   ```bash
-   tokenspeed serve nvidia/Kimi-K2.6-NVFP4 \
-     --served-model-name kimi-k2.6 \
-     --trust-remote-code \
-     --max-model-len 262144 \
-     --kv-cache-dtype fp8 \
-     --quantization nvfp4 \
-     --tensor-parallel-size 4 \
-     --enable-expert-parallel \
-     --chunked-prefill-size 8192 \
-     --max-num-seqs 256 \
-     --attention-backend tokenspeed_mla \
-     --moe-backend flashinfer_trtllm \
-     --reasoning-parser kimi_k25 \
-     --tool-call-parser kimik2 \
-     --speculative-algorithm DFLASH \
-     --speculative-draft-model-path /path/to/kimi-k2.6-dflash \
-     --speculative-num-draft-tokens 8 \
-     --speculative-num-steps 7 \
-     --drafter-attention-backend fa4 \
-     --host 0.0.0.0 \
-     --port 8000
-   ```
-
-2. After startup completes, [verify the server](#verify-the-server).
+To enable a compatible DFlash draft model, select Kimi K2.6 and turn on
+**DFlash draft** in the builder. The option keeps the target launch shape,
+selects `tokenspeed_mla` for target attention and `fa4` for drafter attention,
+and adds the DFlash speculative decoding options. Replace
+`/path/to/kimi-k2.6-dflash` with the path to your compatible DFlash draft
+model.
 
 ## DFlash2 execution and sampling behavior
 
@@ -114,13 +68,8 @@ whatever the drafter proposed.
 The verification requests use `127.0.0.1` to reach the server that listens on
 `0.0.0.0` at port `8000`.
 
-1. Check whether the server is ready:
-
-   ```bash
-   curl --fail http://127.0.0.1:8000/readiness
-   ```
-
-   A successful request returns an HTTP `200 OK` status.
+1. Run the builder's readiness request. A successful request returns an HTTP
+   `200 OK` status.
 
 2. Send a chat completion request to confirm that the model generates a
    response. Replace `<served-model-name>` with `kimi-k2.5` or `kimi-k2.6`,

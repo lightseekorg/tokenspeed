@@ -7,8 +7,8 @@ draft for speculative decoding.
 
 Before you start, complete the following preparations:
 
-- Prepare four Blackwell GPUs for this example's `--tensor-parallel-size 4`
-  configuration.
+- Prepare four Blackwell GPUs (GB200 or GB300) for the
+  `--tensor-parallel-size 4` configuration.
 - Install TokenSpeed, the `hf` command, and `curl`. For TokenSpeed installation
   instructions, see [Getting started](../guides/getting-started.md).
 - Obtain access to the `MiniMaxAI/MiniMax-M3.1-Flash` checkpoint on Hugging
@@ -22,50 +22,21 @@ For checkpoints that declare `quant_method: mxfp8` with
 Projections use MXFP8, and routed experts use NVFP4. This quantization requires
 Blackwell.
 
-## Start the server
+<a id="start-the-server"></a>
+## Launch the server
 
-1. Download the target checkpoint and its bundled DSpark draft. This command
-   stores the local checkpoint path in `model_dir` for the next step:
+Select your hardware. The builder prints the commands to download the
+checkpoint, launch the server, and verify it. Hardware without a command for
+this model is unavailable.
 
-   ```bash
-   model_dir=$(hf download MiniMaxAI/MiniMax-M3.1-Flash --quiet)
-   ```
+<RecipeBuilder :models="['minimax-m3-1']" />
 
-   The draft is in the `dspark/` subdirectory and declares
-   `DSparkMiniMaxDraftModel`.
+The download command stores the local snapshot path in `model_dir`, which the
+launch command reads for both the target and its bundled DSpark draft. Run both
+commands in the same shell.
 
-2. Start TokenSpeed with the target checkpoint and DSpark draft. This example
-   uses seven draft steps and an eight-token verify window. If your DSpark
-   checkpoint has a different `block_size`, adjust `7` and `8` as described in
-   [Configure DSpark widths](#configure-dspark-widths):
-
-   ```bash
-   tokenspeed serve "$model_dir" \
-       --tensor-parallel-size 4 \
-       --max-model-len 1048576 \
-       --gpu-memory-utilization 0.95 \
-       --attention-backend trtllm \
-       --kv-cache-dtype fp8 \
-       --moe-backend flashinfer_trtllm \
-       --speculative-algorithm DSPARK \
-       --speculative-draft-model-path "$model_dir/dspark" \
-       --speculative-num-steps 7 \
-       --speculative-eagle-topk 1 \
-       --speculative-num-draft-tokens 8 \
-       --trust-remote-code \
-       --host 0.0.0.0 \
-       --port 8000
-   ```
-
-3. From another terminal on the server host, query the readiness endpoint:
-
-   ```bash
-   curl --fail --silent --show-error \
-     --output /dev/null --write-out '%{http_code}\n' \
-     http://127.0.0.1:8000/readiness
-   ```
-
-   The command prints `200` when TokenSpeed is ready to accept requests.
+Run the verification request from another terminal on the server host. It
+prints `200` when TokenSpeed is ready to accept requests.
 
 ## Configure DSpark widths
 
@@ -76,5 +47,5 @@ about the width conventions, see
 
 ## Optional: Serve the target without DSpark
 
-To serve the target alone, remove the `--speculative-*` options from the launch
-command.
+To serve the target alone, turn off **Speculative decoding** in the builder,
+which removes the `--speculative-*` options from the launch command.

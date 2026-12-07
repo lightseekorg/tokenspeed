@@ -1,5 +1,5 @@
 <a id="muse-spark-open"></a>
-# Serve Muse Spark Open
+# Muse Spark Open
 
 Serve [Muse Spark Open](https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B)
 with MXFP4 on eight AMD MI355X GPUs or NVFP4 on four NVIDIA B300 GPUs, and
@@ -24,6 +24,20 @@ Before you start, complete the following prerequisites:
     and the [DFlash2 draft checkpoint](https://huggingface.co/RadixArk/Muse-Spark-Open-DFlash2).
   - Four B300 GPUs and the
     `meta-models/Muse-Spark-Open-816B-A42B-NVFP4` checkpoint.
+
+## Launch the server
+
+Select your hardware. On MI355X, also select the concurrency of your agentic
+workload. The builder prints the launch command and the request that verifies the
+server. Hardware without a command for this model is unavailable.
+
+<RecipeBuilder :models="['muse-spark-open']" />
+
+If you use local checkpoints, replace the `--model` and
+`--speculative-draft-model-path` values with your local paths. A successful
+readiness request returns an HTTP success status, and `curl` exits with status
+`0`. If you changed the host or port, replace `127.0.0.1:8000` with your
+gateway address.
 
 ## Model defaults and input handling
 
@@ -73,54 +87,6 @@ KV cache. The draft proposes seven tokens per step, and
 `--enable-speculative-sampling` verifies them by rejection sampling, so sampled
 requests keep the target model's output distribution.
 
-1. Start TokenSpeed with the MXFP4 checkpoint and DFlash2 draft. If you use
-   local checkpoints, replace the `--model` and
-   `--speculative-draft-model-path` values with your local paths:
-
-   ```bash
-   DEBUG_HIP_FORCE_GRAPH_QUEUES=1 DEBUG_HIP_GRAPH_BATCH_SIZE=1 ts serve \
-       --model amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
-       --served-model-name muse-spark \
-       --tp 8 \
-       --moe-tp-size 8 \
-       --ep-size 1 \
-       --dtype bfloat16 \
-       --quantization mxfp4 \
-       --moe-backend gluon \
-       --kv-cache-dtype fp8_e4m3 \
-       --max-model-len 1048576 \
-       --max-num-seqs 2 \
-       --prefill-decode-interval 192 \
-       --max-prefill-tokens 8192 \
-       --chunked-prefill-size 8192 \
-       --cudagraph-capture-sizes 1 2 3 4 5 6 8 12 16 32 64 \
-       --max-cudagraph-capture-size 64 \
-       --disable-prefill-graph \
-       --gpu-memory-utilization 0.92 \
-       --sampling-backend triton \
-       --disable-kvstore \
-       --kvstore-ratio 0.0 \
-       --speculative-algorithm DFLASH \
-       --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
-       --speculative-draft-model-quantization fp8_weight_only \
-       --speculative-num-steps 7 \
-       --speculative-eagle-topk 1 \
-       --speculative-num-draft-tokens 8 \
-       --enable-speculative-sampling \
-       --host 127.0.0.1 \
-       --port 8000
-   ```
-
-2. Confirm that the gateway is ready. If you changed the host or port, replace
-   `127.0.0.1:8000` with your gateway address:
-
-   ```bash
-   curl --fail http://127.0.0.1:8000/readiness
-   ```
-
-   A successful request returns an HTTP success status, and `curl` exits with
-   status `0`.
-
 ### MXFP4 context, draft, and memory behavior
 
 `--max-model-len 1048576` keeps the checkpoint's native context, which agentic
@@ -146,7 +112,8 @@ the small batch sizes that speculative decoding runs at.
 
 For multi-turn agentic traffic, choose `--max-num-seqs` and
 `--prefill-decode-interval` by concurrency, as listed in the following table.
-The launch command uses the row for a concurrency of 2:
+The **Agentic concurrency** option in the builder applies these rows, and the
+default command uses the row for a concurrency of 2:
 
 | Concurrency | `--max-num-seqs` | `--prefill-decode-interval` |
 | ----------- | ---------------- | --------------------------- |
@@ -173,35 +140,6 @@ The NVFP4 checkpoint quantizes the experts of all but the first and last layers
 and keeps everything else in BF16. On a four-GPU B300 node, the decode path
 pairs TRT-LLM attention with the TRT-LLM FP4 MoE kernels.
 
-1. Start TokenSpeed with the NVFP4 checkpoint. If you use a local checkpoint,
-   replace the `--model` value with your local path:
-
-   ```bash
-   ts serve \
-       --model meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
-       --served-model-name muse-spark \
-       --tp 4 \
-       --ep-size 4 \
-       --attention-backend trtllm \
-       --moe-backend flashinfer_trtllm \
-       --dtype bfloat16 \
-       --max-model-len 65536 \
-       --max-num-seqs 8 \
-       --cudagraph-capture-sizes 1 2 4 8 \
-       --max-cudagraph-capture-size 8 \
-       --sampling-backend flashinfer
-   ```
-
-2. Confirm that the gateway is ready. If you changed the host or port, replace
-   `127.0.0.1:8000` with your gateway address:
-
-   ```bash
-   curl --fail http://127.0.0.1:8000/readiness
-   ```
-
-   A successful request returns an HTTP success status, and `curl` exits with
-   status `0`.
-
 ### NVFP4 execution behavior
 
 Overlap scheduling and the prefill graph stay on: the graph serves text and
@@ -218,5 +156,5 @@ folded into the MoE kernel's dequantization scalars.
 
 ### Optional: Reduce KV cache memory with FP8
 
-Add `--kv-cache-dtype fp8_e4m3` to the B300 launch command to halve the KV
-cache on the same decode path. The RoPE kernel writes K/V in FP8 directly.
+Turn on **FP8 KV cache** in the builder to add `--kv-cache-dtype fp8_e4m3` to
+the GB300 launch command, which halves the KV cache on the same decode path. The RoPE kernel writes K/V in FP8 directly.
