@@ -4401,35 +4401,39 @@ PyTorch.
 - Ties choose the lowest index. The kernels ignore NaNs; all-NaN rows
   return `-1`. Unsupported inputs fall back to `torch.argmax`, including its
   NaN semantics.
-- The operator isolates scratch by device and stream and reuses it across
-  serialized calls. Graphs sharing warmed scratch must also replay serially.
-  Warm up on the capture stream to avoid scratch initialization during capture;
-  cold captures keep their allocations out of the eager cache.
+- On gfx950 the partial results of a call are its own temporaries (the
+  graph's, when captured): the operator keeps no memory between calls. Row
+  offsets are 64-bit, so the row count is bounded by memory alone; a row of
+  2 GiB or more falls back to `torch.argmax`.
+- On gfx1250 the operator isolates scratch by device and stream and reuses it
+  across serialized calls. Graphs sharing warmed scratch must also replay
+  serially. Warm up on the capture stream to avoid scratch initialization
+  during capture; cold captures keep their allocations out of the eager cache.
 
 #### Algorithm
 
-Each workgroup loads a vocabulary tile and reduces `(value, index)` pairs.
-Small batches split rows across workgroups. A GPU-scope acquire/release counter
-publishes completion; the last workgroup reduces the partial results and resets
-the counter in the same launch. Larger batches use one workgroup per row,
-iterating over vocabulary tiles without atomic scratch traffic.
+On gfx950, `gluon_argmax_gfx950` runs one workgroup per (row, split of the
+vocabulary). Each thread keeps the best `(value, index)` of its own columns
+while the split's tiles stream by, and the threads reduce once at the end, so
+a workgroup is as long as its loads and no longer. Rows of one split store
+their index; otherwise `gluon_argmax_reduce_gfx950`, a second launch with one
+lane per row, reduces the rows' partial results. Splits are 16384 columns wide
+up to 32 rows, 32768 up to 64 and 65536 above, which keeps the workgroups short
+at few rows and few at many (MI350X, 248320 columns: 7 us at 8 rows, 9 at 32,
+17 at 128 and 30 at 256 in a CUDA graph).
 
-On gfx1250, split counts account for row count and vocabulary width, and FP32
+On gfx1250, small batches split rows across workgroups. A GPU-scope
+acquire/release counter publishes completion; the last workgroup reduces the
+partial results and resets the counter in the same launch. Larger batches use
+one workgroup per row, iterating over vocabulary tiles without atomic scratch
+traffic.
+
+There, split counts account for row count and vocabulary width, and FP32
 tile widths are capped to limit register pressure. A bounded CPU cache reuses
 configuration choices across calls. Split counts need not be powers of two;
 the final reduction masks unused partial-result slots.
 
-On gfx950 each logit is read once, so the loads are non-temporal (10-30%
-faster at 32-256 rows of a 248,320-wide vocabulary on MI350X), and rows of
-vocabularies of 180,000 or more split into 32,768-wide tiles up to 128 rows
-(1.5x faster than one program per row at 65-128 rows). The row count selects
-the kernel and its tile: during warmup (`is_warming_up()`) the operator
-compiles every kernel and tile that any row count and either output dtype
-select, so a new batch size compiles nothing while serving.
-
-The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. Each
-program advances the logits pointer to its row in int64, so the 32-bit
-buffer-load offsets stay within one row at any row count. The gfx1250
+The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. The gfx1250
 port uses 32-lane waves and buffer loads for split reductions and single tiles.
 Larger rows use double-buffered TDM loads, overlapping the next tile's transfer
 with per-lane candidate updates and reducing across lanes once per row. The

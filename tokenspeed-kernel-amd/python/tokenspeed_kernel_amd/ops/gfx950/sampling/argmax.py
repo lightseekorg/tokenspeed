@@ -35,9 +35,6 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_OUT_DTYPES = (torch.int32, torch.int64)
 _MIN_GLUON_VOCAB_SIZE = 4096
 _INT32_MAX = gl.constexpr(2**31 - 1)
-_scratch_cache: dict[
-    tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-] = {}
 
 
 @gluon.jit
@@ -53,194 +50,119 @@ def _normalize_argmax_sentinel(value, index):
     return gl.where((index == _INT32_MAX) | (value != value), -1, index)
 
 
-@gluon.constexpr_function
-def _argmax_layout(
-    BLOCK: gl.constexpr, NUM_WARPS: gl.constexpr, LOAD_ELEMS: gl.constexpr
-):
-    return gl.BlockedLayout([LOAD_ELEMS], [64], [NUM_WARPS], [0])
+# Logits a thread loads per loop pass of a split: 16 in 512 threads is an
+# 8192-wide tile. Wider tiles and fewer threads were slower at 1-256 rows.
+_TILE_ELEMS_PER_THREAD = 16
+_NUM_WARPS = 8
+_TILE = _TILE_ELEMS_PER_THREAD * 64 * _NUM_WARPS
 
 
-@gluon.jit
-def _argmax_row_logits(logits, row, stride_m: gl.constexpr):
-    # Rows times the row stride reaches 2^31 elements (sooner in bytes, the
-    # unit of the buffer-load offset) at a few thousand rows of a wide
-    # vocabulary, so advance the base pointer in int64 once per program; the
-    # column offsets within a row stay int32.
-    return logits + row.to(gl.int64) * stride_m
+def _argmax_launch_metadata(grid, kernel, args):
+    """Report the logits read and the results stored to Proton."""
+    rows, splits = grid[0], args["NUM_SPLITS"]
+    # A split stores its (value, index) pair; a row of one split its index.
+    stored = rows * splits * 8 if splits > 1 else rows * args["out"].element_size()
+    return {
+        "name": f"{kernel.name} (rows={rows}, splits={splits})",
+        "bytes": rows * args["N"] * args["logits"].element_size() + stored,
+    }
 
 
-@gluon.jit
-def _argmax_fixed_block_size_tile(
-    row_logits,
-    start,
-    N: gl.constexpr,
-    BLOCK: gl.constexpr,
-    LOAD_ELEMS: gl.constexpr,
-    SANITIZE_NAN: gl.constexpr,
-):
-    offs = gl.arange(0, BLOCK, layout=_argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS))
-    cols = start + offs
-    mask = cols < N
-    vals = cdna4.buffer_load(
-        row_logits,
-        cols,
-        mask=mask,
-        other=-float("inf"),
-        # Each logit is read once: non-temporal (`nt`) loads, 10-30% faster
-        # at 32-256 rows of a 248320-wide vocabulary on MI350X.
-        cache=".cg",
-    ).to(gl.float32)
-    if SANITIZE_NAN:
-        mask = mask & (vals == vals)
-        vals = gl.where(mask, vals, -float("inf"))
-    indices = gl.where(mask, cols.to(gl.int32), _INT32_MAX)
-    return gl.reduce((vals, indices), axis=0, combine_fn=_argmax_combine)
+def _argmax_reduce_launch_metadata(grid, kernel, args):
+    """Report the partial results read and the indices stored to Proton."""
+    rows = args["rows"]
+    return {
+        "name": f"{kernel.name} (rows={rows})",
+        "bytes": rows * (args["NUM_SPLITS"] * 8 + args["out"].element_size()),
+    }
 
 
-@gluon.jit
+@gluon.jit(launch_metadata=_argmax_launch_metadata)
 def gluon_argmax_gfx950(
     logits,
+    partial_values,
+    partial_indices,
     out,
     stride_m: gl.constexpr,
     out_stride: gl.constexpr,
     N: gl.constexpr,
-    BLOCK: gl.constexpr,
+    NUM_SPLITS: gl.constexpr,
+    SPLIT: gl.constexpr,
+    TILE: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
 ):
+    """The best ``(value, index)`` of columns ``SPLIT split ..`` of one row.
+
+    Each thread keeps the best of its own columns while the tiles stream by
+    (an earlier column wins a tie, since columns only grow), and the threads
+    reduce once at the end. A row of one split stores its index; otherwise
+    ``gluon_argmax_reduce_gfx950`` reduces the row's splits.
+    """
     row = gl.program_id(0)
-    row_logits = _argmax_row_logits(logits, row, stride_m)
-    best_val = gl.full((), -float("inf"), gl.float32)
-    best_idx = gl.full((), _INT32_MAX, gl.int32)
+    split = gl.program_id(1)
+    # The row's offset grows with the row count: 64-bit, once per program.
+    # Columns stay 32-bit offsets from it.
+    row_logits = logits + row.to(gl.int64) * stride_m
+    layout: gl.constexpr = gl.BlockedLayout([LOAD_ELEMS], [64], [gl.num_warps()], [0])
+    offs = gl.arange(0, TILE, layout=layout)
+    best_val = gl.full([TILE], -float("inf"), gl.float32, layout)
+    best_idx = gl.full([TILE], _INT32_MAX, gl.int32, layout)
+    begin = split * SPLIT
+    end = gl.minimum(begin + SPLIT, N)
+    for start in range(begin, end, TILE):
+        cols = start + offs
+        mask = cols < end
+        vals = cdna4.buffer_load(
+            row_logits,
+            cols,
+            mask=mask,
+            other=-float("inf"),
+            # Each logit is read once: non-temporal (`nt`) loads, 10-30% faster
+            # at 32-256 rows of a 248320-wide vocabulary on MI350X.
+            cache=".cg",
+        ).to(gl.float32)
+        # NaNs never win. A thread's first number wins even at -inf, so only
+        # a thread without numbers keeps the sentinel index.
+        valid = mask & (vals == vals)
+        take = valid & ((vals > best_val) | (best_idx == _INT32_MAX))
+        best_val = gl.where(take, vals, best_val)
+        best_idx = gl.where(take, cols.to(gl.int32), best_idx)
+    best_val, best_idx = gl.reduce(
+        (best_val, best_idx), axis=0, combine_fn=_argmax_combine
+    )
+    if NUM_SPLITS == 1:
+        best_idx = _normalize_argmax_sentinel(best_val, best_idx)
+        gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
+    else:
+        partial_offset = row * NUM_SPLITS + split
+        gl.store(partial_values + partial_offset, best_val)
+        gl.store(partial_indices + partial_offset, best_idx)
 
-    for start in range(0, N, BLOCK):
-        tile_val, tile_idx = _argmax_fixed_block_size_tile(
-            row_logits, start, N, BLOCK, LOAD_ELEMS, True
-        )
-        best_val, best_idx = _argmax_combine(best_val, best_idx, tile_val, tile_idx)
 
+# The row count varies per batch: one compiled variant serves all.
+@gluon.jit(launch_metadata=_argmax_reduce_launch_metadata, do_not_specialize=("rows",))
+def gluon_argmax_reduce_gfx950(
+    partial_values,
+    partial_indices,
+    out,
+    rows,
+    out_stride: gl.constexpr,
+    NUM_SPLITS: gl.constexpr,
+):
+    """Reduce each row's ``NUM_SPLITS`` partial results: one lane per row, 64
+    rows per one-wave program."""
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+    row = gl.program_id(0) * 64 + gl.arange(0, 64, layout=layout)
+    live = row < rows
+    best_val = gl.full([64], -float("inf"), gl.float32, layout)
+    best_idx = gl.full([64], _INT32_MAX, gl.int32, layout)
+    for split in gl.static_range(NUM_SPLITS):
+        offset = row * NUM_SPLITS + split
+        value = gl.load(partial_values + offset, mask=live, other=-float("inf"))
+        index = gl.load(partial_indices + offset, mask=live, other=_INT32_MAX)
+        best_val, best_idx = _argmax_combine(best_val, best_idx, value, index)
     best_idx = _normalize_argmax_sentinel(best_val, best_idx)
-    gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
-
-
-@gluon.jit
-def gluon_argmax_split_fixed_block_gfx950(
-    logits,
-    partial_values,
-    partial_indices,
-    counters,
-    out,
-    stride_m: gl.constexpr,
-    out_stride: gl.constexpr,
-    N: gl.constexpr,
-    NUM_SPLITS: gl.constexpr,
-    BLOCK: gl.constexpr,
-    REDUCE_BLOCK: gl.constexpr,
-    LOAD_ELEMS: gl.constexpr,
-):
-    row = gl.program_id(0)
-    split = gl.program_id(1)
-    tile_val, tile_idx = _argmax_fixed_block_size_tile(
-        _argmax_row_logits(logits, row, stride_m),
-        split * BLOCK,
-        N,
-        BLOCK,
-        LOAD_ELEMS,
-        True,
-    )
-    partial_offset = row * NUM_SPLITS + split
-    gl.store(partial_values + partial_offset, tile_val)
-    gl.store(partial_indices + partial_offset, tile_idx)
-
-    old = gl.atomic_add(counters + row, 1, sem="acq_rel", scope="gpu")
-    if old == NUM_SPLITS - 1:
-        offs = gl.arange(
-            0, REDUCE_BLOCK, layout=_argmax_layout(REDUCE_BLOCK, gl.num_warps(), 1)
-        )
-        mask = offs < NUM_SPLITS
-        base = row * NUM_SPLITS + offs
-        vals = gl.load(
-            partial_values + base, mask=mask, other=-float("inf"), volatile=True
-        )
-        indices = gl.load(partial_indices + base, mask=mask, other=_INT32_MAX)
-        best_val, best_idx = gl.reduce(
-            (vals, indices), axis=0, combine_fn=_argmax_combine
-        )
-        best_idx = _normalize_argmax_sentinel(best_val, best_idx)
-        gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
-        gl.store(counters + row, 0)
-
-
-@gluon.jit
-def _argmax_fixed_split_count_tile(
-    row_logits,
-    start,
-    N: gl.constexpr,
-    CHUNK_SIZE: gl.constexpr,
-    BLOCK: gl.constexpr,
-    LOAD_ELEMS: gl.constexpr,
-):
-    offs = gl.arange(0, BLOCK, layout=_argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS))
-    cols = start + offs
-    mask = (offs < CHUNK_SIZE) & (cols < N)
-    vals = cdna4.buffer_load(
-        row_logits,
-        cols,
-        mask=mask,
-        other=-float("inf"),
-        # Each logit is read once: non-temporal (`nt`) loads, 10-30% faster
-        # at 32-256 rows of a 248320-wide vocabulary on MI350X.
-        cache=".cg",
-    ).to(gl.float32)
-    mask = mask & (vals == vals)
-    vals = gl.where(mask, vals, -float("inf"))
-    indices = gl.where(mask, cols.to(gl.int32), _INT32_MAX)
-    return gl.reduce((vals, indices), axis=0, combine_fn=_argmax_combine)
-
-
-@gluon.jit
-def gluon_argmax_split_fixed_count_gfx950(
-    logits,
-    partial_values,
-    partial_indices,
-    counters,
-    out,
-    stride_m: gl.constexpr,
-    out_stride: gl.constexpr,
-    N: gl.constexpr,
-    CHUNK_SIZE: gl.constexpr,
-    BLOCK: gl.constexpr,
-    NUM_SPLITS: gl.constexpr,
-    REDUCE_BLOCK: gl.constexpr,
-    LOAD_ELEMS: gl.constexpr,
-):
-    row = gl.program_id(0)
-    split = gl.program_id(1)
-    tile_val, tile_idx = _argmax_fixed_split_count_tile(
-        _argmax_row_logits(logits, row, stride_m),
-        split * CHUNK_SIZE,
-        N,
-        CHUNK_SIZE,
-        BLOCK,
-        LOAD_ELEMS,
-    )
-    partial_offset = row * NUM_SPLITS + split
-    gl.store(partial_values + partial_offset, tile_val)
-    gl.store(partial_indices + partial_offset, tile_idx)
-
-    old = gl.atomic_add(counters + row, 1, sem="acq_rel", scope="gpu")
-    if old == NUM_SPLITS - 1:
-        offs = gl.arange(
-            0, REDUCE_BLOCK, layout=_argmax_layout(REDUCE_BLOCK, gl.num_warps(), 1)
-        )
-        base = row * NUM_SPLITS + offs
-        vals = gl.load(partial_values + base, volatile=True)
-        indices = gl.load(partial_indices + base)
-        best_val, best_idx = gl.reduce(
-            (vals, indices), axis=0, combine_fn=_argmax_combine
-        )
-        best_idx = _normalize_argmax_sentinel(best_val, best_idx)
-        gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
-        gl.store(counters + row, 0)
+    gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty), mask=live)
 
 
 def _validate_argmax_out(logits: torch.Tensor, out: torch.Tensor) -> None:
@@ -277,169 +199,115 @@ def _supports_gluon(logits: torch.Tensor) -> bool:
         return False
     if logits.stride(1) != 1:
         return False
+    # A row's loads take 32-bit byte offsets from the row's base, the masked
+    # end of its last tile included.
+    if (logits.shape[1] + _TILE) * logits.element_size() >= 2**31:
+        return False
     return True
 
 
-def _get_atomic_scratch(
+def _split_partials(
     M: int, num_splits: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    stream = triton.runtime.driver.active.get_current_stream(device.index)
-    key = (device.index, stream, M, num_splits)
-    scratch = _scratch_cache.get(key)
-    if scratch is None:
-        partial_values = torch.empty(
-            (M, num_splits), dtype=torch.float32, device=device
-        )
-        partial_indices = torch.empty((M, num_splits), dtype=torch.int32, device=device)
-        counters = torch.zeros((M,), dtype=torch.int32, device=device)
-        scratch = (partial_values, partial_indices, counters)
-        # Never retain allocations from a graph-private pool for eager reuse.
-        if not torch.cuda.is_current_stream_capturing():
-            _scratch_cache[key] = scratch
-    return scratch
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The best ``(values, indices)`` of each row's splits, for one call.
 
-
-def _load_elements_per_thread(dtype: torch.dtype) -> int:
-    return 128 // torch.finfo(dtype).bits
-
-
-def _select_config(M: int, N: int) -> tuple[int, int, bool, int | None]:
-    """Return Gluon launch config for ``M x N`` logits.
-
-    Returns ``(block_size, num_warps, use_split_atomic, fixed_split_count)``:
-    the physical tile width, wave grouping, whether to use a split-atomic
-    path, and an optional fixed split count. When ``fixed_split_count`` is
-    set, ``block`` is the power-of-two tile width for each derived chunk.
+    The split launch writes every entry before the reduce launch reads it,
+    so they are temporaries of the call (of the graph, when captured) and
+    nothing outlives it.
     """
-    if M <= 4 and N >= 65536:
-        num_splits = 32 if M == 1 else 16
-        block = triton.next_power_of_2(triton.cdiv(N, num_splits))
-        return block, 4, True, num_splits
-    if M <= 32:
-        return 16384, 4, True, None
-    if M <= 64:
-        block = 32768 if N >= 180000 else 16384
-        return block, 4, True, None
-    # A whole-vocabulary row in 32768-wide splits beat one program per row by
-    # 1.5x at 65-128 rows (MI350X, 248320 columns); at 256 rows it lost 1.2x.
-    if M <= 128 and N >= 180000:
-        return 32768, 4, True, None
-    return 8192, 4, False, None
+    return (
+        torch.empty((M, num_splits), dtype=torch.float32, device=device),
+        torch.empty((M, num_splits), dtype=torch.int32, device=device),
+    )
 
 
-def _split_count(M: int, N: int) -> int | None:
-    """Partial results per row that :func:`_select_config` needs, or ``None``.
+def _select_config(M: int, N: int) -> int:
+    """The number of splits of each row of ``M x N`` logits.
 
-    ``None`` means one program reduces each row and needs no scratch.
+    A split is one program, and the launch is as long as its longest program:
+    few rows take short splits, and more rows take longer ones so that the
+    programs do not outnumber what runs at once. Measured on MI350X at 248320
+    columns, where 16, 8 and 4 splits serve up to 32, 64 and more rows.
     """
-    block, _, use_split, fixed_split_count = _select_config(M, N)
-    if fixed_split_count is not None:
-        return fixed_split_count
-    return triton.cdiv(N, block) if use_split else None
+    split_columns = 16384 if M <= 32 else 32768 if M <= 64 else 65536
+    return triton.cdiv(N, split_columns)
 
 
 # One row count per distinct :func:`_select_config` outcome, which changes at
-# 2, 5, 33, 65 and 129 rows; startup warmup compiles each.
-_SELECT_TIER_ROWS = (1, 2, 5, 33, 65, 129)
+# 33 and 65 rows; startup warmup compiles each.
+_SELECT_TIER_ROWS = (1, 33, 65)
 
 
 def _argmax_launch(
     logits: torch.Tensor,
     out: torch.Tensor,
     rows: int,
-    scratch: tuple[torch.Tensor, ...],
+    scratch: tuple[torch.Tensor, torch.Tensor],
 ) -> tuple:
-    """The kernel, grid and launch arguments of ``rows`` rows of ``logits``."""
+    """The split kernel's grid and launch arguments of ``rows`` rows of ``logits``."""
     N = logits.shape[1]
-    block, num_warps, use_split, fixed_split_count = _select_config(rows, N)
-    load_elems = _load_elements_per_thread(logits.dtype)
-    common = dict(
-        stride_m=logits.stride(0),
-        out_stride=out.stride(0),
-        N=N,
-        LOAD_ELEMS=load_elems,
-        num_warps=num_warps,
-    )
-    if fixed_split_count is not None:
-        return (
-            gluon_argmax_split_fixed_count_gfx950,
-            (rows, fixed_split_count),
-            (logits, *scratch, out),
-            dict(
-                **common,
-                CHUNK_SIZE=triton.cdiv(N, fixed_split_count),
-                BLOCK=block,
-                NUM_SPLITS=fixed_split_count,
-                REDUCE_BLOCK=fixed_split_count,
-            ),
-        )
-    if use_split:
-        num_splits = triton.cdiv(N, block)
-        return (
-            gluon_argmax_split_fixed_block_gfx950,
-            (rows, num_splits),
-            (logits, *scratch, out),
-            dict(
-                **common,
-                NUM_SPLITS=num_splits,
-                BLOCK=block,
-                REDUCE_BLOCK=triton.next_power_of_2(num_splits),
-            ),
-        )
+    num_splits = scratch[0].shape[1]
     return (
-        gluon_argmax_gfx950,
-        (rows,),
-        (logits, out),
-        dict(**common, BLOCK=block),
+        (rows, num_splits),
+        (logits, *scratch, out),
+        dict(
+            stride_m=logits.stride(0),
+            out_stride=out.stride(0),
+            N=N,
+            NUM_SPLITS=num_splits,
+            # Whole tiles, so only a row's last split ends inside one.
+            SPLIT=triton.cdiv(triton.cdiv(N, num_splits), _TILE) * _TILE,
+            TILE=_TILE,
+            LOAD_ELEMS=_TILE_ELEMS_PER_THREAD,
+            num_warps=_NUM_WARPS,
+        ),
+    )
+
+
+def _reduce_launch(
+    out: torch.Tensor, rows: int, scratch: tuple[torch.Tensor, torch.Tensor]
+) -> tuple:
+    """The reduce kernel's grid and launch arguments after :func:`_argmax_launch`."""
+    return (
+        (triton.cdiv(rows, 64),),
+        (*scratch, out, rows),
+        dict(out_stride=out.stride(0), NUM_SPLITS=scratch[0].shape[1], num_warps=1),
     )
 
 
 def _warm_argmax_variants(logits: torch.Tensor) -> None:
     """Compile what any row count and either output dtype launch for ``logits``.
 
-    The row count picks the kernel and its tile, and the sampler's buffer
-    (int32) and the default output (int64) are different signatures, so a
-    server's first batch of a new size would compile on the forward thread.
+    The row count picks the split count, and the sampler's buffer (int32) and
+    the default output (int64) are different signatures, so a server's first
+    batch of a new size would compile on the forward thread.
     """
     N = logits.shape[1]
     for rows in _SELECT_TIER_ROWS:
-        splits = _split_count(rows, N)
-        scratch = (
-            ()
-            if splits is None
-            else (
-                torch.empty((rows, splits), dtype=torch.float32, device=logits.device),
-                torch.empty((rows, splits), dtype=torch.int32, device=logits.device),
-                torch.empty((rows,), dtype=torch.int32, device=logits.device),
-            )
-        )
+        splits = _select_config(rows, N)
+        scratch = _split_partials(rows, splits, logits.device)
         for dtype in _SUPPORTED_OUT_DTYPES:
             out = torch.empty((rows,), dtype=dtype, device=logits.device)
-            kernel, _, args, kwargs = _argmax_launch(logits, out, rows, scratch)
-            kernel.warmup(*args, **kwargs, grid=(1,))._init_handles()
+            _, args, kwargs = _argmax_launch(logits, out, rows, scratch)
+            gluon_argmax_gfx950.warmup(*args, **kwargs, grid=(1,))._init_handles()
+            if splits > 1:
+                _, args, kwargs = _reduce_launch(out, rows, scratch)
+                gluon_argmax_reduce_gfx950.warmup(
+                    *args, **kwargs, grid=(1,)
+                )._init_handles()
 
 
 def launch_gluon_argmax_gfx950(
     logits: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
-    warm_variants: bool,
+    warm_variants: bool = False,
 ) -> torch.Tensor:
     """Row-wise argmax of ``logits`` into ``out`` (int32 or int64).
 
-    Inputs the Gluon kernels do not support take ``torch.argmax``.
-
-    Args:
-        logits: Logits ``[M, N]``. The Gluon kernels take FP16, BF16 or FP32
-            rows with unit column stride and ``N >= 4096`` on the GPU.
-        out: Optional INT32 or INT64 destination ``[M]`` on the logits'
-            device.
-        warm_variants: Also compile, without launching, every kernel and tile
-            that other row counts and the other output dtype select
-            (:func:`_warm_argmax_variants`).
-
-    Returns:
-        ``out`` when given; otherwise a new INT64 tensor ``[M]``.
+    ``warm_variants`` also compiles, without launching, every kernel and tile
+    that other row counts and the other output dtype select
+    (:func:`_warm_argmax_variants`).
     """
     if out is not None:
         _validate_argmax_out(logits, out)
@@ -455,8 +323,10 @@ def launch_gluon_argmax_gfx950(
 
     if warm_variants:
         _warm_argmax_variants(logits)
-    splits = _split_count(M, N)
-    scratch = () if splits is None else _get_atomic_scratch(M, splits, logits.device)
-    kernel, grid, args, kwargs = _argmax_launch(logits, out, M, scratch)
-    kernel[grid](*args, **kwargs)
+    scratch = _split_partials(M, _select_config(M, N), logits.device)
+    grid, args, kwargs = _argmax_launch(logits, out, M, scratch)
+    gluon_argmax_gfx950[grid](*args, **kwargs)
+    if scratch[0].shape[1] > 1:
+        grid, args, kwargs = _reduce_launch(out, M, scratch)
+        gluon_argmax_reduce_gfx950[grid](*args, **kwargs)
     return out

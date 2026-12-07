@@ -20,8 +20,6 @@
 
 from __future__ import annotations
 
-import functools
-
 import pytest
 import torch
 from utils import is_cdna4, is_cdna5
@@ -36,9 +34,7 @@ if is_cdna4():
     from tokenspeed_kernel_amd.ops.gfx950.sampling import argmax as argmax_impl
 
     _ARCH = "gfx950"
-    _argmax = functools.partial(
-        argmax_impl.launch_gluon_argmax_gfx950, warm_variants=False
-    )
+    _argmax = argmax_impl.launch_gluon_argmax_gfx950
 elif is_cdna5():
     from tokenspeed_kernel_amd.ops.gfx1250.sampling import argmax as argmax_impl
 
@@ -169,7 +165,35 @@ def test_argmax_writes_into_strided_caller_buffer(out_dtype):
     torch.testing.assert_close(out.long(), torch.argmax(x, dim=-1), atol=0, rtol=0)
 
 
-# M=16 routes through split scratch; M=256 is a one-stage launch without it.
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 streams tiles per thread")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_argmax_ties_and_infinities_along_one_thread(dtype):
+    """A thread keeps the best of the columns it loads, one tile after the
+    other: an equal value a tile later must not replace the first one, a
+    larger one must, -inf is a number, and NaNs before or after it are not."""
+    tile = argmax_impl._TILE
+    N = MODEL_VOCABS["dsv4"]
+    x = torch.full((6, N), -5.0, device="cuda", dtype=dtype)
+    x[0, 3 + tile] = 2.0
+    x[0, 3 + 2 * tile] = 2.0
+    x[1, 9] = 1.0
+    x[1, 9 + tile] = 4.0
+    x[2].fill_(float("nan"))
+    x[2, 11 + tile] = -float("inf")
+    x[2, 11 + 3 * tile] = -float("inf")
+    x[3].fill_(-float("inf"))
+    x[3, 0] = float("nan")
+    x[4, N - 1] = 7.0
+    x[4, N - 1 - tile] = 7.0
+    x[5, 5 * tile] = float("nan")
+    x[5, 5 * tile + 1] = -4.0
+    expected = [3 + tile, 9 + tile, 11 + tile, 1, N - 1 - tile, 5 * tile + 1]
+    for rows in (6, 40, 70):
+        out = _argmax(x.repeat(rows // 6 + 1, 1)[:rows], out=None)
+        assert out.tolist() == (expected * (rows // 6 + 1))[:rows]
+
+
+# Both row counts run the split launch and the reduce launch from scratch.
 @pytest.mark.parametrize("M", [16, 256])
 def test_argmax_out_buffer_under_cuda_graph(M):
     N = MODEL_VOCABS["dsv4"]
@@ -299,11 +323,109 @@ def test_argmax_public_dispatch_and_repeated_graph_calls():
             torch.testing.assert_close(out.long(), expected, atol=0, rtol=0)
 
 
+def test_argmax_concurrent_streams_do_not_disturb_each_other():
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    xs = [torch.randn(4, MODEL_VOCABS["dsv4"], device="cuda") for _ in streams]
+    outputs = [torch.empty(4, dtype=torch.int64, device="cuda") for _ in streams]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+    for _ in range(20):
+        for stream, x, out in zip(streams, xs, outputs):
+            with torch.cuda.stream(stream):
+                _argmax(x, out=out)
+    for stream in streams:
+        stream.synchronize()
+    for x, out in zip(xs, outputs):
+        torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
+
+
+# The partial results are temporaries of a call: eager calls of every split
+# tier, row counts not seen before and a captured graph leave nothing
+# allocated once the caller's tensors and the graph are gone.
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 keeps no scratch")
+def test_argmax_keeps_no_memory_between_calls():
+    vocab = MODEL_VOCABS["dsv4"]
+    x = torch.randn(300, vocab, device="cuda", dtype=torch.bfloat16)
+    expected = torch.argmax(x, dim=-1)
+    # Compile every tier before measuring.
+    for rows in (1, 40, 300):
+        _argmax(x[:rows], out=None)
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_allocated()
+    for rows in (1, 7, 32, 33, 64, 65, 129, 300):
+        out = _argmax(x[:rows], out=None)
+        torch.testing.assert_close(out, expected[:rows], atol=0, rtol=0)
+        del out
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        stream.wait_stream(torch.cuda.current_stream())
+        out = _argmax(x[:9], out=None)
+    stream.synchronize()
+    torch.testing.assert_close(out, expected[:9], atol=0, rtol=0)
+    del out
+    assert torch.cuda.memory_allocated() == allocated
+    graph = torch.cuda.CUDAGraph()
+    captured = torch.empty(48, dtype=torch.int32, device="cuda")
+    with torch.cuda.graph(graph):
+        _argmax(x[:48], out=captured)
+    graph.replay()
+    torch.testing.assert_close(captured.long(), expected[:48], atol=0, rtol=0)
+    del graph, captured
+    assert torch.cuda.memory_allocated() == allocated
+
+
+# Rows whose element offset from the first row exceeds 2**31: widely spaced
+# rows of a pool that is mostly never touched. One split (stored index) and
+# several splits (partial results).
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 row offsets")
+@pytest.mark.parametrize("N", [8192, 40000])
+def test_argmax_rows_past_int32_element_offsets(N):
+    rows, stride = 6, 2**29 + 64
+    needed = rows * stride * 2 + 2**30
+    if torch.cuda.mem_get_info()[0] < needed:
+        pytest.skip(f"rows past 2**31 elements need {needed / 2**30:.1f} GiB free")
+    pool = torch.empty((rows, stride), dtype=torch.bfloat16, device="cuda")
+    x = pool[:, :N]
+    assert (rows - 1) * x.stride(0) + N > 2**31
+    generator = torch.Generator(device="cuda").manual_seed(N)
+    x.copy_(torch.randn((rows, N), device="cuda", generator=generator))
+    # A tie in the last row, and its last column the largest of another.
+    x[-1, 77] = x[-1, N - 5] = 30.0
+    x[-2, N - 1] = 31.0
+    out = _argmax(x, out=None)
+    torch.testing.assert_close(out, torch.argmax(x.float(), dim=-1), atol=0, rtol=0)
+    assert out[-1].item() == 77 and out[-2].item() == N - 1
+
+
+# A row's loads take 32-bit byte offsets from the row's base: a row of 2 GiB
+# is not launched and takes the torch fallback.
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 load reach")
+def test_argmax_falls_back_for_rows_past_the_load_reach():
+    N = 2**30
+    if torch.cuda.mem_get_info()[0] < 3 * N * 2:
+        pytest.skip("a 2 GiB row and its reference need 6 GiB free")
+    x = torch.zeros((1, N), dtype=torch.bfloat16, device="cuda")
+    x[0, N - 3] = 1.0
+    launches = []
+
+    def record(*args, **kwargs):
+        launches.append(kwargs["N"])
+
+    argmax_impl.gluon_argmax_gfx950.add_pre_run_hook(record)
+    try:
+        out = _argmax(x, out=None)
+    finally:
+        argmax_impl.gluon_argmax_gfx950.pre_run_hooks.remove(record)
+    assert not launches
+    assert out.item() == N - 3
+
+
 def _scratch_cache_keys_for(logits, stream):
     prefix = (logits.device.index, stream.cuda_stream, logits.shape[0])
     return [key for key in argmax_impl._scratch_cache if key[:3] == prefix]
 
 
+@pytest.mark.skipif(_ARCH != "gfx1250", reason="gfx1250 caches atomic scratch")
 def test_argmax_concurrent_streams_use_independent_scratch():
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
     xs = [torch.randn(4, MODEL_VOCABS["dsv4"], device="cuda") for _ in streams]
@@ -334,6 +456,7 @@ def test_argmax_concurrent_streams_use_independent_scratch():
         torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
 
 
+@pytest.mark.skipif(_ARCH != "gfx1250", reason="gfx1250 caches atomic scratch")
 def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
     x = torch.randn(7, MODEL_VOCABS["dsv4"], device="cuda")
     out = torch.empty(7, dtype=torch.int64, device="cuda")
@@ -359,31 +482,22 @@ def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
     torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
 
 
-# Qwen4-35B-A3B's 248320 columns also split the vocabulary at 65-128 rows.
-_WARMUP_VOCABS = {**MODEL_VOCABS, "qwen4": 248320}
-
-
 @pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 warmup variants")
-@pytest.mark.parametrize(
-    "vocab", list(_WARMUP_VOCABS.values()), ids=list(_WARMUP_VOCABS)
-)
-def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
+def test_warmup_covers_every_row_tier_and_output_dtype():
     """Startup warms one launch; the sampler then launches any row count with
     its int32 buffer or the default int64 output, each its own binary."""
     from utils import assert_warmup_covers
 
+    vocab = MODEL_VOCABS["dsv4"]
     logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
     kernels = (
         argmax_impl.gluon_argmax_gfx950,
-        argmax_impl.gluon_argmax_split_fixed_block_gfx950,
-        argmax_impl.gluon_argmax_split_fixed_count_gfx950,
+        argmax_impl.gluon_argmax_reduce_gfx950,
     )
 
     def run(rows: int) -> None:
         for out in (None, torch.empty(rows, dtype=torch.int32, device="cuda")):
-            result = argmax_impl.launch_gluon_argmax_gfx950(
-                logits[:rows], out=out, warm_variants=False
-            )
+            result = argmax_impl.launch_gluon_argmax_gfx950(logits[:rows], out=out)
             torch.testing.assert_close(
                 result.long(), torch.argmax(logits[:rows], dim=-1), atol=0, rtol=0
             )
@@ -400,23 +514,13 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
     )
 
 
-@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 int64 row base")
-@pytest.mark.parametrize(
-    "M,N",
-    [(3, 65536), (32, 4096), (129, 4096)],
-    ids=["fixed_split_count", "fixed_split_block", "row_per_program"],
-)
-def test_argmax_row_offsets_past_int32(M: int, N: int):
-    """The last row starts past 2^31 elements (2^32 bytes) of its base; each
-    kernel tier must still read it. A strided view touches only the M rows."""
-    stride = ((2**31 + 2**20) // (M - 1) + 63) // 64 * 64
-    pool = torch.empty((M - 1) * stride + N, device="cuda", dtype=torch.bfloat16)
-    logits = pool.as_strided((M, N), (stride, 1))
-    assert (M - 1) * logits.stride(0) > 2**31
-    torch.manual_seed(0xA950)
-    logits.copy_(torch.randn(M, N, device="cuda", dtype=torch.bfloat16))
-    rows = torch.arange(M, device="cuda")
-    want = (rows * 977 + 13) % N
-    logits[rows, want] = 100.0
-    out = _argmax(logits, out=torch.empty(M, dtype=torch.int32, device="cuda"))
-    torch.testing.assert_close(out.long(), want, atol=0, rtol=0)
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 warmup variants")
+def test_warmup_row_tiers_cover_every_config():
+    """``_SELECT_TIER_ROWS`` must hit every outcome of ``_select_config``."""
+    for vocab in MODEL_VOCABS.values():
+        warmed = {
+            argmax_impl._select_config(rows, vocab)
+            for rows in argmax_impl._SELECT_TIER_ROWS
+        }
+        reachable = {argmax_impl._select_config(rows, vocab) for rows in range(1, 1025)}
+        assert reachable == warmed
