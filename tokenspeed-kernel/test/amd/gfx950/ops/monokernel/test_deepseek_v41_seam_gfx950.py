@@ -94,7 +94,7 @@ def _worker(rank, port, rows, chain):
         device = torch.device(f"cuda:{rank}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, device)
-        plan = layer.ffn_plan(FLASH_TP4, rows, chain, False, False, None).only(
+        plan = layer.ffn_plan(FLASH_TP4, rows, chain, False, False, None, False).only(
             ("aput", "seam", "mix")
         )
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)

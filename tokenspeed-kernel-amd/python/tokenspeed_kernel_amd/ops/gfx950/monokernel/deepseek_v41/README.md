@@ -125,10 +125,24 @@ publishes the mixes) and replaces `red` with:
 | `xa` | `moe_input.py` | 40 | Its own norm scale from the join's partials; the next attention input as BF16 and group-32 E4M3. |
 | `amix` | `seam.py` | 1 a row | `mix` on the join's partials: the next layer's attention mixes. |
 
+A launch before an Engram layer writes the Engram, then the next layer's
+attention entry, in place of `xa` and `amix` (`join` stores the streams
+written through):
+
+| Stage | Module | Tasks | Work |
+|---|---|---|---|
+| `egt` | `engram.py` | rows x 24 | A row's hash column: its table row from the rank that owns it (rank 0 for an id past the table: zeros), dequantized to BF16, group-32 E4M3, to every rank. |
+| `ewk` | `engram.py` | 200 at TP4 | 32 of this rank's quarter of `wkv`'s columns for every row (the K halves one after the other), rounded to BF16, to every rank. |
+| `egg` | `engram.py` | rows x 4 | A stream's normalized-dot gate and the gated value added to it. |
+| `ent`, `exa`, `emx` | `entry.py` | 160, 40, 1 a row | The entry on the Engram's streams with the FFN sublayer's pre mix. |
+
 The front's stages, in plan order (`layer.FRONT_BASES`):
 
 | Stage | Module | Tasks | Work |
 |---|---|---|---|
+| `ent` | `entry.py` | 160 (a front from the streams) | `seam`'s collapse without a fold or post: the input `y` with the incoming pre mix, its partial sums with the layer's mixes. |
+| `exa` | `entry.py` | 40 (a front from the streams) | `xa` on `ent`'s partials: the attention input as BF16 and group-32 E4M3, written through. |
+| `emx` | `entry.py` | 1 a row (a front from the streams) | `mix` on `ent`'s partials: the attention sublayer's mixes. |
 | `qkv` | `front.py` | 140 | 64 of `wq_a_wkv`'s `[q \| kv]` columns over one of the regular GEMM's 5 K splits; split 0's task adds the splits in order and publishes the BF16 sums. |
 | `qn` | `front.py` | 1 a row | The q norm and its group-32 E4M3 codes (the `wq_b` input, also an output). |
 | `kv` | `front.py` | 1 a row | The kv norm, the RoPE of dims 448.. and the group-32 E4M3 SWA record at the row's slot. |

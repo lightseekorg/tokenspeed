@@ -114,6 +114,11 @@ class DeepseekV41Monokernel:
         # The layers packed with the attention front and output projections.
         self._fronted: set[int] = set()
         self._window_only: set[int] = set()
+        self._entered: set[int] = set()
+        self._engram_joining: set[int] = set()
+        # The next layer's Engram hash ids and row mask of an engram-joining
+        # launch (set by the model before the layer runs).
+        self.engram_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
         self.launches = 0
         # Set by prepare().
         self.state: MonokernelState | None = None
@@ -124,6 +129,7 @@ class DeepseekV41Monokernel:
         # A window-only layer's attention core operands for the global rows.
         self._no_global: tuple[torch.Tensor, ...] = ()
         self.index_outputs: tuple[torch.Tensor, ...] = ()
+        self.entry_outputs: tuple[torch.Tensor, ...] = ()
         # The fronted index sources' selection kinds (the front projects the
         # indexer's query and selects the layer's top-k rows).
         self._indexed: dict[int, str] = {}
@@ -136,9 +142,14 @@ class DeepseekV41Monokernel:
         config = self.model.config
         self.layers = []
         layers = self.model.layers
-        self._joining = {
-            i for i in range(len(layers) - 1) if layers[i + 1].engram is None
+        # A launch before an Engram layer writes its Engram first (the
+        # TP-sharded table's rows, all-reduced through the mailbox).
+        self._engram_joining = {
+            i for i in range(len(layers) - 1) if layers[i + 1].engram is not None
         }
+        # Every launch can end with the next boundary; the last layer's with
+        # the model's final norm (its x the model's output).
+        self._joining = set(range(len(layers)))
         # Layers whose attention runs as the front launch and the FFN launch
         # from the rotated query: a BF16 wo_a, and an indexer that reads the
         # front's q latent codes. The attention core reads a whole local KV
@@ -160,6 +171,11 @@ class DeepseekV41Monokernel:
             if layers[i].attn.indexer is not None
         }
         # Fronted layers that attend only their SWA window (no global cache).
+        # Fronted layers no launch computes the input of (the first layer, the
+        # layers after an Engram write): their front starts from the residual.
+        self._entered = {
+            i for i in self._fronted if i == 0 or i - 1 not in self._joining
+        }
         self._window_only = {
             i for i in self._fronted if layers[i].attn.compress_ratio == 0
         }
@@ -195,14 +211,31 @@ class DeepseekV41Monokernel:
                     "hash_routing": ffn.gate.tid2eid is not None,
                 },
             }
+            if i in self._engram_joining:
+                engram = self.model.layers[i + 1].engram
+                embed = engram.embed
+                tensors["engram"] = {
+                    "table": embed.weight,
+                    "table_s": embed.scale,
+                    "start": embed.row_start,
+                    "end": embed.row_end,
+                    "total": embed.num_embeddings,
+                    "wkv": engram.wkv.weight,
+                    "wkv_s": engram.wkv.weight_scale_inv,
+                    "qw": engram.q_weight,
+                    "kw": engram.k_weight,
+                    "eps": engram.eps,
+                }
             if i in self._joining:
-                following = self.model.layers[i + 1]
+                # The last launch's mixes are unread: any layer's weights.
+                following = self.model.layers[min(i + 1, len(layers) - 1)]
+                norm = following.attn_norm if i + 1 < len(layers) else self.model.norm
                 tensors["tail"] = {
                     "hc_fn": following.hc_attn_fn,
                     "hc_scale": following.hc_attn_scale,
                     "hc_base": following.hc_attn_base,
-                    "norm": following.attn_norm.weight,
-                    "rms_eps": following.attn_norm.variance_epsilon,
+                    "norm": norm.weight,
+                    "rms_eps": norm.variance_epsilon,
                 }
             if i in self._fronted:
                 attn = layer.attn
@@ -240,6 +273,13 @@ class DeepseekV41Monokernel:
                         "wp": attn.indexer.weights_proj.weight,
                         "scale": attn.indexer.scale,
                     }
+                if i in self._entered:
+                    tensors["front"]["entry"] = {
+                        "hc_fn": layer.hc_attn_fn,
+                        "hc_scale": layer.hc_attn_scale,
+                        "hc_base": layer.hc_attn_base,
+                        "norm": layer.attn_norm.weight,
+                    }
                 tensors["head"] = {
                     "woa": attn.wo_a.weight.view(attn.n_local_groups, 1024, -1),
                     "wob": attn.wo_b.weight,
@@ -248,6 +288,11 @@ class DeepseekV41Monokernel:
             self.layers.append(
                 prepare_deepseek_v41_ffn(max(self.rows), tensors, self.world)
             )
+
+    def enters(self, layer_id: int) -> bool:
+        """Whether layer ``layer_id``'s front starts from its residual
+        streams (no launch computes its input)."""
+        return layer_id in self._entered
 
     def fronts(self, layer_id: int) -> bool:
         """Whether layer ``layer_id`` runs as the front launch and the FFN
@@ -259,6 +304,11 @@ class DeepseekV41Monokernel:
         window-only layer: a placeholder page and no rows."""
         glb, slots, lens = self._no_global
         return glb, slots[:rows], lens[:rows]
+
+    def engram_joins(self, layer_id: int) -> bool:
+        """Whether layer ``layer_id``'s launch can end with the next layer's
+        Engram write and its attention boundary (:attr:`engram_inputs`)."""
+        return layer_id in self._engram_joining
 
     def joins(self, layer_id: int) -> bool:
         """Whether layer ``layer_id``'s launch can end with the next layer's
@@ -298,10 +348,12 @@ class DeepseekV41Monokernel:
             )
 
         def codes():
-            # The attention input's group-32 E4M3 codes and UE8M0 scales.
+            # The attention input's group-32 E4M3 codes and UE8M0 scales, and
+            # the streams' mean (a DSpark input tap).
             return (
                 torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=device),
                 torch.zeros(rows, hidden // 32, dtype=torch.uint8, device=device),
+                torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
             )
 
         heads = self.model.layers[0].attn.n_local_heads
@@ -321,6 +373,16 @@ class DeepseekV41Monokernel:
                 torch.zeros(rows, heads, 512, dtype=torch.bfloat16, device=device),
                 torch.zeros(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
                 torch.zeros(rows, 40, dtype=torch.uint8, device=device),
+            )
+            # A front's entry: the attention mixes (pre, post, comb), the
+            # input and its codes and exponents.
+            self.entry_outputs = (
+                torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, 4, 4, dtype=torch.float32, device=device),
+                torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
+                torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=device),
+                torch.zeros(rows, hidden // 32, dtype=torch.uint8, device=device),
             )
             # An index source's indexer query: the packed E2M1 codes, their
             # exponent words and the scaled head weights.
@@ -346,7 +408,7 @@ class DeepseekV41Monokernel:
         for r in self.rows:
             for join in (False, True) if self._joining else (False,):
                 deepseek_v41_ffn_compile(
-                    self.layers[0], r, device, self.rank, join, False, None
+                    self.layers[0], r, device, self.rank, join, False, None, False
                 )
                 for core_widths in sorted(widths):
                     deepseek_v41_ffn_compile(
@@ -357,25 +419,46 @@ class DeepseekV41Monokernel:
                         join,
                         proj=True,
                         core_widths=core_widths,
+                        engram_tail=False,
                     )
-            if fronted:
-                deepseek_v41_front_compile(fronted[0], r, device, None, ())
-            config = self.model.config
-            for i in {kind: i for i, kind in self._indexed.items()}.values():
-                kind = self._indexed[i]
-                owner = i if kind != "reindex" else config.candidate_source_layer_id
-                deepseek_v41_front_compile(
+            # The launches before an Engram layer: their own core widths.
+            for i in sorted(self._engram_joining & self._fronted):
+                deepseek_v41_ffn_compile(
                     self.layers[i],
                     r,
                     device,
-                    kind,
-                    (
+                    self.rank,
+                    True,
+                    proj=True,
+                    core_widths=(
+                        128,
+                        0 if i in self._window_only else self.index_topk,
+                    ),
+                    engram_tail=True,
+                )
+            config = self.model.config
+            # One binary a (selection kind, KV source, entry) the layers use.
+            variants = {
+                (
+                    self._indexed.get(i),
+                    self.model.layers[i].attn.compressor is not None,
+                    i in self._entered,
+                ): i
+                for i in self._fronted
+            }
+            for (kind, _, entered), i in variants.items():
+                shapes = ()
+                if kind is not None:
+                    owner = i if kind != "reindex" else config.candidate_source_layer_id
+                    shapes = (
                         4096,
                         config.candidate_topk_blocks,
                         config.candidate_topk_blocks,
                         config.compress_ratios[owner],
                         self.rows[0],
-                    ),
+                    )
+                deepseek_v41_front_compile(
+                    self.layers[i], r, device, kind, shapes, entered
                 )
         dist.barrier(
             group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
@@ -421,8 +504,8 @@ class DeepseekV41Monokernel:
         all-reduced MoE output; with ``join`` (a layer that :meth:`joins`)
         the MoE output is not written and the next layer's attention
         boundary follows: the residual after the FFN post, the attention
-        pre, post and comb mixes, the attention input and its E4M3 codes
-        and scales."""
+        pre, post and comb mixes, the attention input, its E4M3 codes
+        and scales, and the streams' mean."""
         rows = attn_part.shape[0]
         outputs = tuple(t[:rows] for t in self.outputs[layer_id])
         residual_out, pre_out, post_out, comb_out, out = outputs[:5]
@@ -447,6 +530,11 @@ class DeepseekV41Monokernel:
             bases=self.bases,
             rank=self.rank,
             tail_outputs=outputs[5:] if join else None,
+            engram=(
+                self.engram_inputs
+                if join and layer_id in self._engram_joining
+                else None
+            ),
             proj=proj,
             core=core,
         )
@@ -465,14 +553,23 @@ class DeepseekV41Monokernel:
         x: torch.Tensor,
         select,
         compress,
-    ) -> torch.Tensor:
+        entry: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Launch layer ``layer_id``'s attention front (a layer that
-        :meth:`fronts`) from its input's E4M3 codes and scales: it writes the
-        rows' SWA records into ``swa`` at ``slots``; an index source's also
-        projects the indexer's query from the BF16 input ``x`` and fills its
-        top-k ``select`` (an ``IndexSelection``), after a KV source's
-        ``compress`` (a ``CompressorWrite``). Returns the rotated query
-        ``[rows, heads, 512]``."""
+        :meth:`fronts`) from its input's E4M3 codes and scales, or with
+        ``entry`` (a layer that :meth:`enters`) from its residual streams
+        and incoming pre mix: it writes the rows' SWA records into ``swa``
+        at ``slots``; an index source's also projects the indexer's query
+        from the BF16 input ``x`` and fills its top-k ``select`` (an
+        ``IndexSelection``), after a KV source's ``compress`` (a
+        ``CompressorWrite``). Returns the rotated query ``[rows, heads,
+        512]`` and, with ``entry``, the attention mixes (pre, post, comb),
+        the input and its codes and exponents."""
+        entered = None
+        if entry is not None:
+            rows = entry[0].shape[0]
+            entered = tuple(t[:rows] for t in self.entry_outputs)
+            x, codes, scales = entered[3:]
         rows = codes.shape[0]
         q, qc, qs = (t[:rows] for t in self.front_outputs)
         index = None
@@ -495,5 +592,6 @@ class DeepseekV41Monokernel:
             index_out=index,
             select=select,
             compress=compress,
+            entry=None if entry is None else (*entry, *entered[:4]),
         )
-        return q
+        return q, entered

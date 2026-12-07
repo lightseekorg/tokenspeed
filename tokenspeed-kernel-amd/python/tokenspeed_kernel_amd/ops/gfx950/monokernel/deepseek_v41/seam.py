@@ -173,6 +173,7 @@ class TailOps:
     x_out: gl.tensor  # BF16 [R, H] the next layer's attention input
     x8_out: gl.tensor  # E4M3 [R, H] its group-32 codes
     x8s_out: gl.tensor  # uint8 [R, H / 32] their UE8M0 exponents
+    tap_out: gl.tensor  # BF16 [R, H] the joined streams' mean (a DSpark tap)
 
 
 @gluon.constexpr_function
@@ -243,11 +244,19 @@ def aput_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.con
 
 @gluon.jit
 def seam_stage(
-    mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr, JOIN: gl.constexpr = False
+    mb,
+    task,
+    ops,
+    H: gl.constexpr,
+    STAGE: gl.constexpr,
+    JOIN: gl.constexpr = False,
+    RES_CACHE: gl.constexpr = "",
 ):
     """Task ``task`` of seam: columns ``32 task ..`` of every row. With
     ``JOIN`` (``ops`` a :class:`TailOps`), the task of join: the MoE
-    partials, the FFN sublayer's mixes and the join's regions."""
+    partials, the FFN sublayer's mixes and the join's regions. ``RES_CACHE``
+    is the streams' store policy (``.wt`` when the launch reads them back:
+    an Engram write in its tail)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -291,27 +300,7 @@ def seam_stage(
             pre += (gl.load(ops.pre + rc * HC + s)[:, None],)
         for j in gl.static_range(HC * HC):
             comb += (gl.load(ops.comb + rc * (HC * HC) + j)[:, None],)
-    # The mixes' weights of these columns, [partial, stream, column]:
-    # partial 1 + j is mix j (0 and SP - 1 are the squares).
-    ml: gl.constexpr = _mix_layout(gl.num_warps())
-    wj = gl.arange(0, 32, gl.SliceLayout(1, gl.SliceLayout(0, ml)))
-    wc = task * COLUMNS + gl.arange(
-        0, COLUMNS, gl.SliceLayout(0, gl.SliceLayout(0, ml))
-    )
-    wmix = (wj >= 1) & (wj <= MIXES)
-    fn = ()
-    for s in gl.static_range(HC):
-        fn += (
-            gl.load(
-                ops.fn
-                + (gl.minimum(gl.maximum(wj - 1, 0), MIXES - 1) * (HC * H) + s * H)[
-                    :, None
-                ]
-                + wc[None, :],
-                mask=wmix[:, None],
-                other=0.0,
-            ),
-        )
+    fn = load_fn(ops.fn, task, H)
     PART: gl.constexpr = "mpart" if JOIN else "apart"
     YW: gl.constexpr = "yw2" if JOIN else "yw"
     YFLAG: gl.constexpr = "yflag2" if JOIN else "yflag"
@@ -356,7 +345,68 @@ def seam_stage(
             ops.res_out,
             (r * (HC * H) + o * H)[:, None] + c[None, :],
             mask=live,
+            cache=RES_CACHE,
         )
+    if JOIN:
+        # The next layer's input tap: the streams' mean (FP32 sum, rounded).
+        tap = (((outs[0] + outs[1]) + outs[2]) + outs[3]) * 0.25
+        cdna4.buffer_store(
+            tap.to(gl.bfloat16), ops.tap_out, (r * H)[:, None] + c[None, :], mask=live
+        )
+    publish(mb, task, outs, pre, fn, YW, YFLAG, SPR)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def load_fn(fn_ptr, task, H: gl.constexpr):
+    """The mixes' weights of seam task ``task``'s columns, a ``[partial,
+    column]`` tile a stream: partial ``1 + j`` is mix ``j`` (0 and ``SP - 1``
+    are the squares)."""
+    ml: gl.constexpr = _mix_layout(gl.num_warps())
+    wj = gl.arange(0, 32, gl.SliceLayout(1, gl.SliceLayout(0, ml)))
+    wc = task * COLUMNS + gl.arange(
+        0, COLUMNS, gl.SliceLayout(0, gl.SliceLayout(0, ml))
+    )
+    wmix = (wj >= 1) & (wj <= MIXES)
+    fn = ()
+    for s in gl.static_range(HC):
+        fn += (
+            gl.load(
+                fn_ptr
+                + (gl.minimum(gl.maximum(wj - 1, 0), MIXES - 1) * (HC * H) + s * H)[
+                    :, None
+                ]
+                + wc[None, :],
+                mask=wmix[:, None],
+                other=0.0,
+            ),
+        )
+    return fn
+
+
+@gluon.jit
+def publish(
+    mb,
+    task,
+    outs,
+    pre,
+    fn,
+    YW: gl.constexpr,
+    YFLAG: gl.constexpr,
+    SPR: gl.constexpr,
+):
+    """Seam task ``task``'s collapse of the streams ``outs`` (``[RP, 32]``
+    each in :func:`_cols_layout`) with the mixes ``pre``: ``y`` as words
+    under the task's flag (``YW``, ``YFLAG``), and the partial sums of
+    ``y^2``, the 24 mixes (``fn``, from :func:`load_fn`) and the streams'
+    squares (``SPR``)."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    cl: gl.constexpr = _cols_layout(gl.num_warps())
+    ml: gl.constexpr = _mix_layout(gl.num_warps())
+    wl: gl.constexpr = _words_layout(gl.num_warps())
+    wr = gl.arange(0, RP, gl.SliceLayout(1, wl))
+    wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
     # y = bf16(sum_s pre[s] res'[s]) (mhc_apply_pre's accumulation).
     acc = gl.zeros([RP, COLUMNS], gl.float32, cl)
     for s in gl.static_range(HC):
@@ -393,7 +443,6 @@ def seam_stage(
         sums,
         mask=(pr < R) & (pk < SP),
     )
-    mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit

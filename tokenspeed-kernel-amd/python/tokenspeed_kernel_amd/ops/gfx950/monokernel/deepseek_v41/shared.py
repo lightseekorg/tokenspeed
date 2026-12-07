@@ -140,6 +140,7 @@ def stage_steps(
     live,
     SCALE_STRIDE: gl.constexpr,
     GROUPS: gl.constexpr,
+    CACHE: gl.constexpr = ".cv",
 ):
     """Copy 16 rows' ``GROUPS`` E4M3 groups into LDS, past the caches, in
     one round trip, as K steps of 128 bytes (4 groups): row ``m``'s codes
@@ -162,7 +163,7 @@ def stage_steps(
         c3[:, None, None] + t3 * 128 + k3,
         mask=v3[:, None, None] & (t3 * 128 + k3 < GROUPS * 32) & (m3 >= 0),
         other=0,
-        cache=".cv",
+        cache=CACHE,
     )
     ls: gl.constexpr = gl.BlockedLayout([1, 1, 4], [16, 4, 1], [1, NW, 1], [2, 1, 0])
     ts = gl.arange(0, SP, gl.SliceLayout(0, gl.SliceLayout(2, ls)))[None, :, None]
@@ -175,7 +176,7 @@ def stage_steps(
         cs[:, None, None] + g * SCALE_STRIDE,
         mask=vs[:, None, None] & (g < GROUPS),
         other=127,
-        cache=".cv",
+        cache=CACHE,
     )
     flat3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
     a_smem = gl.allocate_shared_memory(gl.uint8, [16, SP, 128], flat3)
@@ -195,11 +196,13 @@ def _stage_groups(
     live,
     SCALE_STRIDE: gl.constexpr,
     GROUPS: gl.constexpr,
+    CACHE: gl.constexpr = ".cv",
 ):
     """:func:`stage_steps` of one buffer: row ``m``'s codes from byte
-    ``row_byte[m] + col_byte``, its exponents from ``scale_byte[m]``."""
+    ``row_byte[m] + col_byte``, its exponents from ``scale_byte[m]``
+    (``CACHE`` the loads' policy)."""
     return stage_steps(
-        ptr, row_byte + col_byte, ptr, scale_byte, live, SCALE_STRIDE, GROUPS
+        ptr, row_byte + col_byte, ptr, scale_byte, live, SCALE_STRIDE, GROUPS, CACHE
     )
 
 

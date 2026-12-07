@@ -249,10 +249,12 @@ def _check_boundary(
     """A tail launch's next attention boundary against the regular boundary
     ops: res'' from the regular MoE output and the launch's FFN mixes, the
     next mixes from the launch's res'', x from res'' and the FFN pre (V4.1's
-    shifted collapse), x's codes from its x."""
-    res2, pre2, post2, comb2, x2, x8, x8s = boundary
+    shifted collapse), x's codes from its x, the tap from res''."""
+    res2, pre2, post2, comb2, x2, x8, x8s, tap = boundary
     want_res2 = mhc_post(moe, res_out, post_out.unsqueeze(-1), comb_out)
     _assert_mostly_close(res2, want_res2)
+    # The next layer's DSpark input tap: res'' 's mean over the streams.
+    assert torch.equal(tap, res2.mean(dim=1))
     want_pre2, want_post2, want_comb2 = mhc_mixes(
         res2, fn2, scale2, base2, layer.RMS_EPS, layer.HC_EPS, 20
     )
@@ -283,7 +285,7 @@ def _worker(rank, port, rows, chain, same, tail):
         shareds = [_shared(r, device) for r in range(WORLD)]
         ctx = get_or_create_context(heap_size=512 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, rank, device)
-        plan = layer.ffn_plan(FLASH_TP4, rows, chain, tail, False, None)
+        plan = layer.ffn_plan(FLASH_TP4, rows, chain, tail, False, None, False)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         group.finish_prepare()
         for k in range(LAUNCHES):
@@ -309,6 +311,7 @@ def _worker(rank, port, rows, chain, same, tail):
                 torch.zeros(rows, H, dtype=torch.bfloat16, device=device),
                 torch.zeros(rows, H, dtype=torch.float8_e4m3fn, device=device),
                 torch.zeros(rows, H // 32, dtype=torch.uint8, device=device),
+                torch.zeros(rows, H, dtype=torch.bfloat16, device=device),
             )
             dist.barrier()
             layer.launch_gluon_deepseek_v41_ffn_gfx950(

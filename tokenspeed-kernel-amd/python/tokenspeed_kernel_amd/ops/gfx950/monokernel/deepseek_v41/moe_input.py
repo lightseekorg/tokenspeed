@@ -143,11 +143,24 @@ def nrm_stage(mb, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def xa_stage(mb, task, tops, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.constexpr):
+def xa_stage(
+    mb,
+    task,
+    tops,
+    H: gl.constexpr,
+    EPS: gl.constexpr,
+    STAGE: gl.constexpr,
+    YW: gl.constexpr = "yw2",
+    YFLAG: gl.constexpr = "yflag2",
+    SPR: gl.constexpr = "sp2",
+    FLAG: gl.constexpr = None,
+):
     """Task ``task`` of xa: columns ``128 task ..`` of every row's next
     attention input, ``bf16(y2 rs2 w)``, to ``tops.x_out`` and its E4M3
     codes and exponents to ``tops.x8_out`` and ``tops.x8s_out``; ``rs2`` is
-    nrm's sum of the join's partials (in the same order)."""
+    nrm's sum of the join's partials (in the same order). With ``FLAG``
+    (the attention front's entry, whose stages read them in the launch) the
+    outputs are written through under the task's flag of that region."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -160,7 +173,7 @@ def xa_stage(mb, task, tops, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.const
     w = gl.load(tops.norm_w + col).to(gl.float32)
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     q = gl.arange(0, 4, lanes)
-    mb.poll_flags("yflag2", task * 4 + q)
+    mb.poll_flags(YFLAG, task * 4 + q)
     # The rows' partials of y2^2, a task a lane as nrm's.
     T: gl.constexpr = H // seam.COLUMNS
     TP: gl.constexpr = triton.next_power_of_2(T)
@@ -168,7 +181,7 @@ def xa_stage(mb, task, tops, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.const
     nr = gl.arange(0, RP, gl.SliceLayout(1, nl))
     nt = gl.arange(0, TP, gl.SliceLayout(0, nl))[None, :]
     got = mb.poll(
-        "sp2",
+        SPR,
         mb.row_offset(gl.minimum(nr, R - 1))[:, None] + gl.minimum(nt, T - 1) * seam.SP,
     ).to(gl.float32, bitcast=True)
     rs = gl.rsqrt(gl.sum(gl.where(nt < T, got, 0.0), axis=1) / H + EPS)
@@ -182,7 +195,7 @@ def xa_stage(mb, task, tops, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.const
     wg = gl.arange(0, G, gl.SliceLayout(1, wl))
     wj = gl.arange(0, 16, gl.SliceLayout(0, wl))
     yw = mb.load_words(
-        "yw2",
+        YW,
         (2 * mb.row_offset(wg // 4) + task * 64 + (wg % 4) * 16)[:, None] + wj[None, :],
     )
     lo = (yw << 16).to(gl.float32, bitcast=True)
@@ -190,14 +203,21 @@ def xa_stage(mb, task, tops, H: gl.constexpr, EPS: gl.constexpr, STAGE: gl.const
     y = gl.convert_layout(gl.reshape(gl.join(lo, hi), [G, 32]), gl_)
     x = ((y * rs[:, None]) * w).to(gl.bfloat16)
     live = (gr < R)[:, None]
-    cdna4.buffer_store(x, tops.x_out, (gr * H)[:, None] + col, mask=live)
+    CACHE: gl.constexpr = "" if FLAG is None else ".wt"
+    cdna4.buffer_store(x, tops.x_out, (gr * H)[:, None] + col, mask=live, cache=CACHE)
     codes, exponent = _quantize_e4m3(x.to(gl.float32))
-    cdna4.buffer_store(codes, tops.x8_out, (gr * H)[:, None] + col, mask=live)
-    gl.store(
-        tops.x8s_out + gr * (H // 32) + task * 4 + g % 4,
-        exponent.to(gl.uint8),
-        mask=gr < R,
+    cdna4.buffer_store(
+        codes, tops.x8_out, (gr * H)[:, None] + col, mask=live, cache=CACHE
     )
+    cdna4.buffer_store(
+        exponent.to(gl.uint8),
+        tops.x8s_out,
+        gr * (H // 32) + task * 4 + g % 4,
+        mask=gr < R,
+        cache=CACHE,
+    )
+    if FLAG is not None:
+        mb.raise_flag(FLAG, task)
     mb.stamp(STAGE, trace.END)
 
 

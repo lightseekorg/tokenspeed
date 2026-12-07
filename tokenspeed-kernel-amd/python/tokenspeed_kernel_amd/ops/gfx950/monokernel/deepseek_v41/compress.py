@@ -43,7 +43,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._extern import arithmetic_fence
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import front
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import entry, front
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.index import (
     load_cv,
     store_wt,
@@ -78,11 +78,19 @@ def regions() -> tuple[tuple[str, int], ...]:
     )
 
 
-def stages(bases: dict[str, int], rows: int, ratio: int) -> tuple[Stage, ...]:
+def stages(
+    bases: dict[str, int], rows: int, ratio: int, entry: bool
+) -> tuple[Stage, ...]:
     names = ("cpj", "cwr") + (("ctl",) if ratio == 2 else ())
     at = dict(zip(names, placement({n: bases[n] for n in names}, names)))
     out = (
-        Stage("cpj", width(ratio) // int(COLUMNS), at["cpj"], writes=("cpf",)),
+        Stage(
+            "cpj",
+            width(ratio) // int(COLUMNS),
+            at["cpj"],
+            reads=("exf",) if entry else (),
+            writes=("cpf",),
+        ),
         Stage("cwr", rows, at["cwr"], reads=("cpf",), writes=("cwf",)),
     )
     if ratio == 2:
@@ -136,7 +144,7 @@ def _split_layout(num_warps):
 
 
 @gluon.jit
-def cpj_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
+def cpj_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.constexpr):
     """Task ``task`` of cpj: columns ``32 task ..`` of the projection."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -162,6 +170,10 @@ def cpj_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     p_smem = gl.allocate_shared_memory(gl.float32, [SPLITS, 16, COLUMNS], flat3)
     pl: gl.constexpr = gl.BlockedLayout([1, 1, 4], [16, 4, 1], [1, NW, 1], [2, 1, 0])
     ol: gl.constexpr = gl.BlockedLayout([1, 1], [16, 4], [1, NW], [1, 0])
+    if ENTRY:
+        # The launch's entry writes the input (``entry.py``'s exa).
+        entry.wait_input(mb, 0, H // entry.XA_COLUMNS)
+    CACHE: gl.constexpr = ".cv" if ENTRY else ""
     mb.stamp(STAGE, trace.READY)
     for t in gl.static_range((R + 15) // 16):
         rows = t * 16 + am
@@ -173,6 +185,7 @@ def cpj_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
                 rows * H + k0 + as_ * KS + ak,
                 mask=(rows < R) & (ak < KS) & (as_ < SPLITS),
                 other=0.0,
+                cache=CACHE,
             )
             acc = cdna4.mfma(a, b, acc)
         if t > 0:

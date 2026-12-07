@@ -57,7 +57,11 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._extern import arithmetic_fence
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import moe_input, shared
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    entry,
+    moe_input,
+    shared,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 cdna4 = gl.amd.cdna4
@@ -97,13 +101,18 @@ def regions() -> tuple[tuple[str, int], ...]:
     )
 
 
-def stages(bases: dict[str, int], rows: int, world: int) -> tuple[Stage, ...]:
+def stages(
+    bases: dict[str, int], rows: int, world: int, entry: bool
+) -> tuple[Stage, ...]:
+    """The front's stages; with ``entry`` its input is the launch's entry's
+    (``entry.py``)."""
     qkv, qn, kv, wqb = placement(bases, ("qkv", "qn", "kv", "wqb"))
     return (
         Stage(
             "qkv",
             int(SPLITS) * int(QKV) // int(QKV_COLUMNS),
             qkv,
+            reads=("exf",) if entry else (),
             writes=("qkvp", "qkvw", "qkvf"),
         ),
         Stage("qn", rows, qn, reads=("qkvw", "qkvf"), writes=("qw", "qflag")),
@@ -117,7 +126,7 @@ def stages(bases: dict[str, int], rows: int, world: int) -> tuple[Stage, ...]:
     )
 
 
-def index_stages(bases: dict[str, int]) -> tuple[Stage, ...]:
+def index_stages(bases: dict[str, int], entry: bool) -> tuple[Stage, ...]:
     iqb, iqw = placement(bases, ("iqb", "iqw"))
     return (
         Stage(
@@ -127,7 +136,9 @@ def index_stages(bases: dict[str, int]) -> tuple[Stage, ...]:
             reads=("qw", "qflag"),
             writes=("iqf",),
         ),
-        Stage("iqw", int(IQ_HEADS), iqw, writes=("iqf",)),
+        Stage(
+            "iqw", int(IQ_HEADS), iqw, reads=("exf",) if entry else (), writes=("iqf",)
+        ),
     )
 
 
@@ -188,7 +199,7 @@ def _stage_rows(
 
 
 @gluon.jit
-def qkv_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
+def qkv_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.constexpr):
     """Task ``task`` of qkv: split ``task % 5`` of columns ``64 (task // 5)
     ..`` of ``[q | kv]`` for every row. Split 0's task adds the other
     splits' partials in split order and publishes the BF16 sums (the GEMM's
@@ -209,6 +220,10 @@ def qkv_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
         QKV_COLUMNS,
         KS // 32,
     )
+    if ENTRY:
+        # The split's input columns, from the launch's entry (past the
+        # caches: shared.stage_steps).
+        entry.wait_input(mb, s * (KS // entry.XA_COLUMNS), KS // entry.XA_COLUMNS)
     mb.stamp(STAGE, trace.READY)
     sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
     cm = gl.arange(0, 16, gl.SliceLayout(1, mfma))[:, None]
@@ -596,7 +611,9 @@ def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def iqw_stage(mb, task, iops, H: gl.constexpr, STAGE: gl.constexpr):
+def iqw_stage(
+    mb, task, iops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.constexpr
+):
     """Task ``task`` of iqw: head ``task``'s weight of every row."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -606,12 +623,20 @@ def iqw_stage(mb, task, iops, H: gl.constexpr, STAGE: gl.constexpr):
     r = gl.arange(0, RP, gl.SliceLayout(1, layout))
     k = gl.arange(0, IQ_K, gl.SliceLayout(0, layout))
     live = (r < R)[:, None]
+    if ENTRY:
+        # The launch's entry writes the input (``entry.py``'s exa).
+        entry.wait_input(mb, 0, H // entry.XA_COLUMNS)
+    CACHE: gl.constexpr = ".cv" if ENTRY else ""
     acc = gl.zeros([RP], gl.float32, gl.SliceLayout(1, layout))
     for k0 in range(0, H, IQ_K):
         w = gl.load(iops.wp + task * H + k0 + k).to(gl.float32)
-        x = gl.load(iops.x + r[:, None] * H + k0 + k[None, :], mask=live, other=0.0).to(
-            gl.float32
-        )
+        x = cdna4.buffer_load(
+            iops.x,
+            r[:, None] * H + k0 + k[None, :],
+            mask=live,
+            other=0.0,
+            cache=CACHE,
+        ).to(gl.float32)
         acc += gl.sum(x * w[None, :], axis=1)
     mb.stamp(STAGE, trace.READY)
     weight = acc.to(gl.bfloat16).to(gl.float32)

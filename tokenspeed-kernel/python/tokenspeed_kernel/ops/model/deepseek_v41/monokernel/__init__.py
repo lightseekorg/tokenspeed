@@ -204,12 +204,21 @@ def prepare_deepseek_v41_ffn(
               (cosines, then sines); for an index source, ``index``: the
               indexer's ``wqb`` E4M3 ``[32 x 128, 1280]`` and ``wqb_s``
               ``[32 x 128, 40]``, ``wp`` (``weights_proj``) BF16 ``[32, H]``
-              and the head weight ``scale``; for a KV source,
+              and the head weight ``scale``; ``entry``: the layer's
+              attention mixes (``hc_fn``, ``hc_scale``, ``hc_base``) and
+              norm ``norm``, for a front from the residual streams; for a KV
+              source,
               ``compress``: the compressor's BF16 projection ``w``
               (``wkv_wgate`` ``[1024, H]`` at ``ratio`` 2, ``wkv``
               ``[512, H]`` at 1), its norm ``norm`` ``[512]`` and ``eps``,
               the indexer's key projection ``wk`` ``[128, 512]`` and key
               norm ``k_norm`` ``[128]`` and ``k_eps``;
+            * ``engram`` (optional): the next layer's Engram, for launches
+              that write it before the next boundary: this rank's rows
+              ``start`` .. ``end`` of the E4M3 ``table`` ``[part, 256]``
+              and UE8M0 ``table_s`` ``[part, 8]`` of ``total`` rows, ``wkv``
+              E4M3 ``[5 H, 6144]`` and ``wkv_s`` ``[5 H, 192]``, ``qw`` and
+              ``kw`` BF16 ``[4, H]`` and ``eps``;
             * ``head`` (optional): the output projections that a launch from
               the attention output runs first (``proj``): ``woa`` BF16
               ``[groups, 1024, 4096]``, ``wob`` E4M3 ``[H, groups 1024]`` and
@@ -267,6 +276,7 @@ def deepseek_v41_ffn_decode(
     proj: bool,
     core: tuple | None,
     tail_outputs: tuple[torch.Tensor, ...] | None = None,
+    engram: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """One decode step of a packed layer's FFN half (every rank of the TP
     group runs it at once).
@@ -308,8 +318,13 @@ def deepseek_v41_ffn_decode(
             streams after the FFN sublayer's post, FP32 ``[rows, 4]``,
             ``[rows, 4]``, ``[rows, 4, 4]`` the next layer's attention pre,
             post and comb mixes, BF16 ``[rows, H]`` its attention input
-            (normed), and that input's group-32 E4M3 codes ``[rows, H]``
-            and uint8 UE8M0 scales ``[rows, H / 32]``.
+            (normed), that input's group-32 E4M3 codes ``[rows, H]``
+            and uint8 UE8M0 scales ``[rows, H / 32]``, and BF16 ``[rows,
+            H]`` the streams' mean (the next layer's DSpark input tap).
+        engram: With ``tail_outputs``, for a layer packed with ``engram``
+            (the next layer's Engram): its int64 hash ids ``[rows, 24]``
+            and bool row mask ``[rows]``; the launch writes the Engram into
+            the streams before the next boundary. Else None.
     """
     layer.decode(
         weights=layer.weights,
@@ -332,6 +347,7 @@ def deepseek_v41_ffn_decode(
         tail_outputs=tail_outputs,
         proj=proj,
         core=core,
+        engram=engram,
     )
 
 
@@ -343,6 +359,7 @@ def deepseek_v41_ffn_compile(
     tail: bool,
     proj: bool,
     core_widths: tuple[int, int] | None,
+    engram_tail: bool,
 ) -> None:
     """Compile a launch without running it, so every rank holds its binary
     before the first launch that waits on the others.
@@ -359,6 +376,9 @@ def deepseek_v41_ffn_compile(
         proj: Whether the launch starts from the attention output.
         core_widths: The attention core's (window, top-k) widths for a launch
             that starts from the rotated query, else None.
+        engram_tail: Whether the launch writes the next layer's Engram
+            before its boundary (needs ``tail`` and a layer packed with
+            ``engram``).
     """
     layer.compile(
         weights=layer.weights,
@@ -368,6 +388,7 @@ def deepseek_v41_ffn_compile(
         tail=tail,
         proj=proj,
         core_widths=core_widths,
+        engram_tail=engram_tail,
     )
 
 
@@ -388,6 +409,7 @@ def deepseek_v41_front_decode(
     index_out: tuple | None,
     select: IndexSelection | None,
     compress: CompressorWrite | None,
+    entry: tuple | None,
 ) -> None:
     """One decode step of a packed layer's attention front: wq_a_wkv, the q
     and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
@@ -419,6 +441,12 @@ def deepseek_v41_front_decode(
         compress: For a layer packed with ``front``'s ``compress``, the
             compressor write the front runs (before the selection), else
             None.
+        entry: For a layer packed with ``front``'s ``entry`` whose input no
+            launch computed: the complete BF16 residual streams ``[rows, 4,
+            H]``, the FP32 incoming pre mix ``[rows, 4]``, and the outputs:
+            the attention sublayer's FP32 pre, post and comb mixes and the
+            BF16 attention input ``[rows, H]``; the front then writes
+            ``x8``, ``x8s`` (and reads ``x`` as) that input. Else None.
     """
     layer.front(
         weights=layer.weights,
@@ -437,6 +465,7 @@ def deepseek_v41_front_decode(
         index_out=index_out,
         select=select,
         compress=compress,
+        entry=entry,
     )
 
 
@@ -446,6 +475,7 @@ def deepseek_v41_front_compile(
     device: torch.device,
     select: str | None,
     select_shapes: tuple[int, ...],
+    entered: bool,
 ) -> None:
     """Compile the attention front for ``rows`` rows without running it.
 
@@ -460,7 +490,7 @@ def deepseek_v41_front_compile(
             global cache's ratio and the rows of a request; else ().
 
     A ``select`` of a layer packed with ``compress`` compiles its front with
-    the compressor.
+    the compressor; ``entered`` compiles it from the residual streams.
     """
     layer.front_compile(
         weights=layer.weights,
@@ -468,6 +498,7 @@ def deepseek_v41_front_compile(
         device=device,
         select=select,
         select_shapes=select_shapes,
+        entered=entered,
     )
 
 

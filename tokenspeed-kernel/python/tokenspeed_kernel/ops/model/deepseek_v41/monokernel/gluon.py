@@ -99,6 +99,12 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # k_eps), or None.
         compress: tuple | None
         compress_dims: tuple
+        # The attention entry's mixes and norm (fn, scale, base, norm), or None.
+        entry: tuple | None
+        # The next layer's Engram (table, table_s, start, end, total, wkv,
+        # wkv_s, qw, kw) and its epsilon, or None.
+        engram: tuple | None
+        engram_eps: float
         # The output projections (woa, wob, wob_s), or None.
         head: tuple | None
 
@@ -193,6 +199,17 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         compress, compress_dims = _pack_compress(
             (t.get("front") or {}).get("compress"), H
         )
+        engram, engram_eps = _pack_engram(t.get("engram"), H)
+        entry = (t.get("front") or {}).get("entry")
+        if entry is not None:
+            entry = (entry["hc_fn"], entry["hc_scale"], entry["hc_base"], entry["norm"])
+            for tensor, like in zip(entry, (fn, scale, base, norm)):
+                _require(
+                    tensor.dtype == like.dtype
+                    and tensor.shape == like.shape
+                    and tensor.is_contiguous(),
+                    "the attention entry's mixes",
+                )
         return _Weights(
             dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
             hc=(fn, scale, base),
@@ -207,6 +224,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             index_scale=index_scale,
             compress=compress,
             compress_dims=compress_dims,
+            entry=entry,
+            engram=engram,
+            engram_eps=engram_eps,
             head=_pack_head(t.get("head"), H, world),
         )
 
@@ -284,6 +304,81 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             ratio,
             float(compress["eps"]),
             float(compress["k_eps"]),
+        )
+
+    def _pack_engram(engram: dict | None, H: int):
+        if engram is None:
+            return None, 0.0
+        table, table_s, wkv, wkv_s = (
+            engram["table"],
+            engram["table_s"],
+            engram["wkv"],
+            engram["wkv_s"],
+        )
+        _require(
+            table.dtype == torch.float8_e4m3fn
+            and table.shape[1] == 256
+            and table.stride(1) == 1
+            and table_s.dtype == torch.uint8
+            and table_s.shape == (table.shape[0], 8)
+            and table_s.stride(1) == 1
+            and wkv.dtype == torch.float8_e4m3fn
+            and wkv.shape == (5 * H, 6144)
+            and wkv_s.dtype == torch.uint8
+            and wkv_s.shape == (5 * H, 192)
+            and wkv.is_contiguous()
+            and wkv_s.is_contiguous(),
+            "the Engram's table and wkv",
+        )
+        for name in ("qw", "kw"):
+            _require(
+                engram[name].dtype == torch.bfloat16
+                and engram[name].shape == (4, H)
+                and engram[name].is_contiguous(),
+                f"the Engram's {name}",
+            )
+        return (
+            table,
+            table_s,
+            engram["start"],
+            engram["end"],
+            engram["total"],
+            wkv,
+            wkv_s,
+            engram["qw"],
+            engram["kw"],
+        ), float(engram["eps"])
+
+    def _engram_ops(weights, inputs, residual_out, rows: int) -> tuple:
+        """``engram.EngramOps``'s fields (its epsilon last) for the next
+        layer's hash ids and row mask, with fresh scratch."""
+        hashes, mask = inputs
+        table, table_s, start, end, total, wkv, wkv_s, qw, kw = weights.engram
+        _require(
+            hashes.dtype == torch.int64
+            and hashes.shape == (rows, 24)
+            and hashes.stride(1) == 1
+            and mask.dtype == torch.bool
+            and mask.shape == (rows,),
+            "the Engram's hash ids and mask",
+        )
+        return (
+            hashes,
+            hashes.stride(0),
+            mask.view(torch.uint8),
+            table.view(torch.uint8),
+            table_s,
+            table.stride(0),
+            table_s.stride(0),
+            start,
+            end,
+            total,
+            wkv,
+            wkv_s,
+            qw,
+            kw,
+            residual_out,
+            weights.engram_eps,
         )
 
     def _compress_ops(weights, comp, x, rows: int) -> tuple:
@@ -579,7 +674,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # Every row count lays the mailbox out alike; the widest needs the most.
         proj = weights.head is not None
         plan = _dsv41_layer.ffn_plan(
-            weights.dims, max_rows, 1, weights.tail is not None, proj, None
+            weights.dims, max_rows, 1, weights.tail is not None, proj, None, False
         )
         # Every FFN plan lays the mailbox out alike (``ffn_plan``).
         front_pairs = 0
@@ -591,6 +686,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 1,
                 "produce" if weights.index is not None else None,
                 weights.compress_dims[0],
+                weights.entry is not None,
             ).scratch_pairs
         return weights, plan.scratch_pairs, front_pairs
 
@@ -625,6 +721,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         proj: bool,
         core: tuple | None,
         tail_outputs: tuple | None = None,
+        engram: tuple | None = None,
     ) -> None:
         """Launch the FFN half of one layer for one decode step on this rank.
 
@@ -644,8 +741,18 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         widths = None
         if core is not None:
             core_ops, widths = _core_ops(core)
+        _require(
+            engram is None or (tail and weights.engram is not None),
+            "the next layer's Engram write",
+        )
         plan = _dsv41_layer.ffn_plan(
-            weights.dims, attn_part.shape[0], 1, tail, proj=proj, core_widths=widths
+            weights.dims,
+            attn_part.shape[0],
+            1,
+            tail,
+            proj=proj,
+            core_widths=widths,
+            engram_tail=engram is not None,
         )
         head_ops = None
         if proj:
@@ -675,6 +782,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             tail_ops=(_tail_ops(weights, residual_out, tail_outputs) if tail else None),
             head_ops=head_ops,
             core_ops=core_ops,
+            engram_ops=(
+                None
+                if engram is None
+                else _engram_ops(weights, engram, residual_out, attn_part.shape[0])
+            ),
         )
 
     @register_kernel(
@@ -704,14 +816,17 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         index_out: tuple | None,
         select: Any,
         compress: Any,
+        entry: tuple | None,
     ) -> None:
         """Launch one layer's attention front for one decode step on this
         rank: the rotated query to q_out, its normed latent's E4M3 codes and
         exponents to qc_out and qs_out, and the rows' SWA records into swa;
         with index_out, the indexer's packed query and head weights from the
-        BF16 input x, and the select's top-k selection. The arguments are
-        those of deepseek_v41_front_decode, with the packed weights in place
-        of the layer."""
+        BF16 input x, and the select's top-k selection; with entry, x8 and
+        x8s (and x) from the residual streams first. The arguments are those
+        of deepseek_v41_front_decode, with the packed weights in place of the
+        layer."""
+        _require(entry is None or weights.entry is not None, "no attention entry")
         _require(weights.front is not None, "no attention front")
         _require(index_out is None or weights.index is not None, "no indexer query")
         _require(
@@ -730,10 +845,37 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             chain,
             None if select is None else select.kind,
             0 if compress is None else weights.compress_dims[0],
+            entry is not None,
         )
         index_ops = None
         select_ops, select_dims = None, (-1, 1)
         compress_ops = None
+        entry_ops = None
+        if entry is not None:
+            res, pre_in, pre_out, post_out, comb_out, x_out = entry
+            H = weights.dims.hidden
+            _require(
+                res.dtype == torch.bfloat16
+                and res.shape == (rows, 4, H)
+                and pre_in.shape == (rows, 4)
+                and x_out.shape == (rows, H)
+                and all(
+                    t.is_contiguous()
+                    for t in (res, pre_in, pre_out, post_out, comb_out, x_out)
+                ),
+                "the attention entry's operands",
+            )
+            entry_ops = (
+                res,
+                pre_in,
+                *weights.entry,
+                pre_out,
+                post_out,
+                comb_out,
+                x_out,
+                x8,
+                x8s,
+            )
         if index_out is not None:
             iq, iqs, iqw = index_out
             _require(
@@ -778,6 +920,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             index_ops,
             select_ops,
             compress_ops,
+            entry_ops,
             swa.stride(0),
             swa.shape[0],
             *weights.front_eps,
@@ -805,6 +948,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         tail: bool,
         proj: bool,
         core_widths: tuple[int, int] | None,
+        engram_tail: bool,
     ) -> None:
         """Compile the launch for rows token rows on rank without running it.
 
@@ -828,7 +972,13 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         mix = torch.empty(rows, 4, dtype=torch.float32, device=device)
         comb = torch.empty(rows, 4, 4, dtype=torch.float32, device=device)
         plan = _dsv41_layer.ffn_plan(
-            weights.dims, rows, 1, tail, proj=proj, core_widths=core_widths
+            weights.dims,
+            rows,
+            1,
+            tail,
+            proj=proj,
+            core_widths=core_widths,
+            engram_tail=engram_tail,
         )
         seam_ops = _seam_ops(weights, part, res, mix, comb, mix, (res, mix, mix, comb))
         core_ops, core_dims = (torch.empty(16, dtype=torch.int64, device=device),), (
@@ -872,9 +1022,25 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 part,
                 torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device),
                 torch.empty(rows, H // 32, dtype=torch.uint8, device=device),
+                part,
             )
         else:
             tail_ops = _dsv41_layer.unread_tail_ops(seam_ops, weights.norm_ops)
+        engram_ops, engram_eps = (
+            torch.empty(16, dtype=torch.int64, device=device),
+        ), 0.0
+        if engram_tail:
+            _require(tail and weights.engram is not None, "no next layer's Engram")
+            engram_ops = _engram_ops(
+                weights,
+                (
+                    torch.empty(rows, 24, dtype=torch.int64, device=device),
+                    torch.empty(rows, dtype=torch.bool, device=device),
+                ),
+                res,
+                rows,
+            )
+            engram_ops, engram_eps = engram_ops[:-1], engram_ops[-1]
         compile_ahead(
             _dsv41_layer.gluon_deepseek_v41_ffn_gfx950,
             torch.empty(16, dtype=torch.int64, device=device),
@@ -890,12 +1056,14 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             tail_ops,
             head_ops,
             core_ops,
+            engram_ops,
             None,
             plan.key,
             rank,
             _dsv41_layer.RMS_EPS,
             _dsv41_layer.HC_EPS,
             core_dims,
+            engram_eps,
             num_warps=_dsv41_layer.NUM_WARPS,
             **extern_compile_options(),
         )
@@ -916,6 +1084,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         device: torch.device,
         select: str | None,
         select_shapes: tuple[int, ...],
+        entered: bool,
     ) -> None:
         """Compile the attention front for rows token rows without running it.
 
@@ -927,7 +1096,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             select_shapes: With select, the index table's pages, the
                 candidate blocks a Reindex row, the candidate capacity and
                 the global cache's ratio.
+            entered: Whether the front starts from the residual streams.
         """
+        _require(not entered or weights.entry is not None, "no attention entry")
         index = select is not None
         _require(not index or weights.index is not None, "no indexer query")
         H = weights.dims.hidden
@@ -940,7 +1111,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         c_ratio = weights.compress_dims[0] if index else 0
         group = select_shapes[4] if index else 1
         chain = 1 if rows % group else group
-        plan = _dsv41_layer.front_plan(weights.dims, rows, chain, select, c_ratio)
+        plan = _dsv41_layer.front_plan(
+            weights.dims, rows, chain, select, c_ratio, entered
+        )
         index_ops = (torch.empty(16, dtype=torch.int64, device=device),)
         select_ops, select_dims = index_ops, (-1, 1)
         compress_ops = index_ops
@@ -1014,6 +1187,20 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                     index_ops[0],
                     rows,
                 )
+        entry_ops = (torch.empty(16, dtype=torch.int64, device=device),)
+        if entered:
+            f32 = {"dtype": torch.float32, "device": device}
+            entry_ops = (
+                torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device),
+                torch.empty(rows, 4, **f32),
+                *weights.entry,
+                torch.empty(rows, 4, **f32),
+                torch.empty(rows, 4, **f32),
+                torch.empty(rows, 4, 4, **f32),
+                torch.empty(rows, H, dtype=torch.bfloat16, device=device),
+                x8,
+                x8s,
+            )
         compile_ahead(
             _dsv41_layer.gluon_deepseek_v41_front_gfx950,
             torch.empty(16, dtype=torch.int64, device=device),
@@ -1039,6 +1226,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             index_ops,
             select_ops,
             compress_ops,
+            entry_ops,
             swa.stride(0),
             swa.shape[0],
             None,

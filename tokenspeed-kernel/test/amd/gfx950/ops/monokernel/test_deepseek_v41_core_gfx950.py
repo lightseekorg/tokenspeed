@@ -96,7 +96,9 @@ def test_attention_core_matches_regular_kernels(rows, world):
         cos_sin,
     )
     dims = Dims(hidden=5120, inter=2304 // world, world=world)
-    plan = layer.ffn_plan(dims, rows, 1, False, True, (128, 512)).only(("att", "atc"))
+    plan = layer.ffn_plan(dims, rows, 1, False, True, (128, 512), False).only(
+        ("att", "atc")
+    )
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     dummy = torch.zeros(1, device="cuda")
     layer.launch_gluon_deepseek_v41_ffn_gfx950(

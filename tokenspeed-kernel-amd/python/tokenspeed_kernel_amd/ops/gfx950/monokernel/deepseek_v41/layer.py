@@ -53,6 +53,8 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     compress,
     core,
+    engram,
+    entry,
     experts,
     front,
     head,
@@ -71,6 +73,8 @@ NUM_WARPS = 8
 MAX_ROWS = 48
 RMS_EPS = 1e-20  # the checkpoint's rms_norm_eps
 HC_EPS = 1e-6
+_RMS_EPS = gl.constexpr(RMS_EPS)  # the device copies
+_HC_EPS = gl.constexpr(HC_EPS)
 
 # The stages in plan order: every CTA walks them in this order, so a stage
 # that waits on a late input must not come before work its CTAs could run
@@ -113,6 +117,11 @@ ORDER_TAIL = (
     "amix",
 )
 
+# A launch whose next layer writes an Engram first ends with that write and
+# the next layer's attention entry (``engram.py``, ``entry.py``) in place of
+# xa and amix.
+ORDER_ENGRAM = ORDER_TAIL[:-3] + ("egt", "join", "ewk", "egg", "ent", "exa", "emx")
+
 BASES = {
     "aput": 0,
     "seam": 96,
@@ -138,6 +147,12 @@ BASES = {
     "wob": 32,
     "xa": 40,
     "amix": 80,
+    "egt": 0,
+    "ewk": 0,
+    "egg": 200,
+    "ent": 0,
+    "exa": 160,
+    "emx": 230,
 }
 
 
@@ -149,6 +164,7 @@ def ffn_plan(
     tail: bool,
     proj: bool,
     core_widths: tuple[int, int] | None,
+    engram_tail: bool,
 ) -> Plan:
     """The FFN launch's plan for ``rows`` token rows of requests of
     ``chain`` tokens (1 for decode, ``k + 1`` for a verify of ``k``), with
@@ -156,7 +172,13 @@ def ffn_plan(
     attention output (wo_a and wo_b in place of aput) when ``proj``. With
     ``core_widths`` (the SWA window's and the top-k's widths; needs
     ``proj``) it starts from the rotated query: the attention core runs
-    first (``core.py``), the layer's second launch."""
+    first (``core.py``), the layer's second launch. With ``engram_tail``
+    (needs ``tail``) the next layer's Engram write runs before its boundary
+    (``engram.py``)."""
+    if engram_tail and (not tail or rows > 32):
+        raise ValueError(
+            "the Engram write ends a launch of up to 32 rows with the next boundary"
+        )
     if core_widths is not None and not proj:
         raise ValueError("the attention core feeds the output projections")
     if not 1 <= rows <= MAX_ROWS or rows % chain:
@@ -176,6 +198,8 @@ def ffn_plan(
         # ahead off a slower rank's copy only within one layout.
         + head.regions(dims.world)
         + core.regions(dims.world, core.MAX_TILES)
+        + engram.regions(H)
+        + entry.regions(H)
     )
     if core_widths is not None and core.tiles(*core_widths) > core.MAX_TILES:
         raise ValueError(f"the attention core serves {core.MAX_TILES} key tiles")
@@ -194,6 +218,8 @@ def ffn_plan(
             + seam.tail_stages(bases("join", "amix"), rows, H)
             + moe_input.tail_stages(bases("xa"), rows, H)
             + head.stages(bases("woa", "wob"), rows, H, dims.world)
+            + engram.stages(bases("egt", "ewk", "egg"), rows, H, dims.world)
+            + entry.stages(bases("ent", "exa", "emx"), rows, H, ("egr", "fmx"))
             + (
                 core.stages(
                     bases("att", "atc"), rows, dims.world, core.tiles(*core_widths)
@@ -203,7 +229,7 @@ def ffn_plan(
             )
         )
     }
-    order = ORDER_TAIL if tail else ORDER
+    order = (ORDER_ENGRAM if engram_tail else ORDER_TAIL) if tail else ORDER
     if proj:
         order = ("woa", "wob") + order[1:]
     if core_widths:
@@ -216,8 +242,8 @@ def ffn_plan(
         rows=rows,
         chain=chain,
         world=dims.world,
-        peers=seam.PEERS + experts.PEERS,
-        flags=seam.FLAGS + experts.FLAGS,
+        peers=seam.PEERS + experts.PEERS + engram.PEERS,
+        flags=seam.FLAGS + experts.FLAGS + engram.FLAGS,
         dims=dims,
     )
 
@@ -239,12 +265,14 @@ def gluon_deepseek_v41_ffn_gfx950(
     tail_ops,
     head_ops,
     core_ops,
+    engram_ops,
     trace_buf,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     RMS_EPS_C: gl.constexpr,
     HC_EPS_C: gl.constexpr,
     CORE_DIMS: gl.constexpr = (0, 0, 0.0),
+    ENGRAM_EPS: gl.constexpr = 0.0,
 ):
     """One rank's FFN launch: every CTA runs its tasks of each stage in
     plan order, and the stages pass data through the mailbox.
@@ -378,7 +406,56 @@ def gluon_deepseek_v41_ffn_gfx950(
         if active:
             experts.red_stage(mb, task, eops, H, "red")
     gl.amd.hint.sched_barrier()
-    if schedule.has_stage(PLAN, "join"):
+    if schedule.has_stage(PLAN, "egt"):
+        # The Engram's gather needs no FFN result: it runs first.
+        gops = engram.EngramOps(*engram_ops, ENGRAM_EPS)
+        task, rounds = schedule.stage_rounds(PLAN, "egt")
+        for i in range(rounds):
+            engram.egt_stage(mb, task + i * G, gops, RANK, "egt")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "join")
+        if active:
+            seam.seam_stage(mb, task, tops, H, "join", True, ".wt")
+        gl.amd.hint.sched_barrier()
+        task, rounds = schedule.stage_rounds(PLAN, "ewk")
+        for i in range(rounds):
+            engram.ewk_stage(mb, task + i * G, gops, H, RANK, "ewk")
+        gl.amd.hint.sched_barrier()
+        task, rounds = schedule.stage_rounds(PLAN, "egg")
+        for i in range(rounds):
+            engram.egg_stage(mb, task + i * G, gops, H, "egg")
+        gl.amd.hint.sched_barrier()
+        # The next layer's attention entry, from the Engram's streams.
+        nops = entry.EntryOps(
+            tops.res_out,
+            tops.pre_out,
+            tops.fn,
+            tops.hc_scale,
+            tops.hc_base,
+            tops.norm_w,
+            tops.pre_out,
+            tops.post_out,
+            tops.comb_out,
+            tops.x_out,
+            tops.x8_out,
+            tops.x8s_out,
+        )
+        task, active = schedule.stage_task(PLAN, "ent")
+        if active:
+            entry.ent_stage(mb, task, nops, H, True, "ent")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "exa")
+        if active:
+            moe_input.xa_stage(
+                mb, task, nops, H, RMS_EPS_C, "exa", "eyw", "eyf", "esp", "exf"
+            )
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "emx")
+        if active:
+            seam.mix_stage(
+                mb.row(task), task, nops, H, RMS_EPS_C, HC_EPS_C, "emx", "esp"
+            )
+    elif schedule.has_stage(PLAN, "join"):
         task, active = schedule.stage_task(PLAN, "join")
         if active:
             seam.seam_stage(mb, task, tops, H, "join", True)
@@ -402,7 +479,7 @@ def gluon_deepseek_v41_ffn_gfx950(
 def unread_tail_ops(seam_ops: tuple, norm_ops: tuple) -> tuple:
     """``tail_ops`` for a plan without the next layer's boundary (unread)."""
     res, fn, scale, base = seam_ops[1], seam_ops[5], seam_ops[6], seam_ops[7]
-    return (res, fn, scale, base, norm_ops[0], res, *seam_ops[9:], res, res, res)
+    return (res, fn, scale, base, norm_ops[0], res, *seam_ops[9:], res, res, res, res)
 
 
 def unread_head_ops(seam_ops: tuple) -> tuple:
@@ -428,6 +505,7 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
     tail_ops: tuple | None = None,
     head_ops: tuple | None = None,
     core_ops: tuple | None = None,
+    engram_ops: tuple | None = None,
 ) -> None:
     """Run one FFN launch of ``plan`` on this rank.
 
@@ -454,7 +532,15 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         core_ops: ``core.CoreOps``'s fields in order (the last three, its
             constants, become compile-time), for a plan that starts from the
             rotated query (``core_widths``); None for another plan.
+        engram_ops: ``engram.EngramOps``'s fields in order (the last, its
+            epsilon, becomes compile-time), for a plan with the next layer's
+            Engram write (``engram_tail``); None for another plan.
     """
+    engram_eps = 0.0
+    if engram_ops is None:
+        engram_ops = (scratch,)
+    else:
+        engram_ops, engram_eps = engram_ops[:-1], engram_ops[-1]
     if tail_ops is None:
         tail_ops = unread_tail_ops(seam_ops, norm_ops)
     if head_ops is None:
@@ -478,12 +564,14 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
         tail_ops,
         head_ops,
         core_ops,
+        engram_ops,
         trace_buf,
         plan.key,
         rank,
         RMS_EPS,
         HC_EPS,
         core_dims,
+        engram_eps,
         num_warps=NUM_WARPS,
         **extern_compile_options(),
     )
@@ -517,6 +605,9 @@ FRONT_ORDER = (
 FRONT_BASES = {"qkv": 0, "qn": 144, "kv": 196, "wqb": 0}
 INDEX_BASES = {"iqb": 128, "iqw": 64}
 COMPRESS_BASES = {"cpj": 96, "cwr": 232, "ctl": 200}
+# A front from the residual streams (``entry.py``) runs its entry first: the
+# collapse on CTAs 0..159, the input on 160..199, the mixes past them.
+ENTRY_BASES = {"ent": 0, "exa": 160, "emx": 200}
 SELECT_BASES = {"isc": 0, "isl": 0, "imr": 224}
 PRODUCE_BASES = {**SELECT_BASES, "ibm": 128, "ibs": 192}
 # The selections an index source's front runs: a Full source scores its
@@ -527,12 +618,18 @@ SELECTS = (None, "full", "produce", "reindex")
 
 @functools.cache
 def front_plan(
-    dims: Dims, rows: int, chain: int, select: str | None, compress_ratio: int
+    dims: Dims,
+    rows: int,
+    chain: int,
+    select: str | None,
+    compress_ratio: int,
+    entered: bool,
 ) -> Plan:
     """The attention front's plan for ``rows`` token rows of requests of
     ``chain`` tokens; for an index source (``select`` one of ``SELECTS``)
     with the indexer's query and the top-k selection, for a KV source
-    (``compress_ratio`` 1 or 2, else 0) with its compressor first. It
+    (``compress_ratio`` 1 or 2, else 0) with its compressor first; with
+    ``entered``, from the residual streams (the attention entry first). It
     exchanges nothing with other ranks."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
@@ -542,13 +639,17 @@ def front_plan(
         raise ValueError(f"select must be one of {SELECTS}, got {select}")
     if compress_ratio and select not in ("full", "produce"):
         raise ValueError("a KV source's front runs its index source's selection")
-    stages = front.stages(FRONT_BASES, rows, dims.world)
+    stages = ()
     regions = front.regions()
+    if entered:
+        stages += entry.stages(ENTRY_BASES, rows, dims.hidden, ())
+        regions += entry.regions(dims.hidden)
+    stages += front.stages(FRONT_BASES, rows, dims.world, entered)
     if select is not None:
         produce = select == "produce"
-        stages += front.index_stages(INDEX_BASES)
+        stages += front.index_stages(INDEX_BASES, entered)
         if compress_ratio:
-            stages += compress.stages(COMPRESS_BASES, rows, compress_ratio)
+            stages += compress.stages(COMPRESS_BASES, rows, compress_ratio, entered)
             regions += compress.regions()
         stages += index.stages(
             PRODUCE_BASES if produce else SELECT_BASES,
@@ -578,6 +679,7 @@ def gluon_deepseek_v41_front_gfx950(
     index_ops,
     select_ops,
     compress_ops,
+    entry_ops,
     swa_page_stride,
     swa_pages,
     trace_buf,
@@ -593,10 +695,27 @@ def gluon_deepseek_v41_front_gfx950(
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, table)
     ops = front.FrontOps(*front_ops)
+    ENTRY: gl.constexpr = schedule.has_stage(PLAN, "ent")
+    if ENTRY:
+        eops = entry.EntryOps(*entry_ops)
+        task, active = schedule.stage_task(PLAN, "ent")
+        if active:
+            entry.ent_stage(mb, task, eops, H, False, "ent")
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "exa")
+        if active:
+            moe_input.xa_stage(
+                mb, task, eops, H, _RMS_EPS, "exa", "eyw", "eyf", "esp", "exf"
+            )
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "emx")
+        if active:
+            seam.mix_stage(mb.row(task), task, eops, H, _RMS_EPS, _HC_EPS, "emx", "esp")
+        gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "qkv"):
         task, rounds = schedule.stage_rounds(PLAN, "qkv")
         for i in range(rounds):
-            front.qkv_stage(mb, task + i * G, ops, H, "qkv")
+            front.qkv_stage(mb, task + i * G, ops, H, ENTRY, "qkv")
     gl.amd.hint.sched_barrier()
     # The wqb weights of the CTA's first wqb task load past its qkv task
     # (from the start on a CTA without one), under its q / kv norms and the
@@ -618,7 +737,7 @@ def gluon_deepseek_v41_front_gfx950(
         iops = front.IndexOps(*index_ops, IQ_SCALE)
         task, active = schedule.stage_task(PLAN, "iqw")
         if active:
-            front.iqw_stage(mb, task, iops, H, "iqw")
+            front.iqw_stage(mb, task, iops, H, ENTRY, "iqw")
         gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "cpj"):
         cmp_ops = compress.CompressOps(
@@ -626,7 +745,7 @@ def gluon_deepseek_v41_front_gfx950(
         )
         task, active = schedule.stage_task(PLAN, "cpj")
         if active:
-            compress.cpj_stage(mb, task, cmp_ops, H, "cpj")
+            compress.cpj_stage(mb, task, cmp_ops, H, ENTRY, "cpj")
         gl.amd.hint.sched_barrier()
     if wqb_rounds > 0:
         front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb")
@@ -685,6 +804,7 @@ def launch_gluon_deepseek_v41_front_gfx950(
     index_ops: tuple | None,
     select_ops: tuple | None,
     compress_ops: tuple | None,
+    entry_ops: tuple | None,
     swa_page_stride: int,
     swa_pages: int,
     q_eps: float,
@@ -709,6 +829,9 @@ def launch_gluon_deepseek_v41_front_gfx950(
             order, for a plan with the selection, else None.
         compress_ops: ``compress.CompressOps``'s fields but the last three,
             in order, for a plan with the compressor, else None.
+        entry_ops: ``entry.EntryOps``'s fields in order for a plan from the
+            residual streams (``front_ops``'s input codes are its outputs),
+            else None.
         swa_page_stride: Bytes between pages of the SWA cache (``front_ops``'s
             ``swa``).
         swa_pages: Pages of the SWA cache.
@@ -727,6 +850,7 @@ def launch_gluon_deepseek_v41_front_gfx950(
         index_ops if index_ops is not None else (scratch,),
         select_ops if select_ops is not None else (scratch,),
         compress_ops if compress_ops is not None else (scratch,),
+        entry_ops if entry_ops is not None else (scratch,),
         swa_page_stride,
         swa_pages,
         trace_buf,
