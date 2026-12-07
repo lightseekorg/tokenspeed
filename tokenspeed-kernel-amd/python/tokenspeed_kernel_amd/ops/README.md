@@ -1582,7 +1582,7 @@ row), and walks the union of their selections in 128-key tiles:
 At GLM-5.3's prefill shape (8192 rows, top-2048, union of two rows 1.09
 times one row) the core with its build is faster than the one-row core at 16
 and at 8 heads over every prefix length measured. Rows that share almost no
-keys (the kernel benchmark's extend selections over a 131K-token prefix,
+keys (the kernel benchmark's strided extends over a 131K-token prefix,
 whose adjacent rows share 1-2% of their slots by chance) gain nothing from
 the union: there the build keeps the rows' entries (about 24 us at 16 heads,
 39 at 8, for 8192 rows) and the pair runs 2.4% and 4.0% slower than the

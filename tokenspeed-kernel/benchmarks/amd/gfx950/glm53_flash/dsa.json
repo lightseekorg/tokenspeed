@@ -165,7 +165,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": 1,
           "prefix_tokens": [0, 57344, 122880],
-          "query_tokens_per_sequence": 8192
+          "query_tokens_per_sequence": 8192,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2301
@@ -186,7 +187,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [1, 2],
           "prefix_tokens": [7936, 130816],
-          "query_tokens_per_sequence": 256
+          "query_tokens_per_sequence": 256,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2302
@@ -207,7 +209,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [4, 8, 16],
           "prefix_tokens": [7936, 130816],
-          "query_tokens_per_sequence": 256
+          "query_tokens_per_sequence": 256,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2303
@@ -228,7 +231,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [1, 2],
           "prefix_tokens": [8128, 131008],
-          "query_tokens_per_sequence": 64
+          "query_tokens_per_sequence": 64,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2304
@@ -249,7 +253,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [4, 8, 16],
           "prefix_tokens": [8128, 131008],
-          "query_tokens_per_sequence": 64
+          "query_tokens_per_sequence": 64,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2305
