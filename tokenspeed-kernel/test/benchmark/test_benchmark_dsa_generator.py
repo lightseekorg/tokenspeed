@@ -111,7 +111,10 @@ def test_dsa_generator_supports_fp8_kv_cache_configuration() -> None:
 
 
 def test_dsa_generator_resolves_kimi_k3_tp8_geometry() -> None:
-    config = dsa_generator._resolve_config(_request(parameters=_KIMI_K3_CONFIG))
+    config = dsa_generator._resolve_config(
+        _request(parameters=_KIMI_K3_CONFIG),
+        dsa_generator._SPARSE_ATTENTION_MODEL_PROFILES,
+    )
 
     assert config.kv_cache_dtype is torch.float8_e4m3fn
     assert config.local_attention_heads == 12
