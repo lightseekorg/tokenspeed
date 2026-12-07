@@ -93,7 +93,6 @@ def weights_region(
     memory_saver_adapter: TorchMemorySaverAdapter,
     server_args: ServerArgs,
     *,
-    device: str,
     is_draft_worker: bool,
 ):
     """The memory-saver region a model's weights are allocated in.
@@ -105,23 +104,17 @@ def weights_region(
     Args:
         memory_saver_adapter: The model runner's memory saver adapter.
         server_args: Server arguments.
-        device: Device type ("cuda", "npu", "cpu").
         is_draft_worker: Whether these are draft allocations; frozen drafts
             keep CPU backup even when target weights use discard.
     """
     # Shared target/draft tensors keep their original allocation policy.
     # Frozen draft allocations are backed up even when the target is discarded.
-    draft_policy = server_args.model_update_draft_weights
-    if device == "npu" and not is_draft_worker and draft_policy is None:
-        # An Ascend disk update can replace the target without an SDK.
-        # A real draft worker still needs an explicit backup policy.
-        draft_policy = "retain"
     return memory_saver_adapter.region(
         tag="weights",
         enable_cpu_backup=backup_weights(
             policy=server_args.weight_memory_policy,
             is_draft=is_draft_worker,
-            draft_policy=draft_policy,
+            draft_policy=server_args.model_update_draft_weights,
         ),
     )
 
@@ -242,7 +235,6 @@ class WeightLoader:
         with weights_region(
             memory_saver_adapter,
             server_args,
-            device=device,
             is_draft_worker=is_draft_worker,
         ):
             loader = get_model_loader(load_config)
@@ -281,8 +273,7 @@ class WeightLoader:
             shapes = {}
         peer_checkpoint_id = None
         if (
-            device == "npu"
-            and server_args.enable_memory_saver
+            server_args.enable_memory_saver
             and server_args.peer_prefix_port is not None
             and not is_draft_worker
         ):

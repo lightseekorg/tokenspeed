@@ -2127,9 +2127,12 @@ def prepare_bootstrap(
     requires_v3 = (
         server_args.enable_memory_saver
         and server_args.disaggregation_mode != "encode"
-        and TorchMemorySaverAdapter.adapter_class(
-            enable=True, device=server_args.device
-        ).supports_replica_memory_transitions
+        and (
+            server_args.peer_prefix_port is not None
+            or TorchMemorySaverAdapter.adapter_class(
+                enable=True, device=server_args.device
+            ).requires_replica_memory_transitions
+        )
     )
     minimum_protocol = (
         memory_protocol.WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
@@ -2163,12 +2166,6 @@ def _build_rank(
             "--peer-prefix-port requires a ts-host binary with peer prefix "
             "sharing; rebuild tokenspeed-engine together with this runtime"
         )
-    if (
-        server_args.peer_prefix_port is not None
-        and server_args.enable_memory_saver
-        and not replica_memory_transitions
-    ):
-        raise RuntimeError("Peer memory saver requires coordinated memory transitions")
     if server_args.shared_l2_config is not None and shared_l2_handle is None:
         raise RuntimeError(
             "--shared-l2-config requires a ts-host binary with the shared L2 "

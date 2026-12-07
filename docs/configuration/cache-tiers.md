@@ -625,12 +625,12 @@ or draft revision is unpinned. Live peers trust the configured versions.
 A flushed weight update must name its `weight_version`,
 which moves the namespace, as it does for L3.
 
-With `--enable-memory-saver`, single-member Ascend unified, Prefill and Decode
+With `--enable-memory-saver`, single-member unified, Prefill and Decode
 replicas (attention TP1/KVP1) can share KV using local cache tiers and an
 explicit weight version. Readers land in Host memory. Ordinary target-only KV
 requires identical layouts. A custom state recipe supplies its ABI and, when
 present, the retained DFlash draft's weight identity and layout.
-CPU-backed target weights preserve reusable KV across a same-checkpoint sleep.
+On Ascend, CPU-backed target weights preserve reusable Device KV across a same-checkpoint sleep.
 Disk reloads require released KV, a complete flushed load and an agreed version.
 The worker retains the identity of its loaded checkpoint across remaps, including
 when a WeightStore updater is configured. A dummy bootstrap uses a private

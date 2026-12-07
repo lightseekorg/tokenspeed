@@ -486,7 +486,6 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         ({"kvstore_storage_backend": "mooncake"}, "--kvstore-storage-backend"),
         ({"pipeline_parallel_size": 2}, "--pipeline-parallel-size"),
         ({"query_context_parallel_size": 2}, "--query-context-parallel-size"),
-        ({"enable_memory_saver": True}, "Peer memory saver requires Ascend"),
     ],
 )
 def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
@@ -546,7 +545,7 @@ def test_target_only_peer_updater_requires_only_target_options():
         args.validate_model_update_options()
 
 
-def test_gpu_peer_keeps_its_original_saver_and_sdk_options():
+def test_gpu_peer_saver_accepts_a_target_only_updater():
     # Both CUDA and ROCm use ServerArgs.device == "cuda".
     args = _memory_peer_args(
         device="cuda",
@@ -555,12 +554,13 @@ def test_gpu_peer_keeps_its_original_saver_and_sdk_options():
         model_update_sdk_module="adapter",
         model_update_engine_type="target",
     )
-    with pytest.raises(ValueError, match="requires Ascend"):
-        args.validate_peer_prefix_options()
-    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
-        args.validate_model_update_options()
+    args.validate_weight_memory_policy()
+    args.validate_peer_prefix_options()
+    args.validate_model_update_options()
     args.enable_memory_saver = False
     args.validate_peer_prefix_options()
+    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
+        args.validate_model_update_options()
 
 
 def test_remappable_recipe_identifies_only_the_loaded_models():

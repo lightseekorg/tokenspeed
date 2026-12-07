@@ -426,10 +426,10 @@ transfer engine per rank with the Device arena and any Host L2 pool registered,
 and the replica's members exchange their geometries over the rank mesh before
 serving.
 
-### Peer KV maintenance on Ascend
+### Peer KV maintenance across memory remaps
 
-Single-member Ascend replicas can remap Peer KV in unified and P/D
-serving. A CPU-backed target can restore its existing KV at the same version.
+Single-member replicas can remap Peer KV in unified and P/D
+serving. On Ascend, a CPU-backed target can restore its existing KV at the same version.
 A discarded target needs its full weight reload before KV admission resumes.
 Ordinary target-only KV is scoped to identical layouts. A custom state recipe
 must supply a transferable ABI and identify any retained draft. Disk-backed

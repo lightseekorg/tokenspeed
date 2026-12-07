@@ -197,6 +197,7 @@ def _device_handle(runner, drafter=None) -> DeviceHandle:
     handle._l2 = None
     # No memory saver: weight loads skip the validity state.
     handle._weight_memory = None
+    handle._rebuild_peer_geometry = None
     return handle
 
 
@@ -219,6 +220,7 @@ def _saver_handle(model, startup, policy, monkeypatch, *, device):
     monkeypatch.setattr(
         torch, "npu", SimpleNamespace(synchronize=lambda _: None), raising=False
     )
+    monkeypatch.setattr(torch, "get_device_module", lambda name: getattr(torch, name))
     # Only device capability and synchronization need an accelerator here.
     with mock.patch.object(type(model), "supports_weight_discard", True):
         state = WeightMemoryState(policy=policy, models=[model])
@@ -277,12 +279,15 @@ def test_backup_partial_disk_update_preserves_omitted_parameters(
 
 
 @pytest.mark.parametrize("complete", [False, True])
-def test_peer_disk_load_uses_one_resolved_checkpoint(tmp_path, monkeypatch, complete):
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+def test_peer_disk_load_uses_one_resolved_checkpoint(
+    tmp_path, monkeypatch, complete, device
+):
     model = make_qwen3_model(tied=True)
     source = qwen3_checkpoint()
     model.load_weights(source.items())
     handle, runner, state = _saver_handle(
-        model, tmp_path, "cpu_backup", monkeypatch, device="npu"
+        model, tmp_path, "cpu_backup", monkeypatch, device=device
     )
     runner.server_args.peer_prefix_port = 7100
     handle._rebuild_peer_geometry = lambda version: None

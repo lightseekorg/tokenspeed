@@ -1417,6 +1417,15 @@ class DeviceHandle:
         if state is None:
             return True, "ready for weight update"
         if (
+            type(req) is UpdateWeightFromDiskReqInput
+            and self._rebuild_peer_geometry is not None
+            and self._executor.model_runner.server_args.model_update_config is not None
+        ):
+            return (
+                False,
+                "Remappable peers configured with Model Updater require a WeightStore load",
+            )
+        if (
             state.policy == "discard"
             and type(req) is not UpdateWeightsFromMooncakeReqInput
             and type(req) not in self._additional_discard_reload_types
@@ -1542,6 +1551,10 @@ class DeviceHandle:
         """Apply the replica-wide result before KV wake or another forward."""
         if self._weight_memory is not None:
             self._weight_memory.commit_update(success)
+        if success and self._rebuild_peer_geometry is not None:
+            runner = self._executor.model_runner
+            if runner.server_args.model_update_config is not None:
+                runner.peer_checkpoint_id = None
 
     def _mooncake_update_models(self) -> list:
         """The modules a Mooncake update streams into, target first.

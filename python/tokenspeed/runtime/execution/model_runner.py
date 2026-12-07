@@ -560,7 +560,11 @@ class ModelRunner:
             )
         device_module = torch.get_device_module(self.device)
         managed_npu = self.device == "npu" and self.server_args.enable_memory_saver
-        if managed_npu and self.server_args.peer_prefix_port is not None:
+        remappable_peer = (
+            self.server_args.enable_memory_saver
+            and self.server_args.peer_prefix_port is not None
+        )
+        if remappable_peer:
             require_complete = True
         preserve_update_error = False
         try:
@@ -572,13 +576,13 @@ class ModelRunner:
                 ),
             ):
                 result = self.model_update.update(models, version, snapshot=snapshot)
-                if managed_npu:
+                if managed_npu or remappable_peer:
                     # Agree queued copy errors before deriving state on any rank.
                     device_module.synchronize(self.gpu_id)
             device_module.synchronize(self.gpu_id)
             return True, f"applied model version {version}: {result}"
         except Exception as e:  # noqa: BLE001 - surface to the control plane
-            preserve_update_error = managed_npu
+            preserve_update_error = managed_npu or remappable_peer
             logger.exception("update_weights_from_mooncake failed")
             return False, str(e)
         finally:
@@ -587,13 +591,15 @@ class ModelRunner:
                 try:
                     device_module.synchronize(self.gpu_id)
                 except Exception:
-                    logger.exception("NPU synchronization after a failed weight update")
+                    logger.exception(
+                        "Device synchronization after a failed weight update"
+                    )
             try:
                 device_module.empty_cache()
             except Exception:
                 if not preserve_update_error:
                     raise
-                logger.exception("NPU cache cleanup after a failed weight update")
+                logger.exception("Device cache cleanup after a failed weight update")
 
     def update_weights_from_disk(self, obj) -> tuple[bool, str]:
         """Reload this worker's parameters in place from a checkpoint directory.
@@ -626,10 +632,11 @@ class ModelRunner:
         try:
             ascend_saver = self.device == "npu" and self.server_args.enable_memory_saver
             remappable_peer = (
-                ascend_saver and self.server_args.peer_prefix_port is not None
+                self.server_args.enable_memory_saver
+                and self.server_args.peer_prefix_port is not None
             )
-            require_complete = ascend_saver and (
-                self.server_args.weight_memory_policy == "discard" or remappable_peer
+            require_complete = remappable_peer or (
+                ascend_saver and self.server_args.weight_memory_policy == "discard"
             )
             has_peer_weights = self.mapping.moe_weight_sharing_size is not None
             coordinated_restore = require_complete or has_peer_weights
@@ -755,10 +762,10 @@ class ModelRunner:
                         )
                     )
                 finally:
-                    if self.device == "npu":
-                        # Report NPU copy failures in the complete session before
+                    if self.device == "npu" or remappable_peer:
+                        # Report device copy failures in the complete session before
                         # any rank enters post-load hooks.
-                        torch.npu.synchronize(self.gpu_id)
+                        torch.get_device_module(self.device).synchronize(self.gpu_id)
                 if remappable_peer:
                     peer_checkpoint_id = loaded_peer_checkpoint_id(
                         loader.checkpoint_sources, self.server_args, load_format

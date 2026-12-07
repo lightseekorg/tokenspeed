@@ -3163,7 +3163,6 @@ class ServerArgs:
             missing = [
                 requirement
                 for supported, requirement in (
-                    (self.device == "npu", "Ascend"),
                     (
                         self.disaggregation_mode in ("null", "prefill", "decode"),
                         "a unified, Prefill or Decode worker",
@@ -3481,7 +3480,10 @@ class ServerArgs:
                     raise ValueError(
                         "Weight discard requires memory saver and Model Updater configuration"
                     )
-                if self.model_update_draft_weights not in ("retain", "refresh"):
+                if (
+                    self.peer_prefix_port is None
+                    or self.speculative_algorithm is not None
+                ) and self.model_update_draft_weights not in ("retain", "refresh"):
                     raise ValueError(
                         "Weight discard requires an explicit draft update policy"
                     )
@@ -3519,11 +3521,11 @@ class ServerArgs:
         """Require the Model Updater SDK flags together, or none of them.
 
         The config alone cannot select the SDK module, the engine type, or
-        the policy for an installed draft. Target-only Ascend peers do
+        the policy for an installed draft. Target-only peers do
         not load or restore a draft.
         """
         ascend_saver = self.device == "npu" and self.enable_memory_saver
-        peer_saver = ascend_saver and self.peer_prefix_port is not None
+        peer_saver = self.enable_memory_saver and self.peer_prefix_port is not None
         companions = {
             "--model-update-sdk-module": self.model_update_sdk_module,
             "--model-update-engine-type": self.model_update_engine_type,
@@ -3531,10 +3533,8 @@ class ServerArgs:
         }
         if self.model_update_config is None:
             if (
-                ascend_saver
-                and (self.weight_memory_policy == "discard" or peer_saver)
-                and self.model_update_draft_weights == "retain"
-            ):
+                peer_saver or (ascend_saver and self.weight_memory_policy == "discard")
+            ) and self.model_update_draft_weights == "retain":
                 companions.pop("--model-update-draft-weights")
             given = [flag for flag, value in companions.items() if value is not None]
             if given:

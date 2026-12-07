@@ -847,8 +847,9 @@ def test_ascend_mooncake_stream_reaches_npu_with_shared_draft(
     "partial,global_commit", [(True, False), (False, False), (False, True)]
 )
 @pytest.mark.parametrize("startup_format", ["dummy", "safetensors"])
+@pytest.mark.parametrize("device", ["cuda", "npu"])
 def test_peer_weightstore_load_requires_complete_replica_commit(
-    sdk, monkeypatch, startup_format, partial, global_commit
+    sdk, monkeypatch, startup_format, partial, global_commit, device
 ):
     monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock())
     monkeypatch.setattr(torch.cuda, "synchronize", mock.Mock())
@@ -860,12 +861,13 @@ def test_peer_weightstore_load_requires_complete_replica_commit(
     runner = _runner(args)
     runner.peer_checkpoint_id = "bootstrap-id"
     runner.model = _TinyDiscardModel()
-    runner.device = "npu"
+    runner.device = device
     state = WeightMemoryState(policy="cpu_backup", models=[runner.model])
     state.mark_kv_released()
     executor = _executor(draft_policy="retain", with_draft=False)
     executor.model_runner = runner
-    handle = AscendMemorySaverDeviceHandle(
+    handle_type = AscendMemorySaverDeviceHandle if device == "npu" else DeviceHandle
+    handle = handle_type(
         executor,
         weight_memory=state,
         rebuild_peer_geometry=lambda _: None,
@@ -991,7 +993,7 @@ def test_host_protocol_and_capability_agree_before_device_build(
         module = ModuleType("tokenspeed.runtime.utils.ascend_memory_saver_adapter")
 
         class NpuSaver:
-            supports_replica_memory_transitions = True
+            requires_replica_memory_transitions = True
 
         module.AscendMemorySaverAdapter = NpuSaver
         monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -999,7 +1001,7 @@ def test_host_protocol_and_capability_agree_before_device_build(
     expected = memory_saver and device == "npu" and role != "encode"
     assert TorchMemorySaverAdapter.adapter_class(
         memory_saver, device=device
-    ).supports_replica_memory_transitions is (device == "npu" and memory_saver)
+    ).requires_replica_memory_transitions is (device == "npu" and memory_saver)
     built = object()
     build = mock.Mock(return_value=built)
     monkeypatch.setattr(
@@ -1034,9 +1036,10 @@ def test_host_protocol_and_capability_agree_before_device_build(
                 assert build.call_args.kwargs["replica_memory_transitions"] is expected
 
 
+@pytest.mark.parametrize("memory_saver", [False, True])
 @pytest.mark.parametrize("has_peer_outbox", [False, True])
 def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
-    monkeypatch, has_peer_outbox
+    monkeypatch, has_peer_outbox, memory_saver
 ):
     from tokenspeed.runtime.engine import rust_host
 
@@ -1048,6 +1051,9 @@ def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
         device="cuda",
         peer_prefix_port=7100,
         peer_prefix_landing_tier="host",
+        enable_memory_saver=memory_saver,
+        weight_memory_policy="cpu_backup" if memory_saver else None,
+        weight_version="v1",
     )
     peer_outbox = object() if has_peer_outbox else None
     shared_l2_handle = object()
@@ -1056,11 +1062,13 @@ def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
         sender.send((args, None, None))
         fd = os.dup(receiver.fileno())
         capability, start = rust_host.prepare_bootstrap(fd)
-        assert not capability
+        assert capability is memory_saver
         build.assert_not_called()
 
         def invoke():
-            return start(None, 2, None, peer_outbox, shared_l2_handle)
+            return start(
+                None, 3 if memory_saver else 2, None, peer_outbox, shared_l2_handle
+            )
 
         if has_peer_outbox:
             assert invoke() is built

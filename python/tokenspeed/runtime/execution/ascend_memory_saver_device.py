@@ -40,10 +40,6 @@ class AscendMemorySaverDeviceHandle(DeviceHandle):
 
     def commit_weight_update(self, success: bool) -> None:
         super().commit_weight_update(success)
-        if success and self._rebuild_peer_geometry is not None:
-            runner = self._executor.model_runner
-            if runner.server_args.model_update_config is not None:
-                runner.peer_checkpoint_id = None
         # A partial load or a repeated version string can change the target too.
         # The host flushed its prefix index before loading. Never expose these
         # backed-up bytes through a new transfer registration.
@@ -105,15 +101,6 @@ class AscendMemorySaverDeviceHandle(DeviceHandle):
 
         if type(req) is UpdateWeightsFromDistributedReqInput:
             return False, self._TRAINER_WEIGHT_UPDATE_UNSUPPORTED
-        if (
-            type(req) is UpdateWeightFromDiskReqInput
-            and self._rebuild_peer_geometry is not None
-            and self._executor.model_runner.server_args.model_update_config is not None
-        ):
-            return (
-                False,
-                "Remappable peers configured with Model Updater require a WeightStore load",
-            )
         ready, message = super().check_weight_update(req)
         if not ready:
             return ready, message
