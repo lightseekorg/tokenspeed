@@ -645,7 +645,10 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
-            enable_speculative_sampling=server_args.enable_speculative_sampling,
+            enable_speculative_sampling=(
+                server_args.enable_speculative_sampling
+                and server_args.disaggregation_mode != "prefill"
+            ),
             spec_reject_draft_prob_threshold=server_args.spec_reject_draft_prob_threshold,
             spec_topk=(
                 server_args.speculative_eagle_topk
