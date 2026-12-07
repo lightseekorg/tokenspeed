@@ -368,19 +368,40 @@ It verifies ownership before selecting the bank rows to write back or
 invalidating replay for a discarded request. The replay kernels use the
 selected row counts on device, so an empty selection does no State I/O.
 
-The banked WY kernel uses V32 tiles and two state stages. It splits the
-value tiles across CTAs for small batches and streams the tiles within
-a CTA for larger batches. Both variants warm at startup. Batch sizes,
-page strides, accepted lengths and bank indices are runtime values. State
-rows are dense K-last and 16-byte aligned, with room for padding between rows.
+The banked WY kernel uses V32 tiles. It splits the tiles across CTAs for
+small batches and streams them through three shared-memory stages per CTA
+for larger batches. It waits for a TMA writeback to read its shared source
+before reusing that stage. The terminal writebacks can overlap and complete
+before the CTA exits. The rolling path can fetch adjacent Q and K views
+from the same allocation with one TMA copy. For aligned checkpoint pages
+whose pitch fits a signed TMA tile coordinate, one two-dimensional map
+serves all pages and value heads. The ordinary tensor map handles other
+page pitches. With a prepared prefix and one resident wave, each replay
+warp keeps its four packed key fragments in registers across the value tiles.
+
+The banked chain convolution waits for the previous payload and state
+snapshot before releasing its successor. The replay descriptor carries
+that ordering to a captured WY kernel, which can read the previous inputs
+early while still waiting before accessing the current convolution output.
+A single resident wave uses a completion dependency on convolution.
+Startup warms the packed and unpacked layouts and the small-batch path.
+Batch sizes, page strides, accepted lengths and bank indices are runtime
+values. State rows are dense K-last and 16-byte aligned, with room for
+padding between rows.
 The launcher also accepts strided Q/K/V inputs through a variant with
 scalar input loads and the same replay-before-verify contract.
 
-The WY warp loads each K16 coefficient fragment once for both V16 subtiles.
-Query and retained key coefficients start in different shared-memory bank
-groups so they can be loaded together. Each replay warp packs its high and
-residual deltas into its own V16 rows and synchronizes within that warp.
-The TMA producer waits for all consumer warps before writing the state tile.
+The verify warp projects each checkpoint tile against the accepted keys,
+current keys and current queries. Power-of-two scaling keeps the packed
+operands in BF16. The gate warp supplies the decay factors while the verify
+warp projects the checkpoint. The producer uses those factors and the packed
+keys to form the forward Gram. Warp shuffles arrange the projected columns
+in registers for the FP32 causal solve. The verify warp reads the current V
+operands into registers before handing the tile to replay. The replay warps
+can then update the checkpoint during the current-token solve. They weight
+each accepted correction by the corresponding key gain and suffix decay,
+then split it into BF16 high and residual terms. A K8 MMA accumulates both
+terms in FP32 against the same packed keys used for verification.
 
 `benchmarks/nvidia/bench_gdn_deferred.py` measures a continuous sequence
 at the layer count and dimensions read from a checkpoint config. It
@@ -392,3 +413,64 @@ KV pages from warmup drain. Pass the engine's metrics endpoint through
 
 See the [runtime contract](../../../../../../docs/design/unified_path.md#deferred-gdn-accepted-state)
 for state ownership and the boundaries that require materialization.
+
+### History across verify rounds
+
+`GdnRetainedReplay` gives the chain verify a layer's FP32 record arena.
+Each record stores a normalized key per key head and a correction and log
+decay per value head. Replay scales the base by all accepted decays and
+adds each saved outer product weighted by the decays after it. Verify
+applies these updates to the current query and key products, then the WY
+solve writes the next candidates into the same arena. The caller reserves
+a full window and publishes the accepted count after every layer completes.
+
+On the Blackwell chain kernel, the first 16 history records share the
+normalized Q/K blocks read for the checkpoint products. Subsequent tiles
+continue in order from those corrected products. The compiler omits the
+remaining-tile loop for arenas of at most 16 records. The live record count
+is a device input, so batches with different history lengths within an arena
+use the same compiled kernel and CUDA graph.
+
+For aligned BF16 checkpoints with one history tile and a four-row verify
+bucket, the Blackwell kernel reads the checkpoint through a TMA descriptor.
+The descriptor carries the runtime page count and stride. For normalized
+Q/K with head dimensions from 64 to 256, the Gluon kernel issues the
+first checkpoint transfer before computing the Gram matrix, history and gates.
+For K128 and value dimensions divisible by 64, the wide launch tier uses one
+warp per value tile and keeps Q/K in registers. Full V128 tiles share Q/K
+preparation and Gram across both value halves. On SM103, for a resident
+wave of full V128 tiles, two K32 transfers overlap current Q/K loads and
+a K64 transfer overlaps the retained Gram. The higher-capacity V64 tier
+reuses a single shared checkpoint buffer for both value panels, refilling
+it after the first panel's checkpoint products. The first four retained
+deltas and decays load while the kernel forms Gram. A 16-byte-aligned
+arena with aligned record rows uses vector key loads and vector async
+delta loads. Unaligned record views use scalar loads.
+
+On SM103, the K128 full-V128 launch reuses V64 checkpoint and retained-delta
+buffers when the head grid exceeds one full-panel wave and fits in one wave
+of the rolling tile. It starts the second transfers during the first half's
+replay and output. For 16-byte-aligned BF16 value rows, the rolling kernel
+prefetches the first V64 values before reading the retained metadata. The
+copy shares the first retained-delta wait. Startup warmup covers both layouts.
+For the rolling tile, a BF16 pair multiply applies exactly representable
+power-of-two scales to the raw Q/K pairs before the MMA. The normalization
+and the remaining gain stay in FP32.
+
+Power-of-two scales combine the query and key projections into a packed BF16
+product. The remaining gains and the direct causal solve use FP32. The wide
+T4 launch tier packs the first four retained keys with the current Gram
+projection and accumulates later records in groups of four. Each group adds
+its weighted corrections to the checkpoint projection with compensated BF16
+contractions and FP32 accumulation. With up to four live records, smaller
+launch tiers apply the weighted corrections directly in FP32. Multi-tile
+histories use the general causal solve.
+
+`gdn_retained_commit` uses the same replay arithmetic when the runtime
+folds a prefix. It compacts the selected requests and writes the final
+state directly to their destination pages, rounding to the pool dtype.
+Each CTA works on one layer and reuses its state address and stride. When
+the history capacity fits in one tile, each CTA prepares the rank-one
+updates before loading the dense checkpoint and folds them without a
+history loop.
+The NVIDIA BF16 dot path uses a wider value tile in this case.

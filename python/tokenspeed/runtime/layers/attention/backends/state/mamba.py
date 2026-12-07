@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnPrefillStatePages,
+    GdnRetainedReplay,
     GdnStateCheckpoints,
     gdn_chunk_prefill,
     gdn_decode_mtp,
@@ -704,24 +706,31 @@ class MambaAttnBackend(AttentionBackend):
         def _i64(values: list[int]) -> torch.Tensor:
             return torch.tensor(values, dtype=torch.int64, device=self.device)
 
-        tables = {
-            "conv_comp": _u64(conv_src),
-            "conv_scratch": _u64(conv_dst),
-            "conv_comp_stride": _i64(conv_src_st),
-            "conv_scratch_stride": _i64(conv_dst_st),
-            "conv_bytes": conv_bytes,
-            "ssm_comp": _u64(ssm_src),
-            "ssm_scratch": None if self.replay_ssm else _u64(ssm_dst),
-            "ssm_comp_stride": _i64(ssm_src_st),
-            "ssm_element_stride": _i64(ssm_element_st),
-            "ssm_scratch_stride": None if self.replay_ssm else _i64(ssm_dst_st),
-            "ssm_bytes": ssm_bytes,
-            "ssm_rows_aligned": ssm_rows_aligned,
-            "group_sel": _i64(group_sel),
-            "num_layers": len(layer_ids),
-        }
+        with self._verify_workspace_region():
+            tables = {
+                "conv_comp": _u64(conv_src),
+                "conv_scratch": _u64(conv_dst),
+                "conv_comp_stride": _i64(conv_src_st),
+                "conv_scratch_stride": _i64(conv_dst_st),
+                "conv_bytes": conv_bytes,
+                "ssm_comp": _u64(ssm_src),
+                "ssm_scratch": None if self.replay_ssm else _u64(ssm_dst),
+                "ssm_comp_stride": _i64(ssm_src_st),
+                "ssm_element_stride": _i64(ssm_element_st),
+                "ssm_scratch_stride": None if self.replay_ssm else _i64(ssm_dst_st),
+                "ssm_bytes": ssm_bytes,
+                "ssm_rows_aligned": ssm_rows_aligned,
+                "group_sel": _i64(group_sel),
+                "num_layers": len(layer_ids),
+            }
         self._verify_copy_tables = tables
         return tables
+
+    def _verify_workspace_region(self):
+        pool = self.cache_pool
+        if pool is None:
+            return nullcontext()
+        return pool.arena.memory_saver_adapter.named_region("attention_state")
 
     def _verify_seed_dst_rows(self, bs: int, draft_token_num: int) -> torch.Tensor:
         """Memoized layer-major ``[L*bs]`` scratch init-row ids (row
@@ -732,10 +741,11 @@ class MambaAttnBackend(AttentionBackend):
         key = (bs, draft_token_num, tables["num_layers"])
         rows = cache.get(key)
         if rows is None:
-            init = torch.arange(bs, dtype=torch.int64, device=self.device) * (
-                draft_token_num + 1
-            )
-            rows = init.repeat(tables["num_layers"])
+            with self._verify_workspace_region():
+                init = torch.arange(bs, dtype=torch.int64, device=self.device) * (
+                    draft_token_num + 1
+                )
+                rows = init.repeat(tables["num_layers"])
             cache[key] = rows
         return rows
 
@@ -805,11 +815,12 @@ class MambaAttnBackend(AttentionBackend):
         grid = cache.get((bs, draft_token_num))
         if grid is not None:
             return grid
-        base = self._verify_scratch_base_rows(bs, draft_token_num).unsqueeze(1)
-        steps = torch.arange(
-            1, draft_token_num + 1, dtype=torch.int32, device=self.device
-        ).unsqueeze(0)
-        grid = base + steps
+        with self._verify_workspace_region():
+            base = self._verify_scratch_base_rows(bs, draft_token_num).unsqueeze(1)
+            steps = torch.arange(
+                1, draft_token_num + 1, dtype=torch.int32, device=self.device
+            ).unsqueeze(0)
+            grid = base + steps
         cache[(bs, draft_token_num)] = grid
         return grid
 
@@ -819,9 +830,10 @@ class MambaAttnBackend(AttentionBackend):
         key = (bs, draft_token_num)
         rows = cache.get(key)
         if rows is None:
-            rows = torch.arange(bs, dtype=torch.int32, device=self.device) * (
-                draft_token_num + 1
-            )
+            with self._verify_workspace_region():
+                rows = torch.arange(bs, dtype=torch.int32, device=self.device) * (
+                    draft_token_num + 1
+                )
             cache[key] = rows
         return rows
 
@@ -2391,7 +2403,7 @@ class MambaAttnBackend(AttentionBackend):
         *,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """This layer's ReplaySSM payload rows and the gate rows they save."""
         replay = self._gdn_replay
         layer_slot = replay.layer_ids.index(layer_id)
@@ -2471,7 +2483,7 @@ class MambaAttnBackend(AttentionBackend):
 
     def _pending_replay_descriptor(
         self, layer_id: int, batch: int
-    ) -> GdnPendingReplay | None:
+    ) -> GdnPendingReplay | GdnRetainedReplay | None:
         return None
 
     def _verify_scan(
@@ -2575,7 +2587,13 @@ class MambaAttnBackend(AttentionBackend):
                 batch_size, draft_token_num
             )
             output_state_indices = output_indices
-        fused_norm = output_norm if self._verify_fuses_output_norm else None
+        pending_replay = self._pending_replay_descriptor(layer_id, batch_size)
+        fused_norm = (
+            output_norm
+            if self._verify_fuses_output_norm
+            and not isinstance(pending_replay, GdnRetainedReplay)
+            else None
+        )
         out = gdn_decode_mtp(
             query_b,
             key_b,
@@ -2593,7 +2611,7 @@ class MambaAttnBackend(AttentionBackend):
             tree_ancestors=self._verify_ancestors(batch_size),
             replay_payload=replay_payload,
             disable_state_update=self.replay_ssm,
-            pending_replay=self._pending_replay_descriptor(layer_id, batch_size),
+            pending_replay=pending_replay,
             output_norm=fused_norm,
         ).reshape(1, seq_len, num_value_heads, head_v_dim)
         if fused_norm is not None or output_norm is None:

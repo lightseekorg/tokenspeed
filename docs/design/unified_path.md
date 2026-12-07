@@ -3085,12 +3085,20 @@ Stable slot records carry a generation, bank/row, logical frontier and current
 batch membership. The preceding accepted pages remain in the payload bank's
 metadata. A new forward toggles the destination bank, matches its slots against
 the old generation and materializes rows absent from the new batch before
-convolution can reuse their bank. Each layer consumes the matched old row;
+convolution can reuse their bank. The snapshot records the matched length in
+the current row workspace after checking the source pages across all layers.
+Verify reads that length directly. Each layer consumes the matched old row;
 acceptance retires that generation and records the new one. Padding owns no
 pending row. Batch counts, strides, bank choices and accepted lengths are
 runtime kernel inputs, including when the graph bucket changes. Acceptance
 refreshes its execution choice from the current forward. This lets graph
 replays defer acceptance again after an eager prefill.
+
+In the banked chain path, convolution waits for the snapshot and old
+state before signaling its successor. The deferred replay descriptor
+carries that ordering. The packed WY graph kernel can prepare those
+inputs while convolution runs and waits for current Q/K/V before reading
+them.
 
 Only an in-place live state may be deferred. A first decode or checkpoint
 rotation with distinct source/destination blocks commits immediately, as do
@@ -3108,3 +3116,19 @@ to select replay for writeback. The pinned slot
 uploads remain alive through the completion event. All metadata stages,
 including acceptance and exit operations outside target capture, are warmed
 before serving. Pipeline-parallel execution commits immediately.
+
+### Retained GDN history
+
+`--gdn-history-capacity` extends deferred replay across verify rounds. The
+same slot and page ownership checks select each row's accepted prefix.
+Each verify layer applies that prefix to the current query and key products
+of the dense checkpoint and appends its candidates in FP32. Acceptance
+commits the convolution and advances the shared record count by the
+accepted prefix length. The next verify overwrites rejected candidates.
+
+Preparation folds a row's accepted records into its dense page when the
+next full window would exceed capacity. Stopped rows and page moves commit
+immediately. Dropouts, prefill, mixed forwards, and request retirement use
+the existing materialization boundaries. Eager and captured verification
+use the same history and metadata buffers. The arena is reserved with the
+verify workspace and uses the CPU-backed `attention_state` region.
