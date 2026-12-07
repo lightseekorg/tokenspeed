@@ -2304,7 +2304,7 @@ def _attnres_scratch(
     return sc[slot]
 
 
-_IRIS_MAX_TOKENS = 8192
+_IRIS_MAX_TOKENS = 16384
 _IRIS_BASELINE_PRODUCER_DIRECT_MAX_TOKENS = 48
 _IRIS_MOE_ROW_SHARD_MIN_TOKENS = 40
 # Most rows the LM head group's greedy argmax and DSpark walk reduce through

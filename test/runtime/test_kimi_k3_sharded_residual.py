@@ -512,7 +512,6 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     )
     rejected = [
         stream(1016),
-        stream(8200),
         stream(2048, pp_size=2),
         stream(2048, attn={"dp_size": 2}),
         stream(2048, attn={"tp_size": 4}),
@@ -520,14 +519,15 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
         stream(2048, moe={"tp_ep_group": ("other",)}),
     ]
     if cdna4:
-        # The Iris mix takes 1024 rows and needs equal shares.
+        # The Iris mix takes 1024 to 16384 rows and needs equal shares.
         assert stream(1024).first_row == 512
-        rejected.append(stream(2052))
+        assert stream(16384).first_row == 8192
+        rejected += [stream(2052), stream(16392)]
     else:
         # The row junction follows the staged all-reduce from 1025 rows, in any split.
         uneven = stream(8113)
         assert (uneven.first_row, uneven.owned_rows) == (4060, 1015)
-        rejected += [stream(1024), stream(2048, junction_rows=None)]
+        rejected += [stream(1024), stream(8200), stream(2048, junction_rows=None)]
     assert all(rejected_stream is None for rejected_stream in rejected)
 
 
