@@ -4686,8 +4686,15 @@ class KimiLinearDecoderLayer(nn.Module):
         if isinstance(self.self_attn, KimiK31SparseMLAAttention):
             next_weight = self.self_attn.precomputable_qkv_a_weight()
             gather = True
-        elif isinstance(self.self_attn, KimiLinearKDA) and rows % 2048 == 0:
-            next_weight = self.self_attn.precomputable_projection_weight()
+        elif isinstance(self.self_attn, KimiLinearKDA):
+            # Only the Iris row-sharded MoE tail takes it, in whole row tiles.
+            state = self.k3_comm.iris_state
+            if (
+                state is not None
+                and state.sharded is not None
+                and rows % state.sharded.NEXT_PROJECTION_ROW_TILE == 0
+            ):
+                next_weight = self.self_attn.precomputable_projection_weight()
         return _AttnResMixSpec(
             block_residual=block_residual,
             res_weight=self.self_attention_res_proj.weight.reshape(-1),
@@ -5573,6 +5580,21 @@ class KimiLinearModel(nn.Module):
             mapping.attn.tp_group, mapping.attn.tp_rank, mapping.attn.tp_size, rows
         )
 
+    def prefill_row_tile(self) -> tuple[int, int] | None:
+        """Whole KDA projection tiles, up to the rows the Iris MoE tail holds.
+
+        Only the TP8 Iris row-sharded MoE tail (gfx950) fuses the next KDA
+        projection, so elsewhere a prefill takes any row count.
+        """
+        state = self.iris_states.get(self.mapping.attn.tp_group)
+        if (
+            state is None
+            or state.sharded is None
+            or not moe_takes_owned_rows(self.mapping)
+        ):
+            return None
+        return state.sharded.NEXT_PROJECTION_ROW_TILE, state.sharded.output.shape[0]
+
     def _output_attn_res_mix(self, block_residual: torch.Tensor) -> _AttnResMixSpec:
         """The model-level output AttnRes mix and final norm."""
         return _AttnResMixSpec(
@@ -5826,10 +5848,13 @@ class KimiLinearModel(nn.Module):
                     ctx.attn_backend.decode_window_locations(),
                 )
             )
+        cache_locs = cache_locs[: ctx.input_num_tokens]
+        rows = cache_locs.shape[0]
+        if rows < ctx.input_num_tokens:
+            # A padded forward's filler rows past the write span have no slot.
+            projected_context, positions = projected_context[:rows], positions[:rows]
         ctx.dspark_context_producer.write_context(
-            projected_context,
-            positions,
-            cache_locs[: ctx.input_num_tokens],
+            projected_context, positions, cache_locs
         )
 
     def _forward_decode_chain(

@@ -1273,6 +1273,10 @@ class IrisAllReduceShardedState:
     gathers finish all peer reads before the next producer can reuse the input.
     """
 
+    # moe_tail_mix projects by an ungathered next_weight only over whole
+    # large-M GEMM row tiles on each of the 8 ranks.
+    NEXT_PROJECTION_ROW_TILE = 8 * _LARGEM_ROW_TILE
+
     @staticmethod
     def validate_capacity(
         max_rows: int, world_size: int, dtype: torch.dtype, producer_max_numel: int
@@ -1802,7 +1806,7 @@ class IrisAllReduceShardedState:
                     or rows > self.qkv_output.shape[0]
                 )
             )
-            or (not gather_next_projection and rows % (8 * _LARGEM_ROW_TILE))
+            or (not gather_next_projection and rows % self.NEXT_PROJECTION_ROW_TILE)
         ):
             return None
         protected = (
