@@ -863,6 +863,8 @@ def _check_nvlink_available() -> bool:
 def _get_hip_runtime():
     lib_name = "libamdhip64.so"
     candidates = []
+    # Prefer the copy the process already mapped (torch's), so the ctypes
+    # handle shares torch's HIP state instead of loading a second runtime.
     with open("/proc/self/maps") as maps:
         for line in maps:
             if lib_name in line:
