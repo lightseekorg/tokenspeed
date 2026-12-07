@@ -54,16 +54,27 @@ def memory_pool_observation(savers):
         impl = saver._impl
         pools = []
         if impl is not None:
-            for key, pool in tuple(impl._mem_pools.items()):
-                tag, backup, disk_backup, backend, device = key
+            try:
+                registered = tuple(impl._mem_pools.items())
+            except AttributeError:
+                # ROCm pins 0.0.9.post1: its single pool mixes tags and policies.
+                # Inspect the existing pool without initializing the saver.
+                registered = ((None, impl._primary_mem_pool),)
+            for key, pool in registered:
+                tag, backup, disk_backup, backend, device = (
+                    (None, None, None, None, None) if key is None else key
+                )
                 segments = pool.snapshot()
                 pools.append(
                     dict(
+                        scope="owner" if key is None else "tag_policy",
                         tag=tag,
                         cpu_backup=backup,
                         disk_backup=disk_backup,
                         cpu_backup_backend=backend,
-                        device=device,
+                        device=(
+                            str(device) if isinstance(device, torch.device) else device
+                        ),
                         pool_id=list(pool.id),
                         segment_count=len(segments),
                         segment_bytes=sum(s["total_size"] for s in segments),

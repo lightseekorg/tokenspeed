@@ -1099,8 +1099,14 @@ another execution path or change the draining order.
 For optional lifecycle diagnostics, `TOKENSPEED_MEMORY_SAVER_TRACE=1` emits
 `TOKENSPEED_MEMORY_SAVER` JSON before/after pause and resume. Each record reports
 allocator segment, allocated and active bytes by primary/persistent-buffer
-owner, lifecycle tag and CPU-backup policy. Reading uninitialized pools does
-not initialize CUDA. CPU-backed segment capacity can explain offload growth,
+owner. Multi-pool savers also identify each pool's tag and CPU-backup policy
+(`scope=tag_policy`). The single-pool saver pinned on ROCm reports owner totals
+(`scope=owner`); its tag, backup policy, backend and device fields are unknown
+(`null`), because the pool snapshot cannot attribute those bytes. The record's
+lifecycle tag does not narrow a single pool's contents. Device objects in
+multi-pool metadata are serialized as strings without dropping the record.
+Reading uninitialized pools does not initialize CUDA. CPU-backed segment
+capacity can explain offload growth,
 but is not resident host RSS; correlate it with process PSS across the same
 phase. Graph-private pools and Host L2 allocations are outside this registry.
 A missing snapshot is emitted as an error, never a zero-byte observation;
