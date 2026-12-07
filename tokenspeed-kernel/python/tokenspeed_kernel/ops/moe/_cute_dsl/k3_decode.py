@@ -500,12 +500,17 @@ class KimiK3DecodeMoELayer:
         )
         self.owner = owner
 
-    def run(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    def run(
+        self, x: torch.Tensor, residual: torch.Tensor, live_rows: torch.Tensor
+    ) -> torch.Tensor:
         """Return ``residual`` plus this layer's MoE output for decode rows ``x``.
 
         Args:
             x: [B, 7168] BF16 MoE input, replicated on every rank.
             residual: [B, 7168] BF16 residual the output accumulates onto.
+            live_rows: [1] INT32 device count of ``x``'s leading rows that take
+                experts; the rest (a padded graph's filler) route to none and
+                their output rows are undefined.
         """
         batch = x.shape[0]
         out = torch.empty_like(residual)
@@ -515,13 +520,15 @@ class KimiK3DecodeMoELayer:
             ring(to_cute(row), to_cute(residual), to_cute(out), stream(x.device))
             return row
 
-        self.chain.run(x, self.owner.tail_box.out.buffer, consume=consume)
+        self.chain.run(x, self.owner.tail_box.out.buffer, live_rows, consume=consume)
         return out
 
-    def publish(self, x: torch.Tensor) -> None:
+    def publish(self, x: torch.Tensor, live_rows: torch.Tensor) -> None:
         """Run the chain for ``x``, leaving its output row in the tail's ring for
-        the next :class:`KimiK3DecodeAttentionLayer` or final AttnRes to consume."""
-        self.chain.run(x, self.owner.tail_box.out.buffer, consume=lambda row: row)
+        the next :class:`KimiK3DecodeAttentionLayer` or final AttnRes to consume.
+        ``live_rows`` is :meth:`run`'s."""
+        box = self.owner.tail_box.out.buffer
+        self.chain.run(x, box, live_rows, consume=lambda row: row)
 
 
 def _projection_tactics(

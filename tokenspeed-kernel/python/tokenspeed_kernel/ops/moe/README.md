@@ -206,7 +206,9 @@ what FlashInfer's routing kernel would write, with each expert's routes in
 token order; the expert outputs and their combination do not depend on that
 order. A row that picks one expert several times, as the argmax top-k does for
 a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
-routing. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+routing. A biased-sigmoid top-k given `num_token_non_padded` (a device row
+count) gives the rows past it ids -1 and weights 0, so a padded decode graph's
+filler rows take no permuted row. Up to 8,192 routes (512 rows at top-16) are planned this way, while
 autotuning, larger batches, and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
@@ -1083,7 +1085,10 @@ symmetric memory instead of NCCL collectives:
    A NaN logit (a padded graph row's) counts as a zero sigmoid, so the row
    ranks by bias instead of tying all 896 experts.
 3. Persistent MXFP4 experts compute this rank's intermediate slice of the
-   chosen experts and combine them into a weighted latent partial.
+   chosen experts and combine them into a weighted latent partial. They group
+   only the routes of the leading live rows, a device count the model passes
+   and the decode refresh rewrites before each replay, so a padded graph's
+   filler rows take no expert and publish a zero partial.
 4. One tail kernel all-reduces the partials, applies the latent RMSNorm, runs
    this rank's up-projection rows, adds the shared expert (run on a side
    stream), and multicasts the output row.

@@ -520,6 +520,15 @@ narrowing or the next forward. Exact fits use (1, 1) directly.
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
 
+Kimi K3 decode also routes no experts for a padded replay's filler rows. Its
+model reads the live row count on device from the KDA decode metadata: the
+last `query_start_loc` offset, which the padded refresh writes as live
+requests times the verify width. The TP8 decode chain's experts group and
+finalize only the leading live rows and publish zero partials for the rest;
+the layer path's biased-sigmoid top-k (`num_token_non_padded`) gives the rest
+ids -1 and weights 0, which the routing plan skips. Live rows keep their
+routes, their order and their weights.
+
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
 its DSpark drafter's block rows, where a row mask would need one per row

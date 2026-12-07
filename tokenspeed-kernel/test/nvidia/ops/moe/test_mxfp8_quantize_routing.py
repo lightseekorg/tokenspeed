@@ -441,3 +441,46 @@ def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
         graph.replay()
         torch.cuda.synchronize()
         _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
+
+
+@pytest.mark.parametrize(("rows", "live"), [(128, 96), (192, 168), (512, 504)])
+@pytest.mark.parametrize("do_finalize", [True, False])
+def test_padding_rows_without_experts_leave_the_live_rows_unchanged(
+    k3_experts, rows, live, do_finalize
+):
+    """A padded graph's filler rows (NaN here) routed to no expert (ids -1, as
+    the bounded top-k gives them) leave the live rows' expert outputs bit for
+    bit those of the same rows when the filler takes experts of its own (the
+    first 16, as the unbounded top-k routes a NaN row)."""
+    w = k3_experts
+    x = _activations(rows, w.hidden_size, seed=rows) * 4
+    x[live:] = float("nan")
+    ids, weights = _routes(rows, w.top_k, w.num_experts, seed=rows + 3)
+    ids[live:] = torch.arange(w.top_k, dtype=torch.int32, device="cuda")
+    unrouted, zero = ids.clone(), weights.clone()
+    unrouted[live:], zero[live:] = -1, 0
+    apply = flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_apply
+    expected = apply(
+        {}, x, w, None, topk_weights=weights, topk_ids=ids, do_finalize=do_finalize
+    )
+    actual = apply(
+        {}, x, w, None, topk_weights=zero, topk_ids=unrouted, do_finalize=do_finalize
+    )
+    if do_finalize:
+        assert torch.equal(actual[:live], expected[:live])
+        assert (actual[live:] == 0).all()
+        return
+    (gemm2, route_weights, expanded), (ref_gemm2, ref_weights, ref_expanded) = (
+        actual,
+        expected,
+    )
+    routes = live * w.top_k
+    assert torch.equal(
+        route_weights.view(rows, -1)[:live], ref_weights.view(rows, -1)[:live]
+    )
+    assert (expanded[:routes] >= 0).all() and (
+        expanded[routes : rows * w.top_k] == -1
+    ).all()
+    assert torch.equal(
+        gemm2[expanded[:routes].long()], ref_gemm2[ref_expanded[:routes].long()]
+    )

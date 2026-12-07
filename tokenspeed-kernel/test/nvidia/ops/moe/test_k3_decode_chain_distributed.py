@@ -329,6 +329,11 @@ def _inputs(batch, device, seed):
     return x, residual
 
 
+def _live(rows, device):
+    """The [1] INT32 count of leading rows that take experts, as the model passes it."""
+    return torch.tensor([rows], dtype=torch.int32, device=device)
+
+
 def _assert_close(weights, x, residual, out):
     expected, clear = _reference(weights, x)
     assert clear.any(), "every token tied at the 16th expert"
@@ -338,15 +343,16 @@ def _assert_close(weights, x, residual, out):
     assert worst < 0.02, f"row relative error {worst:.4f} (median {error.median():.4f})"
 
 
-def _step(layers, x, residual):
+def _step(layers, x, residual, live=None):
     """Every MoE layer in model order, each accumulating onto the previous output.
 
-    The step ends by rejoining the chain's side streams, as the model's forward
-    does.
+    ``live`` counts the rows that take experts (every row when None). The step
+    ends by rejoining the chain's side streams, as the model's forward does.
     """
+    live = _live(x.shape[0], x.device) if live is None else live
     outputs = []
     for layer in layers:
-        residual = layer.run(x, residual)
+        residual = layer.run(x, residual, live)
         outputs.append(residual)
     layers[0].owner.join()
     return outputs
@@ -383,25 +389,29 @@ def test_chain_follows_changing_row_counts_eagerly(chain):
         _check_step(weights, x, residual, outputs)
 
 
-def _captured_steps(layers, device):
-    """(graph, x, residual, outputs) of one captured ``_step`` per row count.
+def _captured_step(layers, device, batch):
+    """(graph, x, residual, live, outputs) of ``_step`` captured at ``batch`` rows.
 
-    Each is warmed up eagerly on a side stream first.
+    It is warmed up eagerly on a side stream first; ``live`` (every row) can be
+    rewritten before a replay.
     """
-    graphs = {}
-    for batch in BATCHES:
-        x, residual = _inputs(batch, device, batch)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            _step(layers, x, residual)
-        torch.cuda.current_stream().wait_stream(stream)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            outputs = _step(layers, x, residual)
-        graphs[batch] = graph, x, residual, outputs
-    return graphs
+    x, residual = _inputs(batch, device, batch)
+    live = _live(batch, device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _step(layers, x, residual, live)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = _step(layers, x, residual, live)
+    return graph, x, residual, live, outputs
+
+
+def _captured_steps(layers, device):
+    """One ``_captured_step`` per row count."""
+    return {batch: _captured_step(layers, device, batch) for batch in BATCHES}
 
 
 def test_chain_follows_changing_row_counts_in_cuda_graphs(chain):
@@ -413,7 +423,7 @@ def test_chain_follows_changing_row_counts_in_cuda_graphs(chain):
     weights, layers, device, _ = chain
     graphs = _captured_steps(layers, device)
     for step, batch in enumerate(SEQUENCE):
-        graph, x, residual, outputs = graphs[batch]
+        graph, x, residual, _, outputs = graphs[batch]
         fresh_x, fresh_residual = _inputs(batch, device, 3000 + step)
         x.copy_(fresh_x)
         residual.copy_(fresh_residual)
@@ -444,7 +454,7 @@ def test_reverted_scheduling_matches_bit_for_bit(reverted, chain, reverted_chain
         _assert_equal(actual, expected, f"eager, {batch} rows")
     graphs = _captured_steps(layers, device)
     for step, batch in enumerate(SEQUENCE):
-        graph, x, residual, outputs = graphs[batch]
+        graph, x, residual, _, outputs = graphs[batch]
         fresh_x, fresh_residual = _inputs(batch, device, 6000 + step)
         x.copy_(fresh_x)
         residual.copy_(fresh_residual)
@@ -452,6 +462,40 @@ def test_reverted_scheduling_matches_bit_for_bit(reverted, chain, reverted_chain
         expected = _step(other, x, residual)
         torch.cuda.synchronize()
         _assert_equal(outputs, expected, f"step {step} ({batch} rows)")
+
+
+# (graph rows, live rows) of padded decode graphs at verify widths 1 and 8.
+PADDED = ((4, 3), (8, 2), (8, 5), (32, 24), (64, 40), (64, 56))
+
+
+@pytest.mark.parametrize("batch, live", PADDED)
+def test_padding_rows_take_no_experts(chain, batch, live):
+    """A padded batch's filler rows (NaN here, the worst they can hold) take no
+    expert. The live rows match the reference and equal, bit for bit, those of
+    the same batch with other filler values, eagerly and in a CUDA graph whose
+    live count is rewritten in place before the replay."""
+    weights, layers, device, _ = chain
+    x, residual = _inputs(batch, device, 7000 + 100 * batch + live)
+    x[live:] = float("nan")
+    count = _live(live, device)
+    eager = [out[:live] for out in _step(layers, x, residual, count)]
+    torch.cuda.synchronize()
+    _check_step(weights, x[:live], residual[:live], eager)
+    other = x.clone()
+    other[live:] = _inputs(batch, device, 8000 + batch)[0][live:]
+    actual = [out[:live] for out in _step(layers, other, residual, count)]
+    torch.cuda.synchronize()
+    _assert_equal(actual, eager, f"other filler, {live} of {batch} rows")
+    graph, graph_x, graph_residual, graph_live, outputs = _captured_step(
+        layers, device, batch
+    )
+    graph_x.copy_(x)
+    graph_residual.copy_(residual)
+    graph_live.fill_(live)
+    graph.replay()
+    torch.cuda.synchronize()
+    actual = [out[:live] for out in outputs]
+    _assert_equal(actual, eager, f"graph, {live} of {batch} rows")
 
 
 # Per-rank o-projection input width (12 heads of 128) and the input projections;
@@ -676,7 +720,7 @@ def _layer_step(layer_chain, embedding, step):
         _close(x, expected[0], rows, f"layer {i} exit")
         _close(prefix, expected[1], rows, f"layer {i} reduced prefix")
 
-        moe.publish(x)
+        moe.publish(x, _live(batch, device))
         ring_expected, clear = _reference(weights[i], x)
         rows = rows & clear
     out = torch.empty_like(embedding)
@@ -704,9 +748,10 @@ def test_layer_chain_matches_the_reference_eagerly(layer_chain, batch):
     _layer_step(layer_chain, embedding, 0)
 
 
-def _run(layer_chain, embedding, shards):
-    """One decode step through every layer with this rank's o-projection inputs;
-    returns the closing output and every layer's input projection."""
+def _run(layer_chain, embedding, shards, live):
+    """One decode step through every layer with this rank's o-projection inputs
+    and ``live`` rows taking experts; returns the closing output and every
+    layer's input projection."""
     _, moe_layers, _, _, layers, (_, closing) = layer_chain
     prefix = torch.empty_like(embedding)
     blocks = embedding.new_empty(embedding.shape[0], NUM_BLOCKS, HIDDEN)
@@ -715,7 +760,7 @@ def _run(layer_chain, embedding, shards):
     for i, (layer, moe) in enumerate(zip(layers, moe_layers)):
         h = layer.enter(embedding, prefix, blocks, entry, ring=i > 0)
         projections.append(layer.project(h))
-        moe.publish(layer.leave(shards[i], prefix, blocks, feed))
+        moe.publish(layer.leave(shards[i], prefix, blocks, feed), live)
     out = closing.run_ring(prefix, blocks, torch.empty_like(embedding))
     moe_layers[0].owner.join()
     return out, projections
@@ -738,7 +783,7 @@ for limit in (8, 32):
 
 
 def _captured_runs(layer_chain):
-    """One captured ``_run`` per row count: (graph, embedding, shards, outputs).
+    """One captured ``_run`` per row count: (graph, embedding, shards, live, outputs).
 
     The outputs are (out, projections); each run is warmed up eagerly on a side
     stream first.
@@ -746,22 +791,23 @@ def _captured_runs(layer_chain):
     device, graphs = layer_chain[2], {}
     for batch in BATCHES:
         embedding, shards = _inputs(batch, device, batch)[0], _shards(batch, device, 0)
+        live = _live(batch, device)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            _run(layer_chain, embedding, shards)
+            _run(layer_chain, embedding, shards, live)
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            outputs = _run(layer_chain, embedding, shards)
-        graphs[batch] = graph, embedding, shards, outputs
+            outputs = _run(layer_chain, embedding, shards, live)
+        graphs[batch] = graph, embedding, shards, live, outputs
     return graphs
 
 
 def _replay(graphs, step, batch, device):
     """Replay the graph of ``batch`` rows on step ``step``'s inputs."""
-    graph, embedding, shards, outputs = graphs[batch]
+    graph, embedding, shards, _, outputs = graphs[batch]
     embedding.copy_(_inputs(batch, device, 4000 + step)[0])
     for shard, fresh in zip(shards, _shards(batch, device, step)):
         shard.copy_(fresh)
@@ -810,6 +856,6 @@ def test_reverted_scheduling_matches_bit_for_bit_in_the_layer_chain(
     graphs = _captured_runs(layer_chain)
     for step, batch in enumerate(LAYER_SEQUENCE):
         embedding, shards, outputs = _replay(graphs, step, batch, device)
-        expected = _run(reverted_layer_chain, embedding, shards)
+        expected = _run(reverted_layer_chain, embedding, shards, _live(batch, device))
         torch.cuda.synchronize()
         _assert_same_run(outputs, expected, f"step {step} ({batch} rows)")

@@ -29,7 +29,7 @@ from typing import Any, Literal
 import torch
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
-from tokenspeed_kernel.registry import KernelRegistry, Priority
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, Priority
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
@@ -977,6 +977,19 @@ def _gluon_eligible(
     )
 
 
+def _non_padded_kwargs(
+    spec: KernelSpec | None, name: str, num_token_non_padded: torch.Tensor | None
+) -> dict[str, torch.Tensor]:
+    """The selected sigmoid top-k kernel's row bound argument (none when unbounded)."""
+    if num_token_non_padded is None:
+        return {}
+    if spec is None or True not in spec.traits.get(
+        "supports_non_padded_rows", frozenset({False})
+    ):
+        raise ValueError(f"{name} does not bound its routed rows")
+    return {"num_token_non_padded": num_token_non_padded}
+
+
 def _moe_sigmoid_bias_topk(
     router_logits: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -989,6 +1002,7 @@ def _moe_sigmoid_bias_topk(
     override: str | None = None,
     solution: str | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select experts using ``sigmoid(logits) + correction_bias``.
 
@@ -1009,6 +1023,9 @@ def _moe_sigmoid_bias_topk(
             weight storage retains FP32 precision, including when
             ``weights_dtype`` is BF16. IDs can use INT32 or INT64. The selected
             kernel must support these buffers.
+        num_token_non_padded: Optional [1] INT32 device count of leading rows
+            to route; later rows (a padded graph's filler) get ids -1 and
+            weights 0. The selected kernel must apply it, mapping included.
 
     Returns:
         ``(topk_weights, topk_ids)`` with shapes ``[tokens, topk]``. Supplied
@@ -1117,6 +1134,7 @@ def _moe_sigmoid_bias_topk(
                 normalize_topk_weights=normalize_topk_weights,
                 logical_to_physical_map=logical_to_physical_map,
                 weights_dtype=weights_dtype,
+                **_non_padded_kwargs(spec, mapped_kernel.name, num_token_non_padded),
             )
             if supports_output_buffers:
                 topk_weights, topk_ids = mapped_kernel(**kwargs, out=out)
@@ -1138,6 +1156,8 @@ def _moe_sigmoid_bias_topk(
     )
     if out is not None and not supports_output_buffers:
         raise ValueError(f"{kernel.name} does not accept routing output buffers")
+    if num_token_non_padded is not None and logical_to_physical_map is not None:
+        raise ValueError("bounded routes need a kernel that maps expert ids itself")
     kwargs = dict(
         router_logits=router_logits,
         correction_bias=correction_bias,
@@ -1145,6 +1165,7 @@ def _moe_sigmoid_bias_topk(
         routed_scaling_factor=routed_scaling_factor,
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
+        **_non_padded_kwargs(spec, kernel.name, num_token_non_padded),
     )
     if supports_output_buffers:
         topk_weights, topk_ids = kernel(**kwargs, out=out)
@@ -1279,6 +1300,7 @@ def moe_topk(
     gate_weight: torch.Tensor | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     prepared_routing: object | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 
@@ -1320,6 +1342,9 @@ def moe_topk(
             ``prepare_routing``) for a fused router kernel to fill in the
             same launch. Only forwarded when given; kernels that cannot fill
             them reject it.
+        num_token_non_padded: Optional [1] INT32 device count of the leading
+            rows biased sigmoid routing routes from router logits; later rows
+            (a padded graph's filler) get ids -1 and weights 0.
     Returns:
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
@@ -1337,6 +1362,10 @@ def moe_topk(
         raise ValueError("topk_indices_dtype must be torch.int32 or torch.int64")
     if not topk_weights_dtype.is_floating_point:
         raise ValueError("topk_weights_dtype must be a floating-point dtype")
+    if num_token_non_padded is not None and (
+        score_function != "sigmoid" or router_logits is None
+    ):
+        raise ValueError("Only biased sigmoid top-k of router logits bounds its rows")
     if out is not None:
         if score_function != "sigmoid":
             raise ValueError(
@@ -1415,6 +1444,7 @@ def moe_topk(
             override=override,
             solution=solution,
             out=out,
+            num_token_non_padded=num_token_non_padded,
         )
         return topk_weights, topk_ids.to(topk_indices_dtype)
 

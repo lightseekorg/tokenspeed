@@ -91,9 +91,11 @@ def _kimi3_sigmoid_bias_topk_kernel(
     topk_ids,
     topk_weights,
     logical_to_physical,
+    num_token_non_padded,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: tl.constexpr,
     HAS_DISPATCH_MAP: tl.constexpr,
+    HAS_NON_PADDED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     num_experts: tl.constexpr = 896
@@ -118,6 +120,11 @@ def _kimi3_sigmoid_bias_topk_kernel(
         NORMALIZE_TOPK_WEIGHTS,
         HAS_DISPATCH_MAP,
     )
+    if HAS_NON_PADDED:
+        # A padding row takes no expert: id -1, weight 0.
+        live = row < tl.load(num_token_non_padded)
+        selected_ids = tl.where(live, selected_ids, -1)
+        selected_weights = tl.where(live, selected_weights, 0.0)
     offset = tl.arange(0, topk)
     tl.store(topk_ids + offset, selected_ids)
     tl.store(topk_weights + offset, selected_weights)
@@ -135,6 +142,7 @@ def kimi3_sigmoid_bias_topk(
     weights_dtype: torch.dtype = torch.float32,
     enable_pdl: bool = False,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route Kimi K3 tokens to their top 16 of 896 experts, one row per CTA.
 
@@ -155,6 +163,9 @@ def kimi3_sigmoid_bias_topk(
         out: Optional contiguous weight and expert-ID output buffers. Weights
             use the supplied buffer's precision. Omission allocates weights in
             ``weights_dtype`` and IDs in INT32.
+        num_token_non_padded: Optional [1] INT32 device count of leading rows
+            to route; every later row (a padded graph's filler) gets ids -1 and
+            weights 0, so the experts skip it.
 
     Returns:
         ``(topk_weights, topk_ids)`` shaped ``[tokens, 16]``. Supplied output
@@ -211,9 +222,11 @@ def kimi3_sigmoid_bias_topk(
         topk_ids,
         topk_weights,
         logical_to_physical_map,
+        num_token_non_padded,
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         HAS_DISPATCH_MAP=logical_to_physical_map is not None,
+        HAS_NON_PADDED=num_token_non_padded is not None,
         ENABLE_PDL=enable_pdl,
         num_warps=8,
         num_stages=1,

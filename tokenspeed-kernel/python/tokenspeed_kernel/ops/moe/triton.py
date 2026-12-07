@@ -140,7 +140,10 @@ register_kernel(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
     priority=Priority.PERFORMANT,
-    traits={"supports_output_buffers": frozenset({True})},
+    traits={
+        "supports_output_buffers": frozenset({True}),
+        "supports_non_padded_rows": frozenset({True}),
+    },
 )
 def triton_minimax_sigmoid_bias_topk(
     *,
@@ -151,6 +154,7 @@ def triton_minimax_sigmoid_bias_topk(
     normalize_topk_weights: bool,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused single-kernel routing via the minimax biased-topk Triton kernel.
 
@@ -174,6 +178,7 @@ def triton_minimax_sigmoid_bias_topk(
         topk_group=1,
         num_fused_shared_experts=0,
         routed_scaling_factor=routed_scaling_factor,
+        num_token_non_padded=num_token_non_padded,
         weights_dtype=weights_dtype if normalize_topk_weights else torch.float32,
         out=out,
     )
@@ -215,6 +220,7 @@ def _invoke_packed(
     weights_dtype: torch.dtype,
     logical_to_physical_map: torch.Tensor | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch the packed K3 specialist after layout/dtype adapters.
 
@@ -238,6 +244,7 @@ def _invoke_packed(
         weights_dtype=weights_dtype,
         enable_pdl=pdl_enabled(),
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -256,6 +263,7 @@ _PACKED_SIGNATURES = format_signatures("router_logits", "dense", {torch.float32}
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
         "supports_output_buffers": frozenset({True}),
+        "supports_non_padded_rows": frozenset({True}),
     },
 )
 def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
@@ -267,6 +275,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
     normalize_topk_weights: bool,
     weights_dtype: torch.dtype,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed top-16 weights and ids for FP32 ``[tokens, 896]`` logits.
 
@@ -283,6 +292,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -298,6 +308,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
         "supports_output_buffers": frozenset({True}),
+        "supports_non_padded_rows": frozenset({True}),
     },
 )
 def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
@@ -310,6 +321,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
     logical_to_physical_map: torch.Tensor,
     weights_dtype: torch.dtype,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed top-16 weights and ids for FP32 ``[tokens, 896]`` logits.
 
@@ -327,6 +339,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
         logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 

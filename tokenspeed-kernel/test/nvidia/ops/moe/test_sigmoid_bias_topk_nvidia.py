@@ -42,6 +42,7 @@ def _sigmoid_topk(
     normalize_topk_weights: bool = True,
     logical_to_physical_map: torch.Tensor | None = None,
     weights_dtype: torch.dtype = torch.float32,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return moe_topk(
         router_logits,
@@ -53,6 +54,7 @@ def _sigmoid_topk(
         correction_bias=correction_bias,
         logical_to_physical_map=logical_to_physical_map,
         topk_weights_dtype=weights_dtype,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -174,3 +176,44 @@ def test_static_dispatch_map_and_weights_dtype(tokens, map_dtype):
     assert got_w.dtype == torch.bfloat16 and got_i.dtype == torch.int32
     assert torch.equal(dispatch[ref_i.long()].to(torch.int32), got_i)
     torch.testing.assert_close(got_w.float(), ref_w, atol=8e-3, rtol=8e-3)
+
+
+# (rows, live rows): the packed kernel's rows (<= 256) and the minimax kernel's.
+PADDED = ((128, 96), (192, 168), (320, 280), (512, 504), (128, 0))
+
+
+@pytest.mark.parametrize("tokens, live", PADDED)
+@pytest.mark.parametrize("map_dtype", [None, torch.int32])
+def test_rows_past_the_non_padded_count_take_no_expert(tokens, live, map_dtype):
+    """Rows past ``num_token_non_padded`` (a padded decode graph's filler, NaN
+    here) get ids -1 and weights 0; the live rows keep the unbounded call's ids,
+    order and weights bit for bit, also in a CUDA graph that reads the count at
+    replay."""
+    torch.manual_seed(tokens + live)
+    logits = torch.randn(tokens, 896, dtype=torch.float32, device="cuda")
+    logits[live:] = float("nan")
+    bias = torch.randn(896, dtype=torch.float32, device="cuda") * 0.01
+    dispatch = None
+    if map_dtype is not None:
+        dispatch = torch.randperm(896, dtype=map_dtype, device="cuda")
+    count = torch.tensor([live], dtype=torch.int32, device="cuda")
+    kwargs = dict(routed_scaling_factor=2.5, logical_to_physical_map=dispatch)
+    if map_dtype is not None and tokens > 256:
+        with pytest.raises(ValueError, match="maps expert ids itself"):
+            _sigmoid_topk(logits, bias, 16, **kwargs, num_token_non_padded=count)
+        return
+    ref_w, ref_i = _sigmoid_topk(logits, bias, 16, **kwargs)
+    got_w, got_i = _sigmoid_topk(logits, bias, 16, **kwargs, num_token_non_padded=count)
+    assert torch.equal(got_i[:live], ref_i[:live])
+    assert torch.equal(got_w[:live], ref_w[:live])
+    assert (got_i[live:] == -1).all() and (got_w[live:] == 0).all()
+    count.fill_(tokens)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        weights, ids = _sigmoid_topk(
+            logits, bias, 16, **kwargs, num_token_non_padded=count
+        )
+    count.fill_(live)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(ids, got_i) and torch.equal(weights, got_w)
