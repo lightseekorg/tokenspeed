@@ -115,7 +115,7 @@ def captured_logits(monkeypatch):
 
 
 @pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("q_len", [1, 4])
+@pytest.mark.parametrize("q_len", [1, 4, 5])
 def test_decode_scores(captured_logits, heads, q_len):
     torch.manual_seed(0)
     pages = 96
@@ -138,7 +138,7 @@ def test_decode_scores(captured_logits, heads, q_len):
         index_k_cache=plane,
         q_scales=q_scales,
         seq_lens_2d=seq_lens_2d,
-        plan=dsa_ops.dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d),
+        plan=dsa_ops.dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d.view(4, q_len)),
         slot_order="selection",
     )
     topk, counts = dsa_ops.dsa_decode_topk(
@@ -167,6 +167,66 @@ def test_decode_scores(captured_logits, heads, q_len):
         dsa_ops.dsa_decode_topk(
             q, weights, seq_lens, table, **common, logits_dtype=torch.float32
         )
+
+
+def test_decode_grouped_bf16_scores_match_independent(captured_logits):
+    torch.manual_seed(17)
+    requests, width, heads, pages = 3, 5, 32, 66
+    plane, _ = _mxfp4_plane(
+        torch.randn(requests * pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    table = torch.arange(requests * pages, device="cuda", dtype=torch.int32).view(
+        requests, pages
+    )
+    lengths = torch.tensor([3100, 777, 4100], device="cuda", dtype=torch.int32)
+    q, scales, _ = _mxfp4_query(requests * width, heads)
+    weights = torch.rand(requests * width, heads, device="cuda")
+
+    def run(grouped):
+        causal = (
+            lengths[:, None]
+            + torch.arange(1 - width, 1, device="cuda", dtype=torch.int32)
+        ).clamp_min(0)
+        _, counts = dsa_ops.dsa_decode_topk(
+            q,
+            weights,
+            lengths if grouped else causal.reshape(-1),
+            table if grouped else table.repeat_interleave(width, dim=0),
+            page_size=_PAGE,
+            topk=2048,
+            softmax_scale=_SCALE,
+            batch_invariant=False,
+            q_len_per_req=width if grouped else 1,
+            index_k_cache=plane,
+            q_scales=scales,
+            seq_lens_2d=causal.reshape(-1, 1),
+            plan=dsa_ops.dsa_plan(
+                page_size=_PAGE,
+                seq_lens_2d=causal if grouped else causal.reshape(-1, 1),
+            ),
+            slot_order="selection",
+            index_k_format="mxfp4",
+            logits_dtype=torch.bfloat16,
+        )
+        return captured_logits[-1], counts
+
+    run(True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        grouped_scores, grouped_counts = run(True)
+    lengths.copy_(torch.tensor([3001, 0, 3999], device="cuda", dtype=torch.int32))
+    q.bitwise_xor_(1)
+    graph.replay()
+    independent_scores, independent_counts = run(False)
+    causal = lengths[:, None] + torch.arange(
+        1 - width, 1, device="cuda", dtype=torch.int32
+    )
+    causal = causal.clamp_min(0).reshape(-1, 1)
+    valid = torch.arange(grouped_scores.shape[1], device="cuda") < causal
+    torch.testing.assert_close(
+        grouped_scores[valid], independent_scores[valid], rtol=0, atol=0
+    )
+    torch.testing.assert_close(grouped_counts, independent_counts, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("heads", [32, 64])

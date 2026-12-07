@@ -526,6 +526,72 @@ pub struct CacheReleaseStats {
     pub parents: u64,
 }
 
+/// A request-local PD phase, observed once when its ending milestone is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum PdPhase {
+    /// Scheduler submission to bootstrap agreement, on either PD role.
+    BootstrapWait,
+    /// P bootstrap agreement to its first forward plan.
+    PrefillScheduleWait,
+    /// P first forward plan to its first dispatch.
+    PrefillDispatchWait,
+    /// P first dispatch to the final prompt chunk's commit.
+    Prefill,
+    /// P prompt completion to observing transfer completion.
+    PrefillKvTransferTail,
+    /// D bootstrap agreement to reserving remote-prefill landing pages.
+    DecodeKvReserveWait,
+    /// D landing admission to observing complete KV and bootstrap-token arrival.
+    DecodeKvArrivalWait,
+}
+
+impl PdPhase {
+    /// Every phase, in the order used by the metric collector.
+    pub const ALL: [Self; 7] = [
+        Self::BootstrapWait,
+        Self::PrefillScheduleWait,
+        Self::PrefillDispatchWait,
+        Self::Prefill,
+        Self::PrefillKvTransferTail,
+        Self::DecodeKvReserveWait,
+        Self::DecodeKvArrivalWait,
+    ];
+
+    fn definition(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BootstrapWait => (
+                "tokenspeed:pd_bootstrap_wait_seconds",
+                "PD scheduler submission to bootstrap agreement, once per request.",
+            ),
+            Self::PrefillScheduleWait => (
+                "tokenspeed:pd_prefill_schedule_wait_seconds",
+                "P bootstrap agreement to its first forward plan, once per request.",
+            ),
+            Self::PrefillDispatchWait => (
+                "tokenspeed:pd_prefill_dispatch_wait_seconds",
+                "P first forward plan to first dispatch, including DP agreement, once per request.",
+            ),
+            Self::Prefill => (
+                "tokenspeed:pd_prefill_time_seconds",
+                "P first dispatch to final prompt commit, including all chunks and host waits, once per request.",
+            ),
+            Self::PrefillKvTransferTail => (
+                "tokenspeed:pd_prefill_kv_transfer_tail_seconds",
+                "P prompt completion to observing transfer completion, excluding earlier overlapping transfer, once per request.",
+            ),
+            Self::DecodeKvReserveWait => (
+                "tokenspeed:pd_decode_kv_reserve_wait_seconds",
+                "D bootstrap agreement to reserving KV landing pages, once per request.",
+            ),
+            Self::DecodeKvArrivalWait => (
+                "tokenspeed:pd_decode_kv_arrival_wait_seconds",
+                "D landing admission to complete KV and bootstrap-token arrival, including preparation and P execution, once per request.",
+            ),
+        }
+    }
+}
+
 /// The scheduler loop's metrics (`EngineMetrics`), on the attention-TP
 /// group's first rank.
 #[derive(Debug)]
@@ -543,6 +609,8 @@ pub struct EngineMetrics {
     decode_prefix_hit_tokens: Metric,
     kv_cache_resident_usage_perc: Metric,
     num_resident_kv_tokens: Metric,
+    host_cache_blocks: Metric,
+    host_cache_entries: Metric,
     request_completion_tokens: Metric,
 
     num_requests_running: Metric,
@@ -553,6 +621,10 @@ pub struct EngineMetrics {
     num_decode_ready_waiting_reqs: Metric,
     kv_cache_usage: Metric,
     iteration_tokens: Metric,
+    completed_forward_batches: Metric,
+    target_forward_dispatches: Metric,
+    completed_forward_requests: Metric,
+    computed_prefill_tokens: Metric,
     spec_decode_num_accepted_tokens: Metric,
     spec_decode_num_draft_tokens: Metric,
     spec_decode_num_drafts: Metric,
@@ -563,6 +635,7 @@ pub struct EngineMetrics {
     num_preemptions: Metric,
     request_queue_time: Metric,
     decode_ready_wait: Metric,
+    pd_phases: [Metric; 7],
     /// Active (non-reclaimable) KV occupancy.
     kv_token_usage: Metric,
     num_used_tokens: Metric,
@@ -684,6 +757,18 @@ impl EngineMetrics {
                 "KV tokens held by resident pages including reclaimable prefix entries.",
                 names,
             ),
+            host_cache_blocks: Metric::gauge(
+                exporter,
+                "tokenspeed:host_cache_blocks",
+                "Host physical LCM parent blocks by state: total or free. Occupied parents equal total minus free; partially used parents count as occupied.",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
+            host_cache_entries: Metric::gauge(
+                exporter,
+                "tokenspeed:host_cache_entries",
+                "Host cache entries by state: cached or pinned. Pinned is a subset; entries are not physical LCM parents.",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
             request_completion_tokens: Metric::histogram(
                 exporter,
                 "tokenspeed:request_completion_tokens",
@@ -748,6 +833,30 @@ impl EngineMetrics {
                     0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0,
                     4096.0, 8192.0,
                 ],
+            ),
+            completed_forward_batches: Metric::counter(
+                exporter,
+                "tokenspeed:completed_forward_batches",
+                "Completed target-model forwards containing requests of the named phase; excludes idle padding.",
+                &["model_name", "app_key", "dp_rank", "phase"],
+            ),
+            target_forward_dispatches: Metric::counter(
+                exporter,
+                "tokenspeed:target_forward_dispatches",
+                "Target-model forward dispatches including idle collective participation, excluding draft forwards and cache-only work.",
+                names,
+            ),
+            completed_forward_requests: Metric::counter(
+                exporter,
+                "tokenspeed:completed_forward_requests",
+                "Request rows in completed target-model forwards by phase; includes recomputation.",
+                &["model_name", "app_key", "dp_rank", "phase"],
+            ),
+            computed_prefill_tokens: Metric::counter(
+                exporter,
+                "tokenspeed:computed_prefill_tokens",
+                "Extend input tokens in completed target-model forwards; includes recomputation and excludes cache hits.",
+                names,
             ),
             spec_decode_num_accepted_tokens: Metric::counter(
                 exporter,
@@ -834,6 +943,19 @@ impl EngineMetrics {
                     10.0, 30.0, 60.0, 120.0,
                 ],
             ),
+            pd_phases: PdPhase::ALL.map(|phase| {
+                let (name, help) = phase.definition();
+                Metric::histogram(
+                    exporter,
+                    name,
+                    help,
+                    names,
+                    &[
+                        0.0, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+                        2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+                    ],
+                )
+            }),
             kv_token_usage: Metric::gauge(
                 exporter,
                 "tokenspeed:kv_token_usage_perc",
@@ -1089,6 +1211,34 @@ impl EngineMetrics {
         }
     }
 
+    /// One target-model dispatch, including an idle collective participant.
+    pub fn record_target_forward_dispatch(&self) {
+        self.target_forward_dispatches.inc(&self.labels(), 1.0);
+    }
+
+    /// Completed target-model work, after the data plane's completion fence.
+    /// A mixed batch contributes once to each phase it actually contains.
+    pub fn record_forward_completed(
+        &self,
+        prefill_requests: usize,
+        decode_requests: usize,
+        prefill_tokens: i64,
+    ) {
+        let labels = self.labels();
+        for (phase, requests) in [("prefill", prefill_requests), ("decode", decode_requests)] {
+            if requests > 0 {
+                let phase_labels = [labels[0], labels[1], labels[2], phase];
+                self.completed_forward_batches.inc(&phase_labels, 1.0);
+                self.completed_forward_requests
+                    .inc(&phase_labels, requests as f64);
+            }
+        }
+        if prefill_tokens > 0 {
+            self.computed_prefill_tokens
+                .inc(&labels, prefill_tokens as f64);
+        }
+    }
+
     /// Request-slot occupancy, separate from the frontend's load counters.
     pub fn record_decode_slot_usage(&self, resident: i64, active_decode: i64, ready_waiting: i64) {
         let labels = self.labels();
@@ -1169,6 +1319,11 @@ impl EngineMetrics {
         self.decode_ready_wait.observe(&self.labels(), seconds);
     }
 
+    /// A completed PD phase's duration in seconds, once per request and phase.
+    pub fn observe_pd_phase(&self, phase: PdPhase, seconds: f64) {
+        self.pd_phases[phase as usize].observe(&self.labels(), seconds);
+    }
+
     /// Active and resident KV occupancy. `used_pages` counts active and reclaimable
     /// prefix-cache pages; `active_pages` only what running requests hold.
     pub fn record_cache_occupancy(
@@ -1195,6 +1350,20 @@ impl EngineMetrics {
         self.num_resident_kv_tokens.set(&labels, tokens(used));
         self.num_free_tokens
             .set(&labels, token_capacity as f64 - tokens(active));
+    }
+
+    /// Report physical Host parent capacity separately from per-group cache entries.
+    /// Partially occupied parents count as occupied; entries may outnumber parents.
+    pub fn record_host_cache_blocks(&self, total: i32, free: i32, cached: i32, pinned: i32) {
+        let labels = self.labels();
+        for (state, count) in [("total", total), ("free", free)] {
+            self.host_cache_blocks
+                .set(&[labels[0], labels[1], labels[2], state], f64::from(count));
+        }
+        for (state, count) in [("cached", cached), ("pinned", pinned)] {
+            self.host_cache_entries
+                .set(&[labels[0], labels[1], labels[2], state], f64::from(count));
+        }
     }
 
     /// The prefill role's PD queues: waiting for a decode peer, transfer in

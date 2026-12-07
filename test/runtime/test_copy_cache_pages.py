@@ -275,6 +275,7 @@ class TestFinishTailHitCopyCudaTest:
                 prefix_cache_evict_policy="lru",
                 prefix_cache_gds_prefill_cost=None,
                 prefix_cache_gds_disk_block_costs=(),
+                evict_host_tail_checkpoints_first=False,
                 num_device_pages=page_count,
                 max_scheduled_tokens=256,
                 max_batch_size=4,
@@ -495,7 +496,11 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
         # This thread is the forward thread: the handle's work runs here.
         handle.bind_forward_thread()
         try:
@@ -503,6 +508,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                 prefix_cache_evict_policy="lru",
                 prefix_cache_gds_prefill_cost=None,
                 prefix_cache_gds_disk_block_costs=(),
+                evict_host_tail_checkpoints_first=False,
                 num_device_pages=scheduler_cache_geometry_from_pool(
                     pool
                 ).num_device_pages,
@@ -825,7 +831,11 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
         handle.bind_forward_thread()
 
         x, y, z = 1, 2, 3
@@ -1043,7 +1053,11 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
         handle.bind_forward_thread()
 
         x, y, z = 1, 2, 3

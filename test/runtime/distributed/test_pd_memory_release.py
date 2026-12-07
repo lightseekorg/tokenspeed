@@ -39,7 +39,9 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=5, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 @pytest.mark.parametrize(
@@ -232,7 +234,7 @@ def _projection_sleep_worker(rank, rendezvous, row_parallel):
         collective_global_num_tokens=[rows] * world,
     )
     executor = ProjectionExecutor(runner, inputs, ctx)
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     host = HostDataPlane(
         handle,
         profiler=None,

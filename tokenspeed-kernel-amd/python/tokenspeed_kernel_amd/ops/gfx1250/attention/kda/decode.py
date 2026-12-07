@@ -126,8 +126,8 @@ def _kda_value_panels(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=[
         "MIXED_ROW_STRIDE",
-        "ORIGINAL_QKV_ROW_STRIDE",
-        "CONV_POOL_PAGE_STRIDE",
+        "QKV_RING_SLOT_STRIDE",
+        "QKV_RING_HEAD_STRIDE",
         "GATE_ROW_STRIDE",
         "F_A_ROW_STRIDE",
         "BETA_ROW_STRIDE",
@@ -144,7 +144,6 @@ def _kda_value_panels(
         "query_stride",
         "slot_count",
         "slot_stride",
-        "stamp_slots",
         "u_channel_stride",
         "k_channel_stride",
         "d_page_stride",
@@ -158,9 +157,9 @@ def _kda_value_panels(
 )
 def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     mixed_qkv: tl.const,
-    original_qkv,
+    qkv_ring,
     conv_weights: tl.const,
-    conv_pool: tl.const,
+    qkv_ring_heads: tl.const,
     raw_g: tl.const,
     f_a_out,
     f_b_weight: tl.const,
@@ -169,8 +168,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     read_indices: tl.const,
     output,
     correction,
-    metadata,
-    stamps,
     query_start_loc,
     retained_key,
     retained_decay,
@@ -195,7 +192,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     read_stride,
     query_stride,
     slot_count,
-    stamp_slots,
     total_rows,
     a_log: tl.const,
     dt_bias: tl.const,
@@ -207,17 +203,15 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     VALUE_SPLITS: gl.constexpr,
     PANEL: gl.constexpr,
     MIXED_ROW_STRIDE,
-    ORIGINAL_QKV_ROW_STRIDE,
+    QKV_RING_SLOT_STRIDE,
     CONV_WEIGHT_ROW_STRIDE: gl.constexpr,
     CONV_WEIGHT_COL_STRIDE: gl.constexpr,
-    CONV_POOL_PAGE_STRIDE,
-    CONV_POOL_CHANNEL_STRIDE: gl.constexpr,
-    CONV_POOL_HISTORY_STRIDE: gl.constexpr,
+    QKV_RING_HEAD_STRIDE,
+    QKV_RING_ROW_STRIDE: gl.constexpr,
     GATE_ROW_STRIDE,
     F_A_ROW_STRIDE,
     BETA_ROW_STRIDE,
     CAPACITY: gl.constexpr,
-    STAMP_CAPACITY: gl.constexpr,
     STATE_POOL_PAGE_STRIDE,
     NUM_POOL_SLOTS,
     HAS_LOWER_BOUND: gl.constexpr,
@@ -297,19 +291,14 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     output_base = (token_base * H + head_idx) * D
 
     read_idx = gl.load(read_indices + sequence_idx * read_stride)
-    # Issue the record metadata with the read index so the state loads wait on
-    # one round trip rather than two.
-    stamp_slot = sequence_idx.to(gl.int64)
-    generation = stamp_slot * 0
-    stamp_start = generation
-    if metadata is not None:
-        stamp_slot = gl.load(metadata + sequence_idx * 3)
-        generation = gl.load(metadata + sequence_idx * 3 + 1)
-        stamp_start = gl.load(metadata + sequence_idx * 3 + 2)
     recurrent_idx = gl.load(live_indices + sequence_idx.to(gl.int64) * live_stride).to(
         gl.int64
     )
     slot = gl.load(record_slots + sequence_idx.to(gl.int64) * slot_stride).to(gl.int64)
+    # The prepare's snapshot: the ring row of this request's first candidate.
+    qkv_ring_head = gl.load(
+        qkv_ring_heads + sequence_idx.to(gl.int64) * QKV_RING_HEAD_STRIDE
+    ).to(gl.int64)
     # Candidates append after the request slot's accepted records. Every
     # layer shares the slot's count; one outside
     # [0, CAPACITY - TOKENS_PER_SEQUENCE] overflowed, and the prepare folded
@@ -338,17 +327,16 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                 )
         return
 
+    RING: gl.constexpr = TOKENS_PER_SEQUENCE + 3
     valid = (
-        (stamp_slot >= 0)
-        & (stamp_slot < stamp_slots)
-        & (stamp_start >= 0)
-        & (generation >= 0)
+        (qkv_ring_head >= 0)
+        & (qkv_ring_head < RING)
         & (start >= 0)
         & (token_count >= 0)
         & (token_count <= TOKENS_PER_SEQUENCE)
         & (start + token_count <= CAPACITY)
     )
-    gl.device_assert(valid, "invalid replay metadata")
+    gl.device_assert(valid, "invalid retained history bounds")
     if not valid:
         return
     if token_count == 0:
@@ -358,7 +346,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # masked stores consume those rows.
     last_row = token_base + token_count - 1
 
-    read_page_offset = read_idx.to(gl.int64)
     read_base = recurrent_idx * STATE_POOL_PAGE_STRIDE + head_idx * D * D
     panel_value_offsets = gl.arange(0, PANEL, layout=value_layout)
 
@@ -384,22 +371,23 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # Decay lanes use Q as an in-bounds dummy address and skip state writes.
     qkv_channel, slot_id, local_offset, is_decay = _kda_qkvd_indices(head_idx, H, D)
 
+    # The slot's ring keeps the 3 inputs before the window at rows
+    # (head - 3 + i) mod RING, and takes candidate t at row (head + t) mod RING.
+    qkv_ring_rows = qkv_ring + slot * QKV_RING_SLOT_STRIDE
+    history_row0 = qkv_ring_head - 3
+    history_row0 = gl.where(history_row0 < 0, history_row0 + RING, history_row0)
+    history_row1 = qkv_ring_head - 2
+    history_row1 = gl.where(history_row1 < 0, history_row1 + RING, history_row1)
+    history_row2 = qkv_ring_head - 1
+    history_row2 = gl.where(history_row2 < 0, history_row2 + RING, history_row2)
     qkv_history0 = gl.load(
-        conv_pool
-        + read_page_offset * CONV_POOL_PAGE_STRIDE
-        + qkv_channel * CONV_POOL_CHANNEL_STRIDE
+        qkv_ring_rows + history_row0 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
     qkv_history1 = gl.load(
-        conv_pool
-        + read_page_offset * CONV_POOL_PAGE_STRIDE
-        + qkv_channel * CONV_POOL_CHANNEL_STRIDE
-        + CONV_POOL_HISTORY_STRIDE
+        qkv_ring_rows + history_row1 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
     qkv_history2 = gl.load(
-        conv_pool
-        + read_page_offset * CONV_POOL_PAGE_STRIDE
-        + qkv_channel * CONV_POOL_CHANNEL_STRIDE
-        + 2 * CONV_POOL_HISTORY_STRIDE
+        qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
     qkv_weight_base = conv_weights + qkv_channel * CONV_WEIGHT_ROW_STRIDE
     weight0 = gl.load(qkv_weight_base)
@@ -465,17 +453,18 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
             projected_decay.index(token_offset).store(decay_value)
 
     for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-        token_idx = token_base + token_offset
         qkv_input_raw = qkv_inputs[token_offset]
         live = token_offset < token_count
-        if original_qkv is not None:
-            # One value split retains the pre-convolution bytes for commit.
-            cdna5.buffer_store(
-                qkv_input_raw,
-                original_qkv + token_idx * ORIGINAL_QKV_ROW_STRIDE,
-                qkv_channel,
-                mask=(slot_id != 3) & owner_split & live,
-            )
+        # One value split retains the pre-convolution bytes for commit, in
+        # the candidate's ring row.
+        kept_row = qkv_ring_head + token_offset
+        kept_row = gl.where(kept_row >= RING, kept_row - RING, kept_row)
+        cdna5.buffer_store(
+            qkv_input_raw.to(qkv_ring.dtype.element_ty),
+            qkv_ring_rows + kept_row * QKV_RING_ROW_STRIDE,
+            qkv_channel,
+            mask=(slot_id != 3) & owner_split & live,
+        )
         qkv_input = qkv_input_raw.to(gl.float32)
         qkv_value = _kda_conv_step(
             qkv_history0,
@@ -508,19 +497,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         qkv_history0 = qkv_history1
         qkv_history1 = qkv_history2
         qkv_history2 = qkv_input
-
-    # Stamp the whole window at once; a guarded pair per token costs a branch
-    # and its memory wait each.
-    if stamps is not None and head_idx == 0 and value_split_idx == 0:
-        stamp_offsets = gl.arange(0, TOKEN_WIDTH, layout=compact_layout)
-        stamp_positions = stamp_start + stamp_offsets
-        stamp = (
-            stamps
-            + (stamp_slot * STAMP_CAPACITY + stamp_positions % STAMP_CAPACITY) * 2
-        )
-        stamp_live = stamp_offsets < token_count
-        gl.store(stamp, stamp_positions, mask=stamp_live)
-        gl.store(stamp + 1, stamp_positions * 0 + generation, mask=stamp_live)
 
     q_values = ()
     k_values = ()
@@ -662,9 +638,9 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
 def _launch_kda_verify_gfx1250(
     *,
     mixed_qkv: torch.Tensor,
-    original_qkv: torch.Tensor | None,
+    qkv_ring: torch.Tensor,
+    qkv_ring_heads: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_pool: torch.Tensor,
     raw_g: torch.Tensor | None,
     beta_logits: torch.Tensor,
     A_log: torch.Tensor,
@@ -672,8 +648,6 @@ def _launch_kda_verify_gfx1250(
     state_pool: torch.Tensor,
     read_indices: torch.Tensor,
     correction: torch.Tensor,
-    record_metadata: torch.Tensor,
-    record_stamps: torch.Tensor,
     query_start_loc: torch.Tensor,
     num_heads: int,
     head_dim: int,
@@ -697,14 +671,14 @@ def _launch_kda_verify_gfx1250(
         return output
     if (
         conv_weights.shape != (3 * num_heads * head_dim, 4)
-        or conv_pool.ndim != 3
-        or conv_pool.shape[1] < 3 * num_heads * head_dim
-        or conv_pool.shape[2] != 3
-        or conv_pool.stride()[1:] != (3, 1)
+        or qkv_ring.ndim != 3
+        or qkv_ring.shape[1:] != (draft_token_num + 3, 3 * num_heads * head_dim)
+        or qkv_ring.stride(2) != 1
         or state_pool.stride()[1:] != (head_dim * head_dim, head_dim, 1)
     ):
         raise ValueError(
-            "fused KDA verify requires four-tap convolution and V-major state"
+            "fused KDA verify requires four-tap convolution, a window + 3 row "
+            "pre-convolution ring and V-major state"
         )
     value_splits = _kda_value_splits(batch)
     head_programs = num_heads
@@ -714,9 +688,9 @@ def _launch_kda_verify_gfx1250(
         )
     gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250[(head_programs, batch)](
         mixed_qkv,
-        original_qkv,
+        qkv_ring,
         conv_weights,
-        conv_pool,
+        qkv_ring_heads,
         raw_g,
         f_a_out,
         f_b_weight,
@@ -725,8 +699,6 @@ def _launch_kda_verify_gfx1250(
         read_indices,
         output,
         correction,
-        record_metadata,
-        record_stamps,
         query_start_loc,
         retained_key,
         retained_decay,
@@ -751,7 +723,6 @@ def _launch_kda_verify_gfx1250(
         read_indices.stride(0),
         query_start_loc.stride(0),
         correction.shape[0],
-        read_indices.numel() if record_stamps is None else record_stamps.shape[0],
         mixed_qkv.shape[0],
         A_log,
         dt_bias,
@@ -763,19 +734,15 @@ def _launch_kda_verify_gfx1250(
         VALUE_SPLITS=value_splits,
         PANEL=_kda_verify_panel_rows(value_splits),
         MIXED_ROW_STRIDE=mixed_qkv.stride(0),
-        ORIGINAL_QKV_ROW_STRIDE=(0 if original_qkv is None else original_qkv.stride(0)),
+        QKV_RING_SLOT_STRIDE=qkv_ring.stride(0),
         CONV_WEIGHT_ROW_STRIDE=conv_weights.stride(0),
         CONV_WEIGHT_COL_STRIDE=conv_weights.stride(1),
-        CONV_POOL_PAGE_STRIDE=conv_pool.stride(0),
-        CONV_POOL_CHANNEL_STRIDE=conv_pool.stride(1),
-        CONV_POOL_HISTORY_STRIDE=conv_pool.stride(2),
+        QKV_RING_HEAD_STRIDE=qkv_ring_heads.stride(0),
+        QKV_RING_ROW_STRIDE=qkv_ring.stride(1),
         GATE_ROW_STRIDE=0 if raw_g is None else raw_g.stride(0),
         F_A_ROW_STRIDE=0 if f_a_out is None else f_a_out.stride(0),
         BETA_ROW_STRIDE=beta_logits.stride(0),
         CAPACITY=correction.shape[2],
-        STAMP_CAPACITY=(
-            correction.shape[2] if record_stamps is None else record_stamps.shape[1]
-        ),
         STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
         NUM_POOL_SLOTS=state_pool.shape[0],
         HAS_LOWER_BOUND=lower_bound is not None,
@@ -797,9 +764,9 @@ __all__ = [
 def launch_gluon_kda_retained_verify_gfx1250(
     *,
     mixed_qkv,
-    original_qkv,
+    qkv_ring,
+    qkv_ring_heads,
     conv_weights,
-    conv_pool,
     raw_g,
     f_a_out,
     f_b_weight,
@@ -815,19 +782,17 @@ def launch_gluon_kda_retained_verify_gfx1250(
     retained_length,
     live_indices,
     record_slots,
-    record_metadata,
-    record_stamps,
     num_heads,
     head_dim,
     draft_token_num,
     lower_bound,
 ):
-    """Verify from prepared live history while reading convolution at source."""
+    """Verify from prepared live history, convolving from the pre-convolution ring."""
     validate_kda_retained_verify(
         mixed_qkv,
-        original_qkv,
+        qkv_ring,
+        qkv_ring_heads,
         conv_weights,
-        conv_pool,
         raw_g,
         f_a_out,
         f_b_weight,
@@ -843,17 +808,15 @@ def launch_gluon_kda_retained_verify_gfx1250(
         retained_length,
         live_indices,
         record_slots,
-        record_metadata,
-        record_stamps,
         num_heads,
         head_dim,
         draft_token_num,
     )
     return _launch_kda_verify_gfx1250(
         mixed_qkv=mixed_qkv,
-        original_qkv=original_qkv,
+        qkv_ring=qkv_ring,
+        qkv_ring_heads=qkv_ring_heads,
         conv_weights=conv_weights,
-        conv_pool=conv_pool,
         raw_g=raw_g,
         f_a_out=f_a_out,
         f_b_weight=f_b_weight,
@@ -864,8 +827,6 @@ def launch_gluon_kda_retained_verify_gfx1250(
         read_indices=read_indices,
         query_start_loc=query_start_loc,
         correction=correction,
-        record_metadata=record_metadata,
-        record_stamps=record_stamps,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,

@@ -45,7 +45,14 @@ class _ContractPool:
                 )
             ),
         )
-        self.arena = SimpleNamespace(runtime_contract=contract)
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
+        self.arena = SimpleNamespace(
+            runtime_contract=contract,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         self._components = components
         self.state_group_by_layer = {
             layer_id: group_id for layer_id, (group_id, _, _) in components.items()
@@ -1523,8 +1530,7 @@ class TestPrefillStateGuardPagesGPUTest:
             backend.bind_request_stop_flags(
                 torch.zeros(
                     RequestSlotLayout(8).capacity, dtype=torch.bool, device="cuda"
-                ),
-                torch.zeros(8, dtype=torch.int32, device="cuda"),
+                )
             )
             backend.bind_execution_slots(
                 torch.arange(1, 9, dtype=torch.int64, device="cuda")

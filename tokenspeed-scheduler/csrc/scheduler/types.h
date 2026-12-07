@@ -105,8 +105,8 @@ struct SchedulerConfig {
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
     bool HasSnapshotPool() const { return snapshot_allocator.total_pages > 1; }
     // The Host pool's blocks in its densest group: its usable parents times
-    // the largest host_group_packing. The bound on the Host credits of L3,
-    // the Disk tier and peer Host landings, which count blocks in any group:
+    // the largest host_group_packing. The bound on the Host credits of L3
+    // and the Disk tier, which count blocks in any group:
     // a hybrid model's read holds every KV page under the State checkpoint it
     // reaches.
     std::int64_t HostBlockCapacity() const {
@@ -269,6 +269,7 @@ struct SchedulerConfig {
     // means 16 * max_batch_size; at most kMaxCheckpointRetentionRequests.
     std::optional<std::int64_t> checkpoint_retention_requests;
     std::string prefix_cache_evict_policy{"lru"};
+    bool evict_host_tail_checkpoints_first{false};
     std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
     std::vector<double> prefix_cache_gds_disk_block_costs;
     PrefixCacheEvictionConfig ResolveEvictionConfig() const;

@@ -29,6 +29,8 @@ import numpy as np
 import pytest
 import torch
 
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 # ``test/`` (for ``ci_system``) and the repo root (for ``test.runtime.*``).
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)
@@ -308,7 +310,11 @@ def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
 
     leaf = object.__new__(Leaf)
     configure_prefill(leaf)
-    leaf.cache_pool = object()
+    leaf.cache_pool = SimpleNamespace(
+        arena=SimpleNamespace(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+    )
     leaf.forward_metadata = metadata("cuda", 1)
     full = object.__new__(Leaf)
     full.forward_metadata = None
@@ -333,7 +339,9 @@ def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
 
     forward()
     torch.cuda.synchronize()
-    ordinary = BreakableCapture()
+    ordinary = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     with ordinary:
         forward()
     assert ordinary.num_segments == 7  # Three eager breaks + four graphs.
@@ -341,7 +349,9 @@ def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
     retained = leaf.forward_metadata
     forward()
     torch.cuda.synchronize()
-    merged = BreakableCapture()
+    merged = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     with merged:
         output = forward()
     assert merged.num_segments == 3  # Only full attention remains an eager break.
@@ -384,7 +394,11 @@ def test_eager_and_capture_use_the_same_metadata_contract_without_retaining_eage
 
     backend = object.__new__(KdaAttnBackend)
     configure_prefill(backend)
-    backend.cache_pool = object()
+    backend.cache_pool = SimpleNamespace(
+        arena=SimpleNamespace(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+    )
     original = metadata("cuda", 1)
     backend.forward_metadata = original
     backend.prepare_prefill_metadata(8, 1, ForwardMode.EXTEND, capture=False)
@@ -471,10 +485,14 @@ def test_outer_graph_replays_lengths_pages_and_states(
     correction.copy_((0.01 * torch.arange(1, 11, device="cuda")).view(10, 1, 1, 1))
     key.fill_(0.02)
     decay.fill_(0.9)
-    # The accepted count every layer shares; this forward's only KDA layer
-    # gathers with it and then clears it.
-    length = torch.zeros(10, 1, device="cuda", dtype=torch.int32)
-    backend._replay_length = length
+    # The accepted count and ring state every layer shares; this forward's
+    # only KDA layer gathers with the count and then clears both.
+    backend._retained_slot_state = torch.zeros(10, 2, device="cuda", dtype=torch.int32)
+    length = backend._replay_length = backend._retained_slot_state[:, :1]
+    # Each slot's pre-convolution ring, unseeded: the pages hold the windows.
+    backend._qkv_ring = torch.zeros(
+        10, 1, 4, 3 * channels, device="cuda", dtype=torch.bfloat16
+    )
     # InputBuffers.execution_slots_buf, as the executor binds it for max_bs 8:
     # each row's execution slot, the padding slot 9 past the batch. The
     # captured gather reads it in place.
@@ -483,7 +501,13 @@ def test_outer_graph_replays_lengths_pages_and_states(
     backend._state_layer_ids = lambda: [0]
     backend.__dict__.update(
         is_draft=False,
-        cache_pool=object(),
+        cache_pool=SimpleNamespace(
+            arena=SimpleNamespace(
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    False, device="cuda"
+                )
+            )
+        ),
         kda_backend=backend_name,
         kda_recurrent_layout="v_major",
         # As _publish_cache_pool: only a plan-taking kernel gets a shared plan.
@@ -641,6 +665,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
     cases.append(([1] * batch_size, [0] * batch_size))
     # Exercise the real outer startup loop and shared-pool ownership.
     owner = object.__new__(PrefillGraph)
+    owner.memory_saver_adapter = backend.cache_pool.arena.memory_saver_adapter
     # KDA has no CED narrowing; the split encoder/decoder capture stays off.
     owner._narrowing = None
     owner.config = SimpleNamespace(
@@ -849,10 +874,17 @@ def test_plain_metadata_norms_the_zero_padded_bucket():
     )
     backend = object.__new__(KdaAttnBackend)
     configure_prefill(backend)
-    backend._replay_length = torch.zeros(4, 1, device="cuda", dtype=torch.int32)
+    backend._retained_slot_state = torch.zeros(4, 2, device="cuda", dtype=torch.int32)
+    backend._replay_length = backend._retained_slot_state[:, :1]
     backend.__dict__.update(
         is_draft=False,
-        cache_pool=object(),
+        cache_pool=SimpleNamespace(
+            arena=SimpleNamespace(
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    False, device="cuda"
+                )
+            )
+        ),
         kda_backend="auto",
         kda_recurrent_layout=kda_recurrent_layout(),
     )
@@ -1411,7 +1443,11 @@ def kimi_host_cache():
     model_executor._cache_runtime_contract = pool.arena.runtime_contract
     model_executor._cache_kvp_rank = 0
     model_executor.drafter = None
-    handle = DeviceHandle(model_executor, host_cache_executor=executor)
+    handle = DeviceHandle(
+        model_executor,
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
     handle.bind_forward_thread()
 
     leaf = object.__new__(Leaf)
@@ -1675,7 +1711,9 @@ def test_an_inline_kda_replay_reads_a_loaded_state_after_the_load(kimi_host_cach
     leaf.prepare_prefill_metadata(_BUCKET, 1, ForwardMode.EXTEND, capture=True)
     forward()
     torch.cuda.synchronize()
-    inline = BreakableCapture()
+    inline = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     with maybe_inference_mode(), inline:
         inline_output = forward()
     assert inline.num_segments == 1

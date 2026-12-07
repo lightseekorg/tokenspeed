@@ -24,6 +24,10 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
+    gated_residual_prefill_packed_rows,
+    try_gated_residual_prefill,
+)
 from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
@@ -39,7 +43,8 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 # The Blackwell launcher instantiates aligned hidden sizes in [4096, 8192].
 # Its block-residual source stride is passed to CUDA as a signed 32-bit int.
-# AMD Gluon currently specializes Kimi K3's H=7168 fused-output-norm path.
+# AMD Gluon currently specializes Kimi K3's H=7168; the gfx1250 kernel also
+# requires the fused output norm, which its traits declare.
 _MAX_BLACKWELL_TOKENS = ((1 << 31) - 1) // 7168
 _MAX_AMD_GLUON_TOKENS = 65536
 _MAX_N = 12
@@ -108,11 +113,7 @@ def select_attn_res_fwd_kernel(
     )
     platform = Platform.get()
     if platform.is_cdna4 or platform.is_cdna5:
-        eligible = (
-            hidden_size == 7168
-            and out_norm_weight is not None
-            and 1 <= tokens <= _MAX_AMD_GLUON_TOKENS
-        )
+        eligible = hidden_size == 7168 and 1 <= tokens <= _MAX_AMD_GLUON_TOKENS
     else:
         eligible = (
             4096 <= hidden_size <= 8192
@@ -1250,6 +1251,7 @@ __all__ = [
     "boundary_gathers_mailbox",
     "gated_residual_combine",
     "gated_residual_mix",
+    "gated_residual_prefill_packed_rows",
     "mhc_apply_pre",
     "mhc_apply_pre_quantize_fp8",
     "mhc_fused_hc",
@@ -1264,6 +1266,7 @@ __all__ = [
     "prepare_mhc_decode_weight",
     "residual_gate_coefficients",
     "set_gated_residual_workspace_region",
+    "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",

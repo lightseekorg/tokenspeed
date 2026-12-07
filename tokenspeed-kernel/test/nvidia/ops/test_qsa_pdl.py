@@ -839,8 +839,8 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 
     if not has_ragged_decode_topk():
         pytest.skip("CUDA persistent top-k is unavailable")
-    # Exercise the supported TS_DSA_DECODE_TOPK_CUTEDSL=0 configuration.
-    monkeypatch.setattr(dsa, "_CUTE_DSL_DECODE_TOPK_ENABLED", False)
+    # Exercise the persistent top-k, which the decode leaf takes where GVR does not run.
+    monkeypatch.setattr(dsa, "has_gvr_topk", lambda: False)
     torch.manual_seed(397)
     page, heads, dim, topk = 64, 32, 128, 512
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -892,6 +892,81 @@ def test_dsa_persistent_decode_preserves_global_pdl(
         selected = actual.sort(dim=1).values
         assert (selected[:, 1:] > selected[:, :-1]).all()
         torch.testing.assert_close(actual_counts, torch.full_like(actual_counts, topk))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "prefill,dtype,columns",
+    [
+        (False, torch.bfloat16, 515),  # near-K complement
+        (False, torch.bfloat16, 4096),
+        # Exercise code-radix, PCW cluster and reg_clus on SM103.
+        (False, torch.bfloat16, 6144),
+        (False, torch.bfloat16, 8192),
+        (False, torch.bfloat16, 65536),
+        (False, torch.float32, 4096),
+        (True, torch.bfloat16, 8192),
+        (True, torch.float32, 8192),
+    ],
+)
+def test_gvr_topk_waits_for_scores_and_lengths(
+    enabled, prefill, dtype, columns, restore_pdl
+):
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from utils import assert_no_cute_compile
+
+    if not cute_dsl.has_gvr_topk():
+        pytest.skip("requires GVR top-k")
+    rows, k = 4, 512
+    starts = (
+        torch.arange(rows, device="cuda", dtype=torch.int32)
+        if prefill
+        else torch.zeros(rows, device="cuda", dtype=torch.int32)
+    )
+    ends = torch.full_like(starts, columns)
+    scores = torch.empty(
+        rows, (columns + 7) // 8 * 8, dtype=dtype, device="cuda"
+    ).normal_()
+    inputs = (scores, starts, ends)
+    logits, lo, hi = targets = tuple(torch.empty_like(t) for t in inputs)
+    out = torch.empty(rows, k, device="cuda", dtype=torch.int32)
+
+    def select():
+        _publish(inputs, targets)
+        if prefill:
+            cute_dsl.gvr_prefill_topk(logits, lo, hi, max_row_keys=columns, out=out)
+        else:
+            cute_dsl.gvr_decode_topk(
+                logits, hi, q_len_per_req=1, max_seq_len=columns, out=out
+            )
+
+    pdl_enabled(enabled)
+    select()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with assert_no_cute_compile(), torch.cuda.graph(graph):
+        select()
+    _check_graph_edges(graph, enabled)
+    pdl_enabled(not enabled)
+    for short in (0, k - 1):
+        ends[0] = short
+        scores.normal_()
+        logits.fill_(float("nan"))
+        lo.fill_(columns)
+        hi.zero_()
+        graph.replay()
+        assert torch.equal(out[0, :short], torch.arange(short, device="cuda"))
+        assert (out[0, short:] == -1).all()
+        for row in range(1, rows):
+            values = scores[row, int(starts[row]) : columns].float()
+            indices = out[row].long()
+            assert ((indices >= 0) & (indices < values.numel())).all()
+            assert indices.unique().numel() == k
+            torch.testing.assert_close(
+                values[indices].sort().values,
+                values.topk(k).values.flip(0),
+                rtol=0,
+                atol=0,
+            )
 
 
 @pytest.mark.parametrize("enabled", [False, True])

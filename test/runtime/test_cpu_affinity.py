@@ -1,0 +1,194 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+from contextlib import contextmanager
+from dataclasses import replace
+from test.ci_system.ci_register import register_cuda_ci
+
+import pytest
+from tokenspeed_kernel import platform as kernel_platform
+from tokenspeed_kernel.platform import ArchVersion, PlatformInfo
+
+from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.utils import common
+from tokenspeed.runtime.utils.launcher import prepare_worker_start_context
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+
+class _Process:
+    """Affinity is unavailable on macOS; keep state as a Linux task would."""
+
+    pid = 123
+
+    def __init__(self, cpus):
+        self.cpus = list(cpus)
+
+    def cpu_affinity(self, cpus=None):
+        if cpus is not None:
+            self.cpus = list(cpus)
+        return list(self.cpus)
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
+    monkeypatch.setenv("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", "false")
+    monkeypatch.delenv("CPU_AFFINITY_CONF", raising=False)
+    process = _Process(range(8))
+    monkeypatch.setattr(common.psutil, "Process", lambda: process)
+    monkeypatch.setattr(common.psutil, "cpu_count", lambda: 8)
+    platform = PlatformInfo(
+        vendor="nvidia",
+        arch_version=ArchVersion(9, 1),
+        device_name="test",
+        device_count=2,
+        total_memory=0,
+        memory_bandwidth=0,
+        sm_count=0,
+        max_threads_per_sm=0,
+        max_shared_memory_per_sm=0,
+        numa_cpu_affinity=((0, 1, 4, 5), (2, 3, 6, 7)),
+    )
+    return process, platform
+
+
+@pytest.mark.parametrize("vendor", ["nvidia", "amd"])
+def test_worker_binding_is_vendor_scoped(monkeypatch, worker, vendor):
+    process, platform = worker
+    monkeypatch.setattr(
+        common, "current_platform", lambda: replace(platform, vendor=vendor)
+    )
+    common.maybe_set_numa_aware_cpu_affinity(1)
+    assert process.cpus == ([2, 3, 6, 7] if vendor != "amd" else list(range(8)))
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_disabled_or_externally_constrained_affinity_is_preserved(
+    monkeypatch, worker, restricted
+):
+    process, platform = worker
+    if restricted:
+        process.cpus = [1, 3, 5, 7]
+    else:
+        monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
+    original = process.cpus[:]
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
+    common.maybe_set_numa_aware_cpu_affinity(0)
+    assert process.cpus == original
+
+
+def test_pta_affinity_configuration_does_not_change_nvidia(monkeypatch, worker):
+    process, platform = worker
+    monkeypatch.setenv("CPU_AFFINITY_CONF", "2")
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
+    common.maybe_set_numa_aware_cpu_affinity(0)
+    assert process.cpus == [0, 1, 4, 5]
+
+
+@pytest.mark.parametrize("device_id,affinity", [(0, ()), (0, ((),)), (2, ((0, 1),))])
+def test_unknown_device_affinity_is_not_guessed(
+    monkeypatch, worker, device_id, affinity
+):
+    process, platform = worker
+    monkeypatch.setattr(
+        common,
+        "current_platform",
+        lambda: replace(platform, numa_cpu_affinity=affinity),
+    )
+    common.maybe_set_numa_aware_cpu_affinity(device_id)
+    assert process.cpus == list(range(8))
+
+
+def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
+    process, platform = worker
+
+    def affinity(cpus=None):
+        if cpus is not None:
+            raise PermissionError("affinity denied")
+        return list(range(8))
+
+    monkeypatch.setattr(process, "cpu_affinity", affinity)
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
+    with pytest.raises(PermissionError):
+        common.maybe_set_numa_aware_cpu_affinity(0)
+    assert process.cpus == list(range(8))
+
+
+@pytest.mark.parametrize(
+    "device,npu_flag,gpu_flag,expected",
+    [
+        ("npu", None, "false", [4, 2]),
+        ("npu", "true", "false", [4, 2]),
+        ("npu", "false", "true", [None, None]),
+        ("cuda", "true", "true", [None, None]),
+    ],
+)
+def test_npu_spawn_policy_is_independent(
+    monkeypatch, device, npu_flag, gpu_flag, expected
+):
+    switch = "TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY"
+    if npu_flag is None:
+        monkeypatch.delenv(switch, raising=False)
+    else:
+        monkeypatch.setenv(switch, npu_flag)
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", gpu_flag)
+    bound = []
+    configured = []
+
+    @contextmanager
+    def bind(device_id):
+        bound.append(device_id)
+        try:
+            yield
+        finally:
+            bound.pop()
+
+    def prepare(device_ids, reserve):
+        assert device_ids == (2, 4)
+        return bind
+
+    @contextmanager
+    def configure():
+        configured.append(True)
+        try:
+            yield
+        finally:
+            configured.pop()
+
+    monkeypatch.setattr(kernel_platform, "prepare_npu_worker_cpu_affinity", prepare)
+    mapping = Mapping(world_size=2, base_gpu_id=2, gpu_id_step=2)
+    start_context = prepare_worker_start_context(device, mapping, 2, configure)
+    observed = []
+    for rank, expected_id in zip((1, 0), expected):
+        # Only an enabled NPU policy needs a resolved rank to look up its device.
+        rank_mapping = Mapping(
+            rank=rank if expected_id is not None else None,
+            world_size=2,
+            base_gpu_id=2,
+            gpu_id_step=2,
+        )
+        with pytest.raises(FileNotFoundError):
+            with start_context(rank_mapping):
+                assert configured
+                observed.append(bound[-1] if bound else None)
+                raise FileNotFoundError("missing worker executable")
+        assert not configured and not bound
+    assert observed == expected

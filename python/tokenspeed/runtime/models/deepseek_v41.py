@@ -69,7 +69,7 @@ from collections import Counter
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import dataclass, replace
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
@@ -199,6 +199,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     resolve_engram_host_alloc,
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
+from tokenspeed.runtime.models.deepseek_v41_monokernel import DeepseekV41Monokernel
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
 from tokenspeed.runtime.moe.expert_location import (
     ModelConfigForExpertLocation,
@@ -762,6 +763,24 @@ def _v41_hc_input(x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm) -> torch.Te
     )
 
 
+def _decode_all_reduce_rows() -> int:
+    """Rows of the largest decode or verify forward: the batch bound times
+    the verify width, which also bounds the DSpark draft's query rows."""
+    args = global_server_args_dict
+    rows = _decode_requests()
+    if args["speculative_algorithm"]:
+        rows *= int(args["speculative_num_draft_tokens"])
+    return rows
+
+
+def _decode_requests() -> int:
+    """Requests of the largest decode forward (``max_num_seqs`` per DP rank)."""
+    args = global_server_args_dict
+    return max(
+        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
+    )
+
+
 def _max_forward_tokens() -> int:
     """The most tokens one forward carries, as execution/device.py sizes it."""
     args = global_server_args_dict
@@ -771,12 +790,7 @@ def _max_forward_tokens() -> int:
         if chunk > 0
         else int(args["max_prefill_tokens"]) + int(args["max_model_len"])
     )
-    decode_rows = max(
-        int(args["max_cudagraph_capture_size"] or 0), int(args["max_num_seqs"] or 0)
-    )
-    if args["speculative_algorithm"]:
-        decode_rows *= int(args["speculative_num_draft_tokens"])
-    return max(tokens, decode_rows)
+    return max(tokens, _decode_all_reduce_rows())
 
 
 def _warmup_compressors(
@@ -963,6 +977,181 @@ def _all_reduce_output(
     if not can_acquire_all_reduce_outputs((shape,), like, group):
         return None
     return acquire_all_reduce_outputs((shape,), like, group)[0]
+
+
+# Producer-direct capacity bound for the decode all-reduces: covers c128 at
+# verify width 6 with hidden 5120 BF16, inside Iris's minimum heap.
+_IRIS_PRODUCER_DIRECT_MAX_BYTES = 8 << 20
+# Staged capacity bound: an 8192-token prefill chunk at the Engram width 6144.
+# A group's staged buffers take about 3.3x this in symmetric heap; larger
+# payloads, as from a forward without chunked prefill, keep RCCL.
+_IRIS_STAGED_MAX_BYTES = 96 << 20
+
+
+def _v41_all_reduce_capacities(
+    mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
+) -> dict[Group, tuple[int, int]]:
+    """Each group's gfx950 Iris all-reduce capacities for V4.1's largest forward.
+
+    wo_b and the MoE sum write straight into the all-reduce's symmetric
+    memory (``_all_reduce_output``), but only while the payload fits the
+    producer-direct buffer; the 1 MiB default holds 102 rows of hidden 5120,
+    so larger verify batches took RCCL. The producer-direct buffer covers the
+    largest decode forward, capped at ``_IRIS_PRODUCER_DIRECT_MAX_BYTES``.
+    Every other all-reduce stages its input, and past the 512 KiB staged
+    default it took RCCL: prefill's wo_b and MoE sums, the Engram embedding
+    reduce (``engram_width`` columns on the attention TP group) from 43 decode
+    rows, and the vocab-parallel embeddings from 52. The staged buffers cover
+    ``max_num_tokens`` rows of each group's widest reduce, capped at
+    ``_IRIS_STAGED_MAX_BYTES``.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Hidden width of the attention and MoE reductions.
+        engram_width: Columns of the Engram embedding reduce, or 0 when no
+            Engram layer reduces across attention TP.
+        max_num_tokens: Most tokens one forward carries.
+
+    Returns:
+        A dict mapping each group the backend lets Iris prepare to a
+        (staged_numel, producer_direct_numel) tuple of element capacities;
+        empty when no group is eligible, as off gfx950 or without the auto
+        backend.
+    """
+    if not current_platform().is_cdna4:
+        return {}
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    backend = get_global_backend()
+    if not isinstance(backend, AutoBackend):
+        return {}
+    itemsize = torch.bfloat16.itemsize
+    rows = min(
+        _decode_all_reduce_rows(),
+        max_num_tokens,
+        _IRIS_PRODUCER_DIRECT_MAX_BYTES // (hidden_size * itemsize),
+    )
+    producer_numel = max(
+        rows * hidden_size, backend.iris.producer_direct_max_bytes // itemsize
+    )
+    widths: dict[Group, int] = {}
+    if mapping.attn.head_tp_size > 1:
+        widths[mapping.attn.head_tp_group] = hidden_size
+    if mapping.moe.tp_ep_size > 1:
+        widths.setdefault(mapping.moe.tp_ep_group, hidden_size)
+    if mapping.attn.tp_size > 1:
+        group = mapping.attn.tp_group
+        widths[group] = max(widths.get(group, 0), hidden_size, engram_width)
+    # Declined groups (deterministic or batch-invariant collectives, a world
+    # the heap cannot map) keep RCCL and need no heap.
+    return {
+        group: (
+            min(max_num_tokens, _IRIS_STAGED_MAX_BYTES // (width * itemsize)) * width,
+            producer_numel,
+        )
+        for group, width in widths.items()
+        if backend.can_prepare_all_reduce_buffers(group, torch.bfloat16)
+    }
+
+
+def reserve_v41_all_reduce_heap(
+    mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
+) -> None:
+    """Reserve the Iris heap for V4.1's all-reduce states.
+
+    These are the states that prepare_v41_all_reduce_buffers creates with the
+    same arguments. The heap does not grow once created, and its creator
+    sizes it for one state only, so every group's staged buffers are reserved
+    up front, before anything (the decode monokernel) creates it. Groups with
+    a state already, as at the DSpark draft's call, reserve nothing.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Hidden width of the attention and MoE reductions.
+        engram_width: Columns of the Engram embedding reduce, or 0 when no
+            Engram layer reduces across attention TP.
+        max_num_tokens: Most rows (tokens) one forward carries.
+    """
+    capacities = _v41_all_reduce_capacities(
+        mapping, hidden_size, engram_width, max_num_tokens
+    )
+    if not capacities:
+        return
+    from tokenspeed_kernel.ops.communication.iris import (
+        IrisAllReduce,
+        reserve_iris_heap,
+    )
+
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+
+    iris_backend = get_global_backend().iris
+    dtype = torch.bfloat16
+    nbytes = sum(
+        IrisAllReduce.heap_bytes(staged_numel, producer_direct_numel, len(group), dtype)
+        + IrisAllReduce.lamport_heap_bytes(
+            staged_numel, producer_direct_numel, len(group), dtype
+        )
+        for group, (staged_numel, producer_direct_numel) in capacities.items()
+        if iris_backend.state(group, dtype) is None
+    )
+    if nbytes:
+        reserve_iris_heap("deepseek-v41-all-reduce", nbytes)
+
+
+def prepare_v41_all_reduce_buffers(
+    mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
+) -> bool:
+    """Size the gfx950 Iris all-reduces for V4.1's largest forward.
+
+    The capacities come from _v41_all_reduce_capacities. Call
+    reserve_v41_all_reduce_heap first. Collective: every rank decides alike,
+    before cache sizing and graph capture. The target and the DSpark draft
+    share the groups; the second call finds the states large enough.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Hidden width of the attention and MoE reductions.
+        engram_width: Columns of the Engram embedding reduce, or 0 when no
+            Engram layer reduces across attention TP.
+        max_num_tokens: Most rows (tokens) one forward carries.
+
+    Returns:
+        Whether a group was prepared.
+    """
+    capacities = _v41_all_reduce_capacities(
+        mapping, hidden_size, engram_width, max_num_tokens
+    )
+    if not capacities:
+        return False
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+
+    backend = get_global_backend()
+    dtype = torch.bfloat16
+    if any(backend.iris.state(group, dtype) is None for group in capacities):
+        from tokenspeed_kernel.ops.communication.iris import create_iris_heap
+
+        # At the minimum size plus the reservations, rather than sized for
+        # the first state alone.
+        create_iris_heap()
+    prepared = False
+    for group, (staged_numel, producer_direct_numel) in capacities.items():
+        # A state created earlier below these capacities raises: it cannot grow.
+        prepared = (
+            backend.prepare_all_reduce_buffers(
+                group,
+                staged_max_numel=staged_numel,
+                producer_direct_max_numel=producer_direct_numel,
+                dtype=dtype,
+            )
+            or prepared
+        )
+    if prepared:
+        logger.info(
+            "V4.1 Iris all-reduces prepared (staged, producer-direct elements): "
+            f"{list(capacities.values())}"
+        )
+    return prepared
 
 
 def _v41_hc_input_fp8(
@@ -2090,16 +2279,6 @@ class DeepseekV41Attention(nn.Module):
             else:
                 q = qr.new_empty((0, self.n_local_heads * self.head_dim))
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
-            if (
-                not fused_decode
-                and q.is_cuda
-                and mode.is_decode()
-                and self.head_dim == 512
-                and self.n_local_heads != self.n_kernel_heads
-            ):
-                q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
-            elif not fused_decode and q.shape[0]:
-                q = self.rotary_emb.apply_owned(q, positions, False)
             swa_rope_cache = None
             swa_norm_weight = None
             if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
@@ -2116,11 +2295,56 @@ class DeepseekV41Attention(nn.Module):
             elif swa.shape[0]:
                 swa = _attention_norm(swa, self.kv_norm)
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
+            swa_written = False
+            if (
+                not fused_decode
+                and q.is_cuda
+                and mode.is_decode()
+                and self.head_dim == 512
+                and self.n_local_heads != self.n_kernel_heads
+            ):
+                padded = None
+                # The query's RoPE and this step's SWA rows in one launch, on
+                # a backend that offers it.
+                write_with_query = getattr(backend, "write_decode_swa_with_query", None)
+                if (
+                    write_with_query is not None
+                    and swa_norm_weight is not None
+                    and rows.keep_rows is None
+                    and query_gather is None
+                ):
+                    padded = write_with_query(
+                        self.layer_id,
+                        swa,
+                        q,
+                        positions,
+                        requests,
+                        mode,
+                        swa_rope_cache=swa_rope_cache,
+                        swa_norm_weight=swa_norm_weight,
+                        swa_norm_eps=self.kv_norm.variance_epsilon,
+                        # The gfx950 attention takes the real heads: padding
+                        # would only add heads of zeros to its work.
+                        heads_out=(
+                            self.n_local_heads if current_platform().is_cdna4 else None
+                        ),
+                    )
+                swa_written = padded is not None
+                q = (
+                    padded
+                    if swa_written
+                    else rope_pad_query(
+                        q, positions, self.rotary_emb.cos_sin_cache, None
+                    )
+                )
+            elif not fused_decode and q.shape[0]:
+                q = self.rotary_emb.apply_owned(q, positions, False)
             if (
                 mode.is_decode()
                 and self.is_index_source
                 and rows.keep_rows is None
                 and query_gather is None
+                and not swa_written
             ):
                 # Publish this step's SWA rows on the main stream while the
                 # index branch still runs; forward_v41 then skips its write.
@@ -2388,6 +2612,25 @@ class V41HCPost:
         return v41_hc_post(self.x, residual, self.post, self.comb)
 
 
+@dataclass(frozen=True)
+class V41HCJoined:
+    """The next attention sublayer's boundary, computed by the producer
+    (a decode monokernel launch that ended with it): the residual it travels
+    with is complete, ``x`` is the attention input (normed), ``codes`` and
+    ``scales`` its group-32 E4M3 codes and UE8M0 scales, and ``pre``,
+    ``post``, ``comb`` are the attention sublayer's mixes."""
+
+    x: torch.Tensor
+    codes: torch.Tensor
+    scales: torch.Tensor
+    pre: torch.Tensor
+    post: torch.Tensor
+    comb: torch.Tensor
+
+    def finish(self, residual: torch.Tensor) -> torch.Tensor:
+        return residual
+
+
 _MHC_ATTN_MAX_ROWS = 16
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
@@ -2417,6 +2660,8 @@ def _v41_hc_post_pre(
     """
     if pending is None:
         return residual, None, None, None
+    if isinstance(pending, V41HCJoined):
+        return residual, pending.x, (pending.pre, pending.post, pending.comb), None
     if pending.reduce_group is not None:
         residual, x = all_reduce_mhc_norm(
             pending.x,
@@ -2559,6 +2804,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.register_parameter(f"hc_{name}_{suffix}", param)
         self.register_buffer("hc_attn_packed_weight", None, persistent=False)
         self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
+        # Set when --decode-monokernel launches this layer's FFN half.
+        self.monokernel: DeepseekV41Monokernel | None = None
 
     def prepare_decode_mhc_weights(self) -> None:
         # The packed join reads BF16 and changes the mixer's reduction order.
@@ -2640,95 +2887,41 @@ class DeepseekV41DecoderLayer(nn.Module):
                     defer_reduce=False,
                 )
             return residual[:0], pre_mix[:0], None, captured
+        if self.monokernel is not None and self.monokernel.serves(
+            ctx, hidden_states.shape[0], image_mask
+        ):
+            return self._forward_monokernel(
+                hidden_states,
+                pre_mix,
+                positions,
+                ctx,
+                rows,
+                pending_post,
+                capture_input,
+                # The next layer consumes its boundary fused (no Engram write
+                # or stage end before it): the launch ends with it.
+                allow_ffn_reduce_fusion,
+            )
         decode_hc = ctx.forward_mode.is_decode()
         can_overlap = (
             hidden_states.is_cuda
             and self.hc_stream_fork.aux_stream is not None
             and self.hc_stream_fork.aux_stream.device == hidden_states.device
         )
-        # Restrict attention HC overlap to decode so prefill and mixed batches
-        # never fork across an attention graph break, including during warmup.
-        # The FFN fork stays within its segment and is available in every phase.
-        attn_overlap = decode_hc and can_overlap
-        attn_method = self.attn.wq_a_wkv.quant_method
-        residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
-            hidden_states,
-            pre_mix,
-            pending_post,
-            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
-            packed_weight=(
-                self.hc_attn_packed_weight
-                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
-                else None
-            ),
-            norm=self.attn_norm,
-            hc_norm_eps=self.norm_eps,
-            hc_eps=self.hc_eps,
-            sinkhorn_iters=self.hc_sinkhorn_iters,
-            prefer_overlap=attn_overlap,
-            # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
-            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
-            and attn_method.projection_weight_scales is not None,
-        )
-        # The model applies Engram before entry. Taps read the completed stream
-        # even when MegaMHC also prepared this attention's input and coefficients.
-        captured = residual.mean(dim=1) if capture_input else None
-        overlap = attn_overlap and attn_mixes is None
         consumer = torch.cuda.current_stream() if can_overlap else None
-        if overlap:
-            residual.record_stream(self.hc_stream_fork.aux_stream)
-        with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
-            # Submit independent coefficients before the sublayer, also in eager.
-            with fork.branch():
-                if attn_mixes is None:
-                    attn_mixes = v41_hc_mixes(
-                        residual,
-                        self.hc_attn_fn,
-                        self.hc_attn_scale,
-                        self.hc_attn_base,
-                        self.norm_eps,
-                        self.hc_eps,
-                        self.hc_sinkhorn_iters,
-                    )
-            codes, scales = attn_quantized or (None, None)
-            if x is None:
-                if isinstance(
-                    self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
-                ):
-                    x, codes, scales = _v41_hc_input_fp8(
-                        residual, pre_mix, self.attn_norm
-                    )
-                else:
-                    x = _v41_hc_input(residual, pre_mix, self.attn_norm)
-            # wo_b returns contiguous BF16 with these rows and hidden width;
-            # CED narrows, while graph handoffs keep padding. HC mixes have
-            # fixed contiguous FP32 layouts, sliced with residual below.
-            # Unsupported fusion must not move all-reduce past the HC join.
-            attn_rows = (
-                rows.keep_rows.numel() if rows.keep_rows is not None else x.shape[0]
-            )
-            defer_attn = (
-                decode_hc
-                and self.attn.mapping.attn.head_tp_size > 1
-                and supports_all_reduce_mhc_norm(
-                    x if x.shape[0] == attn_rows else x[:attn_rows],
-                    self.ffn_norm.weight,
-                    self.attn.mapping.attn.head_tp_group,
-                )
-            )
-            x = self.attn(
+        residual, x, (attn_pre, post, comb), defer_attn, captured = (
+            self._attention_sublayer(
+                hidden_states,
+                pre_mix,
                 positions,
-                x,
                 ctx,
-                reduce_output=not defer_attn,
-                hidden_codes=codes,
-                hidden_scales=scales,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
                 decoder_view=decoder_view,
+                partial_output=False,
             )
-            attn_pre, post, comb = attn_mixes
-            if overlap:
-                for tensor in (attn_pre, post, comb):
-                    tensor.record_stream(consumer)
+        )
         if rows.keep_rows is not None:
             # Keep mHC's original split-K shape before selecting the tail.
             residual, post, comb, attn_pre = (
@@ -2811,6 +3004,160 @@ class DeepseekV41DecoderLayer(nn.Module):
             ),
             captured,
         )
+
+    def _forward_monokernel(
+        self,
+        hidden_states,
+        pre_mix,
+        positions,
+        ctx,
+        rows: V41RowPlan,
+        pending_post: V41HCPost | V41HCJoined | None,
+        capture_input: bool,
+        join_next: bool,
+    ):
+        """The attention sublayer, then the FFN half as one monokernel launch
+        from the attention's unreduced output. With ``join_next`` and a
+        launch packed with the next layer's boundary, the launch also
+        computes that boundary (``V41HCJoined``)."""
+        residual, partial, (attn_pre, post, comb), _, captured = (
+            self._attention_sublayer(
+                hidden_states,
+                pre_mix,
+                positions,
+                ctx,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
+                decoder_view=None,
+                partial_output=True,
+            )
+        )
+        join = join_next and self.monokernel.joins(self.layer_id)
+        residual, ffn_pre, ffn_post, ffn_comb, out, *joined = self.monokernel.run(
+            self.layer_id, residual, partial, post, comb, attn_pre, join
+        )
+        if join:
+            residual2, pre2, post2, comb2, x2, codes, scales = joined
+            joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2)
+            return residual2, ffn_pre, joined, captured
+        return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
+
+    def _attention_sublayer(
+        self,
+        hidden_states,
+        pre_mix,
+        positions,
+        ctx,
+        rows: V41RowPlan,
+        *,
+        pending_post: V41HCPost | None,
+        capture_input: bool,
+        decoder_view: V41DecoderView | None,
+        partial_output: bool,
+    ):
+        """Complete the pending post, then run the attention sublayer.
+
+        Returns the completed residual, the attention output, its sublayer's
+        (pre, post, comb) mixes, whether the output is still a TP partial, and
+        the input tap. With ``partial_output`` the output always stays the
+        rank's partial: the caller reduces it (a decode monokernel launch).
+        """
+        decode_hc = ctx.forward_mode.is_decode()
+        can_overlap = (
+            hidden_states.is_cuda
+            and self.hc_stream_fork.aux_stream is not None
+            and self.hc_stream_fork.aux_stream.device == hidden_states.device
+        )
+        # Restrict attention HC overlap to decode so prefill and mixed batches
+        # never fork across an attention graph break, including during warmup.
+        # The FFN fork stays within its segment and is available in every phase.
+        attn_overlap = decode_hc and can_overlap
+        attn_method = self.attn.wq_a_wkv.quant_method
+        residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
+            hidden_states,
+            pre_mix,
+            pending_post,
+            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            packed_weight=(
+                self.hc_attn_packed_weight
+                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+                else None
+            ),
+            norm=self.attn_norm,
+            hc_norm_eps=self.norm_eps,
+            hc_eps=self.hc_eps,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            prefer_overlap=attn_overlap,
+            # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
+            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
+            and attn_method.projection_weight_scales is not None,
+        )
+        # The model applies Engram before entry. Taps read the completed stream
+        # even when MegaMHC also prepared this attention's input and coefficients.
+        captured = residual.mean(dim=1) if capture_input else None
+        overlap = attn_overlap and attn_mixes is None
+        consumer = torch.cuda.current_stream() if can_overlap else None
+        if overlap:
+            residual.record_stream(self.hc_stream_fork.aux_stream)
+        with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
+            # Submit independent coefficients before the sublayer, also in eager.
+            with fork.branch():
+                if attn_mixes is None:
+                    attn_mixes = v41_hc_mixes(
+                        residual,
+                        self.hc_attn_fn,
+                        self.hc_attn_scale,
+                        self.hc_attn_base,
+                        self.norm_eps,
+                        self.hc_eps,
+                        self.hc_sinkhorn_iters,
+                    )
+            codes, scales = attn_quantized or (None, None)
+            if isinstance(pending_post, V41HCJoined) and isinstance(
+                attn_method, _ReferenceFp8LinearMethod
+            ):
+                # As _v41_hc_input_fp8 below: the launch quantized the input.
+                codes, scales = pending_post.codes, pending_post.scales
+            if x is None:
+                if isinstance(
+                    self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
+                ):
+                    x, codes, scales = _v41_hc_input_fp8(
+                        residual, pre_mix, self.attn_norm
+                    )
+                else:
+                    x = _v41_hc_input(residual, pre_mix, self.attn_norm)
+            # wo_b returns contiguous BF16 with these rows and hidden width;
+            # CED narrows, while graph handoffs keep padding. HC mixes have
+            # fixed contiguous FP32 layouts, sliced with residual below.
+            # Unsupported fusion must not move all-reduce past the HC join.
+            attn_rows = (
+                rows.keep_rows.numel() if rows.keep_rows is not None else x.shape[0]
+            )
+            defer_attn = partial_output or (
+                decode_hc
+                and self.attn.mapping.attn.head_tp_size > 1
+                and supports_all_reduce_mhc_norm(
+                    x if x.shape[0] == attn_rows else x[:attn_rows],
+                    self.ffn_norm.weight,
+                    self.attn.mapping.attn.head_tp_group,
+                )
+            )
+            x = self.attn(
+                positions,
+                x,
+                ctx,
+                reduce_output=not defer_attn,
+                hidden_codes=codes,
+                hidden_scales=scales,
+                decoder_view=decoder_view,
+            )
+            attn_pre, post, comb = attn_mixes
+            if overlap:
+                for tensor in (attn_pre, post, comb):
+                    tensor.record_stream(consumer)
+        return residual, x, (attn_pre, post, comb), defer_attn, captured
 
     def _ffn_context(self, ctx: ForwardContext) -> ForwardContext:
         if ctx.query_shard is None:
@@ -3147,6 +3494,8 @@ class DeepseekV41Model(nn.Module):
         self.decoder_uses_engram = any(
             layer_id > self.ced_decoder_start for layer_id in config.engram_layer_ids
         )
+        # Set when --decode-monokernel launches the layers' FFN halves.
+        self.monokernel: DeepseekV41Monokernel | None = None
 
     def initialize_engram(self, tokenizer) -> None:
         """Initialize the hash constants and publish shared tables after weight loading."""
@@ -3216,6 +3565,8 @@ class DeepseekV41Model(nn.Module):
                 None,
             )
         backend = ctx.attn_backend
+        if self.monokernel is not None:
+            self.monokernel.start_step()
         backend.begin_indexer_forward()
         # Decode builds the index sources' geometry on the auxiliary stream,
         # off the index layers' chains, and joins the builds at the end.
@@ -3250,6 +3601,8 @@ class DeepseekV41Model(nn.Module):
                 )
             )
         hidden, captured = self.decoder_forward(state, ctx)
+        if self.monokernel is not None:
+            self.monokernel.finish_step()
         output = self.finish_forward(hidden, captured, ctx)
         if geometry_builds is not None:
             for done in geometry_builds:
@@ -3587,7 +3940,7 @@ class DeepseekV41Model(nn.Module):
                     h = pending_post.finish(h)
         if h.shape[0] == 0:
             return h[:, 0, :], captured
-        return _norm(v41_hc_pre(h, pre_mix), self.norm), captured
+        return _v41_hc_input(h, pre_mix, self.norm), captured
 
     def finish_forward(
         self,
@@ -3788,8 +4141,99 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
             )
         indices = self._blocked_token_indices[key]
         if indices is not None:
-            logits.index_fill_(-1, indices, float("-inf"))
+            blocked = indices.view(*([1] * (logits.ndim - 1)), -1).expand(
+                *logits.shape[:-1], -1
+            )
+            logits.scatter_(-1, blocked, float("-inf"))
         return logits
+
+
+# The LM head group's Iris word MAX and pull exchange, shared by the target
+# and its DSpark draft, which prepare the same group in turn. Keyed by the
+# Iris backend holding them, so a replaced global backend prepares afresh.
+_IRIS_GREEDY_EXCHANGES: WeakKeyDictionary[
+    object, dict[Group, tuple[object | None, object]]
+] = WeakKeyDictionary()
+
+
+def _prepare_iris_greedy_exchange(
+    group: Group, *, word_max_rows: int, exchange_bytes: int
+) -> bool:
+    """Take the LM head group's greedy exchanges off RCCL on CDNA4.
+
+    Installs an Iris word MAX of ``word_max_rows`` int64 keys for the
+    vocab-parallel argmax (``VocabParallelArgmax``) and an Iris pull exchange
+    of ``exchange_bytes`` for the DSpark greedy walk's candidate gather
+    (``sample_dspark_block_greedy``). Both move int64 words exactly, so the
+    tokens are those of the RCCL MAX all-reduce and all-gather they replace;
+    larger calls keep RCCL. Collective over ``group``: every rank calls it at
+    the same point, before cache planning and graph capture.
+
+    Returns:
+        Whether the group's exchanges are prepared.
+    """
+    if not current_platform().is_cdna4 or len(group) <= 1:
+        return False
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    backend = get_global_backend()
+    if not isinstance(backend, AutoBackend) or not backend.prepare_all_reduce_runtime(
+        group, torch.bfloat16
+    ):
+        return False
+    prepared_groups = _IRIS_GREEDY_EXCHANGES.setdefault(backend.iris, {})
+    prepared = prepared_groups.get(group)
+    if prepared is not None:
+        word_max, exchange = prepared
+        if exchange.max_bytes < exchange_bytes or (
+            word_max is not None
+            and word_max.max_rows < min(word_max_rows, word_max.MAX_ROWS)
+        ):
+            raise RuntimeError("Cannot grow a prepared DSv4.1 Iris greedy exchange")
+        return True
+    from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+        IrisPullExchange,
+    )
+    from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_lamport_word_max_supported,
+        prepare_iris_lamport_word_max,
+    )
+
+    all_reduce = backend.iris.state(group, torch.bfloat16)
+    word_max = None
+    if word_max_rows > 0 and iris_lamport_word_max_supported(len(group)):
+        word_max = prepare_iris_lamport_word_max(
+            all_reduce, min(word_max_rows, LamportWordMax.MAX_ROWS)
+        )
+        backend.iris.install_word_max(group, word_max)
+    exchange = IrisPullExchange(all_reduce.peers, max(exchange_bytes, 16))
+    all_reduce.peers.finish_prepare()
+    backend.iris.install_pull_exchange(group, exchange)
+    prepared_groups[group] = (word_max, exchange)
+    word_max_rows = None if word_max is None else word_max.max_rows
+    logger.info(
+        f"V4.1 Iris greedy exchanges prepared on group {group}: word max "
+        f"{word_max_rows} rows, pull exchange {exchange.max_bytes} bytes"
+    )
+    return True
+
+
+def _v41_greedy_exchange_sizes(local_vocab: int) -> tuple[int, int]:
+    """Word MAX rows and pull exchange bytes of the largest greedy step.
+
+    The target's greedy verify argmax reduces one int64 key per verify row;
+    the DSpark walk gathers one int64 per candidate tile and request, for a
+    request count rounded up to even (see ``sample_dspark_block_greedy``).
+    The request bound covers the drafter's workspace (``max_num_seqs`` per
+    DP rank).
+    """
+    from tokenspeed_kernel.ops.sampling.triton import dspark_block_candidate_tiles
+
+    requests = _decode_requests()
+    tiles = dspark_block_candidate_tiles(local_vocab)
+    return _decode_all_reduce_rows(), (requests + requests % 2) * tiles * 8
 
 
 class DeepseekV41ForCausalLM(BaseCausalLM):
@@ -3841,6 +4285,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         self.vision = None
         self.vision_embedder = None
         self.image_encoder = None
+        self.monokernel: DeepseekV41Monokernel | None = None
         if is_multimodal_active:
             dtype = (
                 self.get_input_embeddings().weight.dtype
@@ -3863,6 +4308,66 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def initialize_engram(self, tokenizer) -> None:
         if self.model is not None:
             self.model.initialize_engram(tokenizer)
+
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        """Prepare the model's communication before cache sizing and capture.
+
+        The all-reduce buffers and the decode monokernel reserve their shares
+        of the Iris heap first, which must happen before the heap exists; the
+        monokernel then creates it. Then the all-reduce buffers are sized
+        before the greedy exchanges create the LM head group's Iris state,
+        which cannot grow afterwards.
+        """
+        all_reduce = None
+        if self.model is not None:
+            all_reduce = (
+                self.mapping,
+                int(self.model.config.hidden_size),
+                max(
+                    (
+                        layer.engram.reduce_width
+                        for layer in self.model.layers
+                        if layer.engram is not None
+                    ),
+                    default=0,
+                ),
+                max_num_tokens,
+            )
+            reserve_v41_all_reduce_heap(*all_reduce)
+        prepared = False
+        if self.monokernel is not None:
+            self.monokernel.prepare(torch.device("cuda", torch.cuda.current_device()))
+            prepared = True
+        if all_reduce is not None:
+            prepared = prepare_v41_all_reduce_buffers(*all_reduce) or prepared
+        return self._prepare_v41_greedy_exchanges() or prepared
+
+    def _prepare_v41_greedy_exchanges(self) -> bool:
+        """Prepare the LM head group's Iris greedy exchanges.
+
+        The target's greedy argmax and the DSpark draft's greedy walk then
+        reduce and gather their int64 words through Iris rather than RCCL.
+        A no-op off CDNA4, for a replicated head and for a single-rank head.
+        """
+        lm_head, logits_processor = self.lm_head, self.logits_processor
+        if (
+            not current_platform().is_cdna4
+            or not isinstance(lm_head, VocabParallelEmbedding)
+            or logits_processor is None
+            or logits_processor.tp_group is None
+            or len(logits_processor.tp_group) <= 1
+        ):
+            return False
+        # The walk's tiles follow the Markov projection's local vocabulary,
+        # which the drafter checks equals this head's.
+        word_max_rows, exchange_bytes = _v41_greedy_exchange_sizes(
+            int(lm_head.num_embeddings_per_partition)
+        )
+        return _prepare_iris_greedy_exchange(
+            logits_processor.tp_group,
+            word_max_rows=word_max_rows,
+            exchange_bytes=exchange_bytes,
+        )
 
     def get_ngram_hash_parameters(self):
         """Borrow immutable hash constants for fused runtime input preparation."""
@@ -4400,6 +4905,15 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         # state loader post-processes modules before copying the saved state
         # in, so scales prepared during post-processing are stale there.
         self.post_load_weights()
+        for module in self.modules():
+            if isinstance(module, DeepseekV41Model) and module.config.decode_monokernel:
+                if self.monokernel is None:
+                    self.monokernel = DeepseekV41Monokernel(
+                        module,
+                        self.mapping,
+                        global_server_args_dict["speculative_num_draft_tokens"] or 1,
+                    )
+                self.monokernel.pack()
         warmed = set()
         for module in self.modules():
             if (

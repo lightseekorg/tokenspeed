@@ -38,6 +38,8 @@ from tokenspeed_kernel.ops.communication import (
     prepare_allreduce_fusion as kernel_prepare_allreduce_fusion,
 )
 from tokenspeed_kernel.ops.communication import (
+    prepare_quantized_allreduce_residual_rmsnorm,
+    quantized_allreduce_residual_rmsnorm_heap_bytes,
     reducescatter_residual_rmsnorm,
 )
 
@@ -617,6 +619,27 @@ def prepare_all_reduce_runtime(
     return prepared
 
 
+def prepare_word_max(group: Group, max_rows: int, backend: CommBackend | None) -> bool:
+    """Prepare ``group``'s all-reduce MAX of int64 words before graph capture.
+
+    The greedy argmax over a vocab-sharded LM head reduces one packed key per
+    sampled row (``VocabParallelArgmax``); with the word MAX prepared that is
+    one launch (``CommBackend.try_word_max``) instead of an all-reduce MAX.
+    Collective over ``group``.
+
+    Args:
+        group: The LM head's tensor-parallel group.
+        max_rows: Most rows one argmax reduces.
+        backend: Backend to prepare, or None for the configured global backend.
+
+    Returns:
+        Whether the group's word MAX takes ``max_rows`` words.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_word_max(group, max_rows)
+
+
 def prepare_all_reduce_fusion(
     group: Group,
     hidden_dim: int,
@@ -634,6 +657,73 @@ def prepare_all_reduce_fusion(
         )
     except Exception:
         return False
+
+
+# Elements per scale of the quantized fused all-reduce
+# (--allreduce-quantization): the more accurate of the kernel's groups, and
+# no slower than the other.
+QUANTIZED_ALL_REDUCE_GROUP_SIZE = 32
+
+
+def quantized_allreduce_selected(num_tokens: int) -> bool:
+    """Whether a fused all-reduce + residual + RMSNorm of ``num_tokens`` rows
+    reduces quantized payloads (``--allreduce-quantization``).
+
+    The quantized kernel takes the rows past ``--comm-fusion-max-num-tokens``,
+    where the exact fused kernels stop and the transfer dominates; every rank
+    of the group decides alike from the row count. ``CommManager.should_fuse``
+    and ``RMSNorm``'s fused forwards follow this one predicate.
+    """
+    # utils.env imports server_args, which imports this package.
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    return (
+        global_server_args_dict["allreduce_quantization"] != "none"
+        and num_tokens > global_server_args_dict["comm_fusion_max_num_tokens"]
+    )
+
+
+def reserve_quantized_allreduce(
+    group: Group, hidden_dim: int, max_token_num: int
+) -> None:
+    """Reserve the Iris heap that ``prepare_quantized_allreduce`` takes for
+    ``group`` and ``hidden_dim``, beside the reservations of other widths;
+    call before the heap exists (the ordinary reductions' preparation
+    creates it)."""
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+
+    reserve_iris_heap(
+        f"quantized_allreduce_residual_rmsnorm{group}x{hidden_dim}",
+        quantized_allreduce_residual_rmsnorm_heap_bytes(
+            len(group), max_token_num, hidden_dim, QUANTIZED_ALL_REDUCE_GROUP_SIZE
+        ),
+    )
+
+
+def prepare_quantized_allreduce(
+    group: Group, hidden_dim: int, max_token_num: int, quantization: str
+) -> None:
+    """Prepare the quantized fused all-reduce of ``group`` before graph
+    capture, on the heap ``reserve_quantized_allreduce`` reserved. Collective
+    over ``group``.
+
+    Raises:
+        ValueError: No quantized kernel serves the group size and width.
+    """
+    from tokenspeed_kernel.ops.communication.iris import create_iris_heap
+
+    # Creates the heap, with the reservation, where no earlier preparation
+    # did (the ordinary reductions' usually has).
+    create_iris_heap()
+    process_group = _get_process_group(group)
+    prepare_quantized_allreduce_residual_rmsnorm(
+        rank=process_group.rank(),
+        group=process_group,
+        max_token_num=max_token_num,
+        hidden_dim=hidden_dim,
+        quantization=quantization,
+        group_size=QUANTIZED_ALL_REDUCE_GROUP_SIZE,
+    )
 
 
 def can_acquire_all_reduce_outputs(

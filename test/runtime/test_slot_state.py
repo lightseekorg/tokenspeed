@@ -257,6 +257,7 @@ def _sampling_backend(cls) -> SamplingBackend:
         # sonic's top-k reduction needs at least 512 columns.
         vocab_size=512 if sonic else VOCAB,
         device="cpu",
+        enable_packed_verify=False,
     )
     # The Triton backends size a scratch buffer by the SM count.
     with patch.object(
@@ -759,7 +760,12 @@ def test_kda_backend_slot_state_is_complete():
     # The retained records and their accepted counts are execution-slot
     # workspace, folded before a retraction releases the slot: declared as
     # such, never imaged, and one row per execution slot, not per request row.
-    retained = ("_retained_records", "_replay_length")
+    retained = (
+        "_retained_records",
+        "_retained_slot_state",
+        "_replay_length",
+        "_qkv_ring",
+    )
     assert set(retained) <= set(backend.workspace_slot_state)
     execution_rows = RequestSlotLayout(MAX_BS).capacity
     assert execution_rows != POOL_ROWS
@@ -795,10 +801,12 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     )
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
-    # One accepted count per execution slot, which every KDA layer shares.
+    # One accepted count and ring state per execution slot, shared by every KDA layer.
+    retained_slot_state = backend._retained_slot_state
     counts = backend._replay_length
+    assert retained_slot_state.shape == (RequestSlotLayout(MAX_BS).capacity, 2)
     assert counts.shape == (RequestSlotLayout(MAX_BS).capacity, 1)
-    counts.fill_(5)
+    retained_slot_state.fill_(5)
     # Request rows 2 and 4 start serving new admissions
     # (RuntimeStates.bind_stop_criteria), and a restore imports no KDA rows.
     backend.reset_request_workspace(torch.tensor([2, 4]), stream=None)
@@ -810,7 +818,7 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     backend.reset_execution_workspace(torch.tensor([1, 3]), stream=None)
     for slot in range(counts.shape[0]):
         expected = 0 if slot in (1, 3) else 5
-        assert counts[slot].item() == expected, slot
+        assert retained_slot_state[slot].tolist() == [expected, expected], slot
 
 
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS, ids=lambda cls: cls.__name__)
@@ -986,6 +994,38 @@ def _v41_confidence_drafter(monkeypatch):
 
 def test_v41_confidence_slot_state_is_complete(monkeypatch):
     drafter = _v41_confidence_drafter(monkeypatch)
+    _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
+
+
+def _dflash2_domino_drafter(monkeypatch):
+    """A Domino drafter built by its own constructor over a stand-in for the
+    DFlash base it extends."""
+    from test.runtime.test_dflash2_domino import _build_draft, _v2_config
+
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+
+    draft = _build_draft(_v2_config())
+    draft.mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=1))
+    draft.set_block_size = lambda block_size: None
+
+    def base_init(self, *, spec_num_tokens, runtime_states, input_buffers, **_):
+        self.spec_num_tokens = self.verify_width = spec_num_tokens
+        self.draft_query_width = spec_num_tokens
+        self.model, self.device = draft, torch.device("cpu")
+        self.runtime_states, self.input_buffers = runtime_states, input_buffers
+
+    monkeypatch.setattr(DFlash, "__init__", base_init)
+    return DFlash2Domino(
+        spec_num_tokens=SPEC_TOKENS,
+        spec_num_steps=SPEC_TOKENS - 1,
+        runtime_states=_runtime_states(draft_probs=False, trees=False, history=False),
+        input_buffers=_input_buffers(),
+    )
+
+
+def test_dflash2_domino_slot_state_is_complete(monkeypatch):
+    drafter = _dflash2_domino_drafter(monkeypatch)
     _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
 
 

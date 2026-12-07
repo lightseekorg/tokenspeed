@@ -20,8 +20,11 @@
 
 #include "a2a_fp8.cuh"
 #include "tvm_ffi_utils.h"
+#include "../../../thirdparty/cuda/csrc/pdl.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
+
+using tokenspeed::cuda::launch_with_pdl;
 
 // Collective progress requires a fully co-resident grid (blocks <= SM count).
 // Concurrent blocking kernels must not pin SMs during the exchange.
@@ -142,19 +145,13 @@ template <int NRanks, bool Inverse, int Pipeline, bool Quantize,
 __global__ __launch_bounds__(Threads, 1) void lamport_a2a(
     const uint32_t *input, uint32_t *output, float *scales, uint64_t **peers,
     uint32_t *control, int64_t capacity, int rows, int channels, int rank,
-    const uint32_t *input_scales, int input_rows) {
-  const uint32_t epoch = begin_epoch(control);
+    const uint32_t *input_scales, int input_rows, bool enable_pdl) {
   const int value_width = channels / ((Prequantized ? 4 : 2) * NRanks);
   const int scale_width = Prequantized ? channels / (128 * NRanks) : 0;
   // FP8 values and scales share one tagged row; both fit in the BF16 ring.
   const int width = value_width + scale_width;
   const int count = rows * width;
-  const int64_t offset = (epoch % 3) * capacity;
   uint64_t *buffers[NRanks];
-#pragma unroll
-  for (int peer = 0; peer < NRanks; ++peer)
-    buffers[peer] = peers[peer] + offset;
-  const uint64_t *local = buffers[rank];
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   // Small BF16 exchanges have spare producer warps. Stripe them across
@@ -164,6 +161,17 @@ __global__ __launch_bounds__(Threads, 1) void lamport_a2a(
   const int first_peer = (tid / 32) % peer_groups;
   const int first_word =
       peer_groups == 1 ? tid : (tid / (32 * peer_groups)) * 32 + tid % 32;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaGridDependencySynchronize();
+  }
+#endif
+  const uint32_t epoch = begin_epoch(control);
+  const int64_t offset = (epoch % 3) * capacity;
+#pragma unroll
+  for (int peer = 0; peer < NRanks; ++peer)
+    buffers[peer] = peers[peer] + offset;
+  const uint64_t *local = buffers[rank];
   for (int i = first_word; i < count; i += stride / peer_groups) {
     const int row = i / width, col = i % width;
 #pragma unroll
@@ -252,6 +260,11 @@ __global__ __launch_bounds__(Threads, 1) void lamport_a2a(
       }
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
   end_epoch<NRanks>(control, epoch, peers, rank, capacity);
 }
 
@@ -263,14 +276,19 @@ __global__ __launch_bounds__(Threads, 1) void lamport_a2a(
 template <int NRanks, bool Inverse, int Threads, bool Parallel, int Rank>
 __global__ __launch_bounds__(Threads, 1) void paired_a2a(
     const uint32_t *input, uint32_t *output, uint64_t **peers,
-    uint32_t *control, int64_t capacity, int rows, int channels) {
+    uint32_t *control, int64_t capacity, int rows, int channels, bool enable_pdl) {
   constexpr int rank = Rank;
-  const uint32_t epoch = begin_epoch(control);
   const int width = channels / (2 * NRanks), count = rows * width;
   const int tid = blockIdx.x * Threads + threadIdx.x,
             stride = gridDim.x * Threads;
-  const uint64_t tag = uint64_t(epoch) << 32;
   uint64_t *buffers[NRanks];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaGridDependencySynchronize();
+  }
+#endif
+  const uint32_t epoch = begin_epoch(control);
+  const uint64_t tag = uint64_t(epoch) << 32;
 #pragma unroll
   for (int p = 0; p < NRanks; ++p)
     buffers[p] = peers[p] + (epoch % 3) * capacity;
@@ -313,6 +331,11 @@ __global__ __launch_bounds__(Threads, 1) void paired_a2a(
       output[dst] = uint32_t(v[step]);
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (enable_pdl) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
   end_epoch<NRanks>(control, epoch, peers, rank, capacity);
 }
 
@@ -344,7 +367,7 @@ template <int NRanks>
 void exchange_impl(TensorView input, TensorView output, TensorView peers,
                    TensorView control, TensorView scratch, int64_t capacity,
                    int64_t rows, int64_t channels, int64_t rank, int64_t blocks,
-                   bool inverse) {
+                   bool inverse, bool enable_pdl) {
   ffi::CUDADeviceGuard guard(input.device().device_id);
   auto stream = get_stream(input.device());
   CHECK_INPUT(input);
@@ -377,18 +400,24 @@ void exchange_impl(TensorView input, TensorView output, TensorView peers,
   auto out = tensor_ptr<uint32_t>(output);
   auto ptrs = tensor_ptr<uint64_t *>(peers);
   auto ctrl = tensor_ptr<uint32_t>(control);
-#define LAUNCH(INVERSE, PIPELINE)                                              \
-  lamport_a2a<NRanks, INVERSE, PIPELINE, false, false, 256>                           \
-      <<<blocks, 256, 0, stream>>>(in, out, nullptr, ptrs, ctrl, capacity,     \
-                                   rows, channels, rank, nullptr, rows)
+#define LAUNCH(INVERSE, PIPELINE) \
+  do { \
+    auto kernel = lamport_a2a<NRanks, INVERSE, PIPELINE, false, false, 256>; \
+    TVM_FFI_ICHECK(launch_with_pdl(kernel, blocks, 256, stream, enable_pdl, \
+        in, out, static_cast<float *>(nullptr), ptrs, ctrl, capacity, \
+        int(rows), int(channels), int(rank), static_cast<const uint32_t *>(nullptr), \
+        int(rows), enable_pdl) == cudaSuccess); \
+  } while (false)
   if (rows * channels * 2 >= (4 << 20) && rows * channels * 2 <= (8 << 20)) {
-#define PAIRED(RANK)                                                           \
-  if (inverse) {                                                               \
-    paired_a2a<NRanks, true, 1024, true, RANK><<<blocks, 1024, 0, stream>>>(   \
-        in, out, ptrs, ctrl, capacity, rows, channels);                        \
-  } else {                                                                     \
-    paired_a2a<NRanks, false, 1024, true, RANK><<<blocks, 1024, 0, stream>>>(  \
-        in, out, ptrs, ctrl, capacity, rows, channels);                        \
+#define PAIRED(RANK) \
+  if (inverse) { \
+    auto kernel = paired_a2a<NRanks, true, 1024, true, RANK>; \
+    TVM_FFI_ICHECK(launch_with_pdl(kernel, blocks, 1024, stream, enable_pdl, \
+        in, out, ptrs, ctrl, capacity, int(rows), int(channels), enable_pdl) == cudaSuccess); \
+  } else { \
+    auto kernel = paired_a2a<NRanks, false, 1024, true, RANK>; \
+    TVM_FFI_ICHECK(launch_with_pdl(kernel, blocks, 1024, stream, enable_pdl, \
+        in, out, ptrs, ctrl, capacity, int(rows), int(channels), enable_pdl) == cudaSuccess); \
   }
     switch (rank) {
     case 0:
@@ -448,10 +477,10 @@ void exchange_impl(TensorView input, TensorView output, TensorView peers,
 void exchange(TensorView input, TensorView output, TensorView peers,
               TensorView control, TensorView scratch, int64_t capacity,
               int64_t rows, int64_t channels, int64_t rank, int64_t blocks,
-              bool inverse) {
+              bool inverse, bool enable_pdl) {
 #define DISPATCH(N)                                                            \
   exchange_impl<N>(input, output, peers, control, scratch, capacity, rows,     \
-                   channels, rank, blocks, inverse)
+                   channels, rank, blocks, inverse, enable_pdl)
   switch (peers.numel()) {
   case 2:
     DISPATCH(2);
@@ -473,7 +502,7 @@ template <int NRanks>
 void exchange_fp8_impl(TensorView input, TensorView output, TensorView scales,
                        TensorView peers, TensorView control, TensorView scratch,
                        int64_t capacity, int64_t rows, int64_t channels,
-                       int64_t rank, int64_t blocks) {
+                       int64_t rank, int64_t blocks, bool enable_pdl) {
   ffi::CUDADeviceGuard guard(input.device().device_id);
   CHECK_INPUT(input);
   CHECK_INPUT(output);
@@ -506,13 +535,15 @@ void exchange_fp8_impl(TensorView input, TensorView output, TensorView scales,
   for (auto tensor : {output, scales, peers, control})
     TVM_FFI_ICHECK_EQ(input.device().device_id, tensor.device().device_id);
   auto stream = get_stream(input.device());
-#define QUANT(THREADS)                                                         \
-  lamport_a2a<NRanks, false, 1, true, false, THREADS>                                 \
-      <<<blocks, THREADS, 0, stream>>>(                                        \
-          tensor_ptr<const uint32_t>(input), tensor_ptr<uint32_t>(output),     \
-          tensor_ptr<float>(scales), tensor_ptr<uint64_t *>(peers),            \
-          tensor_ptr<uint32_t>(control), capacity, rows, channels, rank,       \
-          nullptr, rows)
+#define QUANT(THREADS) \
+  do { \
+    auto kernel = lamport_a2a<NRanks, false, 1, true, false, THREADS>; \
+    TVM_FFI_ICHECK(launch_with_pdl(kernel, blocks, THREADS, stream, enable_pdl, \
+        tensor_ptr<const uint32_t>(input), tensor_ptr<uint32_t>(output), \
+        tensor_ptr<float>(scales), tensor_ptr<uint64_t *>(peers), tensor_ptr<uint32_t>(control), \
+        capacity, int(rows), int(channels), int(rank), static_cast<const uint32_t *>(nullptr), \
+        int(rows), enable_pdl) == cudaSuccess); \
+  } while (false)
   if (rows * channels * 2 >= (4 << 20)) {
     QUANT(1024);
   } else {
@@ -524,10 +555,10 @@ void exchange_fp8_impl(TensorView input, TensorView output, TensorView scales,
 void exchange_fp8(TensorView input, TensorView output, TensorView scales,
                   TensorView peers, TensorView control, TensorView scratch,
                   int64_t capacity, int64_t rows, int64_t channels,
-                  int64_t rank, int64_t blocks) {
+                  int64_t rank, int64_t blocks, bool enable_pdl) {
 #define DISPATCH(N)                                                            \
   exchange_fp8_impl<N>(input, output, scales, peers, control, scratch,         \
-                       capacity, rows, channels, rank, blocks)
+                       capacity, rows, channels, rank, blocks, enable_pdl)
   switch (peers.numel()) {
   case 2:
     DISPATCH(2);
@@ -552,7 +583,7 @@ void exchange_prequantized_impl(
     TensorView input, TensorView input_scales, TensorView output,
     TensorView output_scales, TensorView peers, TensorView control,
     TensorView scratch, int64_t capacity, int64_t rows, int64_t channels,
-    int64_t rank, int64_t blocks) {
+    int64_t rank, int64_t blocks, bool enable_pdl) {
   ffi::CUDADeviceGuard guard(input.device().device_id);
   for (auto tensor : {input, input_scales, output, output_scales, peers, control}) {
     CHECK_INPUT(tensor);
@@ -586,13 +617,15 @@ void exchange_prequantized_impl(
   TVM_FFI_ICHECK_EQ(control.dtype(), dl_int32);
   TVM_FFI_ICHECK_EQ(control.numel(), 4);
   auto stream = get_stream(input.device());
-#define PREQUANTIZED(PIPELINE)                                                 \
-  lamport_a2a<NRanks, false, PIPELINE, false, true, 256>                         \
-      <<<blocks, 256, 0, stream>>>(                                            \
-          tensor_ptr<const uint32_t>(input), tensor_ptr<uint32_t>(output),     \
-          tensor_ptr<float>(output_scales), tensor_ptr<uint64_t *>(peers),     \
-          tensor_ptr<uint32_t>(control), capacity, rows, channels, rank,       \
-          tensor_ptr<const uint32_t>(input_scales), input_rows)
+#define PREQUANTIZED(PIPELINE) \
+  do { \
+    auto kernel = lamport_a2a<NRanks, false, PIPELINE, false, true, 256>; \
+    TVM_FFI_ICHECK(launch_with_pdl(kernel, blocks, 256, stream, enable_pdl, \
+        tensor_ptr<const uint32_t>(input), tensor_ptr<uint32_t>(output), \
+        tensor_ptr<float>(output_scales), tensor_ptr<uint64_t *>(peers), tensor_ptr<uint32_t>(control), \
+        capacity, int(rows), int(channels), int(rank), tensor_ptr<const uint32_t>(input_scales), \
+        int(input_rows), enable_pdl) == cudaSuccess); \
+  } while (false)
   if (rows * channels * 33 / 128 <= blocks * 256) {
     PREQUANTIZED(1);
   } else {
@@ -605,11 +638,11 @@ void exchange_prequantized(
     TensorView input, TensorView input_scales, TensorView output,
     TensorView output_scales, TensorView peers, TensorView control,
     TensorView scratch, int64_t capacity, int64_t rows, int64_t channels,
-    int64_t rank, int64_t blocks) {
+    int64_t rank, int64_t blocks, bool enable_pdl) {
 #define DISPATCH(N)                                                            \
   exchange_prequantized_impl<N>(input, input_scales, output, output_scales,      \
                                 peers, control, scratch, capacity, rows,       \
-                                channels, rank, blocks)
+                                channels, rank, blocks, enable_pdl)
   switch (peers.numel()) {
   case 2:
     DISPATCH(2);

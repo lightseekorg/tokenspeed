@@ -389,8 +389,10 @@ class Bf16TPProjectionKernel:
         world_size: int,
         row_parallel: bool,
         use_input_multicast: bool,
+        enable_pdl: bool,
     ):
         self.row_parallel = row_parallel
+        self.enable_pdl = enable_pdl
         self.world_size = world_size
         self.column_control: ColumnControlLayout | None = None
         self.epilogue_op = lambda value: value
@@ -623,6 +625,7 @@ class Bf16TPProjectionKernel:
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.jit
@@ -657,62 +660,12 @@ class Bf16TPProjectionKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        if cutlass.const_expr(self.row_parallel):
-            (
-                input_peers,
-                flags,
-                peer_flags,
-                ready,
-                peer_ready,
-                ack,
-                peer_ack,
-                peers,
-                rank,
-                notify,
-                live_rows,
-                raw_weight,
-            ) = row_comm
-            if bidx == 0 and tidx == 0:
-                next_epoch = cute.arch.load(
-                    flags.iterator + 16, Int64, sem="acquire", scope="gpu"
-                ) + Int64(1)
-                cute.arch.store(
-                    ready.iterator + 1, Int64(0), sem="relaxed", scope="gpu"
-                )
-                cute.arch.store(
-                    ready.iterator + 2, next_epoch, sem="release", scope="gpu"
-                )
-            self.communication.stage_input(
-                input_source,
-                raw_weight,
-                None,
-                self.capacity,
-                input_peers,
-                None,
-                flags,
-                rank,
-                peer_ack,
-                notify,
-                peers[1],
-            )
-        else:
-            rank = Int32(control[self.column_control.rank])
-            base = Int64(control[self.column_control.control_local])
-            multicast = Int64(control[self.column_control.control_multicast])
         offsets = ()
         packed = Int32(0)
         for owner in cutlass.range_constexpr(self.world_size):
             offsets += (packed,)
             packed += (owner_rows[owner] + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
         n_live = (packed + self.tile_n - 1) // self.tile_n
-        off_rank = _pick_i32(rank, offsets)
-        j0 = off_rank // self.tile_n
-        if cutlass.const_expr(not self.row_parallel):
-            lap = ld_relaxed_gpu(base + self.column_control.epoch * 8) + 1
-
-        if warp_idx == self.tma_warp_id:
-            cpasync.prefetch_descriptor(tma_atom_a)
-            cpasync.prefetch_descriptor(tma_atom_b)
         mma_tile_coord_v = bidx % cute.size(tiled_mma.thr_id.shape)
         is_leader_cta = mma_tile_coord_v == 0
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
@@ -832,6 +785,59 @@ class Bf16TPProjectionKernel:
         cluster_id = bidx // 2
         total = self.m_tiles * n_live
         k_tile_cnt = self.k_tiles
+
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.row_parallel):
+            (
+                input_peers,
+                flags,
+                peer_flags,
+                ready,
+                peer_ready,
+                ack,
+                peer_ack,
+                peers,
+                rank,
+                notify,
+                live_rows,
+                raw_weight,
+            ) = row_comm
+            if bidx == 0 and tidx == 0:
+                next_epoch = cute.arch.load(
+                    flags.iterator + 16, Int64, sem="acquire", scope="gpu"
+                ) + Int64(1)
+                cute.arch.store(
+                    ready.iterator + 1, Int64(0), sem="relaxed", scope="gpu"
+                )
+                cute.arch.store(
+                    ready.iterator + 2, next_epoch, sem="release", scope="gpu"
+                )
+            self.communication.stage_input(
+                input_source,
+                raw_weight,
+                None,
+                self.capacity,
+                input_peers,
+                None,
+                flags,
+                rank,
+                peer_ack,
+                notify,
+                peers[1],
+            )
+        else:
+            rank = Int32(control[self.column_control.rank])
+            base = Int64(control[self.column_control.control_local])
+            multicast = Int64(control[self.column_control.control_multicast])
+        off_rank = _pick_i32(rank, offsets)
+        j0 = off_rank // self.tile_n
+        if cutlass.const_expr(not self.row_parallel):
+            lap = ld_relaxed_gpu(base + self.column_control.epoch * 8) + 1
+
+        if warp_idx == self.tma_warp_id:
+            cpasync.prefetch_descriptor(tma_atom_a)
+            cpasync.prefetch_descriptor(tma_atom_b)
 
         if cutlass.const_expr(not self.row_parallel):
             # Peer entry orders buffer reuse after consumers and counter reset.
@@ -1166,6 +1172,8 @@ class Bf16TPProjectionKernel:
             if warp_idx == self.epilogue_warp_id[0]:
                 cute.arch.cp_async_bulk_wait_group(0, read=False)
                 fence_proxy_async_global()
+                if cutlass.const_expr(self.enable_pdl and not self.row_parallel):
+                    cute.arch.griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
             if cutlass.const_expr(not self.row_parallel):
@@ -1216,6 +1224,7 @@ class Bf16TPProjectionKernel:
                 queue,
                 notify,
                 live_rows,
+                self.enable_pdl,
             )
 
 
@@ -1247,6 +1256,7 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
         *,
         world_size: int,
         use_input_multicast: bool,
+        enable_pdl: bool,
     ) -> None:
         super().__init__(
             capacity,
@@ -1255,6 +1265,7 @@ class Bf16TPRowProjectionKernel(Bf16TPProjectionKernel):
             world_size=world_size,
             row_parallel=True,
             use_input_multicast=use_input_multicast,
+            enable_pdl=enable_pdl,
         )
         self.group_rank = rank
 

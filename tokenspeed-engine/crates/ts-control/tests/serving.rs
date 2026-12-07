@@ -335,8 +335,6 @@ struct FakeDevice {
     metrics_dir: Option<PathBuf>,
     /// Every data-plane admission must already have a fresh identity.
     last_admission: u64,
-    /// This rank; PD names it as a sender of a request's KV.
-    rank: usize,
     /// Tokens generated per request so far.
     generated: HashMap<String, i32>,
     /// Each released request with the tokens it was given.
@@ -744,6 +742,18 @@ impl TransferPeer for FakePeer {
         Ok(events)
     }
 
+    fn send_remote_decode(&mut self, rows: ts_pd::BatchRows) -> Result<(), PdError> {
+        let mut wire = self.wire.lock().unwrap();
+        for (rid, &first) in rows.request_ids.iter().zip(&rows.decode_input_ids) {
+            if let Some((_, room, _, _)) = self.tracked.iter().find(|(id, ..)| id == rid) {
+                let room = wire.rooms.entry(*room).or_default();
+                room.sent = Some(first);
+                room.sent_by.push(self.rank);
+            }
+        }
+        Ok(())
+    }
+
     fn record_usage(
         &mut self,
         _rid: &str,
@@ -1003,6 +1013,11 @@ impl DataPlane for FakeDevice {
         if dispatch.dp.is_some_and(|dp| dp.idle_forward) {
             assert!(forward.is_none(), "an idle forward replaces the batch");
             *self.idle_forwards.lock().unwrap() += 1;
+        } else {
+            assert!(
+                plan.needs_device() || dispatch.retirement_id.is_some(),
+                "a plan without device work (e.g. remote-decode-only) must not enter DataPlane::execute"
+            );
         }
         let ops = plan.cache_ops();
         self.plans.lock().unwrap().push((
@@ -1031,14 +1046,6 @@ impl DataPlane for FakeDevice {
                     wire.rooms.entry(self.rooms[rid]).or_default().preallocated = Some(slot);
                     // The prefill node's token comes first.
                     self.generated.insert(rid.clone(), 1);
-                }
-            }
-            if let Some(prompts) = plan.remote_decode() {
-                for rid in &prompts.request_ids {
-                    let first = 1000 + self.generated[rid] - 1;
-                    let room = wire.rooms.entry(self.rooms[rid]).or_default();
-                    room.sent = Some(first);
-                    room.sent_by.push(self.rank);
                 }
             }
         }
@@ -2243,9 +2250,8 @@ fn run_rank<F: Frontend>(
         FinishLog {
             enabled: true,
             request_stats: true,
-            ttft_percentage: 0,
         },
-        false,
+        metrics_dir.is_some(),
         None,
     );
     let transfer = pd.map(|pd| {
@@ -2374,7 +2380,6 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .as_ref()
             .map(|dir| dir.join(rank.to_string())),
         last_admission: 0,
-        rank,
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -5318,6 +5323,11 @@ async fn a_prefill_under_deferred_allocation_computes_before_its_destination_and
         );
         assert_eq!(tokens(&decoded), [1000, 1001, 1002, 1003], "depth {depth}");
         assert_eq!(prefill.released().len(), 1, "depth {depth}");
+        assert_eq!(
+            prefill.ranks[0].plans.lock().unwrap().len(),
+            1,
+            "depth {depth}: remote-decode publication must not enqueue a second data-plane plan"
+        );
     }
 }
 
@@ -10228,13 +10238,72 @@ fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
     })
 }
 
+/// Histogram sample counts after the metrics adapter's real multiprocess export.
+fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("directory", directory.to_str().unwrap())
+            .unwrap();
+        py.run(c"from prometheus_client import CollectorRegistry, multiprocess\nregistry = CollectorRegistry()\nmultiprocess.MultiProcessCollector(registry, path=directory)\nvalues = {sample.name: sample.value for metric in registry.collect() for sample in metric.samples if sample.name.endswith('_count')}", Some(&globals), None).unwrap();
+        globals
+            .get_item("values")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap()
+    })
+}
+
+#[test]
+fn scheduler_metrics_suppress_physical_host_gauges_for_shared_l2_clients() {
+    interpreter();
+    for (name, tiers, shared) in [
+        ("disabled", Tiers::DeviceOnly, false),
+        ("local", Tiers::HostL2, false),
+        ("shared", Tiers::SharedL2, true),
+    ] {
+        let directory =
+            std::env::temp_dir().join(format!("ts-host-gauges-{}-{name}", std::process::id()));
+        let mut script = vec![Vec::new(); 30];
+        script[0].push(add("host-gauge-request", 1, 32, 2));
+        let ranks = run_scripted(
+            Layout::Single,
+            0,
+            tiers,
+            Setup {
+                metrics_dir: Some(directory.clone()),
+                pool: shared.then(|| Arc::new(Mutex::new(FakePool::default()))),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        assert_eq!(ranks[0].outcome, Ok(()));
+        assert_eq!(ranks[0].released.len(), 1);
+        let gauges = exported_gauges(&directory.join("0"));
+        for metric in [
+            "tokenspeed:host_cache_blocks",
+            "tokenspeed:host_cache_entries",
+        ] {
+            assert_eq!(gauges.contains_key(metric), !shared, "{name}: {metric}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 #[test]
 fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
     interpreter();
-    for role in [Role::Plain, Role::Prefill, Role::Decode] {
+    for (role, deferred_allocation) in [
+        (Role::Plain, false),
+        (Role::Prefill, false),
+        (Role::Prefill, true),
+        (Role::Decode, false),
+    ] {
         for depth in [0, 1] {
             let directory = std::env::temp_dir().join(format!(
-                "ts-control-metrics-{}-{role:?}-{depth}",
+                "ts-control-metrics-{}-{role:?}-{depth}-{deferred_allocation}",
                 std::process::id()
             ));
             let wire = Arc::new(Mutex::new(Wire {
@@ -10275,6 +10344,7 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
                 Tiers::DeviceOnly,
                 Setup {
                     metrics_dir: Some(directory.clone()),
+                    deferred_allocation,
                     resident_requests: Some(if role == Role::Decode { 12 } else { 8 }),
                     pd: (role != Role::Plain).then_some(Pd { role, wire }),
                     ..Setup::default()
@@ -10294,6 +10364,32 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
                 assert_eq!(
                     gauges[&format!("tokenspeed:{name}")],
                     0.0,
+                    "{role:?}/{depth}/{name}"
+                );
+            }
+            let counts = exported_histogram_counts(&directory.join("0"));
+            for (name, expected) in [
+                (
+                    "pd_bootstrap_wait_seconds",
+                    role != Role::Plain && !deferred_allocation,
+                ),
+                (
+                    "pd_prefill_schedule_wait_seconds",
+                    role == Role::Prefill && !deferred_allocation,
+                ),
+                ("pd_prefill_dispatch_wait_seconds", role == Role::Prefill),
+                ("pd_prefill_time_seconds", role == Role::Prefill),
+                ("pd_prefill_kv_transfer_tail_seconds", role == Role::Prefill),
+                ("pd_decode_kv_reserve_wait_seconds", role == Role::Decode),
+                ("pd_decode_kv_arrival_wait_seconds", role == Role::Decode),
+                ("decode_ready_wait_seconds", role == Role::Decode),
+            ] {
+                assert_eq!(
+                    counts
+                        .get(&format!("tokenspeed:{name}_count"))
+                        .copied()
+                        .unwrap_or(0.0),
+                    if expected { 12.0 } else { 0.0 },
                     "{role:?}/{depth}/{name}"
                 );
             }

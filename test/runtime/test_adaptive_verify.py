@@ -20,6 +20,7 @@
 
 """CPU policy, lifecycle, cache and layout contracts without device kernels."""
 
+from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -47,6 +48,9 @@ from tokenspeed.runtime.execution.drafter.verify_calibration import (
     VerifyCostTable,
 )
 from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+)
 
 
 class CPUProvider:
@@ -180,12 +184,33 @@ def dspark_class():
     return DeepseekV41DSpark
 
 
+def host_drafter(dspark_class):
+    d = dspark_class.__new__(dspark_class)
+    d.device = "cpu"
+    d.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
+    return d
+
+
+def host_budget_buffers(packet_size):
+    # Host stand-in for the drafter's per-bucket ring and device budget state.
+    return SimpleNamespace(
+        packet=torch.empty(packet_size),
+        packet_hosts=(torch.empty(packet_size),),
+        packet_events=[None],
+        packet_index=0,
+        pending_device=deque(),
+        completed_device=None,
+        device_cal=None,
+        valid_version=0,
+    )
+
+
 def test_cold_startup_restores_costs_across_context_intervals(
     monkeypatch, dspark_class
 ):
     from tokenspeed.runtime.execution.drafter import verify_calibration, verify_startup
 
-    d = dspark_class.__new__(dspark_class)
+    d = host_drafter(dspark_class)
     d.spec_num_tokens, d.block_size = 4, 3
     d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 1, 4, 0.02))
     old_feedback = d.adaptive_verify.feedback
@@ -194,7 +219,7 @@ def test_cold_startup_restores_costs_across_context_intervals(
         mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1, tp_rank=0))
     )
     d.model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=32))
-    d._verify_budget_buffers = {1: object()}
+    d._verify_budget_buffers = {1: host_budget_buffers(6)}
     d._verify_budget_graphs = {(1, 2): object()}
     d._verify_budget_counts = {}
     d.decode_graph_query_capacities = lambda bs: (2, 4)
@@ -279,10 +304,11 @@ def test_cold_startup_restores_costs_across_context_intervals(
 def test_restore_calibration_is_idempotent_and_preserves_other_regions(
     monkeypatch, dspark_class
 ):
-    d = dspark_class.__new__(dspark_class)
+    d = host_drafter(dspark_class)
     d.block_size, d.spec_num_tokens = 5, 6
     d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 1, 6, 0.02))
     d._verify_cache_initialized = True
+    d._verify_budget_buffers = {}
     d.decode_graph_query_capacities = lambda bs: (12, 24)
     d._verify_budget_graphs = {(4, 12): object(), (2, 6): object()}
     existing = VerifyCalibration(4, 1, 100, 6, 10.0, ((12, 1.0),), 8)
@@ -302,8 +328,8 @@ def test_restore_calibration_is_idempotent_and_preserves_other_regions(
     assert d.adaptive_verify.costs.profiles("default") == (existing, other, later)
 
 
-def test_local_padded_budget_uses_current_policy(monkeypatch, dspark_class):
-    d = dspark_class.__new__(dspark_class)
+def test_local_padded_budget_uses_current_policy(dspark_class):
+    d = host_drafter(dspark_class)
     d.block_size, d.spec_num_tokens = 5, 6
     d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 4, 6, 0.02))
     d.dp_local_graph, d.adaptive_min_batch_size = True, 1
@@ -311,7 +337,8 @@ def test_local_padded_budget_uses_current_policy(monkeypatch, dspark_class):
     d.draft_model = SimpleNamespace(
         mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=1, tp_rank=0))
     )
-    d._verify_budget_buffers = {4: SimpleNamespace(packet=torch.empty(23))}
+    d._verify_budget_buffers = {4: host_budget_buffers(23)}
+    d.decode_graph_query_capacities = lambda bs: (12, 24)
     d._verify_budget_graphs = {(4, 12): object()}
     d.install_verify_calibration(
         (VerifyCalibration(4, 1, 16384, 6, 100.0, ((12, 1.0),), 8),),
@@ -322,11 +349,7 @@ def test_local_padded_budget_uses_current_policy(monkeypatch, dspark_class):
     ctx = SimpleNamespace(global_bs=[4, 3], global_num_decodes=[4, 3])
     ids = list(range(3))
     d.adaptive_verify.feedback.prepare(ids, ids, num_extends=0)
-    # CPU lacks pinned CUDA memory; keep all packet math and host policy real.
-    zeros = torch.zeros
-    monkeypatch.setattr(
-        torch, "zeros", lambda *a, pin_memory=False, **kw: zeros(*a, **kw)
-    )
+    # No device budget has settled, so the host packet ring and policy decide.
     assert d.prepare_decode_graph_token_layout(ctx, actual_bs=3, padded_bs=4) == 24
     d.adaptive_verify.feedback.publish(
         d.adaptive_verify.feedback.snapshot(),

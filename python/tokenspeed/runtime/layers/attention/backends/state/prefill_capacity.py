@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -591,18 +592,25 @@ class CapacityPrefillBackend(MambaAttnBackend):
         actual_bs = source.extend_seq_lens_cpu.numel()
         if actual_bs > bs or (actual_bs != bs and (capture or retained is None)):
             raise ValueError("request padding requires an existing captured capacity")
-        target = prepare_capacity_prefill_metadata(
-            source,
-            token_capacity,
-            retained,
-            checkpoints=self._checkpoint_layout(token_capacity),
-            allow_empty_slots=self.prefill_graph_allows_empty_slots,
+        # New metadata and scan plans retain allocations; existing plans refresh in place.
+        region = (
+            self.cache_pool.arena.memory_saver_adapter.named_region("attention_state")
+            if retained is None
+            else nullcontext()
         )
-        if retained is None:
-            target.prefill_scan_plan = self._build_prefill_scan_plan(
-                target.scan_query_start_loc
+        with region:
+            target = prepare_capacity_prefill_metadata(
+                source,
+                token_capacity,
+                retained,
+                checkpoints=self._checkpoint_layout(token_capacity),
+                allow_empty_slots=self.prefill_graph_allows_empty_slots,
             )
-        else:
+            if retained is None:
+                target.prefill_scan_plan = self._build_prefill_scan_plan(
+                    target.scan_query_start_loc
+                )
+        if retained is not None:
             self._refresh_prefill_scan_plan(
                 target.scan_query_start_loc, retained.prefill_scan_plan
             )

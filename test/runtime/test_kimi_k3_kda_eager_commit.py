@@ -26,6 +26,7 @@ from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS
 from test.runtime.conftest import block_tables_for as _tables_for
 from test.runtime.conftest import kimi_recipe as _kimi_recipe
 from test.runtime.conftest import make_kimi_pool as _make_kimi_pool
+from test.runtime.kda_torch_reference import kda_logical_conv
 from types import SimpleNamespace  # noqa: E402
 
 from tokenspeed_kernel.ops.kvcache.triton import store_state_rows
@@ -69,13 +70,18 @@ class _Harness:
         max_resident_requests: int | None = None,
         mamba_ssm_dtype: str = "float32",
         history_capacity: int | None = None,
+        pool=None,
     ):
         torch.manual_seed(seed)
-        self.pool = _make_kimi_pool(
+        self.pool = pool or _make_kimi_pool(
             DEV,
             usable_pages=usable_pages,
             mamba_ssm_dtype=mamba_ssm_dtype,
         )
+        # The arena's memory saver (a no-op unless the arena enables it). As
+        # in serving, the backend's state lives in the restorable
+        # "attention_state" region and the executor's in "runtime_states".
+        saver = self.pool.arena.memory_saver_adapter
         self.contract = self.pool.arena.runtime_contract
         self.key_dim = self.H * D
         self.conv_dim = 3 * self.key_dim
@@ -116,51 +122,52 @@ class _Harness:
             components=components,
         )
         self.config = config
-        self.backend = KdaAttnBackend(
-            config, spec, enable_prefill_graph=False, kda_backend="auto"
-        )
-        self.backend.set_kv_pool(self.pool)
-        # RuntimeStates.stopped, as the executor binds it: no request ends
-        # unless a test marks its slot.
-        self.stopped = torch.zeros(
-            RequestSlotLayout(config.max_resident_requests).capacity,
-            dtype=torch.bool,
-            device=DEV,
-        )
-        # The executor's per-row request ends: 0 for every row here, raised to
-        # REQUEST_ENDED_INCOMPLETE by a commit that could not complete a state.
-        self.request_ends = torch.zeros(config.max_bs, dtype=torch.int32, device=DEV)
-        self.backend.bind_request_stop_flags(self.stopped, self.request_ends)
-        # The executor's per-row slot vectors, adjacent as in InputBuffers so
-        # one upload stages a forward's rows (stage_rows): each row's
-        # execution slot, the padding slot past the batch, then each row's
-        # request row. The backend keys records by the first.
-        self.row_slots = torch.zeros(2 * max_bs, dtype=torch.int64, device=DEV)
-        self.row_slots[:max_bs].fill_(RequestSlotLayout(max_bs).padding)
-        self.execution_slots = self.row_slots[:max_bs]
+        with saver.named_region("attention_state"):
+            self.backend = KdaAttnBackend(
+                config, spec, enable_prefill_graph=False, kda_backend="auto"
+            )
+            self.backend.set_kv_pool(self.pool)
+        with saver.named_region("runtime_states"):
+            # RuntimeStates.stopped, as the executor binds it: no request ends
+            # unless a test marks its slot.
+            self.stopped = torch.zeros(
+                RequestSlotLayout(config.max_resident_requests).capacity,
+                dtype=torch.bool,
+                device=DEV,
+            )
+            # The executor's per-row slot vectors, adjacent as in InputBuffers so
+            # one upload stages a forward's rows (stage_rows): each row's
+            # execution slot, the padding slot past the batch, then each row's
+            # request row. The backend keys records by the first.
+            self.row_slots = torch.zeros(2 * max_bs, dtype=torch.int64, device=DEV)
+            self.row_slots[:max_bs].fill_(RequestSlotLayout(max_bs).padding)
+            self.execution_slots = self.row_slots[:max_bs]
+        self.backend.bind_request_stop_flags(self.stopped)
         self.backend.bind_execution_slots(self.execution_slots)
         # The persistent decode buffers exist from construction, as at the
         # wrapper (the verify refresh below writes into them).
-        self.backend.init_cuda_graph_state(config.max_bs)
-        self.backend.preallocate_verify_workspace(config.max_bs, self.width)
+        with saver.named_region("attention_state"):
+            self.backend.init_cuda_graph_state(config.max_bs)
+            self.backend.preallocate_verify_workspace(config.max_bs, self.width)
         self.layer_ids = list(self.backend._state_layer_ids())
-        self.params = {
-            layer_id: dict(
-                conv_weights=torch.randn(
-                    self.conv_dim, 4, device=DEV, dtype=torch.bfloat16
+        with saver.named_region("runtime_states"):
+            self.params = {
+                layer_id: dict(
+                    conv_weights=torch.randn(
+                        self.conv_dim, 4, device=DEV, dtype=torch.bfloat16
+                    )
+                    * 0.1,
+                    f_b_weight=torch.randn(
+                        self.key_dim, D_FA, device=DEV, dtype=torch.bfloat16
+                    )
+                    * 0.05,
+                    A_log=torch.randn(self.H, device=DEV, dtype=torch.float32) * 0.1,
+                    dt_bias=torch.randn(self.key_dim, device=DEV, dtype=torch.float32)
+                    * 0.1,
+                    lower_bound=_LOWER_BOUND,
                 )
-                * 0.1,
-                f_b_weight=torch.randn(
-                    self.key_dim, D_FA, device=DEV, dtype=torch.bfloat16
-                )
-                * 0.05,
-                A_log=torch.randn(self.H, device=DEV, dtype=torch.float32) * 0.1,
-                dt_bias=torch.randn(self.key_dim, device=DEV, dtype=torch.float32)
-                * 0.1,
-                lower_bound=_LOWER_BOUND,
-            )
-            for layer_id in self.layer_ids
-        }
+                for layer_id in self.layer_ids
+            }
 
     def inputs(self, bs, seed):
         generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -266,8 +273,8 @@ def _assert_committed_pages_equal(left, right, pages, slots, right_slots=None):
     for layer in left.layer_ids:
         ids = pages[left.pool.state_group_by_layer[layer]]
         torch.testing.assert_close(
-            left.pool.get_component(layer, "conv_state")[ids],
-            right.pool.get_component(layer, "conv_state")[ids],
+            _logical_conv(left, layer, ids, slots),
+            _logical_conv(right, layer, ids, right_slots),
             atol=0,
             rtol=0,
         )
@@ -328,7 +335,8 @@ def _reference_round(
         if gate is None:
             gate = torch.nn.functional.linear(inputs["f_a_out"], params["f_b_weight"])
         raw = inputs["mixed_qkv"].view(batch, -1, harness.conv_dim)
-        conv = harness.pool.get_component(layer, "conv_state")[ids]
+        # A decoding request's window is in its ring, not in its page.
+        conv = _logical_conv(harness, layer, ids, slots)
         options = {}
         if prefill:
             reference = kda_prefill_reference
@@ -349,7 +357,7 @@ def _reference_round(
             )[0]
         output, tape, windows = reference(
             inputs["mixed_qkv"].view(batch, -1, harness.conv_dim),
-            harness.pool.get_component(layer, "conv_state")[ids],
+            conv,
             _logical_state(harness, layer, ids, slots),
             inputs["beta_raw"],
             conv_weights=params["conv_weights"],
@@ -424,10 +432,7 @@ def test_retained_commit_matches_torch_over_multiple_rounds_and_layers(
                 rtol=2e-5,
             )
             torch.testing.assert_close(
-                harness.pool.get_component(layer_id, "conv_state")[ids],
-                conv,
-                atol=0,
-                rtol=0,
+                _logical_conv(harness, layer_id, ids, rpis), conv, atol=0, rtol=0
             )
         seq_lens = [length + max(1, count) for length, count in zip(seq_lens, accepted)]
 
@@ -480,12 +485,13 @@ def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
         stable_accepted.copy_(accepted_source)
 
     first_layer = captured.layer_ids[0]
-    payload = captured.backend._retained_qkv[
-        captured.backend._descriptor_row_by_layer[first_layer]
+    # The graph writes each request's raw rows into its slot's ring.
+    payload = captured.backend._qkv_ring[
+        :, captured.backend._descriptor_row_by_layer[first_layer]
     ]
     payload_ptr = payload.data_ptr()
     captured_payload = payload.clone()
-    accepts = ([1, T], [T, 1], [2, T])
+    accepts = ([1, T], [T, 1], [2, T], [T, 3], [2, 1], [3, T])
     for round_index, accepted in enumerate(accepts):
         tables = {
             group_id: np.asarray(
@@ -516,6 +522,9 @@ def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
         eager.backend.commit_verified_state(stable_accepted, accepted_path=None)
         torch.cuda.synchronize()
         _assert_committed_pages_equal(captured, eager, pages, rpis)
+        assert torch.equal(
+            captured.backend._qkv_ring[rpis], eager.backend._qkv_ring[rpis]
+        )
         seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
 
     assert payload.data_ptr() == payload_ptr
@@ -647,7 +656,8 @@ def test_equal_geometry_pool_replacement_rebinds_batched_replay():
 
 
 def test_uneven_state_groups_bind_batched_replay():
-    """Replay uses each layer's cache group instead of equal-size partitions."""
+    """Replay uses each layer's cache group instead of equal-size partitions,
+    and each layer's commit resolves its own group's page-bank row."""
     harness = _Harness(draft_tokens=T)
     first_group, second_group = _STATE_GROUPS[:2]
     moved_layer = next(
@@ -658,23 +668,37 @@ def test_uneven_state_groups_bind_batched_replay():
     harness.pool.state_group_by_layer[moved_layer] = first_group
     harness.backend.set_kv_pool(harness.pool)
 
-    pages = {group: [2] for group in _STATE_GROUPS}
+    pages = {group: [2 + index] for index, group in enumerate(_STATE_GROUPS)}
     harness.prepare_metadata([1], pages, [8 + T])
     harness.forward(harness.inputs(1, 713), 1)
 
+    group_ids = harness.backend._replay_group_ids
     expected = [
-        harness.backend._replay_group_rows[harness.pool.state_group_by_layer[layer_id]]
+        group_ids.index(harness.pool.state_group_by_layer[layer_id])
         for layer_id in harness.layer_ids
     ]
     assert harness.backend._replay_group_indices.tolist() == expected
     assert expected.count(0) != expected.count(1)
+    source_pages, live_pages = harness.backend._verify_page_bank
+    for layer_id in harness.layer_ids:
+        bank_row = expected[harness.backend._descriptor_row_by_layer[layer_id]]
+        page = pages[harness.pool.state_group_by_layer[layer_id]][0]
+        assert source_pages[bank_row, 0].item() == page
+        assert live_pages[bank_row, 0].item() == page
+    harness.backend.commit_verified_state(
+        torch.tensor([1], dtype=torch.int32, device=DEV), accepted_path=None
+    )
+    assert harness.backend._replay_length[1].item() == 1
 
 
 def test_rebinding_the_pool_reissues_the_retained_workspace():
-    """Rebinding drops the previous records workspace and its references to the old pool."""
-    harness = _Harness(draft_tokens=T)
-    harness.backend.preallocate_verify_workspace(harness.config.max_bs, T)
-    old_pool = storages_of(
+    """Rebinding drops the records workspace, descriptors, armed page bank and
+    every reference to the old pool, and allows retraction fold on the new pool."""
+    harness = _Harness(draft_tokens=T, seed=1601)
+    pages = {group: [2 + index] for index, group in enumerate(_STATE_GROUPS)}
+    harness.prepare_metadata([1], pages, [8 + T])
+    assert harness.backend._verify_page_bank is not None
+    old_slabs = storages_of(
         *(
             harness.backend._state_components(layer_id)[component]
             for layer_id in harness.layer_ids
@@ -684,9 +708,25 @@ def test_rebinding_the_pool_reissues_the_retained_workspace():
     replacement = _make_kimi_pool(DEV, usable_pages=24)
 
     harness.backend.set_kv_pool(replacement)
-    assert harness.backend._retained_qkv is None
+    assert harness.backend._qkv_ring is None
+    assert harness.backend._verify_page_bank is None
+    assert harness.backend._replay_descriptors is None
     harness.backend.preallocate_verify_workspace(harness.config.max_bs, T)
-    assert_no_alias(harness.backend, old_pool)
+    assert harness.backend._replay_descriptors is not None
+    assert_no_alias(harness.backend, old_slabs)
+
+    harness.pool = replacement
+    harness.contract = replacement.arena.runtime_contract
+    harness.round([1], pages, [8 + T], 1604, [T])
+    assert harness.backend._replay_length[1].item() == T
+    harness.backend.fold_deferred_state(
+        {
+            group: torch.tensor([[pages[group][0], 1]], dtype=torch.int32)
+            for group in _STATE_GROUPS
+        },
+        stream=torch.cuda.current_stream(),
+    )
+    assert harness.backend._replay_length[1].item() == 0
 
 
 def test_rebinding_the_pool_commits_like_a_fresh_bind():
@@ -720,15 +760,26 @@ def test_rebinding_the_pool_commits_like_a_fresh_bind():
             harness.round(rpis, pages, seq_lens, 200 + round_index, accepted)
         _assert_committed_pages_equal(rebound, fresh, pages, rpis)
         seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
+    # Decode rounds keep the window in the ring; a retraction fold writes it
+    # and the records into the new pool's pages, which then alone hold both.
+    for harness in (rebound, fresh):
+        harness.backend.fold_deferred_state(
+            {
+                group_id: torch.tensor(
+                    [[page, slot] for slot, page in zip(rpis, pages[group_id])],
+                    dtype=torch.int32,
+                )
+                for group_id in _STATE_GROUPS
+            },
+            stream=torch.cuda.current_stream(),
+        )
+        assert harness.backend._retained_slot_state[rpis].abs().sum().item() == 0
+    _assert_committed_pages_equal(rebound, fresh, pages, rpis)
     layer_id = fresh.layer_ids[0]
     page = pages[fresh.pool.state_group_by_layer[layer_id]][0]
     for harness in (rebound, fresh):
         for component in ("conv_state", "recurrent_state"):
-            value = (
-                _logical_state(harness, layer_id, [page], rpis[:1])[0]
-                if component == "recurrent_state"
-                else harness.pool.get_component(layer_id, component)[page]
-            )
+            value = harness.pool.get_component(layer_id, component)[page]
             assert value.abs().sum() > 0
 
 
@@ -853,17 +904,21 @@ def test_hybrid_rebinding_reaches_the_state_child():
 
 
 def test_padded_graph_verify_keeps_live_rows_and_commits_isolated():
-    """Padding may have undefined outputs, but cannot change live state."""
+    """Padding may have undefined outputs, but cannot change live or idle state."""
     captured = _Harness(draft_tokens=T, seed=982)
     eager = _Harness(draft_tokens=T, seed=982)
+    _seed_retained_history(captured, slot=5, length=4)
+    _seed_retained_history(eager, slot=5, length=4)
     bs, real_bs = 4, 2
-    rpis = [2, 1]
-    pages = {
-        group_id: [2 + group * real_bs + i for i in range(real_bs)]
+    slot_pages = {
+        group_id: {2: 2 + group * real_bs, 1: 3 + group * real_bs}
         for group, group_id in enumerate(_STATE_GROUPS)
     }
-    seq_lens = [8 + T] * real_bs
-    captured.prepare_metadata(rpis, pages, seq_lens)
+    slot_seq = {2: 8 + T, 1: 8 + T}
+    slot_acc = {2: 0, 1: 0}
+    init_rpis = [2, 1]
+    init_pages = {g: [slot_pages[g][s] for s in init_rpis] for g in _STATE_GROUPS}
+    captured.prepare_metadata(init_rpis, init_pages, [slot_seq[s] for s in init_rpis])
     captured.forward(captured.inputs(real_bs, 901), real_bs)
     capture_tables = {
         group_id: torch.full((bs, 2), -1, dtype=torch.int32, device=DEV)
@@ -871,7 +926,7 @@ def test_padded_graph_verify_keeps_live_rows_and_commits_isolated():
     }
     captured.backend.init_forward_metadata_capture_cuda_graph(
         bs,
-        torch.arange(1, bs + 1, dtype=torch.int32, device=DEV),
+        captured.stage_rows(list(range(1, bs + 1))),
         torch.full((bs,), 8 + T, dtype=torch.int32, device=DEV),
         ForwardMode.DECODE,
         block_tables=capture_tables,
@@ -887,7 +942,9 @@ def test_padded_graph_verify_keeps_live_rows_and_commits_isolated():
     with torch.cuda.graph(graph):
         graph_outputs = captured.forward(stable_inputs, bs)
 
-    for round_index, counts in enumerate(([0, T], [1, 2])):
+    for round_index, (rpis, counts) in enumerate((([2, 1], [1, T]), ([1, 2], [2, 1]))):
+        pages = {g: [slot_pages[g][s] for s in rpis] for g in _STATE_GROUPS}
+        seq_lens = [slot_seq[s] for s in rpis]
         tables = {
             group_id: np.asarray(
                 [[0, page] for page in pages[group_id]], dtype=np.int32
@@ -897,7 +954,7 @@ def test_padded_graph_verify_keeps_live_rows_and_commits_isolated():
         captured.backend.refresh_decode_metadata(
             bs,
             real_bs,
-            torch.tensor(rpis, dtype=torch.int32, device=DEV),
+            captured.stage_rows(rpis),
             torch.tensor(seq_lens, dtype=torch.int32, device=DEV),
             forward_mode=ForwardMode.DECODE,
             for_graph_replay=True,
@@ -912,13 +969,17 @@ def test_padded_graph_verify_keeps_live_rows_and_commits_isolated():
             for component in _CHECKPOINT_COMPONENTS
         }
         graph.replay()
-        accepted = torch.tensor(counts, dtype=torch.int32, device=DEV)
-        captured.backend.commit_verified_state(accepted, accepted_path=None)
+        captured.backend.commit_verified_state(
+            torch.tensor(counts, dtype=torch.int32, device=DEV),
+            accepted_path=None,
+        )
         eager.prepare_metadata(rpis, pages, seq_lens)
         eager_outputs = eager.forward(
             {name: value[: real_bs * T] for name, value in inputs.items()}, real_bs
         )
-        eager.backend.commit_verified_state(accepted, accepted_path=None)
+        eager.backend.commit_verified_state(
+            torch.tensor(counts, dtype=torch.int32, device=DEV), accepted_path=None
+        )
         for actual, expected in zip(graph_outputs, eager_outputs, strict=True):
             torch.testing.assert_close(
                 actual.reshape(-1, KEY_DIM)[: real_bs * T],
@@ -954,22 +1015,36 @@ def test_padded_graph_verify_keeps_live_rows_and_commits_isolated():
                     atol=1e-5 if component == "recurrent_state" else 0,
                     rtol=1e-3 if component == "recurrent_state" else 0,
                 )
-        # Padding rows report nothing and leave every count alone; the live
-        # rows' counts follow the eager forward's: one accepted token at
-        # least, every round.
-        assert not captured.request_ends.any()
+        for slot, count in zip(rpis, counts):
+            slot_acc[slot] += count
+            slot_seq[slot] += count
         assert torch.equal(
             captured.backend._replay_length, eager.backend._replay_length
         )
         assert captured.backend._replay_length[rpis].flatten().tolist() == [
-            sum(max(1, accepts[row]) for accepts in ([0, T], [1, 2])[: round_index + 1])
-            for row in range(real_bs)
+            slot_acc[s] for s in rpis
         ]
-        seq_lens = [length + count for length, count in zip(seq_lens, counts)]
+        assert int(captured.backend._replay_length[5].item()) == 4
+
+    folds = {
+        g: torch.tensor([[slot_pages[g][s], s] for s in init_rpis], dtype=torch.int32)
+        for g in _STATE_GROUPS
+    }
+    captured.backend.fold_deferred_state(folds, stream=torch.cuda.current_stream())
+    eager.backend.fold_deferred_state(folds, stream=torch.cuda.current_stream())
+    for layer_id in eager.layer_ids:
+        for component in _CHECKPOINT_COMPONENTS:
+            torch.testing.assert_close(
+                captured.pool.get_component(layer_id, component),
+                eager.pool.get_component(layer_id, component),
+                atol=1e-5 if component == "recurrent_state" else 0,
+                rtol=1e-3 if component == "recurrent_state" else 0,
+            )
+    assert int(captured.backend._replay_length[5].item()) == 4
 
 
-def test_commit_plan_resolves_pages_when_packed_storage_moves():
-    """Resolve the new scheduler pages after replacing packed table storage."""
+def test_commit_reuses_refresh_page_bank_when_packed_storage_moves():
+    """Commit reuses the refreshed state_in/state_out page bank without a planner."""
     harness = _Harness(
         draft_tokens=T,
         seed=173,
@@ -989,28 +1064,19 @@ def test_commit_plan_resolves_pages_when_packed_storage_moves():
     _previous_tables = harness.backend._verify_commit_ctx[0]
     harness.prepare_metadata([1, 2], next_pages, [64 + T, 64 + T])
 
-    accepted = torch.tensor([2, T], dtype=torch.int32, device=DEV)
-    pages, steps = harness.backend._resolve_verify_commit_pages(
-        accepted, harness.backend._replay_group_ids
-    )
+    source_pages, live_pages = harness.backend._verify_page_bank
     expected = torch.tensor(
         [next_pages[group] for group in harness.backend._replay_group_ids],
         dtype=torch.int32,
         device=DEV,
     )
-    torch.testing.assert_close(pages, expected, atol=0, rtol=0)
-    torch.testing.assert_close(steps, accepted, atol=0, rtol=0)
-    torch.testing.assert_close(
-        harness.backend._replay_commit_reads[: expected.numel()].view_as(expected),
-        expected,
-        atol=0,
-        rtol=0,
-    )
+    torch.testing.assert_close(source_pages[:, :2], expected, atol=0, rtol=0)
+    torch.testing.assert_close(live_pages[:, :2], expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("batch", [2, 5])
-def test_commit_plan_queued_table_updates_keep_each_round_pages(batch):
-    """Queued descriptor uploads preserve each round's source and live pages."""
+def test_refresh_page_bank_queued_table_updates_keep_each_round_pages(batch):
+    """Queued refreshes populate state_in/state_out banks for each round's pages."""
     harness = _Harness(
         draft_tokens=T,
         seed=174,
@@ -1020,7 +1086,6 @@ def test_commit_plan_queued_table_updates_keep_each_round_pages(batch):
     group_ids = harness.backend._replay_group_ids
     request_indices = harness.stage_rows(list(range(1, batch + 1)))
     seq_lens = torch.full((batch,), 64 + T, dtype=torch.int32, device=DEV)
-    accepted = torch.arange(batch, dtype=torch.int32, device=DEV) % (T + 2)
     rounds = []
     for iteration in range(12):
         tables = {}
@@ -1041,13 +1106,12 @@ def test_commit_plan_queued_table_updates_keep_each_round_pages(batch):
                 )
                 sources.append(checkpoint if checkpoint > 0 else live)
                 destinations.append(live)
-            # Retain independently allocated, strided tables across rounds.
             tables[group] = torch.tensor(rows, dtype=torch.int32, device=DEV)[:, :2]
             expected_reads.append(sources)
             expected_pages.append(destinations)
         rounds.append((tables, expected_reads, expected_pages))
 
-    def plan(tables):
+    def refresh(tables):
         harness.backend.refresh_decode_metadata(
             batch,
             batch,
@@ -1057,27 +1121,24 @@ def test_commit_plan_queued_table_updates_keep_each_round_pages(batch):
             for_graph_replay=True,
             block_tables=tables,
         )
-        return harness.backend._resolve_verify_commit_pages(accepted, group_ids)
+        source_pages, live_pages = harness.backend._verify_page_bank
+        return live_pages[:, :batch], source_pages[:, :batch]
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        # Compile and warm the metadata kernels before queuing delayed updates.
         for tables, _, _ in rounds:
-            plan(tables)
+            refresh(tables)
     stream.synchronize()
 
     snapshots = []
     with torch.cuda.stream(stream):
         torch.cuda._sleep(100_000_000)
         for tables, _, _ in rounds:
-            pages, steps = plan(tables)
-            reads = harness.backend._replay_commit_reads[: len(group_ids) * batch]
-            snapshots.append(
-                (pages.clone(), reads.view_as(pages).clone(), steps.clone())
-            )
+            pages, reads = refresh(tables)
+            snapshots.append((pages.clone(), reads.clone()))
     torch.cuda.current_stream().wait_stream(stream)
-    for (_, expected_reads, expected_pages), (pages, reads, steps) in zip(
+    for (_, expected_reads, expected_pages), (pages, reads) in zip(
         rounds, snapshots, strict=True
     ):
         torch.testing.assert_close(
@@ -1092,7 +1153,6 @@ def test_commit_plan_queued_table_updates_keep_each_round_pages(batch):
             atol=0,
             rtol=0,
         )
-        torch.testing.assert_close(steps, accepted.clamp(1, T), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("draft_tokens", [None, 1, 4])
@@ -1124,16 +1184,12 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
         return tuple(
             tensor
             for tensor in (
-                backend._retained_qkv,
+                backend._qkv_ring,
+                backend._retained_slot_state,
+                backend._prepared_round_state,
                 backend._retained_records,
                 backend._replay_descriptors,
                 backend._replay_group_indices,
-                backend._replay_commit_tables,
-                backend._replay_commit_reads,
-                backend._replay_commit_pages,
-                backend._replay_commit_steps,
-                backend._replay_record_metadata,
-                backend._replay_record_stamps,
                 *backend.query_start_loc_list,
             )
             if tensor is not None
@@ -1295,10 +1351,7 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
                 rtol=2e-5,
             )
             torch.testing.assert_close(
-                actual.pool.get_component(layer, "conv_state")[ids],
-                conv,
-                atol=0,
-                rtol=0,
+                _logical_conv(actual, layer, ids, exec_slots), conv, atol=0, rtol=0
             )
             for component in _CHECKPOINT_COMPONENTS:
                 committed = actual.pool.get_component(layer, component)
@@ -1328,7 +1381,10 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
 
 @pytest.mark.parametrize("width", [1, 4])
 def test_verify_convolution_bias_matches_torch(width):
-    from tokenspeed_kernel.ops.attention.kda import kda_verify_conv_update
+    from tokenspeed_kernel.ops.attention.kda import (
+        KdaQkvRing,
+        kda_verify_conv_update,
+    )
 
     torch.manual_seed(871)
     channels = CONV_DIM
@@ -1345,11 +1401,19 @@ def test_verify_convolution_bias_matches_torch(width):
         sequence, weight.float().unsqueeze(1), bias.float(), groups=channels
     )
     expected = torch.nn.functional.silu(expected).transpose(1, 2).reshape_as(raw)
+    # Request 0's ring holds page 2's taps before its head, as its prepare
+    # seeds it; request 1 is padding (page -1): zero history, no ring row.
+    ring = torch.zeros(2, width + 3, channels, device=DEV, dtype=torch.bfloat16)
+    ring[0, :3] = state[2].T
+    before = ring.clone()
     actual = kda_verify_conv_update(
         raw,
         weight,
-        state,
         pages,
+        live_indices=pages,
+        qkv_ring=KdaQkvRing(ring, torch.full((2,), 3, device=DEV, dtype=torch.int32)),
+        record_slots=torch.arange(2, device=DEV, dtype=torch.int32),
+        page_count=state.shape[0],
         num_heads=H,
         head_dim=D,
         draft_token_num=width,
@@ -1358,6 +1422,8 @@ def test_verify_convolution_bias_matches_torch(width):
         query_start_loc=torch.arange(3, device=DEV, dtype=torch.int32) * width,
     )
     torch.testing.assert_close(actual.float(), expected, atol=1e-4, rtol=8e-3)
+    before[0, 3:] = raw[:width]
+    torch.testing.assert_close(ring, before, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("draft_tokens", [None, 4])
@@ -1400,10 +1466,7 @@ def test_record_decode_preserves_raw_gate_and_bias(draft_tokens, lower_bound):
                 rtol=2e-5,
             )
             torch.testing.assert_close(
-                harness.pool.get_component(layer, "conv_state")[ids],
-                conv,
-                atol=0,
-                rtol=0,
+                _logical_conv(harness, layer, ids, [1]), conv, atol=0, rtol=0
             )
 
 
@@ -1589,7 +1652,7 @@ def test_mixed_decode_commit_matches_separate_forwards(
             )
         ids = pages[actual.pool.state_group_by_layer[layer]]
         torch.testing.assert_close(
-            actual.pool.get_component(layer, "conv_state")[ids],
+            _logical_conv(actual, layer, ids, [extend_slot, decode_slot]),
             torch.cat((prompt_states[layer][1], decode_states[layer][1])),
             atol=0,
             rtol=0,
@@ -1632,6 +1695,11 @@ def _logical_state(harness, layer, pages, slots, counts=None):
     return state
 
 
+def _logical_conv(harness, layer, pages, slots):
+    """Return each slot's active [channels, 3] conv taps from its ring when seeded, else its page."""
+    return kda_logical_conv(harness.backend, layer, pages, slots)
+
+
 @pytest.mark.parametrize("width", [1, T])
 @pytest.mark.parametrize("mamba_ssm_dtype", ["float32", "bfloat16"])
 def test_ending_round_commit_leaves_a_dense_live_page(width, mamba_ssm_dtype):
@@ -1667,7 +1735,7 @@ def test_ending_round_commit_leaves_a_dense_live_page(width, mamba_ssm_dtype):
         harness.backend.commit_verified_state(
             torch.tensor(accepted, dtype=torch.int32, device=DEV), accepted_path=None
         )
-        for layer, (state, _) in expected.items():
+        for layer, (state, conv) in expected.items():
             ids = pages[harness.pool.state_group_by_layer[layer]]
             dense = harness.pool.get_component(layer, "recurrent_state")[ids]
             torch.testing.assert_close(
@@ -1676,9 +1744,20 @@ def test_ending_round_commit_leaves_a_dense_live_page(width, mamba_ssm_dtype):
                 atol=2e-6 if mamba_ssm_dtype == "float32" else 2e-3,
                 rtol=2e-5 if mamba_ssm_dtype == "float32" else 2e-2,
             )
+            torch.testing.assert_close(
+                _logical_conv(harness, layer, ids, rpis), conv, atol=0, rtol=0
+            )
             counts = harness.backend._replay_length[rpis].flatten()
             if ending:
                 assert counts[0].item() == 0
+                # The ended request's live page alone holds its window too.
+                assert harness.backend._retained_slot_state[rpis[0], 1].item() == 0
+                torch.testing.assert_close(
+                    harness.pool.get_component(layer, "conv_state")[ids[0]],
+                    conv[0],
+                    atol=0,
+                    rtol=0,
+                )
                 torch.testing.assert_close(
                     dense[0].float(),
                     state[0].to(dense.dtype).float(),
@@ -1863,7 +1942,7 @@ def test_retained_rounds_reconstruct_endpoint_and_reuse_rejected(width, captured
             rtol=2e-5,
         )
         torch.testing.assert_close(
-            actual.pool.get_component(layer, "conv_state")[page],
+            _logical_conv(actual, layer, page, [1]),
             expected[layer][1],
             atol=0,
             rtol=0,
@@ -1875,22 +1954,46 @@ def test_retained_rounds_reconstruct_endpoint_and_reuse_rejected(width, captured
 def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     same_page, mamba_ssm_dtype
 ):
-    """Every layer's gather applies the records the row's count covers, and
-    the count clears once, after the last layer's gather has read it. Both
-    are keyed by the row's execution slot (5), not its request row (1)."""
+    """Retained prefill gathers ring taps and records onto the page and resets slot state."""
     harness = _Harness(draft_tokens=4, mamba_ssm_dtype=mamba_ssm_dtype)
     slot = 5
-    layer = harness.layer_ids[0]
+    # The State groups share page memory and every group lists these pages,
+    # so a later layer's writes land in an earlier layer's view: the page
+    # checks after all gathers use the last layer's.
+    layer = harness.layer_ids[-1]
     source, destination = 2, 2 if same_page else 3
     pool = harness.pool
     for each in harness.layer_ids:
         pool.get_component(each, "recurrent_state")[source].fill_(0.1)
-    # A distinct source is a published dense checkpoint. A continuation on
-    # its own live page can still have records in the request's slot.
+    # A distinct source is a dense base the request's page moved from. A
+    # continuation on its own live page can still have records in the
+    # request's slot.
     if same_page:
         _seed_retained_history(harness, slot=slot, length=3)
     # The request row's own record row holds records of no one's.
     _seed_retained_history(harness, slot=1, length=2)
+    # Either way the execution slot's ring is seeded (a page move leaves it as
+    # it is): its window, which wraps past the last ring row, holds positive
+    # inputs that neither page's stale convolution state (-1) has.
+    rows, head = harness.width + 3, 1
+    ring = harness.backend._qkv_ring
+    ring[slot].copy_(torch.randint(1, 17, ring[slot].shape, device=DEV) * 0.125)
+    harness.backend._retained_slot_state[slot, 1] = head + 1
+    for each in harness.layer_ids:
+        for page in {source, destination}:
+            pool.get_component(each, "conv_state")[page].fill_(-1)
+    windows = {
+        each: ring[
+            slot,
+            harness.backend._descriptor_row_by_layer[each],
+            [(head - 3 + i) % rows for i in range(3)],
+        ].T.clone()
+        for each in harness.layer_ids
+    }
+    for each in harness.layer_ids:
+        for page in {source, destination}:
+            conv = pool.get_component(each, "conv_state")[page]
+            assert (conv != windows[each]).all(), (each, page)
     expected = {
         each: _logical_state(harness, each, [source], [slot])
         for each in harness.layer_ids
@@ -1926,13 +2029,22 @@ def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     writes = torch.tensor([destination], device=DEV, dtype=torch.int32)
     # Layers gather in model order; the count holds until the last one.
     for each in harness.layer_ids:
-        assert counts[slot].item() == count, each
+        assert harness.backend._retained_slot_state[slot].tolist() == [
+            count,
+            head + 1,
+        ], each
         conv, recurrent = harness.backend._state_components(each)
         gathered, _ = harness.backend._prepare_prefill_state_inputs(
             each, conv, recurrent, reads, writes, dtype=torch.float32
         )
         torch.testing.assert_close(gathered, expected[each], atol=2e-7, rtol=2e-6)
+        # The ring's window lands over the gathered taps, so the live page
+        # holds it when the prefill convolution reads the page.
+        torch.testing.assert_close(conv[destination], windows[each], atol=0, rtol=0)
     for name, snapshot in snapshots.items():
+        if same_page and name == "conv_state":
+            # The live page is the source: its taps are the ring's window now.
+            snapshot = windows[layer]
         torch.testing.assert_close(
             pool.get_component(layer, name)[source], snapshot, atol=0, rtol=0
         )
@@ -1941,7 +2053,7 @@ def test_retained_prefill_gathers_endpoint_and_resets_final_length(
     torch.testing.assert_close(
         recurrent[destination], final[0].to(recurrent.dtype), atol=0, rtol=0
     )
-    assert counts[slot].item() == 0
+    assert harness.backend._retained_slot_state[slot].tolist() == [0, 0]
     assert counts[1].item() == 2
     if not same_page:
         for name, snapshot in snapshots.items():
@@ -2010,7 +2122,10 @@ def test_retained_workspace_matches_recipe_and_rebind_invalidates_history():
         ).workspace_bytes()
     )
     slot = [3]
-    assert harness.backend._retained_qkv.shape == (69, 32, CONV_DIM)
+    # Every execution slot (max_bs and the null and padding slots) keeps a ring
+    # of T + 3 pre-convolution rows per layer, in the convolution state's dtype.
+    assert harness.backend._qkv_ring.shape == (10, 69, 7, CONV_DIM)
+    assert harness.backend._qkv_ring.dtype == torch.bfloat16
     # Each group holds its own page: the last round commits every layer.
     pages = {group: [2 + index] for index, group in enumerate(_STATE_GROUPS)}
     page = pages[harness.pool.state_group_by_layer[harness.layer_ids[0]]]
@@ -2064,7 +2179,7 @@ def test_retained_workspace_matches_recipe_and_rebind_invalidates_history():
         rtol=2e-5,
     )
     torch.testing.assert_close(
-        replacement.get_component(layer, "conv_state")[page],
+        _logical_conv(harness, layer, page, slot),
         expected[layer][1],
         atol=0,
         rtol=0,
@@ -2174,7 +2289,6 @@ def test_permuted_execution_slots_commit_like_request_row_slots():
         lengths[9] += max(1, accepted[0])
 
     assert not permuted.backend._replay_length[[0, rows - 1]].any()
-    assert not permuted.request_ends.any()
 
 
 @pytest.mark.parametrize(
@@ -2270,7 +2384,7 @@ def test_retained_source_live_capacity_boundary(initial_length, same_page):
         rtol=2e-5,
     )
     torch.testing.assert_close(
-        actual.pool.get_component(layer, "conv_state")[destinations[own]],
+        _logical_conv(actual, layer, destinations[own], slots),
         expected[layer][1],
         atol=0,
         rtol=0,
@@ -2345,7 +2459,11 @@ def test_unsupported_retained_pool_rejected_before_publication(invalid):
 
 @pytest.mark.parametrize("draft_tokens", [None, T])
 def test_verify_fuses_producers_and_commits_like_split(monkeypatch, draft_tokens):
-    """Verify projects the gate and convolves inside its kernel, as split would."""
+    """Both fused and split producer routes match the torch reference."""
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.selection import kernel_override
+
     import tokenspeed.runtime.layers.attention.backends.state.kda as kda_backend
 
     fused = _Harness(draft_tokens=draft_tokens, seed=1201)
@@ -2369,35 +2487,52 @@ def test_verify_fuses_producers_and_commits_like_split(monkeypatch, draft_tokens
     seq_lens = [8 + width] * len(rpis)
     accepted = [1, width]
     for round_index in range(3):
-        outputs = {}
         for name, harness in (("fused", fused), ("split", split)):
-            with monkeypatch.context() as patch:
-                if name == "split":
-                    patch.setattr(
-                        kda_backend,
-                        "kda_fused_paged_verify_fuses_producers",
-                        lambda *args, **kwargs: False,
-                    )
-                harness.prepare_metadata(rpis, pages, seq_lens)
-                outputs[name] = harness.forward(
-                    harness.inputs(len(rpis), 1300 + round_index), len(rpis)
+            inputs = harness.inputs(len(rpis), 1300 + round_index)
+            expected_outputs, expected_states = _reference_round(
+                harness, pages, inputs, accepted, slots=rpis, prefill=False
+            )
+            route = (
+                kernel_override(
+                    "attention",
+                    "kda_fused_paged_verify",
+                    "triton_nvidia_kda_fused_paged_verify_split",
                 )
+                if name == "split"
+                else nullcontext()
+            )
+            with route:
+                harness.prepare_metadata(rpis, pages, seq_lens)
+                outputs = harness.forward(inputs, len(rpis))
                 harness.backend.commit_verified_state(
                     torch.tensor(accepted, dtype=torch.int32, device=DEV),
                     accepted_path=None,
                 )
-        for got, want in zip(outputs["fused"], outputs["split"]):
-            # The gate projection may round one raw gate a BF16 step apart.
-            torch.testing.assert_close(
-                got.float(),
-                want.float(),
-                atol=1e-3 * want.float().abs().max().item(),
-                rtol=2.0**-7,
-            )
+            for got, want in zip(outputs, expected_outputs, strict=True):
+                # The gate projection may round one raw gate a BF16 step apart.
+                torch.testing.assert_close(
+                    got.reshape_as(want).float(),
+                    want.float(),
+                    atol=max(2e-3, 1e-3 * want.float().abs().max().item()),
+                    rtol=2.0**-7,
+                )
+            for layer_id, (state, conv) in expected_states.items():
+                ids = pages[harness.pool.state_group_by_layer[layer_id]]
+                torch.testing.assert_close(
+                    _logical_conv(harness, layer_id, ids, rpis),
+                    conv,
+                    atol=0,
+                    rtol=0,
+                )
+                torch.testing.assert_close(
+                    _logical_state(harness, layer_id, ids, rpis),
+                    state,
+                    atol=1e-5,
+                    rtol=1e-3,
+                )
         seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
     # Only the split harness ran the separate convolution producer.
     assert convolutions == [width] * (3 * len(split.layer_ids))
-    _assert_committed_pages_equal(fused, split, pages, rpis)
 
 
 def test_a_page_move_copies_the_base_and_keeps_the_count():
@@ -2460,10 +2595,7 @@ def test_a_page_move_copies_the_base_and_keeps_the_count():
             _logical_state(harness, layer, ids, [1]), state, atol=2e-6, rtol=2e-5
         )
         torch.testing.assert_close(
-            harness.pool.get_component(layer, "conv_state")[ids],
-            conv,
-            atol=0,
-            rtol=0,
+            _logical_conv(harness, layer, ids, [1]), conv, atol=0, rtol=0
         )
     # The moved group's input checkpoint is read, never written.
     for layer, pool in before.items():
@@ -2562,41 +2694,31 @@ def test_graph_replays_read_no_record_past_the_capacity_like_eager():
     assert counts == [15, 3, 6, 9, 12, 15, 3]
 
 
-def test_an_ended_request_some_layers_reject_reports_incomplete():
-    """Only the first layer verifies the round that ends a request: the other
-    layers reject its commit, so its report says the live block lacks
-    accepted tokens. The request ended, so its count clears."""
-    from tokenspeed_kernel.ops.metadata import (
-        REQUEST_ENDED,
-        REQUEST_ENDED_INCOMPLETE,
-    )
-
-    harness = _Harness(draft_tokens=T, seed=1702)
-    pages = {group: [2 + index] for index, group in enumerate(_STATE_GROUPS)}
-    harness.round([1], pages, [8 + T], 1702, [T])
-    harness.layer_ids = harness.layer_ids[:1]
-    harness.stopped[1] = True
-    harness.request_ends[0] = REQUEST_ENDED
-    harness.round([1], pages, [8 + 2 * T], 1703, [T])
-    assert harness.request_ends[0].item() == REQUEST_ENDED_INCOMPLETE
-    assert harness.backend._replay_length[1].item() == 0
-
-
 def test_a_masked_overlap_row_keeps_its_count():
     """A masked overlap row -- every State group's pages invalid, its request
-    ended by an earlier forward -- carries no layer: it reports nothing new,
-    and its slot keeps its count and convolution windows."""
-    from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
-
+    ended by an earlier forward -- carries no layer: its slot keeps its count,
+    its ring head and its convolution windows, in the ring and in its pages."""
     harness = _Harness(draft_tokens=T, seed=1706)
     pages = {group: [2 + index] for index, group in enumerate(_STATE_GROUPS)}
     harness.round([1], pages, [8 + T], 1706, [T])
+    # The round left slot 1's window in its ring, past the head it seeded.
+    state_before = harness.backend._retained_slot_state[1].tolist()
+    assert state_before == [T, (3 + T) % (harness.width + 3) + 1]
     harness.stopped[1] = True
-    harness.request_ends[0] = REQUEST_ENDED
     conv_before = {
         layer: harness.pool.get_component(layer, "conv_state").clone()
         for layer in harness.layer_ids
     }
+    windows_before = {
+        layer: _logical_conv(
+            harness, layer, pages[harness.pool.state_group_by_layer[layer]], [1]
+        )
+        for layer in harness.layer_ids
+    }
+    # The window lives in the ring alone: the pages keep their stale taps.
+    for layer, window in windows_before.items():
+        ids = pages[harness.pool.state_group_by_layer[layer]]
+        assert not torch.equal(window, conv_before[layer][ids])
     tables = {
         group: np.asarray([[0, page] for page in pages[group]], dtype=np.int32)
         for group in _STATE_GROUPS
@@ -2616,9 +2738,65 @@ def test_a_masked_overlap_row_keeps_its_count():
     harness.backend.commit_verified_state(
         torch.tensor([T], dtype=torch.int32, device=DEV), accepted_path=None
     )
-    assert harness.request_ends[0].item() == REQUEST_ENDED
     assert harness.backend._replay_length[1].item() == T
+    assert harness.backend._retained_slot_state[1].tolist() == state_before
     for layer, before in conv_before.items():
         torch.testing.assert_close(
             harness.pool.get_component(layer, "conv_state"), before, atol=0, rtol=0
         )
+        torch.testing.assert_close(
+            _logical_conv(
+                harness, layer, pages[harness.pool.state_group_by_layer[layer]], [1]
+            ),
+            windows_before[layer],
+            atol=0,
+            rtol=0,
+        )
+
+
+def test_fold_deferred_state_handles_subset_groups_and_varied_victim_counts():
+    """Retraction fold supports different victim counts per group and omitted groups."""
+    harness = _Harness(draft_tokens=T, seed=1507)
+    pool = harness.pool
+    _seed_retained_history(harness, slot=2, length=4)
+    _seed_retained_history(harness, slot=3, length=6)
+    first_group = _STATE_GROUPS[0]
+    folds = {
+        first_group: [(2, 2), (4, 3)],
+    }
+    if len(_STATE_GROUPS) > 1:
+        folds[_STATE_GROUPS[1]] = [(5, 3)]
+    expected, before = {}, {}
+    for layer in harness.layer_ids:
+        group = pool.state_group_by_layer[layer]
+        before[layer] = pool.get_component(layer, "recurrent_state").clone()
+        if group in folds:
+            listed = folds[group]
+            expected[layer] = _logical_state(
+                harness, layer, [p for p, _ in listed], [s for _, s in listed]
+            )
+
+    harness.backend.fold_deferred_state(
+        {g: torch.tensor(pairs, dtype=torch.int32) for g, pairs in folds.items()},
+        stream=torch.cuda.current_stream(),
+    )
+
+    listed_pages = {p for pairs in folds.values() for p, _ in pairs}
+    for layer in harness.layer_ids:
+        group = pool.state_group_by_layer[layer]
+        dense = pool.get_component(layer, "recurrent_state")
+        if group in folds:
+            pages = [p for p, _ in folds[group]]
+            torch.testing.assert_close(
+                dense[pages].float(), expected[layer], atol=2e-6, rtol=2e-5
+            )
+            others = [p for p in range(dense.shape[0]) if p not in listed_pages]
+            torch.testing.assert_close(
+                dense[others], before[layer][others], atol=0, rtol=0
+            )
+        else:
+            others = [p for p in range(dense.shape[0]) if p not in listed_pages]
+            torch.testing.assert_close(
+                dense[others], before[layer][others], atol=0, rtol=0
+            )
+    assert harness.backend._retained_slot_state[[2, 3]].tolist() == [[0, 0], [0, 0]]

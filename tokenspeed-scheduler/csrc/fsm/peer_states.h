@@ -51,12 +51,4 @@ struct PeerLooking {
     std::int64_t deadline_us;
 };
 
-// The admitted prompt's prefix, its window, is landing from the holder into
-// the request's pages. Nothing here is schedulable and no forward reads the
-// pages until the fetch reports (PeerFetchDone). A state of its own, as
-// RemotePrefilling is: the two share Prefilling's data, not its lifecycle.
-struct PeerLanding : public Prefilling {
-    using Prefilling::Prefilling;
-};
-
 }  // namespace tokenspeed::fsm

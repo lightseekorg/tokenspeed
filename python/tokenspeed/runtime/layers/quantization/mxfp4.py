@@ -242,9 +242,12 @@ def _fused_ignored_layer_names(ignored: Iterable[str]) -> list[str]:
 
     GLM-5.3-Flash fuses six excluded KDA projections into
     ``fused_qkvbfg_a_proj``, a name ``should_ignore_quant_layer`` does not
-    resolve, so the fused module would be built as an MXFP4 linear.
+    resolve, so the fused module would be built as an MXFP4 linear. Quark
+    may list the components as tensor names (``....q_proj.weight``).
     """
-    excluded = {name for name in ignored if isinstance(name, str)}
+    excluded = {
+        name.removesuffix(".weight") for name in ignored if isinstance(name, str)
+    }
     leaf = "fused_qkvbfg_a_proj"
     components = _FUSED_MODULE_COMPONENTS[leaf]
     fused: list[str] = []

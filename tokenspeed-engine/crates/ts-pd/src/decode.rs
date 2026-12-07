@@ -32,6 +32,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex, MutexGuard,
@@ -52,6 +53,7 @@ use crate::{
         contract::Contract,
         manifest::{build_manifest, validate_manifest},
         registration::{plan_route, PrefillRoute},
+        LayoutError,
     },
     sleep_or_stop,
     status::{RoomTable, TransferPoll},
@@ -1150,21 +1152,99 @@ impl DecodeOutbox {
         self.staged.is_pending()
     }
 
+    /// Take the staged remote prefill out of the plan for deferred handover.
+    ///
+    /// Returning the guard marks the staged batch as handed over on the plan
+    /// immediately while letting the caller wait for device fences off the
+    /// forward thread before sending manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemotePrefillHandoverError::Staging`] if taking the staged
+    /// batch from the plan fails (for example when no remote prefill is
+    /// currently staged), or [`RemotePrefillHandoverError::MixedBatch`] if the
+    /// staged batch mixes extend and non-extend rows (`num_extends !=
+    /// request_ids.len()`). In the mixed-batch case, every tracked room in the
+    /// batch is failed before returning the error.
+    pub fn take_staged_remote_prefill(
+        &self,
+    ) -> Result<PendingRemotePrefill, RemotePrefillHandoverError> {
+        let rows = self
+            .staged
+            .take()
+            .map_err(RemotePrefillHandoverError::Staging)?;
+        if rows.num_extends != rows.request_ids.len() {
+            let error = RemotePrefillHandoverError::MixedBatch;
+            let reason = error.to_string();
+            fail_rooms(&self.shared, &rows.request_ids, &reason);
+            return Err(error);
+        }
+        Ok(PendingRemotePrefill {
+            shared: Arc::clone(&self.shared),
+            rows: Some(rows),
+        })
+    }
+
     /// The staged remote prefill's pages are sanitized: send each admitted
     /// prompt's manifest to its Prefill ranks (`HostDecodePeer.execute`).
     /// Every row is planned before any goes out.
     pub fn hand_over_remote_prefill(&self) -> Result<(), String> {
-        let rows = self.staged.take()?;
-        if rows.num_extends != rows.request_ids.len() {
-            return Err("CachePD Decode admission does not support mixed batches".to_owned());
-        }
+        self.take_staged_remote_prefill()
+            .and_then(PendingRemotePrefill::hand_over)
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    fn receive(&self, rid: &str, room: u64, request_pool_index: i32, manifest: &[u8]) {
+        receive_manifest(&self.shared, rid, room, request_pool_index, manifest);
+    }
+}
+
+/// Errors returned when taking or handing over a staged Decode remote prefill.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemotePrefillHandoverError {
+    /// Taking the staged batch from the plan failed (for example, when no
+    /// remote prefill is currently staged).
+    #[error("{0}")]
+    Staging(String),
+    /// The staged batch mixes extend and non-extend rows.
+    #[error("CachePD Decode admission does not support mixed batches")]
+    MixedBatch,
+    /// Building, validating, or serializing a row's destination manifest failed.
+    #[error(transparent)]
+    Manifest(#[from] LayoutError),
+}
+
+/// A staged remote prefill taken from [`DecodeOutbox`] awaiting device fences.
+///
+/// Dropping this handle without calling [`PendingRemotePrefill::hand_over`]
+/// fails every tracked room in the batch so requests never wait forever on an
+/// abandoned transfer.
+pub struct PendingRemotePrefill {
+    shared: Arc<Shared>,
+    rows: Option<BatchRows>,
+}
+
+impl PendingRemotePrefill {
+    /// Plan every row's manifest and send them to their Prefill ranks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemotePrefillHandoverError::Manifest`] if building,
+    /// validating, or serializing any row's destination manifest fails. On
+    /// error, no manifests are sent and every tracked room in the batch is
+    /// failed before returning the error.
+    pub fn hand_over(mut self) -> Result<(), RemotePrefillHandoverError> {
+        let Some(rows) = self.rows.as_ref() else {
+            return Ok(());
+        };
         let layout = &self.shared.layout;
         let mut pending = Vec::new();
         for (index, rid) in rows.request_ids.iter().enumerate() {
             let Some(room) = self.shared.state().rooms_by_rid.get(rid).copied() else {
                 continue;
             };
-            let manifest = build_manifest(
+            let manifest = match build_manifest(
                 &rows.tables,
                 layout,
                 index,
@@ -1175,8 +1255,17 @@ impl DecodeOutbox {
             .and_then(|manifest| {
                 validate_manifest(&manifest, layout, "destination")?;
                 manifest.to_wire()
-            })
-            .map_err(|error| error.0)?;
+            }) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let error = RemotePrefillHandoverError::from(error);
+                    let reason = error.to_string();
+                    if let Some(rows) = self.rows.take() {
+                        fail_rooms(&self.shared, &rows.request_ids, &reason);
+                    }
+                    return Err(error);
+                }
+            };
             tracing::debug!(
                 rid,
                 room,
@@ -1185,66 +1274,123 @@ impl DecodeOutbox {
                 request_pool_index = rows.request_pool_indices[index],
                 "decode landing manifest prepared"
             );
-            pending.push((rid, room, rows.request_pool_indices[index], manifest));
+            pending.push((index, room, manifest));
         }
-        for (rid, room, request_pool_index, manifest) in pending {
-            self.receive(rid, room, request_pool_index, &manifest);
+        for (index, room, manifest) in pending {
+            receive_manifest(
+                &self.shared,
+                &rows.request_ids[index],
+                room,
+                rows.request_pool_indices[index],
+                &manifest,
+            );
         }
+        self.rows = None;
         Ok(())
     }
 
-    /// A request's pages are admitted: send its manifest to its Prefill
-    /// ranks; its KV lands at `request_pool_index`.
-    fn receive(&self, rid: &str, room: u64, request_pool_index: i32, manifest: &[u8]) {
-        let mut state = self.shared.state();
-        if !state.tracked.contains(&room)
-            || state.cancellations.contains_key(&room)
-            || state.rooms.get(room) == Some(TransferPoll::Failed)
-        {
-            // The loop ended the request (its transfer failed) after it
-            // planned this admission: its pages go back, so no Prefill
-            // rank may write them.
-            tracing::debug!(rid, room, "not pre-allocating an ended request");
-            return;
+    /// Fail every tracked room in the pending batch (for fence-wait failures).
+    pub fn fail(mut self, reason: &str) {
+        if let Some(rows) = self.rows.take() {
+            fail_rooms(&self.shared, &rows.request_ids, reason);
         }
-        state.admissions.insert(room, request_pool_index);
-        state.waiting_since.insert(room, Instant::now());
-        state.rooms.update(room, TransferPoll::WaitingForInput);
-        let targets = state.targets.get(&room).cloned();
-        let Some(targets) = targets else {
-            tracing::warn!(
-                rid,
-                room,
-                "a request without a route reached its remote prefill"
+    }
+}
+
+impl fmt::Debug for PendingRemotePrefill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRemotePrefill")
+            .field("pending", &self.rows.is_some())
+            .field(
+                "num_requests",
+                &self.rows.as_ref().map_or(0, |rows| rows.request_ids.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PendingRemotePrefill {
+    fn drop(&mut self) {
+        if let Some(rows) = self.rows.take() {
+            fail_rooms(
+                &self.shared,
+                &rows.request_ids,
+                "remote prefill handover abandoned before device fences completed",
             );
-            return;
-        };
-        for target in targets.iter() {
-            if let Err(error) = self.shared.transport.sockets.send(
-                &target.host,
-                target.port,
-                wire::preallocation_frames(
-                    room,
-                    &state.cache_id,
-                    (!target.is_dummy).then_some(manifest),
-                ),
-            ) {
-                // Some targets may already have their manifest: keep the
-                // admission and let the usual cancellation fence retire it.
-                state.fail(room, error.to_string());
-                return;
-            }
         }
-        drop(state);
-        tracing::debug!(
+    }
+}
+
+fn fail_rooms(shared: &Shared, request_ids: &[String], reason: &str) {
+    // Drop-safe: recover even from a poisoned lock instead of aborting during unwind.
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for rid in request_ids {
+        if let Some(room) = state.rooms_by_rid.get(rid).copied() {
+            state.fail(room, reason);
+        }
+    }
+}
+
+/// A request's pages are admitted: send its manifest to its Prefill
+/// ranks; its KV lands at `request_pool_index`.
+fn receive_manifest(
+    shared: &Shared,
+    rid: &str,
+    room: u64,
+    request_pool_index: i32,
+    manifest: &[u8],
+) {
+    let mut state = shared.state();
+    if !state.tracked.contains(&room)
+        || state.cancellations.contains_key(&room)
+        || state.rooms.get(room) == Some(TransferPoll::Failed)
+    {
+        // The loop ended the request (its transfer failed) after it
+        // planned this admission: its pages go back, so no Prefill
+        // rank may write them.
+        tracing::debug!(rid, room, "not pre-allocating an ended request");
+        return;
+    }
+    state.admissions.insert(room, request_pool_index);
+    state.waiting_since.insert(room, Instant::now());
+    state.rooms.update(room, TransferPoll::WaitingForInput);
+    let targets = state.targets.get(&room).cloned();
+    let Some(targets) = targets else {
+        tracing::warn!(
             rid,
             room,
-            request_pool_index,
-            targets = targets.len(),
-            manifest_bytes = manifest.len(),
-            "event=ts_decode_manifest_queued"
+            "a request without a route reached its remote prefill"
         );
+        return;
+    };
+    for target in targets.iter() {
+        if let Err(error) = shared.transport.sockets.send(
+            &target.host,
+            target.port,
+            wire::preallocation_frames(
+                room,
+                &state.cache_id,
+                (!target.is_dummy).then_some(manifest),
+            ),
+        ) {
+            // Some targets may already have their manifest: keep the
+            // admission and let the usual cancellation fence retire it.
+            state.fail(room, error.to_string());
+            return;
+        }
     }
+    drop(state);
+    tracing::debug!(
+        rid,
+        room,
+        request_pool_index,
+        targets = targets.len(),
+        manifest_bytes = manifest.len(),
+        "event=ts_decode_manifest_queued"
+    );
 }
 
 /// One request's transfer as the scheduling loop tracks it.

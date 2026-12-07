@@ -368,3 +368,212 @@ fn closing_cancels_queued_jobs_and_refuses_new_ones() {
         Err(SubmitError::Closed)
     );
 }
+
+#[test]
+fn submit_batch_round_trips_both_backends() {
+    for backend in [Backend::Psync, Backend::IoUring] {
+        let scratch = ScratchFile::new(&format!("batch-roundtrip-{backend:?}"));
+        let mut memory = Memory::map(8 * ALIGNMENT).unwrap();
+        let executor = start(&scratch, &memory, config(backend));
+        for page in 0..4 {
+            let fill = (page as u8).wrapping_mul(37).wrapping_add(11);
+            memory.write_at(page * ALIGNMENT, &vec![fill; ALIGNMENT]);
+        }
+
+        let (write_tx, write_rx) = mpsc::channel();
+        let write_ids = executor
+            .submit_batch((0..4).map(|page| {
+                let tx = write_tx.clone();
+                (
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: (page * ALIGNMENT) as u64,
+                            address: memory.address() + page * ALIGNMENT,
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report: JobReport| tx.send((page, report.outcome)).unwrap(),
+                )
+            }))
+            .unwrap();
+        assert_eq!(write_ids.len(), 4);
+        for _ in 0..4 {
+            let (_, outcome) = write_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(outcome, Ok(()));
+        }
+
+        let (read_tx, read_rx) = mpsc::channel();
+        let read_ids = executor
+            .submit_batch((0..4).map(|page| {
+                let tx = read_tx.clone();
+                (
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: (page * ALIGNMENT) as u64,
+                            address: memory.address() + (page + 4) * ALIGNMENT,
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report: JobReport| tx.send((page, report.outcome)).unwrap(),
+                )
+            }))
+            .unwrap();
+        assert_eq!(read_ids.len(), 4);
+        for _ in 0..4 {
+            let (_, outcome) = read_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(outcome, Ok(()));
+        }
+
+        let mut actual = vec![0u8; ALIGNMENT];
+        for page in 0..4 {
+            let fill = (page as u8).wrapping_mul(37).wrapping_add(11);
+            memory.read_at((page + 4) * ALIGNMENT, &mut actual);
+            assert_eq!(actual, vec![fill; ALIGNMENT]);
+        }
+        executor.close(Duration::from_secs(30)).unwrap();
+    }
+}
+
+#[test]
+fn submit_batch_validates_atomically_and_handles_empty_and_closed() {
+    let scratch = ScratchFile::new("batch-validate");
+    let memory = Memory::map(4 * ALIGNMENT).unwrap();
+    let executor = start(&scratch, &memory, config(Backend::Psync));
+
+    let empty_ids = executor
+        .submit_batch(std::iter::empty::<(Job, fn(JobReport))>())
+        .unwrap();
+    assert!(empty_ids.is_empty());
+
+    let bad = Io {
+        file_offset: 0,
+        address: memory.address() + 1,
+        len: ALIGNMENT,
+    };
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_cb = ran.clone();
+    let err = executor
+        .submit_batch([
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: memory.address(),
+                        len: ALIGNMENT,
+                    }],
+                },
+                Box::new(move |_| {
+                    ran_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                }) as Box<dyn FnOnce(JobReport) + Send>,
+            ),
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![bad],
+                },
+                Box::new(|_| {}) as Box<dyn FnOnce(JobReport) + Send>,
+            ),
+        ])
+        .unwrap_err();
+    assert_eq!(err, SubmitError::Misaligned(bad));
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(executor.stats().read_jobs, 0);
+
+    executor.close(Duration::from_secs(30)).unwrap();
+    assert!(executor
+        .submit_batch(std::iter::empty::<(Job, fn(JobReport))>())
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        executor.submit_batch([(
+            Job {
+                direction: Direction::Read,
+                ios: vec![Io {
+                    file_offset: 0,
+                    address: memory.address(),
+                    len: ALIGNMENT,
+                }],
+            },
+            |_| {},
+        )]),
+        Err(SubmitError::Closed)
+    );
+}
+
+#[test]
+fn submit_batch_wakes_multiple_parked_psync_workers_and_supports_cancel() {
+    let scratch = ScratchFile::new("batch-wake-cancel");
+    let memory = Memory::map(4 * ALIGNMENT).unwrap();
+    let executor = start(
+        &scratch,
+        &memory,
+        ExecutorConfig {
+            queue_depth: 2,
+            write_queue_depth: 2,
+            max_io_bytes: ALIGNMENT,
+            write_bytes_per_second: ALIGNMENT as u64,
+            ..config(Backend::Psync)
+        },
+    );
+
+    // Two concurrent read callbacks block on a 2-thread barrier; only succeeds
+    // if one submit_batch wake-up wakes both parked psync workers.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (done_tx, done_rx) = mpsc::channel();
+    executor
+        .submit_batch((0..2).map(|page| {
+            let barrier = barrier.clone();
+            let tx = done_tx.clone();
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: (page * ALIGNMENT) as u64,
+                        address: memory.address() + page * ALIGNMENT,
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report: JobReport| {
+                    barrier.wait();
+                    tx.send(report.outcome).unwrap();
+                },
+            )
+        }))
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+            Ok(())
+        );
+    }
+
+    // Batch-submitted writes can be cancelled individually or on close.
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    let ids = executor
+        .submit_batch((0..3).map(|page| {
+            let tx = cancel_tx.clone();
+            (
+                Job {
+                    direction: Direction::Write,
+                    ios: vec![Io {
+                        file_offset: (page * ALIGNMENT) as u64,
+                        address: memory.address() + page * ALIGNMENT,
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report: JobReport| tx.send((page, report.outcome)).unwrap(),
+            )
+        }))
+        .unwrap();
+    executor.cancel(ids[2]);
+    executor.close(Duration::from_secs(30)).unwrap();
+    let mut outcomes = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let (page, outcome) = cancel_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        outcomes.insert(page, outcome);
+    }
+    assert_eq!(outcomes.get(&2), Some(&Err(IoError::Cancelled)));
+}

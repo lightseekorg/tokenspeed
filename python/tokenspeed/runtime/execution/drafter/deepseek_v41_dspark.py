@@ -35,9 +35,10 @@ proposals after its first target draw.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+from collections import deque
+from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -70,6 +71,7 @@ from tokenspeed.runtime.execution.drafter.verify_calibration import (
     dspark_calibration_model_identity,
 )
 from tokenspeed.runtime.execution.drafter.verify_feedback import (
+    FeedbackSnapshot,
     VerifyFeedback,
 )
 from tokenspeed.runtime.execution.forward_batch_info import (
@@ -81,8 +83,11 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_SWA_GROUP_ID,
 )
 from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+    DsparkSampledWorkspace,
     dspark_greedy_workspace,
+    dspark_sampled_workspace,
     sample_dspark_block_greedy,
+    sample_dspark_block_sampled,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -100,14 +105,95 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
+_BUDGET_HOST_RING_SLOTS = 4
+
+
+@dataclass(frozen=True)
+class _VerifyDeviceCalibration:
+    """Device-resident calibration tables for one captured decode bucket.
+
+    Attributes:
+        ranges: Contiguous int32 ``[P, 2]`` inclusive context-length bounds.
+        native_ms: Contiguous FP32 ``[P]`` full-budget step latencies in ms.
+        capacities: Contiguous int32 ``[C]`` candidate query budgets in tokens,
+            sorted descending.
+        step_ms: Contiguous FP32 ``[P, C]`` candidate step latencies in ms
+            (pre-offset by policy overhead).
+    """
+
+    ranges: torch.Tensor
+    native_ms: torch.Tensor
+    capacities: torch.Tensor
+    step_ms: torch.Tensor
+
+
+@dataclass
+class _PendingDeviceBudget:
+    """In-flight async host copy of a GPU-selected verification budget.
+
+    Attributes:
+        ready: CUDA event recorded after copying ``[selected_q, min_ctx,
+            max_ctx]`` to ``host``.
+        host: Pinned CPU int32 ``[3]`` ring slot receiving the device decision.
+        snapshot: Feedback snapshot captured when the budget kernel launched.
+        padded_bs: Captured decode graph batch size for this decision.
+        calibrations: Installed calibration tuple active at launch time.
+        policy_ms: Policy overhead in milliseconds active at launch time.
+        version: Buffer invalidation epoch when this request was enqueued.
+    """
+
+    ready: torch.cuda.Event
+    host: torch.Tensor
+    snapshot: tuple[FeedbackSnapshot, ...]
+    padded_bs: int
+    calibrations: tuple[VerifyCalibration, ...]
+    policy_ms: float
+    version: int
+
+
+@dataclass(frozen=True)
+class _CompletedDeviceBudget:
+    """Settled GPU budget decision ready for the next matching decode step.
+
+    Attributes:
+        selected_q: Selected total verification query capacity in tokens.
+        context_bounds: ``(min_ctx, upper_ctx)`` token-length range recorded
+            from the step that produced ``selected_q``.
+        snapshot: Feedback snapshot from the launching step for match checks.
+        padded_bs: Captured decode graph batch size this decision targets.
+        calibrations: Installed calibration tuple this decision was built from.
+        policy_ms: Policy overhead in milliseconds active at selection time.
+    """
+
+    selected_q: int
+    context_bounds: tuple[int, int]
+    snapshot: tuple[FeedbackSnapshot, ...]
+    padded_bs: int
+    calibrations: tuple[VerifyCalibration, ...]
+    policy_ms: float
+
+
 @dataclass
 class _VerifyBudgetBuffers:
-    """Persistent budget state; pinned upload packets stay per-round for DMA safety."""
+    """Persistent budget state with non-blocking DMA ring slots."""
 
     scores: torch.Tensor
     counts: torch.Tensor
     valid: torch.Tensor
     packet: torch.Tensor
+    device_decision: torch.Tensor
+    free_device_slots: deque[torch.Tensor]
+    pending_device: deque[_PendingDeviceBudget] = field(default_factory=deque)
+    completed_device: _CompletedDeviceBudget | None = None
+    device_cal: _VerifyDeviceCalibration | None = None
+    valid_version: int = 0
+    packet_hosts: tuple[torch.Tensor, ...] = ()
+    packet_events: list[torch.cuda.Event | None] = field(default_factory=list)
+    packet_index: int = 0
+    feedback_free: deque[tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=deque
+    )
+    last_active_bs: int | None = None
     transport: GlooVerifyBudgetTransport | None = None
 
 
@@ -116,12 +202,17 @@ class _PendingVerifyFeedback:
     ready: torch.cuda.Event
     scores: torch.Tensor
     contexts: torch.Tensor
+    owner_buffers: _VerifyBudgetBuffers | None = None
+    feedback_slot: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def is_ready(self) -> bool:
         return self.ready.query()
 
     def read(self):
-        return self.scores.tolist(), self.contexts.tolist()
+        result = self.scores.tolist(), self.contexts.tolist()
+        if self.owner_buffers is not None and self.feedback_slot is not None:
+            self.owner_buffers.feedback_free.append(self.feedback_slot)
+        return result
 
 
 class DSparkVerifyProvider:
@@ -134,6 +225,12 @@ class DSparkVerifyProvider:
         d = self.drafter
         buffers = d._verify_budget_buffers[graph_bs]
         buffers.packet.copy_(packet, non_blocking=True)
+        for slot, host in enumerate(buffers.packet_hosts):
+            if host is packet:
+                # The ring slot stays busy until its upload has completed.
+                event = torch.cuda.Event()
+                event.record()
+                buffers.packet_events[slot] = event
         d.prepare_verify_budget_layout(
             buffers.packet[3:].view(graph_bs, d.block_size),
             batch_size=graph_bs,
@@ -223,7 +320,7 @@ class DeepseekV41DSpark(BaseDrafter):
         self._confidence_admission_ids: list[int | None] = []
         self._verify_candidates: torch.Tensor | None = None
         self._graph_query_tokens: int | None = None
-        self._sample_proposals: Callable | None = None
+        self._sampled_workspace: DsparkSampledWorkspace | None = None
         self._verify_layout_counts: tuple[int, ...] | None = None
         self._verify_rows: torch.Tensor | None = None
         self._verify_indptr: torch.Tensor | None = None
@@ -296,17 +393,44 @@ class DeepseekV41DSpark(BaseDrafter):
         from tokenspeed.runtime.sampling.backends.flashinfer import (
             FlashInferSamplingBackend,
         )
+        from tokenspeed.runtime.sampling.backends.sonic import (
+            SonicSamplingBackend,
+        )
 
-        if (
-            self.adaptive_verify is None
-            or self.draft_model.mapping.attn.tp_size != 1
-            or not isinstance(sampling_backend, FlashInferSamplingBackend)
-        ):
+        if self.draft_model.mapping.attn.tp_size != 1:
+            raise ValueError("sampled V4.1 DSpark requires attention TP1")
+        if isinstance(sampling_backend, FlashInferSamplingBackend):
+            if self.adaptive_verify is None:
+                raise ValueError(
+                    "flashinfer sampled V4.1 DSpark requires adaptive verification"
+                )
+        elif isinstance(sampling_backend, SonicSamplingBackend):
+            if self.adaptive_verify is not None:
+                raise ValueError(
+                    "sonic sampled V4.1 DSpark requires fixed-width verification"
+                )
+            if not sampling_backend.config.enable_speculative_sampling:
+                raise ValueError(
+                    "sonic sampled V4.1 DSpark requires enable_speculative_sampling"
+                )
+        else:
             raise ValueError(
-                "sampled V4.1 DSpark requires adaptive flashinfer verification "
-                "and attention TP1"
+                "sampled V4.1 DSpark requires adaptive flashinfer or "
+                "fixed-width sonic verification"
             )
-        self._sample_proposals = sampling_backend.sample_dspark_proposals
+        vocab_size = int(self.vocab_size)
+        self._sampled_workspace = dspark_sampled_workspace(
+            max_rows=int(self.input_buffers.max_bs),
+            vocab_size=vocab_size,
+            rank=int(self.model.markov_embedding.embedding_dim),
+            embed_dtype=self.model.markov_embedding.weight.dtype,
+            pools=sampling_backend.speculative_sampling_pools(),
+            topk_topp_workspace_bytes=sampling_backend.dspark_topk_topp_workspace_size(
+                int(self.input_buffers.max_bs), vocab_size
+            ),
+            renorm_probs=sampling_backend.renorm_dspark_probabilities,
+            device=self.device,
+        )
 
     def export_slot_state(self, slot, out, stream, *, admission_id: int) -> None:
         if (
@@ -324,13 +448,16 @@ class DeepseekV41DSpark(BaseDrafter):
             super().export_slot_state(slot, out, stream, admission_id=admission_id)
 
     def import_slot_state(self, slot, src, stream, *, admission_id: int) -> None:
+        """Import slot state and invalidate stale verification budgets."""
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
         if self.adaptive_verify is not None:
             self.adaptive_verify.invalidate()
+        self._invalidate_device_budget()
         if self.confidence_scores is not None:
             self._confidence_admission_ids[slot] = admission_id
 
     def on_target_weights_updated(self) -> None:
+        """Drop cached verification costs and scores after target reload."""
         # A hot reload must not reuse or overwrite the boot checkpoint's costs.
         self._verify_cache = None
         self._cached_verify_profiles = ()
@@ -338,6 +465,9 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.adaptive_verify is not None:
             self.adaptive_verify.costs.clear()
             self.adaptive_verify.invalidate()
+            # Cleared costs must also retire their device-resident tables.
+            self._sync_all_device_calibrations()
+        self._invalidate_device_budget()
         if self.confidence_scores is not None:
             self.confidence_scores.fill_(float("inf"))
 
@@ -570,7 +700,7 @@ class DeepseekV41DSpark(BaseDrafter):
     def install_verify_calibration(
         self, profiles: tuple[VerifyCalibration, ...], *, policy_ms: float
     ) -> None:
-        """Install rank-consistent startup measurements, never a serving-time file."""
+        """Install rank-consistent startup measurements (never at serving)."""
         if self.adaptive_verify is None:
             raise ValueError("verification budget mode is disabled")
         for profile in profiles:
@@ -582,6 +712,143 @@ class DeepseekV41DSpark(BaseDrafter):
         self.adaptive_verify.costs.install(
             "default", tuple(profiles), policy_ms=policy_ms
         )
+        self._invalidate_device_budget()
+        self._sync_all_device_calibrations()
+
+    def _invalidate_device_budget(self) -> None:
+        for buffers in self._verify_budget_buffers.values():
+            buffers.valid_version += 1
+            buffers.completed_device = None
+
+    def _sync_device_calibration(
+        self, buffers: _VerifyBudgetBuffers, graph_bs: int
+    ) -> None:
+        """Materialize GPU calibration tables for ``graph_bs`` in memory saver.
+
+        Args:
+            buffers: Persistent budget buffer bundle for ``graph_bs``.
+            graph_bs: Captured decode graph batch size to build tables for.
+        """
+        costs = self.adaptive_verify.costs
+        policy_ms = costs.policy_ms("default")
+        matching = sorted(
+            (p for p in costs.profiles("default") if p.batch_size == graph_bs),
+            key=lambda p: p.min_context,
+        )
+        capacities = tuple(
+            sorted(self.decode_graph_query_capacities(graph_bs)[:-1], reverse=True)
+        )
+        if not matching or policy_ms is None or not capacities:
+            buffers.device_cal = None
+            return
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            ranges = torch.tensor(
+                [[p.min_context, p.max_context] for p in matching],
+                dtype=torch.int32,
+                device=self.device,
+            )
+            native_ms = torch.tensor(
+                [float(p.native_step_ms) for p in matching],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            capacities_t = torch.tensor(
+                capacities, dtype=torch.int32, device=self.device
+            )
+            step_rows = []
+            for profile in matching:
+                step_map = dict(profile.adaptive_step_ms)
+                step_rows.append(
+                    [
+                        (
+                            float(step_ms) + float(policy_ms)
+                            if (step_ms := step_map.get(cap)) is not None
+                            else -1.0
+                        )
+                        for cap in capacities
+                    ]
+                )
+            step_ms_t = torch.tensor(step_rows, dtype=torch.float32, device=self.device)
+        buffers.device_cal = _VerifyDeviceCalibration(
+            ranges=ranges,
+            native_ms=native_ms,
+            capacities=capacities_t,
+            step_ms=step_ms_t,
+        )
+
+    def _sync_all_device_calibrations(self) -> None:
+        for graph_bs, buffers in self._verify_budget_buffers.items():
+            self._sync_device_calibration(buffers, graph_bs)
+
+    def _next_host_packet(
+        self, buffers: _VerifyBudgetBuffers
+    ) -> tuple[torch.Tensor, int | None]:
+        for offset in range(len(buffers.packet_hosts)):
+            idx = (buffers.packet_index + offset) % len(buffers.packet_hosts)
+            event = buffers.packet_events[idx]
+            if event is None or event.query():
+                buffers.packet_index = (idx + 1) % len(buffers.packet_hosts)
+                return buffers.packet_hosts[idx], idx
+        return (
+            torch.empty(
+                buffers.packet.shape, dtype=torch.float32, device="cpu", pin_memory=True
+            ),
+            None,
+        )
+
+    def _poll_device_budget(self, buffers: _VerifyBudgetBuffers) -> None:
+        while buffers.pending_device:
+            pending = buffers.pending_device[0]
+            if not pending.ready.query():
+                break
+            buffers.pending_device.popleft()
+            selected_q, min_ctx, max_ctx = pending.host.tolist()
+            buffers.free_device_slots.append(pending.host)
+            if pending.version == buffers.valid_version:
+                buffers.completed_device = _CompletedDeviceBudget(
+                    selected_q=selected_q,
+                    context_bounds=(min_ctx, max_ctx + 2 * self.spec_num_tokens),
+                    snapshot=pending.snapshot,
+                    padded_bs=pending.padded_bs,
+                    calibrations=pending.calibrations,
+                    policy_ms=pending.policy_ms,
+                )
+
+    def _matching_device_budget(
+        self, buffers: _VerifyBudgetBuffers, *, actual_bs: int, padded_bs: int
+    ) -> _CompletedDeviceBudget | None:
+        """Return the settled GPU budget if it matches the live decode batch.
+
+        Args:
+            buffers: Persistent budget buffer bundle for ``padded_bs``.
+            actual_bs: Live request count in the current decode batch.
+            padded_bs: Padded graph batch size for the current decode batch.
+
+        Returns:
+            The matching ``_CompletedDeviceBudget`` if slot membership, epochs,
+            generations, and calibrations align, or ``None`` otherwise.
+        """
+        completed = buffers.completed_device
+        if completed is None or self.adaptive_verify is None:
+            return None
+        costs = self.adaptive_verify.costs
+        if (
+            completed.padded_bs != padded_bs
+            or completed.calibrations != costs.profiles("default")
+            or completed.policy_ms != costs.policy_ms("default")
+        ):
+            return None
+        current = self.adaptive_verify.feedback.snapshot()
+        if len(current) != actual_bs or len(completed.snapshot) != actual_bs:
+            return None
+        for now, prev in zip(current, completed.snapshot, strict=True):
+            if (
+                now.slot != prev.slot
+                or now.epoch != prev.epoch
+                or not 1 <= now.generation - prev.generation <= 2
+            ):
+                return None
+        return completed
 
     @property
     def _verification_group(self) -> tuple[int, ...]:
@@ -589,7 +856,7 @@ class DeepseekV41DSpark(BaseDrafter):
         if mapping.dp_size > 1:
             # PP1 is required: every attention rank participates in shared MoE.
             return tuple(range(mapping.world_size))
-        return self.tp_group
+        return self.tp_group or (int(mapping.rank),)
 
     @property
     def _verification_rank(self) -> int:
@@ -657,9 +924,8 @@ class DeepseekV41DSpark(BaseDrafter):
             decision.context_bounds,
         )
         if selected != batch_size * self.spec_num_tokens:
-            packet = torch.zeros(
-                buffers.packet.shape, dtype=torch.float32, pin_memory=True
-            )
+            packet, _ = self._next_host_packet(buffers)
+            packet.zero_()
             packet[2] = actual_bs
             if actual_bs:
                 packet[3 : 3 + actual_bs * self.block_size].copy_(
@@ -677,6 +943,16 @@ class DeepseekV41DSpark(BaseDrafter):
         return selected
 
     def _prepare_calibrated_budget(self, *, actual_bs: int, padded_bs: int) -> int:
+        """Select and prepare the verification query budget for a decode step.
+
+        Args:
+            actual_bs: Number of active requests in the decode batch.
+            padded_bs: Captured graph batch size covering ``actual_bs``.
+
+        Returns:
+            Selected total verification query token capacity (either a packed
+            graph budget or the full ``padded_bs * spec_num_tokens`` budget).
+        """
         full = padded_bs * self.spec_num_tokens
         admitted = (
             actual_bs >= self.adaptive_min_batch_size
@@ -687,9 +963,49 @@ class DeepseekV41DSpark(BaseDrafter):
         )
         if not admitted or padded_bs not in self._verify_budget_buffers:
             return full
-        self._poll_verify_feedback()
         buffers = self._verify_budget_buffers[padded_bs]
         tp = int(self.draft_model.mapping.attn.tp_size)
+        if self.dp_local_graph and tp == 1:
+            self._poll_device_budget(buffers)
+            completed = self._matching_device_budget(
+                buffers, actual_bs=actual_bs, padded_bs=padded_bs
+            )
+            if completed is not None:
+                selected = completed.selected_q
+                bounds = completed.context_bounds
+                if selected != full:
+                    reason = "packed"
+                    if buffers.last_active_bs != actual_bs:
+                        buffers.packet[2:3].fill_(actual_bs)
+                        buffers.last_active_bs = actual_bs
+                    graph = self._verify_budget_graphs.get((padded_bs, selected))
+                    if graph is None:
+                        raise ValueError(
+                            "verification allocation graph was not prepared"
+                        )
+                    graph.replay()
+                    self._verify_layout_counts = None
+                elif bounds[1] <= 2 * self.spec_num_tokens:
+                    reason = "feedback_unavailable"
+                elif any(
+                    profile.covers(
+                        batch_size=padded_bs,
+                        min_context=bounds[1],
+                        max_context=bounds[1],
+                    )
+                    for profile in self.adaptive_verify.costs.profiles("default")
+                ):
+                    reason = "full"
+                else:
+                    reason = "uncalibrated"
+                self._record_verify_budget(
+                    batch_size=padded_bs,
+                    query_capacity=selected,
+                    reason=reason,
+                    context_bounds=bounds,
+                )
+                return selected
+        self._poll_verify_feedback()
         rank = int(self.draft_model.mapping.attn.tp_rank)
         selected = full
         scores = None
@@ -708,7 +1024,8 @@ class DeepseekV41DSpark(BaseDrafter):
             selected, reason = decision.query_capacity, decision.reason
         # One authoritative packet aligns graph choice and allocation scores.
         # All TP ranks participate even when their local async feedback is late.
-        packet = torch.zeros(buffers.packet.shape, dtype=torch.float32, pin_memory=True)
+        packet, _ = self._next_host_packet(buffers)
+        packet.zero_()
         packet[0] = selected
         packet[2] = actual_bs
         if rank == 0 and selected != full:
@@ -741,6 +1058,13 @@ class DeepseekV41DSpark(BaseDrafter):
     def capture_round_graphs(
         self, graph_bs: int, *, stream: torch.cuda.Stream, pool: tuple[int, int]
     ) -> None:
+        """Capture adaptive verification layout and packet graphs for graph_bs.
+
+        Args:
+            graph_bs: Padded capture batch size to allocate and capture for.
+            stream: CUDA stream used for graph capture.
+            pool: CUDA graph memory pool handle shared with the decode graphs.
+        """
         if self.adaptive_verify is None or graph_bs < self.adaptive_min_batch_size:
             return
         if graph_bs * self.spec_num_tokens > dsv41.VERIFY_LAYOUT_MAX_TOKENS:
@@ -758,33 +1082,65 @@ class DeepseekV41DSpark(BaseDrafter):
                 backend="gloo",
                 name="dsv41_verify_metadata",
             )
-        if len(self.tp_group) > 1:
+        if self.tp_group and len(self.tp_group) > 1:
             pg_manager.init_process_group(
                 self.tp_group, backend="gloo", name="dsv41_verify_tp_metadata"
             )
-        buffers = _VerifyBudgetBuffers(
-            scores=torch.zeros(
-                (graph_bs, self.block_size), dtype=torch.float32, device=self.device
-            ),
-            counts=torch.empty(graph_bs, dtype=torch.int64, device=self.device),
-            valid=torch.empty((), dtype=torch.bool, device=self.device),
-            packet=torch.empty(
-                3 + graph_bs * self.block_size, dtype=torch.float32, device=self.device
-            ),
-        )
+        packet_size = 3 + graph_bs * self.block_size
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            buffers = _VerifyBudgetBuffers(
+                scores=torch.zeros(
+                    (graph_bs, self.block_size),
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                counts=torch.empty(graph_bs, dtype=torch.int64, device=self.device),
+                valid=torch.empty((), dtype=torch.bool, device=self.device),
+                packet=torch.empty(
+                    packet_size, dtype=torch.float32, device=self.device
+                ),
+                device_decision=torch.empty(3, dtype=torch.int32, device=self.device),
+                free_device_slots=deque(
+                    torch.empty(3, dtype=torch.int32, device="cpu", pin_memory=True)
+                    for _ in range(_BUDGET_HOST_RING_SLOTS)
+                ),
+                packet_hosts=tuple(
+                    torch.empty(
+                        packet_size, dtype=torch.float32, device="cpu", pin_memory=True
+                    )
+                    for _ in range(_BUDGET_HOST_RING_SLOTS)
+                ),
+                packet_events=[None] * _BUDGET_HOST_RING_SLOTS,
+                feedback_free=deque(
+                    (
+                        torch.empty(
+                            (graph_bs, self.block_size),
+                            dtype=torch.float32,
+                            device="cpu",
+                            pin_memory=True,
+                        ),
+                        torch.empty(
+                            graph_bs, dtype=torch.int32, device="cpu", pin_memory=True
+                        ),
+                    )
+                    for _ in range(_BUDGET_HOST_RING_SLOTS)
+                ),
+                last_active_bs=graph_bs,
+            )
+            buffers.packet[2].fill_(graph_bs)
         if self.draft_model.mapping.attn.dp_size > 1 and not self.dp_local_graph:
             buffers.transport = GlooVerifyBudgetTransport(
                 group=self._verification_host_group,
                 max_bs=graph_bs,
                 draft_width=self.block_size,
             )
-        buffers.packet[2].fill_(graph_bs)
         self._verify_budget_buffers[graph_bs] = buffers
         for capacity in self.decode_graph_query_capacities(graph_bs):
             if capacity == graph_bs * self.spec_num_tokens:
                 continue
 
-            def allocate() -> None:
+            def _allocate() -> None:
+                """Launch verify_layout for the current capacity bucket."""
                 dsv41.verify_layout(
                     buffers.scores,
                     query_capacity=capacity,
@@ -815,14 +1171,50 @@ class DeepseekV41DSpark(BaseDrafter):
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 for _ in range(3):
-                    allocate()
+                    _allocate()
             torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool, stream=stream):
-                allocate()
+            with self.memory_saver_adapter.cuda_graph(
+                graph, pool=pool, stream=stream, tag="cuda_graph"
+            ):
+                _allocate()
             self._verify_budget_graphs[(graph_bs, capacity)] = graph
         self._verify_layout_counts = None
         self._restore_verify_calibration(graph_bs)
+        self._sync_device_calibration(buffers, graph_bs)
+        if self.dp_local_graph and int(self.draft_model.mapping.attn.tp_size) == 1:
+            # Warm the serving-time device budget kernel for this bucket so
+            # finish_round never triggers Triton JIT compilation while serving.
+            # Size dummy candidates to the real bucket count so CAP_BLOCK
+            # matches serving when graph_bs >= 416 (>128 candidates).
+            n_cap = max(len(self.decode_graph_query_capacities(graph_bs)) - 1, 1)
+            with torch.cuda.stream(stream):
+                dsv41.select_verify_budget(
+                    self.confidence_scores,
+                    request_slots=torch.zeros(1, dtype=torch.int32, device=self.device),
+                    seq_lens=torch.ones(1, dtype=torch.int32, device=self.device),
+                    profile_ranges=torch.tensor(
+                        [[1, 1024]], dtype=torch.int32, device=self.device
+                    ),
+                    profile_native_ms=torch.ones(
+                        1, dtype=torch.float32, device=self.device
+                    ),
+                    profile_capacities=torch.full(
+                        (n_cap,),
+                        max(graph_bs, 1),
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                    profile_step_ms=torch.ones(
+                        (1, n_cap), dtype=torch.float32, device=self.device
+                    ),
+                    selected_out=torch.empty(3, dtype=torch.int32, device=self.device),
+                    padded_bs=graph_bs,
+                    context_advance=2 * self.spec_num_tokens,
+                    min_batch_size=self.adaptive_min_batch_size,
+                    min_gain=self.adaptive_verify.policy.min_gain,
+                )
+            torch.cuda.current_stream().wait_stream(stream)
 
     def _initialize_verify_cache(self) -> None:
         if self._verify_cache_initialized:
@@ -989,10 +1381,11 @@ class DeepseekV41DSpark(BaseDrafter):
     def prepare_verify_budget_layout(
         self, scores: torch.Tensor, *, batch_size: int, query_capacity: int
     ) -> None:
-        """Replay a startup-prepared allocation; never capture on the serving path.
+        """Replay a startup-prepared verify layout allocation graph.
 
-        The budget owner must have validated the feedback and agreed on capacity
-        across ranks. The validity flag remains available for diagnostics.
+        Never captures on the serving path. The budget owner must have
+        validated the feedback and agreed on capacity across ranks. The
+        validity flag remains available for diagnostics.
         """
         graph = self._verify_budget_graphs.get((batch_size, query_capacity))
         if graph is None:
@@ -1005,6 +1398,7 @@ class DeepseekV41DSpark(BaseDrafter):
         ):
             raise ValueError("confidence scores do not match the prepared allocation")
         buffers.scores.copy_(scores)
+        buffers.last_active_bs = None
         graph.replay()
         self._verify_layout_counts = None
 
@@ -1014,7 +1408,7 @@ class DeepseekV41DSpark(BaseDrafter):
         self.adaptive_verify.poll()
 
     def replay_decode_graph(self, graph, *, bs: int, graph_bs: int) -> None:
-        # The draft proposes a full block even when the target packs its queries.
+        # The draft proposes a full block even when the target packs queries.
         placement = self.draft_model_runner.expert_placement
         if placement is None or placement.load_rows is None:
             return super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
@@ -1024,8 +1418,15 @@ class DeepseekV41DSpark(BaseDrafter):
             super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
-        # Runs on the forward thread, outside capture, after draft writes.
-        # Do not wait for feedback; a busy copy queue means native fallback.
+        """Schedule async verification feedback or device budget selection.
+
+        Runs on the forward thread outside graph capture after draft writes.
+        Never blocks waiting for a busy copy queue; falls back to native width.
+
+        Args:
+            ctx: Forward context for the completed decode round.
+            graph_bs: Padded CUDA-graph batch size, or None for eager decode.
+        """
         if (
             self.adaptive_verify is None
             or ctx.num_extends
@@ -1041,6 +1442,53 @@ class DeepseekV41DSpark(BaseDrafter):
             )
         ):
             return
+        buffers = self._verify_budget_buffers.get(graph_bs)
+        if (
+            self.dp_local_graph
+            and int(self.draft_model.mapping.attn.tp_size) == 1
+            and buffers is not None
+            and buffers.device_cal is not None
+        ):
+            self._poll_device_budget(buffers)
+            if not buffers.free_device_slots:
+                return
+            snapshot = self.adaptive_verify.feedback.snapshot()
+            if len(snapshot) != ctx.bs:
+                raise RuntimeError(
+                    "verification feedback does not match the active batch"
+                )
+            slots = self.input_buffers.req_pool_indices_buf[: ctx.bs]
+            seq_lens = self.input_buffers.seq_lens_buf[: ctx.bs]
+            dsv41.select_verify_budget(
+                self.confidence_scores,
+                request_slots=slots,
+                seq_lens=seq_lens,
+                profile_ranges=buffers.device_cal.ranges,
+                profile_native_ms=buffers.device_cal.native_ms,
+                profile_capacities=buffers.device_cal.capacities,
+                profile_step_ms=buffers.device_cal.step_ms,
+                selected_out=buffers.device_decision,
+                padded_bs=graph_bs,
+                context_advance=2 * self.spec_num_tokens,
+                min_batch_size=self.adaptive_min_batch_size,
+                min_gain=self.adaptive_verify.policy.min_gain,
+            )
+            host = buffers.free_device_slots.popleft()
+            host.copy_(buffers.device_decision, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record()
+            buffers.pending_device.append(
+                _PendingDeviceBudget(
+                    ready=event,
+                    host=host,
+                    snapshot=snapshot,
+                    padded_bs=graph_bs,
+                    calibrations=self.adaptive_verify.costs.profiles("default"),
+                    policy_ms=float(self.adaptive_verify.costs.policy_ms("default")),
+                    version=buffers.valid_version,
+                )
+            )
+            return
         self._poll_verify_feedback()
         if len(self.adaptive_verify.pending) >= 3:
             return
@@ -1049,21 +1497,37 @@ class DeepseekV41DSpark(BaseDrafter):
             raise RuntimeError("verification feedback does not match the active batch")
         slots = self.input_buffers.req_pool_indices_buf[: ctx.bs]
         scores = self.confidence_scores.index_select(0, slots)
-        host = torch.empty(
-            scores.shape, dtype=scores.dtype, device="cpu", pin_memory=True
-        )
+        feedback_slot = None
+        if buffers is not None:
+            if not buffers.feedback_free:
+                return
+            feedback_slot = buffers.feedback_free.popleft()
+            scores_buf, contexts_buf = feedback_slot
+            host = scores_buf[: ctx.bs]
+            contexts = contexts_buf[: ctx.bs]
+        else:
+            host = torch.empty(
+                scores.shape, dtype=scores.dtype, device="cpu", pin_memory=True
+            )
+            contexts = torch.empty(
+                ctx.bs,
+                dtype=self.input_buffers.seq_lens_buf.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
         host.copy_(scores, non_blocking=True)
-        contexts = torch.empty(
-            ctx.bs,
-            dtype=self.input_buffers.seq_lens_buf.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
         contexts.copy_(self.input_buffers.seq_lens_buf[: ctx.bs], non_blocking=True)
         event = torch.cuda.Event()
         event.record()
         self.adaptive_verify.enqueue(
-            snapshot, _PendingVerifyFeedback(event, host, contexts)
+            snapshot,
+            _PendingVerifyFeedback(
+                event,
+                host,
+                contexts,
+                owner_buffers=buffers if feedback_slot is not None else None,
+                feedback_slot=feedback_slot,
+            ),
         )
 
     def _draft_decode_rows(
@@ -1147,7 +1611,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 "DSpark base logits do not span the Markov projection's local "
                 f"vocabulary: {local_logits.shape[-1]} != {markov_vocab}"
             )
-        if self._sample_proposals is None:
+        if self._sampled_workspace is None:
             sample_dspark_block_greedy(
                 local_logits,
                 bonus,
@@ -1161,37 +1625,26 @@ class DeepseekV41DSpark(BaseDrafter):
                 next_tokens[num_extends:, 1:],
             )
         else:
-            from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
-
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]
             write_slots = self.input_buffers.state_write_req_pool_indices_buf[
                 num_extends : base_ctx.bs
             ]
-            previous = bonus.clamp(0, self.vocab_size - 1)
-            for step in range(self.block_size):
-                markov = self.model.markov_embedding(previous)
-                bias = torch.mm(
-                    markov,
-                    self.model.markov_projection.weight.T,
-                    out_dtype=torch.float32,
-                )
-                logits = (local_logits[:, step] + bias)[
-                    :, : self.vocab_size
-                ].contiguous()
-                sampled = torch.empty(
-                    num_decodes, dtype=torch.int32, device=self.device
-                )
-                probabilities = self._sample_proposals(
-                    logits,
-                    slots,
-                    start_pos.to(torch.int64) + 1 + (step + 1) * DRAFT_POS_HASH_MUL,
-                    sampled,
-                )
-                self.runtime_states.draft_probs[:, step].index_copy_(
-                    0, write_slots, probabilities
-                )
-                next_tokens[num_extends:, step + 1].copy_(sampled)
-                previous = sampled
+            assert (
+                self.runtime_states is not None
+                and self.runtime_states.draft_probs is not None
+            )
+            sample_dspark_block_sampled(
+                local_logits,
+                bonus,
+                self.model.markov_head,
+                slots,
+                write_slots,
+                start_pos,
+                self.runtime_states.draft_probs,
+                self._sampled_workspace,
+                int(self.vocab_size),
+                next_tokens[num_extends:, 1:],
+            )
         if capture is not None:
             scores = self.model.confidence_logits(
                 capture, next_tokens[num_extends:, :-1]

@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     mla_latent_norm_rope_scatter,
     set_mla_kv_buffer_triton,
 )
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -682,7 +683,7 @@ def _mla_prologue_kernel(num_q_heads: int, num_tokens: int) -> str:
 
 
 @pytest.mark.parametrize(
-    "num_q_heads,num_tokens,expect_fused",
+    "num_q_heads,num_tokens,fused_on_nvidia",
     [
         (16, 2048, True),
         (16, 2049, False),
@@ -690,17 +691,21 @@ def _mla_prologue_kernel(num_q_heads: int, num_tokens: int) -> str:
         (32, 1025, False),
         (64, 512, True),
         (64, 513, False),
+        (16, 16384, False),
     ],
 )
-def test_one_launch_prologue_token_head_budget(num_q_heads, num_tokens, expect_fused):
-    """The one-launch write's token cap scales down with head count: the fused
-    kernel's own CTA count is tokens*(heads+1), so a fixed token cap is only
-    safe at the head count it was measured at. Regression measured directly:
-    at H=32 the fused path lost to the composite by 18.9% at 2048 tokens
-    while still winning at 1024; at H=64 it lost by 4.9% at 768 while still
-    winning at 512."""
+def test_one_launch_prologue_token_head_budget(
+    num_q_heads, num_tokens, fused_on_nvidia
+):
+    """On NVIDIA the one-launch write's token cap scales down with head count:
+    the fused kernel's own CTA count is tokens*(heads+1), so a fixed token cap
+    is only safe at the head count it was measured at. Regression measured
+    directly: at H=32 the fused path lost to the composite at 2048 tokens
+    while still winning at 1024; at H=64 it lost at 768 while still winning
+    at 512. On AMD it beats the composite at every size measured (1-16K
+    tokens x 8-64 heads), so it has no cap and prefill chunks take it too."""
     fused = _mla_prologue_kernel(num_q_heads, num_tokens) == "triton_mla_prologue"
-    assert fused == expect_fused
+    assert fused == (fused_on_nvidia or not current_platform().is_nvidia)
 
 
 def test_latent_write_target_carries_the_pool_sanitize():

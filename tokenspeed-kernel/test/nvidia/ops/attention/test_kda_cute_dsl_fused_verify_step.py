@@ -18,21 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL one-token verify with fused producers against the split producers.
-
-The reference projects the gate exactly and rounds it to BF16 once, convolves
-with the Triton verify producer and runs the registered record verify, as
-serving's split producers do. Inputs are serving-shaped: q|k|v,
-f_a and beta are column views of one packed projection row, records view padded
-payload rows, and pages include padding (0 and -1). Destinations start as
-sentinels, so equality on whole tensors also checks that nothing outside the
-write set changes. Key records, stamps and retained rows must match exactly.
-f_a and f_b hold grid values whose gate projection every FP32 summation order
-computes exactly, so both paths round the same raw gate, BF16 ties included,
-and the gates match exactly; outputs and corrections differ by the two kernels'
-arithmetic. The fused output norm is checked against the norm kernel on the
-plain output.
-"""
+"""Tests for CuTe DSL fused 1-token KDA verify kernel over retained records and QKV ring."""
 
 from __future__ import annotations
 
@@ -51,12 +37,17 @@ import tokenspeed_kernel.ops.attention.kda  # noqa: F401
 
 if not kernel_supported("cute_dsl_kda_fused_paged_verify_step"):
     pytest.skip("requires the CuTe DSL KDA verify step", allow_module_level=True)
-from kda_retained_reference import prepare_history  # noqa: E402
+from kda_retained_reference import (  # noqa: E402
+    prepare_history,
+    replay_length,
+    snapshot,
+)
 from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
     rmsnorm_gated_sigmoid,
 )
 from tokenspeed_kernel.ops.attention.kda import (  # noqa: E402
     KdaOutputNorm,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     kda_fused_paged_verify,
@@ -70,7 +61,7 @@ HEADS, DIM, RANK = 12, 128, 128
 WIDTH = HEADS * DIM
 # q|k|v|g, f_a, beta and padding, as in the Kimi-K3 TP8 projection row.
 PROJECTION = 4 * WIDTH + RANK + HEADS + 4
-CORRECTION_FILL, KEY_GATE_FILL, STAMP_FILL, ORIGINAL_FILL = 13.0, 5.0, -7, 3.0
+CORRECTION_FILL, KEY_GATE_FILL, ORIGINAL_FILL = 13.0, 5.0, 3.0
 CORRECTION_ROW_PAD, KEY_GATE_ROW_PAD = 16, 32
 
 
@@ -79,7 +70,7 @@ def _grid(values, bits):
     return (values * 2**bits).round().clamp(-255, 255).div(2**bits).bfloat16()
 
 
-def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
+def _inputs(batch, *, seed, lower_bound=-5.0, f_a_pitch=0):
     """Request 1 has padding page 0 and request 2 page -1 (zero history)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -96,16 +87,6 @@ def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
         state_indices[1] = 0
         state_indices[2] = -1
     slots = batch + 2
-    record_metadata = None
-    if metadata:
-        record_metadata = torch.stack(
-            [
-                torch.randperm(slots, device="cuda")[:batch],
-                torch.randint(1, 99, (batch,), device="cuda"),
-                torch.randint(0, 1000, (batch,), device="cuda"),
-            ],
-            1,
-        ).to(torch.int64)
     return dict(
         mixed_qkv=projection[:, : 3 * WIDTH],
         out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
@@ -120,15 +101,14 @@ def _inputs(batch, *, seed, lower_bound=-5.0, metadata=True, f_a_pitch=0):
         state_pool=randn(pages, HEADS, DIM, DIM, scale=0.02),
         state_indices=state_indices,
         query_start_loc=torch.arange(batch + 1, device="cuda", dtype=torch.int32),
-        record_metadata=record_metadata,
         slots=slots,
         lower_bound=lower_bound,
     )
 
 
-def _records(x, *, original, capacity=1, correction_stride=1):
+def _records(x, *, capacity=1, correction_stride=1):
     """Sentinel-filled request records, with padding around each slot."""
-    slots, rows = x["slots"], x["mixed_qkv"].shape[0]
+    slots = x["slots"]
     correction_rows = torch.full(
         (slots, capacity * WIDTH * correction_stride + CORRECTION_ROW_PAD),
         CORRECTION_FILL,
@@ -148,39 +128,44 @@ def _records(x, *, original, capacity=1, correction_stride=1):
         .transpose(1, 2)[..., ::correction_stride],
         packed[..., :DIM],
         packed[..., DIM:],
-        torch.zeros(slots, 1, dtype=torch.int32, device="cuda"),
+        replay_length(slots),
         x["state_indices"],
         torch.arange(x["state_indices"].numel(), device="cuda", dtype=torch.int32),
     )
-    stamps = torch.full(
-        (x["slots"], capacity, 2), STAMP_FILL, device="cuda", dtype=torch.int64
-    )
+    # Each slot's pre-convolution ring, padded; the prepare seeds rows 0..2.
     retained = torch.full(
-        (rows, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
+        (slots, 4, 3 * WIDTH + 8), ORIGINAL_FILL, device="cuda"
     ).bfloat16()
     records = KdaRetainedRecords(
-        original_qkv=retained[:, : 3 * WIDTH] if original else None,
+        qkv_ring=KdaQkvRing(
+            retained[..., : 3 * WIDTH],
+            snapshot(history, x["state_indices"].numel())[:, 1],
+        ),
         history=history,
-        metadata=x["record_metadata"],
-        stamps=stamps if x["record_metadata"] is not None else None,
         query_start_loc=x["query_start_loc"],
     )
-    return records, (correction_rows, key_gate_rows, stamps, retained)
+    return records, (correction_rows, key_gate_rows, retained)
 
 
-def _verify(x, records, output_norm, *, override=None, **producers):
-    # Serving readies the history before every verify round.
+def _prepare(x, records):
+    # Serving readies the history and the ring before every verify round.
     prepare_history(
         x["state_pool"],
         records.history,
         x["state_indices"],
         x["query_start_loc"],
         draft_token_num=1,
+        conv=x["conv_states"],
+        qkv_ring=records.qkv_ring,
     )
+
+
+def _verify(x, records, output_norm, *, override=None, prepare=True, **producers):
+    if prepare:
+        _prepare(x, records)
     return kda_fused_paged_verify(
         x["mixed_qkv"],
         x["conv_weights"],
-        x["conv_states"],
         x["f_a_out"],
         x["f_b_weight"],
         x["beta_logits"],
@@ -203,32 +188,36 @@ def _verify(x, records, output_norm, *, override=None, **producers):
 
 def _split(x, prepared=None):
     """The serving split producers, then the registered record verify."""
-    records, buffers = _records(x, original=False) if prepared is None else prepared
+    records, buffers = _records(x) if prepared is None else prepared
+    _prepare(x, records)
     conv_qkv = fused_kda_verify_conv_update(
         x["mixed_qkv"],
         x["conv_weights"],
-        x["conv_states"],
         x["state_indices"],
+        live_indices=records.history.live_state_indices,
+        qkv_ring=records.qkv_ring,
+        record_slots=records.history.record_slots,
+        page_count=x["state_pool"].shape[0],
         num_heads=HEADS,
         head_dim=DIM,
         draft_token_num=1,
-        original_qkv=buffers[3][:, : 3 * WIDTH],
         query_start_loc=x["query_start_loc"],
     )
     g_raw = F.linear(x["f_a_out"].double(), x["f_b_weight"].double()).bfloat16()
-    return _verify(x, records, None, g_raw=g_raw, conv_qkv=conv_qkv), buffers
+    records = dataclasses.replace(records, qkv_ring=None)
+    out = _verify(x, records, None, prepare=False, g_raw=g_raw, conv_qkv=conv_qkv)
+    return out, buffers
 
 
 def _fused(x, output_norm=None):
-    records, buffers = _records(x, original=True)
+    records, buffers = _records(x)
     return _verify(x, records, output_norm), buffers
 
 
 def _assert_matches(expected, actual):
-    out_ref, (corr_ref, kg_ref, stamps_ref, kept_ref) = expected
-    out, (corr, kg, stamps, kept) = actual
+    out_ref, (corr_ref, kg_ref, kept_ref) = expected
+    out, (corr, kg, kept) = actual
     assert torch.equal(kept, kept_ref)
-    assert torch.equal(stamps, stamps_ref)
     key_cols = torch.cat(
         [torch.arange(h * 2 * DIM, h * 2 * DIM + DIM) for h in range(HEADS)]
     ).cuda()
@@ -267,8 +256,8 @@ def test_retained_prefix_append_preserves_base_and_publishes_on_commit(
 
     x = _inputs(2, seed=140)
     x["state_pool"] = x["state_pool"].to(state_dtype)
-    records = _records(x, original=True, capacity=8)[0]
-    expected = _records(x, original=True, capacity=8)[0]
+    records = _records(x, capacity=8)[0]
+    expected = _records(x, capacity=8)[0]
     check_fused_retained_append(
         x, records, expected, _verify, width=1, raw_gate_only=raw_gate_only
     )
@@ -290,8 +279,8 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
     x["state_indices"].copy_(
         torch.tensor([1, 0, -1, *range(2, 12)], device="cuda", dtype=torch.int32)
     )
-    records, _ = _records(x, original=True, capacity=32)
-    reference, buffers = _records(x, original=False, capacity=32)
+    records, _ = _records(x, capacity=32)
+    reference, buffers = _records(x, capacity=32)
     live = x["state_indices"].clone()
     live[-1] = 12
     records = dataclasses.replace(
@@ -357,8 +346,7 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
         (history.decay, reference.history.decay),
     ):
         torch.testing.assert_close(field, peer, atol=5e-5, rtol=2e-3)
-    assert torch.equal(records.stamps, reference.stamps)
-    assert torch.equal(records.original_qkv, buffers[3][:, : 3 * WIDTH])
+    assert torch.equal(records.qkv_ring.rows, buffers[2][..., : 3 * WIDTH])
     # The prepare only reads the counts: row 11's overflowing count folded
     # into its page and the verify read none of it; row 12's copy keeps its 8.
     counts = [0, 5, 7, 1, 2, 3, 8, 9, 15, 16, 17, 32, 8]
@@ -367,6 +355,51 @@ def test_fused_step_matches_split_with_mixed_retained_lengths(
     torch.testing.assert_close(
         x["state_pool"].float(), ref_x["state_pool"].float(), atol=2e-6, rtol=2e-5
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 12 << 30,
+    reason="ring slots past 2**31 elements need 12 GiB free",
+)
+def test_far_ring_slots_past_int32_verify_like_near_ones():
+    """Verify step addresses ring slots past 2**31 elements identically to near slots."""
+    x = _inputs(2, seed=71)
+    qkv_ring_rows, slots = 4, x["slots"]
+
+    def run(ring):
+        records, buffers = _records(x)
+        history = dataclasses.replace(
+            records.history,
+            record_slots=torch.tensor([3, 2], device="cuda", dtype=torch.int32),
+        )
+        records = dataclasses.replace(
+            records,
+            history=history,
+            qkv_ring=KdaQkvRing(ring, records.qkv_ring.heads),
+        )
+        return _verify(x, records, None), buffers
+
+    near_ring = torch.zeros(slots, qkv_ring_rows, 3 * WIDTH, device="cuda").bfloat16()
+    stride = (1 << 30) + qkv_ring_rows * 3 * WIDTH
+    storage = torch.zeros(
+        (slots - 1) * stride + qkv_ring_rows * 3 * WIDTH,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    far_ring = storage.as_strided(
+        (slots, qkv_ring_rows, 3 * WIDTH), (stride, 3 * WIDTH, 1)
+    )
+    assert 2 * stride > 2**31
+    near, far = run(near_ring), run(far_ring)
+    assert torch.equal(far[0], near[0])
+    for got, want in zip(far[1][:3], near[1][:3]):
+        assert torch.equal(got, want)
+    assert torch.equal(far_ring[2:], near_ring[2:])
+    # Each row's ring holds its source taps and its candidate at row 3.
+    for row, slot in enumerate((3, 2)):
+        page = int(x["state_indices"][row])
+        assert torch.equal(far_ring[slot, :3].T, x["conv_states"][page, : 3 * WIDTH])
+        assert torch.equal(far_ring[slot, 3], x["mixed_qkv"][row])
 
 
 def test_far_pages_of_a_pool_past_int32_verify_like_near_ones():
@@ -400,26 +433,6 @@ def test_far_pages_of_a_pool_past_int32_verify_like_near_ones():
         assert torch.equal(got, want)
 
 
-def test_fused_step_without_metadata_records_by_request():
-    x = _inputs(4, seed=40, metadata=False)
-    _assert_matches(_split(x), _fused(x))
-
-
-@pytest.mark.parametrize("strided", ["metadata", "stamps"])
-def test_strided_replay_records_are_rejected(strided):
-    """The kernel reads the record metadata and stamps as dense INT64 rows."""
-    x = _inputs(3, seed=42)
-    records = _records(x, original=True)[0]
-    dense = records.metadata if strided == "metadata" else records.stamps
-    wide = dense.new_zeros(*dense.shape[:-1], 2 * dense.shape[-1])
-    view = wide[..., ::2]
-    view.copy_(dense)
-    assert not view.is_contiguous() and torch.equal(view, dense)
-    records = dataclasses.replace(records, **{strided: view})
-    with pytest.raises(ValueError, match="contiguous INT64"):
-        _verify(x, records, None)
-
-
 @pytest.mark.parametrize(
     "layout", ["f_a rows", "conv weights", "request indices", "correction channels"]
 )
@@ -435,10 +448,8 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
             interleaved = values.new_zeros(2 * values.numel())
             x[name] = interleaved[::2].copy_(values)
     correction_stride = 2 if layout == "correction channels" else 1
-    expected = _split(
-        x, _records(x, original=False, correction_stride=correction_stride)
-    )
-    records, buffers = _records(x, original=True, correction_stride=correction_stride)
+    expected = _split(x, _records(x, correction_stride=correction_stride))
+    records, buffers = _records(x, correction_stride=correction_stride)
     actual = _verify(x, records, None), buffers
     # The fallback runs the reference producers, so every result is exact.
     assert torch.equal(expected[0], actual[0])

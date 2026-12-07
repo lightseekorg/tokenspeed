@@ -30,7 +30,7 @@ from tokenspeed_kernel.ops.quantization import quantize_fp8
 def check_attention_merge(group) -> None:
     import torch
     import torch.distributed as dist
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         dcp_apply_sink,
         dcp_weight_for_reduce_scatter,
     )
@@ -537,7 +537,7 @@ def main() -> None:
         q_len_per_req=q_len,
         index_k_cache=k31_full,
         seq_lens_2d=seq2d,
-        plan=dsa_plan(page_size=64, seq_lens_2d=seq2d),
+        plan=dsa_plan(page_size=64, seq_lens_2d=seq2d.view(-1, q_len)),
         solution="deep_gemm",
         slot_order="selection",
         logits_dtype=torch.float32,

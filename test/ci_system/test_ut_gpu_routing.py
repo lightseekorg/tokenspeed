@@ -40,30 +40,25 @@ from ut_gpu_routing import route_pack_dispatchers, route_unit_tests
 
 def test_only_spare_dispatcher_candidates_visit_gb300():
     packs = [{"name": f"pack-{i}"} for i in range(8)]
-    routed = route_pack_dispatchers(packs, 0, 1)
+    routed = route_pack_dispatchers(packs, 0, 1, False)
     assert [p["name"] for p in routed if p["try_gb300"]] == ["pack-0"]
     assert not any(p["try_gb200"] for p in routed)
-    # Full compute allocations can coexist with idle dispatchers. Only two
-    # candidates probe GB200 and then borrow; all others keep its normal queue.
-    routed = route_pack_dispatchers(packs, 18, 9)
-    assert sum(p["try_gb300"] for p in routed) == 2
+    # Idle dispatchers may probe independently; Slurm admission enforces the
+    # global two-node limit instead of excluding later packs up front.
+    routed = route_pack_dispatchers(packs, 18, 9, False)
+    assert all(p["try_gb300"] for p in routed)
     assert all(p["try_gb200"] for p in routed)
-    assert not any(p["try_gb300"] for p in route_pack_dispatchers(packs, 18, 0))
+    assert not any(p["try_gb300"] for p in route_pack_dispatchers(packs, 18, 0, False))
 
 
-def test_b200_candidates_share_four_global_pack_slots():
+def test_b200_fallback_keeps_every_task_eligible_without_slurm_dispatchers():
     packs = [{"name": f"pack-{i}"} for i in range(10)]
-    routed = route_pack_dispatchers(packs, 0, 9, 8)
-    assert [p["name"] for p in routed if p["try_gb300"]] == ["pack-0", "pack-1"]
-    assert [p["name"] for p in routed if p["try_b200"]] == [
-        f"pack-{i}" for i in range(2, 6)
-    ]
-    assert not any(p["try_b200"] for p in route_pack_dispatchers(packs, 0, 9))
-    small = route_pack_dispatchers(packs[:3], 18, 9, 4)
-    assert all(p["try_gb200"] and p["try_b200"] for p in small)
-    assert sum(p["try_gb300"] for p in small) == 2
-    rotated = route_pack_dispatchers(packs, 0, 0, 4, run_id=13)
-    assert [p["b200_slot"] for p in rotated if p["try_b200"]] == [1, 2, 3, 0]
+    routed = route_pack_dispatchers(packs, 0, 0, True)
+    assert [p["name"] for p in routed if p["try_b200"]] == [p["name"] for p in packs]
+    assert not any(p["try_gb200"] or p["try_gb300"] for p in routed)
+    assert not any(p["try_b200"] for p in route_pack_dispatchers(packs, 0, 9, False))
+    small = route_pack_dispatchers(packs[:3], 18, 9, True)
+    assert all(p["try_gb200"] and p["try_gb300"] and p["try_b200"] for p in small)
 
 
 def test_switch_preserves_selection_and_packs_four_with_remainder():

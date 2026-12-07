@@ -645,7 +645,10 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
-            enable_speculative_sampling=server_args.enable_speculative_sampling,
+            enable_speculative_sampling=(
+                server_args.enable_speculative_sampling
+                and server_args.disaggregation_mode != "prefill"
+            ),
             spec_reject_draft_prob_threshold=server_args.spec_reject_draft_prob_threshold,
             spec_topk=(
                 server_args.speculative_eagle_topk
@@ -827,16 +830,18 @@ class ModelExecutor:
                 )
 
                 DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
-            self.drafter = DrafterImpl(
-                spec_num_tokens=config.spec_num_tokens,
-                spec_num_steps=config.spec_num_steps,
-                draft_model_runner=draft_model_runner,
-                runtime_states=self.runtime_states,
-                input_buffers=self.input_buffers,
-                attn_backend=draft_attn_backend,
-                token_to_kv_pool=draft_token_to_kv_pool,
-                vocab_size=config.vocab_size,
-            )
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self.drafter = DrafterImpl(
+                    spec_num_tokens=config.spec_num_tokens,
+                    spec_num_steps=config.spec_num_steps,
+                    draft_model_runner=draft_model_runner,
+                    runtime_states=self.runtime_states,
+                    input_buffers=self.input_buffers,
+                    attn_backend=draft_attn_backend,
+                    token_to_kv_pool=draft_token_to_kv_pool,
+                    vocab_size=config.vocab_size,
+                )
+                self.drafter.bind_memory_saver_adapter(self.memory_saver_adapter)
             self.drafter.wire_target(self.model_runner.model)
             MultimodalRuntime.wire_drafter(
                 self.input_buffers, self.model_runner.model_config
@@ -897,11 +902,8 @@ class ModelExecutor:
         )
 
         # A backend that defers dense state writes completes them in the
-        # decode commit of the forward that ends a request, and reports a row
-        # whose state it could not complete in request_ends.
-        self.attn_backend.bind_request_stop_flags(
-            self.runtime_states.stopped, self.request_ends
-        )
+        # decode commit of the forward that ends a request.
+        self.attn_backend.bind_request_stop_flags(self.runtime_states.stopped)
         # Each forward row's execution slot; padding rows hold max_bs + 1.
         self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
         self._configure_for_pools()
@@ -1243,6 +1245,7 @@ class ModelExecutor:
                             plan=plan,
                             ladders=self.drafter_extend_ladders(entries),
                             stream=self.forward_step.stream,
+                            memory_saver_adapter=self.memory_saver_adapter,
                             num_warmup=self.prefill_graph.num_warmup,
                             target_hidden_width=width,
                             target_hidden_dtype=dtype,
@@ -2506,6 +2509,7 @@ class ModelExecutor:
             device=self.device,
         )
 
+    @maybe_inference_mode()
     def execute_idle_forward(self, dp_metadata: DpForwardMetadata):
         """Run a zero-token forward so this rank participates in NCCL collectives.
 
@@ -2552,8 +2556,8 @@ class ModelExecutor:
                             0, 0, padded_bs, self.config.output_length
                         ),
                     )
-                # IDLE doesn't produce tokens, so no sampler/drafter call here —
-                # only the model forward, which still participates in collectives.
+                # Replay includes the captured sampler and drafter collectives.
+                # Dummy rows participate without publishing output tokens.
                 # The draft router's idle refresh zeroes its history stack rows,
                 # so the captured drafter steps' KV writes land on the dummy
                 # page (#955's aliasing hazard is handled at the table source).
@@ -2600,15 +2604,12 @@ class ModelExecutor:
                     block_tables=self.forward_step.placeholder_block_tables(0),
                     for_graph_replay=True,
                 )
-                # Eager breaks write the handoff tensors allocated at capture.
-                # Match the active target's inference mode on the idle entry.
-                with maybe_inference_mode():
-                    self.prefill_graph.replay(
-                        ctx,
-                        empty,
-                        buckets=buckets,
-                        model_kwargs=kwargs,
-                    )
+                self.prefill_graph.replay(
+                    ctx,
+                    empty,
+                    buckets=buckets,
+                    model_kwargs=kwargs,
+                )
             else:
                 self.model_runner.forward(
                     ctx,
@@ -2668,6 +2669,7 @@ class ModelExecutor:
                         spec_step_idx=step_idx,
                         **draft_kwargs,
                     )
+                self.drafter.finish_idle_forward(ctx)
 
     # ------------------------------------------------------------------
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob
@@ -3273,14 +3275,6 @@ class ModelExecutor:
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
                 next_input_ids = None
                 spec_candidate_tokens = None
-                if (
-                    capture_next_input_ids
-                    and self.drafter is not None
-                    and num_extends > 0
-                ):
-                    next_input_ids = self.runtime_states.future_input_map.index_select(
-                        0, self.input_buffers.req_pool_indices_buf[:num_extends]
-                    ).to("cpu", non_blocking=True)
 
                 # The candidate-vs-target compare reads the window as a chain.
                 if (
@@ -3344,6 +3338,16 @@ class ModelExecutor:
             # Enqueued behind the output copies; the next forward or task completes the rest.
             if self.drafter is not None and total_tokens > 0:
                 self.drafter.finish_round(ctx, self.forward_step.last_graph_bs)
+            if capture_next_input_ids and num_extends > 0 and self.drafter is not None:
+                # Prefill bootstrap completion covers the drafter's KV and
+                # candidates (e.g. EAGLE-Harness writes future_input_map in
+                # complete_round).
+                if total_tokens > 0:
+                    self.drafter.complete_round()
+                next_input_ids = self.runtime_states.future_input_map.index_select(
+                    0, self.input_buffers.req_pool_indices_buf[:num_extends]
+                ).to("cpu", non_blocking=True)
+                copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
 

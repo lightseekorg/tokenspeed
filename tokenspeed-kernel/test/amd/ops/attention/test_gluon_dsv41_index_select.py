@@ -32,6 +32,9 @@ from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (  # noqa: E402
 )
 
 if is_cdna4():
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        indexer as gfx950_indexer,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
         gluon_dsv41_index_topk_select_gfx950 as select_kernel,
     )
@@ -94,6 +97,11 @@ def _select(fn, logits, candidates, topk, live_widths=None):
         (8, 100, 512, None),
         (16, 3000, 300, "ordered"),
         (16, 777, 1, None),
+        # Rows past 64K columns: the gfx950 select splits a call of at most 6
+        # rows into chunks, and selects more rows whole.
+        (6, 151000, 512, None),
+        (6, 302000, 512, "shuffled"),
+        (24, 302000, 512, "shuffled"),
     ],
 )
 def test_select_matches_torch(queries, width, topk, candidates):
@@ -131,6 +139,46 @@ def test_select_live_widths_skip_the_dead_tail_of_capacity_rows():
     ref_rows, ref_lens = _select(select_rows_torch, logits, None, topk)
     assert torch.equal(lens, ref_lens)
     assert torch.equal(rows, ref_rows)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 select splits wide rows")
+def test_split_select_live_widths_end_mid_chunk():
+    # Live widths that end inside a chunk, and chunks wholly past a row's
+    # live width, select as the whole row does.
+    generator = torch.Generator(device=DEVICE).manual_seed(6)
+    queries, width, topk = 6, 140000, 512
+    logits = _logits(queries, width, generator)
+    visible = torch.tensor(
+        [width, 70001, 3000, 0, 139999, 65537], dtype=torch.int32, device=DEVICE
+    )
+    assert gfx950_indexer._select_chunks(queries, width, topk) > 1
+    rows, lens = _select(launch_select, logits, None, topk, live_widths=visible)
+    columns = torch.arange(width, device=DEVICE)
+    live = logits.masked_fill(columns[None] >= visible[:, None].long(), -torch.inf)
+    ref_rows, ref_lens = _select(select_rows_torch, live, None, topk)
+    assert torch.equal(lens, ref_lens)
+    assert torch.equal(rows, ref_rows)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the gfx950 select splits wide rows")
+@pytest.mark.parametrize("candidates", [None, "ordered"])
+def test_split_select_keeps_the_whole_row_ties_and_order(monkeypatch, candidates):
+    # Few distinct scores tie across chunk boundaries at the take boundary:
+    # the chunks' picks keep the lowest columns, as the one-program select.
+    generator = torch.Generator(device=DEVICE).manual_seed(7)
+    queries, width, topk = 6, 120000, 512
+    logits = _logits(queries, width, generator, levels=2)
+    blocks = (
+        None
+        if candidates is None
+        else _candidates(queries, width, candidates == "ordered", generator)
+    )
+    assert gfx950_indexer._select_chunks(queries, width, topk) > 1
+    rows, lens = _select(launch_select, logits, blocks, topk)
+    monkeypatch.setattr(gfx950_indexer, "_select_chunks", lambda *args: 1)
+    whole_rows, whole_lens = _select(launch_select, logits, blocks, topk)
+    assert torch.equal(lens, whole_lens)
+    assert torch.equal(rows, whole_rows)
 
 
 def test_select_boundary_ties_pick_an_equivalent_subset():
@@ -172,10 +220,27 @@ def test_select_batch_shapes_share_one_binary():
     def limits(queries, width):
         return torch.full((queries,), width // 2, dtype=torch.int32, device=DEVICE)
 
-    _select(select, _logits(3, 1000, generator), None, 512)
-    _select(select, _logits(3, 1000, generator), None, 512, limits(3, 1000))
+    # The one-program and the split selects (rows past 64K columns split over
+    # many programs), each with a row stride of each divisibility class.
+    for queries, width in ((3, 1000), (3, 1024), (3, 70000), (3, 70008)):
+        _select(select, _logits(queries, width, generator), None, 512)
+        _select(
+            select,
+            _logits(queries, width, generator),
+            None,
+            512,
+            limits(queries, width),
+        )
     with assert_no_triton_compile(select_kernel):
-        for queries, width in ((2, 64), (32, 2048), (192, 4608), (7, 16384)):
+        for queries, width in (
+            (2, 64),
+            (32, 2048),
+            (192, 4608),
+            (7, 16384),
+            (5, 90000),
+            (24, 151000),
+            (6, 302000),
+        ):
             logits = _logits(queries, width, generator)
             _select(select, logits, None, 512)
             _select(select, logits, None, 512, limits(queries, width))

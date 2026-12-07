@@ -5,14 +5,15 @@ Rust control plane every engine rank runs (`tokenspeed-engine/crates/ts-control`
 started by the `ts-host` binary) and its boundary to the Python data plane
 (`python/tokenspeed/runtime/engine/rust_host.py`). It is the reference for
 where new logic belongs, how components feed results back into the scheduler,
-and what the loop body itself is allowed to contain. The rules below are
+and what the loop body itself is allowed to contain. The following rules are
 deliberate; treat deviations as bugs in review.
 
 ## The process
 
-One engine rank is one `ts-host` process. Its threads:
+One engine rank is one `ts-host` process. The following table summarizes each
+thread's role and ownership:
 
-| thread | runs | holds |
+| Thread | Runs | Holds |
 | --- | --- | --- |
 | control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; the GIL only during a completion query |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
@@ -123,14 +124,14 @@ retirement retain their existing drain fences.
 Scheduler load travels on the same output wire, including an empty batch at
 startup and at most once per second without token outputs. Reports carry
 running and waiting counts and resident, active, and total LCM blocks; the
-active count is at most 100 ms old (see the page gauges below). The
-native frontend timestamps receipt and exposes a complete per-rank snapshot
+active count is at most 100 ms old (see the page gauge rules in Principle 5).
+The native frontend timestamps receipt and exposes a complete per-rank snapshot
 set to the gateway only while every report is less than three seconds old.
 The gateway converts these allocator counts to capacity ratios; it must not
 interpret an LCM block as a fixed-size token page.
 
-EPD encode-mode metric ownership and units are documented in
-[encoder-metrics.md](encoder-metrics.md).
+For EPD encode-mode metric ownership and units, see
+[EPD encode metrics](encoder-metrics.md).
 
 ## Binary full-vocabulary outputs
 
@@ -253,13 +254,13 @@ needs its answer (a DP idle forward, the low-rate control operations), so a
 slow forward thread delays nothing but its own queue. The completion
 queries — a launched forward's results and the cache acknowledgments — read
 what landed and touch no stream, and the control thread calls them itself,
-taking the GIL for the call: queued,
+taking the GIL for the call. If the queries were queued,
 the round head would wait for every forward still being launched. A commit
 waits for the forward thread to have launched its forward, then on the
 forward's copy event, which releases the GIL while it waits. Taking the GIL
 can wait for the forward thread's Python, up to the interpreter's switch
 interval; its launches and NCCL waits release it. A round with nothing for
-the device (no batch, no cache op, no remote stream: `plan.needs_device()`)
+the device (no batch, no cache op, no remote prefill: `plan.needs_device()`)
 queues nothing: a loop waiting on a transfer would otherwise hand the forward
 thread an empty plan per round, each costing a turn of the GIL.
 
@@ -296,11 +297,11 @@ Joining the side stream later does not make concurrent reuse safe.
 pools and executor as its own locals, and returns one `DeviceBuild`, split by
 how long the caller may hold each piece:
 
-| | what it is | lifetime |
+| | What it is | Lifetime |
 | --- | --- | --- |
 | `DeviceSpecs` | plain values the control plane plans with: cache geometry, cache groups, speculation widths, capability flags | keep forever |
 | `DeviceHandle` | the running handle: the complete list of what the control plane may ask of the device side | held by the data plane (`HostDataPlane`) only |
-| `transfer` | the PD peer's settings and device fences (`pd/host_peer.py`): what the Rust transfer peer starts from, and what hands it each plan's remote stream; None outside PD | handed to `ts-pd` at startup, held by the handle |
+| `transfer` | the PD peer's settings, sleep/wake registration lifecycle, and (on Decode) the forward-thread `remote_prefill` hand-off (`pd/host_peer.py`); None outside PD | handed to `ts-pd` at startup, held by the handle |
 | `host_cache` | shared Host resources, the CPU cache layout and the resolved attention choices; no Device buffers or executor | consumed at startup, by the L3 settings (`cache/l3/factory.py`) |
 | `shared_l2_client_config` | the rank's client config for the shared L2 pool (`SharedL2ClientConfig`, `cache/shared_l2/client.py`); None without a pool | consumed at startup, by the scheduler's configuration |
 | `encoder_model_facts` | a callable resolving the encoder facts EPD admission needs (raises on text-only) | consumed at startup, past the EPD gate |
@@ -336,20 +337,26 @@ profiling. Large warmup batches can select RCCL while a later small prefix hit
 selects Iris, so warmup traversal alone cannot initialize every serving route.
 Preparation reuses model-owned capacities and follows the mapping's group-role
 order on every rank, so overlapping groups retain symmetric heap offsets.
+With `--allreduce-quantization`, the quantized fused all-reduce of the
+attention TP group reserves its Iris heap bytes at the start of this phase,
+before any preparation creates the heap, and allocates its mailboxes after
+the ordinary reductions, sized by the largest forward.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 
 The transfer itself is the host's (`ts-pd`): the routes between unequal rank
 sets, the block manifests read off each plan's block tables, the layerwise
 chunks and the copies are planned there, over the cache transfer contract the
-data plane built at startup. The forward thread stages each plan's remote
-stream with the peer before it hands the plan to the data plane; the data
-plane hands the stream over (`execute`) once its device prerequisites are
-met -- on a Prefill rank behind the drafter's pending round, whose KV goes
-too; on a Decode rank behind the plan's page zeroing, as the Prefill ranks'
-writes are not ordered with the device's -- and the forward thread checks it
-did. On a Prefill rank streaming layerwise, the forward thread arms the
-forward's chunks when it hands the plan over and counts the producer steps;
+data plane built at startup. On a Decode rank, the forward thread stages
+`plan.remote_prefill` with the peer before handing the plan to the data plane;
+the data plane hands it over (`execute`) once the plan's page zeroing fence is
+met, as the Prefill ranks' writes are not ordered with the device's, and the
+forward thread checks it did. On a Prefill rank, completed prompts'
+`plan.remote_decode` transfers have already passed their completion fence
+(target KV, drafter KV, and bootstrap candidates), so the control thread
+publishes them directly through `TransferPeer::send_remote_decode` off the
+forward queue. On a Prefill rank streaming layerwise, the forward thread arms
+the forward's chunks when it hands the plan over and counts the producer steps;
 the attention backends only tick the device counter (`StepCounter`).
 Each armed producer step gets one tick, after all of its cache writes have
 been queued on the producer stream. Splitting a layer's DSA index-cache write
@@ -371,24 +378,24 @@ construction to `get_kv_args`.
 These startup dependencies stay within device construction. The control
 plane never sees the build result or its ownership/layout fields.
 
-The handle owns BOTH executors of a scheduler plan, and treats their work
-identically: a model forward runs asynchronously on the GPU, and handing a
-prefill or decode to the peer node is asynchronous work of exactly the same
-standing. The plan separates its streams by executor — the `ForwardBatch`
-is the model's work, `plan.remote_prefill` is the peer's on a D node (pull
-the admitted prompt's KV in), `plan.remote_decode` the peer's on a P node
-(the completed prompt decodes over there, so its KV goes out). The remote
-streams ride beside whatever forward work the round schedules, occupy no
-batch slot, and go out even on rounds with no batch at all — everything
+The plan separates its work by role — the `ForwardBatch` is the model's work,
+`plan.remote_prefill` is the Decode peer's device-ordered pull (pull the
+admitted prompt's KV in behind the plan's page zeroing, via `DeviceHandle`),
+and `plan.remote_decode` is the Prefill peer's control-thread send (the
+completed prompt decodes over there, so its KV goes out directly through
+`TransferPeer::send_remote_decode`, off the forward queue). Remote transfers
+ride beside whatever forward work the round schedules, occupy no batch slot,
+and dispatch even on rounds with no forward batch at all — everything
 dispatchable dispatches in one round; nothing is ever withheld after
 planning (an L3 object is fetched into Host before its request is admitted,
-so no planned forward or remote stream depends on a fetch that can miss).
+so no planned forward or remote transfer depends on a fetch that can miss).
 The transfer itself is the Rust peer's (`ts-pd`, over the Mooncake C API):
-its workers write KV-pool device memory over RDMA, ordered against forwards
-and page zeroing because the forward thread hands each remote stream to the
-peer in the plan's own order, behind the forwards and the zeroing. Its control face — request
-registration and abort, the per-round agreement on transfer progress — is the
-loop's `TransferPeer` (`pd.rs`), where it feeds Principle 3's tail advance.
+its workers write KV-pool device memory over RDMA. Decode receives stay on
+the forward thread so they order behind forwards and page zeroing; Prefill
+sends already passed their result completion fence before planning, so
+`TransferPeer` handles both control-plane bookkeeping (registration, abort,
+per-round agreement on transfer progress feeding Principle 3's tail advance)
+and direct `send_remote_decode` publication.
 
 Consequences:
 
@@ -445,7 +452,7 @@ Consequences:
   final execution-stream synchronization so a P2P failure surfaces in the
   op). These operations are rank-local on the handle. The rebalance may reduce the
   snapshot over the EP group because its steps ride the same-round gate
-  (below), unlike the profile's dump.
+  described in *Subsystems in detail*, unlike the profile's dump.
   Changing this surface requires updating this contract.
 * The role is a **value** (`DeviceRole`), not a class hierarchy. With every
   remote op on its own plan stream, the batch needs no per-role reading at
@@ -762,7 +769,7 @@ unwinding too; no manual export/release pair belongs in the event loop.
 logic lives in its own module of `ts-control`, and enters the round as a
 single call:
 
-| module | owns |
+| Module | Owns |
 | --- | --- |
 | `ingress` | validating a request against what the engine serves, its sampling defaults and budget, the scheduler request |
 | `output` | committing a forward's results: request state, the scheduler's events, the frontend's outputs, logprobs |
@@ -774,7 +781,7 @@ single call:
 | `grammar` | grammar compilation, its cache, and the matchers |
 | `eplb` | when an expert rebalance runs, the placement solver, the slot moves |
 | `kv_events` | publishing the scheduler's KV cache events |
-| `batch_log`, `request_stats` | the operator's per-round and per-request log lines |
+| `batch_log`, `request_stats` | request lifecycle clocks and the operator's per-round and per-request log lines |
 | `relay`, `transport` | the replica's relay of frontend messages, and the frontend wire |
 
 The round should read, top to bottom, as the schedule of one scheduling
@@ -867,6 +874,13 @@ flight, and satisfying it meant draining the whole queue — under PP,
 emptying the chunk pipeline every time a prompt finished prefill. The
 dependency was real. The right fix was upstream, not a drain.
 
+A Prefill result's completion fence covers target KV, drafter KV, and the
+bootstrap candidates (`next_input_ids`). Once that result commits, `EventLoop`
+publishes `plan.remote_decode` directly on the control thread through the
+transfer peer, off the forward FIFO (and a plan carrying only `remote_decode`
+does not enter the data plane). Decode receives still wait for destination
+preparation on the forward thread.
+
 Depth ≥ 1 also means the loop plans a round *before* the previous round's
 commit, so a batch can contain a request that commit is about to finish.
 Anything the data plane frees when a request ends — its grammar matcher, its
@@ -925,7 +939,7 @@ KV reception and grammar compilation retain their separate queue gauges;
 `num_requests_inflight` covers all unfinished requests, including those waits.
 Queue subcategories overlap the total and must not be added to it again.
 
-Only ranks with an engine metrics exporter retain per-request timing samples.
+Only ranks with an engine metrics exporter retain pending metric observations.
 Decode request logs, exported latency metrics, and request traces use the
 first local decode output as the first-token timestamp. The remote bootstrap
 token's arrival is the prefill/queue boundary (`decode_ready_wait`), not the
@@ -946,6 +960,29 @@ most once a second; this policy belongs to the adapter, not the scheduler
 loop or individual plugins. See
 [metric output plugins](../metrics-plugins.md) for event semantics,
 registration, and output lifecycle contracts.
+
+Every P/D request owns monotonic first-occurrence lifecycle timestamps on every
+rank, independently of metrics, tracing and log settings. `PdTimings` is created
+at admission and stays with the request until release, including after its first
+output. Missing milestones remain absent; a timestamp equal to registration is
+a reached boundary, not a missing value. Plain-role requests allocate no PD
+timing state, and released requests leave no timestamp history.
+
+Each ending milestone returns at most one completed phase to the output processor.
+Only an enabled metrics exporter retains those observations for its next drain.
+An absent starting milestone produces no sample, while a reached zero-length
+phase remains a zero sample. Repeated submissions, plans and dispatches never
+restart the first timestamps. Prompt completion is the final chunk's commit;
+transfer completion is P's transfer acknowledgement or D's complete KV and
+bootstrap-token arrival. Output preparation records the first streamed output
+without consuming the timestamps. These are local lifecycle durations including
+host and scheduling waits, not GPU event measurements.
+
+Deferred P computes without a bootstrap-complete transition. It records no
+bootstrap-wait or bootstrap-to-plan sample; destination readiness later on is
+not a replacement start for scheduling that already happened. Its later
+completed phases still export once, and termination never fills missing
+boundaries with zeroes.
 
 Per-request metrics anchor to request lifecycle points instead of the round
 snapshot. `tokenspeed:request_queue_time_seconds` stamps each request's
@@ -983,7 +1020,8 @@ layouts.
 `available_lcm_blocks()` scans the pool and prefix indexes for reclaimability
 and belongs in diagnostics and leak checks, never in the per-round sampler.
 `active_lcm_blocks()` is O(1): the block tables keep the count as they change
-(see cache-concepts.md). The loop takes it at most once per 100 ms and the
+(see [Cache concepts](cache-concepts.md)). The loop takes it at most once per
+100 ms and the
 frontend's load report, the metrics and the batch line share that value; a
 round with no request running takes it again, so an engine that goes idle
 reports none active at once, and does not keep it, so the first round with
@@ -1067,6 +1105,33 @@ use the existing CPU-backed persistent-buffer regions. Their addresses and
 contents survive the `weights` release/resume lifecycle; KV payload bytes keep
 the separate discard-and-rebuild policy. These allocation scopes do not add
 another execution path or change the draining order.
+For optional lifecycle diagnostics, `TOKENSPEED_MEMORY_SAVER_TRACE=1` emits
+`TOKENSPEED_MEMORY_SAVER` JSON before/after pause and resume. Each record reports
+allocator segment, allocated and active bytes by primary/persistent-buffer
+owner. Multi-pool savers also identify each pool's tag and CPU-backup policy
+(`scope=tag_policy`). The single-pool saver pinned on ROCm reports owner totals
+(`scope=owner`); its tag, backup policy, backend and device fields are unknown
+(`null`), because the pool snapshot cannot attribute those bytes. The record's
+lifecycle tag does not narrow a single pool's contents. Device objects in
+multi-pool metadata are serialized as strings without dropping the record.
+Reading uninitialized pools does not initialize CUDA. CPU-backed segment
+capacity can explain offload growth,
+but is not resident host RSS; correlate it with process PSS across the same
+phase. Graph-private pools and Host L2 allocations are outside this registry.
+A missing snapshot is emitted as an error, never a zero-byte observation;
+diagnostic failure does not prevent the requested memory release. Serialization
+failures emit a minimal `observation_error` record; an unavailable log sink must
+not block the lifecycle operation or replace an allocation exception. Pinned-host
+allocator observation supports both CUDA and ROCm through Torch's CUDA namespace.
+The same record carries process-wide Torch pinned-host allocator statistics.
+`TOKENSPEED_PINNED_HOST` startup records bracket the separate prefix-L2,
+retraction-snapshot and slot-state allocations. They report payload bytes and
+before/after allocator totals, including rounding and reusable cached segments.
+Deltas identify the owner only while other pinned allocations are idle; these
+are allocator bytes, not RSS, and must not be added to process PSS. Torch
+allocator totals exclude Host buffers registered outside the Torch allocator.
+Unsupported platforms, an uninitialized CUDA context and failed observations are explicit.
+
 Per-forward packed cache tables join the same pool when built, including
 their shared-storage views retained by the backend after the last decode.
 Live forwards and prefill capture use the same managed table factory; target
@@ -1093,6 +1158,19 @@ The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain
 discardable under the separate `cuda_graph` tag.
+Breakable prefill and draft captures use the same ownership: segment scratch
+is discardable, while input embeddings, output buffers, dummy row indices and
+eager-break handoffs retain CPU-backed addresses and contents. Dummy query-shard
+row-index views share that ownership, including the staging storage they retain.
+This includes narrowing decoders' static row states, drafter extend inputs and
+outputs and K/V tiles, lazy draft sampling scratch, and recurrent capacity
+metadata, scan plans, and checkpoint scratch, including storage replaced during
+growth. Replays refresh retained scan plans in place.
+Adaptive DSpark verification captures also use the discardable graph region.
+The allocation owner is explicit at each capture site. Standalone captures
+begin/end warmed segments directly; managed captures use the memory saver
+public graph context to tag private-pool storage. Memory release
+also returns unused eager allocator segments after all requested regions pause.
 
 When deterministic RS/AG is forced and communication fusion is disabled,
 startup does not allocate unused TRTLLM IPC or MNNVL workspaces. These would
@@ -1110,6 +1188,23 @@ symmetric storage so it can release it at sleep. Full reclamation on CUDA
 requires a PyTorch build that frees symmetric-memory rendezvous pointer tables.
 The head gate waits for all memory regions on all ranks to resume, then rebuilds
 those workspaces and recaptures graphs before it permits a forward.
+Plugins with collective storage can register a rank-local owner with
+`register_comm_lifecycle_owner` from `distributed.comm_backend.registry`.
+Register owners in the same order on participating ranks and keep registrations
+stable across each sleep/wake cycle. The drained forward thread drops graphs
+before calling `release()` and calls `restore()` before recapture. During
+shutdown it drops graphs and attempts every registered owner's `close()` before
+closing peer weights. Each owner is responsible for fencing remote readers
+before releasing shared storage. Collectives inside a hook must be entered in
+the same order on all participating ranks, including its error paths.
+The host collects owner errors and continues through later owners so their
+collectives run in order on all participating ranks. A graph-release or owner-hook
+failure on any rank fails the transition on every rank, with healthy ranks raising after
+the world Gloo agreement and before subsequent collectives.
+The host retries these failures on all ranks together using the snapshotted
+projections and owners, but failures during subsequent host projection
+collectives or graph capture cannot be retried on an individual rank.
+
 Other regions still resume locally. A pending collective resume refuses a
 second memory resume until it finishes.
 
@@ -1505,7 +1600,8 @@ not wait for the bootstrap timeout after the decode request is cancelled. P
 and D must run versions supporting this cancellation protocol. If a target
 cannot acknowledge retirement, the receiver retains its pages and the drain
 remains pending; a transport failure alone cannot make those pages safe to
-reuse. Only a revocation (below) releases them without the acknowledgment.
+reuse. Only the receive revocation described in *Subsystems in detail*
+releases them without the acknowledgment.
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its
 room tombstone until that peer exits, since an arbitrarily late manifest must
@@ -1797,8 +1893,9 @@ For orientation, one `EventLoop::round`:
    a pending commit (Principle 4).
 4. **One `DataPlane::execute(plan, dispatch)` per round** that has device
    work, after the control thread submitted the plan's storage operations to
-   the L3 executor (Host workers: no stream, no Device page) and its shared
-   L2 ops to the pool's client. The forward
+   the L3 executor (Host workers: no stream, no Device page), its shared
+   L2 ops to the pool's client, and any P-node `plan.remote_decode` to the
+   transfer peer (`TransferPeer::send_remote_decode`). The forward
    thread adapts the plan's cache ops once (`cache_ops_from_plan`), sets the
    storage subset aside and turns the rest into one
    `DeviceHandle.execute(plan, planned, cache_ops=...)`, which submits in an
@@ -1837,12 +1934,13 @@ For orientation, one `EventLoop::round`:
    queues behind them, overwrites its destination blocks whole (the
    scheduler lists none of them for zeroing), reads both Host tiers under one
    event and arms no layerwise fence, its request being unschedulable until
-   the ACK -- then the plan's remote streams to the transfer peer (a D-node
-   remote prefill submits only its stream-ordered slot preparation here),
-   then the plan's batch to the model, then the D-node remote prefill's
-   pull, which waits on the zeroing fence before its CPU-issued RDMA
-   trigger. The zeroing orders behind the step in flight, so a pull queued
-   ahead of the batch would hold the batch's launch until that step ends. A
+   the ACK -- then a D-node `remote_prefill`'s stream-ordered slot preparation,
+   then the plan's batch to the model, then the D-node remote prefill's pull,
+   which hands the staged batch and zeroing/load landing fences to the host
+   outbox's ordered worker thread (`ts-pd-handoff`). That worker waits for the
+   fences before issuing CPU-side RDMA work so `ts-forward` can proceed without
+   blocking behind the step in flight; memory release flushes `ts-pd-handoff`
+   before deregistering the cache so queued handoffs drain first. A
    store names the victim's request-pool slot, which the scheduler
    freed in the same plan build: its next owner first writes it in a
    forward, and every forward is enqueued behind the store fence, so the
@@ -1981,10 +2079,14 @@ does not trigger a probe, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 
-A client's connection ends for good on the first of three events: the Dead
+A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, or the client being dropped. The reason is published to a
-supervisor that waits on it, so a worker is withdrawn when the group is gone
+output socket, a control send failure, or the client being dropped. Control
+send failures close the connection because late replies have no request id
+and cannot safely be assigned to a subsequent operation (see
+[control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).
+The reason is published to a supervisor that waits on it, so a worker is
+withdrawn when the group is gone
 rather than when a request next fails. The sentinel leaves when the rank
 drops its transport, before the cache release that can take seconds.
 
@@ -1994,10 +2096,11 @@ reads a report's age as a generate-serving engine's liveness
 (`EngineClient::stale_engines`); an engine that has not reported yet counts
 from the completed group handshake, so its first report is not required
 before the bound, and a rank that dies before reporting is still named once
-the bound has passed. The bound must exceed the report cadence above and any
-round delay a healthy rank can have: a round publishes its report at the
-end, so a blocked round pauses it for as long as the weight load, memory
-release or resume, forward reload, or single forward it runs. A heartbeat
+the bound has passed. The bound must exceed the report cadence described
+earlier in this section and any round delay a healthy rank can have: a round
+publishes its report at the end, so a blocked round pauses it for as long as
+the weight load, memory release or resume, forward reload, or single forward
+it runs. A heartbeat
 emitted off the round would tell a blocked rank from a dead one; until one
 exists, the caller's age bound only bounds how long that ambiguity is
 tolerated, and it cannot tell the two apart. A quiet subset while other
@@ -2019,7 +2122,7 @@ Weight-copy streams and readiness/release events remain behind the model on
 the data plane; see [distributed immutable weights](distributed-weights.md).
 
 
-### Cache and request observation semantics
+## Cache and request observation semantics
 
 The legacy used-token convention excludes reclaimable prefix-cache pages.
 `kv_token_usage_perc` and `num_used_tokens` therefore use active pages;
@@ -2071,7 +2174,7 @@ additive subqueues. The broad scheduler pending gauge continues to include
 restore, permit, and pause waits.
 
 
-### Output-chunk TPOT and request e2e_TPOT
+## Output-chunk TPOT and request e2e_TPOT
 
 TPOT observes each nonempty output chunk after the first: elapsed time
 since the previous nonempty emitted chunk divided by newly emitted tokens.
@@ -2092,11 +2195,7 @@ sink can fill the relay queue even when transport alone sustains the rate.
 Each output observation pairs its sample destination and timestamp together;
 disabled metrics and prefill output do not create an observation.
 
-Admission failures prepare their final output before logging completion, as the
-other terminal paths do. Preparing that output consumes a sampled TTFT trace;
-completion logging therefore emits no second breakdown for the same request.
-
-### Request-level PD transfer metrics
+## Request-level PD transfer metrics
 
 The first prefill replica member reports one `tokenspeed:kv_handoffs_total`
 increment at the replica-agreed terminal transition. A timeout awaiting the
@@ -2139,14 +2238,12 @@ later. The protocol delivers an explicit miss for unanswered and suppressed
 lookups. This keeps the scheduler from expiring a request while a timely reply
 awaits replica agreement.
 
-For a timely offer, the reader leader prices the source pages needed beyond
-its local prefix. The decision travels with the offer in the replica report
-before HBM reservation. Estimates distinguish holder width, node locality and
-each combination of Device, Host and Disk source tiers. Reservation binds the
-feedback bucket to the source pages paired with the actual destination slots.
-The leader records one sample when the request lands or falls back. The sample
-runs from PIN through group read retirement, or through fallback if retirement
-is still unknown. A late close or retirement cannot charge the request again.
+For a timely offer that extends the local prefix, the reader reports the lease,
+token boundary and encoded offer to the scheduler. The offer records each
+source page's tier so the reader can pin the same pages when Host destinations
+become available. Fetch completion identifies the request and lease, the
+confirmed token boundary, and whether the destinations must stay frozen until
+retirement.
 
 The scheduler retains the original offer with a waiting request. At admission
 the reader can reconstruct an expired attempt from that checkpoint. If the
@@ -2173,7 +2270,8 @@ of shape `[1]` and value 1 in item metadata. This statistics-only marker survive
 prepared metadata and cache transport without changing execution modality, pad
 IDs, draft input restoration or encoder batching.
 The marker is an external producer contract: packers must emit the exact tensor
-encoding above, and producer integration tests must cover metadata transport.
+encoding described in the preceding sentence, and producer integration tests
+must cover metadata transport.
 Absent or malformed markers do not imply video; an explicit video item still
 classifies the request as video. Do not infer media types from timestamp text.
 
@@ -2205,3 +2303,59 @@ be replaced individually while other members of that world continue. Independent
 engine instances use independent launchers, GPU assignments and rendezvous
 ports; restarting one must not require resources assigned to another instance.
 Allocation and multi-node restart coordination remain the caller's responsibility.
+
+## Completed forward accounting
+
+The engine records `tokenspeed:completed_forward_batches_total` and
+`tokenspeed:completed_forward_requests_total` after the target-model data plane
+completes a forward. Both carry `phase="prefill"` or `phase="decode"`; a mixed
+batch contributes only its actual rows to each phase. Idle DP padding and draft
+model forwards are excluded. The difference in decode request rows divided by
+the difference in decode batches gives the mean cuts per completed decode
+forward, without weighting slow forwards more heavily.
+
+`tokenspeed:computed_prefill_tokens_total` sums extend input lengths at that same
+completion boundary. It includes recomputation, and does not infer executed work
+from request usage or cache-hit totals. A forward that fails before completion
+cannot report its partially executed kernels. Compare successful whole-run
+snapshots and report failures separately. Sum across attention-DP ranks, retaining
+the engine role; do not add mirrored TP or PP observations as independent work.
+These counters are available through the existing Prometheus exporter and metric
+relay when metrics are enabled. A series appears after its first nonzero work.
+
+Host capacity is exported as `tokenspeed:host_cache_blocks` with
+`state=total|free` on each logical DP owner. Units are physical Host LCM parent
+blocks. Occupied parents equal `total - free`; a partially used parent counts
+as occupied. Multiply by the startup log's Host bytes/block for reserved or
+occupied-parent storage, not copied payload bytes or resident RAM.
+`tokenspeed:host_cache_entries{state=cached|pinned}` counts per-group cache
+entries separately. Pinned entries are a subset of cached entries; one parent
+can contain many entries, so entry counts may exceed physical block capacity.
+Neither metric reports process RSS or host-memory residency. These four values
+are sampled together at most once per second, including while idle, because
+counting pinned entries walks the Host index. They may be up to one second old.
+Shared-L2 clients do not export these gauges: their local Host allocators hold
+proxy reservations, not physical storage. Read shared-pool capacity at its owner;
+client proxy counts must not be summed or converted to physical bytes.
+
+With cache event logging enabled, `host_transfer_completed` records cover
+write-back, prefix-load, snapshot-store, and snapshot-restore batches. Each
+physical rank reports `direction`, `phase`, `operation_count`, `elapsed_ns`,
+`l2_rows`, `l2_bytes`, `pool_rows`, and `pool_bytes` through the existing bounded
+asynchronous cache log. Timing starts before submission and freezes when the
+existing completion event is first polled ready, before later event queries
+or ACK construction and observation formatting; it includes prerequisite-stream
+wait and polling delay, and is not CUDA kernel time. No extra device wait is
+introduced. Payload bytes exclude padding and slot-state blob copies, although
+snapshot latency includes the blob operation. A batch record can cover several
+operations; do not add its bytes to the per-request copy observations. Failed
+submissions produce no success record, and observation losses remain explicit.
+
+`tokenspeed:target_forward_dispatches_total` counts target-model dispatches per
+DP owner, including idle participation required by a collective. It excludes
+cache-only work and draft-model forwards. On a decode-only replica whose DP
+ranks share one EP collective, first verify that all ranks have the same delta;
+then summed completed decode request visits divided by one rank's dispatch delta
+is the mean global cuts per target-model round. Do not sum the replicated
+round denominator or use this formula across independent EP groups. The batch
+interval must end drained, since dispatch and completion are different fences.

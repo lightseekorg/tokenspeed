@@ -714,6 +714,7 @@ class TPProjectionCommunication:
         queue_shared: cute.Tensor,
         notify_address: cutlass.Int64,
         live_rows: cutlass.Int32,
+        enable_pdl: cutlass.Constexpr,
     ):
         tid = cute.arch.thread_idx()[0]
         block = self.cta_index()
@@ -876,6 +877,8 @@ class TPProjectionCommunication:
                             )
                             cute.copy(copy_out, fragments[item], target)
         cute.arch.barrier()
+        if cutlass.const_expr(enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
         if tid == 0:
             cute.arch.store(
                 ack.iterator + 16 + block,

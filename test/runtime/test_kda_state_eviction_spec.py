@@ -35,6 +35,7 @@ _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
 from test.runtime.conftest import KIMI_STATE_GROUPS, requires_cuda
+from test.runtime.kda_torch_reference import kda_logical_conv
 from test.runtime.test_kimi_k3_kda import (
     _assert_close,
     _backend,
@@ -115,9 +116,7 @@ class _KDA:
         # RuntimeStates.stopped, as the executor binds it: a test marks the
         # slot of a request whose round ends it, before that round's commit.
         self.stopped = torch.zeros(16, dtype=torch.bool, device="cuda")
-        # The executor's per-row request ends (sized like its max_bs).
-        self.request_ends = torch.zeros(8, dtype=torch.int32, device="cuda")
-        self.backend.bind_request_stop_flags(self.stopped, self.request_ends)
+        self.backend.bind_request_stop_flags(self.stopped)
         self.backend.init_cuda_graph_state(max_bs=8)
         self.backend.preallocate_verify_workspace(8, width)
         generator = torch.Generator(device="cpu").manual_seed(107)
@@ -243,9 +242,18 @@ class _KDA:
                     self.backend, layer, tables[group][0][STATE_LIVE_SLOT], request_slot
                 )
                 if component == "recurrent_state" and request_slot is not None
-                else self.pool.get_component(layer, component)[
-                    tables[group][0][STATE_LIVE_SLOT]
-                ].clone()
+                else (
+                    kda_logical_conv(
+                        self.backend,
+                        layer,
+                        tables[group][0][STATE_LIVE_SLOT],
+                        request_slot,
+                    )
+                    if request_slot is not None
+                    else self.pool.get_component(layer, component)[
+                        tables[group][0][STATE_LIVE_SLOT]
+                    ].clone()
+                )
             )
             for layer, group in zip(_LAYERS, KIMI_STATE_GROUPS, strict=True)
             for component in _COMPONENTS
@@ -659,10 +667,10 @@ def test_the_checkpoint_published_at_finish_holds_the_state_its_key_names(
         output_length=width,
         device="cuda",
     )
-    # As the executor does: the decode commit reads the epilogue's stop flags
-    # and reports a row whose deferred state it could not complete.
+    # As the executor does: the decode commit reads the epilogue's stop flags,
+    # and apply_stop_conditions writes per-row request_ends for the control plane.
     request_ends = torch.zeros(8, dtype=torch.int32, device="cuda")
-    actual.backend.bind_request_stop_flags(runtime.stopped, request_ends)
+    actual.backend.bind_request_stop_flags(runtime.stopped)
     commit = _Commit()
     prompt = list(range(4))
     criteria = StopCriteria(stop_token_ids=(_STOP,), token_limit=len(prompt) + 40)

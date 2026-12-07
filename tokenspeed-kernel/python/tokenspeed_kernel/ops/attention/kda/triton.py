@@ -17,7 +17,9 @@ import torch
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillResult,
+    KdaQkvRing,
     KdaRetainedRecords,
+    _split_verify_beta,
     apply_kda_output_norm,
 )
 from tokenspeed_kernel.platform import CapabilityRequirement
@@ -46,17 +48,19 @@ _DENSE_HALF_SIGNATURES = format_signatures(
 def triton_kda_verify_conv_update(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
     read_indices: torch.Tensor,
     *,
+    live_indices: torch.Tensor,
+    qkv_ring: KdaQkvRing,
+    record_slots: torch.Tensor,
+    page_count: int,
     num_heads: int,
     head_dim: int,
     draft_token_num: int,
     query_start_loc: torch.Tensor,
     bias: torch.Tensor | None = None,
-    original_qkv: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Materialize the shared split-verify convolution producer."""
+    """Triton split verify convolution producer over ``KdaQkvRing``."""
     from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (
         fused_kda_verify_conv_update,
     )
@@ -64,14 +68,16 @@ def triton_kda_verify_conv_update(
     return fused_kda_verify_conv_update(
         mixed_qkv,
         conv_weights,
-        conv_states,
         read_indices,
+        live_indices=live_indices,
+        qkv_ring=qkv_ring,
+        record_slots=record_slots,
+        page_count=page_count,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         query_start_loc=query_start_loc,
         bias=bias,
-        original_qkv=original_qkv,
     )
 
 
@@ -94,7 +100,6 @@ def triton_kda_verify_conv_update(
 def triton_nvidia_kda_fused_paged_verify_split(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
     f_a_out: torch.Tensor,
     f_b_weight: torch.Tensor,
     beta_logits: torch.Tensor,
@@ -112,45 +117,34 @@ def triton_nvidia_kda_fused_paged_verify_split(
     g_raw: torch.Tensor | None = None,
     conv_qkv: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run target verify with split convolution and gate producers."""
+    """Triton split verify entry: validates operands, runs conv/gate producers if needed, then verifies."""
     records = retained_records
     from tokenspeed_kernel.ops.attention.kda import _attention_format_signature
     from tokenspeed_kernel.selection import select_kernel
 
+    if (conv_qkv is None) == (records.qkv_ring is None):
+        raise ValueError(
+            "split KDA verify takes the pre-convolution ring exactly when it "
+            "runs the convolution producer"
+        )
+    tokens = mixed_qkv.shape[0] if conv_qkv is None else conv_qkv.shape[0]
     if g_raw is None:
         g_raw = torch.nn.functional.linear(f_a_out, f_b_weight)
     if conv_qkv is None:
         conv_qkv = triton_kda_verify_conv_update(
             mixed_qkv,
             conv_weights,
-            conv_states,
             read_indices,
+            live_indices=records.history.live_state_indices,
+            qkv_ring=records.qkv_ring,
+            record_slots=records.history.record_slots,
+            page_count=state_pool.shape[0],
             num_heads=num_heads,
             head_dim=head_dim,
             draft_token_num=draft_token_num,
             query_start_loc=records.query_start_loc,
             bias=None,
-            original_qkv=None,
         )
-    destination = records.original_qkv
-    if destination is not None:
-        if (
-            destination.shape != mixed_qkv.shape
-            or destination.dtype != mixed_qkv.dtype
-            or destination.device != mixed_qkv.device
-            or destination.stride(-1) != 1
-            or destination.stride(0) < destination.shape[-1]
-        ):
-            raise ValueError("Original QKV destination must match the input rows")
-        storage = destination.untyped_storage()
-        begin, end = storage.data_ptr(), storage.data_ptr() + storage.nbytes()
-        for source in (mixed_qkv, g_raw, beta_logits):
-            source_storage = source.untyped_storage()
-            if (
-                begin < source_storage.data_ptr() + source_storage.nbytes()
-                and source_storage.data_ptr() < end
-            ):
-                raise ValueError("Original QKV destination must not overlap producers")
     q, k, v = (
         part.view(1, -1, num_heads, head_dim) for part in conv_qkv.chunk(3, dim=-1)
     )
@@ -171,7 +165,7 @@ def triton_nvidia_kda_fused_paged_verify_split(
         k,
         v,
         g_raw.view_as(q),
-        beta_logits.view(1, -1, num_heads),
+        _split_verify_beta(beta_logits, tokens, num_heads),
         A_log,
         dt_bias,
         checkpoint_state=state_pool[:, :num_heads],
@@ -181,11 +175,7 @@ def triton_nvidia_kda_fused_paged_verify_split(
         spec_query_len=draft_token_num,
         lower_bound=lower_bound,
         out=torch.empty_like(v),
-        record_metadata=records.metadata,
-        record_stamps=records.stamps,
     )
-    if destination is not None:
-        destination.copy_(mixed_qkv)
     return apply_kda_output_norm(out, output_norm)
 
 
@@ -246,7 +236,6 @@ def triton_nvidia_kda_paged_prefill(**kwargs) -> KdaPrefillResult:
 # Re-exported: the runtime's state backends plan their verify and commit pages
 # through the Triton solution (mamba, KDA and Qwen4 PLE backends).
 from tokenspeed_kernel.ops.attention.kda._triton.state_pages import (  # noqa: E402, F401
-    commit_state_groups,
     commit_state_pages,
     verify_state_blocks,
     verify_state_groups,
@@ -293,3 +282,24 @@ def triton_kda_batched_retained_prepare(**kwargs) -> None:
     from tokenspeed_kernel.ops.attention.kda._retained import batched_prepare
 
     batched_prepare(**kwargs)
+
+
+@register_kernel(
+    "attention",
+    "kda_retained_materialize",
+    name="triton_nvidia_kda_batched_retained_materialize",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    signatures=_DENSE_HALF_SIGNATURES,
+    priority=Priority.SPECIALIZED,
+    traits={
+        "batched_layers": frozenset({True}),
+        "retained_history": frozenset({True}),
+        "recurrent_layout": frozenset({"v_major"}),
+    },
+)
+def triton_nvidia_kda_batched_retained_materialize(**kwargs) -> None:
+    """Fold every layer's retracted victim records into their pages in one launch."""
+    from tokenspeed_kernel.ops.attention.kda._retained import batched_materialize
+
+    batched_materialize(**kwargs)

@@ -293,18 +293,12 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
             case PeerEventKind::Pin:
             case PeerEventKind::Release:
                 break;
-            case PeerEventKind::LookupAnswered: {
-                unsigned tiers = 0;
-                for (const auto& page : event.pages) {
-                    tiers |= 1u << static_cast<unsigned>(FromView(page.tier));
-                }
+            case PeerEventKind::LookupAnswered:
                 execution_event.With(tokenspeed::cache::PeerLookupAnswered{
                     .lease = FromView(event.lease),
                     .num_tokens = event.num_tokens,
-                    .source_mask = tiers,
                     .checkpoint = {event.checkpoint.begin(), event.checkpoint.end()}});
                 break;
-            }
             case PeerEventKind::TargetRetired:
                 execution_event.With(tokenspeed::cache::PeerTargetRetired{.lease = FromView(event.lease)});
                 break;
@@ -312,9 +306,6 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
             case PeerEventKind::FetchDone:
                 execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
                                                                       .num_tokens = event.num_tokens,
-                                                                      .dispatch_us = event.dispatch_us,
-                                                                      .writable_us = event.writable_us,
-                                                                      .terminal_us = event.terminal_us,
                                                                       .lease = FromView(event.lease),
                                                                       .frozen = event.kind == PeerEventKind::FetchFrozen});
                 break;
@@ -574,8 +565,13 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
         .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .host_total_blocks = scheduler.HostPoolTotalBlocks(),
+        .host_free_blocks = scheduler.HostPoolFreeBlocks(),
+        .host_cached_entries = scheduler.HostPoolCachedBlocks(),
     };
 }
+
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
 
@@ -993,14 +989,12 @@ rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& 
 }
 
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
-    // A peer landing's reads start from the fence the data plane reports for
-    // its plan, which may have no other device work: a prefill replica's
-    // landing prepays no decode room, so it zeroes nothing.
     // The commit fence is acknowledged from the device, behind the commit, and
     // a retraction whose image was refused may leave its state folds as the
-    // plan's only device work.
-    if (plan.remote_decode.has_value() || plan.remote_prefill.has_value() || !plan.peer_fetches.empty() ||
-        plan.state_commit_fence.has_value() || !plan.state_folds.empty()) {
+    // plan's only device work. Completed prefill remote decodes publish on the
+    // control thread off the forward queue, so they need no device execution.
+    if (plan.remote_prefill.has_value() || plan.state_commit_fence.has_value() ||
+        !plan.state_folds.empty()) {
         return true;
     }
     for (const auto& [group_id, pages] : plan.pages_to_zero) {
@@ -1350,7 +1344,6 @@ std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Sche
 }
 
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler) { return scheduler.EnableAsyncHostPeer(); }
-bool enable_async_device_peer(tokenspeed::Scheduler& scheduler, bool adaptive) { return scheduler.EnableAsyncDevicePeer(adaptive); }
 
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry) {
     rust::Vec<PeerFetchView> out;

@@ -96,8 +96,11 @@ class SplitKGemm:
     unused, so the kernel needs no device-resident state, and a BF16 output leaves in
     whole 32-bit words that a 32-bit poller never sees half-written."""
 
-    def __init__(self, *, tactic: SplitKTactic, device_weight_map: bool):
+    def __init__(
+        self, *, tactic: SplitKTactic, device_weight_map: bool, enable_pdl: bool
+    ):
         self.device_weight_map = device_weight_map
+        self.enable_pdl = enable_pdl
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
         self.num_ab_stage, self.split_k = tactic.ab_stages, tactic.split_k
@@ -125,7 +128,7 @@ class SplitKGemm:
             cluster=self.cluster_shape,
             smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.experimental.kernel
