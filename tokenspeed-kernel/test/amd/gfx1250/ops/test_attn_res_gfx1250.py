@@ -209,6 +209,114 @@ def test_attn_res_staged_token_counts_reuse_compilation():
             torch.testing.assert_close(sliced["layer"], expected_layer, rtol=0, atol=0)
 
 
+# The mixes that run on the persistent ring kernels from 512 tokens: two
+# snapshots, one or two with delta, four to eight without delta, four with.
+_RING_CASES = [
+    (1, True),
+    (2, False),
+    (2, True),
+    (4, False),
+    (4, True),
+    (5, False),
+    (6, False),
+    (7, False),
+    (8, False),
+]
+
+
+def _ring_inputs(tokens, valid_blocks, delta, seed):
+    inputs = _inputs(tokens, valid_blocks, delta=delta, write_block=False, seed=seed)
+    generator = torch.Generator(device="cuda").manual_seed(seed + 100)
+    # Rows of zeros of both signs, scaled rows, tied and sparse snapshots.
+    inputs["layer"] *= torch.exp(
+        torch.randn(tokens, 1, device="cuda", generator=generator) * 3
+    ).to(torch.bfloat16)
+    inputs["blocks"][:, : tokens // 16] = 0.0
+    inputs["blocks"][:, tokens // 16 : tokens // 8] = -0.0
+    inputs["layer"][tokens // 16 : tokens // 8] = -0.0
+    inputs["blocks"][:, tokens // 8 : tokens // 4] = inputs["blocks"][
+        :1, tokens // 8 : tokens // 4
+    ]
+    sparse = torch.rand(inputs["blocks"].shape, device="cuda", generator=generator)
+    inputs["blocks"][sparse < 0.5] = 0.0
+    return inputs
+
+
+def _per_token(monkeypatch, inputs, valid_blocks):
+    with monkeypatch.context() as patch:
+        patch.setattr(attn_res, "_ring_plan", lambda *args: None)
+        return _run(inputs, valid_blocks, False)
+
+
+@pytest.mark.parametrize("valid_blocks,delta", _RING_CASES)
+@pytest.mark.parametrize("tokens", [512, 1000])
+def test_attn_res_ring_matches_per_token_kernels(
+    monkeypatch, valid_blocks, delta, tokens
+):
+    # 1000 tokens leave the programs uneven shares of tokens.
+    assert attn_res._ring_plan(tokens, HIDDEN, valid_blocks, delta, -1) is not None
+    inputs = _ring_inputs(tokens, valid_blocks, delta, seed=valid_blocks)
+    per_token = {name: _clone(value) for name, value in inputs.items()}
+    expected = _per_token(monkeypatch, per_token, valid_blocks)
+    actual = _run(inputs, valid_blocks, False)
+    assert torch.equal(_bits(actual), _bits(expected))
+    assert torch.equal(_bits(inputs["layer"]), _bits(per_token["layer"]))
+    assert torch.equal(_bits(inputs["blocks"]), _bits(per_token["blocks"]))
+
+
+def _clone(value):
+    return value.clone() if isinstance(value, torch.Tensor) else value
+
+
+@pytest.mark.parametrize("valid_blocks,delta", [(2, True), (4, False), (7, False)])
+def test_attn_res_ring_padding_rows_store_the_zero_mix(
+    monkeypatch, valid_blocks, delta
+):
+    tokens = 600
+    inputs = _ring_inputs(tokens, valid_blocks, delta, seed=valid_blocks + 7)
+    inputs["output_weight"] = torch.randn(
+        HIDDEN, device="cuda", generator=torch.Generator(device="cuda").manual_seed(3)
+    ).to(torch.bfloat16)
+    for live in (tokens, tokens - 1, tokens // 2 + 1, 1, 0):
+        padded = {name: _clone(value) for name, value in inputs.items()}
+        padded["layer"][live:] = 0
+        if delta:
+            padded["delta"][live:] = 0
+        padded["blocks"][:valid_blocks, live:] = 0
+        unmarked = {name: _clone(value) for name, value in padded.items()}
+        expected = _per_token(monkeypatch, unmarked, valid_blocks)
+        actual = _run(
+            padded,
+            valid_blocks,
+            False,
+            live_rows=torch.tensor([live], device="cuda", dtype=torch.int32),
+        )
+        assert torch.equal(_bits(actual), _bits(expected)), live
+        assert torch.equal(_bits(padded["layer"]), _bits(unmarked["layer"])), live
+        assert torch.equal(_bits(padded["blocks"]), _bits(unmarked["blocks"])), live
+
+
+def test_attn_res_ring_token_counts_reuse_compilation():
+    for valid_blocks, delta in ((2, True), (6, False)):
+        inputs = _inputs(512, valid_blocks, delta=delta, write_block=False, seed=5)
+        _run(inputs, valid_blocks, False)
+    with assert_no_triton_compile(
+        attn_res.gluon_attn_res_ring_fwd_gfx1250,
+        attn_res.gluon_attn_res_ring_register_fwd_gfx1250,
+    ):
+        for tokens in (513, 700, 1024):
+            for valid_blocks, delta in ((2, True), (6, False)):
+                sliced = _inputs(
+                    tokens, valid_blocks, delta=delta, write_block=False, seed=tokens
+                )
+                expected, expected_layer, _ = _reference(sliced, valid_blocks, False)
+                actual = _run(sliced, valid_blocks, False)
+                torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
+                torch.testing.assert_close(
+                    sliced["layer"], expected_layer, rtol=0, atol=0
+                )
+
+
 def _partial_inputs(tokens, valid_blocks, seed):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     # The model slices its [blocks, max_tokens, H] snapshot buffer.
