@@ -154,6 +154,7 @@ def test_unsupported_subsystems_are_named():
     "config_cli, attn_tp_rank, has_pp, pp_rank, expected_enabled",
     [
         (None, 0, False, 0, False),
+        ("", 0, False, 0, False),
         ('{"enable_kv_cache_events": false, "publisher": "zmq"}', 0, False, 0, False),
         ('{"enable_kv_cache_events": true}', 0, False, 0, True),
         ('{"enable_kv_cache_events": true}', 1, False, 0, False),
@@ -230,10 +231,11 @@ def test_resolve_rank_kv_events_tracks_dp_and_pp_mappings():
     assert pp_tp_leaders == [0]
 
 
-def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers():
+@pytest.mark.parametrize("bad_cli", ["{not-valid-json", "   "])
+def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_cli):
     with pytest.raises(ValueError):
         resolve_rank_kv_events(
-            "{not-valid-json",
+            bad_cli,
             attn_tp_rank=1,
             has_pp=True,
             pp_rank=1,
@@ -276,7 +278,27 @@ def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers():
                 "disaggregation_mode": "prefill",
                 "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
             },
+            1,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
             2,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            3,
             False,
         ),
         (
@@ -350,8 +372,13 @@ def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
 
     fake_specs = SimpleNamespace(
         cache_geometry=_FakeGeometry(),
+        cache_groups=(),
+        num_host_pages=0,
+        num_snapshot_pages=1,
+        host_group_packing=(),
+        max_retracted_requests=0,
         multimodal_encoder_dtype=None,
-        cache_storage=None,
+        cache_storage={},
         supports_prompt_logprobs=False,
         expert_rebalance=None,
         draft_expert_rebalance=None,
@@ -412,17 +439,6 @@ def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
         lambda *a, **k: SimpleNamespace(),
     )
     monkeypatch.setattr("tokenspeed.runtime.engine.rust_host.Scheduler", _FakeScheduler)
-
-    def _capture_scheduler_config(*a, **kwargs):
-        captured["enable_kv_cache_events"] = kwargs["enable_kv_cache_events"]
-        return SimpleNamespace(
-            max_kv_page_num=0, enable_kv_cache_events=kwargs["enable_kv_cache_events"]
-        )
-
-    monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.scheduler_config_from_args",
-        _capture_scheduler_config,
-    )
     monkeypatch.setattr(
         "tokenspeed.runtime.engine.rust_host.pg_manager",
         SimpleNamespace(get_process_group=lambda *a, **k: None),
@@ -439,7 +455,7 @@ def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
         shared_l2_handle=None,
         replica_memory_transitions=False,
     )
-    assert captured["enable_kv_cache_events"] is expected_enabled
+    assert captured["scheduler_cfg"].enable_kv_cache_events is expected_enabled
     assert host.config.kv_events is expected_enabled
     assert (host.config.kv_events_publisher is not None) is expected_enabled
 

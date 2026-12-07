@@ -11675,14 +11675,24 @@ fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
 #[test]
 fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
     for layout in [Layout::Tp(2), Layout::Pp(2)] {
-        let mut script: Script = vec![Vec::new(); 24];
+        // Tight Device capacity (12 usable pages, 16 tokens/page) with HostL2:
+        // "first" caches 4 pages on Device and backs them up to Host L2;
+        // "second" hits the 48-token prefix on Device; "evict-a"/"evict-b"
+        // (distinct prefixes, 6 pages each) evict "first"'s pages from Device
+        // (triggering BlockRemoved + Host L2 residency mutations); "reload"
+        // re-hits "first"'s prefix from Host L2 back onto Device.
+        let mut script: Script = vec![Vec::new(); 56];
         script[0] = vec![add("first", 1, 64, 2)];
         script[10] = vec![add("second", 1, 64, 2)];
+        script[20] = vec![add("evict-a", 10_000, 96, 2)];
+        script[30] = vec![add("evict-b", 20_000, 96, 2)];
+        script[40] = vec![add("reload", 1, 64, 2)];
         let ranks = run_scripted(
             layout,
             1,
             Tiers::HostL2,
             Setup {
+                device_pages: Some(13),
                 kv_events_endpoint: Some(ipc("kv-events")),
                 ..Setup::default()
             },
@@ -11690,8 +11700,9 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
             no_reaction,
         );
         assert_eq!(ranks.len(), 2);
-        assert_scripted_tokens(&ranks[0], "first", 2);
-        assert_scripted_tokens(&ranks[0], "second", 2);
+        for rid in ["first", "second", "evict-a", "evict-b", "reload"] {
+            assert_scripted_tokens(&ranks[0], rid, 2);
+        }
 
         let expected_released: Vec<String> = {
             let mut rids: Vec<_> = ranks[0]
@@ -11702,7 +11713,10 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
             rids.sort();
             rids
         };
-        assert_eq!(expected_released, vec!["first", "second"]);
+        assert_eq!(
+            expected_released,
+            vec!["evict-a", "evict-b", "first", "reload", "second"]
+        );
 
         for (idx, rank) in ranks.iter().enumerate() {
             assert_eq!(rank.outcome, Ok(()), "{layout:?} rank {idx}");
@@ -11717,7 +11731,14 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
                 rank.prefill_prefixes
                     .iter()
                     .any(|(rid, prefix)| rid == "second" && *prefix == 48),
-                "{layout:?} rank {idx} missed prefix cache: {:?}",
+                "{layout:?} rank {idx} missed Device prefix cache: {:?}",
+                rank.prefill_prefixes
+            );
+            assert!(
+                rank.prefill_prefixes
+                    .iter()
+                    .any(|(rid, prefix)| rid == "reload" && *prefix == 48),
+                "{layout:?} rank {idx} missed Host L2 reload prefix cache: {:?}",
                 rank.prefill_prefixes
             );
             // Leader drained every round; follower never recorded any KV events.
@@ -11733,8 +11754,8 @@ fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
             .expect("replica leader should run the KV event publisher")
             .snapshot();
         assert!(
-            leader_stats.completed_batches > 0,
-            "{layout:?} leader published no KV event batches: {leader_stats:?}"
+            leader_stats.completed_batches >= 3,
+            "{layout:?} leader published too few KV event batches across store/evict/reload: {leader_stats:?}"
         );
         assert!(
             ranks[1].kv_events_progress.is_none(),

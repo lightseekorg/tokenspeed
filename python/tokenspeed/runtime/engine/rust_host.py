@@ -252,10 +252,11 @@ def resolve_rank_kv_events(
     same scheduler without recording or draining KV events, and ``"null"``
     disables both publishing and scheduler-side recording.
     """
-    if not kv_events_enabled(config_cli):
+    if not config_cli:
         return False, None
-    assert config_cli is not None
     kv_events_config = KVEventsConfig.from_cli(config_cli)
+    if not kv_events_config.enable_kv_cache_events:
+        return False, None
     if kv_events_config.publisher not in (None, "zmq"):
         return False, None
     if attn_tp_rank != 0 or (has_pp and pp_rank != 0):
