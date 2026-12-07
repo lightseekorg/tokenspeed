@@ -1158,6 +1158,19 @@ The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain
 discardable under the separate `cuda_graph` tag.
+Breakable prefill and draft captures use the same ownership: segment scratch
+is discardable, while input embeddings, output buffers, dummy row indices and
+eager-break handoffs retain CPU-backed addresses and contents. Dummy query-shard
+row-index views share that ownership, including the staging storage they retain.
+This includes narrowing decoders' static row states, drafter extend inputs and
+outputs and K/V tiles, lazy draft sampling scratch, and recurrent capacity
+metadata, scan plans, and checkpoint scratch, including storage replaced during
+growth. Replays refresh retained scan plans in place.
+Adaptive DSpark verification captures also use the discardable graph region.
+The allocation owner is explicit at each capture site. Standalone captures
+begin/end warmed segments directly; managed captures use the memory saver
+public graph context to tag private-pool storage. Memory release
+also returns unused eager allocator segments after all requested regions pause.
 
 When deterministic RS/AG is forced and communication fusion is disabled,
 startup does not allocate unused TRTLLM IPC or MNNVL workspaces. These would

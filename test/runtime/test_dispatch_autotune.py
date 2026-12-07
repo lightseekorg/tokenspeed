@@ -82,6 +82,9 @@ from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
 from tokenspeed.runtime.utils import env as env_module  # noqa: E402
 from tokenspeed.runtime.utils import server_args as server_args_module  # noqa: E402
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 
 def _tap(monkeypatch, module, name, record):
@@ -876,6 +879,9 @@ class _CaptureExecutor:
     def __init__(self, *, forward_step, prefill_graph, drafter, enable_cudagraph_gc):
         self.config = _CaptureConfig(enable_cudagraph_gc=enable_cudagraph_gc)
         self.device = "cpu"
+        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            False, device=self.device
+        )
         self.forward_step = forward_step
         self.prefill_graph = prefill_graph
         self.drafter = drafter

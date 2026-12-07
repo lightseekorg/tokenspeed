@@ -105,6 +105,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     is_engram_embed_checkpoint_name,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -1719,7 +1720,10 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         )
 
         monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", shifted)
-        cap = BreakableCapture(run_segments_while_capturing=True)
+        cap = BreakableCapture(
+            run_segments_while_capturing=True,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with active_forward(ctx):
             cap.stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(cap.stream):
@@ -1836,10 +1840,6 @@ def _capture_mhc_step(forward, saver):
 )
 @torch.inference_mode()
 def test_packed_mhc_uses_consumer_decode_rows(rows, kept, mode, has_stream, expected):
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
     _require_packed_mhc()
     saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
     layer, forward = _packed_mhc_layer_case(rows, kept, mode, has_stream)
@@ -3322,7 +3322,10 @@ def _capture_prefill_stage_with_pinned_allocator(_rank):
     backend.prepare_prefill_stage(ctx, capacity, decoder=False)
     counts = torch.empty_like(backend.prefill_stage.counts)
     torch.cuda.synchronize()
-    graph = BreakableCapture(run_segments_while_capturing=True)
+    graph = BreakableCapture(
+        run_segments_while_capturing=True,
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+    )
     with active_forward(ctx), graph:
         for _ in range(8):
             # Queue work ahead of the upload, then leave the next capture
@@ -3862,7 +3865,9 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
         for _ in range(2):
             encoder(ctx)
         torch.cuda.synchronize()
-        encoder_capture = BreakableCapture()
+        encoder_capture = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
         with encoder_capture:
             encoder_state = encoder(ctx)
         encoder_state = encoder_state.encoder_replay_view()
@@ -3906,7 +3911,10 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
             model.decoder_forward(statics, ctx)
         torch.cuda.synchronize()
         rearm()
-        decoder_capture = BreakableCapture(pool=encoder_capture.pool)
+        decoder_capture = BreakableCapture(
+            pool=encoder_capture.pool,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with decoder_capture:
             decoder_hidden, decoder_taps = model.decoder_forward(statics, ctx)
         rearm()

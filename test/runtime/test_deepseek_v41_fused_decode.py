@@ -64,6 +64,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     prepare_grouped_fp8_projection,
     v41_mxfp8_config,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 @pytest.fixture
@@ -826,7 +827,9 @@ def test_prefill_graph_projects_fused_outputs_across_live_batches(
     monkeypatch.setattr(v41_model, project.__name__, observe)
     with active_forward(ctx):
         attn(meta.positions, hidden, ctx, reduce_output=True)
-        graph = BreakableCapture()
+        graph = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
         with graph:
             result = attn(meta.positions, hidden, ctx, reduce_output=True)
     ((codes, scales),) = captured_operands
