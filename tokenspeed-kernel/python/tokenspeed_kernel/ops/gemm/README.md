@@ -119,8 +119,9 @@ hooks cost `mm` one `is_warming_up()` check. The gfx950 pipelined GEMM,
 ranges per weight shape, alignment traits, `warm_gluon_mm_a16w16_pipelined`);
 it ranks ahead of the decode GEMM and behind the GEMVs.
 `warm_gluon_mm_a16w16_decode`
-does the same for the gfx950 decode GEMM: it compiles every config measured
-for the weight, whose row buckets a startup may not all reach. Both hooks
+does the same for the gfx950 decode GEMM: it compiles every config the weight
+has, measured or derived from its shape, whose row buckets a startup may not
+all reach. Both hooks
 fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
 other way than through a direct `mv`, a `plan`, `solution`, or `override`, or
 a GEMM outside `mm` compiles the missed binaries at their first launch,
