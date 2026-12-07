@@ -19,47 +19,35 @@ Prepare the model, hardware, and dependencies before starting the server:
   TokenSpeed resolve this checkpoint directly. You no longer need a flattened
   local checkpoint and a separately staged remote-code cache.
 - **NVIDIA hardware**: The recommended NVIDIA configuration uses 8x B300 GPUs.
-- **AMD hardware**: The Eagle3 and speculator-free configurations use 8x
-  MI350X/MI355X (gfx950) GPUs. The Gluon Petit MegaMoE configuration uses one
-  node with 8x gfx950 GPUs.
+- **AMD hardware**: One node with eight MI350X/MI355X (gfx950) GPUs.
 
-On NVIDIA, the KDA layers use flash-linear-attention kernels. Install the
-package in the same Python environment as TokenSpeed:
+On NVIDIA, the KDA layers use flash-linear-attention kernels. The builder
+prints the command that installs the package; run it in the same Python
+environment as TokenSpeed.
 
-```bash
-pip install flash-linear-attention
-```
+## Launch the server
 
-## NVIDIA
+Select your hardware, a configuration, and the features you need. The builder
+prints the commands to prepare, launch, and verify the server. Hardware
+without a command for this model is unavailable.
 
-On 8x B300 GPUs, start TokenSpeed with expert parallelism (recommended). This
-configuration serves the model as `kimi-k3` on port `8000`:
-
-```bash
-tokenspeed serve moonshotai/Kimi-K3 \
-  --served-model-name kimi-k3 \
-  --trust-remote-code \
-  --max-model-len 32768 \
-  --kv-cache-dtype fp8 \
-  --tensor-parallel-size 8 \
-  --mm-encoder-tp-mode data \
-  --ep-size 8 \
-  --moe-backend flashinfer_trtllm \
-  --max-num-seqs 32 \
-  --disable-kvstore \
-  --host 0.0.0.0 \
-  --port 8000
-```
-
-Plain TP8 (drop `--ep-size 8`) works too. The fused MoE path needs a Blackwell
-GPU (B200/B300). On other NVIDIA platforms, use `--moe-backend triton`.
+<RecipeBuilder :models="['kimi-k3']" />
 
 After the server reports ready, [verify the served model](#verify-the-server).
 
+## NVIDIA
+
+The NVIDIA command uses expert parallelism (recommended) and serves the model
+as `kimi-k3` on port `8000`. Plain TP8 works too: turn off
+**Expert parallelism** in the builder to drop `--ep-size 8`.
+
+The fused MoE path needs a Blackwell GPU (B200/B300). On other NVIDIA
+platforms, use `--moe-backend triton`.
+
 ## AMD
 
-Choose an AMD configuration based on whether you need speculative decoding or
-the Gluon Petit MegaMoE backend.
+On MI355X, choose a configuration in the builder based on whether you need
+speculative decoding or the Gluon Petit MegaMoE backend.
 
 ### Serve with the Eagle3 draft
 
@@ -69,39 +57,6 @@ parallelism disabled. This is the configuration of the per-commit MI35x
 [Serve without speculative decoding](#serve-without-speculative-decoding),
 TP8/EP1 cuts prefill latency enough to improve end-to-end latency at
 concurrency 16, despite a higher per-token decode latency.
-
-Start the server with the following configuration:
-
-```bash
-tokenspeed serve moonshotai/Kimi-K3 \
-  --served-model-name kimi-k3 \
-  --trust-remote-code \
-  --max-model-len 65536 \
-  --kv-cache-dtype fp8 \
-  --tensor-parallel-size 8 \
-  --ep-size 1 \
-  --mm-encoder-tp-mode data \
-  --speculative-algorithm EAGLE3 \
-  --speculative-draft-model-path lightseekorg/kimi-k3-eagle3-mla \
-  --speculative-num-steps 3 \
-  --speculative-num-draft-tokens 4 \
-  --speculative-eagle-topk 1 \
-  --speculative-draft-model-quantization unquant \
-  --eagle3-layers-to-capture 2,46,90 \
-  --attention-backend gluon \
-  --drafter-attention-backend gluon \
-  --moe-backend auto \
-  --max-num-seqs 16 \
-  --chunked-prefill-size 8192 \
-  --max-prefill-tokens 8192 \
-  --max-cudagraph-capture-size 16 \
-  --cudagraph-capture-sizes 1 2 4 8 16 \
-  --disable-prefill-graph \
-  --gpu-memory-utilization 0.92 \
-  --disable-kvstore \
-  --host 0.0.0.0 \
-  --port 8000
-```
 
 Use the following constraints and tuning options with this configuration:
 
@@ -118,29 +73,10 @@ Use the following constraints and tuning options with this configuration:
 - AMD defaults to greedy sampling, which ignores per-request `temperature`,
   `top_p`, and `top_k`.
 
-After the server reports ready, [verify the served model](#verify-the-server).
-
 ### Serve without speculative decoding
 
 Without speculative decoding, use TP8/EP8. Automatic MoE selection then uses
-the specialized Gluon SiTU kernels:
-
-```bash
-tokenspeed serve moonshotai/Kimi-K3 \
-  --served-model-name kimi-k3 \
-  --trust-remote-code \
-  --max-model-len 8192 \
-  --kv-cache-dtype fp8 \
-  --tensor-parallel-size 8 \
-  --mm-encoder-tp-mode data \
-  --enable-expert-parallel \
-  --attention-backend mla \
-  --moe-backend auto \
-  --max-num-seqs 32 \
-  --disable-kvstore \
-  --host 0.0.0.0 \
-  --port 8000
-```
+the specialized Gluon SiTU kernels.
 
 On gfx950, the replicated 7168↔3584 latent projections automatically select
 among a one-token Triton GEMV, tuned Gluon GEMMs, and the vendor GEMM according
@@ -150,43 +86,20 @@ their joint reduction before the fused latent up-projection epilogue. Other
 shapes and unsupported layouts retain the ordinary composed path. The fused
 sigmoid-bias top-k route supports the full scheduled token count.
 
-After the server reports ready, [verify the served model](#verify-the-server).
-
 ### Serve with Gluon Petit MegaMoE
 
 For Gluon Petit MegaMoE on one node with 8x gfx950 and MXFP4 expert weights,
-use attention DP8 and EP8, with at most 1024 tokens per rank:
+the command uses attention DP8 and EP8, with at most 1024 tokens per rank.
 
-```bash
-TORCH_NCCL_BLOCKING_WAIT=1 tokenspeed serve moonshotai/Kimi-K3 \
-  --trust-remote-code --dtype bfloat16 \
-  --tensor-parallel-size 1 --data-parallel-size 8 --ep-size 8 \
-  --attention-backend mla --kv-cache-dtype fp8 \
-  --moe-backend gluon_petit --all2all-backend gluon_petit \
-  --max-model-len 8192 --max-num-seqs 32 \
-  --chunked-prefill-size 1024 --max-prefill-tokens 1024 \
-  --disable-kvstore --disable-autotune
-```
-
-After the server reports ready, [verify the served model](#verify-the-server).
-Because this command doesn't set `--served-model-name`, use
-`moonshotai/Kimi-K3` as the model ID in the verification request.
+Because this command doesn't set `--served-model-name`, the verification
+request uses `moonshotai/Kimi-K3` as the model ID.
 
 ## Verify the server
 
-Send a chat completion request to confirm that the server can generate a
-response. Replace `8000` if you configured a different port, and replace
-`kimi-k3` if you set a different served model name:
-
-```bash
-curl --fail http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "kimi-k3",
-    "messages": [{"role": "user", "content": "What is 2 + 2?"}],
-    "max_tokens": 64
-  }'
-```
+The builder's verification request sends a chat completion to confirm that
+the server can generate a response. Replace `8000` if you configured a
+different port, and replace the `model` value if you set a different served
+model name.
 
 A successful request returns a JSON chat completion with a `choices` array.
 
@@ -212,7 +125,8 @@ The following defaults and backend constraints apply to Kimi K3.
 
 ### Blackwell dense GEMM backend
 
-On Blackwell, `--dense-gemm-backend trtllm_cutedsl` opts the block-FP8
+On Blackwell, the **CuTe-DSL dense GEMM** option in the builder adds
+`--dense-gemm-backend trtllm_cutedsl`, which opts the block-FP8
 attention projections into TRT-LLM CuTe-DSL: KDA fused QKV/gates and output,
 and MLA fused QKV-a/gate, Q-b, and output. Consider the following behavior and
 requirements before selecting this backend:

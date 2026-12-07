@@ -7,59 +7,42 @@ decoding, and Engram table configuration for your deployment.
 
 - Install a TokenSpeed build with DeepSeek V4.1 (`deepseek_v41`) support and
   get access to the `deepseek-ai/DeepSeek-V4.1-Flash` checkpoint.
-- Provide eight GPUs for the baseline `--tensor-parallel-size 8` command, or
-  adjust the parallel layout for your hardware.
+- Provide eight GPUs of one supported platform for the baseline
+  `--tensor-parallel-size 8` command, or adjust the parallel layout for your
+  hardware.
 - To reproduce the validated CI configuration, use
   `deepseek-ai/DeepSeek-V4.1-Flash-1017`. The B200 and AMD GSM8K CI jobs, the
   GB300 Slurm 1P1D GSM8K job, and the manual 1P1D smoke test use this
   checkpoint. The 1P1D CI tasks set `MODEL` explicitly so both serving roles
   and the evaluation client select the same checkpoint.
 
-## Start the server
+## Launch the server
 
-1. Start TokenSpeed with eight-way tensor parallelism and expert parallelism.
-   This configuration sets a 32768-token context, a 262144-token total cache
-   budget, and a 32-sequence limit. It serves the model as
-   `deepseek-v41-flash` on port `8000`. To reproduce CI, replace
-   `deepseek-ai/DeepSeek-V4.1-Flash` with
-   `deepseek-ai/DeepSeek-V4.1-Flash-1017`:
+Select your hardware, a checkpoint, and the features you need. The builder
+prints the launch command and the request that verifies the server. Hardware
+without a command for this model is unavailable.
 
-   ```bash
-   tokenspeed serve deepseek-ai/DeepSeek-V4.1-Flash \
-     --served-model-name deepseek-v41-flash \
-     --trust-remote-code \
-     --tensor-parallel-size 8 \
-     --enable-expert-parallel \
-     --dtype bfloat16 \
-     --max-model-len 32768 \
-     --max-total-tokens 262144 \
-     --max-num-seqs 32 \
-     --chunked-prefill-size 8192 \
-     --max-cudagraph-capture-size 32 \
-     --disable-kvstore \
-     --host 0.0.0.0 \
-     --port 8000
-   ```
+<RecipeBuilder :models="['deepseek-v4-1-flash']" />
 
-2. From a host that can reach the server, query the readiness endpoint. If you
-   run `curl` from another host or changed `--port`, replace `127.0.0.1:8000`
-   with the server's address:
+The command uses eight-way tensor parallelism and expert parallelism. It sets a
+32768-token context, a 262144-token total cache budget, and a 32-sequence
+limit, and serves the model as `deepseek-v41-flash` on port `8000`. To
+reproduce CI, select the `DeepSeek-V4.1-Flash-1017` checkpoint.
 
-   ```bash
-   curl --fail --silent --show-error http://127.0.0.1:8000/readiness
-   ```
-
-   When the server is ready, the endpoint returns a successful HTTP status and
-   `curl` exits with status `0`. Use `deepseek-v41-flash` as the model name in
-   inference requests.
+Run the verification request from a host that can reach the server. When the
+server is ready, the endpoint returns a successful HTTP status and `curl` exits
+with status `0`. If you run `curl` from another host or changed `--port`,
+replace `127.0.0.1:8000` with the server's address. Use `deepseek-v41-flash` as
+the model name in inference requests.
 
 ## Control masked token IDs
 
 The target LM head masks BOS, PAD, and the image control/placeholder token IDs
 `0, 2, 129262..129264` to `-inf`. The mask applies before ordinary sampling,
 fused argmax, and speculative verification, and to target-side logprob scoring;
-draft-model proposals are unchanged. Pass
-`--disable-deepseek-v41-token-blacklist` to allow these tokens.
+draft-model proposals are unchanged. To allow these tokens, turn on
+**Allow masked token IDs** in the builder, which passes
+`--disable-deepseek-v41-token-blacklist`.
 
 ## Understand FlatKV attention and prefix replay
 
@@ -128,7 +111,8 @@ does not implement.
 
 ## Optional: Enable same-checkpoint DSpark decoding
 
-Add `--speculative-algorithm DSPARK` to the server command for same-checkpoint
+Turn on **DSpark speculative decoding** in the builder to add
+`--speculative-algorithm DSPARK` to the server command for same-checkpoint
 DSpark decoding. The draft seeds its context windows from the decoder's kept
 rows, and each draft stage attends its 128-row window plus the non-causal
 proposal block through the same `selected_attention` workspace kernel as the
