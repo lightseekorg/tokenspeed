@@ -123,6 +123,9 @@ class DeepseekV41Monokernel:
         self.front_outputs: tuple[torch.Tensor, ...] = ()
         # A window-only layer's attention core operands for the global rows.
         self._no_global: tuple[torch.Tensor, ...] = ()
+        self.index_outputs: tuple[torch.Tensor, ...] = ()
+        # The fronted layers that project the indexer's query in the front.
+        self._indexed: set[int] = set()
 
     def pack(self) -> None:
         """Pack every layer from the loaded weights."""
@@ -143,6 +146,7 @@ class DeepseekV41Monokernel:
             and not layer.attn.wo_a_fp8
             and layer.attn.indexer_reads_fp8
         }
+        self._indexed = {i for i in self._fronted if layers[i].attn.indexer is not None}
         # Fronted layers that attend only their SWA window (no global cache).
         self._window_only = {
             i for i in self._fronted if layers[i].attn.compress_ratio == 0
@@ -202,6 +206,13 @@ class DeepseekV41Monokernel:
                     "wqb_s": attn.wq_b.weight_scale_inv,
                     "cos_sin": attn.rotary_emb.cos_sin_cache,
                 }
+                if attn.indexer is not None:
+                    tensors["front"]["index"] = {
+                        "wqb": attn.indexer.wq_b.weight,
+                        "wqb_s": attn.indexer.wq_b.weight_scale_inv,
+                        "wp": attn.indexer.weights_proj.weight,
+                        "scale": attn.indexer.scale,
+                    }
                 tensors["head"] = {
                     "woa": attn.wo_a.weight.view(attn.n_local_groups, 1024, -1),
                     "wob": attn.wo_b.weight,
@@ -284,6 +295,13 @@ class DeepseekV41Monokernel:
                 torch.zeros(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
                 torch.zeros(rows, 40, dtype=torch.uint8, device=device),
             )
+            # An index source's indexer query: the packed E2M1 codes, their
+            # exponent words and the scaled head weights.
+            self.index_outputs = (
+                torch.zeros(rows, 32, 64, dtype=torch.uint8, device=device),
+                torch.zeros(rows, 32, dtype=torch.int32, device=device),
+                torch.zeros(rows, 32, dtype=torch.float32, device=device),
+            )
             self._no_global = (
                 torch.zeros(1, 64, 288, dtype=torch.uint8, device=device),
                 torch.zeros(rows, 0, dtype=torch.int32, device=device),
@@ -314,7 +332,11 @@ class DeepseekV41Monokernel:
                         core_widths=core_widths,
                     )
             if fronted:
-                deepseek_v41_front_compile(fronted[0], r, device)
+                deepseek_v41_front_compile(fronted[0], r, device, False)
+            if self._indexed:
+                deepseek_v41_front_compile(
+                    self.layers[min(self._indexed)], r, device, True
+                )
         dist.barrier(
             group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
         )
@@ -400,14 +422,20 @@ class DeepseekV41Monokernel:
         positions: torch.Tensor,
         slots: torch.Tensor,
         swa: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...]:
+        x: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Launch layer ``layer_id``'s attention front (a layer that
-        :meth:`fronts`) from its input's E4M3 codes and scales: it writes the
-        rows' SWA records into ``swa`` at ``slots``. Returns the rotated
-        query ``[rows, heads, 512]`` and the normed q latent's E4M3 codes and
-        exponents."""
+        :meth:`fronts`) from its input's E4M3 codes and scales (and, for an
+        index source, the BF16 input ``x``): it writes the rows' SWA records
+        into ``swa`` at ``slots``. Returns the rotated query ``[rows, heads,
+        512]`` and, for an index source, the indexer's packed query: E2M1
+        codes ``[rows, 32, 64]``, exponent words ``[rows, 32]`` and scaled
+        FP32 head weights ``[rows, 32]`` (else None)."""
         rows = codes.shape[0]
         q, qc, qs = (t[:rows] for t in self.front_outputs)
+        index = None
+        if layer_id in self._indexed:
+            index = tuple(t[:rows] for t in self.index_outputs)
         deepseek_v41_front_decode(
             self.layers[layer_id],
             x8=codes,
@@ -421,5 +449,7 @@ class DeepseekV41Monokernel:
             scratch=self.front_scratch,
             step=self.state.step,
             layer_index=layer_id,
+            x=x if index is not None else None,
+            index_out=index,
         )
-        return q, qc, qs
+        return q, index

@@ -83,7 +83,7 @@ def test_front_matches_regular_path(rows, dims):
     angles = torch.rand(MAX_POS, 32, generator=g) * 6.28
     cos_sin = torch.cat((angles.cos(), angles.sin()), -1).cuda()
     slots = (64 + torch.randperm((PAGES - 1) * 64, generator=g)[:rows]).cuda()
-    plan = layer.front_plan(dims, rows, 1 if rows == 1 else 6)
+    plan = layer.front_plan(dims, rows, 1 if rows == 1 else 6, False)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     swa = _swa_cache()
     q_out = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device="cuda")
@@ -111,10 +111,12 @@ def test_front_matches_regular_path(rows, dims):
             qc,
             qs,
         ),
+        None,
         swa.stride(0),
         PAGES,
         EPS,
         EPS,
+        0.0,
         None,
     )
     torch.cuda.synchronize()

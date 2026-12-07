@@ -69,8 +69,9 @@ seam. With `--decode-monokernel`, every decoder layer of a decode step of
 FFN launch from the rotated query. A layer entered from the previous
 launch's boundary takes its input from it; the others (the first layer, and
 the layers after an Engram write or a stage end) compute it with the
-regular mHC entry. Between the launches, an index or KV source runs its
-compressor and its indexer's selection with the regular code. The attention
+regular mHC entry. An index source's front also projects its indexer's
+query (packed for the scorer); between the launches, an index or KV source
+runs its compressor and its index selection with the regular code. The attention
 backend hands the core its operands (`decode_core_inputs`: the window's
 slots, the global cache and the layer's top-k selection, which a Reuse layer
 takes from its index source; a window-only layer has no global rows). Other
@@ -129,6 +130,8 @@ The front's stages, in plan order (`layer.FRONT_BASES`):
 | `qn` | `front.py` | 1 a row | The q norm and its group-32 E4M3 codes (the `wq_b` input, also an output). |
 | `kv` | `front.py` | 1 a row | The kv norm, the RoPE of dims 448.. and the group-32 E4M3 SWA record at the row's slot. |
 | `wqb` | `front.py` | heads x 16 (256 at TP4, two rounds at TP2) | 32 query columns, rounded to BF16, then the RoPE of each head's dims 448... |
+| `iqw` | `front.py` | 32 (an index source) | A head's `weights_proj` column of every row, rounded to BF16, scaled and rounded again: the scorer's FP32 head weight. |
+| `iqb` | `front.py` | 128 (an index source) | 32 columns of the indexer's `wq_b` (a quarter head), rounded to BF16, the RoPE of the head's dims 64.., then their MXFP4 group as the scorer packs it. |
 
 ## Placement
 
@@ -151,7 +154,8 @@ The plan order and the bases follow the stage timeline (`layer.BASES`):
   32, off the `woa` CTAs.
 - In the front, `qkv` runs on CTAs 0 .. 139 and the norms past them, so
   they and the `wqb` weights (issued past a CTA's `qkv` task) start at
-  once.
+  once. An index source's `iqw` runs on CTAs 64 .. 95 before their `wqb`
+  task (it reads only the input), and `iqb` on CTAs 128 .. 255 after it.
 
 ## Numerics
 

@@ -76,6 +76,7 @@ import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention.dsv41 import (
     IndexKeyInput,
     IndexQueryInput,
+    PreparedIndexQuery,
     allocate_fp8_output,
     index_query_rope_weights,
     prepare_fused_decode_weights,
@@ -3037,11 +3038,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             return None
         residual, x, codes, scales, mixes, captured = entry()
         swa = backend.cache_pool.swa(self.layer_id)
-        q, qc, qs = self.monokernel.run_front(
-            self.layer_id, codes, scales, positions, slots, swa
+        q, index = self.monokernel.run_front(
+            self.layer_id, codes, scales, positions, slots, swa, x
         )
         if attn.compressor is not None or attn.indexer is not None:
-            self._front_sources(ctx, rows, x, qc, qs)
+            self._front_sources(ctx, rows, x, index)
         swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
             self.layer_id, positions, requests, mode
         )
@@ -3062,19 +3063,19 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         return core, (residual, mixes, captured)
 
-    def _front_sources(self, ctx, rows: V41RowPlan, x, qc, qs) -> None:
+    def _front_sources(self, ctx, rows: V41RowPlan, x, index) -> None:
         """A fronted KV or index source's compressor write and index
         selection, as _attention runs them for a decode step (on the
         auxiliary stream, which orders them after the decode index geometry
-        build), from the attention input ``x`` and the front's q latent codes
-        ``qc`` and scales ``qs``."""
+        build), from the attention input ``x`` and the front's indexer query
+        ``index`` (packed codes, exponents and scaled head weights)."""
         attn = self.attn
         backend, mode = ctx.attn_backend, ctx.forward_mode
         positions, requests = rows.source.positions, rows.source.request_indices
         fork = attn.stream_fork
         overlap = fork.aux_stream is not None and fork.aux_stream.device == x.device
         if overlap:
-            for tensor in (x, qc, qs, positions, requests):
+            for tensor in (x, positions, requests, *(index or ())):
                 tensor.record_stream(fork.aux_stream)
         prepared = None
         with fork.scope(enable=overlap, overlap=True) as scope:
@@ -3090,9 +3091,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                         rows.query.request_indices,
                         mode,
                     ):
-                        index_q, index_weights = attn.indexer(
-                            x, qc, qs, positions, attn.rotary_emb
-                        )
+                        index_q = PreparedIndexQuery(index[0], index[1])
+                        index_weights = index[2]
                     prepared = backend.prepare_global_selection(
                         self.layer_id,
                         index_q,

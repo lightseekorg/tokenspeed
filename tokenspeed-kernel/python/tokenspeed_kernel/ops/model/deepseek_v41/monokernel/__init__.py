@@ -116,7 +116,10 @@ def prepare_deepseek_v41_ffn(
               ``[512]`` with their epsilons ``q_eps`` and ``kv_eps``, ``wqb``
               E4M3 ``[heads 512, 1280]`` and ``wqb_s`` ``[heads 512, 40]``,
               and ``cos_sin``, the FP32 RoPE table ``[positions, 64]``
-              (cosines, then sines);
+              (cosines, then sines); for an index source, ``index``: the
+              indexer's ``wqb`` E4M3 ``[32 x 128, 1280]`` and ``wqb_s``
+              ``[32 x 128, 40]``, ``wp`` (``weights_proj``) BF16 ``[32, H]``
+              and the head weight ``scale``;
             * ``head`` (optional): the output projections that a launch from
               the attention output runs first (``proj``): ``woa`` BF16
               ``[groups, 1024, 4096]``, ``wob`` E4M3 ``[H, groups 1024]`` and
@@ -291,10 +294,13 @@ def deepseek_v41_front_decode(
     scratch: torch.Tensor,
     step: torch.Tensor,
     layer_index: int,
+    x: torch.Tensor | None,
+    index_out: tuple | None,
 ) -> None:
     """One decode step of a packed layer's attention front: wq_a_wkv, the q
     and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
-    launch. It exchanges nothing with other ranks.
+    launch; for an index source also the indexer's query. It exchanges
+    nothing with other ranks.
 
     Args:
         layer: From :func:`prepare_deepseek_v41_ffn`, packed with ``front``.
@@ -310,6 +316,12 @@ def deepseek_v41_front_decode(
         scratch: int64 mailbox pairs, at least ``layer.front_pairs``.
         step: int32 ``[1]`` device step counter.
         layer_index: The layer's launch slot, below 64.
+        x: The attention input, BF16 ``[rows, H]``, with ``index_out``.
+        index_out: For a layer packed with ``front``'s ``index``, the
+            indexer's query as the gfx950 scorer reads it: E2M1 codes uint8
+            ``[rows, 32, 64]``, UE8M0 exponents int32 ``[rows, 32]`` (four
+            bytes a head, little-endian) and the scaled FP32 head weights
+            ``[rows, 32]``; else None.
     """
     layer.front(
         weights=layer.weights,
@@ -324,20 +336,24 @@ def deepseek_v41_front_decode(
         scratch=scratch,
         step=step,
         layer_index=layer_index,
+        x=x,
+        index_out=index_out,
     )
 
 
 def deepseek_v41_front_compile(
-    layer: FusedFfnLayer, rows: int, device: torch.device
+    layer: FusedFfnLayer, rows: int, device: torch.device, index: bool
 ) -> None:
     """Compile the attention front for ``rows`` rows without running it.
 
     Args:
-        layer: A layer packed with ``front``; every layer shares its binaries.
+        layer: A layer packed with ``front`` (with its ``index`` for
+            ``index``); every layer shares its binaries.
         rows: The launch's token rows (at most ``layer.max_rows``).
         device: The device to compile for.
+        index: Whether the front also projects the indexer's query.
     """
-    layer.front_compile(weights=layer.weights, rows=rows, device=device)
+    layer.front_compile(weights=layer.weights, rows=rows, device=device, index=index)
 
 
 # Register the backends (side-effect imports).

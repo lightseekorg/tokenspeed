@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
@@ -254,9 +255,19 @@ def run_dsv41_csa2_index_topk(
         budget = _LOGITS_BUDGET_BYTES
         query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
-    # Pack every query once; the pack also zeroes unused block lengths.
-    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
-    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    if isinstance(index_q, PreparedIndexQuery):
+        # The caller packed every query, with FP32 scaled head weights.
+        if weights.dtype != torch.float32:
+            raise ValueError("Prepared index queries need FP32 head weights")
+        values, scales, folded = index_q.data, index_q.scales, weights
+        if not make_blocks:
+            block_lens.zero_()
+    else:
+        # Pack every query once; the pack also zeroes unused block lengths.
+        q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+        values, scales, folded = _pack_index_q(
+            q, w, None if make_blocks else block_lens
+        )
     # Every tile has the same width, so one logits buffer serves them all; a
     # short final tile scores into its leading rows.
     width = need

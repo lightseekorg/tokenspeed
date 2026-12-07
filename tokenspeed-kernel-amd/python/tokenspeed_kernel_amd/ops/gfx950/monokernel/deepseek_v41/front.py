@@ -39,6 +39,17 @@ step's SWA rows, as TokenSpeed's gfx950 decode path computes them
 * wqb, ``heads 512 / 32`` tasks: ``wq_b`` for 32 query columns for every
   row (the same chain), rounded to BF16, then ``rope_pad_query``'s RoPE of
   each head's dims 448.., to the query.
+
+An index source's front also projects the indexer's query, as the regular
+indexer, ``rope_weights_inplace`` and the scorer's query pack compute it:
+
+* iqb, ``32 x 128 / 32`` tasks: the indexer's ``wq_b`` for 32 columns of a
+  head for every row (the same chain), rounded to BF16, the RoPE of the
+  head's dims 64.. (rounded to BF16), then the 32 values' MXFP4 group: 16
+  bytes of E2M1 codes and a UE8M0 exponent, to the packed query.
+* iqw, a task a head: ``weights_proj``'s column of the head for every row
+  (FP32 sums of the BF16 attention input), rounded to BF16, scaled, rounded
+  to BF16 again, to the scorer's FP32 head weights.
 """
 
 from __future__ import annotations
@@ -60,6 +71,9 @@ QKV = gl.constexpr(1792)
 SPLITS = shared.SPLITS
 QKV_COLUMNS = gl.constexpr(64)  # columns of a qkv task
 COLUMNS = gl.constexpr(32)  # columns of a wqb task
+IQ_HEADS = gl.constexpr(32)  # the indexer's heads (replicated on every rank)
+IQ_DIM = gl.constexpr(128)
+IQ_K = gl.constexpr(512)  # values of an iqw sum step
 SWA_GROUP = gl.constexpr(32)  # values of an SWA row's scale group
 SWA_SCALE_BYTES = gl.constexpr(16)
 
@@ -101,6 +115,31 @@ def stages(bases: dict[str, int], rows: int, world: int) -> tuple[Stage, ...]:
             reads=("qw", "qflag"),
         ),
     )
+
+
+def index_stages(bases: dict[str, int]) -> tuple[Stage, ...]:
+    iqb, iqw = placement(bases, ("iqb", "iqw"))
+    return (
+        Stage(
+            "iqb",
+            int(IQ_HEADS) * int(IQ_DIM) // int(COLUMNS),
+            iqb,
+            reads=("qw", "qflag"),
+        ),
+        Stage("iqw", int(IQ_HEADS), iqw),
+    )
+
+
+@aggregate
+class IndexOps:
+    x: gl.tensor  # BF16 [R, H] the attention input
+    wqb: gl.tensor  # E4M3 [32 x 128, 1280] the indexer's wq_b
+    wqb_s: gl.tensor  # UE8M0 [32 x 128, 40]
+    wp: gl.tensor  # BF16 [32, H] weights_proj
+    q_out: gl.tensor  # uint8 [R, 32, 64] the packed query's E2M1 codes
+    s_out: gl.tensor  # uint8 [R, 32, 4] its exponents (int32 words, little-endian)
+    w_out: gl.tensor  # FP32 [R, 32] the scaled head weights
+    SCALE: gl.constexpr  # head_dim ** -0.5 x heads ** -0.5
 
 
 @aggregate
@@ -442,4 +481,133 @@ def wqb_stage(mb, task, ops, wts, STAGE: gl.constexpr):
         out = ops.q_out + r * QC + col
         gl.store(out, lo.to(gl.bfloat16), mask=r < R)
         gl.store(out + 1, hi.to(gl.bfloat16), mask=r < R)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def iqb_weights(task, iops):
+    """Issue the loads of iqb task ``task``'s weights (for :func:`iqb_stage`)."""
+    mfma: gl.constexpr = shared._mfma_layout(gl.num_warps())
+    sbn = task * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, mfma))
+    return shared._issue_groups(
+        iops.wqb,
+        sbn * Q_RANK,
+        iops.wqb_s,
+        sbn * (Q_RANK // 32),
+        COLUMNS,
+        Q_RANK // 32,
+    )
+
+
+@gluon.jit
+def _e2m1(x):
+    """``_e2m1_encode``: the E2M1 code of ``x`` (nearest, ties to the even
+    code), as int32."""
+    a = gl.minimum(gl.abs(x), 6.0)
+    code = (
+        (a > 0.25).to(gl.int32)
+        + (a >= 0.75).to(gl.int32)
+        + (a > 1.25).to(gl.int32)
+        + (a >= 1.75).to(gl.int32)
+        + (a > 2.5).to(gl.int32)
+        + (a >= 3.5).to(gl.int32)
+        + (a > 5.0).to(gl.int32)
+    )
+    return code | ((x.to(gl.int32, bitcast=True) >> 28) & 8)
+
+
+@gluon.jit
+def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
+    """Task ``task`` of iqb: index query columns ``32 task ..`` (group
+    ``task % 4`` of head ``task // 4``) of every row, with its weights
+    ``wts`` from :func:`iqb_weights`."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    NW: gl.constexpr = gl.num_warps()
+    mfma: gl.constexpr = shared._mfma_layout(NW)
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    fr = gl.arange(0, RP, lanes)
+    mb.poll_flags("qflag", mb.row_offset(fr))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    qw = mb._words("qw").to(gl.pointer_type(gl.uint8), bitcast=True)
+    sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
+    pl: gl.constexpr = _pair_layout(NW)
+    head = task // (IQ_DIM // COLUMNS)
+    group = task % (IQ_DIM // COLUMNS)
+    for t in gl.static_range((R + 15) // 16):
+        rows = t * 16 + sam
+        row_word = 2 * mb.row_offset(rows)
+        a_smem, s_smem = shared._stage_groups(
+            qw,
+            4 * row_word,
+            0,
+            4 * (row_word + Q_RANK // 4),
+            rows < R,
+            1,
+            Q_RANK // 32,
+        )
+        acc = shared._group_chain(
+            a_smem, s_smem, wts, gl.zeros([16, COLUMNS], gl.float32, mfma)
+        )
+        even, odd = _pairs(acc.to(gl.bfloat16).to(gl.float32))
+        r = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, pl))[:, None]
+        p = gl.arange(0, COLUMNS // 2, gl.SliceLayout(0, pl))[None, :]
+        d = group * COLUMNS + 2 * p
+        position = gl.maximum(gl.load(ops.positions + gl.minimum(r, R - 1)), 0)
+        lo, hi = _rope_pairs(
+            even,
+            odd,
+            ops.cos_sin + position * ROPE_DIM,
+            (d - (IQ_DIM - ROPE_DIM)) // 2,
+            (d >= IQ_DIM - ROPE_DIM) & (r < R),
+        )
+        lo = lo.to(gl.bfloat16).to(gl.float32)
+        hi = hi.to(gl.bfloat16).to(gl.float32)
+        # The scorer's pack: the floored amax times the rounded 1 / 6.
+        amax = gl.maximum(gl.max(gl.abs(lo), axis=1), gl.max(gl.abs(hi), axis=1))
+        raw = gl.maximum(amax, 6 * 2.0**-126) * (1.0 / 6.0)
+        bits = raw.to(gl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        scale = (exponent << 23).to(gl.float32, bitcast=True)[:, None]
+        packed = _e2m1(gl.div_rn(lo, scale)) | (_e2m1(gl.div_rn(hi, scale)) << 4)
+        live = r < R
+        unit = r * IQ_HEADS + head
+        gl.store(
+            iops.q_out + unit * (IQ_DIM // 2) + group * (COLUMNS // 2) + p,
+            packed.to(gl.uint8),
+            mask=live,
+        )
+        er = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, pl))
+        gl.store(
+            iops.s_out + (er * IQ_HEADS + head) * 4 + group,
+            exponent.to(gl.uint8),
+            mask=er < R,
+        )
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def iqw_stage(mb, task, iops, H: gl.constexpr, STAGE: gl.constexpr):
+    """Task ``task`` of iqw: head ``task``'s weight of every row."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    NW: gl.constexpr = gl.num_warps()
+    layout: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [NW, 1], [1, 0])
+    r = gl.arange(0, RP, gl.SliceLayout(1, layout))
+    k = gl.arange(0, IQ_K, gl.SliceLayout(0, layout))
+    live = (r < R)[:, None]
+    acc = gl.zeros([RP], gl.float32, gl.SliceLayout(1, layout))
+    for k0 in range(0, H, IQ_K):
+        w = gl.load(iops.wp + task * H + k0 + k).to(gl.float32)
+        x = gl.load(iops.x + r[:, None] * H + k0 + k[None, :], mask=live, other=0.0).to(
+            gl.float32
+        )
+        acc += gl.sum(x * w[None, :], axis=1)
+    mb.stamp(STAGE, trace.READY)
+    weight = acc.to(gl.bfloat16).to(gl.float32)
+    weight = (weight * iops.SCALE).to(gl.bfloat16).to(gl.float32)
+    gl.store(iops.w_out + r * IQ_HEADS + task, weight, mask=r < R)
     mb.stamp(STAGE, trace.END)

@@ -488,22 +488,29 @@ def launch_gluon_deepseek_v41_ffn_gfx950(
 
 
 # The attention front (a layer's first launch): qkv on CTAs 0..139, the
-# norms on CTAs past them, so they and the wq_b weights start at once.
-FRONT_ORDER = ("qkv", "qn", "kv", "wqb")
+# norms on CTAs past them, so they and the wq_b weights start at once. An
+# index source's front adds the indexer's query: its weights on CTAs 64..95,
+# its projection past wqb on CTAs 128..255.
+FRONT_ORDER = ("qkv", "qn", "kv", "iqw", "wqb", "iqb")
 FRONT_BASES = {"qkv": 0, "qn": 144, "kv": 196, "wqb": 0}
+INDEX_BASES = {"iqb": 128, "iqw": 64}
 
 
 @functools.cache
-def front_plan(dims: Dims, rows: int, chain: int) -> Plan:
+def front_plan(dims: Dims, rows: int, chain: int, index: bool) -> Plan:
     """The attention front's plan for ``rows`` token rows of requests of
-    ``chain`` tokens. It exchanges nothing with other ranks."""
+    ``chain`` tokens, with the indexer's query when ``index``. It exchanges
+    nothing with other ranks."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
         )
+    stages = front.stages(FRONT_BASES, rows, dims.world)
+    if index:
+        stages += front.index_stages(INDEX_BASES)
     return Plan(
         grid=GRID,
-        stages=front.stages(FRONT_BASES, rows, dims.world),
+        stages=stages,
         regions=front.regions(),
         rows=rows,
         chain=chain,
@@ -518,12 +525,14 @@ def gluon_deepseek_v41_front_gfx950(
     step,
     layer,
     front_ops,
+    index_ops,
     swa_page_stride,
     swa_pages,
     trace_buf,
     PLAN: gl.constexpr,
     Q_EPS: gl.constexpr,
     KV_EPS: gl.constexpr,
+    IQ_SCALE: gl.constexpr,
 ):
     H: gl.constexpr = schedule.dims(PLAN).hidden
     G: gl.constexpr = schedule.grid(PLAN)
@@ -551,6 +560,12 @@ def gluon_deepseek_v41_front_gfx950(
         if active:
             front.kv_stage(mb, task, ops, swa_page_stride, swa_pages, KV_EPS, "kv")
     gl.amd.hint.sched_barrier()
+    if schedule.has_stage(PLAN, "iqw"):
+        iops = front.IndexOps(*index_ops, IQ_SCALE)
+        task, active = schedule.stage_task(PLAN, "iqw")
+        if active:
+            front.iqw_stage(mb, task, iops, H, "iqw")
+        gl.amd.hint.sched_barrier()
     if wqb_rounds > 0:
         front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb")
     if WQB > G:
@@ -558,6 +573,11 @@ def gluon_deepseek_v41_front_gfx950(
             gl.amd.hint.sched_barrier()
             task = wqb_task + i * G
             front.wqb_stage(mb, task, ops, front.wqb_weights(task, ops), "wqb")
+    if schedule.has_stage(PLAN, "iqb"):
+        gl.amd.hint.sched_barrier()
+        task, active = schedule.stage_task(PLAN, "iqb")
+        if active:
+            front.iqb_stage(mb, task, ops, iops, front.iqb_weights(task, iops), "iqb")
     trace.flush(table, trace_buf)
 
 
@@ -567,10 +587,12 @@ def launch_gluon_deepseek_v41_front_gfx950(
     step: torch.Tensor,
     layer: int,
     front_ops: tuple,
+    index_ops: tuple | None,
     swa_page_stride: int,
     swa_pages: int,
     q_eps: float,
     kv_eps: float,
+    iq_scale: float,
     trace_buf: torch.Tensor | None,
 ) -> None:
     """Run one attention front launch of ``plan`` on this rank.
@@ -582,11 +604,14 @@ def launch_gluon_deepseek_v41_front_gfx950(
         step: int32 ``[1]`` device step counter.
         layer: The layer slot of the launch tag (``< plan.LAYER_SLOTS``).
         front_ops: ``front.FrontOps``'s fields in order.
+        index_ops: ``front.IndexOps``'s tensor fields in order for a plan
+            with the indexer's query, else None.
         swa_page_stride: Bytes between pages of the SWA cache (``front_ops``'s
             ``swa``).
         swa_pages: Pages of the SWA cache.
         q_eps: The q norm's epsilon.
         kv_eps: The kv norm's epsilon.
+        iq_scale: The indexer's head weight scale (with ``index_ops``).
         trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
     """
     gluon_deepseek_v41_front_gfx950[(plan.grid,)](
@@ -594,12 +619,14 @@ def launch_gluon_deepseek_v41_front_gfx950(
         step,
         layer,
         front_ops,
+        index_ops if index_ops is not None else (scratch,),
         swa_page_stride,
         swa_pages,
         trace_buf,
         plan.key,
         q_eps,
         kv_eps,
+        iq_scale,
         num_warps=NUM_WARPS,
         **extern_compile_options(),
     )

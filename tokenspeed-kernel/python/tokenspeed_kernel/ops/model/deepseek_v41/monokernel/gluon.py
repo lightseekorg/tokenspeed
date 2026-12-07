@@ -86,6 +86,10 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # wqb_s, cos_sin) and norm epsilons (q, kv), or None.
         front: tuple | None
         front_eps: tuple | None
+        # An index source's indexer query operands (wqb, wqb_s, weights_proj)
+        # and head weight scale, or None.
+        index: tuple | None
+        index_scale: float
         # The output projections (woa, wob, wob_s), or None.
         head: tuple | None
 
@@ -155,6 +159,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                     "the next layer's attention boundary",
                 )
         front, front_eps = _pack_front(t.get("front"), H, world)
+        index, index_scale = _pack_index((t.get("front") or {}).get("index"), H)
         return _Weights(
             dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
             hc=(fn, scale, base),
@@ -165,6 +170,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             tail=tail,
             front=front,
             front_eps=front_eps,
+            index=index,
+            index_scale=index_scale,
             head=_pack_head(t.get("head"), H, world),
         )
 
@@ -198,6 +205,25 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         )
         ops = tuple(front[name] for name in want) + (cos_sin,)
         return ops, (front["q_eps"], front["kv_eps"])
+
+    def _pack_index(index: dict | None, H: int):
+        if index is None:
+            return None, 0.0
+        heads, dim = _dsv41_front.IQ_HEADS, _dsv41_front.IQ_DIM
+        want = {
+            "wqb": (torch.float8_e4m3fn, (heads * dim, 1280)),
+            "wqb_s": (torch.uint8, (heads * dim, 40)),
+            "wp": (torch.bfloat16, (heads, H)),
+        }
+        for name, (dtype, shape) in want.items():
+            tensor = index[name]
+            _require(
+                tensor.dtype == dtype
+                and tensor.shape == shape
+                and tensor.is_contiguous(),
+                f"indexer query {name}",
+            )
+        return tuple(index[name] for name in want), float(index["scale"])
 
     def _pack_head(head: dict | None, H: int, world: int):
         if head is None:
@@ -350,7 +376,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         front_pairs = 0
         if weights.front is not None:
             front_pairs = _dsv41_layer.front_plan(
-                weights.dims, max_rows, 1
+                weights.dims, max_rows, 1, weights.index is not None
             ).scratch_pairs
         return weights, plan.scratch_pairs, front_pairs
 
@@ -460,15 +486,37 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         scratch: torch.Tensor,
         step: torch.Tensor,
         layer_index: int,
+        x: torch.Tensor | None,
+        index_out: tuple | None,
     ) -> None:
         """Launch one layer's attention front for one decode step on this
         rank: the rotated query to q_out, its normed latent's E4M3 codes and
-        exponents to qc_out and qs_out, and the rows' SWA records into swa.
-        The arguments are those of deepseek_v41_front_decode, with the packed
-        weights in place of the layer."""
+        exponents to qc_out and qs_out, and the rows' SWA records into swa;
+        with index_out, the indexer's packed query and head weights from the
+        BF16 input x. The arguments are those of deepseek_v41_front_decode,
+        with the packed weights in place of the layer."""
         _require(weights.front is not None, "no attention front")
+        _require(index_out is None or weights.index is not None, "no indexer query")
         wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
-        plan = _dsv41_layer.front_plan(weights.dims, x8.shape[0], 1)
+        rows = x8.shape[0]
+        plan = _dsv41_layer.front_plan(weights.dims, rows, 1, index_out is not None)
+        index_ops = None
+        if index_out is not None:
+            iq, iqs, iqw = index_out
+            _require(
+                x.dtype == torch.bfloat16
+                and x.shape == x8.shape
+                and x.is_contiguous()
+                and iq.shape == (rows, 32, 64)
+                and iq.dtype == torch.uint8
+                and iqs.shape == (rows, 32)
+                and iqs.dtype == torch.int32
+                and iqw.shape == (rows, 32)
+                and iqw.dtype == torch.float32
+                and all(t.is_contiguous() for t in index_out),
+                "the indexer query's operands",
+            )
+            index_ops = (x, *weights.index, iq, iqs.view(torch.uint8), iqw)
         _dsv41_layer.launch_gluon_deepseek_v41_front_gfx950(
             plan,
             scratch,
@@ -491,9 +539,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 qc_out,
                 qs_out,
             ),
+            index_ops,
             swa.stride(0),
             swa.shape[0],
             *weights.front_eps,
+            weights.index_scale,
             None,
         )
 
@@ -621,7 +671,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         traits=_TRAITS,
     )
     def gluon_deepseek_v41_front_compile_gfx950(
-        weights: _Weights, rows: int, device: torch.device
+        weights: _Weights, rows: int, device: torch.device, index: bool
     ) -> None:
         """Compile the attention front for rows token rows without running it.
 
@@ -629,15 +679,27 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             weights: The packed weights from the prepare entry point.
             rows: The launch's token rows.
             device: The device to compile for.
+            index: Whether the front also projects the indexer's query.
         """
+        _require(not index or weights.index is not None, "no indexer query")
         H = weights.dims.hidden
         heads = _dsv41_front.local_heads(weights.dims.world)
         x8 = torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device)
         x8s = torch.empty(rows, H // 32, dtype=torch.uint8, device=device)
-        index = torch.empty(rows, dtype=torch.int64, device=device)
+        rows_i64 = torch.empty(rows, dtype=torch.int64, device=device)
         swa = torch.empty(1, 64, 528, dtype=torch.uint8, device=device)
         wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
-        plan = _dsv41_layer.front_plan(weights.dims, rows, 1)
+        plan = _dsv41_layer.front_plan(weights.dims, rows, 1, index)
+        index_ops = (torch.empty(16, dtype=torch.int64, device=device),)
+        if index:
+            u8 = {"dtype": torch.uint8, "device": device}
+            index_ops = (
+                torch.empty(rows, H, dtype=torch.bfloat16, device=device),
+                *weights.index,
+                torch.empty(rows, 32, 64, **u8),
+                torch.empty(rows, 32, 4, **u8),
+                torch.empty(rows, 32, dtype=torch.float32, device=device),
+            )
         compile_ahead(
             _dsv41_layer.gluon_deepseek_v41_front_gfx950,
             torch.empty(16, dtype=torch.int64, device=device),
@@ -652,19 +714,21 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 kv_norm,
                 wqb,
                 wqb_s,
-                index,
+                rows_i64,
                 cos_sin,
-                index,
+                rows_i64,
                 swa,
                 torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device),
                 torch.empty(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
                 torch.empty(rows, 40, dtype=torch.uint8, device=device),
             ),
+            index_ops,
             swa.stride(0),
             swa.shape[0],
             None,
             plan.key,
             *weights.front_eps,
+            weights.index_scale,
             num_warps=_dsv41_layer.NUM_WARPS,
             **extern_compile_options(),
         )
