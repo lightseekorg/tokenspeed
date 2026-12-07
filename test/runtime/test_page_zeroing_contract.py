@@ -1,9 +1,10 @@
 """Contract for physical cache-page sanitization.
 
 ``ModelExecutor.zero_cache_pages`` runs the scheduler's page-reuse list through
-the target pool and any stateful draft pool. Only pools that alias recurrent
-state and KV bytes need this; pure-attention pools do not, so the page list is
-safely ignored for them instead of crashing the engine at startup.
+the target pool and any stateful draft pool. Pools that alias recurrent state
+and KV bytes need it to keep state clean; MHA pools need it so a reused page's
+tail past its new owner's length holds no NaN from the previous owner. Pools
+without a sanitizer ignore the page list instead of crashing at startup.
 """
 
 from __future__ import annotations
@@ -12,10 +13,18 @@ import os
 import sys
 import types
 
+import numpy as np
 import pytest
+import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
+
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+    CacheGroupSpec,
+)
 
 register_cuda_ci(est_time=15, suite="runtime-1gpu")
 
@@ -164,6 +173,34 @@ class TestZeroCachePagesContractTest:
         assert (self._call(target, pages, draft)) is None
         assert (target_seen) == ([pages])
         assert (draft_seen) == ([{"history": [4], "state": [9]}])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="zero_blocks is a GPU kernel")
+def test_mha_pool_zeroes_reused_pages_in_every_field():
+    """A page freed with NaN in it (its owner failed the NaN guard) comes back
+    zero in K and V when the scheduler grants it again, so attention's
+    P = 0 x V past the new owner's length stays 0; other pages keep their
+    bytes."""
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=16,
+        entry_stride_tokens=1,
+        replayable=False,
+    )
+    pool = make_mha_pool_for_groups((group,), device="cuda")
+    assert pool.requires_page_zeroing
+    key, value = pool.get_key_buffer(0), pool.get_value_buffer(0)
+    pages = key.shape[0] // 16
+    for buffer in (key, value):
+        buffer.view(pages, 16, -1).fill_(float("nan"))
+
+    pool.zero_new_blocks({"full_attention": np.array([2, 5], dtype=np.int64)})
+
+    for buffer in (key, value):
+        view = buffer.view(pages, 16, -1)
+        assert torch.equal(view[[2, 5]], torch.zeros_like(view[[2, 5]]))
+        assert torch.isnan(view[[0, 1, 3, 4]]).all()
 
 
 if __name__ == "__main__":
