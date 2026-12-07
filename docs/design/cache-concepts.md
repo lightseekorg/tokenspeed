@@ -841,8 +841,8 @@ dense base before the slot is reused, even for a request whose own window is
 shorter. A change of live page likewise starts from a copy of the dense base.
 Both run before the verify forward, in one launch for every layer, once the
 metadata refresh has resolved the round's pages
-(`KdaAttnBackend._prepare_retained_history`), and the launch only reads the
-count H. With verify window T and capacity C, every layer acts alike: when H
+(`KdaAttnBackend._prepare_retained_history`), and the launch reads
+`(H, qkv_ring_state)` without modifying `retained_slot_state`. With verify window T and capacity C, every layer acts alike: when H
 fits (`0 <= H <= C - T`), `eff = H` and a distinct live block gets a copy of
 the source dense base; when H overflows (`C - T < H <= C`), every layer folds
 records `[0, H)` into its live block and uses `eff = 0`; an invalid H (`< 0` or

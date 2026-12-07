@@ -3252,7 +3252,8 @@ after the last layer via `retained_reset_length_kernel`. Retraction folds all
 layers' victims and writes any seeded ring's last three inputs asynchronously
 in one `retained_batched_materialize_kernel` launch over CSR group slices,
 followed by one reset. Both kernels use wave64 on gfx950 and wave32 on gfx1250
-and skip out-of-range counts without modifying state. Counts carry no
+and skip out-of-range counts without modifying recurrent state (while still
+writing a seeded ring's last three inputs). Counts carry no
 generation stamp.
 
 

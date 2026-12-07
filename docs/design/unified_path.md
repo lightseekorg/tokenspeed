@@ -582,7 +582,7 @@ snapshots each row's `(eff, head)` for verify and commit. An extend
 materializes any seeded ring into its live blocks before prefill convolution
 and clears `(count, qkv_ring_state)` once after the last KDA layer's gather.
 
-After verification, GDN, KDA, and PLE resolve the accepted state's destination
+After verification, GDN and PLE resolve the accepted state's destination
 with `commit_state_pages`, once per state group and only for live requests:
 the live slot, with the acceptance clamped, in one launch.
 `state_verify_commit_rows` maps those blocks to layers and computes
@@ -591,9 +591,10 @@ Its inputs and outputs are contiguous: blocks are `[groups, batch_size]` for
 grouped state or `[batch_size]` for PLE, so no explicit strides are needed.
 Non-positive blocks resolve to row -1 so copies skip the null page. Keep this
 arithmetic in the kernels, without eager casts, gathers, `index_select` or
-`repeat`. GDN and KDA share their backend block resolver; PLE uses its own
-group's block vector and copies the shared context once and local convolution
-states in one batched launch.
+`repeat`. PLE uses its own group's block vector and copies the shared context
+once and local convolution states in one batched launch; KDA instead reuses
+the refreshed `[groups, bs]` page bank directly in its single retained commit
+launch.
 
 GDN (prefill, decode, and verify), QSA, and gated residual kernels follow
 `pdl_enabled()`, passed explicitly to QSA indexing kernels. Waits precede
@@ -1814,10 +1815,10 @@ batched recovery over saved records. Fused convolution verification reads
 its convolution history from, and writes its candidates' raw QKV rows to, the
 request slot's pre-convolution ring. The registered backend owns the gate
 projection when the model does not supply a gate. Split convolution producers
-do both in the same launch. After acceptance, KDA runs `commit_state_groups`
-and a single cross-layer retained commit that updates `(count, qkv_ring_state)`
-for continuing requests and materializes records + ring taps only for requests
-ending in that forward. A missing batched binding is an error,
+do both in the same launch. After acceptance, KDA reuses the refreshed page
+bank in a single cross-layer retained commit (`commit_verified_state`) that
+updates `(count, qkv_ring_state)` for continuing requests and materializes
+records and ring taps only for requests ending in that forward. A missing batched binding is an error,
 not a reason to recompute each layer through a second commit path. Since forward
 mode is derived from the extend count, zero means decode at this entry. Hybrid
 delegates to the recurrent child.
