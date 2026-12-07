@@ -53,6 +53,12 @@ _TOTAL_N = _ROUTER_N + _LATENT_N + 2 * _SHARED_N
 # MI450 has eight XCDs, each with its own L2; workgroups are dispatched
 # round-robin over them.
 _NUM_XCDS = 8
+# Batches from which the whole-reduction tiles stream the projection weight
+# with non-temporal (".cs") loads: it is read once, and caching it evicts the
+# activation rows every column tile rereads. With the K3.1 dense projections
+# after it, over cold weights: 128 tokens 100.8 -> 97.3 us, 288 159.5 ->
+# 151.9; 16-32 tokens measured even or slower.
+_STREAMED_WEIGHT_MIN_TOKENS = 65
 
 _counter_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
@@ -345,6 +351,7 @@ def gluon_latent_input_decode_nosplit_gfx1250(
     K: gl.constexpr,
     NUM_XCDS: gl.constexpr = 1,
     PARTITIONED: gl.constexpr = False,
+    W_CACHE_MODIFIER: gl.constexpr = "",
 ):
     """Project one column tile over the whole reduction.
 
@@ -440,8 +447,12 @@ def gluon_latent_input_decode_nosplit_gfx1250(
     for tile in gl.static_range(NUM_BUFFERS - 1):
         offset = tile * BLOCK_K
         gl.amd.cdna5.tdm.async_load(a_desc, [row_base, offset], a_smem.index(tile))
-        gl.amd.cdna5.tdm.async_load(lo_desc, [0, offset], lo_smem.index(tile))
-        gl.amd.cdna5.tdm.async_load(hi_desc, [0, offset], hi_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(
+            lo_desc, [0, offset], lo_smem.index(tile), cache_modifier=W_CACHE_MODIFIER
+        )
+        gl.amd.cdna5.tdm.async_load(
+            hi_desc, [0, offset], hi_smem.index(tile), cache_modifier=W_CACHE_MODIFIER
+        )
 
     acc_lo = gl.zeros((BLOCK_M, HALF_N), gl.float32, wmma_layout)
     acc_hi = gl.zeros((BLOCK_M, HALF_N), gl.float32, wmma_layout)
@@ -456,8 +467,18 @@ def gluon_latent_input_decode_nosplit_gfx1250(
         refill = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
         offset = (tile + NUM_BUFFERS - 1) * BLOCK_K
         gl.amd.cdna5.tdm.async_load(a_desc, [row_base, offset], a_smem.index(refill))
-        gl.amd.cdna5.tdm.async_load(lo_desc, [0, offset], lo_smem.index(refill))
-        gl.amd.cdna5.tdm.async_load(hi_desc, [0, offset], hi_smem.index(refill))
+        gl.amd.cdna5.tdm.async_load(
+            lo_desc,
+            [0, offset],
+            lo_smem.index(refill),
+            cache_modifier=W_CACHE_MODIFIER,
+        )
+        gl.amd.cdna5.tdm.async_load(
+            hi_desc,
+            [0, offset],
+            hi_smem.index(refill),
+            cache_modifier=W_CACHE_MODIFIER,
+        )
         acc_lo = gl.amd.cdna5.wmma(a, lo, acc_lo)
         acc_hi = gl.amd.cdna5.wmma(a, hi, acc_hi)
     # Lower the wait before each tail tile instead of draining everything.
@@ -665,6 +686,7 @@ def _launch_nosplit(
         K=_HIDDEN,
         NUM_XCDS=config.num_xcds,
         PARTITIONED=config.partitioned,
+        W_CACHE_MODIFIER=".cs" if tokens >= _STREAMED_WEIGHT_MIN_TOKENS else "",
         num_warps=1 << len(config.warp_bases),
         num_stages=1,
         waves_per_eu=0,
