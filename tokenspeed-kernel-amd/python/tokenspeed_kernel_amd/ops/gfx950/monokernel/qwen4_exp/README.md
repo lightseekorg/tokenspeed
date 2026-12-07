@@ -79,6 +79,10 @@ no kernel: the kernel boundary's `prepare_*` returns None.
   request's live row (its last accepted token, `ctx.gather_ids`) then runs
   as an ordinary one-row decode launch, which reads the other rows from
   the caches. The prefix launch tags as layer slot `layers + layer`.
+  A ring page holds one block's raw keys and rope position, and the rows
+  after a block's last row replace them: that row, which reads them for its
+  compressed key, makes those rows' ring writes itself after its reads
+  (`qsa._ring_ahead`), since the rows' tasks run in no fixed order.
 - The launchers' docstrings list every operand. Row counts, positions,
   sequence lengths, and table widths are runtime values.
 
