@@ -1,5 +1,5 @@
 name: MiniMax AMD validation
-run-name: MiniMax PR | ${{ inputs.runner_label == 'mi355x' && 'MI355X' || 'MI350X' }} | ${{ inputs.phase == 'benchmark' && format('TP{0} 8K-1K C{1} {2}', inputs.tp, inputs.benchmark_concurrencies, inputs.execution_mode) || format('TP{0} {1} {2}', inputs.tp, fromJSON('{"inventory":"GPU check","prepare":"Setup","kernels":"Kernel tests","conversion":"Weight conversion","stack":"Stack check","experts":"Expert tests","runtime":"Runtime build","smoke":"Chat check","accuracy":"GSM8K full 1319","paths":"Path checks","profile":"Profile","profiler_probe":"Profiler probe"}')[inputs.phase || 'inventory'], inputs.execution_mode) }}
+run-name: MiniMax PR | ${{ inputs.runner_label == 'mi355x' && 'MI355X' || 'MI350X' }} | ${{ inputs.phase == 'benchmark' && format('TP{0} 8K-1K C{1} {2}', inputs.tp, inputs.benchmark_concurrencies, inputs.execution_mode) || format('TP{0} {1} {2}', inputs.tp, fromJSON('{"inventory":"GPU check","download":"Checkpoint download","prepare":"Setup","kernels":"Kernel tests","conversion":"Weight conversion","stack":"Stack check","experts":"Expert tests","runtime":"Runtime build","smoke":"Chat check","accuracy":"GSM8K full 1319","paths":"Path checks","profile":"Profile","profiler_probe":"Profiler probe"}')[inputs.phase || 'inventory'], inputs.execution_mode) }}
 
 on:
   workflow_dispatch:
@@ -25,7 +25,7 @@ on:
         required: true
         default: prepare
         type: choice
-        options: [inventory, prepare, kernels, conversion, stack, experts, runtime, smoke, accuracy, benchmark, paths, profile, profiler_probe]
+        options: [inventory, download, prepare, kernels, conversion, stack, experts, runtime, smoke, accuracy, benchmark, paths, profile, profiler_probe]
       image:
         description: Image reference for validation (pulled if absent; use a digest to pin)
         required: true
@@ -58,7 +58,7 @@ concurrency:
 
 jobs:
   inventory:
-    if: inputs.phase != 'profiler_probe'
+    if: inputs.phase != 'profiler_probe' && inputs.phase != 'download'
     name: MiniMax ${{ inputs.runner_label == 'mi355x' && 'MI355X' || 'MI350X' }} / ${{ inputs.phase || 'inventory' }}
     runs-on:
       - self-hosted
@@ -221,3 +221,43 @@ jobs:
           path: ${{ runner.workspace }}/.minimax-results/${{ github.run_id }}
           if-no-files-found: error
           retention-days: 7
+
+  checkpoint-download:
+    if: inputs.phase == 'download'
+    name: MiniMax checkpoint download
+    runs-on: [self-hosted, linux, x64, '${{ inputs.runner_label }}']
+    timeout-minutes: 190
+    env:
+      EXPECTED_RUNNER: tokenspeed-mi350x-02
+      MODEL_CACHE: ${{ inputs.model_cache }}
+    steps:
+      - name: Verify the intended host runner
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == "$EXPECTED_RUNNER" ]]
+          [[ -n "$MODEL_CACHE" ]]
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stage the pinned checkpoint in the writable cache
+        run: |
+          set -euo pipefail
+          environment="$RUNNER_WORKSPACE/.minimax-download-env"
+          result_dir="$RUNNER_WORKSPACE/.minimax-results/$GITHUB_RUN_ID"
+          mkdir -p "$result_dir"
+          python3 -m venv "$environment"
+          "$environment/bin/python" -m pip install 'huggingface_hub>=1.0,<2'
+          export HF_XET_CACHE="$RUNNER_WORKSPACE/.minimax-xet-cache"
+          export HF_XET_CHUNK_CACHE_SIZE_BYTES=0
+          export HF_XET_HIGH_PERFORMANCE=1
+          timeout 10800 "$environment/bin/python" test/ci_system/minimax_amd_checkpoint.py \
+            download --cache-dir "$MODEL_CACHE" --reuse-cache /data/hf_cache/hub \
+            --output "$result_dir/checkpoint.json"
+      - name: Save checkpoint readiness
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minimax-checkpoint-${{ github.run_id }}
+          path: ${{ runner.workspace }}/.minimax-results/${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 14

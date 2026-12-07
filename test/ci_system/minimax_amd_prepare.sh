@@ -141,6 +141,10 @@ if [[ "$phase" == runtime || "$phase" == smoke || "$phase" == accuracy || "$phas
 fi
 if [[ "$phase" == smoke || "$phase" == accuracy || "$phase" == benchmark || "$phase" == paths || "$phase" == profile ]]; then
     source_mount+=(--mount "type=bind,src=$HF_HUB_CACHE,dst=$HF_HUB_CACHE,readonly")
+    # The staged writable cache may retain symlinks to verified source blobs.
+    if [[ "$MINIMAX_HARDWARE" == MI350X && "$HF_HUB_CACHE" != /data/hf_cache/hub ]]; then
+        source_mount+=(--mount "type=bind,src=/data/hf_cache/hub,dst=/data/hf_cache/hub,readonly")
+    fi
 fi
 groups=()
 devices=()

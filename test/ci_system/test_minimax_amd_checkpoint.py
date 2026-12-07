@@ -25,7 +25,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from minimax_amd_checkpoint import REVISION, verify_snapshot
+from minimax_amd_checkpoint import MODEL, REVISION, seed_cached_blobs, verify_snapshot
 
 
 class CheckpointReadinessTest(unittest.TestCase):
@@ -85,3 +85,36 @@ class CheckpointReadinessTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_existing_blobs_are_reused_without_mutating_source(tmp_path: Path):
+    source = tmp_path / "source"
+    blobs = source / f"models--{MODEL.replace('/', '--')}" / "blobs"
+    blobs.mkdir(parents=True)
+    digest = "a" * 64
+    (blobs / digest).write_bytes(b"weights")
+    cache = tmp_path / "destination"
+    files = [
+        {"blobId": "b" * 40, "lfs": {"sha256": digest}, "size": 7},
+        {"blobId": "c" * 40, "size": 3},
+    ]
+    result = seed_cached_blobs(cache, source, files)
+    assert result == {"reused_blobs": 1, "download_bytes": 3}
+    linked = cache / blobs.relative_to(source) / digest
+    assert linked.is_symlink() and linked.read_bytes() == b"weights"
+    assert list(blobs.iterdir()) == [blobs / digest]
+    assert seed_cached_blobs(cache, source, files) == {
+        "reused_blobs": 0,
+        "download_bytes": 3,
+    }
+
+
+def test_wrong_sized_cached_blob_is_not_reused(tmp_path: Path):
+    source = tmp_path / "source"
+    (source / "blobs").mkdir(parents=True)
+    digest = "a" * 40
+    (source / "blobs" / digest).write_bytes(b"short")
+    result = seed_cached_blobs(
+        tmp_path / "new", source, [{"blobId": digest, "size": 20}]
+    )
+    assert result == {"reused_blobs": 0, "download_bytes": 20}

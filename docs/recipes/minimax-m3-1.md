@@ -115,3 +115,9 @@ a 655,360-token KV pool, with the selected TP4/TP8 and execution mode. A score
 is specific to those settings and the checkpoint recorded in the artifacts;
 matching another server's evaluation protocol does not make its weights,
 quantization, or inference configuration identical.
+
+The validation-only `download` task can stage the pinned checkpoint in a
+writable cache supplied through `model_cache`. It reuses matching-size,
+content-addressed blobs from the existing read-only cache and downloads
+missing files. It checks available storage before downloading and verifies
+all target/draft weight indices afterwards; no GPU allocation is involved.

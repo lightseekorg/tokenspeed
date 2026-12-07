@@ -26,8 +26,11 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import re
+import shutil
 import site
 import sys
+import urllib.request
 from pathlib import Path
 
 MODEL = "MiniMaxAI/MiniMax-M3.1-Flash"
@@ -64,11 +67,44 @@ def verify_snapshot(snapshot: Path, *, expected_revision: str | None) -> dict:
     }
 
 
+def seed_cached_blobs(cache: Path, source: Path, files: list[dict]) -> dict:
+    """Reuse matching-size content-addressed blobs without changing the source."""
+    if cache.resolve() == source.resolve():
+        raise ValueError("The writable and read-only caches must be distinct")
+    model_dir = f"models--{MODEL.replace('/', '--')}"
+    blobs = cache / model_dir / "blobs"
+    blobs.mkdir(parents=True, exist_ok=True)
+    reused = 0
+    missing_bytes = 0
+    for item in files:
+        digest = item.get("lfs", {}).get("sha256", item["blobId"])
+        size = item["size"]
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", digest) or size < 0:
+            raise ValueError("Invalid checkpoint file metadata")
+        destination = blobs / digest
+        if destination.is_file() and destination.stat().st_size == size:
+            continue
+        if destination.exists() or destination.is_symlink():
+            raise ValueError(f"Incomplete destination blob: {destination}")
+        for candidate in (
+            source / model_dir / "blobs" / digest,
+            source / "blobs" / digest,
+        ):
+            if candidate.is_file() and candidate.stat().st_size == size:
+                destination.symlink_to(candidate.resolve())
+                reused += 1
+                break
+        else:
+            missing_bytes += size
+    return {"reused_blobs": reused, "download_bytes": missing_bytes}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("inspect", "download"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--reuse-cache", type=Path)
     args = parser.parse_args()
     if args.phase == "inspect":
         import torch
@@ -95,6 +131,23 @@ def main() -> None:
             parser.error("download requires --cache-dir")
         from huggingface_hub import snapshot_download
 
+        if args.reuse_cache is not None:
+            with urllib.request.urlopen(
+                f"https://huggingface.co/api/models/{MODEL}/revision/{REVISION}?blobs=true",
+                timeout=30,
+            ) as response:
+                metadata = json.load(response)
+            if metadata["sha"] != REVISION:
+                raise ValueError("Checkpoint metadata revision mismatch")
+            reused = seed_cached_blobs(
+                args.cache_dir, args.reuse_cache, metadata["siblings"]
+            )
+            print(json.dumps(reused), flush=True)
+            if (
+                shutil.disk_usage(args.cache_dir).free
+                < reused["download_bytes"] + 15 * 1024**3
+            ):
+                raise ValueError("Insufficient space for the missing checkpoint files")
         snapshot = Path(
             snapshot_download(MODEL, revision=REVISION, cache_dir=args.cache_dir)
         )
