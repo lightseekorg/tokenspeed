@@ -2065,6 +2065,19 @@ is retained when cache capacity is profiled. Persistent head-group walk and
 gather scratch use the memory saver's workspace region.
 DFlash2 retains a replicated head for its rank-local candidate selector.
 
+Draft heads with uniform, unpadded vocabulary shards select shard-local
+value/ID pairs through the shared `vocab_shard_topk` sampling entry before
+the existing packed all-gather and global merge. Selection preserves scaling in
+the logits dtype and exact global token IDs. The registry selects GVR on
+SM 10.0, 10.3 and 10.7 for uncapped, unmasked pair output with at least 8192
+shard columns and `9 <= k <= 2048` (all row counts and BF16/FP16/FP32), and
+Triton for narrower shards, smaller/larger `k`, Hopper, masking, pre-selection
+softcapping or full-logit outputs. Selection sizes derive from `k`; the lower
+`n` and `k` bounds are measured performance choices, not GVR correctness
+limits. GVR selection shares attention's runtime-managed workspace and process
+PDL setting, and warms its fixed tile width across all three row tiers on the
+first call so later eager batches and graph replay reuse the prepared plans.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap

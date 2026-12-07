@@ -435,11 +435,17 @@ def vocab_shard_topk(
             :func:`vocab_shard_logprob_layout`), or None. Given with
             ``values_out``.
     """
-    kernel = select_kernel(
-        "sampling",
-        "vocab_shard_topk",
-        format_signature(logits=dense_tensor_format(logits.dtype)),
-    )
+    signature = format_signature(logits=dense_tensor_format(logits.dtype))
+    traits = {
+        "n": logits.shape[1],
+        "k": k,
+        "softcap": softcap is not None,
+        "softcap_form": softcap_form,
+        "vocab_mask": vocab_mask is not None,
+        "values_out": values_out is not None,
+        "halo_out": halo_out is not None,
+    }
+    kernel = select_kernel("sampling", "vocab_shard_topk", signature, traits=traits)
     kernel(
         logits,
         k,
@@ -856,6 +862,7 @@ def dspark_probs_scatter_and_sample(
 
 
 # Backend registration (side-effect imports).
+import tokenspeed_kernel.ops.sampling._cute_dsl.vocab_topk  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.ascend_vocab_mask  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
