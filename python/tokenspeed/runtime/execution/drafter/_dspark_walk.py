@@ -37,6 +37,10 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed.runtime.utils.triton import tl, triton
 
 _BLOCK_V = 64
+# On CDNA5 64-row tiles take twice the vocab columns per program: half the
+# programs, each reading the tile's 64 embedding rows (48 rows, five rank-512
+# rounds on MI455X: 64.4 -> 38.5 us). Each logit's K steps are unchanged.
+_WIDE_ROWS_BLOCK_V = 128
 _BLOCK_K = 128
 # On CDNA5 each dot step takes 256 latent columns: K3's rank-256 bias is one
 # step, whose loads all issue at once, 0.6-0.8 us a round faster on MI455X
@@ -170,11 +174,15 @@ def dspark_walk_round(
     rows, num_org = base_logits.shape
     rank = int(latent_table.shape[1])
     row_tile = min(64, max(16, triton.next_power_of_2(rows)))
+    block_v = _BLOCK_V
     block_k = min(_BLOCK_K, rank)
-    if current_platform().is_cdna5 and rank % _CDNA5_BLOCK_K == 0:
-        block_k = _CDNA5_BLOCK_K
+    if current_platform().is_cdna5:
+        if row_tile == 64:
+            block_v = _WIDE_ROWS_BLOCK_V
+        if rank % _CDNA5_BLOCK_K == 0:
+            block_k = _CDNA5_BLOCK_K
     _dspark_walk_round_kernel[
-        (triton.cdiv(num_org, _BLOCK_V), triton.cdiv(rows, row_tile))
+        (triton.cdiv(num_org, block_v), triton.cdiv(rows, row_tile))
     ](
         base_logits,
         latent_table,
@@ -196,7 +204,7 @@ def dspark_walk_round(
         0 if clear is None else clear.stride(0),
         RANK=rank,
         ROWS=row_tile,
-        BLOCK_V=_BLOCK_V,
+        BLOCK_V=block_v,
         BLOCK_K=block_k,
         FROM_GATHER=gathered is not None,
         FROM_ANCHOR=gathered is None and anchor is not None,
