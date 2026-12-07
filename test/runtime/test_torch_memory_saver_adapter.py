@@ -2212,7 +2212,22 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         draft_q.slot[3, :] = 1
     else:
         assert states.draft_probs is not None and sampler is not None
-        retained = [states.draft_probs, sampler._offsets_pool, sampler._gumbel_out]
+        retained = [states.draft_probs, sampler._gumbel_out]
+        with saver.named_region("runtime_states"):
+            logits = torch.randn((max_bs, vocab), device="cuda")
+            slots = torch.arange(1, max_bs + 1, device="cuda")
+            buffers.req_pool_indices_buf[:max_bs].copy_(slots)
+            buffers.state_write_req_pool_indices_buf[:max_bs].copy_(slots)
+        sampled = sampler.propose(logits, step=0).cpu()
+        workspace = sampler._sample_workspace
+        retained.extend(
+            [
+                logits,
+                workspace.partial_stats,
+                workspace.partial_ids,
+                workspace.normalizers,
+            ]
+        )
         # Persistent contents, not just addresses: a recorded row must come back.
         states.draft_probs[3, 1, :] = torch.arange(vocab, device="cuda") / vocab
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
@@ -2232,6 +2247,8 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         for tensor, pointer, reference in snapshots:
             assert tensor.data_ptr() == pointer
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+        if not sparse:
+            torch.testing.assert_close(sampler.propose(logits, step=0).cpu(), sampled)
 
 
 @pytest.mark.skipif(

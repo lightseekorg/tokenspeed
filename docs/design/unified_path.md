@@ -2086,6 +2086,12 @@ limits. GVR selection shares attention's runtime-managed workspace and process
 PDL setting, and warms its fixed tile width across all three row tiers on the
 first call so later eager batches and graph replay reuse the prepared plans.
 
+Whole-row sampled proposals use tiled statistics, a row reduction, and a
+direct FP32 `q` write to the request pool. DSpark's Markov bias is added
+inside these kernels, preserving activation rounding and the existing RNG
+stream. The verifier keeps its recorded-probability contract; scratch is
+allocated with sampled-drafting state before serving.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
