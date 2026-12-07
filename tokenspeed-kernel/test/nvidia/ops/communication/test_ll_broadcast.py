@@ -63,10 +63,10 @@ def _state(gloo, device, *, root=0, multicast=True):
             eligible=True,
         )
     from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
-        build_ll_broadcast_state,
+        LLBroadcastState,
     )
 
-    return build_ll_broadcast_state(
+    return LLBroadcastState(
         gloo,
         device,
         root=root,
@@ -158,7 +158,9 @@ def _alternating_graphs(rank, size, device, gloo):
             which = int(torch.randint(0, 2, (1,), generator=generator))
             expected = [_words(b.numel(), 100 * replay + i, device) for i, b in enumerate(buffers[which])]  # fmt: skip
             for buffer, values in zip(buffers[which], expected):
-                buffer.copy_(values if rank == state.root else torch.full_like(values, -1))
+                buffer.copy_(
+                    values if rank == state.root else torch.full_like(values, -1)
+                )
             graphs[which].replay()
             calls += len(buffers[which])
             for buffer, values in zip(buffers[which], expected):

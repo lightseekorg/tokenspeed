@@ -95,12 +95,12 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         pack_bytes = 4 * verify_outputs_words(MAX_BS, MAX_N)
         cap = -(-pack_bytes // 16) * 16
         global_server_args_dict["force_deterministic_rsag"] = True
-        assert not prepare_broadcast(group, cap, _TIMEOUT_NS)
+        assert not prepare_broadcast(group, cap, _TIMEOUT_NS, backend=backend)
         global_server_args_dict["force_deterministic_rsag"] = False
-        assert prepare_broadcast(group, cap, _TIMEOUT_NS)
+        assert prepare_broadcast(group, cap, _TIMEOUT_NS, backend=backend)
         # A second caller of no larger capacity shares it; a larger one does not.
-        assert prepare_broadcast(group, 16, _TIMEOUT_NS)
-        assert not prepare_broadcast(group, cap + 16, _TIMEOUT_NS)
+        assert prepare_broadcast(group, 16, _TIMEOUT_NS, backend=backend)
+        assert not prepare_broadcast(group, cap + 16, _TIMEOUT_NS, backend=backend)
         state = backend._broadcasts[group]
 
         def calls() -> int:

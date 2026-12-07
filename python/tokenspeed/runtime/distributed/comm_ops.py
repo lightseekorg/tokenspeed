@@ -569,7 +569,7 @@ def prepare_broadcast(
     group: Group,
     cap_bytes: int,
     timeout_ns: int,
-    backend: CommBackend | None = None,
+    backend: CommBackend | None,
 ) -> bool:
     """Prepare a one-hop ``broadcast_from_first_rank`` before graph capture.
 

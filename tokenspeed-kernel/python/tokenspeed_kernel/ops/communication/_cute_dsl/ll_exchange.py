@@ -530,7 +530,7 @@ class LLBroadcast:
     so call ``n + 1`` never overwrites a parity slot a peer still reads.
     """
 
-    def __init__(self, ranks: int, multicast: bool):
+    def __init__(self, ranks: int, multicast: bool) -> None:
         self.ranks = ranks
         self.multicast = multicast
         self.acks = _broadcast_acks(ranks)
@@ -681,23 +681,3 @@ class LLBroadcastState:
             Int64(self.timeout_ns),
             stream,
         )
-
-
-def build_ll_broadcast_state(
-    group: dist.ProcessGroup,
-    device: torch.device,
-    *,
-    root: int,
-    cap_bytes: int,
-    multicast: bool,
-    timeout_ns: int,
-) -> LLBroadcastState:
-    """Allocate, rendezvous and compile a group's LL broadcast (collective)."""
-    return LLBroadcastState(
-        group,
-        device,
-        root=root,
-        cap_bytes=cap_bytes,
-        multicast=multicast,
-        timeout_ns=timeout_ns,
-    )

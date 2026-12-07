@@ -410,7 +410,7 @@ class AutoBackend(CommBackend):
 
             target = _aligned(tensor)
             cute_dsl_ll_broadcast(state, target)
-            if target.data_ptr() != tensor.data_ptr():
+            if target is not tensor:
                 tensor.copy_(target)
             return True
         if (
