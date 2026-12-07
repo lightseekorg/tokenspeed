@@ -90,6 +90,7 @@ from tokenspeed.runtime.layers.attention.backends.base import (
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     STATE_TABLE_SLOTS,
     InForwardStateCheckpoints,
+    compute_group_state_block_indices,
     compute_state_block_indices,
     in_forward_state_checkpoints,
     scan_checkpoint_plan,
@@ -101,6 +102,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     cache_debug_enabled,
 )
 from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
+from tokenspeed.runtime.utils.host_sync import host_to_device
 from tokenspeed.runtime.utils.tensor import upload_packed
 
 logger = logging.getLogger(__name__)
@@ -977,18 +979,14 @@ class MambaAttnBackend(AttentionBackend):
         """
         if validate is None:
             validate = cache_debug_enabled()
-        state_in_blocks: dict[str, torch.Tensor] = {}
-        state_out_blocks: dict[str, torch.Tensor] = {}
-        for group_id in self._state_group_ids:
-            state_in, state_out = compute_state_block_indices(
-                self._state_rows(block_tables, group_id),
-                tokens_before,
-                validate=validate,
-                group_id=group_id,
-            )
-            state_in_blocks[group_id] = state_in
-            state_out_blocks[group_id] = state_out
-        return state_in_blocks, state_out_blocks
+        return compute_group_state_block_indices(
+            {
+                group_id: self._state_rows(block_tables, group_id)
+                for group_id in self._state_group_ids
+            },
+            tokens_before,
+            validate=validate,
+        )
 
     def init_forward_metadata(
         self,
@@ -1013,7 +1011,7 @@ class MambaAttnBackend(AttentionBackend):
         reject_query_shard(query_shard, "MambaStateBackend")
         del extend_with_prefix
         self._mixed_forward_metadata = None
-        del extend_prompt_lens_cpu, kwargs
+        del extend_seq_lens, extend_prompt_lens_cpu, kwargs
         reject_bounded_replay(extend_replay_lens_cpu, "MambaStateBackend")
         if not (forward_mode.is_extend_or_mixed() or forward_mode.is_idle()):
             raise RuntimeError(
@@ -1053,12 +1051,6 @@ class MambaAttnBackend(AttentionBackend):
 
         # The extend rows lead with their new-token counts; a MIXED round's
         # decode rows each carry spec_num_tokens verify tokens.
-        query_lens = torch.full(
-            (bs,), self.spec_num_tokens, dtype=torch.int32, device=self.device
-        )
-        query_lens[:num_extends] = extend_seq_lens[:num_extends]
-        query_start_loc = torch.zeros(bs + 1, dtype=torch.int32, device=self.device)
-        torch.cumsum(query_lens, dim=0, out=query_start_loc[1:])
         extend_seq_lens_cpu = torch.cat(
             (
                 extend_seq_lens_cpu[:num_extends],
@@ -1067,10 +1059,13 @@ class MambaAttnBackend(AttentionBackend):
                 ),
             )
         )
-        set_total_chunks_hint(extend_seq_lens_cpu, query_start_loc)
         cu_extend_seq_lens_cpu = _build_cu_extend_seq_lens_cpu(
-            extend_seq_lens_cpu, query_start_loc.numel()
+            extend_seq_lens_cpu, bs + 1
         )
+        query_start_loc = host_to_device(
+            cu_extend_seq_lens_cpu, dtype=torch.int32, device=self.device
+        )
+        set_total_chunks_hint(extend_seq_lens_cpu, query_start_loc)
 
         # A MIXED forward whose decode rows defer their state commit runs them
         # apart from its leading extend rows (_prepare_mixed_verify_metadata).

@@ -313,6 +313,8 @@ class KernelRegistry:
         self._by_name: dict[str, KernelSpec] = {}
         self._impls: dict[str, Callable | ImportRef[Callable]] = {}
         self._selection_cache: dict[tuple, SelectedKernel] = {}
+        # Selections that found no kernel, keyed like the cache: the error message.
+        self._missed_selections: dict[tuple, str] = {}
         self._resolved_impls: dict[str, Callable] = {}
         self._revision = 0
         self._resolution = Condition()
@@ -419,6 +421,7 @@ class KernelRegistry:
             self._revision += 1
             self._resolved_specs.clear()
             self._selection_cache.clear()
+            self._missed_selections.clear()
 
     def replace_impls(self, replacements: Mapping[int, Callable]) -> None:
         """Swap each implementation whose ``id`` keys ``replacements`` for its value, dropping cached selections."""
@@ -430,6 +433,7 @@ class KernelRegistry:
                         implementations[name] = replacement
             self._revision += 1
             self._selection_cache.clear()
+            self._missed_selections.clear()
 
     def unregister(self, name: str) -> None:
         """Remove the kernel registered as ``name``, if any, dropping its cached selections."""
@@ -561,9 +565,12 @@ class KernelRegistry:
             revision = self._revision
             try:
                 spec = choose()
-            except NoKernelFoundError:
-                if revision != self._revision:
-                    continue
+            except NoKernelFoundError as error:
+                with self._resolution:
+                    if revision != self._revision:
+                        continue
+                    if cache_key is not None:
+                        self._missed_selections[cache_key] = str(error)
                 raise
             impl = self._get_impl(spec.name, revision=revision)
             with self._resolution:
@@ -643,15 +650,23 @@ class KernelRegistry:
         """Store a selection result in the cache."""
         self._selection_cache[key] = selected_kernel
 
+    def missed_selection(self, key: tuple) -> str | None:
+        """The error message of a cached selection that found no kernel, if any."""
+        return self._missed_selections.get(key)
+
     def _invalidate_cache(self, key: tuple[str, str]) -> None:
         self._selection_cache = {
             k: v for k, v in self._selection_cache.items() if k[:2] != key
+        }
+        self._missed_selections = {
+            k: v for k, v in self._missed_selections.items() if k[:2] != key
         }
 
     def clear_cache(self) -> None:
         with self._resolution:
             self._revision += 1
             self._selection_cache.clear()
+            self._missed_selections.clear()
 
 
 @dataclass(frozen=True)
