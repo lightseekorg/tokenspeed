@@ -53,6 +53,7 @@ use ts_control::{
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
+    kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
     output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
     shared_l2::{PoolClient, PoolError},
     startup,
@@ -148,7 +149,13 @@ enum Tiers {
 /// shard, so the Device keeps 512 usable Full blocks (64 on
 /// `HostL2WriteBackForcedRetraction`) and a tier with Host pages 1024, the
 /// counts the tests' numbers rely on.
-fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup) -> Scheduler {
+fn new_scheduler(
+    tiers: Tiers,
+    role: Role,
+    kv_shard_count: usize,
+    enable_kv_cache_events: bool,
+    setup: &Setup,
+) -> Scheduler {
     interpreter();
     let device_pages = setup.device_pages.unwrap_or(513);
     let resident_requests = setup.resident_requests.unwrap_or(8);
@@ -211,6 +218,11 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
     } else {
         "False"
     };
+    let kv_events = if enable_kv_cache_events {
+        "True"
+    } else {
+        "False"
+    };
     let code = format!(
         r#"
 import tokenspeed_scheduler as ts
@@ -221,6 +233,7 @@ cfg.max_batch_size = 8
 cfg.max_resident_requests = {resident_requests}
 cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
 cfg.num_snapshot_pages = 1
+cfg.enable_kv_cache_events = {kv_events}
 forced_interval = {forced_interval}
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity=16,
                                         total_pages={device_pages}, attn_kind=ts.AttnKind.Full,
@@ -2075,6 +2088,9 @@ struct Setup {
     /// Receives the scheduler the loop runs over, as a peer servicer holds
     /// it.
     scheduler: Option<Arc<Mutex<Option<SharedScheduler>>>>,
+    /// When set, enable KV event recording, draining, and ZMQ publishing on
+    /// each replica leader only (leaving TP/PP followers disabled).
+    kv_events_endpoint: Option<String>,
 }
 
 type SharedScheduler = Arc<parking_lot::Mutex<Scheduler>>;
@@ -2174,6 +2190,7 @@ struct RankSpec {
     mesh_listener: Listener,
     addresses: Vec<String>,
     scheduler_observer: Option<Arc<Mutex<Option<SharedScheduler>>>>,
+    kv_events_progress: Option<Arc<Mutex<Option<KvEventProgress>>>>,
 }
 
 /// Connect `spec`'s rank to the others, build its loop over `device`,
@@ -2190,11 +2207,12 @@ fn run_rank<F: Frontend>(
         rank,
         layout,
         tiers,
-        config,
+        mut config,
         setup,
         mesh_listener,
         addresses,
         scheduler_observer,
+        kv_events_progress,
     } = spec;
     let (world, tp_size, num_engines) = layout.sizes();
     let mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
@@ -2211,10 +2229,13 @@ fn run_rank<F: Frontend>(
     } else {
         tiers
     };
+    let kv_events_active = setup.kv_events_endpoint.is_some() && rank == tp_first;
+    config.kv_events = kv_events_active;
     let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
         tiers,
         role,
         kv_shard_count,
+        kv_events_active,
         &setup,
     )));
     let Setup {
@@ -2232,8 +2253,26 @@ fn run_rank<F: Frontend>(
         pool,
         scheduler: scheduler_handle,
         deferred_allocation,
+        kv_events_endpoint,
         ..
     } = setup;
+    let kv_events = kv_events_active.then(|| {
+        let endpoint = kv_events_endpoint.as_ref().unwrap();
+        KvEventPublisher::start(
+            &KvEventsConfig {
+                endpoint: endpoint.clone(),
+                replay_endpoint: None,
+                buffer_steps: 100,
+                max_queue_size: 64,
+                topic: "kv-events".to_owned(),
+            },
+            (rank / tp_size) as i64,
+        )
+        .unwrap()
+    });
+    if let (Some(observer), Some(publisher)) = (&kv_events_progress, &kv_events) {
+        *observer.lock().unwrap() = Some(publisher.progress());
+    }
     let pool = pool.map(|pool| {
         Box::new(FakePoolClient {
             pool,
@@ -2329,7 +2368,7 @@ fn run_rank<F: Frontend>(
                     },
                 )
             }),
-            kv_events: None,
+            kv_events,
             eplb: eplb.map(|config| Controller::new(config(world, rank)).unwrap()),
             grammars: grammar.then(|| {
                 let mut grammars = toy_grammars();
@@ -2504,6 +2543,7 @@ async fn start_ranks_with(
                 mesh_listener,
                 addresses: addresses.clone(),
                 scheduler_observer: Some(handle.scheduler.clone()),
+                kv_events_progress: None,
             };
             let (handshake, stop) = (handshake.clone(), stop.clone());
             let thread = thread::spawn(move || {
@@ -2625,6 +2665,8 @@ struct ScriptedRank {
     device_ops: Vec<String>,
     weight_load_versions: Vec<Option<String>>,
     weight_commits: Vec<bool>,
+    kv_events_progress: Option<KvEventProgress>,
+    remaining_kv_events: usize,
 }
 
 /// Run `layout`'s ranks, one script per engine (its first rank's frontend
@@ -2728,6 +2770,8 @@ fn run_scripted_live(
                 finished: finished.clone(),
                 outputs: outputs.clone(),
             });
+            let scheduler_observer = Arc::new(Mutex::new(None));
+            let kv_events_progress = Arc::new(Mutex::new(None));
             let spec = RankSpec {
                 rank,
                 layout,
@@ -2736,7 +2780,8 @@ fn run_scripted_live(
                 setup: setup.clone(),
                 mesh_listener,
                 addresses: addresses.clone(),
-                scheduler_observer: None,
+                scheduler_observer: Some(scheduler_observer.clone()),
+                kv_events_progress: Some(kv_events_progress.clone()),
             };
             let (stop, done) = (stop.clone(), done.clone());
             let thread = thread::spawn(move || {
@@ -2758,6 +2803,8 @@ fn run_scripted_live(
                 prefixes,
                 weight_load_versions,
                 weight_commits,
+                scheduler_observer,
+                kv_events_progress,
             )
         })
         .collect();
@@ -2784,8 +2831,16 @@ fn run_scripted_live(
                 prefixes,
                 weight_load_versions,
                 weight_commits,
+                scheduler_observer,
+                kv_events_progress,
             )| {
                 let outcome = thread.join().unwrap();
+                let remaining_kv_events = scheduler_observer
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map_or(0, |scheduler| scheduler.lock().drain_kv_events().len());
+                let kv_events_progress = kv_events_progress.lock().unwrap().take();
                 let plans = plans.lock().unwrap();
                 ScriptedRank {
                     outcome,
@@ -2804,6 +2859,8 @@ fn run_scripted_live(
                     device_ops: device_ops.lock().unwrap().clone(),
                     weight_load_versions: weight_load_versions.lock().unwrap().clone(),
                     weight_commits: weight_commits.lock().unwrap().clone(),
+                    kv_events_progress,
+                    remaining_kv_events,
                 }
             },
         )
@@ -10030,6 +10087,7 @@ fn a_profile_keeps_the_spans_of_rounds_that_did_something() {
         mesh_listener: mesh_listeners.pop().unwrap(),
         addresses,
         scheduler_observer: None,
+        kv_events_progress: None,
     };
 
     let _recording = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -10164,6 +10222,7 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
         mesh_listener: mesh_listeners.pop().unwrap(),
         addresses,
         scheduler_observer: None,
+        kv_events_progress: None,
     };
 
     let _recording = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -11184,6 +11243,7 @@ fn metadata_demotion_ack_precedes_the_next_forward() {
             mesh_listener: listeners.pop().unwrap(),
             addresses,
             scheduler_observer: None,
+            kv_events_progress: None,
         };
         run_rank(spec, device, None, || frontend, &AtomicBool::new(false)).unwrap();
         assert!(!plans.lock().unwrap().is_empty());
@@ -11609,5 +11669,76 @@ fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
             }
         }
         assert_eq!(owners, engines);
+    }
+}
+
+#[test]
+fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
+    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+        let mut script: Script = vec![Vec::new(); 24];
+        script[0] = vec![add("first", 1, 64, 2)];
+        script[10] = vec![add("second", 1, 64, 2)];
+        let ranks = run_scripted(
+            layout,
+            1,
+            Tiers::HostL2,
+            Setup {
+                kv_events_endpoint: Some(ipc("kv-events")),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        assert_eq!(ranks.len(), 2);
+        assert_scripted_tokens(&ranks[0], "first", 2);
+        assert_scripted_tokens(&ranks[0], "second", 2);
+
+        let expected_released: Vec<String> = {
+            let mut rids: Vec<_> = ranks[0]
+                .released
+                .iter()
+                .map(|(rid, _)| rid.clone())
+                .collect();
+            rids.sort();
+            rids
+        };
+        assert_eq!(expected_released, vec!["first", "second"]);
+
+        for (idx, rank) in ranks.iter().enumerate() {
+            assert_eq!(rank.outcome, Ok(()), "{layout:?} rank {idx}");
+            let mut rids: Vec<_> = rank.released.iter().map(|(rid, _)| rid.clone()).collect();
+            rids.sort();
+            assert_eq!(rids, expected_released, "{layout:?} rank {idx}");
+            assert_eq!(
+                rank.prefill_prefixes, ranks[0].prefill_prefixes,
+                "{layout:?} rank {idx} diverged in prefix reuse"
+            );
+            assert!(
+                rank.prefill_prefixes
+                    .iter()
+                    .any(|(rid, prefix)| rid == "second" && *prefix == 48),
+                "{layout:?} rank {idx} missed prefix cache: {:?}",
+                rank.prefill_prefixes
+            );
+            // Leader drained every round; follower never recorded any KV events.
+            assert_eq!(
+                rank.remaining_kv_events, 0,
+                "{layout:?} rank {idx} left undrained KV events"
+            );
+        }
+
+        let leader_stats = ranks[0]
+            .kv_events_progress
+            .as_ref()
+            .expect("replica leader should run the KV event publisher")
+            .snapshot();
+        assert!(
+            leader_stats.completed_batches > 0,
+            "{layout:?} leader published no KV event batches: {leader_stats:?}"
+        );
+        assert!(
+            ranks[1].kv_events_progress.is_none(),
+            "{layout:?} follower should not run a KV event publisher"
+        );
     }
 }

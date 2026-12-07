@@ -622,8 +622,9 @@ pub struct LoopConfig {
     pub controls: ControlConfig,
     /// The batch log's settings.
     pub batch_log: BatchLogConfig,
-    /// The scheduler records KV cache events: every rank drains them each
-    /// round, and the rank with a publisher sends them.
+    /// This rank's scheduler records KV cache events and drains them once per
+    /// round; in serving, only the replica leader with an active publisher
+    /// enables this.
     pub kv_events: bool,
     /// An EPD prefill node: a request whose images an encode node embeds
     /// waits for the embeddings before it is scheduled. Its first stage

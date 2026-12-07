@@ -24,10 +24,11 @@
 
 """KV cache events: their wire schema and the publisher configuration.
 
-Every rank's Rust control plane drains its scheduler's events and the
-attention-TP group's first rank publishes them over ZMQ (``ts-control``'s
-``kv_events``). These structs are the payload's schema as a consumer decodes
-it with msgspec; the publisher's encoding matches them byte for byte.
+Only each replica's leader (attention-TP rank 0 on the first pipeline stage)
+records, drains, and publishes its scheduler's KV cache events over ZMQ
+(``ts-control``'s ``kv_events``); non-leader TP/PP ranks mirror the scheduler
+without KV event tracking. These structs are the payload's schema as a consumer
+decodes it with msgspec; the publisher's encoding matches them byte for byte.
 """
 
 from typing import Any

@@ -237,6 +237,32 @@ def host_binary() -> str:
     return str(tokenspeed_engine.host_binary())
 
 
+def resolve_rank_kv_events(
+    config_cli: str | None,
+    *,
+    attn_tp_rank: int,
+    has_pp: bool,
+    pp_rank: int,
+) -> tuple[bool, KVEventsConfig | None]:
+    """Resolve whether this rank records and publishes KV cache events.
+
+    Only each replica's leader (attention-TP rank 0 on the first pipeline
+    stage) publishes KV cache events, and only when the configured publisher
+    emits them (``None`` or ``"zmq"``). Non-leader TP/PP ranks mirror the
+    same scheduler without recording or draining KV events, and ``"null"``
+    disables both publishing and scheduler-side recording.
+    """
+    if not kv_events_enabled(config_cli):
+        return False, None
+    assert config_cli is not None
+    kv_events_config = KVEventsConfig.from_cli(config_cli)
+    if kv_events_config.publisher not in (None, "zmq"):
+        return False, None
+    if attn_tp_rank != 0 or (has_pp and pp_rank != 0):
+        return False, None
+    return True, kv_events_config
+
+
 def rust_host_refusals(server_args: ServerArgs) -> list[str]:
     """What in ``server_args`` the Rust host cannot serve yet, empty when
     it can serve all of it."""
@@ -575,11 +601,13 @@ class HostConfig:
             attention-TP group's first rank.
         log_request_stats: ``--enable-log-request-stats``: the finish line is
             the request's timing summary.
-        kv_events: The scheduler records KV cache events
-            (``--kv-events-config`` with ``enable_kv_cache_events``).
+        kv_events: This rank's scheduler records and drains KV cache events:
+            the attention-TP group's first rank on the first pipeline stage
+            when ``--kv-events-config`` enables a publishing backend (``None``
+            or ``"zmq"``); False on non-leader TP/PP ranks and with ``"null"``.
         kv_events_publisher: Where this rank publishes them (the ZMQ
-            publisher's fields), on the attention-TP group's first rank; else
-            None.
+            publisher's fields), on the replica leader when ``kv_events`` is
+            True; else None.
         otlp_traces_endpoint: ``--otlp-traces-endpoint``, the OTLP/HTTP
             receiver finished requests trace to.
         trace_provider: Optional registered provider of custom span context.
@@ -1599,11 +1627,11 @@ class HostBootstrap:
                 if spec_algorithm is not None
                 else 1
             )
-            kv_events = kv_events_enabled(server_args.kv_events_config)
-            kv_events_config = (
-                KVEventsConfig.from_cli(server_args.kv_events_config)
-                if kv_events
-                else None
+            kv_events, kv_events_publisher = resolve_rank_kv_events(
+                server_args.kv_events_config,
+                attn_tp_rank=attn_tp_rank,
+                has_pp=mapping.has_pp,
+                pp_rank=mapping.pp_rank,
             )
             # The scheduler's request slots are per attention-DP rank.
             max_batch_size = server_args.max_num_seqs // max(mapping.attn.dp_size, 1)
@@ -1899,13 +1927,7 @@ class HostBootstrap:
                 finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
                 kv_events=kv_events,
-                kv_events_publisher=(
-                    kv_events_config
-                    if kv_events
-                    and attn_tp_rank == 0
-                    and kv_events_config.publisher in (None, "zmq")
-                    else None
-                ),
+                kv_events_publisher=kv_events_publisher,
                 otlp_traces_endpoint=server_args.otlp_traces_endpoint,
                 trace_sample_ratio=server_args.trace_sample_ratio,
                 trace_provider=(

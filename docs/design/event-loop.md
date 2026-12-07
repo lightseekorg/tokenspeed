@@ -902,7 +902,11 @@ the C++ scheduler across any number of calls (advance,
 round's last scheduler mutation publishes everything the round produced, in
 order, as one batch. The batch is the round's net change: a block evicted and
 cached again within the round produces no event. Do not add per-mutation
-publish calls. They only fragment batches.
+publish calls. They only fragment batches. Only each replica's leader
+(attention-TP rank 0 on the first pipeline stage) with a publishing backend
+(`None` or `"zmq"`) enables scheduler KV-event recording and draining;
+non-leader TP/PP ranks and `"null"` mirror the scheduler without KV-event
+tracking.
 
 The control thread drains an independent, contiguous event snapshot. The
 publisher takes ownership of that batch; its thread encodes MessagePack, frees
