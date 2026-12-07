@@ -239,6 +239,40 @@ def _full_rows(logits: torch.Tensor):
     return starts, ends
 
 
+def test_wide_topk_compaction_tiles_keep_the_split_order():
+    """The compaction sweep's tiles load a tile ahead in pairs: even and odd
+    tile counts, with and without a partial last tile, select and order as
+    the split plan's sweeps do."""
+    tile = sparse_mla._TOPK_COMPACT_BLOCK_N
+    lengths = (8 * tile, 9 * tile, 9 * tile + 100, 8 * tile + tile - 1, 11 * tile + 1)
+    columns = max(lengths) + 64
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    logits = torch.randn(len(lengths), columns, device="cuda", generator=gen).abs()
+    starts = torch.tensor([0, 7, 64, 0, 3], device="cuda", dtype=torch.int32)
+    ends = starts + torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    for topk in (512, 2048):
+        out, lens = sparse_mla.gluon_dsa_logical_topk_gfx1250(
+            logits, starts, ends, topk=topk, out=None, lens_out=None
+        )
+        split = torch.full_like(out, -7)
+        split_lens = torch.full_like(lens, -7)
+        sparse_mla._dsa_wide_split_topk(
+            logits,
+            starts,
+            ends,
+            topk=topk,
+            out=split,
+            lens_out=split_lens,
+            segments=2,
+            global_stores=True,
+        )
+        assert torch.equal(lens, split_lens)
+        assert torch.equal(out, split)
+        want = _reference_sets(logits, starts, ends, topk)
+        for row in range(len(lengths)):
+            assert torch.equal(torch.sort(out[row]).values, want[row])
+
+
 @pytest.mark.parametrize("topk", [512, 1024, 2048])
 def test_wide_topk_keeps_the_sixteen_warp_selection_order(topk):
     """The wide plan's warps, tiles and sampled first pass change neither the
