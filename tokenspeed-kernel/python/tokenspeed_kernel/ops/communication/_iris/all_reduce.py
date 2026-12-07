@@ -67,6 +67,9 @@ class IrisArchPolicy:
         peer_signal_store: Store into a peer's memory that the peer polls,
             such as a barrier epoch or a Lamport mailbox; empty selects the
             default.
+        peer_payload_store: Store of data into a peer's memory that a later
+            signal publishes; empty selects the default. Without write-through,
+            the signal must be a system-scope release.
         wait_vmem: Subgroup completion of vector loads and stores; does not
             cover async or tensor copies to LDS.
         wait_stores: Subgroup completion of vector stores.
@@ -80,6 +83,7 @@ class IrisArchPolicy:
 
     peer_payload_load: str
     peer_signal_store: str
+    peer_payload_store: str
     wait_vmem: Callable
     wait_stores: Callable
 
@@ -88,6 +92,7 @@ _IRIS_ARCH_POLICIES = {
     ArchVersion(9, 5): IrisArchPolicy(
         peer_payload_load=".cg",
         peer_signal_store=".wt",
+        peer_payload_store=".wt",
         wait_vmem=wait_vmem,
         wait_stores=wait_vmem,
     ),
@@ -97,6 +102,7 @@ _IRIS_ARCH_POLICIES = {
     ArchVersion(12, 5): IrisArchPolicy(
         peer_payload_load="",
         peer_signal_store="",
+        peer_payload_store="",
         wait_vmem=wait_loads_stores,
         wait_stores=wait_stores,
     ),
@@ -638,11 +644,11 @@ def _iris_subgroup_any(flags):
     the whole lane mask only on wave64 (CDNA4) targets.
 
     Wave32 targets reduce the flags instead, since their lanes can hold
-    several. Only a single subgroup may participate on wave32, since the
-    reduction spans the workgroup. Without a clobber, LLVM hoisted
-    the peer reads out of the retry loop on wave32 (the gfx1250 Lamport codegen
-    test checks they stay in it), so a per-element v_mov copy, which does no
-    work, carries the memory clobber there.
+    several. The reduction spans the workgroup, so on wave32 the result is
+    uniform per workgroup and every subgroup must reach each call. Without a
+    clobber, LLVM hoisted the peer reads out of the retry loop on wave32 (the
+    gfx1250 Lamport codegen test checks they stay in it), so a per-element
+    v_mov copy, which does no work, carries the memory clobber there.
 
     Args:
         flags: On wave64, exactly one int32 per lane (the instruction takes one
@@ -657,7 +663,6 @@ def _iris_subgroup_any(flags):
             is_pure=False,
         )
     else:
-        gl.static_assert(hip_utils.num_warps() == 1, "wave32 polling requires one wave")
         flags = gl.inline_asm_elementwise(
             "v_mov_b32 $0, $1",
             "=v,v,~{memory}",
