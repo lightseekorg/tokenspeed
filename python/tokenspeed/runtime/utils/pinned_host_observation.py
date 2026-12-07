@@ -33,12 +33,12 @@ logger = logging.getLogger(__name__)
 
 
 def pinned_host_observation():
-    """Read process allocator statistics without creating a CUDA context.
+    """Read CUDA/ROCm allocator statistics without initializing a device context.
 
     Allocated bytes include allocator rounding; reserved bytes also include
     reusable cached allocations. Neither statistic is process RSS or PSS.
     """
-    if torch.version.cuda is None:
+    if torch.version.cuda is None and torch.version.hip is None:
         return dict(status="unsupported_platform")
     if not torch.cuda.is_initialized():
         return dict(status="cuda_not_initialized")
@@ -46,6 +46,22 @@ def pinned_host_observation():
         return dict(status="ok", stats=torch.cuda.memory.host_memory_stats())
     except Exception as error:
         return dict(status="error", error=f"{type(error).__name__}: {error}")
+
+
+def emit_host_observation(log: logging.Logger, marker: str, row: dict) -> None:
+    """Diagnostics must not mask allocation failures or block release/resume."""
+    try:
+        log.info(f"{marker} {json.dumps(row, separators=(',', ':'))}")
+    except Exception as error:
+        # Third-party snapshots may contain non-JSON values. Publish an explicit
+        # loss record without those values; logging itself may also be unavailable.
+        try:
+            failure = dict(
+                event="observation_error", error=f"{type(error).__name__}: {error}"
+            )
+            log.warning(f"{marker} {json.dumps(failure, separators=(',', ':'))}")
+        except Exception:
+            pass
 
 
 @contextmanager
@@ -75,4 +91,4 @@ def trace_pinned_host_allocation(owner: str, payload_bytes: int):
     finally:
         row["after"] = pinned_host_observation()
         row["after_time_ns"] = time.time_ns()
-        logger.info(f"TOKENSPEED_PINNED_HOST {json.dumps(row, separators=(',', ':'))}")
+        emit_host_observation(logger, "TOKENSPEED_PINNED_HOST", row)

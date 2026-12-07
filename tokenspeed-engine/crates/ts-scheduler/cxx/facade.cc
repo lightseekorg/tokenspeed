@@ -568,9 +568,10 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .host_total_blocks = scheduler.HostPoolTotalBlocks(),
         .host_free_blocks = scheduler.HostPoolFreeBlocks(),
         .host_cached_entries = scheduler.HostPoolCachedBlocks(),
-        .host_pinned_entries = scheduler.HostPoolPinnedBlocks(),
     };
 }
+
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
 

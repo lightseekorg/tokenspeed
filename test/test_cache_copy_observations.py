@@ -969,3 +969,37 @@ def test_writeback_timing_waits_for_copy_and_excludes_failed_batches(
         [],
         0,
     )
+
+
+def test_transfer_latency_freezes_at_each_ready_query(executor_factory, monkeypatch):
+    from tokenspeed.runtime.cache.l2 import executor as module
+    from tokenspeed.runtime.cache.transfer.observations import TransferTiming
+
+    factory, _device = executor_factory
+    executor = factory(capacity=4, rank=0)
+    clock = [0]
+    monkeypatch.setattr(module.time, "perf_counter_ns", lambda: clock[0])
+
+    class CopyEvent:
+        def query(self):
+            clock[0] += 100
+            return True
+
+    for op_id in [1, 2]:
+        executor._completions.push(
+            CopyEvent(),
+            module._Ack(
+                kind=module._AckKind.WRITE_BACK,
+                op_ids=[op_id],
+                transfer_timing=TransferTiming(
+                    "write_back", 1, 0, CopyCounts(1, 12), CopyCounts(0, 0)
+                ),
+            ),
+        )
+    assert [ack.op_id for ack in executor.poll_results()] == [1, 2]
+    records, dropped = executor.poll_cache_observations()
+    assert dropped == 0
+    # The first copy must not include time spent polling the second copy.
+    assert [record["elapsed_ns"] for record in records] == [100, 200]
+    assert executor.poll_results() == []
+    assert executor.poll_cache_observations() == ([], 0)

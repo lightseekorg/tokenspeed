@@ -1104,7 +1104,10 @@ not initialize CUDA. CPU-backed segment capacity can explain offload growth,
 but is not resident host RSS; correlate it with process PSS across the same
 phase. Graph-private pools and Host L2 allocations are outside this registry.
 A missing snapshot is emitted as an error, never a zero-byte observation;
-diagnostic failure does not prevent the requested memory release.
+diagnostic failure does not prevent the requested memory release. Serialization
+failures emit a minimal `observation_error` record; an unavailable log sink must
+not block the lifecycle operation or replace an allocation exception. Pinned-host
+allocator observation supports both CUDA and ROCm through Torch's CUDA namespace.
 The same record carries process-wide Torch pinned-host allocator statistics.
 `TOKENSPEED_PINNED_HOST` startup records bracket the separate prefix-L2,
 retraction-snapshot and slot-state allocations. They report payload bytes and
@@ -2300,14 +2303,20 @@ occupied-parent storage, not copied payload bytes or resident RAM.
 `tokenspeed:host_cache_entries{state=cached|pinned}` counts per-group cache
 entries separately. Pinned entries are a subset of cached entries; one parent
 can contain many entries, so entry counts may exceed physical block capacity.
-Neither metric reports process RSS or host-memory residency.
+Neither metric reports process RSS or host-memory residency. These four values
+are sampled together at most once per second, including while idle, because
+counting pinned entries walks the Host index. They may be up to one second old.
+Shared-L2 clients do not export these gauges: their local Host allocators hold
+proxy reservations, not physical storage. Read shared-pool capacity at its owner;
+client proxy counts must not be summed or converted to physical bytes.
 
 With cache event logging enabled, `host_transfer_completed` records cover
 write-back, prefix-load, snapshot-store, and snapshot-restore batches. Each
 physical rank reports `direction`, `phase`, `operation_count`, `elapsed_ns`,
 `l2_rows`, `l2_bytes`, `pool_rows`, and `pool_bytes` through the existing bounded
 asynchronous cache log. Timing starts before submission and freezes when the
-existing completion event is polled ready; it includes prerequisite-stream
+existing completion event is first polled ready, before later event queries
+or ACK construction and observation formatting; it includes prerequisite-stream
 wait and polling delay, and is not CUDA kernel time. No extra device wait is
 introduced. Payload bytes exclude padding and slot-state blob copies, although
 snapshot latency includes the blob operation. A batch record can cover several

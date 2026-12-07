@@ -20,7 +20,6 @@
 
 """Map runtime allocation owners to shared pools and memory-saver lifecycle tags."""
 
-import json
 import logging
 import os
 import re
@@ -35,7 +34,10 @@ from typing import ClassVar
 
 import torch
 
-from tokenspeed.runtime.utils.pinned_host_observation import pinned_host_observation
+from tokenspeed.runtime.utils.pinned_host_observation import (
+    emit_host_observation,
+    pinned_host_observation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +95,7 @@ def _trace_memory_pools(stage, tag):
         # Diagnostic failure must not prevent releasing memory. Emit an explicit
         # error, never a zero-byte capacity that could hide missing observation.
         row["error"] = f"{type(error).__name__}: {error}"
-    logger.info(f"TOKENSPEED_MEMORY_SAVER {json.dumps(row, separators=(',', ':'))}")
+    emit_host_observation(logger, "TOKENSPEED_MEMORY_SAVER", row)
 
 
 _allocator_lock = RLock()

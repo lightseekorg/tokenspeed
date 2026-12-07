@@ -257,6 +257,7 @@ class _Ack(NamedTuple):
     observations: ObservationBatch = ObservationBatch()
     timing: PendingCopyTiming | None = None
     transfer_timing: TransferTiming | None = None
+    observed_ready_ns: int | None = None
 
 
 def _num_host_lcm_blocks(
@@ -1525,6 +1526,12 @@ class HostCacheExecutor:
             count_owned_rows(pool_rows, self.layout.groups),
         )
 
+    @staticmethod
+    def _observe_ready(ack: _Ack) -> _Ack:
+        if ack.transfer_timing is None:
+            return ack
+        return ack._replace(observed_ready_ns=time.perf_counter_ns())
+
     def _complete_observations(self, ack: _Ack) -> None:
         """Publish bounded CPU observations after the copy event was observed ready."""
         observed = (
@@ -1534,10 +1541,9 @@ class HostCacheExecutor:
         )
         self._cache_observations.extend(observed)
         if ack.transfer_timing is not None:
+            assert ack.observed_ready_ns is not None
             self._cache_observations.extend(
-                ObservationBatch(
-                    (ack.transfer_timing.complete(time.perf_counter_ns()),)
-                )
+                ObservationBatch((ack.transfer_timing.complete(ack.observed_ready_ns),))
             )
 
     def _start_snapshot_store(
@@ -1973,11 +1979,12 @@ class HostCacheExecutor:
         """The completed ops' ACKs, both tiers; event queries only, never blocks."""
         results: list = []
         with self._ack_lock:
-            for ack in self._ready_load_acks:
+            ready = [self._observe_ready(ack) for ack in self._ready_load_acks]
+            for ack in ready:
                 results.extend(self._load_done(op_id) for op_id in ack.op_ids)
                 self._complete_observations(ack)
             self._ready_load_acks.clear()
-        for ack in self._completions.pop_ready():
+        for ack in self._completions.pop_ready(on_ready=self._observe_ready):
             if ack.kind is _AckKind.WRITE_BACK:
                 results.extend(self._write_done(op_id) for op_id in ack.op_ids)
             elif ack.kind is _AckKind.LOAD_BACK:

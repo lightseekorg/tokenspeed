@@ -80,3 +80,46 @@ def test_failed_snapshot_is_explicit_and_does_not_block_release_trace(
     assert row["error"] == "RuntimeError: snapshot unavailable"
     assert "owners" not in row
     assert row["stage"] == "before_pause"
+
+
+def test_non_json_pool_metadata_does_not_block_pause_or_resume(monkeypatch, caplog):
+    class Saver(GpuSaver):
+        def __init__(self):
+            super().__init__(
+                {
+                    (
+                        "weights",
+                        True,
+                        False,
+                        "mmap",
+                        adapter.torch.device("cuda:0"),
+                    ): GpuPool(
+                        (1, 2), [dict(total_size=50, allocated_size=40, active_size=40)]
+                    )
+                }
+            )
+            self.paused = False
+
+        def pause(self, tag):
+            self.paused = True
+
+        def resume(self, tag):
+            self.paused = False
+
+    saver = Saver()
+    monkeypatch.setenv("TOKENSPEED_MEMORY_SAVER_TRACE", "1")
+    monkeypatch.setattr(adapter, "_primary_memory_saver", saver)
+    monkeypatch.setattr(adapter, "_buffer_memory_savers", {})
+    # No device allocator is present in this lifecycle stand-in.
+    monkeypatch.setattr(adapter.torch.version, "cuda", None)
+    monkeypatch.setattr(adapter.torch.version, "hip", None)
+    memory = adapter._TorchMemorySaverAdapterReal()
+    with caplog.at_level("INFO"):
+        memory.pause("weights")
+        assert saver.paused
+        memory.resume("weights")
+        assert not saver.paused
+    rows = [json.loads(record.message.split(" ", 1)[1]) for record in caplog.records]
+    assert len(rows) == 4
+    assert all(row["event"] == "observation_error" for row in rows)
+    assert all("TypeError" in row["error"] for row in rows)

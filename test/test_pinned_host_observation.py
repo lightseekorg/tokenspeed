@@ -78,3 +78,50 @@ def test_disabled_observation_keeps_allocation_result_and_emits_nothing(
             buffer = bytearray(b"data")
     assert buffer == b"data"
     assert not caplog.records
+
+
+@pytest.mark.parametrize("cuda,hip", [("test", None), (None, "test")])
+def test_pinned_allocator_statistics_support_cuda_and_rocm(monkeypatch, cuda, hip):
+    monkeypatch.setattr(observation.torch.version, "cuda", cuda)
+    monkeypatch.setattr(observation.torch.version, "hip", hip)
+    monkeypatch.setattr(observation.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        observation.torch.cuda.memory,
+        "host_memory_stats",
+        lambda: {"allocated_bytes.all.current": 4096},
+    )
+    assert observation.pinned_host_observation() == dict(
+        status="ok", stats={"allocated_bytes.all.current": 4096}
+    )
+
+
+def test_non_json_pinned_statistics_preserve_allocation_exception(monkeypatch, caplog):
+    monkeypatch.setenv("TOKENSPEED_MEMORY_SAVER_TRACE", "1")
+    monkeypatch.setattr(observation.torch.version, "cuda", "test")
+    monkeypatch.setattr(observation.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        observation.torch.cuda.memory,
+        "host_memory_stats",
+        lambda: {"device": observation.torch.device("cuda:0")},
+    )
+    with caplog.at_level("INFO"), pytest.raises(
+        MemoryError, match="allocation refused"
+    ):
+        with observation.trace_pinned_host_allocation("prefix_l2", 4096):
+            raise MemoryError("allocation refused")
+    row = json.loads(caplog.records[-1].message.split(" ", 1)[1])
+    assert row["event"] == "observation_error" and "TypeError" in row["error"]
+
+
+def test_unavailable_diagnostic_sink_does_not_raise():
+    import logging
+
+    class FailingSink(logging.Handler):
+        def emit(self, record):
+            raise OSError("log sink unavailable")
+
+    log = logging.Logger("unavailable-host-observation", level=logging.INFO)
+    log.addHandler(FailingSink())
+    observation.emit_host_observation(
+        log, "TOKENSPEED_PINNED_HOST", {"event": "allocation"}
+    )

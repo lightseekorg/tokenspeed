@@ -665,8 +665,6 @@ mod ffi {
         host_free_blocks: i32,
         /// Reusable per-group Host cache entries; not physical LCM parents.
         host_cached_entries: i32,
-        /// Pinned Host cache entries; a subset of cached entries, not LCM parents.
-        host_pinned_entries: i32,
     }
 
     /// A prefix-cache mutation (`KvBlockStoredEvent` / `KvBlockRemovedEvent`).
@@ -1126,6 +1124,7 @@ mod ffi {
             max_prefix_tokens: i32,
         ) -> Result<SharedPrefixPublication>;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
+        fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
@@ -1639,6 +1638,11 @@ impl Scheduler {
     pub fn sizes(&self) -> SchedulerSizes {
         let _span = profile::span("Scheduler::sizes");
         ffi::sizes(self.get())
+    }
+
+    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    pub fn host_pinned_entries(&self) -> i32 {
+        ffi::host_pinned_entries(self.get())
     }
 
     /// Distinct LCM blocks held by running requests' block tables. The
