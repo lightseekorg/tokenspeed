@@ -500,6 +500,11 @@ def batched_prepare(
     # smaller set of folding rows from leaving NVIDIA SMs idle.
     if platform.is_nvidia:
         splits *= 4
+    # On gfx1250 Kimi K3's twelve heads per rank fold fastest over eight
+    # splits from 12 requests on (a third folding: 48 requests 268 -> 237 us,
+    # 32: 188 -> 169, 24: 131 -> 125, 12: 71 -> 66).
+    if platform.is_cdna5 and num_heads == 12:
+        splits = max(splits, 8)
     splits = min(num_heads, splits)
     retained.retained_batched_prepare_kernel[(layers, batch, splits)](
         descriptors,
