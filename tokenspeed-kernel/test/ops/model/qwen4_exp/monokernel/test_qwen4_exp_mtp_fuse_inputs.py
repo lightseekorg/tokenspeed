@@ -122,6 +122,22 @@ def test_row_count_does_not_recompile():
             _run(kernel, _operands(rows, rows))
 
 
+def test_binaries_hold_two_k_steps():
+    """Both widths hold 2 K steps at once whatever depth the backend defaults
+    to: at a depth of 3 the 32-column program's staged operands (264,192
+    bytes) do not fit an NVIDIA block's shared memory."""
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(MTP_FUSE_INPUTS_MAX_ROWS)
+    _run(kernel, _operands(1, 0))
+    _run(kernel, _operands(9, 0))
+    binaries = [
+        binary
+        for cache in _qwen4_exp_mtp_fuse_inputs_kernel.device_caches.values()
+        for binary in cache[0].values()
+    ]
+    assert len(binaries) >= 2
+    assert {binary.metadata.num_stages for binary in binaries} == {2}
+
+
 def test_hidden_size_must_fill_the_operand_runs():
     kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(MTP_FUSE_INPUTS_MAX_ROWS)
     ops = _operands(1, 0)

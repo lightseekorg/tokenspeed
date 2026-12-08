@@ -55,7 +55,10 @@ step's rows in one launch instead of six: the same math as the MTP head's
 tile's 4 rows times 4 streams fill a 16-row MFMA operand): 16 columns up to
 8 rows, 32 columns for 9 to 16 rows, where the programs of 16 columns no
 longer start together. So the row counts share two binaries, and a row's
-bits do not depend on the batch.
+bits do not depend on the batch. Both hold 2 K steps at once (`num_stages`),
+stated because backends default to different depths: where a step is staged
+in the block's shared memory, the 32-column program takes 148,480 bytes at
+2 and 264,192 at 3, which no longer fits an NVIDIA block (232,448).
 
 ## How a model uses the ops
 

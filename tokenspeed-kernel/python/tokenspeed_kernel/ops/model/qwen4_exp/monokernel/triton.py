@@ -35,6 +35,13 @@ _NARROW_ROWS = 8
 # Hidden columns a program reads per MFMA operand. 512 beats 256 cold (fewer,
 # longer weight runs).
 _K_TILE = 512
+# K steps a program holds at once: the one it multiplies and the next one's
+# loads. A backend that stages a step in the block's shared memory holds, per
+# step, 2 bytes x _K_TILE x (49 + 2 columns): 3 [16, K] rows, 1 [K] weight and
+# 2 [K, columns] weights, all BF16; with the 2 normalized [16, K] operands that
+# is 148,480 bytes at 32 columns. Backends default to different depths, and at
+# 3 the 32-column program needs 264,192 bytes, past the 232,448 an NVIDIA block gets.
+_STAGES = 2
 # Rows of one 16-row MFMA tile: 4 streams of each.
 _TILE_ROWS = 4
 _STREAMS = 4  # hyper-connection streams of the hidden row
@@ -169,6 +176,7 @@ def triton_qwen4_exp_mtp_fuse_inputs(
         BN=columns,
         BK=_K_TILE,
         num_warps=4,
+        num_stages=_STAGES,
     )
 
 
