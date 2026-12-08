@@ -1917,11 +1917,13 @@ def prepare_dsa_decode_dcp_records(
         kv_lora_rank=config.kv_lora_rank,
         qk_rope_head_dim=config.qk_rope_head_dim,
     )
-    workspace = torch.empty(
-        math.ceil(workspace_bytes / torch.int32.itemsize),
-        dtype=torch.int32,
-        device="cuda",
-    )
+    workspace = None
+    if workspace_bytes:
+        workspace = torch.empty(
+            math.ceil(workspace_bytes / torch.int32.itemsize),
+            dtype=torch.int32,
+            device="cuda",
+        )
 
     def invoke() -> object:
         return dsa_ops.dsa_decode_dcp_records(

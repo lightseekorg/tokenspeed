@@ -3347,31 +3347,22 @@ class _ReplicatingCommBackend(CommBackend):
         raise NotImplementedError
 
 
-@requires_gpu
-@pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
-def test_an_owned_decode_round_folds_its_prologue_into_the_index_k_write(
-    monkeypatch, spec_width, requests
-) -> None:
-    """An owned (KVP) decode round over mxfp4 index planes makes its query
-    prologue in the index-K write's launch on CDNA5, bit for bit.
+def _owned_mxfp4_kvp2_round(monkeypatch, spec_width: int, requests: int):
+    """Rank 0 of a KVP2 group decoding ``requests`` requests of
+    ``spec_width`` rows over mxfp4 index planes and a 6000-token history,
+    the collectives answered as if both ranks held its data.
 
-    Rank 0 of a KVP2 group, the collectives answered as if both ranks held
-    its data: the folded round leaves the attention output, the selection
-    and both cache planes bit-identical to the round that absorbs and
-    writes the latent in separate launches and quantizes the index query in
-    the top-k. Nine requests of 8 rows put 72 rows past the folded
-    absorption's 64, where the round absorbs separately first.
+    Returns the attention layer, its router, the latent and index-K planes'
+    history, and ``decode()``: one decode round from that history, returning
+    its output, selection and both planes.
     """
     from tokenspeed.runtime.distributed.comm_backend import registry
     from tokenspeed.runtime.execution import context, forward_batch_info, output_layout
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
         FULL_ATTENTION,
     )
-    from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
     from tokenspeed.runtime.utils import env
 
-    if not current_platform().is_cdna5:
-        pytest.skip("the owned round folds its prologue on CDNA5")
     monkeypatch.setattr(registry, "_global_backend", _ReplicatingCommBackend())
     monkeypatch.setitem(env.global_server_args_dict, "chunked_prefill_size", 8192)
     monkeypatch.setitem(env.global_server_args_dict, "dsa_index_k_format", "mxfp4")
@@ -3414,16 +3405,6 @@ def test_an_owned_decode_round_folds_its_prologue_into_the_index_k_write(
         forward_mode=forward_batch_info.ForwardMode.DECODE,
         output_layout=output_layout.ForwardOutputLayout(0, 0, requests, spec_width),
     )
-    absorbed = []
-    separate_absorb = KimiK31SparseMLAAttention.forward_absorb_qkv_proj
-
-    def counted(self, *args, **kwargs):
-        absorbed.append(True)
-        return separate_absorb(self, *args, **kwargs)
-
-    monkeypatch.setattr(
-        KimiK31SparseMLAAttention, "forward_absorb_qkv_proj", counted
-    )
 
     def decode():
         for plane, before in zip(planes, history):
@@ -3446,6 +3427,41 @@ def test_an_owned_decode_round_folds_its_prologue_into_the_index_k_write(
             *(plane.clone() for plane in planes),
         )
 
+    return attention, router, history, decode
+
+
+_OWNED_ROUND_RESULTS = ("output", "slots", "lens", "latent", "index_k")
+
+
+@requires_gpu
+@pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
+def test_an_owned_decode_round_folds_its_prologue_into_the_index_k_write(
+    monkeypatch, spec_width, requests
+) -> None:
+    """An owned (KVP) decode round over mxfp4 index planes makes its query
+    prologue in the index-K write's launch on CDNA5, bit for bit.
+
+    The folded round leaves the attention output, the selection and both
+    cache planes bit-identical to the round that absorbs and writes the
+    latent in separate launches and quantizes the index query in the top-k.
+    Nine requests of 8 rows put 72 rows past the folded absorption's 64,
+    where the round absorbs separately first.
+    """
+    from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
+
+    if not current_platform().is_cdna5:
+        pytest.skip("the owned round folds its prologue on CDNA5")
+    _, _, history, decode = _owned_mxfp4_kvp2_round(monkeypatch, spec_width, requests)
+    absorbed = []
+    separate_absorb = KimiK31SparseMLAAttention.forward_absorb_qkv_proj
+
+    def counted(self, *args, **kwargs):
+        absorbed.append(True)
+        return separate_absorb(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        KimiK31SparseMLAAttention, "forward_absorb_qkv_proj", counted
+    )
     folded = decode()
     assert not absorbed
     monkeypatch.setattr(
@@ -3456,9 +3472,62 @@ def test_an_owned_decode_round_folds_its_prologue_into_the_index_k_write(
     separate = decode()
     assert absorbed
     assert not torch.equal(separate[3], history[0])
-    for name, expected, got in zip(
-        ("output", "slots", "lens", "latent", "index_k"), separate, folded
-    ):
+    for name, expected, got in zip(_OWNED_ROUND_RESULTS, separate, folded):
+        assert torch.equal(got, expected), name
+
+
+@requires_gpu
+@pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
+def test_an_owned_decode_round_attends_its_gathered_query_in_place(
+    monkeypatch, spec_width, requests
+) -> None:
+    """On CDNA5 an owned (KVP) decode round's core reads the gathered query
+    rank-major where the score gather landed it (the DCP records core), bit
+    for bit the round that first lays the query out token-major, and its
+    records are packed anew as that round's dispatch packs them: neither
+    round acquires an exchange input past the score gather's. A query the
+    score gather did not carry keeps the token-major gather."""
+    from tokenspeed.runtime.layers.attention.backends.paged import dsa
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+        FULL_ATTENTION,
+    )
+
+    if not current_platform().is_cdna5:
+        pytest.skip("the gfx1250 dense decode core reads a rank-major query")
+    _, router, _, decode = _owned_mxfp4_kvp2_round(monkeypatch, spec_width, requests)
+    leaf = router.leaves[FULL_ATTENTION]
+    assert leaf._dcp_decode_records_core
+    cores, inputs = [], []
+    records_core = dsa.DSABackend._forward_dcp_records_decode
+    acquire = _ReplicatingCommBackend.acquire_exchange_input
+
+    def counted(self, **kwargs):
+        cores.append(True)
+        return records_core(self, **kwargs)
+
+    def acquired(self, nbytes, like, group):
+        inputs.append(nbytes)
+        return acquire(self, nbytes, like, group)
+
+    monkeypatch.setattr(dsa.DSABackend, "_forward_dcp_records_decode", counted)
+    monkeypatch.setattr(_ReplicatingCommBackend, "acquire_exchange_input", acquired)
+    records = decode()
+    assert cores
+    records_inputs = list(inputs)
+    cores.clear()
+    inputs.clear()
+    monkeypatch.setattr(leaf, "_dcp_decode_records_core", False)
+    dispatched = decode()
+    assert not cores
+    rows = requests * spec_width
+    assert records_inputs == inputs == [rows * (2048 * 4 + 12 * 576)]
+    for name, expected, got in zip(_OWNED_ROUND_RESULTS, dispatched, records):
+        assert torch.equal(got, expected), name
+    monkeypatch.setattr(leaf, "_dcp_decode_records_core", True)
+    monkeypatch.setattr(leaf, "dcp_decode_query_rider", lambda layer, q: None)
+    gathered_apart = decode()
+    assert not cores
+    for name, expected, got in zip(_OWNED_ROUND_RESULTS, dispatched, gathered_apart):
         assert torch.equal(got, expected), name
 
 

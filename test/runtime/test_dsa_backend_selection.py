@@ -750,16 +750,17 @@ def test_dcp_records_core_follows_the_ordinary_prefill_selection(monkeypatch, ca
     "case",
     [
         "gfx950",
+        "gfx1250",
         "verify_other_core",
         "planned",
         "bf16_cache",
     ],
 )
 def test_dcp_decode_records_core_follows_every_decode_selection(monkeypatch, case):
-    """The decode records core stands in for gfx950's dense decode core only,
-    and only where both decode selections pick it: one row per request and
-    the verify rows. A planned decode keeps its core and a BF16 cache's query
-    keeps the ordinary gather.
+    """The decode records core stands in for gfx950's or gfx1250's dense
+    decode core only, and only where both decode selections pick it: one row
+    per request and the verify rows. A planned decode keeps its core and a
+    BF16 cache's query keeps the ordinary gather.
     """
     backend, _ = _sparse_leaf_backend(
         monkeypatch,
@@ -771,10 +772,11 @@ def test_dcp_decode_records_core_follows_every_decode_selection(monkeypatch, cas
     def select(family, mode, signature, *, traits, solution):
         assert family == "attention"
         if mode == "dsa_decode":
-            other = case == "verify_other_core" and traits["q_len"] > 1
-            return SimpleNamespace(
-                name="triton_dsa_decode" if other else "gluon_dsa_decode_gfx950"
-            )
+            if case == "verify_other_core" and traits["q_len"] > 1:
+                return SimpleNamespace(name="triton_dsa_decode")
+            if case == "gfx1250":
+                return SimpleNamespace(name="gluon_dsa_decode_lse_gfx1250")
+            return SimpleNamespace(name="gluon_dsa_decode_gfx950")
         return SimpleNamespace(name=f"fake_{mode}")
 
     monkeypatch.setattr(dsa, "select_kernel", select)
@@ -783,7 +785,7 @@ def test_dcp_decode_records_core_follows_every_decode_selection(monkeypatch, cas
         virtual_block_count=17,
         shard_count=len(backend.kvp_group),
     )
-    assert backend._dcp_decode_records_core is (case == "gfx950")
+    assert backend._dcp_decode_records_core is (case in ("gfx950", "gfx1250"))
 
 
 @pytest.mark.parametrize("kvp", [1, 8])
@@ -910,8 +912,8 @@ def test_dcp_decode_records_core_on_the_real_k31_selection(monkeypatch, solution
 @pytest.mark.parametrize("kvp", [1, 8])
 def test_real_gfx1250_k31_sparse_leaf_selection(monkeypatch, kvp):
     """KVP1 remains native, while KVP8 uses the native LSE decode core,
-    gfx1250's index candidate scoring and its owned top-k share selection
-    rather than claiming gfx950's records core."""
+    whose records core writes the DCP records, gfx1250's index candidate
+    scoring and its owned top-k share selection."""
     from tokenspeed_kernel.selection import select_kernel
 
     backend = object.__new__(dsa.DSABackend)
@@ -952,4 +954,4 @@ def test_real_gfx1250_k31_sparse_leaf_selection(monkeypatch, kvp):
             "dsa_index_candidates": "gluon_dsa_index_candidates_gfx1250",
         }
     assert backend._owned_decode_topk is (kvp > 1)
-    assert not backend._dcp_decode_records_core
+    assert backend._dcp_decode_records_core is (kvp > 1)
