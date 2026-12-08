@@ -732,6 +732,7 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
     exact_activation: bool,
     block_k: int = 256,
     num_buffers: int = 3,
+    x_in_place: bool = False,
 ) -> torch.Tensor:
     """Gate/up GEMM of up to 16 tokens read straight from their top-k ids.
 
@@ -750,6 +751,8 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
         exact_activation: As for ``launch_gluon_moe_decode_warp_pipelined_gfx1250``.
         block_k: K tile, a multiple of 128 dividing K.
         num_buffers: LDS ring depth.
+        x_in_place: Cast the token rows to E4M3 in their ring slots rather
+            than in a separate tile (9-16 tokens).
 
     Returns:
         ``(tokens * top_k, N // 2)`` E4M3 output in route order: row
@@ -760,6 +763,8 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
         raise ValueError("x must be K-contiguous BF16 or FP16 rows")
     if not 0 < tokens <= 16:
         raise ValueError(f"the route-major gate/up takes 1 to 16 tokens, got {tokens}")
+    if x_in_place and tokens <= 8:
+        raise ValueError(f"the in-place E4M3 cast takes 9 to 16 tokens, got {tokens}")
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
         raise ValueError("topk_ids must be contiguous int32")
     n = _check_weight(w, w_mx_scale, k)
@@ -804,6 +809,7 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
         W_CACHE_MODIFIER=DECODE_TILES.w_cache_modifier,
         # Eight-row token slots leave LDS for one more ring slot per program.
         X_ROWS=8 if tokens <= 8 else 16,
+        X_IN_PLACE=x_in_place,
         W_KPLANE_ROWS=kplane_rows,
         num_warps=8,
     )
