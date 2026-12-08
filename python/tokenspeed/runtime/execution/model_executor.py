@@ -29,6 +29,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
+from tokenspeed_kernel.ops.gemm.cublaslt import gdn_projection_warmup
 from tokenspeed_kernel.ops.gemm.hipblaslt import (
     hipblaslt_autotune_enabled,
     hipblaslt_online_tuning,
@@ -1430,6 +1431,9 @@ class ModelExecutor:
                 ),
                 torch.no_grad(),
                 kernel_warmup(enabled=True),
+                gdn_projection_warmup(
+                    self.forward_step.capture_query_sizes() if tune_mode else ()
+                ),
                 autotune(tune_mode=tune_mode, tuning_buckets=None, round_up=None),
             ):
                 # Dummy forwards must not borrow live Engram history or masks.

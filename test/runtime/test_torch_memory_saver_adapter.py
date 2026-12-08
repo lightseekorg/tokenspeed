@@ -2758,3 +2758,62 @@ def test_qsa_rowtile_prefill_survives_sleep_and_growth():
     ):
         pytest.skip("requires SM107 and CUDA VMM memory-saver hooks")
     _run_with_cuda_memory_saver(_check_qsa_rowtile_prefill_on_cuda, timeout=300)
+
+
+def _check_cublaslt_projection_on_cuda():
+    from functools import partial
+
+    from tokenspeed_kernel.ops.gemm.cublaslt import gdn_projection_warmup
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5TextConfig
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.qwen3_5 import Qwen3_5GatedDeltaNet
+
+    torch.cuda.set_device(0)
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    region = partial(saver.named_region, "workspace")
+    register_workspace_region(region)
+    with region():
+        config = Qwen3_5TextConfig(
+            hidden_size=2560,
+            linear_num_key_heads=16,
+            linear_num_value_heads=48,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+        )
+        config.dtype = torch.bfloat16
+        gdn = Qwen3_5GatedDeltaNet(
+            config, Mapping(rank=0, world_size=1), 0, enable_fp8_attn_proj=False
+        ).to(device="cuda", dtype=torch.bfloat16)
+        weight = gdn.in_proj_qkvzba.weight
+        weight.detach().zero_().diagonal().fill_(1)
+        x = torch.randn((160, 2560), device="cuda", dtype=weight.dtype)
+    pointers = (weight.data_ptr(), x.data_ptr())
+    expected = x.cpu()
+    with torch.no_grad(), kernel_warmup(enabled=True), gdn_projection_warmup([160]):
+        gdn._forward_input_proj(x, None)
+    assert {r[1] for r in torch.cuda.tunable.get_results()} == {
+        "tn_16480_160_2560_ld_2560_2560_16480"
+    }
+    for _ in range(2):
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert _ordinary_cuda_bytes() == 0
+        saver.resume(tag="weights")
+        assert (weight.data_ptr(), x.data_ptr()) == pointers
+        with torch.no_grad():
+            main, ba = (part.cpu() for part in gdn._forward_input_proj(x, None))
+        assert torch.equal(main[:, :2560], expected)
+        assert torch.count_nonzero(main[:, 2560:]) == torch.count_nonzero(ba) == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="requires SM107 cuBLASLt and CUDA VMM memory-saver hooks",
+)
+def test_tuned_projection_survives_repeated_memory_release(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_CUBLASLT_TUNED", "1")
+    _run_with_cuda_memory_saver(_check_cublaslt_projection_on_cuda)

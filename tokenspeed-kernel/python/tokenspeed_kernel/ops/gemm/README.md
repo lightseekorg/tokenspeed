@@ -262,6 +262,22 @@ decode batch replayed from a captured graph and an eager call of the same
 shape after serving starts can differ in the last bits. Repeated TGV calls on
 the same inputs, eager or replayed, agree bit for bit.
 
+## Startup tuning of cuBLASLt projections (NVIDIA)
+
+Set `TOKENSPEED_CUBLASLT_TUNED=1` to tune a merged, unquantized BF16 GDN
+input projection on SM107 during startup. The normal warmup forward supplies
+the layer and its layout. A rank searches only 160 and 192 rows present in its
+decode graph plan. These rows were measured at K=2560 and N=16480. At 128
+rows the default remains in use.
+`--enforce-eager` and `--disable-autotune` both skip this warmup.
+
+Each key requests up to eight cuBLASLt heuristics, with at most six iterations
+and 30 ms per candidate. After warmup, Torch only looks up exact GEMM keys.
+Other shapes keep the default implementation. The tuner stores its choices in
+CPU memory. They apply to matching GEMMs in this rank regardless of caller.
+There is no tuning file. An externally configured PyTorch TunableOp takes
+precedence, including disabled tuning and an existing default results file.
+
 ## Offline-tuned BLAS solutions with TunableOp (ROCm)
 
 Dense BF16/FP16 projections that no registered kernel claims run `torch.mm`,
