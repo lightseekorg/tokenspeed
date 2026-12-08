@@ -751,7 +751,11 @@ def test_kda_backend_slot_state_is_complete():
     config, spec = _backend_config("cpu")
     config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend="auto"
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
@@ -797,7 +801,11 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     config, spec = _backend_config("cpu")
     config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend="auto"
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
