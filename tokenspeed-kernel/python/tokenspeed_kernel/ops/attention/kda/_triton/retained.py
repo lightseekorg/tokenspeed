@@ -302,6 +302,7 @@ def retained_fold_state_tile(
     DIM: tl.constexpr,
     KEYS: tl.constexpr,
     ROWS: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr = False,
 ):
     """Fold ``count`` retained records into one ``[ROWS, KEYS]`` state tile in FP32."""
     head64 = head.to(tl.int64)
@@ -347,7 +348,10 @@ def retained_fold_state_tile(
                 other=1.0,
                 eviction_policy="evict_last",
             )
-            running = tl.fma(uv[:, None], kv[None, :], running * dv[None, :])
+            if EXPLICIT_FMA:
+                running = tl.fma(uv[:, None], kv[None, :], running * dv[None, :])
+            else:
+                running = running * dv[None, :] + uv[:, None] * kv[None, :]
     tl.store(
         live_page + tile, running.to(STATE), mask=mask, eviction_policy="evict_first"
     )
@@ -429,6 +433,7 @@ def retained_fold_ended_request(
                 DIM,
                 KEYS,
                 ROWS,
+                EXPLICIT_FMA=True,
             )
 
 
@@ -1069,55 +1074,34 @@ def retained_batched_prepare_kernel(
     u = correction + slot * correction_strides[0] + layer * correction_strides[1]
     k = retained_key + slot * key_strides[0] + layer * key_strides[1]
     d = retained_decay + slot * decay_strides[0] + layer * decay_strides[1]
-    keys = tl.arange(0, KEYS)
-    key_mask = keys < DIM
-    keys64 = keys.to(tl.int64)
     for head in range(tl.program_id(2), HEADS, tl.num_programs(2)):
-        head64 = head.to(tl.int64)
         for start in range(0, DIM, ROWS):
-            values = start + tl.arange(0, ROWS)
-            value_mask = values < DIM
-            values64 = values.to(tl.int64)
-            mask = value_mask[:, None] & key_mask[None, :]
-            tile = (
-                head64 * head_stride
-                + values64[:, None] * value_stride
-                + keys64[None, :] * key_stride
+            retained_fold_state_tile(
+                source_page,
+                live_page,
+                u,
+                k,
+                d,
+                head,
+                start,
+                count,
+                head_stride,
+                value_stride,
+                key_stride,
+                correction_strides[2],
+                correction_strides[3],
+                correction_strides[4],
+                key_strides[2],
+                key_strides[3],
+                key_strides[4],
+                decay_strides[2],
+                decay_strides[3],
+                decay_strides[4],
+                STATE,
+                DIM,
+                KEYS,
+                ROWS,
             )
-            running = tl.load(source_page + tile, mask=mask, other=0).to(tl.float32)
-            # Positions past the count are identity records (decay 1, u 0,
-            # k -0), which leave every value unchanged, a zero's sign included.
-            for first in range(0, count, _FOLD_RECORDS):
-                for offset in tl.static_range(_FOLD_RECORDS):
-                    position = first + offset
-                    present = position < count
-                    pos64 = position.to(tl.int64)
-                    uv = tl.load(
-                        u
-                        + head64 * correction_strides[2]
-                        + pos64 * correction_strides[3]
-                        + values64 * correction_strides[4],
-                        mask=value_mask & present,
-                        other=0.0,
-                    )
-                    kv = tl.load(
-                        k
-                        + head64 * key_strides[2]
-                        + pos64 * key_strides[3]
-                        + keys64 * key_strides[4],
-                        mask=key_mask & present,
-                        other=-0.0,
-                    )
-                    dv = tl.load(
-                        d
-                        + head64 * decay_strides[2]
-                        + pos64 * decay_strides[3]
-                        + keys64 * decay_strides[4],
-                        mask=key_mask & present,
-                        other=1.0,
-                    )
-                    running = running * dv[None, :] + uv[:, None] * kv[None, :]
-            tl.store(live_page + tile, running.to(STATE), mask=mask)
 
 
 _MATERIALIZE_RUNTIME_ARGUMENTS = [
@@ -1223,50 +1207,31 @@ def retained_batched_materialize_kernel(
     u = correction + slot * correction_strides[0] + layer * correction_strides[1]
     k = retained_key + slot * key_strides[0] + layer * key_strides[1]
     d = retained_decay + slot * decay_strides[0] + layer * decay_strides[1]
-    keys = tl.arange(0, KEYS)
-    key_mask = keys < DIM
-    keys64 = keys.to(tl.int64)
     for head in range(tl.program_id(2), HEADS, tl.num_programs(2)):
-        head64 = head.to(tl.int64)
         for start in range(0, DIM, ROWS):
-            values = start + tl.arange(0, ROWS)
-            value_mask = values < DIM
-            values64 = values.to(tl.int64)
-            mask = value_mask[:, None] & key_mask[None, :]
-            tile = (
-                head64 * head_stride
-                + values64[:, None] * value_stride
-                + keys64[None, :] * key_stride
+            retained_fold_state_tile(
+                live_page,
+                live_page,
+                u,
+                k,
+                d,
+                head,
+                start,
+                count,
+                head_stride,
+                value_stride,
+                key_stride,
+                correction_strides[2],
+                correction_strides[3],
+                correction_strides[4],
+                key_strides[2],
+                key_strides[3],
+                key_strides[4],
+                decay_strides[2],
+                decay_strides[3],
+                decay_strides[4],
+                STATE,
+                DIM,
+                KEYS,
+                ROWS,
             )
-            running = tl.load(live_page + tile, mask=mask, other=0).to(tl.float32)
-            for first in range(0, count, _FOLD_RECORDS):
-                for offset in tl.static_range(_FOLD_RECORDS):
-                    position = first + offset
-                    present = position < count
-                    pos64 = position.to(tl.int64)
-                    uv = tl.load(
-                        u
-                        + head64 * correction_strides[2]
-                        + pos64 * correction_strides[3]
-                        + values64 * correction_strides[4],
-                        mask=value_mask & present,
-                        other=0.0,
-                    )
-                    kv = tl.load(
-                        k
-                        + head64 * key_strides[2]
-                        + pos64 * key_strides[3]
-                        + keys64 * key_strides[4],
-                        mask=key_mask & present,
-                        other=-0.0,
-                    )
-                    dv = tl.load(
-                        d
-                        + head64 * decay_strides[2]
-                        + pos64 * decay_strides[3]
-                        + keys64 * decay_strides[4],
-                        mask=key_mask & present,
-                        other=1.0,
-                    )
-                    running = running * dv[None, :] + uv[:, None] * kv[None, :]
-            tl.store(live_page + tile, running.to(STATE), mask=mask)

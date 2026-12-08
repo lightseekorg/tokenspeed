@@ -555,10 +555,6 @@ def batched_prepare(
         raise ValueError("retained preparation tensors must share a device")
     if not layers or not batch:
         return
-    # Both vendors share this Triton kernel.
-    from tokenspeed_kernel.ops.attention.kda._triton import retained
-
-    keys = triton.next_power_of_2(head_dim)
     platform = current_platform()
     splits = max(1, triton.cdiv(16 * platform.sm_count, layers * batch))
     # Many rows keep their dense base. More head parallelism keeps the
@@ -566,6 +562,45 @@ def batched_prepare(
     if platform.is_nvidia:
         splits *= 4
     splits = min(num_heads, splits)
+    if _cutedsl_fold_supported():
+        from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained_fold import (
+            cutedsl_batched_prepare,
+            cutedsl_batched_prepare_eligible,
+        )
+
+        if cutedsl_batched_prepare_eligible(
+            layers=layers,
+            batch=batch,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            history_capacity=history_capacity,
+            records=records,
+        ):
+            cutedsl_batched_prepare(
+                descriptors=descriptors,
+                group_indices=group_indices,
+                source_indices=source_indices,
+                live_indices=live_indices,
+                query_start_loc=query_start_loc,
+                record_slots=record_slots,
+                record_slot_count=record_slot_count,
+                retained_correction=retained_correction,
+                retained_key=retained_key,
+                retained_decay=retained_decay,
+                retained_slot_state=retained_slot_state,
+                prepared_round_state=prepared_round_state,
+                history_capacity=history_capacity,
+                draft_token_num=draft_token_num,
+                num_heads=num_heads,
+                conv_state_dtype=conv_state_dtype,
+                recurrent_state_dtype=recurrent_state_dtype,
+                splits=splits,
+            )
+            return
+    # Both vendors share this Triton kernel.
+    from tokenspeed_kernel.ops.attention.kda._triton import retained
+
+    keys = triton.next_power_of_2(head_dim)
     retained.retained_batched_prepare_kernel[(layers, batch, splits)](
         descriptors,
         group_indices,
