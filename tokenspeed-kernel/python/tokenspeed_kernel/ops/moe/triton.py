@@ -160,6 +160,9 @@ def triton_minimax_sigmoid_bias_topk(
     expert group; the multi-launch torch reference costs ~3x on NVIDIA
     (40us vs 13us at [1, 896] topk=16). ``hidden_states`` is only shape-
     validated by the kernel wrapper, so the logits stand in for it.
+
+    ``num_token_non_padded`` is an optional [1] INT32 device count of leading
+    rows to route; later rows get ids -1 and weights 0. None routes every row.
     """
     if out is not None and not normalize_topk_weights and out[0].dtype != torch.float32:
         raise ValueError(

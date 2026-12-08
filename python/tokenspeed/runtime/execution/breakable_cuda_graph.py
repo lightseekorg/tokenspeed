@@ -94,6 +94,11 @@ BreakOutput = torch.Tensor | tuple["BreakOutput", ...] | None
 _ambient_ctx: Any = None
 # Real leading rows of the replay in progress; see current_valid_rows.
 _replay_valid_rows: int | None = None
+# Row extent of the padded eager forward in progress; see eager_padded_forward.
+_eager_padded_rows: int | None = None
+# Inside a padded eager forward's break, nested breaks are plain calls, as in a
+# replayed break.
+_in_eager_padded_break = False
 
 
 @contextmanager
@@ -130,7 +135,8 @@ def current_valid_rows() -> int | None:
     Breaks whose kernels are indexed by the live metadata's token count -- and so
     would read past the real batch -- narrow their token-shaped inputs to this
     prefix via :func:`slice_to_real_tokens`. ``None`` during capture and on the
-    eager path, where the rows already are exactly the real ones.
+    eager path, where the rows already are exactly the real ones, except under
+    :func:`eager_padded_forward`.
     """
     return _replay_valid_rows
 
@@ -138,6 +144,65 @@ def current_valid_rows() -> int | None:
 def _set_replay_valid_rows(valid_rows: int | None) -> None:
     global _replay_valid_rows
     _replay_valid_rows = valid_rows
+
+
+@contextmanager
+def eager_padded_forward(valid_rows: int, padded_rows: int) -> Generator[None]:
+    """Run an eager forward over ``padded_rows`` rows under the padded-replay contract.
+
+    The leading ``valid_rows`` rows are real and the tail is filler (zero
+    embeddings, position 0, dummy KV slot), as in a padded bucket replay.
+    Breaks narrow their inputs to :func:`current_valid_rows` exactly as they do
+    at replay, and each break's output is landed back at ``padded_rows`` rows
+    with a zero tail, as a replay's handoff buffer and scrub leave it, so the
+    graph-side code between breaks sees the same rows either way.
+    """
+    global _eager_padded_rows, _in_eager_padded_break
+    if not 0 < valid_rows <= padded_rows:
+        raise ValueError(f"valid rows {valid_rows} outside (0, {padded_rows}]")
+    if is_breakable_capture_active() or _replay_valid_rows is not None:
+        raise RuntimeError("a padded eager forward cannot nest in a capture or replay")
+    _set_replay_valid_rows(valid_rows)
+    _eager_padded_rows = padded_rows
+    try:
+        yield
+    finally:
+        _set_replay_valid_rows(None)
+        _eager_padded_rows = None
+        _in_eager_padded_break = False
+
+
+def _run_eager_padded_break(
+    method: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> BreakOutput:
+    """Run an outermost break of a padded eager forward and land its output."""
+    global _in_eager_padded_break
+    _in_eager_padded_break = True
+    try:
+        result = method(*args, **kwargs)
+    finally:
+        _in_eager_padded_break = False
+    return _land_eager_padded(result)
+
+
+def _land_eager_padded(result: BreakOutput) -> BreakOutput:
+    """Land an eager break's output at the padded forward's rows, tail zeroed."""
+    valid_rows = _replay_valid_rows
+    padded_rows = _eager_padded_rows
+
+    def land(leaf: torch.Tensor) -> torch.Tensor:
+        if leaf.dim() == 0:
+            return leaf
+        if leaf.shape[0] == padded_rows:
+            leaf[valid_rows:].zero_()
+            return leaf
+        if leaf.shape[0] != valid_rows:
+            return leaf
+        landed = leaf.new_zeros((padded_rows, *leaf.shape[1:]))
+        landed[:valid_rows].copy_(leaf)
+        return landed
+
+    return _map_output(land, result)
 
 
 def weak_ref_tensor(t: Any) -> Any:
@@ -555,8 +620,10 @@ def break_point(method: Callable | None = None) -> Callable:
     indexer ``forward``) and it runs as an eager break under a breakable capture --
     the surrounding token-shaped compute (norms, MoE, projections, collectives) is
     captured around it automatically, while everything inside the method stays
-    eager -- or a zero-overhead direct call when not capturing. This is the one
-    decorator every model uses to mark a break. Use it bare: ``@break_point``.
+    eager -- or a direct call when not capturing (inside
+    :func:`eager_padded_forward`, one whose output lands at the padded rows). This
+    is the one decorator every model uses to mark a break. Use it bare:
+    ``@break_point``.
 
     The handoff buffer's shape/dtype/device are **inferred from the method's actual
     output** at capture time (the break runs during capture regardless), so no
@@ -587,9 +654,12 @@ def break_point(method: Callable | None = None) -> Callable:
     def decorator(method: Callable) -> Callable:
         @functools.wraps(method)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            # Zero-overhead passthrough off the capture path (no 0-row skipping here).
+            # Off the capture path a direct call (no 0-row skipping here), except the
+            # outermost break of an eager_padded_forward, whose output it lands.
             if not is_breakable_capture_active():
-                return method(*args, **kwargs)
+                if _eager_padded_rows is None or _in_eager_padded_break:
+                    return method(*args, **kwargs)
+                return _run_eager_padded_break(method, args, kwargs)
             cap = BreakableCapture.current()
 
             def resolve_dst(result: BreakOutput) -> BreakOutput:

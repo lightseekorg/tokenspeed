@@ -92,7 +92,10 @@ the shared files. A pre-commit check requires it for runtime tests that call
 registering the same `exclusive_group` run one at a time, each next to other
 files; tests that start multi-process groups use `"process-groups"`, since two
 of them sharing the GPUs can cross rendezvous ports or time out a collective,
-and a pre-commit check requires it of them.
+and a pre-commit check requires it of them. Such files run their cases on
+ranks kept for the whole file (`RankWorkers` in
+`test/runtime/rank_workers_test_utils.py`): a new rank process spends seconds
+on imports and on compiling every kernel a case launches.
 `--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
 `CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
 that host packed tasks, whose CPUs and host memory carry them, and
