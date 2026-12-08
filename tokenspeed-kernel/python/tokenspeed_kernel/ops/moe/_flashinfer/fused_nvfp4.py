@@ -1,0 +1,172 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""FP4 expert GEMMs using routes and quantized inputs produced in one launch."""
+
+from dataclasses import replace
+
+import torch
+from flashinfer.autotuner import AutoTuner
+from flashinfer.fused_moe import core
+from flashinfer.fused_moe.da_moe import DABody
+from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+from flashinfer.tllm_enums import RoutingInputMode, RoutingMethodType
+from tokenspeed_kernel.thirdparty.cute_dsl.fused_nvfp4_routing import (
+    MAX_ROUTING_ROWS,
+    fused_nvfp4_routing,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+    allocate_routing_slot,
+    private_fp4_moe_module,
+)
+
+# Only host shape/dtype descriptors survive a call. A graph owns the actual storage.
+_workspace_layouts: dict[tuple, tuple[tuple[torch.Size, torch.dtype], ...]] = {}
+
+
+def supports_fused_routing(
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    logits: torch.Tensor,
+) -> bool:
+    """Full-card BF16 top-10 routing in the supported decode row range."""
+    spec = w._spec
+    return (
+        x.ndim == 2
+        and 128 <= x.shape[0] <= MAX_ROUTING_ROWS
+        and x.shape[1] == 2560
+        and x.is_cuda
+        and torch.cuda.get_device_capability(x.device) == (10, 7)
+        and logits.shape == (x.shape[0], 512)
+        and x.device == logits.device == w.w13_input_scale_quant.device
+        and x.dtype == logits.dtype == torch.bfloat16
+        and getattr(w, "_routing_logits_dtype", torch.bfloat16) == torch.bfloat16
+        and x.is_contiguous()
+        and logits.is_contiguous()
+        and x.data_ptr() % 16 == logits.data_ptr() % 16 == 0
+        and spec.num_experts == spec.num_local_experts == 512
+        and spec.top_k == 10
+        and spec.ep_rank == 0
+        and w.intermediate_size_per_partition == 640
+        and w.gemm2_weights_fp4_shuffled.shape[1] == x.shape[1]
+        and getattr(w, "_routing_method_type", 0) == RoutingMethodType.RenormalizeNaive
+        and getattr(w, "_correction_bias", None) is None
+        and not getattr(w, "_n_group", 0)
+        and not getattr(w, "_topk_group", 0)
+        and getattr(w, "_routed_scaling_factor", 1.0) == 1.0
+        and w.w13_input_scale_quant.dtype == torch.float32
+        and w.w13_input_scale_quant.numel() == 1
+    )
+
+
+def try_fused_routing(x, w, logits, body_kwargs, *, tune_max_num_tokens):
+    """Use an existing FromLogits tactic; leave misses to the ordinary apply."""
+    rows, hidden = x.shape
+    spec = w._spec
+    device = x.device
+    packed = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=device)
+    scales = torch.empty((rows, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+    ids = torch.empty((rows, spec.top_k), dtype=torch.int32, device=device)
+    weights = logits.new_empty((rows, spec.top_k))
+    inputs = MoeRunnerInputs(
+        output=core._alloc_trtllm_moe_output(rows, hidden, False, device),
+        routing_logits=logits,
+        topk_ids=ids,
+        expert_weights=weights,
+        hidden_states=packed,
+        hidden_states_scale=scales,
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    )
+    module = private_fp4_moe_module()
+    runner = module.MoERunner(
+        module.moe_op,
+        top_k=spec.top_k,
+        num_local_experts=spec.num_local_experts,
+        dtype_act=core.deduce_trtllm_gen_tensor_dtype(packed, scales),
+        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
+            body_kwargs["gemm1_weights"], body_kwargs["gemm1_weights_scale"]
+        ),
+        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
+        hidden_size=hidden,
+        intermediate_size=w.intermediate_size_per_partition,
+        activation_type=body_kwargs["activation_type"],
+        weight_layout=core.WeightLayout.MajorK,
+        use_shuffled_weight=True,
+        num_experts=spec.num_experts,
+        num_fused_shared_experts=0,
+    )
+    tuning = runner._make_tuning_config(
+        inputs,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        tune_max_num_tokens=tune_max_num_tokens,
+        use_cuda_graph=True,
+        use_cold_l2_cache=True,
+    )
+    _, tactic = AutoTuner.get().choose_one(
+        "flashinfer::trtllm_fp4_block_scale_moe", [runner], tuning, inputs.to_list()
+    )
+    if tactic == -1:
+        return None
+    tile, config = map(int, tactic)
+    if not 1 <= tile <= 256 or config < 0:
+        return None
+    key = (device, rows, tile, config, body_kwargs["enable_pdl"])
+    layout = _workspace_layouts.get(key)
+    if layout is None and torch.cuda.is_current_stream_capturing():
+        return None
+
+    routing = allocate_routing_slot(
+        ids, weights, num_experts=spec.num_experts, tile_n=tile
+    )
+    body = DABody(tactic=config, tile_n=tile)
+    body_runner = module.DABodyRunner(runner)
+    body_inputs = replace(inputs, routing_logits=None).to_list()
+    fused_nvfp4_routing(
+        logits,
+        x,
+        w.w13_input_scale_quant,
+        packed=packed,
+        scales=scales.view(torch.uint8),
+        ids=ids,
+        weights=weights,
+        routing=routing,
+        enable_pdl=body_kwargs["enable_pdl"],
+    )
+    if layout is None:
+        workspace = tuple(
+            t if isinstance(t, torch.Tensor) else torch.from_dlpack(t)
+            for t in body_runner.prepare_body(body_inputs, body, routing, **body_kwargs)
+        )
+        if (
+            len(workspace) != 7
+            or workspace[4].shape[-1] != hidden
+            or workspace[4].dtype != x.dtype
+        ):
+            raise RuntimeError("Unexpected FlashInfer NVFP4 body workspace layout")
+        _workspace_layouts[key] = tuple((t.shape, t.dtype) for t in workspace)
+    else:
+        workspace = tuple(
+            torch.empty(shape, dtype=dtype, device=device) for shape, dtype in layout
+        )
+    body_runner.forward_from_metadata(
+        body_inputs, body, routing, workspace, **body_kwargs
+    )
+    return workspace[4], weights, routing.expanded_idx_to_permuted_idx

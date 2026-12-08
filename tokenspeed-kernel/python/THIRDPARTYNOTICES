@@ -121,6 +121,9 @@ Apache License, Version 2.0
 
 Copyright 2023-2024 SGLang Team
 
+The CuTe DSL fused NVFP4 routing frontend adapts the cluster routing algorithm
+from SGLang q38_fused_routing.cuh (c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd).
+
 Licensed under the Apache License, Version 2.0, whose full license text is available below.
 
 ================================================================================
