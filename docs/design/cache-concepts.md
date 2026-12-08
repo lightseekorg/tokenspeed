@@ -3303,8 +3303,8 @@ parameter; a group of one rank selects every row whole.
   every rank, and each rank expands them to FlatKV slots
   (`kpool_expand_pools`). The selection treats rows independently under the
   batch's `max_num_pools`, so a row selects what the whole batch selects
-  for it. The split saves about three quarters of the selection and adds a
-  fixed cost (the all-gather, the re-ordering and extra launches), so its
+  for it. The split saves each rank the other ranks' rows and adds a fixed
+  cost (the all-gather, the re-ordering and extra launches), so its
   gate weighs the selection's work, the rows times the batch's
   `max_num_pools` (the window every row's selection spans), rather than
   either alone: a short chunk over a long prefix splits, as does a long

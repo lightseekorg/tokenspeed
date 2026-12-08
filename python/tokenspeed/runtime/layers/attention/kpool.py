@@ -78,27 +78,25 @@ class KPoolPrefillPlan:
     max_num_pools: int
 
 
-# Fewer scored (row, pool) pairs, rows times the batch's max_num_pools (the
-# window every row's selection spans): a rank selecting a quarter of the rows
-# saves about three quarters of the selection, which pays for the all-gather
-# of their pool ids, the re-ordering and the extra launches (~0.25 ms a layer
-# in all) from about 2^24 pairs on. MI355X TP4 with the gfx950 row-block
-# selection, whole against split per layer: an 8K chunk with no prefix 0.43
-# against 0.32 ms, 512 rows over a 300K prefix 0.48 against 0.26 ms, but 2K
-# rows over a 16K prefix 0.20 against 0.27 ms (docs/design/cache-concepts.md,
-# "Splitting a KPool selection").
+# A prefill round splits its rows once the selection's work, rows times the
+# batch's max_num_pools (the window every row's selection spans), reaches
+# this many (row, pool) pairs. Each rank then selects only its share of the
+# rows, but the split adds a fixed cost per layer (the all-gather of the pool
+# ids, the re-ordering and extra launches) that only a large enough
+# selection repays. Measured on the current selection kernels; re-measure
+# when they change (docs/design/cache-concepts.md, "Splitting a KPool
+# selection").
 _PREFILL_SPLIT_MIN_ROW_POOLS = 1 << 24
 
 
-# Fewer decode rows: a rank scoring a quarter of every row's pages saves less
-# than its candidate selection, the all-gather and the merge add (20-30 us a
-# layer on MI355X TP4 with the gfx950 Gluon scorer). The saving grows with
-# the rows' histories, which a captured graph cannot see: a split pays from
-# about 32 MTP verify rows at 600K tokens a request, 48 at 300K, 96 at 200K
-# and 160-192 at 150K, and up to 192 rows never at 100K or less. Over logged
-# agentic-coding decode batches (median histories of 145K-180K tokens), 96
-# rows costs the least per step; 48 rows costs about 3 us a layer more
-# (docs/design/cache-concepts.md, "Splitting a KPool selection").
+# A decode round splits its rows' pages once it has this many rows. Each rank
+# then scores only its share of every row's pages, a saving that grows with
+# the rows and their histories, but the split adds a fixed cost per layer
+# (the candidate selection, the all-gather and the merge). A captured graph
+# sees only its row count, not the histories, so the gate is a row count
+# chosen for typical serving histories. Measured on the current selection
+# kernels; re-measure when they change (docs/design/cache-concepts.md,
+# "Splitting a KPool selection").
 _DECODE_SPLIT_MIN_ROWS = 96
 
 
