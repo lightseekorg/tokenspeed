@@ -56,9 +56,10 @@ _NUM_XCDS = 8
 # Batches from which the whole-reduction tiles stream the projection weight
 # with non-temporal (".cs") loads: it is read once, and caching it evicts the
 # activation rows every column tile rereads. With the K3.1 dense projections
-# after it, over cold weights: 128 tokens 100.8 -> 97.3 us, 288 159.5 ->
-# 151.9; 16-32 tokens measured even or slower.
-_STREAMED_WEIGHT_MIN_TOKENS = 65
+# after it, over cold weights: 24 tokens 54.2 -> 51.6 us, 48 62.4 -> 56.9,
+# 64 64.4 -> 59.9, 128 100.8 -> 97.3, 288 159.5 -> 151.9; alone 0.5-0.7 us
+# faster at 24-64 tokens.
+_STREAMED_WEIGHT_MIN_TOKENS = 17
 
 _counter_cache: dict[tuple[int, int, int], torch.Tensor] = {}
 
