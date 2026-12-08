@@ -180,9 +180,18 @@ To share the tables, follow these steps:
 
 1. Start every instance with the same checkpoint, revision, Engram table
    layout, `--engram-group-size` (the total number of participating GPUs), and
-   `--engram-group-store` (a fresh directory on a file system they all see).
+   `--engram-group-store`, where the workers meet at startup: a fresh directory
+   on a file system they all see or, when their hosts share no file system,
+   `tcp://HOST:PORT` of a store server. Start a fresh server for each group and
+   launch, before its instances, and keep it running until they have loaded:
+
+   ```bash
+   python -m tokenspeed.runtime.models.engram_group_store --serve 10.0.0.1:29600
+   ```
+
    For example, two separately launched two-GPU instances both take
-   `--engram-group-size 4 --engram-group-store /shared/run-42/engram`. Replace
+   `--engram-group-size 4 --engram-group-store /shared/run-42/engram`, or
+   `--engram-group-size 4 --engram-group-store tcp://10.0.0.1:29600`. Replace
    `/shared/run-42/engram` with a fresh directory on your shared file system.
 2. Choose a table placement for every instance. By default, the rows occupy
    HBM. Add `--engram-host-table` on every instance to place each slice in its
@@ -191,13 +200,16 @@ To share the tables, follow these steps:
 
 The workers split the table into whole rows at CUDA allocation boundaries.
 Each GPU maps one contiguous view of all rows and loads only its own range from
-the checkpoint. A small table can have owners with empty ranges.
+the checkpoint; with `--load-format runai_streamer` it range-reads that range
+from a `gs://` or `s3://` checkpoint. A small table can have owners with empty
+ranges.
 
-The store exchanges raw CUDA FABRIC handles at startup. Exporters keep their
+The store exchanges raw CUDA FABRIC handles at startup. A TCP store has no
+authentication: serve it on a cluster-internal address. Exporters keep their
 allocations alive through a single model-wide wait for all mappings and
 checkpoint writes. Each instance then reads the rows it needs independently.
 Restart the whole group with a fresh store to replace a worker or reload
-weights.
+weights: a store that has admitted a full group rejects later workers.
 
 On Ascend 950 with DeepEP-Ascend, a single-node V4.1 engine can publish
 Engram row shards across its HCCL process group. For an eight-NPU engine,

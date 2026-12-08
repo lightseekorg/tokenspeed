@@ -1166,6 +1166,23 @@ def test_engram_host_table_server_arg():
         parser.parse_args(["--model", "x", "--engram-host-table-alloc", "thp"])
 
 
+def test_engram_group_server_args_take_tcp_stores_and_runai_streamer():
+    """Groups accept tcp:// stores and runai_streamer; bad values fail early."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    group = {"model": "x", "engram_group_size": 2}
+    for store in ("/shared/run-42/engram", "tcp://10.0.0.1:29600"):
+        for load_format in ("auto", "safetensors", "runai_streamer", "dummy"):
+            args = ServerArgs(
+                **group, engram_group_store=store, load_format=load_format
+            )
+            assert (args.engram_group_store, args.load_format) == (store, load_format)
+    with pytest.raises(ValueError, match="HOST:PORT"):
+        ServerArgs(**group, engram_group_store="tcp://10.0.0.1")
+    with pytest.raises(ValueError, match="runai_streamer or dummy loading"):
+        ServerArgs(**group, engram_group_store="tcp://10.0.0.1:29600", load_format="pt")
+
+
 def test_resolve_engram_host_alloc_follows_the_cli(monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
