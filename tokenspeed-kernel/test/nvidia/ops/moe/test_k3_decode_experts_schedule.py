@@ -175,8 +175,8 @@ def test_run_refuses_a_prefetch_table_the_batch_was_not_prepared_for(
         static.run(x, ids, live, ahead=table)
 
 
-# (rows, live rows): padded decode graphs at verify widths 1 and 8, both regimes.
-PADDED = ((4, 3), (8, 5), (16, 8), (32, 24), (64, 40), (64, 56))
+# (rows, live rows): padded decode graphs at verify widths 1, 5 and 8, both regimes.
+PADDED = ((4, 3), (8, 5), (16, 8), (20, 15), (32, 24), (40, 25), (64, 40), (64, 56))
 
 
 def test_rows_past_the_live_count_take_no_expert(experts_weights, monkeypatch):

@@ -1071,9 +1071,13 @@ values do not recompile it.
 ## Kimi-K3 TP8 decode chain (`_cute_dsl/k3_decode.py`)
 
 On Blackwell with one TP8 group shared by attention and MoE, a decode forward
-(speculative verify included) of 1-8, 16, 32, or 64 token rows that a captured
-decode graph runs takes every MoE layer through one chain of vendored CuTe DSL
-kernels (`thirdparty/cute_dsl/k3_decode`).
+(speculative verify included) of at most 64 token rows (`MAX_ROWS`, the rows the
+mailboxes hold) that a captured decode graph runs takes every MoE layer through
+one chain of vendored CuTe DSL kernels (`thirdparty/cute_dsl/k3_decode`). When
+bound, before capture, the chain compiles one variant per row count of the
+decode graphs (requests times the verify width), so the graph ladder is the row
+bucketing: the chain adds no padding, and a padded graph's filler rows take no
+expert (step 3).
 The kernels hand rows to each other through Lamport mailboxes in multicast
 symmetric memory instead of NCCL collectives:
 
@@ -1134,8 +1138,8 @@ Blackwell TRT-LLM. `supports()` in `_cute_dsl/k3_decode_support.py` (no
 MXFP4 experts behind an ungrouped sigmoid top-16 router over 896 experts, a
 linear SiTU cap, a BF16 router, PDL enabled, and no batch-invariant reduction.
 The model then binds it where both hold for every MoE layer, the node decodes
-(not a prefill-only disaggregated role), the group has multicast, and the
-decode graphs run a supported row count. Under speculative decoding the
+(not a prefill-only disaggregated role), the group has multicast, and some
+decode graph runs at most 64 rows. Under speculative decoding the
 shared expert uses the splits tuned for verify steps. Each MoE layer keeps a contiguous copy
 of its router rows and latent-down shard (about 7.7 MiB per layer at TP8)
 beside the mailboxes and scratch.

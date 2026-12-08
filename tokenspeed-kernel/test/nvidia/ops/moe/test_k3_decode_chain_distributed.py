@@ -37,13 +37,14 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     fake_quantize_fp8_groups,
 )
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
-    BATCHES,
     EXPERTS,
     HIDDEN,
     LATENT,
 )
 
 TOP_K, TP = 16, 8
+# Decode graph row counts at verify widths 1, 5 and 8, up to the chain's 64.
+BATCHES = (*range(1, 9), 10, 16, 20, 24, 32, 40, 48, 56, 63, 64)
 I_RANK, SHARED_RANK = 3072 // TP, 6144 // TP
 BETA, LINEAR_BETA, SCALE, EPS = 4.0, 25.0, 2.5, 1e-5
 # FP32 logits agree to ~1e-7; tokens whose 16th and 17th choices are closer may differ.
@@ -374,7 +375,7 @@ def test_chain_matches_the_reference_eagerly(chain, batch):
 
 # Row counts of 40 consecutive steps: every count, crossing the experts' B<=8 /
 # B>8 modes in both directions.
-SEQUENCE = random.Random(7).choices(BATCHES, k=40)
+SEQUENCE = random.Random(15).choices(BATCHES, k=40)
 assert set(SEQUENCE) == set(BATCHES)
 assert any(a <= 8 < b for a, b in zip(SEQUENCE, SEQUENCE[1:]))
 assert any(a > 8 >= b for a, b in zip(SEQUENCE, SEQUENCE[1:]))
@@ -464,8 +465,8 @@ def test_reverted_scheduling_matches_bit_for_bit(reverted, chain, reverted_chain
         _assert_equal(outputs, expected, f"step {step} ({batch} rows)")
 
 
-# (graph rows, live rows) of padded decode graphs at verify widths 1 and 8.
-PADDED = ((4, 3), (8, 2), (8, 5), (32, 24), (64, 40), (64, 56))
+# (graph rows, live rows) of padded decode graphs at verify widths 1, 5 and 8.
+PADDED = ((4, 3), (8, 2), (8, 5), (20, 15), (32, 24), (40, 25), (64, 40), (64, 56))
 
 
 @pytest.mark.parametrize("batch, live", PADDED)
@@ -774,7 +775,7 @@ def _shards(batch, device, step):
 
 # Row counts of consecutive layer-chain steps: every count, crossing the
 # experts' B<=8 / B>8 modes and the o-projection's two-shot (B>32) both ways.
-LAYER_SEQUENCE = (64, 1, 32, 64, 8, 16, 2, 3, 64, 4, 5, 6, 7, 32, 16, 64, 1)
+LAYER_SEQUENCE = (64, 1, 32, 63, 8, 16, 2, 3, 40, 4, 5, 6, 7, 24, 10, 56, 20, 48, 64, 1)
 assert set(LAYER_SEQUENCE) == set(BATCHES)
 for limit in (8, 32):
     pairs = list(zip(LAYER_SEQUENCE, LAYER_SEQUENCE[1:]))

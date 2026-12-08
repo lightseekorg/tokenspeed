@@ -389,7 +389,7 @@ def test_binding_hands_each_moe_layer_its_own_weights(monkeypatch):
     (owner,) = _Owner.built
     assert owner.kwargs == dict(
         group=("device", model.mapping.moe.tp_ep_group),
-        batches=(1, 8),
+        batches=(1, 8, 12),
         verify_width=1,
         moe_layers=2,
         beta=4.0,
@@ -499,6 +499,21 @@ def test_speculative_decoding_hands_the_chain_its_verify_width(monkeypatch):
     # Verify graphs of 1 and 8 requests run 8 and 64 rows.
     assert owner.kwargs["verify_width"] == 8
     assert owner.kwargs["batches"] == (8, 64)
+
+
+def test_a_five_token_verify_binds_every_graph_up_to_64_rows(monkeypatch):
+    layers = [_decoder(i, moe=True) for i in range(2)]
+    model = _bindable(
+        monkeypatch,
+        layers,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=5,
+        cudagraph_capture_sizes=[1, 2, 4, 8, 16],
+    )
+    assert KimiLinearForCausalLM._prepare_decode_chain(model) is True
+    (owner,) = _Owner.built
+    # The 16-request graph's 80 rows exceed the chain's mailboxes.
+    assert owner.kwargs["batches"] == (5, 10, 20, 40)
 
 
 def test_a_layer_whose_plan_excludes_the_chain_keeps_every_layer_unbound(
@@ -810,7 +825,7 @@ def test_binding_gives_every_layer_its_entry_and_exit(monkeypatch):
     (attention,) = _Attention.built
     assert attention.kwargs == dict(
         group=("device", model.mapping.attn.tp_group),
-        batches=(1, 8),
+        batches=(1, 8, 12),
         moe=_Owner.built[0],
     )
     for i, (decoder, kwargs) in enumerate(attention.layers):
@@ -837,7 +852,7 @@ def test_binding_gives_every_layer_its_entry_and_exit(monkeypatch):
         num_blocks=2,
     )
     assert model.model.decode_final == "closing"
-    assert model.model.decode_batches == (1, 8)
+    assert model.model.decode_batches == (1, 8, 12)
 
 
 @pytest.mark.parametrize(
