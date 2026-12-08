@@ -904,6 +904,79 @@ def test_index_groups_join_request_groups_that_fit_the_buffer(monkeypatch):
     assert plan.index_groups is plan.groups and plan.index_slots is plan.slots
 
 
+def test_kv_groups_join_request_groups_that_fit_the_workspace(monkeypatch):
+    """A workspace of two model lengths (``dsa_history_gather_lengths``) joins
+    consecutive request groups whose latent pages fit it into one KV group:
+    one gather lands both groups' pages, every history row at its slot, and
+    one sparse core call attends every row. The request groups stay as one
+    model length forms them, and their index-K pages land in one model
+    length as before (the index groups and slots of a one-length plan)."""
+    _gather_one_owner(monkeypatch)
+    apart = _history_backend(11)
+    _init_history(apart)
+    apart = apart.history_prefill_plan()
+    backend = _history_backend(0)
+    backend._history_lengths = 2
+    backend.preallocate_history_gather_workspace(11)
+    assert backend._history_workspace.rows == 24
+    _init_history(backend)
+    plan = backend.history_prefill_plan()
+    assert [g.requests for g in plan.groups] == [slice(0, 2), slice(2, 3)]
+    assert plan.index_groups is plan.groups
+    assert torch.equal(plan.index_slots, apart.slots)
+    [joined] = plan.kv_groups
+    assert joined.requests == slice(0, 3) and joined.query == slice(0, 10)
+    assert joined.send_pages == sum(g.send_pages for g in plan.groups)
+    plane = torch.arange(40, dtype=torch.float32).unsqueeze(1).expand(40, KV_DIM)
+    plane = plane.to(torch.bfloat16).unsqueeze(1).contiguous()
+    pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: plane)
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=1,
+        head_dim=KV_DIM,
+        v_head_dim=KV_DIM - 2,
+        scaling=0.5,
+        logit_cap=0.0,
+    )
+    kv = backend.gather_history_kv_pages(layer, pool, joined)
+    torch.testing.assert_close(
+        kv[plan.slots], plane[_history_rows(slice(0, 3))], rtol=0, atol=0
+    )
+    rows = sum(EXTEND)
+    topk = torch.full((rows, 4), -1, dtype=torch.int32)
+    topk[:, 0] = plan.slots[torch.tensor([5, 5, 5, 5, 10, 15, 15, 15, 15, 15])]
+    calls = []
+
+    def fake_prefill(**kwargs):
+        calls.append({**kwargs, "kv_cache": kwargs["kv_cache"].clone()})
+        return torch.ones((kwargs["q"].shape[0], 1, KV_DIM - 2), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(dsa, "dsa_prefill", fake_prefill)
+    out = backend.forward_sparse_prefill(
+        q=torch.randn(rows, KV_DIM, dtype=torch.bfloat16),
+        layer=layer,
+        token_to_kv_pool=pool,
+        kv_seq_lens=None,
+        topk_slots=topk,
+        topk_lens=torch.ones(rows, dtype=torch.int32),
+        max_seq_len=6,
+    )
+    assert out.shape == (rows, KV_DIM - 2)
+    [call] = calls
+    assert call["q"].shape == (rows, 1, KV_DIM)
+    assert torch.equal(call["topk_slots"], topk)
+    torch.testing.assert_close(
+        call["kv_cache"][plan.slots], plane[_history_rows(slice(0, 3))], rtol=0, atol=0
+    )
+    # Under _history_index_blocks the index-K pages land in one model length:
+    # both groups' 9 pages exceed its 6, so each group is its own index group.
+    backend._history_index_blocks = True
+    _init_history(backend)
+    plan = backend.history_prefill_plan()
+    assert plan.index_groups is plan.groups and len(plan.kv_groups) == 1
+    assert backend._history_index_k_landing().shape[0] == 12
+
+
 def _decode_arm_backend(*, num_attention_heads: int, attn_tp_size: int):
     backend = _backend(1, workspace_rows=0, index_k_format="fp8_scaled")
     backend.kernel_page_size = 64
@@ -1033,18 +1106,20 @@ def test_the_workspace_reservation_matches_the_recipe_plan(
     monkeypatch.setattr(
         dsa_configs, "dsa_kvp_history_prefill", lambda config: history_prefill
     )
-    backend = _backend(0, workspace_rows=0, index_k_format=index_k_format)
-    backend._history_prefill = history_prefill
     max_model_len = 37
-    allocated = backend.preallocate_history_gather_workspace(max_model_len)
     config = _attn_config(
         index_k_format, qcp=not history_prefill, context_len=max_model_len
     )
+    backend = _backend(0, workspace_rows=0, index_k_format=index_k_format)
+    backend._history_prefill = history_prefill
+    # As the leaf's constructor sets it, from the same config.
+    lengths = backend._history_lengths = dsa_configs.dsa_history_gather_lengths(config)
+    allocated = backend.preallocate_history_gather_workspace(max_model_len)
     assert allocated == dsa_history_gather_workspace_bytes(
         config, max_model_len=max_model_len
     )
-    # One whole history, padded to kernel pages.
-    rows = 38
+    # One whole history per model length, padded to kernel pages.
+    rows = 38 * lengths
     row_bytes = index_k_row_bytes(INDEX_HEAD_DIM, index_k_format)
 
     def planned(rows):
@@ -1065,7 +1140,7 @@ def test_the_workspace_reservation_matches_the_recipe_plan(
     config = replace(config, kernel_page_size=None)
     assert dsa_history_gather_workspace_bytes(
         config, max_model_len=max_model_len
-    ) == planned(64)
+    ) == planned(64 * lengths)
 
 
 def test_build_prefill_slots_match_the_group_history():
@@ -1195,6 +1270,45 @@ def test_the_registry_allocates_the_history_workspace_for_the_target(monkeypatch
     )
     assert target.history_gather_workspace().nbytes == planned
     assert staged == [(4, 2)]
+
+
+def test_cdna5_mxfp4_reserves_four_model_lengths_of_history(monkeypatch):
+    """On CDNA5 with an mxfp4 index-K plane the recipe plans, and the leaf
+    allocates, four model lengths of history rows; a request group still
+    takes at most one, and the index-K rows land in one."""
+    from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    config = _attn_config("mxfp4", qcp=False, context_len=37)
+    monkeypatch.setattr(
+        dsa_configs,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
+    )
+    assert dsa_configs.dsa_history_gather_lengths(config) == 1
+    one = dsa_history_gather_workspace_bytes(config, max_model_len=37)
+    monkeypatch.setattr(
+        dsa_configs,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=True),
+    )
+    assert dsa_configs.dsa_history_gather_lengths(config) == 4
+    planned = dsa_history_gather_workspace_bytes(config, max_model_len=37)
+    assert planned == 4 * one
+    target = _history_backend(0, index_k_format="mxfp4")
+    target._history_lengths = dsa_configs.dsa_history_gather_lengths(config)
+    assert target.preallocate_history_gather_workspace(37) == planned
+    assert target._history_workspace.rows == 4 * 38
+    assert target._history_group_rows == 38
+    assert target._history_index_k_landing().shape[0] == 38
+    # Another index-K format keeps one model length.
+    assert (
+        dsa_configs.dsa_history_gather_lengths(
+            _attn_config("fp8_scaled", qcp=False, context_len=37)
+        )
+        == 1
+    )
 
 
 def test_the_draft_refuses_a_workspace_of_another_geometry():

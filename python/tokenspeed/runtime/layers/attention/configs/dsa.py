@@ -166,8 +166,31 @@ def dsa_history_gather_workspace_bytes(
     )
     row_bytes = index_k_row_bytes(spec.index_head_dim, spec.index_k_format)
     if dsa_kvp_history_prefill(config):
-        return rows * max(kv_bytes, row_bytes)
+        return rows * dsa_history_gather_lengths(config) * max(kv_bytes, row_bytes)
     return rows * (kv_bytes + row_bytes)
+
+
+# A KVP prefill over gathered histories on CDNA5 with an mxfp4 index-K plane
+# (K3.1) attends runs of request groups, each at most one model length of
+# history, whose latents fit this many model lengths in one gather and one
+# sparse core call: 2.4 GB at K3.1's 1M-token length and FP8 latents, 0.84%
+# of a 215 GB arena per GPU.
+_HISTORY_GATHER_LENGTHS_CDNA5 = 4
+
+
+def dsa_history_gather_lengths(config: AttnConfig) -> int:
+    """Model lengths of history rows the gather workspace of a KVP prefill
+    over gathered histories holds (``dsa_history_gather_workspace_bytes``):
+    ``_HISTORY_GATHER_LENGTHS_CDNA5`` on CDNA5 with an mxfp4 index-K plane,
+    else one; a request group of the prefill never takes more than one."""
+    spec = config.component(DSAConfig)
+    if (
+        dsa_kvp_history_prefill(config)
+        and spec.index_k_format == "mxfp4"
+        and current_platform().is_cdna5
+    ):
+        return _HISTORY_GATHER_LENGTHS_CDNA5
+    return 1
 
 
 def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
