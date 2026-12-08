@@ -2475,7 +2475,7 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
         drafter.spec_num_steps = width - 1
         drafter.runtime_states = states
         drafter.input_buffers = buffers
-        drafter.verify_budget_policy = None
+        drafter.adaptive_verify = None
         drafter._sampled_workspace = None
         drafter.draft_model = SimpleNamespace(
             mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=1))
