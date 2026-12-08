@@ -2436,6 +2436,7 @@ fn seed_disk_write(scheduler: &mut Scheduler, quarantine: bool) {
                 cache_group_id: String::new(),
                 shared_prefix_tokens: Vec::new(),
                 peer_holder: String::new(),
+                imported_ready: false,
             }])
             .unwrap();
         let plan = scheduler.next_execution_plan(true, false);
@@ -13742,6 +13743,8 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
         replies: Arc::new(Mutex::new(Vec::new())),
         finished: Arc::new(Mutex::new(Vec::new())),
         outputs: Arc::new(Mutex::new(Vec::new())),
+        retired: Arc::new(Mutex::new(Vec::new())),
+        release_witness: None,
     };
     let device = fake_device(Layout::Single, 0, &setup);
     let _loop = EventLoop::new(
