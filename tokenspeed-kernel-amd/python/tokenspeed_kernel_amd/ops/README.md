@@ -1502,17 +1502,25 @@ are scored in one pass per request, ascending, each over its own pools.
 Scores stay in the head reduction's layout through the store, so the
 epilogue needs no LDS layout change.
 
-The second grid axis splits each row block's window over programs by
-1024-column chunks, program `j` taking chunks `j, j + splits, ...`: all
-resident programs sweep neighboring chunks together and find their keys in
-L2, while a long prefix's keys (10 MB at 300K tokens) exceed it. Two
-programs fit a CU, so a launch runs in rounds of twice the CU count; the
-split count minimizes rounds times the chunks each program scans plus a
-quarter chunk of start-up cost. A memory-capped row tile of a long prefix
-(about 1600 rows at 300K under a 512 MB cap) then fills the GPU in whole
-rounds instead of leaving a mostly idle last one. The ordered fold
-converts each tile's contributions to one thread per (row, key) and takes the
-last prefix of an in-thread inclusive scan, which adds the heads in order.
+The second grid axis splits each row block's window over programs by column
+chunks, program `j` taking chunks `j, j + splits, ...`: all resident
+programs sweep neighboring chunks together and find their keys in L2, while
+a long prefix's keys (10 MB at 300K tokens) exceed it. A chunk is a
+power-of-two number of 64-key tiles up to the 1024 staged key rows, chosen
+per launch with the split count from a cost model fit to MI355X timings:
+each CU runs `cdiv(programs, CUs)` programs, a program costs a start-up of
+12 tile scans plus its chunks, a chunk its tiles plus one tile of set-up, and
+a CU holding two programs at once finishes them in 85% of their serial time.
+A launch takes the cheapest layout, the widest chunks and then the fewest
+splits on ties. Long windows and many rows keep 1024-column chunks (a
+memory-capped row tile of a long prefix, about 1600 rows at 300K under a
+512 MB cap, fills the GPU in whole rounds instead of leaving a mostly idle
+last one), while a few row blocks over a short window take narrower chunks
+to occupy every CU: 64 rows over 2048 pools scan one 64-key tile per program
+on 256 programs, about 40% faster than two 1024-column chunks per row block.
+The ordered fold converts each tile's contributions to one thread per
+(row, key) and takes the last prefix of an in-thread inclusive scan, which
+adds the heads in order.
 
 The loop issues about as many vector instructions (widening, ReLU, head
 weights and sum, masks) as MFMA cycles and runs near a third of BF16 peak on
@@ -1521,11 +1529,12 @@ BF16 and the scores exact.
 
 #### Compile keys and offsets
 
-The row count, window offset and width, logits stride and the alignment of
-the row-metadata slices are runtime values, so serving batches compile one
-variant per head fold. Buffer loads and stores take 32-bit byte offsets from
-the first page of the cache view and of the logits; a view or logits extent
-of 2**31 bytes or more takes global loads and stores with 64-bit offsets.
+The row count, window offset and width, chunk width, logits stride and the
+alignment of the row-metadata slices are runtime values, so serving batches
+compile one variant per head fold. Buffer loads and stores take 32-bit byte
+offsets from the first page of the cache view and of the logits; a view or
+logits extent of 2**31 bytes or more takes global loads and stores with
+64-bit offsets.
 
 ### gfx950 KPool decode selection
 

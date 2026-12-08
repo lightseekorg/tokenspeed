@@ -2913,6 +2913,7 @@ def _kpool_plan_launch_metadata(grid, kernel, args):
         "workspace_rows",
         "pool_offset",
         "window_cols",
+        "chunk_cols",
     ),
     do_not_specialize_on_alignment=(
         "q",
@@ -2943,6 +2944,7 @@ def gluon_kpool_prefill_topk_fp8_plan_gfx950(
     workspace_rows,
     pool_offset,
     window_cols,
+    chunk_cols,
     PAGE_SIZE: gl.constexpr,
     PAGE_STRIDE_BYTES: gl.constexpr,
     HEAD_DIM: gl.constexpr,
@@ -2963,8 +2965,9 @@ def gluon_kpool_prefill_topk_fp8_plan_gfx950(
     pool_offset + window_cols)``, stored at ``logits[t, 0:count]`` with
     ``local_row_ends[t] = count``. Program ``(i, j)`` scores rows
     ``[i * ROWS, (i + 1) * ROWS)`` over window chunks ``j, j + splits, ...``
-    of ``CHUNK_N`` columns and shares every gathered key tile across its rows. A
-    score is ``(sum_h w[t, h] * relu(q[t, h] . k) * key_scale) *
+    of ``chunk_cols`` columns (a multiple of ``BLOCK_N`` of at most
+    ``CHUNK_N``, the staged key rows) and shares every gathered key tile
+    across its rows. A score is ``(sum_h w[t, h] * relu(q[t, h] . k) * key_scale) *
     model_scale``, its heads added in the MFMA layout's tree order or, with
     ``ORDERED_HEAD_FOLD``, in logical head order.
     """
@@ -3013,12 +3016,12 @@ def gluon_kpool_prefill_topk_fp8_plan_gfx950(
             count, ptr=local_row_ends, offsets=rows, mask=row_valid
         )
     count = gl.where(row_valid, count, 0)
-    # Program j takes every splits-th CHUNK_N columns of the window, starting
-    # with chunk j: the resident programs then sweep neighboring chunks
-    # together and share their keys in L2.
+    # Program j takes every splits-th chunk of the window, starting with
+    # chunk j: the resident programs then sweep neighboring chunks together
+    # and share their keys in L2.
     splits = gl.num_programs(1)
     # Programs whose first chunk is past every row's window store nothing.
-    if gl.max(count, axis=0) <= split * CHUNK_N:
+    if gl.max(count, axis=0) <= split * chunk_cols:
         return
 
     m_rows = (
@@ -3062,7 +3065,7 @@ def gluon_kpool_prefill_topk_fp8_plan_gfx950(
             run_lo = request + pool_offset
             run_end = run_lo + gl.max(gl.where(in_run, count, 0), axis=0)
             for chunk_start in range(
-                run_lo + split * CHUNK_N, run_end, splits * CHUNK_N
+                run_lo + split * chunk_cols, run_end, splits * chunk_cols
             ):
                 _score_kpool_window_chunk(
                     index_k_fp8,
@@ -3076,7 +3079,7 @@ def gluon_kpool_prefill_topk_fp8_plan_gfx950(
                     row_offsets,
                     model_scale,
                     chunk_start,
-                    gl.minimum(run_end, chunk_start + CHUNK_N),
+                    gl.minimum(run_end, chunk_start + chunk_cols),
                     mfma_layout,
                     dot_b_layout,
                     score_layout,

@@ -26,6 +26,7 @@ from __future__ import annotations
 import pytest
 import tokenspeed_kernel.ops.attention.kpool as attention
 import torch
+from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.numerics.torch.attention.kpool import torch_kpool_select
 from utils import assert_no_triton_compile, is_cdna4
 
@@ -36,6 +37,7 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.ops.attention.kpool import gluon as kpool_select  # isort: skip
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import sparse_mla  # isort: skip
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # isort: skip
     gluon_dsa_kpool_prefill_plan_logits_gfx950 as score_plan_logits,
 )
@@ -184,9 +186,10 @@ def _score(plan: dict, cache: _Cache, rows: slice, out, *, pool_offset, ordered)
 
 
 def test_plan_scorer_reuses_its_kernel_across_rows_prefixes_and_windows() -> None:
-    """Row counts, row offsets, window offsets and widths follow the batch, so
-    none of them may compile the scorer again; rows of different requests
-    share program blocks."""
+    """Row counts, row offsets, window offsets and widths follow the batch,
+    and with them the launch's chunk width and splits, so none of them may
+    compile the scorer again; rows of different requests share program
+    blocks."""
     cache = _Cache(200, page_stride=23296, first_page=0, seed=3)
     plan = _plan(cache, (3000, 77, 9000), 45, seed=4)
     for ordered in (False, True):
@@ -222,6 +225,49 @@ def test_plan_scorer_reuses_its_kernel_across_rows_prefixes_and_windows() -> Non
             # Columns past a row's window keep their contents.
             for row in range(out.shape[0]):
                 assert out[row, int(local_ends[row]) :].isnan().all(), case
+
+
+def test_plan_scorer_scores_are_bitwise_equal_across_chunk_widths() -> None:
+    """The launch's chunk width and splits follow the row count (few rows over
+    a short window take narrow chunks to occupy every CU), but a row's scores
+    do not depend on the rows launched with it, and no width compiles the
+    scorer again."""
+    cache = _Cache(140, page_stride=23296, first_page=0, seed=9)
+    plan = _plan(cache, (6000,), 2048, seed=10)
+    width = 2048
+    cols = plan["pool_workspace_slots"].numel()
+    units = sparse_mla._device_compute_units(torch.cuda.current_device())
+    row_sets = (slice(0, 2048), slice(2040, 2048), slice(1000, 1100))
+    chunk_widths = {
+        sparse_mla._kpool_plan_layout(
+            triton.cdiv(rows.stop - rows.start, 8), cols, units
+        )[0]
+        for rows in row_sets
+    }
+    assert len(chunk_widths) == len(row_sets), chunk_widths
+    for ordered in (False, True):
+        out = torch.empty((8, 64), device=_DEVICE)
+        _score(plan, cache, slice(0, 8), out, pool_offset=0, ordered=ordered)
+
+    with assert_no_triton_compile(plan_kernel):
+        for ordered in (False, True):
+            full = torch.zeros((2048, width), device=_DEVICE)
+            _score(plan, cache, row_sets[0], full, pool_offset=0, ordered=ordered)
+            for rows in row_sets[1:]:
+                part = torch.zeros((rows.stop - rows.start, width), device=_DEVICE)
+                local_ends = _score(
+                    plan, cache, rows, part, pool_offset=0, ordered=ordered
+                )
+                _assert_window_matches(
+                    cache,
+                    plan,
+                    rows,
+                    part,
+                    local_ends,
+                    pool_offset=0,
+                    window_cols=width,
+                )
+                assert torch.equal(part, full[rows]), (rows, ordered)
 
 
 def test_plan_scorer_addresses_cache_and_logits_past_2_31() -> None:

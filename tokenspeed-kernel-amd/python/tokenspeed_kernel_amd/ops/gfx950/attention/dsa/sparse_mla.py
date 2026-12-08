@@ -216,17 +216,22 @@ _FP8_ROWS_PREFILL_TILES = {32: (128, 2048)}
 # CU the two programs _BF16_PREFILL_WAVES_PER_EU keeps resident, else the last.
 _MXFP4_PREFILL_TILES = {32: ((16, 64, 2048, 4), (16, 64, 1024, 4), (8, 128, 1024, 3))}
 # KPool plan prefill scorer (gluon_kpool_prefill_topk_fp8_plan_gfx950): a
-# program shares each 64-key tile across 8 query rows (256 BF16 MFMA rows).
+# program shares each 64-key tile across 8 query rows (256 BF16 MFMA rows)
+# and scans column chunks of up to 1024 staged key rows.
 _KPOOL_PLAN_ROWS = 8
 _KPOOL_PLAN_BLOCK_N = 64
 _KPOOL_PLAN_CHUNK_N = 1024
 _KPOOL_PLAN_NUM_STAGES = 3
 _KPOOL_PLAN_NUM_WARPS = 4
 _KPOOL_PLAN_WAVES_PER_EU = 2
-_KPOOL_PLAN_PROGRAMS_PER_CU = 2
-# A program's start-up cost (query load, slot and scale staging, pipeline
-# fill) in chunk scan times, for choosing column splits.
-_KPOOL_PLAN_PROGRAM_OVERHEAD_CHUNKS = 0.25
+# Launch cost model (_kpool_plan_layout), in 64-key tile scan times, fit to
+# MI355X timings: a program's start-up (row metadata and query loads) and a
+# chunk's set-up (slot and scale staging, pipeline fill) take fixed times,
+# and a CU running two programs at once (waves_per_eu=2) finishes them in 85%
+# of their serial time.
+_KPOOL_PLAN_PROGRAM_OVERHEAD_TILES = 12
+_KPOOL_PLAN_CHUNK_OVERHEAD_TILES = 1
+_KPOOL_PLAN_SHARED_CU_PERCENT = 85
 _FP8_ROWS_DECODE_NUM_STAGES = 2
 # Slots and stages a decode program takes per pass over a balanced run.
 _FP8_ROWS_DECODE_RUN_CHUNK_N = 512
@@ -6182,26 +6187,50 @@ def gluon_dsa_kpool_prefill_logits_gfx950(
     return out, row_ends_out
 
 
-# A pure function of a few launch sizes; memoized so a prefill layer's launch
-# does not rescan every split count on the host.
+# A pure function of a few launch sizes; memoized so every prefill layer of a
+# batch reuses the first layer's choice.
 @lru_cache(maxsize=4096)
-def _kpool_plan_splits(
-    row_blocks: int, chunks: int, resident_programs: int, overhead_chunks: float
-) -> int:
-    """Column splits of a KPool plan scorer launch (chunk-strided).
+def _kpool_plan_layout(
+    row_blocks: int, cols: int, compute_units: int
+) -> tuple[int, int]:
+    """Chunk width and column splits of a KPool plan scorer launch.
 
-    A launch of ``row_blocks * splits`` programs runs in residency rounds of
-    ``resident_programs``; each program scans ``cdiv(chunks, splits)`` chunks
-    plus a fixed start-up cost of ``overhead_chunks`` chunks (query load,
-    staging, pipeline fill). Take the split count of the fewest modeled
-    chunk times, the smallest on ties.
+    Chunk widths are power-of-two multiples of the 64-key tile up to the
+    1024 staged key rows. A launch of ``row_blocks * splits`` programs puts
+    ``cdiv(programs, compute_units)`` on each CU, and a program scans
+    ``cdiv(chunks, splits)`` chunks of ``chunk_cols`` of the ``cols`` columns,
+    costed by the ``_KPOOL_PLAN_*`` model. Narrow chunks let a few row blocks
+    over a short window occupy every CU; wide chunks amortize the set-up over
+    long windows. Take the layout of the fewest modeled tile times: the
+    widest chunks, then the fewest splits, on ties.
     """
-
-    def modeled_time(splits: int) -> float:
-        rounds = triton.cdiv(row_blocks * splits, resident_programs)
-        return rounds * (triton.cdiv(chunks, splits) + overhead_chunks)
-
-    return min(range(1, max(chunks, 1) + 1), key=modeled_time)
+    best = None
+    chunk_cols = _KPOOL_PLAN_CHUNK_N
+    while chunk_cols >= _KPOOL_PLAN_BLOCK_N:
+        chunks = triton.cdiv(cols, chunk_cols)
+        chunk_time = (
+            chunk_cols // _KPOOL_PLAN_BLOCK_N + _KPOOL_PLAN_CHUNK_OVERHEAD_TILES
+        )
+        splits = 1
+        while splits <= chunks:
+            program_chunks = triton.cdiv(chunks, splits)
+            programs = row_blocks * splits
+            program_time = (
+                _KPOOL_PLAN_PROGRAM_OVERHEAD_TILES + program_chunks * chunk_time
+            )
+            percent = _KPOOL_PLAN_SHARED_CU_PERCENT if programs > compute_units else 100
+            time = triton.cdiv(programs, compute_units) * program_time * percent
+            if best is None or time < best[0]:
+                best = (time, chunk_cols, splits)
+            # Split counts short of the next one that gives each program fewer
+            # chunks only add programs.
+            splits = (
+                triton.cdiv(chunks, program_chunks - 1)
+                if program_chunks > 1
+                else chunks + 1
+            )
+        chunk_cols //= 2
+    return best[1], best[2]
 
 
 def gluon_dsa_kpool_prefill_plan_logits_gfx950(
@@ -6352,18 +6381,15 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
     if workspace_rows * pool_workspace_slots.element_size() >= 2**31:
         raise ValueError("KPool plan scorer requires fewer than 2**28 workspace rows")
 
-    # No row's window extends past the workspace, so splits divide only the
-    # columns some row can reach.
+    # No row's window extends past the workspace, so chunks and splits divide
+    # only the columns some row can reach.
     scored_cols = max(min(window_cols, workspace_rows - pool_offset), 1)
     row_blocks = triton.cdiv(tokens, _KPOOL_PLAN_ROWS)
     device_index = q.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    splits = _kpool_plan_splits(
-        row_blocks,
-        triton.cdiv(scored_cols, _KPOOL_PLAN_CHUNK_N),
-        _KPOOL_PLAN_PROGRAMS_PER_CU * _device_compute_units(device_index),
-        _KPOOL_PLAN_PROGRAM_OVERHEAD_CHUNKS,
+    chunk_cols, splits = _kpool_plan_layout(
+        row_blocks, scored_cols, _device_compute_units(device_index)
     )
     gluon_kpool_prefill_topk_fp8_plan_gfx950[(row_blocks, splits)](
         q,
@@ -6386,6 +6412,7 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
         workspace_rows,
         pool_offset,
         scored_cols,
+        chunk_cols,
         PAGE_SIZE=page_size,
         PAGE_STRIDE_BYTES=cache_page_stride_bytes,
         HEAD_DIM=q.shape[2],
