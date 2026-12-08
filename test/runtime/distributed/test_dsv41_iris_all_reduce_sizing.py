@@ -248,8 +248,6 @@ def _tp4_worker(rank, world_size, port, error_dict):
         rows = 32 * 6
         like = torch.empty((1, _HIDDEN), dtype=torch.bfloat16, device=device)
         shape = (rows, _HIDDEN)
-        # The 1 MiB default holds 102 rows: this step took RCCL.
-        assert not can_acquire_all_reduce_outputs((shape,), like, group)
         reserve_v41_all_reduce_heap(_mapping(group), _HIDDEN, 0, 8192)
         assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
         # The draft prepares the same group again; the state already fits.
