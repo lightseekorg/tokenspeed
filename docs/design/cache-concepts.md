@@ -2515,7 +2515,8 @@ physical allocation as before, without changing that capacity. A stage with
 fewer planes can leave memory unused because another stage limits the shared
 capacity. Fixed workspaces are charged once; they do not shrink automatically
 with the number of local layers. Offload retains its host-history and fixed
-hot-pool constraints and requires a complete field policy.
+hot-pool constraints and requires a complete field policy. PP budgets offload
+hash workspace using the device on which the stage allocates its arena.
 
 The agreement callback is supplied by the runtime, keeping recipe tests free
 of process-group dependencies. A local budget error is collected before any

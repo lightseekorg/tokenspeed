@@ -216,6 +216,11 @@ def test_w8_hash_compacted_copy_graph(monkeypatch, low_smem):
     slots, shared = offload.hash_geometry(queries, topk)
     if low_smem:
         assert (slots, shared) == (32768, False)
+    else:
+        limit = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).shared_memory_per_block_optin
+        assert (slots, shared) == ((24576, True) if limit >= 229568 else (32768, False))
 
     hits, misses_per_query = 1792, 256
     hit_ids = torch.arange(1, hits + 1, dtype=torch.int64)
