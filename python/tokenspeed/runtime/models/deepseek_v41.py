@@ -1394,7 +1394,27 @@ class DeepseekV41Indexer(nn.Module):
         *,
         precomputed_weights: torch.Tensor | None,
     ) -> tuple[torch.Tensor | IndexQueryInput, torch.Tensor]:
-        """qr is BF16, or E4M3 codes with their group-32 qr_scale."""
+        """Project indexer queries and head weights.
+
+        Args:
+            x: Token hidden states used by ``weights_proj`` when
+                ``precomputed_weights`` is ``None`` and to determine output
+                dtype when ``qr_scale`` is provided.
+            qr: Query representation tensor, either BF16 or E4M3 codes
+                paired with their group-32 ``qr_scale``.
+            qr_scale: Optional group-32 block scales for E4M3 ``qr``, or
+                ``None`` when ``qr`` is BF16.
+            positions: Per-token rotary position indices.
+            rotary: Rotary embedding applied to projected indexer queries.
+            precomputed_weights: Optional tensor of precomputed indexer head
+                weights; ``None`` computes the weights with ``weights_proj``.
+
+        Returns:
+            Tuple of ``(query, weights)`` produced by
+            ``query_from_projections``, where ``query`` is the projected
+            indexer query tensor or a deferred ``IndexQueryInput`` and
+            ``weights`` holds the indexer head weights.
+        """
         q, _ = self.wq_b(
             qr,
             block_scale=qr_scale,
