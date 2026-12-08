@@ -1339,11 +1339,11 @@ def test_cdna5_decode_rounds_project_the_index_keys_with_the_a_rows(
 
 @requires_gpu
 def test_cdna5_k31_tp8_decode_rounds_pack_where_the_gemms_agree(monkeypatch) -> None:
-    """At K3.1's TP8 shapes a decode round of 65-128 rows also projects in one
-    GEMM over the packed projection: it runs the separate qkv/gate and indexer
-    GEMMs' tiles there, so the a-rows and the index keys and head weights are
-    theirs bit for bit. Rounds of 17-64 rows and past 128 keep the separate
-    projections."""
+    """At K3.1's TP8 shapes a decode round of 65-128 or 193-511 rows also
+    projects in one GEMM over the packed projection: it sums K as the
+    separate qkv/gate and indexer GEMMs do there, so the a-rows and the index
+    keys and head weights are theirs bit for bit. Rounds of 17-64 and 129-192
+    rows keep the separate projections."""
     from tokenspeed_kernel.ops import gemm
 
     torch.manual_seed(0)
@@ -1381,7 +1381,7 @@ def test_cdna5_k31_tp8_decode_rounds_pack_where_the_gemms_agree(monkeypatch) -> 
     )
     comm = SimpleNamespace(pre_attn_comm=lambda x, ctx: x)
     ctx = SimpleNamespace(num_extends=0)
-    for rows in (64, 65, 72, 96, 128, 129):
+    for rows in (64, 65, 72, 96, 128, 129, 192, 193, 288, 511):
         hidden = torch.randn(rows, 7168, device="cuda", dtype=torch.bfloat16)
         with torch.no_grad():
             attention.forward(
@@ -1396,7 +1396,7 @@ def test_cdna5_k31_tp8_decode_rounds_pack_where_the_gemms_agree(monkeypatch) -> 
         q_a, latent, gate, keys = calls.pop()
         for got, want in zip((q_a, latent, gate), expected):
             assert torch.equal(got, want)
-        if 65 <= rows <= 128:
+        if 65 <= rows <= 128 or 193 <= rows <= 511:
             assert torch.equal(keys, want_keys)
         else:
             assert keys is None
