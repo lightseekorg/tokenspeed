@@ -3275,19 +3275,6 @@ parameter; a group of one rank selects every row whole.
   keys); a split hands every rank the same selection instead. Neither
   fixes the order of a row's pools, which the radix selectors emit in a
   run-dependent order.
-* **When it pays.** The gates (`splits_prefill_rows`,
-  `splits_decode_pages`) read host values equal on every rank. On MI355X
-  TP4 with the current kernels, a prefill selection costs a fixed ~0.14 ms
-  per 8192-pool scoring window plus a per-row share, so only rounds of
-  1024 rows or more split (an 8K chunk at a 300K prefix: 14.3 to 4.0 ms
-  per layer, its ~0.1 ms gather included); below ~600 rows a quarter of
-  the rows takes as long as all of them. A decode split adds ~40 us per layer (the
-  candidate gather, merge and extra launches) and saves more from one
-  verify request (4 rows) on: 88 to 64 us per layer at one request over
-  150K tokens, 393 to 131 us at 24. It pays that much for little on a
-  decode round over short histories, which a captured graph cannot tell
-  apart. The gates follow the selection kernels' costs: re-measure them
-  when the kernels change.
 
 ## Code placement
 
