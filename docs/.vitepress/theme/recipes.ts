@@ -809,6 +809,61 @@ export const recipes: Recipe[] = [
           "  --output /dev/null --write-out '%{http_code}\\n' \\",
           "  http://127.0.0.1:8000/readiness"
         ].join("\n")
+      },
+      {
+        id: "amd",
+        platforms: ["mi355x"],
+        topology: "4 or 8 GPUs",
+        weights: "MXFP8 (NVFP4 experts converted on load)",
+        bin: "ts serve",
+        env: ["AITER_FLYDSL_FORCE_REDUCE=1"],
+        setup: ["model_dir=$(hf download MiniMaxAI/MiniMax-M3.1-Flash --quiet)"],
+        model: '"$model_dir"',
+        args: [
+          "--tensor-parallel-size 4",
+          "--dtype bfloat16",
+          "--kv-cache-dtype bfloat16",
+          "--attention-backend triton",
+          "--moe-backend aiter_mxfp8",
+          "--max-model-len 10240",
+          "--max-total-tokens 655360",
+          "--max-num-seqs 64",
+          "--chunked-prefill-size 512",
+          "--disable-prefill-graph",
+          "--max-cudagraph-capture-size 64",
+          "--cudagraph-capture-sizes 1 2 4 8 16 32 64",
+          "--enable-prefix-caching",
+          "--disable-kvstore",
+          "--trust-remote-code",
+          "--host 0.0.0.0",
+          "--port 8000"
+        ],
+        options: [
+          {
+            id: "tp",
+            label: "Tensor parallelism",
+            default: "4",
+            choices: [
+              { id: "4", label: "4 GPUs" },
+              { id: "8", label: "8 GPUs", set: ["--tensor-parallel-size 8"] }
+            ]
+          },
+          {
+            id: "docker",
+            label: "Docker image",
+            help: "Run in the published container instead of an existing environment.",
+            default: "off",
+            on: { setup: ["docker pull lightseekorg/tokenspeed-amd:latest"] }
+          }
+        ],
+        verify: [
+          "curl --fail --silent --show-error \\",
+          "  --output /dev/null --write-out '%{http_code}\\n' \\",
+          "  http://127.0.0.1:8000/readiness"
+        ].join("\n"),
+        notes: [
+          "Target-only serving. See the recipe page for the optional AITER/FlyDSL dependencies. The MI355X selection also covers MI350X (gfx950)."
+        ]
       }
     ]
   },
