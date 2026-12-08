@@ -20,21 +20,22 @@
 
 """Sparse MLA decode over MXFP4 latent cache rows on GFX950.
 
-The rows and the per-tile products are the MXFP4 prefill kernel's
-(``mxfp4_prefill``): the latent ``q . k`` on the block-scaled
+Each 128-key tile runs the MXFP4 prefill kernel's products
+(``_mxfp4_sparse_prefill_kernel``): the latent ``q . k`` on the block-scaled
 ``v_mfma_scale_f32_16x16x128_f8f6f4`` (MXFP8 query x the cache's E2M1 codes
 and UE8M0 exponents, straight from the cache bytes), the RoPE ``q . k`` on a
-BF16 MFMA, an online softmax, and ``p . v`` as a BF16 MFMA over values the
-hardware decodes exactly (``scaled_upcast``). The schedule is the FP8 decode
-core's (``_dsa_dense_mfma_kv_kernel``) for a few query rows:
+BF16 MFMA, an online softmax, and ``p . v`` on the same block-scaled MFMA
+(the probabilities as an E4M3 head and residual against the cache's codes),
+so no value is upcast through registers and LDS. Around it, for a few query
+rows:
 
 - one launch for the attention: each CTA quantizes its 16 heads' query to
   MXFP8 in registers (the Triton kernel's in-kernel quantization), so no
   separate query kernel runs ahead of it -- or reads the packed MXFP8 query
   the MLA prologue already quantized (``quantize_store_mla_latent_mxfp4``
   with ``query_mxfp8``), so the key splits do not each quantize it again;
-- the selected 400-byte rows of the next 64-key tile are copied
-  asynchronously into a second LDS stage while the current tile computes;
+- one LDS stage: a second (100 KB of LDS) measured slower at every split
+  count, as it leaves one CTA a CU;
 - the top-k range is split across CTAs so a batch of a few rows fills the
   GPU, then the FP8 kernel's split-KV reduce merges the splits.
 
@@ -52,9 +53,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _dsa_dense_mfma_reduce_kernel,
     _dsa_dense_mfma_reduce_project_kernel,
     _dsa_online_softmax,
-    _dsa_store_output,
     _load_selected,
-    _value_output_layout,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_prefill import (
     _row_offset,
@@ -73,7 +72,7 @@ _CODE_BYTES = _KV_LORA_RANK // 2
 _GROUPS = _KV_LORA_RANK // 32
 _ROW_BYTES = _CODE_BYTES + _GROUPS + 2 * _ROPE_DIM
 _BLOCK_H = 16
-_TILE_K = 64
+_TILE_K = 128
 _MAX_SPLITS = 64
 # A packed MXFP8 decode query row: 512 E4M3 codes, 16 UE8M0 exponents, then
 # the 64 BF16 RoPE channels (``mla_mxfp8_query_bytes``).
@@ -101,10 +100,11 @@ def _issue_tile(
     blk_scales: gl.constexpr,
     blk_krope: gl.constexpr,
 ):
-    """Start the async copies of ``tile``'s selected rows into one LDS stage:
-    E2M1 codes, UE8M0 exponents and the BF16 RoPE key. Keys past the split's
-    end, past ``valid_len`` or at -1 slots copy in as zero bytes. Returns the
-    keys' row offsets, -1 where masked, which the tile's softmax mask reuses."""
+    """Start the async copies of ``tile``'s selected rows into LDS:
+    E2M1 codes (group-major), UE8M0 exponents and the BF16 RoPE key. Keys
+    past the split's end, past ``valid_len`` or at -1 slots copy in as zero
+    bytes. Returns the keys' row offsets, -1 where masked, which the tile's
+    softmax mask reuses."""
     D_V: gl.constexpr = 512
     D_ROPE: gl.constexpr = 64
     CODE_BYTES: gl.constexpr = D_V // 2
@@ -124,7 +124,7 @@ def _issue_tile(
         _row_offset(gl.where(valid, idx, 0), page_size, page_stride, ROW_BYTES),
         -1,
     )
-    row_c = gl.convert_layout(row, gl.SliceLayout(0, blk_codes))
+    row_c = gl.convert_layout(row, gl.SliceLayout(0, gl.SliceLayout(2, blk_codes)))
     row_r = gl.convert_layout(row, gl.SliceLayout(0, blk_krope))
     valid_s = row >= 0
     valid_c = row_c >= 0
@@ -133,14 +133,18 @@ def _issue_tile(
     row_c = gl.multiple_of(gl.maximum(row_c, 0), [16])
     # The BF16 view's element offset; page strides are even.
     row_r = gl.multiple_of(gl.maximum(row_r, 0), [16]) // 2
-    offs_b = gl.arange(0, CODE_BYTES, layout=gl.SliceLayout(1, blk_codes))
+    offs_g_c = gl.arange(
+        0, GROUPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, blk_codes))
+    )
+    offs_b_c = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, blk_codes)))
+    offs_codes = offs_g_c[:, None, None] * 16 + offs_b_c[None, None, :]
     offs_g = gl.arange(0, GROUPS, layout=gl.SliceLayout(1, blk_scales))
     offs_r = gl.arange(0, D_ROPE, layout=gl.SliceLayout(1, blk_krope))
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
         dest=dst_codes,
         ptr=kv,
-        offsets=row_c[None, :] + offs_b[:, None],
-        mask=valid_c[None, :],
+        offsets=row_c[None, :, None] + offs_codes,
+        mask=valid_c[None, :, None],
     )
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
         dest=dst_scales,
@@ -156,6 +160,129 @@ def _issue_tile(
     )
     gl.amd.cdna4.async_copy.commit_group()
     return row
+
+
+@gluon.jit
+def _attend_tile(
+    q_lat,
+    q_exp,
+    q_rope_dot,
+    codes,
+    scales,
+    krope,
+    valid_mma,
+    mask_h_mma,
+    m_i,
+    l_i,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    scale,
+    BLOCK_H: gl.constexpr,
+    TILE_K: gl.constexpr,
+    mfma_qk: gl.constexpr,
+    mfma_rope: gl.constexpr,
+    mfma_pv: gl.constexpr,
+):
+    """One staged tile: the scores, the online softmax and ``p . v`` on the
+    block-scaled MFMA, as ``_mxfp4_sparse_prefill_kernel`` runs them."""
+    D_V: gl.constexpr = 512
+    CODE_BYTES: gl.constexpr = D_V // 2
+    GROUPS: gl.constexpr = D_V // 32
+    KB: gl.constexpr = TILE_K // 32
+    PASS_G: gl.constexpr = 4
+    dot_codes_b: gl.constexpr = gl.DotOperandLayout(1, mfma_qk, 16)
+    k_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_codes_b, [TILE_K, GROUPS]
+    )
+    dot_krope_b: gl.constexpr = gl.DotOperandLayout(1, mfma_rope, 8)
+    dot_p_a: gl.constexpr = gl.DotOperandLayout(0, mfma_pv, 16)
+    dot_v_b: gl.constexpr = gl.DotOperandLayout(1, mfma_pv, 16)
+    p_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_p_a, [PASS_G, BLOCK_H, KB]
+    )
+    acc_h_layout: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, mfma_pv))
+    blk_exp: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [4, 1], [1, 0])
+
+    scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_qk)
+    scores = gl.amd.cdna4.mfma_scaled(
+        q_lat,
+        q_exp,
+        "e4m3",
+        codes.permute([0, 2, 1]).reshape([CODE_BYTES, TILE_K]).load(dot_codes_b),
+        scales.permute([1, 0]).load(k_scale_layout),
+        "e2m1",
+        scores,
+    )
+    rope_scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_rope)
+    rope_scores = gl.amd.cdna4.mfma(q_rope_dot, krope.load(dot_krope_b), rope_scores)
+    scores += gl.convert_layout(rope_scores, mfma_qk, assert_trivial=True)
+    probs, alpha, m_i, l_i = _dsa_online_softmax(
+        scores, valid_mma, mask_h_mma, m_i, l_i, scale
+    )
+
+    # P * 256 as an E4M3 head and its residual times 16; folding a power of
+    # two into either keeps it exact in E4M3. emax is the 32-key block's
+    # largest exponent, floored at 12 so the residual's MX exponent
+    # (emax - 12) stays non-negative.
+    p256 = probs.to(gl.float16) * 256.0
+    p_hi = p256.to(gl.float8e4nv).to(gl.float16)
+    hi_dot = gl.convert_layout(p_hi, gl.SliceLayout(0, dot_p_a))[None, :, :]
+    lo_dot = gl.convert_layout((p256 - p_hi) * 16.0, gl.SliceLayout(0, dot_p_a))[
+        None, :, :
+    ]
+    alpha_acc = gl.convert_layout(alpha, acc_h_layout)[None, :, None]
+    for pidx in gl.static_range(4):
+        exps = gl.reshape(
+            scales.slice(pidx * PASS_G, PASS_G, 0).load(blk_exp).to(gl.int32),
+            [PASS_G, KB, 32],
+        )
+        emax = gl.maximum(gl.max(exps, axis=2), 12)
+        fold = gl.reshape(
+            gl.exp2((exps - emax[:, :, None]).to(gl.float32)), [PASS_G, TILE_K]
+        ).to(gl.float16)
+        fold_dot = gl.convert_layout(fold, gl.SliceLayout(1, dot_p_a))[:, None, :]
+        probs_hi = (fold_dot * hi_dot).to(gl.float8e4nv)
+        probs_lo = (fold_dot * lo_dot).to(gl.float8e4nv)
+        # MX exponent emax restores the fold and the 8 undoes the 256; the
+        # residual's is another 4 down.
+        exp_hi = gl.convert_layout(
+            (emax - 8).to(gl.uint8), gl.SliceLayout(1, p_scale_layout)
+        )[:, None, :] + gl.zeros([PASS_G, BLOCK_H, KB], gl.uint8, layout=p_scale_layout)
+        exp_lo = exp_hi - 4
+        values = gl.amd.cdna4.load_shared_fp4_repacked(
+            codes.slice(pidx * PASS_G, PASS_G, 0), dot_v_b
+        )
+        if pidx == 0:
+            acc0 = gl.amd.cdna4.mfma_scaled(
+                probs_hi, exp_hi, "e4m3", values, None, "e2m1", acc0 * alpha_acc
+            )
+            acc0 = gl.amd.cdna4.mfma_scaled(
+                probs_lo, exp_lo, "e4m3", values, None, "e2m1", acc0
+            )
+        elif pidx == 1:
+            acc1 = gl.amd.cdna4.mfma_scaled(
+                probs_hi, exp_hi, "e4m3", values, None, "e2m1", acc1 * alpha_acc
+            )
+            acc1 = gl.amd.cdna4.mfma_scaled(
+                probs_lo, exp_lo, "e4m3", values, None, "e2m1", acc1
+            )
+        elif pidx == 2:
+            acc2 = gl.amd.cdna4.mfma_scaled(
+                probs_hi, exp_hi, "e4m3", values, None, "e2m1", acc2 * alpha_acc
+            )
+            acc2 = gl.amd.cdna4.mfma_scaled(
+                probs_lo, exp_lo, "e4m3", values, None, "e2m1", acc2
+            )
+        else:
+            acc3 = gl.amd.cdna4.mfma_scaled(
+                probs_hi, exp_hi, "e4m3", values, None, "e2m1", acc3 * alpha_acc
+            )
+            acc3 = gl.amd.cdna4.mfma_scaled(
+                probs_lo, exp_lo, "e4m3", values, None, "e2m1", acc3
+            )
+    return m_i, l_i, acc0, acc1, acc2, acc3
 
 
 @gluon.jit(
@@ -201,12 +328,11 @@ def _mxfp4_sparse_decode_kernel(
 ):
     D_V: gl.constexpr = 512
     D_ROPE: gl.constexpr = 64
-    CODE_BYTES: gl.constexpr = D_V // 2
     GROUPS: gl.constexpr = D_V // 32
-    PHASE: gl.constexpr = 128
-    PHASE_BYTES: gl.constexpr = PHASE // 2
-    PHASE_GROUPS: gl.constexpr = PHASE // 32
+    PASS_G: gl.constexpr = 4
 
+    # Scores: block-scaled 16x16x128 for the latent, BF16 16x16x32 for RoPE;
+    # both accumulate in the same 16x16 register tile.
     mfma_qk: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, 4]
     )
@@ -216,56 +342,44 @@ def _mxfp4_sparse_decode_kernel(
     mfma_s: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[4, 1]
     )
-    mfma_acc: gl.constexpr = gl.amd.AMDMFMALayout(
+    # p . v: per 32-channel group, the folded probabilities as E4M3 with an
+    # MX exponent along the keys, against the E2M1 codes.
+    mfma_pv: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
-        instr_shape=[16, 16, 32],
+        instr_shape=[16, 16, 128],
         transposed=True,
-        warps_per_cta=[1, 4],
-        tiles_per_warp=[1, 2],
+        warps_per_cta=[4, 1, 1],
     )
     softmax_layout: gl.constexpr = mfma_qk
     softmax_scalar_layout: gl.constexpr = gl.SliceLayout(1, softmax_layout)
-    blk_out_phase: gl.constexpr = _value_output_layout(BLOCK_H)
+    acc_h_layout: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, mfma_pv))
 
     dot_q_a: gl.constexpr = gl.DotOperandLayout(0, mfma_qk, 16)
-    dot_codes_b: gl.constexpr = gl.DotOperandLayout(1, mfma_qk, 16)
     q_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
         dot_q_a, [BLOCK_H, GROUPS]
     )
-    k_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
-        dot_codes_b, [TILE_K, GROUPS]
-    )
     dot_qrope_a: gl.constexpr = gl.DotOperandLayout(0, mfma_rope, 8)
-    dot_krope_b: gl.constexpr = gl.DotOperandLayout(1, mfma_rope, 8)
-    dot_p_a: gl.constexpr = gl.DotOperandLayout(0, mfma_acc, 8)
-    dot_v_b: gl.constexpr = gl.DotOperandLayout(1, mfma_acc, 8)
 
     # The query, a row per (head, 32-channel group): a lane holds a group.
     blk_q: gl.constexpr = gl.BlockedLayout([1, 32], [64, 1], [4, 1], [1, 0])
     blk_qrope: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])
     # Async row copies: 16 code bytes, 4 exponent bytes, 8 RoPE values a lane.
-    blk_codes: gl.constexpr = gl.BlockedLayout([16, 1], [16, 4], [1, 4], [0, 1])
+    blk_codes: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 16], [1, 64, 1], [2, 2, 1], [2, 1, 0]
+    )
     blk_scales: gl.constexpr = gl.BlockedLayout([4, 1], [4, 16], [1, 4], [0, 1])
     blk_krope: gl.constexpr = gl.BlockedLayout([8, 1], [8, 8], [1, 4], [0, 1])
-    # The decode: a lane upcasts one 32-value group (16 code bytes) of a key.
-    blk_packed: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [4, 1], [1, 0])
-    blk_decoded: gl.constexpr = gl.BlockedLayout([1, 32], [16, 4], [4, 1], [1, 0])
-    blk_group_scale: gl.constexpr = gl.BlockedLayout([1, 1], [16, 4], [4, 1], [1, 0])
 
-    sh_codes: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[4 * CODE_BYTES, 16]], [CODE_BYTES, TILE_K], [0, 1]
-    )
+    # Group-major codes: each group's [TILE_K, 16] bytes are contiguous, as
+    # the transposed fp4 load of the value operand needs. The scale and RoPE
+    # copies write each warp's rows contiguously; the padding between those
+    # chunks rotates the reads through the banks.
+    sh_codes: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
     sh_scales: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[16 * GROUPS, 4]], [GROUPS, TILE_K], [0, 1]
     )
     sh_krope: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[8 * D_ROPE, 8]], [D_ROPE, TILE_K], [0, 1]
-    )
-    sh_value: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[PHASE, 8]], [PHASE, TILE_K], [0, 1]
-    )
-    sh_probs: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[TILE_K, 8]], [BLOCK_H, TILE_K], [1, 0]
     )
 
     token_idx = gl.program_id(axis=0)
@@ -289,22 +403,16 @@ def _mxfp4_sparse_decode_kernel(
         num_tiles = gl.maximum(total_tiles, 1)
 
     smem_codes = gl.allocate_shared_memory(
-        gl.uint8, [2, CODE_BYTES, TILE_K], layout=sh_codes
+        gl.uint8, [GROUPS, TILE_K, 16], layout=sh_codes
     )
     smem_scales = gl.allocate_shared_memory(
-        gl.uint8, [2, GROUPS, TILE_K], layout=sh_scales
+        gl.uint8, [GROUPS, TILE_K], layout=sh_scales
     )
     smem_krope = gl.allocate_shared_memory(
-        gl.bfloat16, [2, D_ROPE, TILE_K], layout=sh_krope
+        gl.bfloat16, [D_ROPE, TILE_K], layout=sh_krope
     )
-    smem_value = gl.allocate_shared_memory(
-        gl.bfloat16, [PHASE, TILE_K], layout=sh_value
-    )
-    smem_probs = gl.allocate_shared_memory(
-        gl.bfloat16, [BLOCK_H, TILE_K], layout=sh_probs
-    )
-    # The first tile's rows are in flight while the query is quantized.
-    row_next = _issue_tile(
+    # The first tile's rows are in flight while the query is loaded.
+    row_tile = _issue_tile(
         topk_indices,
         idx_row,
         tile_start,
@@ -314,9 +422,9 @@ def _mxfp4_sparse_decode_kernel(
         kv_rope,
         page_size,
         page_stride,
-        smem_codes.index(0),
-        smem_scales.index(0),
-        smem_krope.index(0),
+        smem_codes,
+        smem_scales,
+        smem_krope,
         TOPK,
         TILE_K,
         ROW_BYTES,
@@ -391,90 +499,57 @@ def _mxfp4_sparse_decode_kernel(
         [BLOCK_H], float("-inf"), dtype=gl.float32, layout=softmax_scalar_layout
     )
     l_i = gl.full([BLOCK_H], 0.0, dtype=gl.float32, layout=softmax_scalar_layout)
-    acc0 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
-    acc1 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
-    acc2 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
-    acc3 = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=blk_out_phase)
-    value_t = smem_value.permute([1, 0])
+    acc0 = gl.zeros([PASS_G, BLOCK_H, 32], dtype=gl.float32, layout=mfma_pv)
+    acc1 = gl.zeros([PASS_G, BLOCK_H, 32], dtype=gl.float32, layout=mfma_pv)
+    acc2 = gl.zeros([PASS_G, BLOCK_H, 32], dtype=gl.float32, layout=mfma_pv)
+    acc3 = gl.zeros([PASS_G, BLOCK_H, 32], dtype=gl.float32, layout=mfma_pv)
     for i in range(num_tiles):
         tile = tile_start + i
-        cur = i % 2
-        row_cur = row_next
-        # The next tile's rows land in the other stage behind this tile's
-        # products; past the split's end the copies are fully masked.
-        row_next = _issue_tile(
-            topk_indices,
-            idx_row,
-            tile + 1,
-            tile_end,
-            valid_len,
-            kv,
-            kv_rope,
-            page_size,
-            page_stride,
-            smem_codes.index(1 - cur),
-            smem_scales.index(1 - cur),
-            smem_krope.index(1 - cur),
-            TOPK,
-            TILE_K,
-            ROW_BYTES,
-            blk_codes,
-            blk_scales,
-            blk_krope,
-        )
-        valid_mma = gl.convert_layout(row_cur, gl.SliceLayout(0, softmax_layout)) >= 0
-        gl.amd.cdna4.async_copy.wait_group(1)
-
-        codes_cur = smem_codes.index(cur)
-        scales_cur = smem_scales.index(cur)
-        scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_qk)
-        scores = gl.amd.cdna4.mfma_scaled(
+        if i > 0:
+            row_tile = _issue_tile(
+                topk_indices,
+                idx_row,
+                tile,
+                tile_end,
+                valid_len,
+                kv,
+                kv_rope,
+                page_size,
+                page_stride,
+                smem_codes,
+                smem_scales,
+                smem_krope,
+                TOPK,
+                TILE_K,
+                ROW_BYTES,
+                blk_codes,
+                blk_scales,
+                blk_krope,
+            )
+        valid_mma = gl.convert_layout(row_tile, gl.SliceLayout(0, softmax_layout)) >= 0
+        gl.amd.cdna4.async_copy.wait_group(0)
+        m_i, l_i, acc0, acc1, acc2, acc3 = _attend_tile(
             q_lat,
             q_exp,
-            "e4m3",
-            codes_cur.load(dot_codes_b),
-            scales_cur.permute([1, 0]).load(k_scale_layout),
-            "e2m1",
-            scores,
+            q_rope_dot,
+            smem_codes,
+            smem_scales,
+            smem_krope,
+            valid_mma,
+            mask_h_mma,
+            m_i,
+            l_i,
+            acc0,
+            acc1,
+            acc2,
+            acc3,
+            scale,
+            BLOCK_H,
+            TILE_K,
+            mfma_qk,
+            mfma_rope,
+            mfma_pv,
         )
-        rope_scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_rope)
-        rope_scores = gl.amd.cdna4.mfma(
-            q_rope_dot, smem_krope.index(cur).load(dot_krope_b), rope_scores
-        )
-        scores += gl.convert_layout(rope_scores, mfma_qk, assert_trivial=True)
-        probs, alpha, m_i, l_i = _dsa_online_softmax(
-            scores, valid_mma, mask_h_mma, m_i, l_i, scale
-        )
-
-        alpha_out = gl.convert_layout(alpha, gl.SliceLayout(1, blk_out_phase))
-        smem_probs.store(probs.to(gl.bfloat16))
-        probs_dot = smem_probs.load(dot_p_a)
-        for phase_idx in gl.static_range(4):
-            packed = (
-                codes_cur.slice(phase_idx * PHASE_BYTES, PHASE_BYTES, 0)
-                .permute([1, 0])
-                .load(blk_packed)
-            )
-            group_exp = (
-                scales_cur.slice(phase_idx * PHASE_GROUPS, PHASE_GROUPS, 0)
-                .permute([1, 0])
-                .load(blk_group_scale)
-            )
-            values = gl.amd.cdna4.scaled_upcast(packed, group_exp, gl.bfloat16, axis=1)
-            value_t.store(gl.convert_layout(values, blk_decoded, assert_trivial=True))
-            value_tile = gl.zeros([BLOCK_H, PHASE], dtype=gl.float32, layout=mfma_acc)
-            value_tile = gl.amd.cdna4.mfma(probs_dot, value_t.load(dot_v_b), value_tile)
-            value_tile = gl.convert_layout(
-                value_tile, blk_out_phase, assert_trivial=True
-            )
-            if phase_idx == 0:
-                acc0 = acc0 * alpha_out[:, None] + value_tile
-            elif phase_idx == 1:
-                acc1 = acc1 * alpha_out[:, None] + value_tile
-            elif phase_idx == 2:
-                acc2 = acc2 * alpha_out[:, None] + value_tile
-            else:
-                acc3 = acc3 * alpha_out[:, None] + value_tile
     gl.amd.cdna4.async_copy.wait_group(0)
 
     if SPLIT_KV:
@@ -483,21 +558,42 @@ def _mxfp4_sparse_decode_kernel(
         )
     else:
         o_base = token_idx.to(tl.int64) * stride_o_t
-    _dsa_store_output(
-        out,
-        acc0,
-        acc1,
-        acc2,
-        acc3,
-        l_i,
-        o_base,
-        stride_o_h,
-        hg_offset,
-        num_heads,
-        blk_out_phase,
-        BLOCK_H,
-        0,
-        0,
+    l_acc = gl.convert_layout(l_i, acc_h_layout)
+    inv_l = gl.where(l_acc > 0.0, 1.0 / gl.where(l_acc > 0.0, l_acc, 1.0), 0.0)
+    offs_h_o = hg_offset + gl.arange(0, BLOCK_H, layout=acc_h_layout)
+    offs_g_o = gl.arange(
+        0, PASS_G, layout=gl.SliceLayout(1, gl.SliceLayout(2, mfma_pv))
+    )
+    offs_n_o = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(1, mfma_pv)))
+    offs_o = (
+        o_base
+        + offs_h_o[None, :, None].to(tl.int64) * stride_o_h
+        + (offs_g_o[:, None, None] * 32 + offs_n_o[None, None, :]).to(tl.int64)
+    ).to(tl.int32)
+    mask_o = (offs_h_o < num_heads)[None, :, None]
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc0 * inv_l[None, :, None]).to(out.dtype.element_ty),
+        ptr=out,
+        offsets=offs_o + 0,
+        mask=mask_o,
+    )
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc1 * inv_l[None, :, None]).to(out.dtype.element_ty),
+        ptr=out,
+        offsets=offs_o + 128,
+        mask=mask_o,
+    )
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc2 * inv_l[None, :, None]).to(out.dtype.element_ty),
+        ptr=out,
+        offsets=offs_o + 256,
+        mask=mask_o,
+    )
+    gl.amd.cdna4.buffer_store(
+        stored_value=(acc3 * inv_l[None, :, None]).to(out.dtype.element_ty),
+        ptr=out,
+        offsets=offs_o + 384,
+        mask=mask_o,
     )
     if SPLIT_KV or STORE_LSE:
         lse = gl.where(l_i > 0.0, m_i + gl.log(l_i), -float("inf"))
@@ -518,11 +614,11 @@ def _mxfp4_sparse_decode_kernel(
 
 
 def mxfp4_sparse_mla_decode_num_kv_splits(tokens: int, heads: int, topk: int) -> int:
-    """Key splits per row of a decode launch, at least one 64-key tile a
+    """Key splits per row of a decode launch, at least one 128-key tile a
     split: one CTA per CU for the smallest grids, two (the kernel's LDS
     occupancy) once 32 head groups share the merge's cost. Measured at Kimi
-    TP8 (12 heads a rank, top-k 2048) on MI355X: 32 splits for 1-4 rows, 16
-    for 16-32 rows, 8 for 64 rows."""
+    TP8 (12 heads a rank, top-k 2048) on MI355X: 16 splits for 1-32 rows, 8
+    for 64 rows, 4 for 128 rows."""
     tiles = triton.cdiv(topk, _TILE_K)
     base_ctas = tokens * triton.cdiv(heads, _BLOCK_H)
     target_ctas = (

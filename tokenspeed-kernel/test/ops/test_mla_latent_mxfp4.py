@@ -793,7 +793,7 @@ def test_gluon_decode_projected_value_refuses_other_sizes():
     assert supported(tokens=128)  # four key splits
     assert not supported(tokens=256)  # two key splits: the unfused path is faster
     assert not supported(tokens=600)  # one key split: nothing to merge
-    assert not supported(topk=64)  # one 64-key tile: one split
+    assert not supported(topk=64)  # one tile: one split
 
     tokens, heads = 4, 12
     cache, q, topk_slots, topk_lens, scale = _attention_inputs(
