@@ -10,6 +10,7 @@ mempool address stability -- without touching the model or the hot path.
 import contextlib
 import dataclasses
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -1434,17 +1435,31 @@ def test_capture_survives_event_queries_on_another_thread():
     event.record()
     torch.cuda.synchronize()
     stop = threading.Event()
-    queries = []
+    poller_queried = threading.Event()
+    poller_errors: queue.Queue[Exception] = queue.Queue()
 
     def poll():
-        while not stop.is_set():
-            queries.append(event.query())
+        try:
+            event.query()
+            poller_queried.set()
+            while not stop.is_set():
+                event.query()
+        except Exception as exc:
+            poller_errors.put(exc)
+            poller_queried.set()
 
-    poller = threading.Thread(target=poll)
+    def check_poller_error():
+        try:
+            exc = poller_errors.get_nowait()
+        except queue.Empty:
+            return
+        raise exc
+
+    poller = threading.Thread(target=poll, daemon=True)
     poller.start()
     try:
-        while not queries:
-            time.sleep(0.001)
+        assert poller_queried.wait(timeout=5.0)
+        check_poller_error()
         cap = BreakableCapture(
             memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
         )
@@ -1455,7 +1470,9 @@ def test_capture_survives_event_queries_on_another_thread():
                 time.sleep(0.002)
     finally:
         stop.set()
-        poller.join()
+        poller.join(timeout=5.0)
+    assert not poller.is_alive()
+    check_poller_error()
     assert cap.num_segments > 1
     x.normal_()
     expected = (x + 1.0) * 0.5 - 2.0

@@ -432,6 +432,11 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
 
     def cuda_graph(self, graph, *, pool, stream, tag: str):
         """Capture a CUDA graph in the discardable region ``tag``."""
+        # Whole-step decode and drafter captures keep "global" mode for
+        # stricter cross-thread error detection; breakable prefill segments use
+        # capture_segment() with an explicit capture_error_mode (such as
+        # "thread_local") so pinned host-allocator background threads do not
+        # invalidate an open segment.
         return self._capture_cuda_graph(
             graph,
             pool=pool,
