@@ -83,6 +83,15 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     replace: bool | None = None
 
 
+class RequestAdmissionSession(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    """Original ordinary-Add identity, independent of Ready decode metadata."""
+
+    rid: str
+    request_generation: int
+    retirement_nonce: str
+    deadline_unix_ms: int
+
+
 class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # The input text (None on the token-id-only and input-embeds paths)
     input_text: str | None = None
@@ -159,6 +168,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     ready_reply_route: str | None = None
     # Omitted means no optional native retirement receipt was requested.
     retirement_nonce: str | None = None
+    admission_session: RequestAdmissionSession | None = None
     # array_like declaration order is the wire contract; append new fields here.
 
 

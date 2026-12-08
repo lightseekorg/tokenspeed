@@ -137,13 +137,14 @@ def stopped_gracefully(signum, frame):
 
 
 server_args, port_args, relay = connection.recv()
-if os.environ["STAND_IN"] == "stuck":
+if os.environ["STAND_IN"] in ("stuck", "initializing"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 else:
     signal.signal(signal.SIGTERM, stopped_gracefully)
 subprocess.Popen(["sleep", "300"])
 print(json.dumps({"scheduler": os.getpid(), "pdeathsig": pdeathsig.value}), flush=True)
-connection.send({"status": "ready"})
+if os.environ["STAND_IN"] != "initializing":
+    connection.send({"status": "ready"})
 time.sleep(300)
 """
 
@@ -174,7 +175,12 @@ def node_rank_1(tmp_path, stand_in, **env):
             reports.append(json.loads(line))
             if "scheduler" not in reports[-1]:
                 break
-        *schedulers, report = reports
+            if stand_in == "initializing" and len(reports) == 2:
+                break
+        if stand_in == "initializing":
+            schedulers, report = reports, {}
+        else:
+            *schedulers, report = reports
         assert len(schedulers) == 2, reports
         tree = psutil.Process(node.pid).children(recursive=True)
         yield node, schedulers, report, tree
@@ -242,3 +248,20 @@ def test_parent_death_signal_when_parent_is_already_gone():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_startup_stop_grace_bounds_a_rank_that_never_reports_ready(tmp_path):
+    with node_rank_1(tmp_path, "initializing", EXIT_GRACE_S="0.2") as (
+        node,
+        schedulers,
+        _report,
+        tree,
+    ):
+        node.terminate()
+        node.wait(timeout=20)
+        assert node.returncode != 0
+        assert not left_running(tree, timeout=5)
+        # These ranks ignored TERM. This proves bounded abort cleanup, not Drain.
+        assert not any(
+            (tmp_path / str(row["scheduler"])).exists() for row in schedulers
+        )

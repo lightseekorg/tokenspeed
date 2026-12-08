@@ -69,6 +69,16 @@ encode requests.
 The launcher snapshots each rank's environment inside its start context so
 allocator preload hooks reach the child along with the native logging defaults.
 
+The node's shutdown handler records child failure with a plain flag and guards
+signal forwarding against reentry. A second failure signal can interrupt the
+first handler on the same Python thread: a threading event or logging lock there
+can deadlock startup cleanup. Later explicit cleanup still visits ranks started
+after the first notification; the reentry guard does not suppress that cleanup.
+The same shutdown grace applies while ranks are still initializing: the ready
+wait checks cancellation, then hands expired shutdown to the launcher that owns
+process-tree cleanup. This grace starts at a stop request, not at model loading;
+a long checkpoint load can use its independent distributed/startup deadlines.
+
 What an engine registers with tells its frontend what it serves: the
 request types it takes (an encode server takes encode requests only), the
 field order of the positional structs on its wire, its role and, for a
@@ -986,6 +996,13 @@ use the existing CPU-backed persistent-buffer regions. Their addresses and
 contents survive the `weights` release/resume lifecycle; KV payload bytes keep
 the separate discard-and-rebuild policy. These allocation scopes do not add
 another execution path or change the draining order.
+The executor also supplies the kernel package's per-device persistent-buffer
+allocation context before warmup. Provider-owned launch buffers use that
+context on cache misses and growth, including FlashInfer GDN's decode aux
+indices and Hopper prefill tensormaps. They retain their existing cache and
+graph addresses; ordinary temporary outputs stay outside that context. The
+kernel package exposes only weak observations of these buffers for drained
+release/resume checks, so observation does not extend a provider's lifetime.
 Per-forward packed cache tables join the same pool when built, including
 their shared-storage views retained by the backend after the last decode.
 Live forwards and prefill capture use the same managed table factory; target

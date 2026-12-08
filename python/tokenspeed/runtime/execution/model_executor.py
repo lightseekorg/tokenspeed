@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.tuning import (
     set_autotune_max_num_tokens,
     set_autotune_process_group,
 )
+from tokenspeed_kernel.persistent import register_persistent_buffer_region
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -641,6 +642,14 @@ class ModelExecutor:
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=config.enable_memory_saver
         )
+        register_persistent_buffer_region(
+            self.device,
+            (
+                partial(self.memory_saver_adapter.named_region, "attention_state")
+                if config.enable_memory_saver
+                else None
+            ),
+        )
         self.model_runner = model_runner
         self.sampling_backend = sampling_backend
         self.attn_backend = attn_backend
@@ -1098,7 +1107,6 @@ class ModelExecutor:
             token_to_kv_pool=self.token_to_kv_pool,
             input_buffers=self.input_buffers,
             config=self.config,
-            memory_saver_adapter=self.memory_saver_adapter,
             drafter=self.drafter,
             graph_supported=self._graph_support.prefill_graph,
         )
@@ -2423,6 +2431,24 @@ class ModelExecutor:
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob
     # ------------------------------------------------------------------
 
+    def ready_decode_model_numerics(self) -> tuple[tuple[str, object], ...]:
+        """Pure startup facts for head steps and model-owned index selection."""
+        from tokenspeed.runtime.execution.numerical_choices import (
+            collect_model_decode_numerics,
+        )
+
+        return collect_model_decode_numerics(
+            self.model_runner.model,
+            dtype=self.model_runner.model_config.dtype,
+            cache_target=lambda layer_id: self.token_to_kv_pool.kv_write_target(
+                layer_id, self.runtime_states.valid_cache_lengths[:0], None
+            ),
+            max_bs=(
+                self.model_runner.server_args.max_num_seqs
+                // self.model_runner.server_args.mapping.attn.dp_size
+            ),
+        )
+
     def slot_state_exporters(self) -> tuple[SlotStateExporter, ...]:
         """The owners of per-slot state outside the cache groups, in blob order.
 
@@ -2696,7 +2722,6 @@ class ModelExecutor:
                 # this batch; the page IDs only under the diagnostic.
                 cache_metadata = build_managed_cache_metadata(
                     forward_op,
-                    memory_saver_adapter=self.memory_saver_adapter,
                     device=self.device,
                     contract=self._cache_runtime_contract,
                     num_requests=bs,

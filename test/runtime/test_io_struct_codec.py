@@ -440,3 +440,23 @@ def test_encode_request_roundtrips_with_its_feature_out_of_band():
     assert item.modality == Modality.IMAGE
     assert (item.hash, item.pad_value, item.offsets) == (9, 3, [(0, 4)])
     assert torch.equal(item.feature, feature)
+
+
+def test_ordinary_prefill_session_is_preserved_by_real_msgpack_codec():
+    from tokenspeed.runtime.engine.io_struct import RequestAdmissionSession
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    scope = RequestAdmissionSession("p-session", 73, "nonce:prefill", 1000)
+    request = TokenizedGenerateReqInput(
+        rid="p-session",
+        input_ids=[1, 2],
+        sampling_params=SamplingParams(),
+        retirement_nonce=scope.retirement_nonce,
+        admission_session=scope,
+    )
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(request), type=TokenizedGenerateReqInput
+    )
+    assert decoded.admission_session == scope
+    assert decoded.ready_generation is None
+    assert decoded.ready_deadline_unix_ms is None

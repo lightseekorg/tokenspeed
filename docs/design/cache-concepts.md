@@ -3427,3 +3427,11 @@ unusable State checkpoint eligible for an optimistic storage query.
 Query/GET still requires all Full, State and window
 objects; diverging prompts therefore cannot reuse a checkpoint solely because
 they share a group or boundary length.
+
+
+Qwen3.5 checkpoints may declare the hybrid layer schedule explicitly with
+layer_types, including nonperiodic schedules. Configuration preserves that
+schedule and its serialization; only the legacy schema derives it from a
+positive full_attention_interval. Classification requires one known label per
+physical decoder layer. A NextN draft replaces the target schedule with its
+single full-attention layer before building the cache plan.

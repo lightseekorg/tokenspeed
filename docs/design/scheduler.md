@@ -31,6 +31,13 @@ until outstanding results land.
 An abort drains those results without publishing its completed pages.
 This cancellation rule applies to all engine roles, including when the
 extra count is zero.
+
+A client cancellation after remote KV lands must not wait for a first decode
+permit. The control plane queries the scheduler's PrefillDone state, with no
+forward result in flight, and immediately applies the existing Abort event.
+The ordinary data-plane release and replica retirement fences still complete
+before its resource certificate. A transfer in progress or an already queued
+decode does not satisfy that predicate and retains its existing owner lifetime.
 Retraction relinquishes the permit once the existing in-flight guards allow
 the request to leave; readmission obtains a new one ahead of fresh work.
 

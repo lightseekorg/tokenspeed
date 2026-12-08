@@ -25,6 +25,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admission_session;
 pub mod batch_log;
 pub mod cache_ops;
 pub mod calls;

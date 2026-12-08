@@ -193,6 +193,86 @@ class PagedAttention(nn.Module):
         # Per-tensor FP8 KV-cache scales (None at unit); a non-FP8 cache ignores them.
         self.fp8_kv_scales: FP8TensorScales | None = None
 
+    def ready_decode_prologue_choices(
+        self, *, dtype: torch.dtype, target: HeadKVCache | LatentKVCache, max_bs: int
+    ) -> tuple[tuple[str, object], ...]:
+        """Resolve real decode candidates without allocating or launching kernels.
+
+        The bound pool supplies the format; model architecture names cannot
+        distinguish native, quantized, and hybrid layers. Check every legal
+        decode size because MLA changes solutions at a token-head bound.
+        """
+        from tokenspeed_kernel.registry import KernelRegistry
+        from tokenspeed_kernel.selection import select_kernel
+        from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        # Long-context rotary readers derive an offset from positions. A
+        # zero-row CPU view describes their steps without GPU work or state.
+        norm, rotary = self._steps(torch.empty(0, dtype=torch.int64, device="cpu"))
+        latent = isinstance(target, LatentKVCache)
+        operation = "mla_prologue" if latent else "gqa_prologue"
+        if latent:
+            traits = {
+                "expanded": False,
+                "full_write": True,
+                "kv_format": target.format.value,
+                "kv_convert": target.format is KVCacheFormat.NATIVE
+                and target.kv_cache.dtype != dtype,
+                "rope_style": "none" if rotary is None else rotary.style.value,
+                "sanitize": target.sanitize,
+                "store": True,
+            }
+            features = frozenset()
+        else:
+            traits = {
+                "head_dim": self.head_dim,
+                "has_norm": isinstance(norm, HeadNorm),
+                "relative_norm": isinstance(norm, RelativeHeadNorm),
+                "kv_conv": "none",
+                "kv_format": target.format.value,
+                "kv_convert": target.format is KVCacheFormat.NATIVE
+                and target.k_cache.dtype != dtype,
+                "mrope": rotary is not None and rotary.mrope is not None,
+                "partial_rotary": rotary is not None
+                and rotary.rotary_dim != self.head_dim,
+                "return_kv": False,
+                "rope_style": "none" if rotary is None else rotary.style.value,
+            }
+            features = (
+                frozenset({"materialized_qk_norm"})
+                if isinstance(norm, HeadNorm) and norm.round_before_rope
+                else frozenset()
+            )
+        selected = set()
+        for bs in range(1, max_bs + 1):
+            selected.add(
+                select_kernel(
+                    "attention",
+                    operation,
+                    format_signature(
+                        **{"query" if latent else "q": dense_tensor_format(dtype)}
+                    ),
+                    features=features,
+                    traits={**traits, "token_heads": bs * self.tp_q_head_num},
+                    solution=None,
+                    override=None,
+                ).name
+            )
+        facts = [(operation, tuple(sorted(selected)))]
+        if any(
+            KernelRegistry.get().get_by_name(name).solution == "composite"
+            for name in selected
+        ):
+            if latent and target.format is KVCacheFormat.FP8:
+                facts.append(kernel_choice("embedding", "rope_mla", None))
+            elif rotary is not None:
+                facts.append(kernel_choice("embedding", "rope", None))
+            if not latent and norm is not None:
+                facts.append(kernel_choice("layernorm", "qk_rmsnorm", None))
+        return tuple(facts)
+
     def load_kv_cache_scale(self, name: str, scale: torch.Tensor) -> None:
         """Take a checkpoint's key, value or shared KV-cache scale tensor."""
         if scale.numel() != 1:

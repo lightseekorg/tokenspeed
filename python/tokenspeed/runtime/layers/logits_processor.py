@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
     vocab_parallel_argmax_keys,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
 
 from tokenspeed.runtime.configs.numerics import (
@@ -312,7 +313,6 @@ def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.
 
 
 class LogitsProcessor(nn.Module):
-
     _LOGITS_AG_MAX_TOKENS = 128
     _LOGITS_AG_STATE_UNINITIALIZED = object()
     _LOGITS_AG_STATES = {}
@@ -360,6 +360,22 @@ class LogitsProcessor(nn.Module):
 
         # --logprob-order: the log-softmax behind input (prompt) logprobs.
         self.logprob_order: str = global_server_args_dict["logprob_order"]
+        self.logits_gemm_override: str | None = global_server_args_dict[
+            "logits_gemm_override"
+        ]
+        if self.logits_gemm_override is not None:
+            if (
+                not isinstance(self.logits_gemm_override, str)
+                or not self.logits_gemm_override
+                or self.logits_gemm_override.strip() != self.logits_gemm_override
+            ):
+                raise ValueError(
+                    "A logits GEMM override requires a nonempty kernel name"
+                )
+            if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
+                raise ValueError(
+                    "A logits GEMM override cannot bypass a numerics envelope"
+                )
         blockwise_order = BLOCKWISE_LOGPROB_ORDERS.get(self.logprob_order)
         if blockwise_order is not None and config.vocab_size % blockwise_order[0] != 0:
             # The logits every logprob reads are sliced to config.vocab_size
@@ -1271,9 +1287,17 @@ class LogitsProcessor(nn.Module):
         """This rank's LM-head GEMM: ``[rows, vocab shard]`` raw logits."""
         quant_method = getattr(lm_head, "quant_method", None)
         if should_apply_lm_head_quant_method(lm_head, quant_method):
+            if self.logits_gemm_override is not None:
+                raise ValueError(
+                    "A logits GEMM override requires an unquantized LM head"
+                )
             return quant_method.apply(lm_head, hidden_states, embedding_bias)
         if not hasattr(lm_head, "weight"):
             # GGUF models
+            if self.logits_gemm_override is not None:
+                raise ValueError(
+                    "A logits GEMM override requires a dense LM-head weight"
+                )
             return quant_method.apply(lm_head, hidden_states, embedding_bias)
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -1298,6 +1322,23 @@ class LogitsProcessor(nn.Module):
                 lm_head, hidden_states.to(lm_head.weight.dtype), embedding_bias
             )
         cast_hidden = hidden_states.to(lm_head.weight.dtype)
+        if self.logits_gemm_override is not None:
+            global_override = resolve_kernel_override("gemm", "mm", None)
+            if (
+                global_override is not None
+                and global_override != self.logits_gemm_override
+            ):
+                raise ValueError(
+                    "The logits GEMM override conflicts with the global GEMM override"
+                )
+            return kernel_mm(
+                cast_hidden,
+                lm_head.weight,
+                bias=embedding_bias,
+                override=self.logits_gemm_override,
+            )
+        if resolve_kernel_override("gemm", "mm", None) is not None:
+            return kernel_mm(cast_hidden, lm_head.weight, bias=embedding_bias)
         if current_platform().is_amd:
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:

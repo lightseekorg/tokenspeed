@@ -288,9 +288,23 @@ struct TraceConfig {
     provider: Option<ts_control::trace::TraceProvider>,
 }
 
+/// Agree on optional CPU-only session history before any rank registers or serves.
+fn admission_session_book(settings: Option<(usize, usize, u64)>, ranks: &mut Ranks)
+    -> Result<Option<ts_control::admission_session::SessionBook>, HostError>
+{
+    let local = serde_json::to_vec(&settings).map_err(|error| HostError::Interpreter(error.to_string()))?;
+    let policies = ranks.mesh.all_gather(&ranks.replica, &local)?;
+    if policies.iter().any(|policy| policy != &local) {
+        return Err(HostError::Interpreter("admission session policy differs across physical replica ranks".into()));
+    }
+    settings.map(|(count, bytes, lifetime)| ts_control::admission_session::SessionBook::new(count, bytes, lifetime))
+        .transpose().map_err(HostError::Interpreter)
+}
+
 /// What `rust_host.HostConfig` carries.
 struct HostConfig {
     decode_ready: Option<ts_control::ready::Settings>,
+    admission_sessions: Option<(usize, usize, u64)>,
     handshake_address: String,
     engine_index: u16,
     ready_response: Vec<u8>,
@@ -551,6 +565,16 @@ impl HostConfig {
                         max_output_messages: ready.getattr("max_output_messages")?.extract()?,
                         request_timeout_ms: ready.getattr("request_timeout_ms")?.extract()?,
                     })
+                }
+            },
+            admission_sessions: {
+                let sessions = config.getattr("admission_sessions")?;
+                if sessions.is_none() { None } else {
+                    let version: u32 = sessions.getattr("version")?.extract()?;
+                    if version != 1 { return Err(pyo3::exceptions::PyValueError::new_err("unsupported admission session config version")); }
+                    Some((sessions.getattr("max_admission_sessions")?.extract()?,
+                        sessions.getattr("max_admission_session_bytes")?.extract()?,
+                        sessions.getattr("request_timeout_ms")?.extract()?))
                 }
             },
             handshake_address: config.getattr("handshake_address")?.extract()?,
@@ -1060,6 +1084,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             "Decode Ready policy differs across ranks participating in a forward".into(),
         ));
     }
+    let admission_sessions_enabled = config.admission_sessions.is_some();
+    let admission_sessions = admission_session_book(config.admission_sessions, &mut ranks)?;
+    if decode_ready_enabled && !admission_sessions_enabled {
+        return Err(HostError::Interpreter("Decode Ready requires explicit admission session bounds".into()));
+    }
     let ready = config
         .decode_ready
         .map(|settings| {
@@ -1081,6 +1110,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         ranks,
         Subsystems {
             ready,
+            admission_sessions,
             transfer: peers.transfer,
             embeddings: peers.embeddings,
             metrics,
@@ -1121,8 +1151,10 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             if decode_ready_enabled && ready.instance_id != retirement_instance_id {
                 return Err(HostError::Interpreter("Ready and retirement native incarnations differ".into()));
             }
+            if admission_sessions_enabled {
+                ready.request_types.extend(["request_admission_seal_v1", "request_admission_session_add_v1"].map(str::to_owned));
+            }
             if decode_ready_enabled {
-                ready.request_types.push("request_admission_seal_v1".to_owned());
                 ready.request_types.push(format!("decode_ready_control_v{}", ts_control::ready::CONTROL_VERSION));
                 ready
                     .request_types

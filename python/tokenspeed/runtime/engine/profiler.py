@@ -127,8 +127,7 @@ def _export_with_host_spans(
             _merge_host_spans(raw, path, spans, threads, pid)
         except Exception:
             logger.exception(
-                "Could not merge the host spans; writing the torch trace "
-                "without them"
+                "Could not merge the host spans; writing the torch trace without them"
             )
             with open(raw, "rb") as source, gzip.open(path, "wb") as sink:
                 shutil.copyfileobj(source, sink)
@@ -277,6 +276,18 @@ class Profiler:
         profile_by_stage: bool,
         profile_id: str,
     ) -> ProfileReqOutput:
+        # STOP and trace export share the forward thread with retirement fences.
+        # Their duration is unbounded, so this combination cannot honor Ready's
+        # fixed resource-retirement budget. Refuse before any profiler mutation.
+        if (
+            self.server_args.decode_consumption == "peer"
+            or self.server_args.request_admission_session_config is not None
+        ):
+            return ProfileReqOutput(
+                success=False,
+                message="Profiling is unavailable with Decode Ready: synchronous "
+                "STOP/export cannot guarantee the 2-second retirement budget.",
+            )
         if self.profile_in_progress:
             return ProfileReqOutput(
                 success=False,

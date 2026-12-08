@@ -72,6 +72,12 @@ class QSAAttnBackend(MHAAttnBackend):
     indexing; the root backend's side state owns verify commits outside this leaf.
     """
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        # The inherited MHA core is not called by this sparse leaf.
+        return (kernel_choice("attention", "qsa_sparse_attention", None),)
+
     @classmethod
     def resolve_kernel_page_size(
         cls, config: AttnConfig, block_granularity: int

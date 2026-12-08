@@ -155,6 +155,10 @@ from tokenspeed.runtime.multimodal.inputs import (
     multimodal_context_for_forward,
 )
 from tokenspeed.runtime.multimodal.shm_transport import prepare_shm_features
+from tokenspeed.runtime.pd.admission_sessions import (
+    AdmissionSessionSettings,
+    session_settings,
+)
 from tokenspeed.runtime.pd.decode_ready import ReadySettings, settings_for_rank
 from tokenspeed.runtime.pd.host_peer import (
     build_host_peer,
@@ -586,6 +590,7 @@ class HostConfig:
     engine_index: int
     ready_response: bytes
     decode_ready: ReadySettings | None
+    admission_sessions: AdmissionSessionSettings | None
     in_flight_depth: int
     vocab_size: int
     eos_token_ids: tuple[int, ...]
@@ -1589,6 +1594,9 @@ class HostBootstrap:
                     ready_response.instance_id = decode_ready.instance_id
             self.config = HostConfig(
                 decode_ready=decode_ready,
+                admission_sessions=session_settings(
+                    server_args.request_admission_session_config, decode_ready
+                ),
                 handshake_address=server_args.zmq_handshake_endpoint(),
                 engine_index=server_args.zmq_engine_index + dp_rank,
                 ready_response=zmq_wire.encode(ready_response),

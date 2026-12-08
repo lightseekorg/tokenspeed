@@ -627,6 +627,9 @@ class ServerArgs:
 
     # Dense GEMM selection is independent of routed-expert kernels.
     dense_gemm_backend: str = "auto"
+    # An optional override within the unquantized LM-head path. None preserves
+    # its existing selection; it never overrides quantized projections.
+    logits_gemm_override: str | None = None
     # Online W8A8 for Qwen3.5/Qwen4-Exp attention projections only.
     enable_fp8_attn_proj: bool = False
 
@@ -688,6 +691,7 @@ class ServerArgs:
     decode_consumption: str = "local"
     decode_retraction_policy: str = "capacity"
     decode_ready_config: str | None = None
+    request_admission_session_config: str | None = None
     retraction_snapshot_host_gb: float = 0.0
     retraction_snapshot_ratio: float | None = None
     retraction_snapshot_max_requests: int = 0
@@ -1431,6 +1435,12 @@ class ServerArgs:
             )
 
     def resolve_kernel_backends(self):
+        if self.logits_gemm_override is not None and (
+            not isinstance(self.logits_gemm_override, str)
+            or not self.logits_gemm_override
+            or self.logits_gemm_override.strip() != self.logits_gemm_override
+        ):
+            raise ValueError("--logits-gemm-override requires a nonempty kernel name")
         _require_choice(
             "--dense-gemm-backend",
             self.dense_gemm_backend,
@@ -4034,6 +4044,10 @@ class ServerArgs:
             help="On Decode, disabled reserves each request's full output budget before bootstrap.",
         )
         parser.add_argument(
+            "--request-admission-session-config",
+            help="Path to explicit native admission session history limits (JSON).",
+        )
+        parser.add_argument(
             "--decode-ready-config",
             help="Path to this replica's versioned peer pool and intake limits (JSON).",
         )
@@ -4464,6 +4478,14 @@ class ServerArgs:
             "deepgemm preserves FP32 scales on Hopper; SM100/SM103 use "
             "UE8M0 weight requantization and packed activation scales. "
             "Other quantization formats and routed experts are unchanged.",
+        )
+        parser.add_argument(
+            "--logits-gemm-override",
+            type=str,
+            default=ServerArgs.logits_gemm_override,
+            help="Explicit kernel override for the unquantized LM head only. "
+            "Omission preserves its existing selection. Quantized heads, "
+            "bitwise numerics envelopes and conflicting global GEMM overrides are rejected.",
         )
         parser.add_argument(
             "--moe-backend",

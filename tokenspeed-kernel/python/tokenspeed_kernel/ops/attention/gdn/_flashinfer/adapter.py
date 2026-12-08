@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 
 import torch
 from flashinfer.gdn_decode import (
@@ -33,6 +34,11 @@ from flashinfer.gdn_kernels.gdn_decode_mtp import (
     get_vec_size_mtp,
 )
 from flashinfer.gdn_prefill import chunk_gated_delta_rule as _original_prefill
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_buffers import (
+    decode_auxiliary_shape,
+    persistent_cache_buffer_factory,
+    prepared_decode_factory,
+)
 
 
 def is_rubin_prefill_available() -> bool:
@@ -225,9 +231,6 @@ def _bf16_runners(enable_pdl: bool):
 
 @functools.cache
 def _decode_runner(enable_pdl: bool):
-    if not enable_pdl:
-        return _original_decode
-
     from flashinfer import gdn_decode
     from flashinfer.gdn_kernels import gdn_decode_pretranspose
     from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
@@ -235,22 +238,33 @@ def _decode_runner(enable_pdl: bool):
         _clone_function,
     )
 
-    pretranspose = _adapt_module(
-        gdn_decode_pretranspose,
-        kernels=(
-            "gdn_decode_kernel_small_batch_pretranspose",
-            "gdn_decode_kernel_big_batch_pretranspose",
-        ),
-        launchers=(
-            "run_gdn_decode_kernel_small_batch_pretranspose",
-            "run_gdn_decode_kernel_big_batch_pretranspose",
-        ),
-        entrypoints=("run_pretranspose_decode",),
-        caches=("_get_compiled_decode_kernel",),
-        overrides={},
+    if enable_pdl:
+        pretranspose = _adapt_module(
+            gdn_decode_pretranspose,
+            kernels=(
+                "gdn_decode_kernel_small_batch_pretranspose",
+                "gdn_decode_kernel_big_batch_pretranspose",
+            ),
+            launchers=(
+                "run_gdn_decode_kernel_small_batch_pretranspose",
+                "run_gdn_decode_kernel_big_batch_pretranspose",
+            ),
+            entrypoints=("run_pretranspose_decode",),
+            caches=("_get_compiled_decode_kernel",),
+            overrides={},
+        )
+    else:
+        pretranspose = dict(vars(gdn_decode_pretranspose))
+        pretranspose["run_pretranspose_decode"] = _clone_function(
+            gdn_decode_pretranspose.run_pretranspose_decode, pretranspose
+        )
+    # This factory runs before upstream's aux lookup. Only its retained zero
+    # buffers enter the runtime region; outputs and other temporaries do not.
+    pretranspose["_get_compiled_decode_kernel"] = prepared_decode_factory(
+        pretranspose["_get_compiled_decode_kernel"]
     )
     overrides = {"run_pretranspose_decode": pretranspose["run_pretranspose_decode"]}
-    if gdn_decode._GDN_DECODE_BF16_STATE_AVAILABLE:
+    if enable_pdl and gdn_decode._GDN_DECODE_BF16_STATE_AVAILABLE:
         bf16 = _bf16_runners(enable_pdl)
         overrides.update(
             _gated_delta_rule_bf16_state=bf16["gated_delta_rule"],
@@ -270,9 +284,6 @@ def _prefill_runner(enable_pdl: bool):
         reason = compatibility_error("prefill")
         if reason is not None:
             raise RuntimeError(reason)
-    if not enable_pdl:
-        return _original_prefill
-
     from flashinfer import gdn_prefill
     from flashinfer.gdn_kernels.blackwell import gdn_prefill as sm100
     from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
@@ -280,6 +291,23 @@ def _prefill_runner(enable_pdl: bool):
         _clone_function,
         _PdlKernel,
     )
+
+    host_overrides = {}
+    if gdn_prefill.chunk_gated_delta_rule_sm90 is not None:
+        original = gdn_prefill.chunk_gated_delta_rule_sm90
+        namespace = dict(inspect.unwrap(original).__globals__)
+        get_cache_buf = namespace["_get_cache_buf"]
+        namespace["_get_cache_buf"] = persistent_cache_buffer_factory(
+            get_cache_buf, inspect.unwrap(get_cache_buf).__globals__["_cache_buf"]
+        )
+        host_overrides["chunk_gated_delta_rule_sm90"] = _clone_function(
+            original, namespace
+        )
+    if not enable_pdl:
+        rebound = _clone_function(
+            _original_prefill, {**vars(gdn_prefill), **host_overrides}
+        )
+        return gdn_prefill.flashinfer_api(trace=gdn_prefill.gdn_prefill_trace)(rebound)
 
     class PdlGatedDeltaNetChunkedKernel(sm100.GatedDeltaNetChunkedKernel):
         kernel = _PdlKernel(sm100.GatedDeltaNetChunkedKernel.kernel)
@@ -309,6 +337,7 @@ def _prefill_runner(enable_pdl: bool):
         _original_prefill,
         {
             **vars(gdn_prefill),
+            **host_overrides,
             "chunk_gated_delta_rule_sm100": adapted["chunk_gated_delta_rule_sm100"],
         },
     )
@@ -325,7 +354,9 @@ def gated_delta_rule_decode_pretranspose(*, enable_pdl: bool, **kwargs):
     contains the upstream decode inputs, state pool/indices and output options.
     Returns the upstream ``(output, state)`` pair with K-last state layout.
     """
-    return _decode_runner(enable_pdl)(**kwargs)
+    q = kwargs["q"]
+    with decode_auxiliary_shape(q.shape[0], q.device):
+        return _decode_runner(enable_pdl)(**kwargs)
 
 
 def gated_delta_rule_bf16_mtp(*, enable_pdl: bool, **kwargs):

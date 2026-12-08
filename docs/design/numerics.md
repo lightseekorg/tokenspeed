@@ -8,6 +8,15 @@ invalidates the training signal.
 
 ## The contract
 
+An optional `--logits-gemm-override` selects an existing registered kernel only
+for the unquantized LM head. Omission preserves the existing LM-head selection.
+It passes the dtype cast, bias and explicit override through the normal GEMM
+entry and does not change FP8 projections or expert execution. A conflicting
+global GEMM override, a quantized head or a bitwise numerics envelope is refused;
+none of these choices is silently discarded. This scoped choice is not a
+declaration of model-wide batch invariance: the complete model still requires
+the same numerical acceptance, including quantized projections and collectives.
+
 `--numerics rl-bitwise` is the one bitwise envelope. It promises, within one
 deployment (fixed world size, parallel layout, model, kernels):
 
@@ -818,6 +827,12 @@ runtime behavior on other platforms and widths. Tests preserve the old formula
 independently and compare weights/IDs byte-for-byte on ties, cutoff ties, bias,
 identity candidates, near ties, batch packing/reordering and CUDA graph replay.
 This does not promise cross-version PyTorch tie compatibility.
+
+Ready compatibility includes the scoped logits selection and the effective global
+GEMM override resolved by the kernel selector. Ranks with different selections
+cannot share a Ready identity. These output choices remain outside the KV cache
+producer identity: they affect continuation compatibility, not the KV produced
+for a fixed token sequence.
 
 ## Input and output vocabularies
 

@@ -117,6 +117,18 @@ fn generate_minimal() {
 }
 
 #[test]
+fn generate_prefill_session() {
+    let sampling = SamplingParams { top_k: 1 << 30, ..Default::default() };
+    let mut request = TokenizedGenerateReqInput::new("p-session", sampling);
+    request.input_ids = Some(vec![1, 2]);
+    request.retirement_nonce = Some("nonce:prefill".into());
+    request.admission_session = Some(ts_wire::RequestAdmissionSession {
+        rid:"p-session".into(), request_generation:73, retirement_nonce:"nonce:prefill".into(), deadline_unix_ms:1000,
+    });
+    check_add("generate_prefill_session", request);
+}
+
+#[test]
 fn generate_text() {
     let stops = Some(StrOrList::Many(vec![s("</s>"), s("\n\n")]));
     let sampling_params = SamplingParams {
@@ -204,6 +216,7 @@ fn generate_text() {
             ready_deadline_unix_ms: Some(1732500000000),
             ready_reply_route: Some(s("decode-result-42")),
             retirement_nonce: None,
+            admission_session: None,
         },
     );
 }
@@ -891,6 +904,9 @@ fn generate_from_an_older_client_preserves_session_and_tokens() {
     let Value::Array(mut fields) = decode_frames::<Value>(&frames[1..]).unwrap() else {
         panic!("generate messages must be arrays");
     };
+    // Older clients omitted the optional scoped ordinary Add identity.
+    assert_eq!(fields.pop(), Some(Value::Nil));
+    expected.admission_session = None;
     // The optional receipt nonce is the new tail; an older client omitted it.
     assert_eq!(fields.pop(), Some(Value::Nil));
     expected.retirement_nonce = None;

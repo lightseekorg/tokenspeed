@@ -64,6 +64,7 @@ fn a_generate_request_does_not_silently_discard_its_retirement_nonce() {
     // Fixed v1 wire position: the nonce follows the original 32 fields.
     fields.truncate(33);
     fields.push(Value::from("attempt-1"));
+    fields.push(Value::Nil); // Current optional session extension follows the unchanged v1 nonce.
     let payload = encode_frames(&Value::Array(fields));
     let mut frames = vec![EngineRequest::Add(Box::new(request)).to_frames()[0].clone()];
     frames.extend(payload);
@@ -142,4 +143,27 @@ fn quiescence_requires_a_sealed_epoch_and_zero_actual_owners() {
     proof.replica_ranks = vec![0, 1];
     proof.observer_id = "old-target".into();
     assert!(!record(proof).is_valid());
+}
+
+
+#[test]
+fn a_v1_client_without_the_session_extension_keeps_its_exact_supplied_nonce() {
+    let request = TokenizedGenerateReqInput::new("r1", SamplingParams::default());
+    let Value::Array(mut fields) = decode_frames::<Value>(&encode_frames(&request)).unwrap() else {
+        panic!("tagged generate request");
+    };
+    fields.truncate(33);
+    fields.push(Value::from("old-caller-nonce"));
+    let mut frames = vec![EngineRequest::Add(Box::new(request)).to_frames()[0].clone()];
+    frames.extend(encode_frames(&Value::Array(fields)));
+    let EngineRequest::Add(decoded) = EngineRequest::from_frames(&frames).unwrap() else {
+        panic!("ordinary Add required");
+    };
+    assert_eq!(decoded.retirement_nonce.as_deref(), Some("old-caller-nonce"));
+    assert!(decoded.admission_session.is_none());
+    let current = EngineRequest::Add(decoded).to_frames();
+    let EngineRequest::Add(roundtrip) = EngineRequest::from_frames(&current).unwrap() else {
+        panic!("ordinary Add required");
+    };
+    assert_eq!(roundtrip.retirement_nonce.as_deref(), Some("old-caller-nonce"));
 }

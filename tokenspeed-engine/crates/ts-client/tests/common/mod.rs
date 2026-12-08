@@ -283,6 +283,10 @@ pub enum Role {
     RetirementReady(&'static str),
     /// A Ready peer exposing the explicit closed-session protocol.
     SealableRetirementReady(&'static str),
+    /// Ordinary P session support without Ready executor controls.
+    SessionPrefill(&'static str),
+    /// An incompatible Add layout is never accepted by a scoped client.
+    SessionPrefillOldLayout(&'static str),
 }
 
 /// [`start`] as `role`.
@@ -392,6 +396,7 @@ async fn run(
                 .retain(|field| field != "attempt_nonce");
         }
         Role::Encoder => registration.declare_encoder(),
+        Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_) => registration.declare_scheduler(),
         Role::Ready(instance)
         | Role::RetirementReady(instance)
         | Role::SealableRetirementReady(instance) => {
@@ -408,7 +413,8 @@ async fn run(
             );
         }
     }
-    if let Role::RetirementReady(instance) | Role::SealableRetirementReady(instance) = role {
+    if let Role::RetirementReady(instance) | Role::SealableRetirementReady(instance)
+        | Role::SessionPrefill(instance) | Role::SessionPrefillOldLayout(instance) = role {
         registration
             .request_types
             .push("request_retirement_v1".into());
@@ -416,10 +422,18 @@ async fn run(
         registration.retirement_version = 1;
         registration.retirement_ranks = vec![u32::from(index)];
     }
-    if matches!(role, Role::SealableRetirementReady(_)) {
+    if matches!(role, Role::SealableRetirementReady(_) | Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_)) {
         registration
             .request_types
             .push(ts_wire::frames::REQUEST_ADMISSION_SEAL.into());
+    }
+    if matches!(role, Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_)) {
+        registration.request_types.push("request_admission_session_add_v1".into());
+    }
+    if matches!(role, Role::SessionPrefillOldLayout(_)) {
+        registration.positional_layouts.0.iter_mut()
+            .find(|(name, _)| name == "TokenizedGenerateReqInput").unwrap().1
+            .retain(|field| field != "admission_session");
     }
     input
         .send(single(encode_frames(&registration)))

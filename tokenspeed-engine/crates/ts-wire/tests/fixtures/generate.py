@@ -64,6 +64,7 @@ from tokenspeed.runtime.engine.io_struct import (
     ReadyMigrationStage,
     ReadyNotice,
     ReadyOutputIdentity,
+    RequestAdmissionSession,
     RequestRetired,
     RetirementResources,
     SessionParams,
@@ -125,6 +126,20 @@ def _generate_minimal() -> list[bytes]:
     return _add(
         TokenizedGenerateReqInput(
             rid="r-min", input_ids=[1, 2, 3], sampling_params=SamplingParams()
+        )
+    )
+
+
+def _generate_prefill_session() -> list[bytes]:
+    return _add(
+        TokenizedGenerateReqInput(
+            rid="p-session",
+            input_ids=[1, 2],
+            sampling_params=SamplingParams(),
+            retirement_nonce="nonce:prefill",
+            admission_session=RequestAdmissionSession(
+                "p-session", 73, "nonce:prefill", 1000
+            ),
         )
     )
 
@@ -644,6 +659,7 @@ FIXTURES = {
     "admission_reply": _admission_reply,
     "request_retired": _request_retired,
     "generate_minimal": _generate_minimal,
+    "generate_prefill_session": _generate_prefill_session,
     "generate_text": _generate_text,
     "generate_multimodal": _generate_multimodal,
     "encode_request": _encode_request,

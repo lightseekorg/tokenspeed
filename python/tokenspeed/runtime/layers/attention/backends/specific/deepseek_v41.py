@@ -335,6 +335,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
     skips_incomplete_prefill_outputs = True
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        return (
+            kernel_choice("attention", "dsv41_index_topk", None),
+            ("cache_format", self.spec.cache_format),
+        )
+
     def __init__(self, config: AttnConfig, spec: DeepseekV41Config) -> None:
         super().__init__(config, spec)
         self._attention_exchange_layers: set[int] = set()

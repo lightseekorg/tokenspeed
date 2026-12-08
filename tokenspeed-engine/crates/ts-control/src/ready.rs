@@ -23,7 +23,6 @@
 //! real allocation and transfer completions. The native scheduler alone grants
 //! the claim, allocates the target blocks, and enables the first decode.
 
-mod admission_session;
 mod migration;
 mod preparation;
 mod peer_retirement;
@@ -355,7 +354,6 @@ struct Query {
 /// Replica-local control records; the scheduler and transfer peer retain the actual resources.
 pub struct Coordinator {
     settings: Settings,
-    admission_sessions: admission_session::SessionBook,
     start: Instant,
     local: BTreeMap<String, Local>,
     imports: BTreeMap<String, Import>,
@@ -485,11 +483,8 @@ impl Coordinator {
             .filter(|address| *address != &leader).cloned().collect());
         let preparations = PreparationBook::new(Node { instance: settings.instance_id.clone(),
             address: leader, replica_ranks: replica_ranks.clone() }, replica_ranks).map_err(str::to_owned)?;
-        let admission_sessions = admission_session::SessionBook::new(settings.max_admission_sessions,
-            settings.max_admission_session_bytes, settings.request_timeout_ms)?;
         Ok(Self {
             settings,
-            admission_sessions,
             start: Instant::now(),
             local: BTreeMap::new(),
             imports: BTreeMap::new(),
@@ -833,37 +828,8 @@ impl Coordinator {
         }
     }
 
-    pub(crate) fn observe_ingress_clock(&mut self, ranks: &mut Ranks) -> Result<(), LoopError> {
-        let clock = ranks
-            .mesh
-            .broadcast(&ranks.replica, 0, unix_ms().to_le_bytes().to_vec())?;
-        self.last_clock = self.last_clock.max(u64::from_le_bytes(
-            clock
-                .try_into()
-                .map_err(|_| protocol("invalid admission clock"))?,
-        ));
-        Ok(())
-    }
-
-    pub(crate) fn observe_admission_input(&mut self, request: &TokenizedGenerateReqInput) -> Result<(), String> {
-        let (Some(StrOrList::One(rid)), Some(generation), Some(deadline)) =
-            (&request.rid, request.ready_generation, request.ready_deadline_unix_ms) else {
-                return Err("native admission session is missing its original identity".into());
-            };
-        self.admission_sessions.observe_input(rid, generation, request.retirement_nonce.as_deref(), deadline, self.last_clock)
-    }
-
-    pub(crate) fn mark_session_admitted(&mut self, request: &TokenizedGenerateReqInput, admission: u64) -> Result<(), String> {
-        let (Some(StrOrList::One(rid)), Some(generation)) = (&request.rid, request.ready_generation) else {
-            return Err("native admission session is missing its original identity".into());
-        };
-        self.admission_sessions.mark_admitted(rid, generation, admission)
-    }
-
-    pub(crate) fn seal_admission_session(&mut self, request: &ts_wire::AdmissionSealRequest)
-        -> Result<admission_session::SealPlan, String>
-    {
-        self.admission_sessions.seal(request, self.last_clock)
+    pub(crate) fn observe_ingress_clock(&mut self, now: u64) {
+        self.last_clock = self.last_clock.max(now);
     }
 
     pub(crate) fn session_has_resources(&self, rid: &str) -> bool {
@@ -1183,6 +1149,7 @@ fn event(kind: ForwardEventKind, rid: &str, token: i32) -> ForwardEvent {
 
 /// The round borrows the same scheduler, output processor and device queue as ordinary PD.
 pub(crate) struct Round<'a, D, F> {
+    pub admission_sessions: &'a mut crate::admission_session::SessionBook,
     pub metrics: Option<&'a mut ts_metrics::EngineMetrics>,
     pub scheduler: &'a mut Scheduler,
     pub outputs: &'a mut OutputProcessor,
@@ -1489,6 +1456,7 @@ impl Coordinator {
         let elapsed = reports[0].elapsed_ms;
         self.last_clock = self.last_clock.max(now);
         let now = self.last_clock;
+        round.admission_sessions.advance_clock(now).map_err(protocol)?;
         let fingerprint = self.settings.compatibility_id.clone();
         let messenger = Messenger {
             queued_any: std::cell::Cell::new(false),
@@ -2030,7 +1998,7 @@ impl Coordinator {
                     || lease.residency_id != offer.admission || lease.ready_generation != offer.ready_generation
                     || lease.query_epoch != epoch || lease.deadline_unix_ms != resume.deadline_unix_ms
                 { return Err(protocol("Description lease does not match its continuation")); }
-                let matches = !self.admission_sessions.is_closed(&offer.rid, offer.generation)
+                let matches = !round.admission_sessions.is_closed(&offer.rid, offer.generation)
                     && self.pull_enabled(elapsed) && self.query.as_ref().is_some_and(|query| {
                     query.epoch == epoch
                         && query.selected.as_ref().is_some_and(|(p, o)| {
@@ -2096,7 +2064,7 @@ impl Coordinator {
                     return Ok(());
                 }
                 let reply_route = route.to_owned();
-                if self.observe_admission_input(&original).is_err() {
+                if round.admission_sessions.observe_request(&original).is_err() {
                     self.reject_preparation(round, peer, lease.clone(), false, now)?;
                     return Ok(());
                 }
@@ -2114,7 +2082,7 @@ impl Coordinator {
                 let reservation = admission.state.admission;
                 let id = claim(&offer, &peer.instance, &net.node.instance, reservation);
                 let original_retirement_nonce = admission.state.retirement_nonce.take();
-                self.mark_session_admitted(&session_input, reservation).map_err(protocol)?;
+                round.admission_sessions.mark_request_admitted(&session_input, reservation).map_err(protocol)?;
                 self.preparations.assign_admission(&lease, reservation).map_err(protocol)?;
                 self.retirement_enrollments.push(crate::retirement::Enrollment {
                     rid: offer.rid.clone(), admission: reservation, retirement_nonce: None, claim: Some(wire(&id)),

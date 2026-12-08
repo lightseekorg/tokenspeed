@@ -485,3 +485,43 @@ trace_provider = resolve
         modules.del_item("ts_context_test").unwrap();
     });
 }
+
+
+fn agree_session_books(settings: [Option<(usize, usize, u64)>; 2]) -> Vec<Result<bool, String>> {
+    use ts_collective::{Group, Listener, Mesh};
+    use ts_control::event_loop::Ranks;
+    let listeners: Vec<_> = (0..2).map(|_| Listener::bind("127.0.0.1").unwrap()).collect();
+    let addresses: Vec<_> = listeners.iter().map(|listener| format!("127.0.0.1:{}", listener.port().unwrap())).collect();
+    let workers: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
+        let addresses = addresses.clone();
+        thread::spawn(move || {
+            let mut ranks = Ranks {
+                mesh: Mesh::connect(rank, listener, &addresses, Duration::from_secs(3)).unwrap(),
+                replica: Group::new(1, vec![0, 1], rank).unwrap(), pp: None, dp: None, ep: None,
+            };
+            super::admission_session_book(settings[rank], &mut ranks)
+                .map(|book| book.is_some()).map_err(|error| error.to_string())
+        })
+    }).collect();
+    workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+}
+
+#[test]
+fn admission_session_startup_agrees_enabled_and_disabled_on_real_replica_mesh() {
+    for value in [None, Some((64, 1024, 20_000))] {
+        let outcomes = agree_session_books([value, value]);
+        assert_eq!(outcomes, vec![Ok(value.is_some()), Ok(value.is_some())]);
+    }
+}
+
+#[test]
+fn admission_session_startup_rejects_every_disagreement_or_invalid_bound_on_all_ranks() {
+    for other in [None, Some((65, 1024, 20_000)), Some((64, 2048, 20_000)), Some((64, 1024, 21_000))] {
+        let outcomes = agree_session_books([Some((64, 1024, 20_000)), other]);
+        assert!(outcomes.iter().all(|result| result.as_ref().is_err_and(|error| error.contains("policy differs"))));
+    }
+    for invalid in [Some((0, 1024, 20_000)), Some((64, 0, 20_000)), Some((64, 1024, 0))] {
+        let outcomes = agree_session_books([invalid, invalid]);
+        assert!(outcomes.iter().all(|result| result.as_ref().is_err_and(|error| error.contains("positive bounds"))));
+    }
+}

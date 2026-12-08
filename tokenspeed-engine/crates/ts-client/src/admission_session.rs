@@ -68,7 +68,7 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 pub(crate) fn compatible(ready: &EngineCoreReadyResponse) -> bool {
     crate::retirement::compatible(ready)
-        && ready.takes_ready_requests()
+        && (ready.takes_ready_requests() || ready.takes("request_admission_session_add_v1"))
         && ready.takes("request_admission_seal_v1")
         && [
             ("RequestAdmissionSession", RequestAdmissionSession::FIELDS),
@@ -86,6 +86,12 @@ pub(crate) fn compatible(ready: &EngineCoreReadyResponse) -> bool {
             })
         })
 }
+pub(crate) fn add_compatible(ready: &EngineCoreReadyResponse) -> bool {
+    compatible(ready) && ready.takes("request_admission_session_add_v1")
+        && ready.positional_layouts.get("TokenizedGenerateReqInput").is_some_and(|layout|
+            layout.iter().map(String::as_str).eq(ts_wire::TokenizedGenerateReqInput::FIELDS.iter().copied()))
+}
+
 impl Registry {
     pub(crate) fn enable(&self, capacity: usize) -> Result<()> {
         let mut state = lock(&self.state);

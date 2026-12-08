@@ -299,6 +299,11 @@ class MambaAttnBackend(AttentionBackend):
     # ReplaySSM payload (GDN's q | k | v channels and scalar a/b gates).
     _verify_conv_writes_rows: bool = False
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        return (kernel_choice("attention", "gdn_decode_step", None),)
+
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
         super().__init__(config, spec)
         self.pad_slot_id = -1

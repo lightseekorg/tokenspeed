@@ -52,6 +52,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
 )
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.numerical_choices import ModelDecodeNumerics
 from tokenspeed.runtime.layers.attention.backends.paged.dsa import HistoryPrefillPlan
 from tokenspeed.runtime.layers.attention.dcp.comm import ValueProjection
 from tokenspeed.runtime.layers.attention.dcp.indexer import (
@@ -246,7 +247,13 @@ def _glm_dsa_rope_scaling(
     return rope_scaling
 
 
-class GlmDsaIndexer(nn.Module):
+class GlmDsaIndexer(nn.Module, ModelDecodeNumerics):
+    def ready_decode_numerical_facts(self) -> tuple[tuple[str, object], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        # This indexer's rotation runs independently of the main prologue.
+        return (kernel_choice("embedding", "rope", None),)
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -358,7 +365,7 @@ class GlmDsaIndexer(nn.Module):
         )
 
 
-class GlmDsaSparseAttentionMixin:
+class GlmDsaSparseAttentionMixin(ModelDecodeNumerics):
     """DSA sparse MLA shared by the GLM-DSA and Kimi-K3.1 attention layers.
 
     The index-K write, the decode/prefill top-k selection, and the sparse
@@ -414,6 +421,16 @@ class GlmDsaSparseAttentionMixin:
     owned_decode_topk: bool = False
     decode_topk_solution: str | None = None
     index_k_write_quantizes_query: bool = False
+
+    def ready_decode_numerical_facts(self) -> tuple[tuple[str, object], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        return (
+            kernel_choice("attention", "dsa_decode_topk", self.decode_topk_solution),
+            ("index_query_fp8", self.index_query_fp8),
+            ("index_query_mxfp4", self.index_query_mxfp4),
+            ("index_k_write_quantizes_query", self.index_k_write_quantizes_query),
+        )
 
     def _scorer_index_query(
         self, q: torch.Tensor, index_k_cache: torch.Tensor

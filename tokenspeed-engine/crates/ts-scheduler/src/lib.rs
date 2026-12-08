@@ -898,6 +898,7 @@ mod ffi {
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
         fn request_retirement_pending(scheduler: &Scheduler, request_id: &str, admission_id: u64) -> bool;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
+        fn is_waiting_for_first_decode(scheduler: &Scheduler, request_id: &str) -> bool;
         fn storage_pending(scheduler: &Scheduler) -> bool;
         fn storage_current_pending(scheduler: &Scheduler) -> bool;
         fn storage_progress_pending(scheduler: &Scheduler) -> bool;
@@ -1407,6 +1408,11 @@ impl Scheduler {
     /// without the forward or PD completion fence.
     pub fn can_abort_before_admission(&self, request_id: &str) -> bool {
         ffi::can_abort_before_admission(self.get(), request_id)
+    }
+
+    /// KV has landed and the first local decode has no execution permit yet.
+    pub fn is_waiting_for_first_decode(&self, request_id: &str) -> bool {
+        ffi::is_waiting_for_first_decode(self.get(), request_id)
     }
 
     /// Whether storage operations are in flight.

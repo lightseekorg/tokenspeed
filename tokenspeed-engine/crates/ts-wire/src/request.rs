@@ -116,6 +116,8 @@ wire_struct! {
         pub ready_reply_route: Option<String> = None,
         /// Optional exact-attempt receipt requested on the ordinary release path.
         pub retirement_nonce: Option<String> = None,
+        /// Independent ordinary-Add session; does not make a prefill a Ready D.
+        pub admission_session: Option<crate::RequestAdmissionSession> = None,
     }
 }
 
@@ -167,6 +169,7 @@ impl TokenizedGenerateReqInput {
             ready_deadline_unix_ms: None,
             ready_reply_route: None,
             retirement_nonce: None,
+            admission_session: None,
         }
     }
 }

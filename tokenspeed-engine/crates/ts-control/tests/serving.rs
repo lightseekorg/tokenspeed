@@ -1968,6 +1968,7 @@ fn run_rank<F: Frontend>(
         ranks,
         Subsystems {
             ready: None,
+            admission_sessions: None,
             transfer,
             embeddings: epd_receive_enabled.then(|| {
                 Box::new(FakeReceiver {
@@ -10168,4 +10169,90 @@ async fn a_replica_pause_waits_for_a_nonleader_rank_actual_release_completion() 
     assert_eq!(reply, [("PauseSchedulerReqOutput", true)]);
     assert_eq!(chunks.last().unwrap().finish_reason.as_deref(), Some("abort"));
     assert!(!answered_early, "leader Pause ACK preceded another replica rank's actual cleanup completion");
+}
+
+
+#[test]
+fn a_local_decode_cancel_retires_before_its_first_execution_permit() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        for depth in [0, 1, 2] {
+            let wire = Arc::new(Mutex::new(Wire {
+                prefill_ranks: 1,
+                rooms: (1..=9).map(|room| (room, WireRoom {
+                    sent: Some(1000), sent_by: vec![0], ..WireRoom::default()
+                })).collect(),
+                ..Wire::default()
+            }));
+            let mut script = vec![Vec::new(); 50];
+            for index in 0..8 {
+                script[0].push(EngineRequest::Add(Box::new(disaggregated(
+                    &format!("holder-{index}"), index+1, 20, 100,
+                ))));
+            }
+            script[6].push(EngineRequest::Add(Box::new(disaggregated("queued-cancel", 9, 20, 512))));
+            script[16].push(EngineRequest::Abort(vec!["queued-cancel".to_owned()]));
+            script[17].push(EngineRequest::Abort(vec!["queued-cancel".to_owned()]));
+            script[40].push(EngineRequest::Control(Box::new(ControlRequest::GetAdmission(GetAdmissionReqInput {
+                rid: None, http_worker_ipc: None,
+            }))));
+            let ranks = run_scripted(layout, depth, Tiers::DeviceOnly, Setup {
+                resident_requests: Some(16),
+                pd: Some(Pd { role: Role::Decode, wire: wire.clone() }),
+                ..Setup::default()
+            }, vec![script], no_reaction);
+            assert!(wire.lock().unwrap().rooms[&9].preallocated.is_some(), "probe never acquired its real resident row; outputs={:?}, finished={:?}, released={:?}", ranks[0].outputs, ranks[0].finished, ranks[0].released);
+            assert!(ranks[0].outputs.iter().any(|row| row.rid.starts_with("holder-") && row.finish_reason.is_none()), "no active holder advanced");
+            assert!(!ranks[0].outputs.iter().any(|row| row.rid=="queued-cancel"), "queued cancellation must not execute or emit tokens");
+            let snapshots: Vec<_> = ranks[0].replies.iter().filter_map(|reply| match reply {
+                ControlOutput::GetAdmission(snapshot) => Some(snapshot), _ => None,
+            }).collect();
+            assert_eq!(snapshots.len(), 1);
+            assert_eq!(snapshots[0].free_slots, 8, "native cancelled row was not returned while eight holders remain");
+            for rank in ranks {
+                assert_eq!(rank.outcome, Ok(()));
+                assert_eq!(rank.released.iter().filter(|(rid,_)| rid=="queued-cancel").count(), 1, "duplicate Abort released the resident more than once");
+                assert!(rank.released.iter().any(|(rid,_)| rid=="queued-cancel"), "resident cancel waited for a holder's first decode permit");
+                assert!(!rank.released.iter().any(|(rid,_)| rid.starts_with("holder-")), "coverage missing: holders retired before the probe");
+            }
+        }
+    }
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_active_local_decode_cancel_drains_and_recovers() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        for depth in [1, 2] {
+            let wire = Arc::new(Mutex::new(Wire {
+                prefill_ranks: 1,
+                rooms: (70..=71).map(|room| (room, WireRoom {
+                    sent: Some(1000), sent_by: vec![0], ..WireRoom::default()
+                })).collect(),
+                ..Wire::default()
+            }));
+            let engine = start_ranks_with(layout, depth, Tiers::DeviceOnly, Setup {
+                resident_requests: Some(16),
+                pd: Some(Pd { role: Role::Decode, wire }),
+                ..Setup::default()
+            }).await;
+            let mut stream = engine.client.generate(disaggregated("active-cancel", 70, 20, 1000)).await.unwrap();
+            let first=tokio::time::timeout(Duration::from_secs(5),stream.next()).await.unwrap().unwrap().unwrap();
+            assert!(first.completion_tokens>1, "cancel did not reach an already executing decode");
+            drop(stream);
+            tokio::time::timeout(Duration::from_secs(5),async {
+                loop {
+                    if (0..layout.sizes().0).all(|rank| engine.released_on(rank).iter().any(|(rid,_)| rid=="active-cancel")) { break; }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("active cancellation did not drain every actual rank");
+            for rank in 0..layout.sizes().0 {
+                let released=engine.released_on(rank);
+                assert_eq!(released.iter().filter(|(rid,_)| rid=="active-cancel").count(),1);
+            }
+            for snapshot in admission_on_every_rank(&engine).await {assert_eq!(snapshot.free_slots,16);}
+            let recovered=run(&engine.client,disaggregated("after-active-cancel",71,20,6)).await;
+            assert_eq!(tokens(&recovered),(1000..1006).collect::<Vec<_>>());
+            assert_eq!(recovered.last().unwrap().finish_reason.as_deref(),Some("length"));
+        }
+    }
 }

@@ -73,12 +73,16 @@ enum Scenario {
 }
 
 fn exercise_handoff(scenario: Scenario) {
+    exercise_handoff_layout(scenario, layout, &[(1, 2), (2, 3), (3, 1)]);
+}
+
+fn exercise_handoff_layout(scenario: Scenario, make_layout: fn(Option<u64>) -> String, moved: &[(usize, usize)]) {
     let library = native::NativeLibrary::new();
     let prefill = pattern();
     let landing = vec![0; BYTES];
     let execution = vec![0; BYTES];
     let key = || ts_pd::ready::ControlKey::new(&[19; 32]).unwrap();
-    let mut pair = pair_configured(
+    let mut pair = pair_configured_with_layout(
         library.path().into(),
         &prefill,
         &landing,
@@ -89,6 +93,7 @@ fn exercise_handoff(scenario: Scenario) {
         None,
         Duration::from_secs(60),
         Some(key()),
+        make_layout,
     );
     let base = execution.as_ptr() as u64;
     let (mut target, outbox) = DecodePeer::start(DecodeConfig {
@@ -97,7 +102,7 @@ fn exercise_handoff(scenario: Scenario) {
         ready_control_key: Some(key()),
         peer: peer_config(library.path().into(), &execution),
         arena_base: base,
-        layout: layout(Some(base)).into_bytes(),
+        layout: make_layout(Some(base)).into_bytes(),
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout: Duration::from_secs(60),
@@ -188,13 +193,31 @@ fn exercise_handoff(scenario: Scenario) {
     assert!(target.take_import_slots().is_empty());
     assert!(outbox.release_registration().is_err());
     let bytes = source.validate_peer(&destination).unwrap();
+    // Refused descriptors must leave the same target usable by the real write.
+    let mut incomplete = destination.clone();
+    let mut manifest = ts_pd::layout::manifest::Manifest::from_wire(incomplete.manifest.as_bytes()).unwrap();
+    manifest.groups[0].block_ids.pop();
+    incomplete.manifest = String::from_utf8(manifest.to_wire().unwrap()).unwrap();
+    assert!(source.validate_peer(&incomplete).is_err());
+    let mut incompatible = destination.clone();
+    let mut contract: serde_json::Value = serde_json::from_str(&incompatible.layout).unwrap();
+    contract["plan"]["fields"][0]["shape"] = serde_json::json!([128, 2]);
+    incompatible.layout = serde_json::to_string(&contract).unwrap();
+    assert!(source.validate_peer(&incompatible).is_err());
+    let mut huge = source.clone();
+    let mut manifest = ts_pd::layout::manifest::Manifest::from_wire(huge.manifest.as_bytes()).unwrap();
+    manifest.prompt_len = i64::from(i32::MAX);
+    huge.manifest = String::from_utf8(manifest.to_wire().unwrap()).unwrap();
+    assert!(huge.validate_peer(&destination).is_err());
+    assert!(pair.decode.poll_writes().is_empty());
+    assert!(execution.iter().all(|&value| value == 0));
     let mut foreign = destination.clone();
     foreign.arena_base += 4096;
     assert!(pair
         .decode
         .start_write(op.clone(), source.clone(), foreign, bytes)
         .is_err());
-    assert_eq!(bytes, 3072);
+    assert_eq!(bytes, moved.len() as u64 * 1024);
     let mut other_shard = destination.clone();
     other_shard.tp_rank = 1;
     assert!(source.validate_peer(&other_shard).is_err());
@@ -303,10 +326,10 @@ fn exercise_handoff(scenario: Scenario) {
     assert!(refused.is_err());
     let receipt = until(|| pair.decode.poll_writes().pop());
     assert_eq!(receipt.operation, op);
-    assert_eq!(receipt.bytes, 3072);
+    assert_eq!(receipt.bytes, moved.len() as u64 * 1024);
     receipt.result.unwrap();
     for plane in [0usize, 2048] {
-        for (from, to) in [(1usize, 2usize), (2, 3), (3, 1)] {
+        for &(from, to) in moved {
             assert_eq!(
                 &execution[plane + 512 * to..plane + 512 * (to + 1)],
                 &prefill[plane + 512 * from..plane + 512 * (from + 1)]
@@ -507,4 +530,47 @@ fn production_evidence_native_writer_capacity_is_retryable_before_claim() {
     pair.decode_outbox.release_registration().unwrap();
     outbox.release_registration().unwrap();
     eprintln!("native writer capacity: retired tasks freed capacity; retry copied the 17th destination correctly");
+}
+
+fn sliding_layout(base: Option<u64>) -> String {
+    let mut value: serde_json::Value=serde_json::from_str(&layout(base)).unwrap();
+    let group=&mut value["group_specs"][0];
+    group["attn_kind"]="sliding_window".into();
+    group["sliding_window_tokens"]=18.into();
+    serde_json::to_string(&value).unwrap()
+}
+fn sliding_sink_layout(base: Option<u64>) -> String {
+    let mut value: serde_json::Value=serde_json::from_str(&sliding_layout(base)).unwrap();
+    value["group_specs"][0]["sliding_window_tokens"]=16.into();
+    value["group_specs"][0]["sink_tokens"]=16.into();
+    serde_json::to_string(&value).unwrap()
+}
+fn state_layout(base: Option<u64>) -> String {
+    let mut value: serde_json::Value=serde_json::from_str(&layout(base)).unwrap();
+    let group=&mut value["group_specs"][0];
+    group["attn_kind"]="state".into();group["rows_per_page"]=serde_json::Value::Null;
+    group["entry_stride_tokens"]=serde_json::Value::Null;group["transfer_policy"]="latest_snapshot".into();
+    serde_json::to_string(&value).unwrap()
+}
+#[test]
+fn sliding_ready_retains_the_native_window_and_moves_only_its_pages() {
+    exercise_handoff_layout(Scenario::Transfer,sliding_layout,&[(2,3),(3,1)]);
+}
+#[test]
+fn sliding_sink_ready_moves_disjoint_sink_and_tail_without_duplicate_pages() {
+    exercise_handoff_layout(Scenario::Transfer,sliding_sink_layout,&[(1,2),(3,1)]);
+}
+#[test]
+fn recurrent_ready_moves_the_native_live_snapshot_into_the_new_slot() {
+    exercise_handoff_layout(Scenario::Transfer,state_layout,&[(2,3)]);
+}
+
+fn replayable_sliding_layout(base: Option<u64>) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(&sliding_layout(base)).unwrap();
+    value["group_specs"][0]["replayable"] = true.into();
+    serde_json::to_string(&value).unwrap()
+}
+#[test]
+fn replayable_ready_moves_the_complete_retained_endpoint_without_prefix_replay() {
+    exercise_handoff_layout(Scenario::Transfer, replayable_sliding_layout, &[(2,3),(3,1)]);
 }

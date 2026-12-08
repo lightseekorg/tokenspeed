@@ -38,7 +38,7 @@ use crate::{
     layout::{
         contract::{Contract, validate_peer},
         copies::{Source, Transfer},
-        manifest::{Manifest, build_manifest, validate_manifest},
+        manifest::{Manifest, build_manifest, logical_slot_count, validate_manifest},
     },
 };
 
@@ -596,9 +596,8 @@ impl ReadyShard {
             return Err("Decode Ready group count mismatch".into());
         }
         for (group, spec) in manifest.groups.iter().zip(&layout.group_specs) {
-            let granularity = spec.block_granularity().map_err(|e| e.0)?;
-            let blocks = (manifest.prompt_len - 1) / granularity + 1;
-            if group.block_ids.len() as i64 != blocks {
+            let blocks = logical_slot_count(spec, 0, manifest.prompt_len, false).map_err(|e| e.0)?;
+            if group.block_ids.len() != blocks {
                 return Err("incomplete Decode Ready block coverage".into());
             }
         }
@@ -685,11 +684,14 @@ fn authenticated_shards(
 pub(super) fn check_layout(layout: &Contract) -> Result<(), String> {
     if layout.group_specs.is_empty()
         || layout.group_specs.iter().any(|g| {
-            g.attn_kind != "full_history" || !g.full_suffix() || g.replayable || g.shard_count != 1
+            !matches!((g.attn_kind.as_str(), g.transfer_policy.as_deref()),
+                ("full_history" | "sliding_window", Some("full_suffix"))
+                | ("state", Some("latest_snapshot")))
+                || g.shard_count != 1
         })
     {
         return Err(
-            "Decode Ready v1 supports dense full-history attention with unsharded cache groups"
+            "Decode Ready requires unsharded retained history or live snapshot groups"
                 .into(),
         );
     }

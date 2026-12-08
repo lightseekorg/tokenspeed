@@ -758,6 +758,18 @@ impl Shared {
                 return;
             }
         }
+        if nonce.is_some() || waiter.is_some() {
+            let engine = self.engines.iter().find(|engine| engine.info.index == reply.engine_index)
+                .expect("matched native admission engine");
+            debug!(event="native_admission_reply_recorded", rid = %reply.rid, engine_index = reply.engine_index,
+                attempt_nonce = %reply.attempt_nonce, status = %reply.status,
+                native_admission_id = ?reply.native_admission_id,
+                has_native_admission_id = reply.native_admission_id.is_some(),
+                native_message = reply.message.as_deref().unwrap_or(""),
+                retirement_nonce = nonce.as_deref().unwrap_or(""),
+                native_incarnation = %engine.info.ready.retirement_instance_id,
+                "native admission reply matched and resource disposition recorded");
+        }
         if waiter.is_none() { return; }
         let waiter = admissions.remove(&reply.rid).expect("matched waiter");
         let _ = waiter.done.send(reply);
@@ -987,6 +999,11 @@ impl EngineClient {
         self.shared.engines.iter().all(|engine| crate::admission_session::compatible(&engine.info.ready))
     }
 
+    /// Every ordinary Add route negotiates the exact scoped session layout.
+    pub fn supports_admission_session_add(&self) -> bool {
+        self.shared.engines.iter().all(|engine| crate::admission_session::add_compatible(&engine.info.ready))
+    }
+
     /// Resolve a deterministic request route without advancing load-balancing state.
     /// Unpinned aggregated requests do not have a stable route before submission.
     pub fn request_engine_index(&self, request: &TokenizedGenerateReqInput) -> Result<u16> {
@@ -1111,6 +1128,17 @@ impl EngineClient {
             self.shared.require(REQUEST_ADD)?;
         }
         let engine = self.shared.route(&request)?;
+        if let Some(session) = &request.admission_session {
+            if !crate::admission_session::add_compatible(&self.shared.engines[engine].info.ready)
+                || !session.is_valid() || session.rid != rid
+                || request.retirement_nonce.as_deref() != Some(session.retirement_nonce.as_str())
+                || request.ready_generation.is_some_and(|generation| generation != session.request_generation)
+                || request.ready_deadline_unix_ms.is_some_and(|deadline| deadline != session.deadline_unix_ms)
+                || request.ready_generation.is_some() != request.ready_deadline_unix_ms.is_some()
+            {
+                return Err(Error::InvalidRequest("native ordinary Add lacks compatible admission session capability or identity".into()));
+            }
+        }
         if request.ready_generation.is_some()
             && !self.shared.engines[engine]
                 .info

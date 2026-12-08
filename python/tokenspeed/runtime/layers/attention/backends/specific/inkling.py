@@ -365,6 +365,29 @@ class InklingAttnBackend(AttentionBackend):
             kv_dequant_scratch=kv_dequant_scratch,
         )
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+        from tokenspeed.runtime.layers.attention.backends.paged.mha import (
+            MHAAttnBackend,
+        )
+
+        # The wrapper uses relative attention; its inner leaves supply only
+        # metadata/cache access and their explicit solution restrictions.
+        choices = [kernel_choice("attention", "rel_mha_decode_with_kvcache", None)]
+        choices.extend(
+            kernel_choice(
+                "attention", "rel_mha_decode_with_kvcache", leaf.kernel_solution
+            )
+            for leaf in self.inner.slot_state_exporters()
+            if isinstance(leaf, MHAAttnBackend)
+        )
+        return tuple(choices)
+
+    def ready_decode_numerics(self) -> tuple[tuple[str, object], ...]:
+        # Do not include the inner ordinary-MHA core, which this wrapper
+        # never executes. Model-owned prologue facts are collected separately.
+        return ((type(self).__qualname__, self.ready_decode_kernel_choices()),)
+
     def __init__(
         self,
         inner: AttentionBackend,
@@ -500,6 +523,16 @@ class InklingAttnBackend(AttentionBackend):
     @property
     def cache_consumer_attn_kinds(self):
         return frozenset(self.inner.cache_consumer_attn_kinds) | {"state"}
+
+    def restores_slot_state_from_remote_cache(self) -> bool:
+        # A first decode needs one endpoint window. Speculative rewind needs
+        # the larger ring image and cannot be reconstructed from that window.
+        return (
+            self.cache_pool is not None
+            and self.conv_spec_num_tokens == 1
+            and bool(self.conv_columns["groups"])
+            and self.conv_columns["pd_endpoint_snapshots"]
+        )
 
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear stale hydration state before publishing RDMA destinations."""

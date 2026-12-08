@@ -137,7 +137,7 @@ def test_generate_request_is_tagged_positional_tuple():
     raw = msgspec.msgpack.decode(_encode_payload(req))
     assert isinstance(raw, list)
     assert raw[0] == "TokenizedGenerateReqInput"
-    assert len(raw) == 34  # tag plus all fields through retirement_nonce
+    assert len(raw) == 35  # tag plus all fields through admission_session
     assert raw[1] == "x"  # rid
     assert raw[2] is None  # http_worker_ipc
     assert raw[3] is None  # input_text
@@ -146,6 +146,7 @@ def test_generate_request_is_tagged_positional_tuple():
     assert raw[6] is False  # return_logprob
     assert raw[10] is True  # stream
     assert raw[33] is None  # optional native retirement receipt
+    assert raw[34] is None  # optional ordinary Add session identity
 
 
 def test_ready_ingress_extends_the_existing_positional_wire():
@@ -153,7 +154,7 @@ def test_ready_ingress_extends_the_existing_positional_wire():
     req.data_parallel_rank = 3
     raw = msgspec.msgpack.decode(_encode_payload(req))
     assert raw[24] == 3
-    assert raw[25:] == [None, None, [], None, None, None, None, None, None]
+    assert raw[25:] == [None, None, [], None, None, None, None, None, None, None]
     req.ready_generation = 2
     req.ready_deadline_unix_ms = 9000
     req.ready_reply_route = "results/attempt-2"
@@ -163,12 +164,14 @@ def test_ready_ingress_extends_the_existing_positional_wire():
         9000,
         "results/attempt-2",
         "attempt-2:decode",
+        None,  # ordinary Add session is independent of D Ready metadata
     ]
     previous = msgspec.msgpack.encode(raw[:30])
     [decoded] = zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_ADD, previous])
     assert decoded.data_parallel_rank == 3
     assert decoded.ready_generation is None
     assert decoded.retirement_nonce is None
+    assert decoded.admission_session is None
 
 
 def test_sampling_params_wire_order():

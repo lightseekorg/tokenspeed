@@ -674,6 +674,10 @@ bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::St
     return scheduler.CanAbortBeforeAdmission(std::string(request_id));
 }
 
+bool is_waiting_for_first_decode(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
+    return scheduler.IsWaitingForFirstDecode(std::string(request_id));
+}
+
 bool storage_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StoragePending(); }
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageCurrentPending(); }
 bool storage_progress_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageProgressPending(); }

@@ -646,6 +646,8 @@ impl PrefillDelay {
 /// that runs without it.
 #[derive(Default)]
 pub struct Subsystems {
+    /// Explicit role-neutral CPU admission-session history, absent when disabled.
+    pub admission_sessions: Option<crate::admission_session::SessionBook>,
     /// Decode Ready for a peer-consumption pool.
     pub ready: Option<crate::ready::Coordinator>,
     /// The PD transfer peer of a disaggregated engine.
@@ -709,6 +711,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
     ready: Option<crate::ready::Coordinator>,
+    admission_sessions: Option<crate::admission_session::SessionBook>,
     /// Admissions waiting for their grammars to compile, in arrival order.
     grammar_queue: Vec<(Submission, GrammarKey, Instant)>,
     /// The last cumulative prefix-hit counters reported, for deltas.
@@ -796,6 +799,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         ranks: Ranks,
         subsystems: Subsystems,
     ) -> Self {
+        assert!(subsystems.ready.is_none() || subsystems.admission_sessions.is_some(), "Ready requires explicit common admission-session history");
         if let Some(delay) = &config.prefill_delay {
             tracing::info!(?delay, "prefill delay gate on");
         }
@@ -816,6 +820,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             peer: subsystems.peer,
             peer_now_us: 0,
             ready: subsystems.ready,
+            admission_sessions: subsystems.admission_sessions,
             scheduler: scheduler.lock_arc(),
             data_plane,
             frontend,
@@ -1019,12 +1024,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&peer_reports)?;
-        if let Some(ready) = self.ready.as_mut() {
-            if messages
-                .iter()
-                .any(|m| matches!(m, EngineRequest::Add(_) | EngineRequest::TryAdd(_) | EngineRequest::SealAdmission(_)))
-            {
-                ready.observe_ingress_clock(&mut self.ranks)?;
+        if let Some(sessions) = self.admission_sessions.as_mut() {
+            if messages.iter().any(|m| matches!(m, EngineRequest::Add(_) | EngineRequest::TryAdd(_) | EngineRequest::SealAdmission(_))) {
+                let now = sessions.observe_ingress_clock(&mut self.ranks)?;
+                if let Some(ready) = self.ready.as_mut() { ready.observe_ingress_clock(now); }
             }
         }
         self.admit(messages, &mut outputs, &mut released)?;
@@ -1080,6 +1083,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let mut done = Committed::default();
             ready.set_service_paused(self.controls.admit_blocked() || ready.draining());
             ready.step(&mut crate::ready::Round {
+                admission_sessions: self.admission_sessions.as_mut().expect("startup checked admission sessions"),
                 metrics: self
                     .metrics
                     .as_mut()
@@ -3839,6 +3843,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         if let Some(transfer) = self.transfer.as_mut() {
                             transfer.cancel(&rid);
                         }
+                        if self.retire_waiting_decode(&rid, outputs, released)? {
+                            continue;
+                        }
                         // On the storage path the abort detaches the request
                         // from its storage work at the next round's head; one
                         // that holds no pages yet finishes there, and no
@@ -3875,14 +3882,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         }
                     }
                     let ready_input = self.ready.is_some().then(|| request.clone());
+                    let session = match self.admission_sessions.as_mut() {
+                        Some(sessions) => sessions.observe_request(&request),
+                        None if request.admission_session.is_some() => Err("native ordinary admission sessions are disabled".into()),
+                        None => Ok(None),
+                    };
                     match ingress::admit(*request, &self.config.limits) {
                         Some(Admitted::Run(mut admission)) => {
-                            if let (Some(ready), Some(input)) = (&mut self.ready, &ready_input) {
-                                if let Err(reason) = ready.observe_admission_input(input) {
+                            let session = match session {
+                                Ok(session) => session,
+                                Err(reason) => {
                                     self.refuse_admission(*admission, attempt_nonce.as_deref(), &reason, 400, outputs);
                                     continue;
                                 }
-                            }
+                            };
                             if admission.state.retirement_nonce.is_some() && !admission.embeddings.is_empty() {
                                 // EPD receive slots still use a timed quarantine after failure.
                                 // It is not a native fence and cannot qualify this certificate.
@@ -3987,8 +4000,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                                     continue;
                                 }
                             }
-                            if let (Some(ready), Some(input)) = (&mut self.ready, &ready_input) {
-                                ready.mark_session_admitted(input, admission.state.admission).map_err(LoopError::Control)?;
+                            if let Some(session) = session {
+                                self.admission_sessions.as_mut().expect("observed session history")
+                                    .mark_admitted(&session.rid, session.generation, admission.state.admission).map_err(LoopError::Control)?;
                             }
                             if self.owns_frontend() {
                                 self.outputs.sample_ttft(
@@ -4048,6 +4062,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         self.outputs.sweep_pending_aborts();
         self.register(admissions, room_leases, outputs, released)
+    }
+
+    /// Cancel a landed request without waiting for a busy first-decode permit.
+    /// The scheduler predicate excludes transfers and already queued forwards;
+    /// its ordinary Abort FSM and the round's release fences still own cleanup.
+    fn retire_waiting_decode(
+        &mut self,
+        rid: &str,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<bool, LoopError> {
+        if !self.scheduler.is_waiting_for_first_decode(rid) {
+            return Ok(false);
+        }
+        let committed = self.outputs.finish_remote_prefill_only(rid);
+        // Apply before this round can plan another forward for the removed output.
+        self.scheduler
+            .advance(&committed.events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        outputs.extend(committed.outputs);
+        released.extend(committed.released);
+        Ok(true)
     }
 
     /// Register admitted requests with the data plane and the output
@@ -4180,8 +4216,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             || self.ready.as_ref().is_some_and(|ready| ready.session_has_resources(rid));
         let mut reply = ts_wire::AdmissionSealReply { seal_id: request.seal_id.clone(), session: request.session.clone(),
             producer_engine_index: 0, not_submitted: None, native_admission_id: None, error: None };
-        let plan = self.ready.as_mut().ok_or_else(|| "admission session requires a Ready D engine".to_owned())
-            .and_then(|ready| ready.seal_admission_session(&request));
+        let plan = self.admission_sessions.as_mut().ok_or_else(|| "native admission sessions are disabled".to_owned())
+            .and_then(|sessions| sessions.seal_current(&request));
         match plan {
             Ok(plan) => {
                 if let Some(admission) = plan.native_admission_id {

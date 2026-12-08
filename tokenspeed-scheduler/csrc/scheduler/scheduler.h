@@ -347,6 +347,9 @@ public:
     // Page-less fused requests and unallocated Ready imports can finish without the forward/PD
     // completion fence. This is a read-only check for the head event channel.
     bool CanAbortBeforeAdmission(const std::string& id) const;
+
+    // KV has landed, but no decode has acquired its first execution permit.
+    bool IsWaitingForFirstDecode(const std::string& id) const;
     // Maximum logical request extent that one request can reserve in an
     // otherwise reclaimable device pool. The runtime must enforce this limit
     // before submitting requests.

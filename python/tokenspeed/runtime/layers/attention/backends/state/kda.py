@@ -167,6 +167,15 @@ class KdaAttnBackend(CapacityPrefillBackend):
     # Eager forwards keep the same metadata contract as replay.
     _capacity_layout_when_uncaptured = True
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        return (
+            kernel_choice("attention", "kda_fused_paged_decode", None),
+            kernel_choice("attention", "kda_paged_decode", None),
+            ("kda_recurrent_layout", self.kda_recurrent_layout),
+        )
+
     def __init__(
         self,
         config: AttnConfig,
@@ -1038,7 +1047,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
         lower_bound: float | None,
         replay_payload: torch.Tensor | None,
     ) -> torch.Tensor:
-
         _reject_skip_term(D)
         if replay_payload is not None:
             raise ValueError("the KDA verify scan fills no replay payload")

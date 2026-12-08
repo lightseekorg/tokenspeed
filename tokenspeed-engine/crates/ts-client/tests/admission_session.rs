@@ -37,6 +37,12 @@ fn session(rid: &str) -> RequestAdmissionSession {
     }
 }
 async fn connect(roles: &[Role], capacity: usize) -> (EngineClient, Vec<FakeEngine>) {
+    let (client, engines) = connect_unenrolled(roles).await;
+    client.enable_request_retirement(capacity).unwrap();
+    (client, engines)
+}
+
+async fn connect_unenrolled(roles: &[Role]) -> (EngineClient, Vec<FakeEngine>) {
     let address = ipc_address("admission-seal");
     let config = ClientConfig {
         handshake_address: address.clone(),
@@ -55,7 +61,6 @@ async fn connect(roles: &[Role], capacity: usize) -> (EngineClient, Vec<FakeEngi
         .map(|(i, role)| common::start_as(&address, i as u16, i as i64, roles.len() as i64, *role))
         .collect();
     let client = waiting.await.unwrap().unwrap();
-    client.enable_request_retirement(capacity).unwrap();
     (client, engines)
 }
 fn reply(request: &AdmissionSealRequest, index: u16, observer: &str) -> AdmissionSealReply {
@@ -259,4 +264,86 @@ async fn a_seal_uses_the_selected_dp_and_never_broadcasts_to_other_engines() {
         pending.await.unwrap(),
         AdmissionSessionSeal::NotSubmitted(_)
     ));
+}
+
+
+fn scoped_prefill(rid: &str) -> TokenizedGenerateReqInput {
+    let scope = RequestAdmissionSession { retirement_nonce:format!("{rid}:prefill"), ..session(rid) };
+    let mut input = TokenizedGenerateReqInput::new(rid, SamplingParams::default());
+    input.bootstrap_room = Some(0);
+    input.retirement_nonce = Some(scope.retirement_nonce.clone());
+    input.admission_session = Some(scope);
+    input
+}
+
+#[tokio::test]
+async fn ordinary_p_add_preserves_session_without_ready_executor_capability() {
+    let (client, mut engines) = connect(&[Role::SessionPrefill("p")], 2).await;
+    assert!(client.supports_admission_session_add());
+    assert!(client.supports_admission_seal());
+    assert!(!client.engines()[0].ready.takes_ready_requests());
+    let input = scoped_prefill("ordinary-p");
+    let expected = input.admission_session.clone();
+    let (_stream, _ticket) = client.generate_with_retirement(input).await.unwrap();
+    let EngineRequest::Add(sent) = engines[0].next_received().await else { panic!("ordinary Add required") };
+    assert_eq!(sent.admission_session, expected);
+    assert!(sent.ready_generation.is_none()); assert!(sent.ready_deadline_unix_ms.is_none());
+}
+
+#[tokio::test]
+async fn incompatible_session_capability_or_add_layout_is_rejected_before_send() {
+    for role in [Role::SealableRetirementReady("old"), Role::SessionPrefillOldLayout("old-layout")] {
+        let (client, mut engines) = connect_unenrolled(&[role]).await;
+        assert!(!client.supports_admission_session_add());
+        if matches!(role, Role::SessionPrefillOldLayout(_)) {
+            assert!(client.enable_request_retirement(1).is_err(), "incompatible Add layout must fail negotiation before registration");
+        } else {
+            client.enable_request_retirement(1).unwrap();
+        }
+        assert!(client.generate_with_retirement(scoped_prefill("incompatible")).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(10), engines[0].received.recv()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn scoped_p_add_rejects_conflicting_identity_before_installing_ticket_or_sending() {
+    let (client, mut engines) = connect(&[Role::SessionPrefill("p")], 1).await;
+    for case in 0..4 {
+        let mut input = scoped_prefill("wrong");
+        match case {
+            0 => input.admission_session.as_mut().unwrap().rid = "other".into(),
+            1 => input.retirement_nonce = Some("wrong".into()),
+            2 => input.ready_generation = Some(37),
+            3 => {input.ready_generation = Some(38); input.ready_deadline_unix_ms=Some(239000);},
+            _ => unreachable!(),
+        }
+        assert!(client.generate_with_retirement(input).await.is_err());
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(10), engines[0].received.recv()).await.is_err());
+    // Reusing the RID after local validation rejection proves no pending ticket leaked.
+    assert!(client.generate_with_retirement(scoped_prefill("wrong")).await.is_ok());
+    assert!(matches!(engines[0].next_received().await, EngineRequest::Add(_)));
+}
+
+#[tokio::test]
+async fn ordinary_p_native_seal_uses_its_exact_original_role_scope() {
+    let (client, mut engines) = connect(&[Role::SessionPrefill("p")], 1).await;
+    let scope = scoped_prefill("p-refused").admission_session.unwrap();
+    let pending = client.seal_request_admission(0, scope.clone());tokio::pin!(pending);
+    let EngineRequest::SealAdmission(sent) = (tokio::select! { _=&mut pending => panic!("native proof required"), message=engines[0].next_received()=>message })
+        else {panic!("separate native closure required")};
+    assert_eq!(sent.session, scope);
+    let answer = reply(&sent, 0, "p");
+    engines[0].admission_sealed(answer.clone());
+    assert_eq!(pending.await.unwrap(), AdmissionSessionSeal::NotSubmitted(answer.not_submitted.unwrap()));
+}
+
+#[tokio::test]
+async fn ordinary_unscoped_client_still_uses_new_p_engine() {
+    let (client, mut engines) = connect(&[Role::SessionPrefill("p")], 1).await;
+    let mut input = TokenizedGenerateReqInput::new("legacy-p", SamplingParams::default());
+    input.bootstrap_room = Some(0);
+    let _output = client.generate(input).await.unwrap();
+    let EngineRequest::Add(sent) = engines[0].next_received().await else {panic!("ordinary Add required")};
+    assert!(sent.admission_session.is_none()); assert!(sent.ready_generation.is_none());
 }

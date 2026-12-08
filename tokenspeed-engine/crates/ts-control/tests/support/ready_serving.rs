@@ -242,8 +242,10 @@ struct Adapter {
     controls: Vec<ControlOutput>,
     admissions: Vec<ts_wire::AdmissionReply>,
     admission_seals: Vec<ts_wire::AdmissionSealReply>,
+    retired: Vec<ts_wire::RequestRetired>,
 }
 impl Frontend for Adapter {
+    fn retired(&mut self, receipt: ts_wire::RequestRetired) { self.retired.push(receipt); }
     fn admission_sealed(&mut self, reply: ts_wire::AdmissionSealReply) { self.admission_seals.push(reply); }
     fn admission(&mut self, reply: ts_wire::AdmissionReply) {
         self.admissions.push(reply);
@@ -472,6 +474,7 @@ fn worker_on_mesh(
         ranks,
         Subsystems {
             ready: Some(ready),
+            admission_sessions: Some(ts_control::admission_session::SessionBook::new(128, 1 << 20, REQUEST_TIMEOUT_MS).unwrap()),
             grammars,
             transfer: Some(Box::new(transfer)),
             ..Subsystems::default()
@@ -3285,3 +3288,6 @@ fn admission_session_seal_history_has_an_independent_capacity_bound() {
     source.round(false).unwrap();
     assert_ne!(source.frontend_mut().admissions.last().unwrap().status, "accepted");
 }
+
+#[path = "ready_native_bridge.rs"]
+mod native_bridge;

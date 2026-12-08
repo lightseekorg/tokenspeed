@@ -296,6 +296,25 @@ pub(crate) fn pair_configured(
     waiting_timeout: Duration,
     ready_control_key: Option<ts_pd::ready::ControlKey>,
 ) -> Pair {
+    pair_configured_with_layout(library, source, destination, bootstrap_timeout,
+        step_address, port, decode_allocation_policy, metrics, waiting_timeout,
+        ready_control_key, layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pair_configured_with_layout(
+    library: PathBuf,
+    source: &[u8],
+    destination: &[u8],
+    bootstrap_timeout: Duration,
+    step_address: Option<usize>,
+    port: u16,
+    decode_allocation_policy: &str,
+    metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
+    waiting_timeout: Duration,
+    ready_control_key: Option<ts_pd::ready::ControlKey>,
+    make_layout: fn(Option<u64>) -> String,
+) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
     let source_base = source.as_ptr() as u64;
@@ -306,8 +325,8 @@ pub(crate) fn pair_configured(
             ..peer_config(library.clone(), source)
         },
         layout: PrefillLayout {
-            local: parse(layout(Some(source_base))),
-            wire: parse(layout(None)),
+            local: parse(make_layout(Some(source_base))),
+            wire: parse(make_layout(None)),
             arena_base: source_base,
             tp_size: 1,
             tp_rank: 0,
@@ -323,7 +342,7 @@ pub(crate) fn pair_configured(
             "pp_size": 1,
             "rank_ip": "127.0.0.1",
             "engine_rank": 0,
-            "cache_layout": layout(None),
+            "cache_layout": make_layout(None),
             "cache_fields_by_stage": [FIELDS],
             "decode_allocation_policy": decode_allocation_policy,
         }),
@@ -344,7 +363,7 @@ pub(crate) fn pair_configured(
         ready_control_key,
         peer: peer_config(library, destination),
         arena_base: destination_base,
-        layout: layout(Some(destination_base)).into_bytes(),
+        layout: make_layout(Some(destination_base)).into_bytes(),
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
