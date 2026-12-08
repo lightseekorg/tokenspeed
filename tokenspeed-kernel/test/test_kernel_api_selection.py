@@ -336,6 +336,7 @@ def test_residual_family_exports_and_modes():
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
+        "try_mhc_pre_quantize_fp8",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
     }
@@ -356,6 +357,7 @@ def test_residual_family_exports_and_modes():
         "mhc_mixes",
         "mhc_post",
         "mhc_pre",
+        *({"mhc_pre_fp8_group128"} if Platform.get().is_amd else set()),
         "mhc_shifted_post_pre_norm",
         "mhc_shifted_post_pre_norm_quantize_fp8",
         "normalized_dot_gate",
@@ -3256,9 +3258,10 @@ def test_mhc_pre_preserves_positional_kernel_selection(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("num_tokens", "expected"),
     [
-        (64, "gluon_mhc_pre_gfx950"),
-        (65, "triton_mhc_pre"),
-        (256, "triton_mhc_pre"),
+        (1, "gluon_mhc_pre_decode_gfx950"),
+        (64, "gluon_mhc_pre_decode_gfx950"),
+        (65, "gluon_mhc_pre_decode_gfx950"),
+        (256, "gluon_mhc_pre_decode_gfx950"),
         (257, "gluon_mhc_prefill_gfx950"),
         (1025, "gluon_mhc_prefill_gfx950"),
         (8193, "gluon_mhc_prefill_gfx950"),

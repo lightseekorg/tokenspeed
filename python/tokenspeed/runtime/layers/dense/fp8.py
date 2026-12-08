@@ -34,10 +34,14 @@ from tokenspeed_kernel.ops.gemm import (
     prepare_mxfp8_weight_scales,
 )
 from tokenspeed_kernel.ops.gemm.deepgemm import prepare_deepgemm_fp8_weight
-from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.quantization import (
+    quantize_fp8,
+    silu_and_mul_quantize_fp8_group128,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from torch.nn.parameter import Parameter
 
+from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.parameter import (
     BlockQuantScaleParameter,
     ModelWeightParameter,
@@ -386,6 +390,29 @@ class Fp8LinearMethod(LinearMethodBase):
             if out is not None
             else output.to(dtype=output_dtype).view(*output_shape)
         )
+
+    def apply_with_activation(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        activation: torch.nn.Module,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """SwiGLU before this linear; where the layer takes producer-quantized
+        rows (``takes_group_fp8_rows``), one kernel computes the activation and
+        its group-128 codes, the bits the separate kernels produce."""
+        if (
+            isinstance(activation, SiluAndMul)
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.stride(-1) == 1
+            and takes_group_fp8_rows(layer, x.shape[0])
+        ):
+            codes, scales = silu_and_mul_quantize_fp8_group128(
+                x, activation.swiglu_limit
+            )
+            return self._apply_block(layer, codes, bias, scales, x.dtype, None)
+        return self.apply(layer, activation(x), bias)
 
     def apply(
         self,

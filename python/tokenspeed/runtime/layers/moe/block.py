@@ -36,6 +36,7 @@ from tokenspeed.runtime.execution.forward_step import (
     get_is_cuda_graph_phase,
 )
 from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import (
@@ -266,8 +267,22 @@ class MoEBlock(nn.Module):
         hidden_states: torch.Tensor,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        shared_input_fp8: GroupFp8Rows | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """``shared_input_fp8``: ``hidden_states`` as its producer quantized
+        them for the shared expert's gate/up projection
+        (``takes_group_fp8_rows``), or None. ``out``: optional contiguous
+        ``[tokens, hidden]`` destination of the block output, such as
+        producer-direct all-reduce memory; the routed and shared outputs are
+        summed into it."""
         num_tokens = hidden_states.shape[0]
+        if shared_input_fp8 is not None and (
+            self.shared_experts is None or self.shared_expert_fused
+        ):
+            raise ValueError(
+                "block-FP8 shared-expert rows need the separate shared expert"
+            )
         # Checked per call: a model may disable deferral after construction.
         # A routed launch that took the shared expert finalizes its rows itself.
         deferred = (
@@ -299,11 +314,13 @@ class MoEBlock(nn.Module):
                     and not self.shared_expert_fused
                     and num_tokens > 0
                 ):
-                    shared_output = self.shared_experts(hidden_states)
+                    shared_output = self.shared_experts(
+                        hidden_states, x_fp8=shared_input_fp8
+                    )
 
         if deferred:
             gemm2_out, expert_weights, expanded_idx = routed_output
-            return moe_finalize_fuse_shared(
+            output = moe_finalize_fuse_shared(
                 gemm2_out,
                 expanded_idx,
                 expert_weights,
@@ -311,6 +328,11 @@ class MoEBlock(nn.Module):
                 top_k=self.topk.topk_config.top_k,
                 hidden_dim=hidden_states.shape[-1],
             )
-        if shared_output is None:
-            return routed_output
-        return routed_output + shared_output
+        elif shared_output is not None:
+            return torch.add(routed_output, shared_output, out=out)
+        else:
+            output = routed_output
+        if out is None:
+            return output
+        out.copy_(output)
+        return out

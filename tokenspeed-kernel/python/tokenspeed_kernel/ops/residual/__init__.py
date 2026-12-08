@@ -1109,6 +1109,80 @@ def mhc_pre(
         )
 
 
+def try_mhc_pre_quantize_fp8(
+    residual: _torch.Tensor,
+    fn: _torch.Tensor,
+    hc_scale: _torch.Tensor,
+    hc_base: _torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+) -> (
+    tuple[_torch.Tensor, _torch.Tensor, _torch.Tensor, _torch.Tensor, _torch.Tensor]
+    | None
+):
+    """``mhc_pre`` with RMSNorm whose kernel also quantizes the layer input
+    for a block-FP8 projection, when one serves the call.
+
+    Takes the arguments of ``mhc_pre`` with a required RMSNorm. The codes are
+    the token-group quantizer's reciprocal form with 128-column groups
+    (``quantize_fp8(granularity="token_group", group_size=128)``): FP32
+    scales ``max(amax, 1e-10) / 448`` and E4M3 codes
+    ``clamp(x * (1 / scale))`` of the BF16 layer input.
+
+    Returns:
+        The three outputs of ``mhc_pre`` followed by contiguous E4M3 codes
+        ``[tokens, hidden_size]`` and FP32 scales ``[tokens, hidden_size /
+        128]``; or None when no kernel serves the call (the consumer then
+        quantizes the BF16 layer input itself).
+    """
+    hc_mult = int(residual.shape[-2])
+    hidden_size = int(residual.shape[-1])
+    traits = {
+        "num_tokens": int(residual.numel() // (hc_mult * hidden_size)),
+        "hidden_size": hidden_size,
+        "buffer_offsets_fit_int32": residual.numel() < 2**31,
+        "hc_mult": hc_mult,
+        "sinkhorn_iters": int(sinkhorn_iters),
+    }
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_pre_fp8_group128",
+            format_signature(
+                residual=dense_tensor_format(residual.dtype),
+                fn=dense_tensor_format(fn.dtype),
+                hc_scale=dense_tensor_format(hc_scale.dtype),
+                hc_base=dense_tensor_format(hc_base.dtype),
+            ),
+            traits=traits,
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    with kernel_scope(
+        "residual",
+        "mhc_pre_fp8_group128",
+        residual.dtype,
+        kernel_name=kernel.name,
+        **traits,
+    ):
+        return kernel(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+        )
+
+
 def mhc_post(
     hidden_states: _torch.Tensor,
     residual: _torch.Tensor,
@@ -1268,6 +1342,7 @@ __all__ = [
     "set_gated_residual_workspace_region",
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
+    "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]

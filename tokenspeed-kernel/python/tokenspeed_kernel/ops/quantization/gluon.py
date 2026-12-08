@@ -34,6 +34,7 @@ from tokenspeed_kernel.signature import format_signatures
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.quantization import (
         launch_gluon_quantize_fp8_group32_ue8m0_gfx950,
+        launch_gluon_silu_and_mul_fp8_group128_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.quantization import (
         launch_gluon_quantize_fp8_group32_ue8m0_gfx1250,
@@ -88,6 +89,26 @@ if current_platform().is_amd:
         if enable_pdl:
             raise ValueError("gfx950 FP8 group-32 quantization does not support PDL")
         return launch_gluon_quantize_fp8_group32_ue8m0_gfx950(x)
+
+    @register_kernel(
+        "quantization",
+        "silu_and_mul_fp8_group128",
+        name="gluon_silu_and_mul_fp8_group128_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={},
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_silu_and_mul_fp8_group128_gfx950(
+        x: torch.Tensor, limit: float | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """SwiGLU and group-128 E4M3 quantization with FP32 scales in one launch."""
+        return launch_gluon_silu_and_mul_fp8_group128_gfx950(x, limit)
 
     @register_kernel(
         "quantization",

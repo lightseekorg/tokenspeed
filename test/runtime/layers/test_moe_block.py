@@ -199,6 +199,21 @@ def test_adds_shared_expert_to_routed_experts(rows: int) -> None:
 
 
 @torch.no_grad()
+def test_writes_block_output_into_destination() -> None:
+    """A caller-owned destination (producer-direct all-reduce memory) receives
+    the bits the block returns otherwise."""
+    block = _block((), None)
+    x = _input(13)
+    expected = block(x, 13, 13)
+    out = torch.full((13, _HIDDEN), float("nan"), device="cuda", dtype=torch.bfloat16)
+
+    actual = block(x, 13, 13, out=out)
+
+    assert actual is out
+    assert torch.equal(out, expected)
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("fusions", [(), (MoEBlockFusion.FINALIZE_ADD_SHARED,)])
 def test_empty_input(fusions) -> None:
     assert _block(fusions, None)(_input(0), 0, 0).shape == (0, _HIDDEN)
