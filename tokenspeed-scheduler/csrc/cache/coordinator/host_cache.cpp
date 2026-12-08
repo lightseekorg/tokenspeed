@@ -50,13 +50,16 @@ std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t 
     std::vector<StoreCandidate> pending(std::make_move_iterator(pending_stores_.begin()),
                                         std::make_move_iterator(past_end));
     pending_stores_.erase(pending_stores_.begin(), past_end);
-    std::erase_if(pending, [this](const StoreCandidate& candidate) {
-        const auto& index = store_.Groups()[candidate.key.group_id].Index();
-        auto location = store_.LocationOf(store_.DevicePool(), candidate.key.group_id, candidate.key);
-        if (!location) return false;
-        auto metadata = index.MetadataFor(store_.DevicePool(), *location);
-        return metadata && metadata->session && metadata->session->ended;
+    const bool any_session_entries = std::ranges::any_of(store_.Groups(), [this](const CacheGroup& group) {
+        return group.Index().HasSessionEntries(store_.DevicePool());
     });
+    if (any_session_entries) {
+        std::erase_if(pending, [this](const StoreCandidate& candidate) {
+            const auto& index = store_.Groups()[candidate.key.group_id].Index();
+            const auto snapshot = index.Inspect(store_.DevicePool(), candidate.key);
+            return snapshot && snapshot->metadata.session && snapshot->metadata.session->ended;
+        });
+    }
     return pending;
 }
 
@@ -69,25 +72,38 @@ void HostCache::QueueCachedStateBlocksForStore(std::span<const std::string> cont
 }
 
 void HostCache::queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only) {
-    if (store_.HostPool() == nullptr) {
+    if (store_.HostPool() == nullptr || content_hashes.empty()) {
         return;
     }
+    const bool demotes_checkpoints = evictor_.DemotesCheckpoints();
     for (const CacheGroup& group : store_.Groups()) {
         if (state_only && !store_.GroupIsState(group.Id())) {
             continue;
         }
         const PrefixCacheIndex& index = group.Index();
-        // A tail hash holds fewer blocks than a page; Contains filters.
-        for (CacheKey& key : store_.KeysForGroup(content_hashes, group.Id())) {
-            if (!index.Contains(store_.DevicePool(), key)) {
-                continue;
+        // Replayable or empty groups hold nothing on Device; skipping avoids
+        // expanding fine-grained keys (e.g. 128 blocks/page) for empty indexes.
+        if (group.Spec().replayable || index.NumEntries(store_.DevicePool()) == 0) {
+            continue;
+        }
+        const std::uint32_t group_id = group.Id();
+        const std::int32_t blocks_per_boundary = store_.BlocksPerBoundary(static_cast<std::int32_t>(group_id));
+        for (const std::string& content_hash : content_hashes) {
+            const ContentHash hash{content_hash};
+            for (std::int32_t offset = 0; offset < blocks_per_boundary; ++offset) {
+                CacheKey key{.group_id = group_id, .content_hash = hash, .page_offset = offset};
+                if (!demotes_checkpoints) {
+                    if (!index.Contains(store_.DevicePool(), key)) {
+                        continue;
+                    }
+                } else {
+                    const auto snapshot = index.Inspect(store_.DevicePool(), key);
+                    if (!snapshot || evictor_.IsDemotedEntry(snapshot->metadata)) {
+                        continue;
+                    }
+                }
+                pending_stores_.push_back(StoreCandidate{.key = std::move(key)});
             }
-            // Read only with demotion on: off, this stays one lookup.
-            if (evictor_.DemotesCheckpoints() &&
-                evictor_.IsDemotedEntry(index.Inspect(store_.DevicePool(), key)->metadata)) {
-                continue;
-            }
-            pending_stores_.push_back(StoreCandidate{.key = std::move(key)});
         }
     }
 }

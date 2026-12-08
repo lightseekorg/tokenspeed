@@ -142,6 +142,8 @@ void Scheduler::handleEvent(const forward::Finish& event) {
 
 void Scheduler::settleFinishedRequests() {
     ProfileSpan profile_span{"Scheduler::settleFinishedRequests"};
+    std::vector<Request*> to_release;
+    bool any_stores_queued = false;
     for (const std::unique_ptr<Request>& request : requests_) {
         const auto* transferring = request->GetIf<fsm::PdTransferring>();
         if (transferring != nullptr && transferring->transfer_stopped && request->ResultsInFlight() == 0) {
@@ -152,15 +154,28 @@ void Scheduler::settleFinishedRequests() {
             continue;
         }
         if (request->GetIf<fsm::Finishing>()->publish_completed_pages) {
-            if (auto store = publishCompletedPages(*request)) {
-                pending_write_back_operations_.push_back(std::move(*store));
-            }
+            any_stores_queued = publishCompletedPages(*request) || any_stores_queued;
         }
+        to_release.push_back(request.get());
+    }
+    if (any_stores_queued) {
+        // Finishing requests keep their pages pinned until the batched drain
+        // pins the selected Device sources; ReleaseEvent follows below.
+        if (shared_l2_proxy_) {
+            for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
+                finish_shared_l2_writes_.push_back(std::move(write));
+            }
+        } else if (auto store =
+                       tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish)) {
+            pending_write_back_operations_.push_back(std::move(*store));
+        }
+    }
+    for (Request* request : to_release) {
         request->Apply(fsm::ReleaseEvent{&coordinator_});
     }
 }
 
-std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& request) {
+bool Scheduler::publishCompletedPages(Request& request) {
     ProfileSpan profile_span{"Scheduler::publishCompletedPages"};
     // Every forward has landed. Advance the finishing owner's progress in
     // place; its references and hash storage live through publication and
@@ -206,7 +221,7 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     }
     coordinator_.RefreshRetainedCheckpoint(progress.retained_input_checkpoint, progress.access_epoch);
     if (!config_.StreamsDeviceCacheToHost()) {
-        return std::nullopt;
+        return false;
     }
     std::size_t first_store_page = 0;
     if (shared_l2_proxy_) {
@@ -224,12 +239,15 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     // under a shared L2 pool): its pages, its tail and the state checkpoint
     // published with the frontier; a demoted entry under its pages is not
     // stored.
-    std::vector<std::string> store_hashes(
-        progress.prefix_hashes.begin() + static_cast<std::ptrdiff_t>(first_store_page), progress.prefix_hashes.end());
-    if (completed.completed_pages && completed.completed_pages->tail) {
-        store_hashes.push_back(completed.completed_pages->tail->hash.ToString());
+    const std::span<const std::string> prefix_hashes_to_store =
+        std::span<const std::string>{progress.prefix_hashes}.subspan(first_store_page);
+    if (!prefix_hashes_to_store.empty()) {
+        coordinator_.Host().QueueCachedBlocksForStore(prefix_hashes_to_store);
     }
-    coordinator_.Host().QueueCachedBlocksForStore(store_hashes);
+    if (completed.completed_pages && completed.completed_pages->tail) {
+        const std::array<std::string, 1> tail_hash{completed.completed_pages->tail->hash.ToString()};
+        coordinator_.Host().QueueCachedBlocksForStore(tail_hash);
+    }
     // A page-aligned natural State checkpoint published at finish may sit on a
     // page whose KV was already covered earlier (e.g. a prefill-only rank's
     // final prompt page): queue only its State blocks, not the KV. Skip when
@@ -244,17 +262,7 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
                 std::span<const std::string>{&progress.prefix_hashes[page], 1});
         }
     }
-    if (shared_l2_proxy_) {
-        // The request's pages are released right after this: the pool writes
-        // start here to pin them, and the next plan carries them.
-        for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
-            finish_shared_l2_writes_.push_back(std::move(write));
-        }
-        return std::nullopt;
-    }
-    // The request's pages are released right after this (ReleaseEvent); the
-    // pinned ticket keeps them cached and unevictable until the copy ACKs.
-    return tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish);
+    return true;
 }
 
 // With the in-forward checkpoint (SchedulerConfig::state_checkpoint_in_forward)

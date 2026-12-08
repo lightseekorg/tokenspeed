@@ -385,6 +385,11 @@ public:
         return cache_index == nullptr ? std::span<const ParentEntries>{} : cache_index->parent_entries;
     }
 
+    // True when at least one entry in `pool`'s tier carries a session tag.
+    bool HasSessionEntries(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index != nullptr && cache_index->session_tagged_entries > 0;
+    }
     // Registers block_ref under key. If key already has a canonical block,
     // block_ref is replaced with a reference to that block.
     void Register(const BlockPool& pool, CacheBlockRef& block_ref, const CacheKey& key, std::uint64_t access_epoch,
@@ -401,7 +406,7 @@ public:
             if (existing_it->boundary_kind < boundary_kind) {
                 existing_it->boundary_kind = boundary_kind;
             }
-            mergeSession(*existing_it, session);
+            mergeSession(cache_index, *existing_it, session);
             touchEntry(cache_index, existing_it, access_epoch);
             markParentPinned(cache_index, *existing_it);
             return;
@@ -414,7 +419,7 @@ public:
             if (entry_it->boundary_kind < boundary_kind) {
                 entry_it->boundary_kind = boundary_kind;
             }
-            mergeSession(*entry_it, session);
+            mergeSession(cache_index, *entry_it, session);
             touchEntry(cache_index, entry_it, access_epoch);
             block_ref = entry_it->block_ref;
             markParentPinned(cache_index, *entry_it);
@@ -429,6 +434,9 @@ public:
         entry.boundary_kind = boundary_kind;
         entry.max_access_epoch = access_epoch;
         entry.session = std::move(session);
+        if (entry.session) {
+            ++cache_index.session_tagged_entries;
+        }
         cache_index.by_location.Set(entry_it->block_ref->Location(), entry_it);
         countInParent(cache_index, entry_it->block_ref->Location(), entry.last_access_epoch);
         markParentPinned(cache_index, entry);
@@ -1057,7 +1065,7 @@ public:
             markParentPinned(*cache_index, *entry_it);
             entry_it->was_acquired = true;
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
-            mergeSession(*entry_it, session);
+            mergeSession(*cache_index, *entry_it, session);
             touchEntry(*cache_index, entry_it, access_epoch);
         }
         return match;
@@ -1087,7 +1095,7 @@ public:
             }
             auto entry = findEntry(*entries, keys[i]);
             if (entry != entries->entries.end()) {
-                mergeSession(*entry, session);
+                mergeSession(*entries, *entry, session);
                 touchEntry(*entries, entry, std::max(entry->last_access_epoch, access_epoch));
             }
         }
@@ -1151,8 +1159,14 @@ private:
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
     };
 
-    static void mergeSession(CacheEntry& entry, const SessionCacheOwner& session) {
-        if (entry.session != session) entry.session.reset();
+    static void mergeSession(CacheEntries& cache_index, CacheEntry& entry, const SessionCacheOwner& session) {
+        if (entry.session != session) {
+            if (entry.session) {
+                _assert(cache_index.session_tagged_entries > 0, "session tagged entry count underflow");
+                --cache_index.session_tagged_entries;
+            }
+            entry.session.reset();
+        }
     }
 
     struct EntryKey {
@@ -1176,6 +1190,7 @@ private:
         // Registration destructors erase their nodes, so maps and parent
         // counters outlive entries.
         std::vector<ParentEntries> parent_entries;
+        std::size_t session_tagged_entries{0};
         OrderIndex available_order;
         OrderIndex common_order;
         CacheEntryList entries{&entry_memory};
@@ -1421,6 +1436,10 @@ private:
         }
         entry_it->unique_observer.Reset();
         clearParentPinned(*entry_it);
+        if (entry_it->session) {
+            _assert(cache_index.session_tagged_entries > 0, "session tagged entry count underflow");
+            --cache_index.session_tagged_entries;
+        }
         FatalCheck(cache_index.by_key.ExtractObject(entry_it->key, *entry_it) == entry_it,
                    "an indexed cache entry keeps its key");
         const CacheBlockLocation location = entry_it->block_ref->Location();
