@@ -244,6 +244,8 @@ impl Engine {
 struct Pending {
     engine: usize,
     tx: mpsc::UnboundedSender<StreamItem>,
+    // A successful wire abort belongs to this admission, not just its rid.
+    abort_sent: bool,
     // Counts from the latest output, used when the client ends the stream.
     prompt_tokens: i64,
     completion_tokens: i64,
@@ -443,6 +445,11 @@ impl Shared {
         };
         let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
         self.send(engine, frames).await?;
+        if let Some(pending) = lock(&self.requests).get_mut(rid) {
+            if pending.tx.same_channel(&tx) {
+                pending.abort_sent = true;
+            }
+        }
         Ok(Some(tx))
     }
 
@@ -784,6 +791,7 @@ impl EngineClient {
         let pending = Pending {
             engine,
             tx,
+            abort_sent: false,
             prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
             completion_tokens: 0,
             cached_tokens: 0,
@@ -917,6 +925,7 @@ impl EngineClient {
     /// arrive. The caller must enforce a drain deadline and drop the stream
     /// at that deadline to release this client's in-flight count. A terminal
     /// frame already in transit or a connection failure can end it earlier.
+    /// Dropping the stream does not resend a successfully sent abort.
     ///
     /// Returns `true` if the abort was sent and `false` if no request was in
     /// flight. A failed or interrupted send leaves the stream attached for
@@ -1004,6 +1013,9 @@ impl Drop for RequestStream {
         let Some(pending) = self.shared.forget(&self.rid, &tx) else {
             return;
         };
+        if pending.abort_sent {
+            return;
+        }
         let shared = self.shared.clone();
         let frames = EngineRequest::Abort(vec![self.rid.clone()]).to_frames();
         let rid = self.rid.clone();
@@ -1130,6 +1142,7 @@ mod tests {
             Pending {
                 engine: 0,
                 tx,
+                abort_sent: false,
                 prompt_tokens: 3,
                 completion_tokens: 0,
                 cached_tokens: 0,

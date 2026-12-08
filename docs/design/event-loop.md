@@ -203,6 +203,9 @@ retires a client abort without publishing a terminal frame. Output already in
 transit remains deliverable, but final usage is not guaranteed. The caller
 must bound this drain and drop the stream at its deadline to release local
 admission. An arriving terminal frame or connection failure can end it earlier.
+The admission records a successful abort send so dropping its stream does not
+send a second abort for a request the engine may already have retired. Failed
+or interrupted sends leave the stream's drop-time abort in place.
 
 On disaggregated engines, `bootstrap_room` carries the same one-active-request
 rule across distinct request IDs. Peer state is keyed by room, so every new
