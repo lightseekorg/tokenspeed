@@ -35,6 +35,10 @@ def test_state_helpers_use_shared_implementations():
 
 class _ContractPool:
     def __init__(self, components):
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
         # The arena publishes the contract; a view only names its arena.
         contract = SimpleNamespace(
             prefix_granularity=64,
@@ -45,13 +49,12 @@ class _ContractPool:
                 )
             ),
         )
-        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-            TorchMemorySaverAdapter,
-        )
-
+        device = next(iter(components.values()))[1].device
         self.arena = SimpleNamespace(
             runtime_contract=contract,
-            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+            memory_saver_adapter=TorchMemorySaverAdapter.create(
+                enable=False, device=device
+            ),
         )
         self._components = components
         self.state_group_by_layer = {

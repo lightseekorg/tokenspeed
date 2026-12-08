@@ -79,6 +79,8 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
+
 # Sampling backends whose verify runs a draft-prob chain kernel
 # (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
 # DSpark's Markov steps): the FlashInfer and triton backends over whole rows,
@@ -565,6 +567,7 @@ class ServerArgs:
     # None preserves the legacy short-prefill flag and its default FIFO order.
     prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
+    short_prefill_aging: str = "bypass"
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -909,6 +912,7 @@ class ServerArgs:
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
+    gdn_history_capacity: int | None = None
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -3836,11 +3840,27 @@ class ServerArgs:
         if (
             type(self.engram_group_size) is not int
             or self.engram_group_size < 2
-            or not self.engram_group_store
+            or (self.device != "npu" and not self.engram_group_store)
         ):
             raise ValueError(
                 "Engram group shards need --engram-group-size >= 2 and --engram-group-store"
             )
+        if self.device == "npu":
+            if (
+                self.engram_group_size != self.mapping.nprocs_per_node
+                or self.mapping.nnodes != 1
+            ):
+                raise ValueError(
+                    "Ascend Engram shards require one engine in one scale-up domain"
+                )
+            if (
+                self.engram_group_store is not None
+                or self.engram_host_table
+                or self.engram_host_table_alloc != "auto"
+            ):
+                raise ValueError(
+                    "Ascend Engram shards use the device process group and NPU HBM"
+                )
         if self.engram_group_size < self.mapping.world_size:
             raise ValueError(
                 "Engram group size must include all GPUs of the participating engines"
@@ -3905,6 +3925,30 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if self.gdn_history_capacity is not None:
+            if not self.enable_deferred_gdn_state or not self.enable_replay_ssm:
+                raise ValueError(
+                    "--gdn-history-capacity requires --enable-deferred-gdn-state and ReplaySSM"
+                )
+            width = self.speculative_num_draft_tokens or 1
+            if self.speculative_algorithm is None or width < 2:
+                raise ValueError(
+                    "--gdn-history-capacity requires speculative verification"
+                )
+            if type(
+                self.gdn_history_capacity
+            ) is not int or not width <= self.gdn_history_capacity < (1 << 31):
+                raise ValueError(
+                    "--gdn-history-capacity must fit int32 and cover the verify width"
+                )
+            if (
+                self.speculative_draft_tree
+                or self.decode_monokernel
+                or self.pipeline_parallel_size != 1
+            ):
+                raise ValueError(
+                    "--gdn-history-capacity requires chain verify with one pipeline stage and no monokernel"
+                )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -3931,6 +3975,18 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
+            raise ValueError(
+                f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
+            )
+        if (
+            self.short_prefill_aging != "bypass"
+            and not self.enable_short_prefill_first
+            and self.prefill_scheduling_policy != "short-prefill-first"
+        ):
+            raise ValueError(
+                f"--short-prefill-aging {self.short_prefill_aging} requires short-prefill-first scheduling"
+            )
         if self.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative")
         if self.prefill_decode_interval and self.disaggregation_mode != "null":
@@ -4394,7 +4450,7 @@ class ServerArgs:
             default=ServerArgs.prefill_scheduling_policy,
             help="Local prefill scheduling policy: fifo preserves submission "
             "order; short-prefill-first ranks remaining work after Device/Host "
-            "prefix reuse, including replay, with stable ties. The oldest "
+            "prefix reuse, including replay, with stable ties. By default, the oldest "
             "waiting request gains priority after eight successful bypasses; "
             "resident chunks retain priority. Applies to fused and prefill "
             "roles. Omitted by default to preserve the legacy selector. "
@@ -4410,6 +4466,16 @@ class ServerArgs:
             "oldest-request starvation protection. Off by default; resident "
             "chunks retain priority. Applies to fused and prefill roles. "
             "Cannot be combined with --prefill-scheduling-policy.",
+        )
+        parser.add_argument(
+            "--short-prefill-aging",
+            choices=_SHORT_PREFILL_AGING_MODES,
+            default=ServerArgs.short_prefill_aging,
+            help="With short-prefill-first scheduling, bypass promotes the oldest "
+            "prompt after eight later admissions. From its fourth eligible "
+            "prefill round, wait-rounds ranks each waiting prompt at no more "
+            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
             "--enable-mixed-batch",
@@ -5522,8 +5588,8 @@ class ServerArgs:
             "--engram-group-size",
             type=int,
             default=ServerArgs.engram_group_size,
-            help="Total GPUs sharing the V4.1 Engram tables in one NVLink domain. "
-            "All workers need access to the same IMEX channel.",
+            help="Workers sharing V4.1 Engram tables in one NVLink or Ascend scale-up domain. "
+            "NVLink workers require a shared IMEX channel and --engram-group-store.",
         )
         parser.add_argument(
             "--engram-group-store",
@@ -5918,6 +5984,13 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
             help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
+        )
+        parser.add_argument(
+            "--gdn-history-capacity",
+            type=int,
+            default=ServerArgs.gdn_history_capacity,
+            help="Keep this many GDN recurrent records per request and layer, "
+            "including the verify window. Requires --enable-deferred-gdn-state.",
         )
         parser.add_argument(
             "--disable-replay-ssm",
