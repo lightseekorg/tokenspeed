@@ -2356,10 +2356,12 @@ and each live checkpoint's scratch row, token index and block. An unused
 slot keeps an in-range token index and block `-1`, which the masked writers
 of the conv window and the recurrent state skip. The stored states are the scan's own, so the checkpoint
 blocks match eager bit for bit; the cost is the extra scratch writes and the
-shared scratch. A backend without the flag, and every other family, keeps such
-a forward on its live metadata at the eager break. There KDA, whose scan
-kernels store no interior state, scans each checkpointed row's tokens before
-its checkpoint a second time and stores that scan's final state.
+shared scratch. KDA does the same where its prefill kernel stores interior
+states (`kda_paged_prefill_stores_state_checkpoints`; the gfx950 Gluon scan),
+its eager forwards included. A backend without the flag, and every other
+family, keeps such a forward on its live metadata at the eager break. There a
+KDA scan kernel that stores no interior state scans each checkpointed row's
+tokens before its checkpoint a second time and stores that scan's final state.
 
 Qwen4-Exp's composite passes these seams to its attention child, so its GDN
 layers run inline; PLE and the QSA indexer keep their breaks over their own

@@ -43,10 +43,10 @@ _PREFILL_NUM_WARPS_GL = gl.constexpr(_PREFILL_NUM_WARPS)
 _PREFILL_OUTPUTS_GL = gl.constexpr(_PREFILL_OUTPUTS)
 
 __all__ = [
-    "gluon_mhc_pre_reduce_apply_gfx950",
     "launch_gluon_mhc_apply_pre_gfx950",
     "launch_gluon_mhc_mixes_gfx950",
     "launch_gluon_mhc_post_gfx950",
+    "launch_gluon_mhc_pre_decode_gfx950",
     "launch_gluon_mhc_prefill_gfx950",
     "launch_gluon_mhc_prefill_project_gfx950",
 ]
@@ -595,196 +595,6 @@ def launch_gluon_mhc_prefill_gfx950(
         layer_input.view(*outer_shape, hidden_size),
         post_mix.view(*outer_shape, 4, 1),
         comb_mix.view(*outer_shape, 4, 4),
-    )
-
-
-@gluon.jit
-def gluon_mhc_pre_gfx950(
-    gemm_out_mul,
-    gemm_out_sqrsum,
-    hc_scale,
-    hc_base,
-    residual,
-    layer_input,
-    post_mix,
-    comb_mix,
-    num_tokens,
-    HIDDEN_SIZE: gl.constexpr,
-    RMS_EPS: gl.constexpr,
-    HC_EPS: gl.constexpr,
-    SINKHORN_ITERS: gl.constexpr,
-    N_SPLITS: gl.constexpr,
-    BLOCK_H: gl.constexpr,
-):
-    token = gl.program_id(0)
-    hidden_block = gl.program_id(1)
-    split_layout: gl.constexpr = gl.BlockedLayout([2], [64], [1], [0])
-    splits = gl.arange(0, 128, layout=split_layout)
-    split_mask = splits < N_SPLITS
-
-    square_parts = gl.load(
-        gemm_out_sqrsum + splits * num_tokens + token,
-        mask=split_mask,
-        other=0.0,
-    ).to(gl.float32)
-    square_sum = gl.sum(square_parts, axis=0)
-    inverse_rms = gl.rsqrt(square_sum / (4 * HIDDEN_SIZE) + RMS_EPS)
-    pre_scale = gl.load(hc_scale).to(gl.float32)
-
-    hidden_layout: gl.constexpr = gl.BlockedLayout([8], [64], [1], [0])
-    dims = hidden_block * BLOCK_H + gl.arange(0, BLOCK_H, layout=hidden_layout)
-    hidden_acc = gl.zeros([BLOCK_H], gl.float32, layout=hidden_layout)
-    for head in gl.static_range(4):
-        projection_parts = gl.load(
-            gemm_out_mul + splits * num_tokens * 24 + token * 24 + head,
-            mask=split_mask,
-            other=0.0,
-        ).to(gl.float32)
-        projection = gl.sum(projection_parts, axis=0)
-        pre = (
-            1.0
-            / (
-                1.0
-                + gl.exp(
-                    -(
-                        projection * inverse_rms * pre_scale
-                        + gl.load(hc_base + head).to(gl.float32)
-                    )
-                )
-            )
-            + HC_EPS
-        )
-        values = gl.load(
-            residual + token * 4 * HIDDEN_SIZE + head * HIDDEN_SIZE + dims
-        ).to(gl.float32)
-        hidden_acc += pre * values
-    gl.store(layer_input + token * HIDDEN_SIZE + dims, hidden_acc.to(gl.bfloat16))
-
-    if hidden_block == 0:
-        vector_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
-        lane = gl.arange(0, 64, layout=vector_layout)
-        post_projection = gl.zeros([64], gl.float32, layout=vector_layout)
-        for split in gl.static_range(N_SPLITS):
-            post_projection += gl.load(
-                gemm_out_mul + split * num_tokens * 24 + token * 24 + lane,
-                mask=(lane >= 4) & (lane < 8),
-                other=0.0,
-            ).to(gl.float32)
-        post_scale = gl.load(hc_scale + 1).to(gl.float32)
-        post_values = 2.0 / (
-            1.0
-            + gl.exp(
-                -(
-                    post_projection * inverse_rms * post_scale
-                    + gl.load(
-                        hc_base + lane, mask=(lane >= 4) & (lane < 8), other=0.0
-                    ).to(gl.float32)
-                )
-            )
-        )
-        gl.store(
-            post_mix + token * 4 + lane - 4,
-            post_values,
-            mask=(lane >= 4) & (lane < 8),
-        )
-
-        matrix_layout: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [1, 1], [1, 0])
-        rows = gl.arange(0, 4, layout=gl.SliceLayout(1, matrix_layout))
-        cols = gl.arange(0, 16, layout=gl.SliceLayout(0, matrix_layout))
-        active = cols[None, :] < 4
-        comb_offsets = rows[:, None] * 4 + cols[None, :]
-        comb_projection = gl.zeros([4, 16], gl.float32, layout=matrix_layout)
-        for split in gl.static_range(N_SPLITS):
-            comb_projection += gl.load(
-                gemm_out_mul + split * num_tokens * 24 + token * 24 + 8 + comb_offsets,
-                mask=active,
-                other=0.0,
-            ).to(gl.float32)
-        comb_scale = gl.load(hc_scale + 2).to(gl.float32)
-        comb = gl.where(
-            active,
-            comb_projection * inverse_rms * comb_scale
-            + gl.load(hc_base + 8 + comb_offsets, mask=active, other=0.0).to(
-                gl.float32
-            ),
-            0.0,
-        )
-        row_max = gl.max(gl.where(active, comb, -float("inf")), axis=1)
-        comb = gl.where(active, gl.exp(comb - row_max[:, None]), comb)
-        row_sum = gl.sum(gl.where(active, comb, 0.0), axis=1)
-        comb = gl.where(active, comb / row_sum[:, None] + HC_EPS, comb)
-        col_sum = gl.sum(gl.where(active, comb, 0.0), axis=0)
-        comb = gl.where(active, comb / (col_sum[None, :] + HC_EPS), comb)
-        for _ in gl.static_range(1, SINKHORN_ITERS):
-            row_sum = gl.sum(gl.where(active, comb, 0.0), axis=1)
-            comb = gl.where(active, comb / (row_sum[:, None] + HC_EPS), comb)
-            col_sum = gl.sum(gl.where(active, comb, 0.0), axis=0)
-            comb = gl.where(active, comb / (col_sum[None, :] + HC_EPS), comb)
-        gl.store(comb_mix + token * 16 + comb_offsets, comb, mask=active)
-
-
-def _mhc_pre_reduce_apply_block_h(
-    num_tokens: int, hidden_size: int, n_splits: int
-) -> int:
-    if (num_tokens, hidden_size, n_splits) == (64, 4096, 64):
-        return 1024
-    return 512
-
-
-def gluon_mhc_pre_reduce_apply_gfx950(
-    gemm_out_mul: torch.Tensor,
-    gemm_out_sqrsum: torch.Tensor,
-    hc_scale: torch.Tensor,
-    hc_base: torch.Tensor,
-    residual: torch.Tensor,
-    layer_input: torch.Tensor,
-    post_mix: torch.Tensor,
-    comb_mix: torch.Tensor,
-    hidden_size: int,
-    rms_eps: float,
-    hc_eps: float,
-    sinkhorn_iters: int,
-    n_splits: int,
-    num_tokens: int,
-) -> None:
-    """Reduce mHC partials, apply the pre mix, and emit post coefficients."""
-    if gemm_out_mul.shape != (n_splits, num_tokens, 24):
-        raise ValueError("gemm_out_mul must have shape [n_splits, tokens, 24]")
-    if gemm_out_sqrsum.shape != (n_splits, num_tokens):
-        raise ValueError("gemm_out_sqrsum must have shape [n_splits, tokens]")
-    if residual.shape != (num_tokens, 4, hidden_size):
-        raise ValueError("residual must have shape [tokens, 4, hidden_size]")
-    if layer_input.shape != (num_tokens, hidden_size):
-        raise ValueError("layer_input must have shape [tokens, hidden_size]")
-    expected_splits = hidden_size // 64
-    if hidden_size not in (4096, 7168) or n_splits != expected_splits:
-        raise ValueError(
-            "GFX950 mHC specialization requires hidden_size=4096 or 7168 "
-            "with the matching split-K decomposition"
-        )
-    if sinkhorn_iters != 20:
-        raise ValueError("GFX950 mHC specialization requires 20 Sinkhorn iterations")
-    if not 1 <= num_tokens <= 64:
-        raise ValueError("GFX950 mHC specialization requires 1-64 tokens")
-
-    block_h = _mhc_pre_reduce_apply_block_h(num_tokens, hidden_size, n_splits)
-    gluon_mhc_pre_gfx950[(num_tokens, hidden_size // block_h)](
-        gemm_out_mul,
-        gemm_out_sqrsum,
-        hc_scale,
-        hc_base,
-        residual,
-        layer_input,
-        post_mix,
-        comb_mix,
-        num_tokens,
-        HIDDEN_SIZE=hidden_size,
-        RMS_EPS=rms_eps,
-        HC_EPS=hc_eps,
-        SINKHORN_ITERS=sinkhorn_iters,
-        N_SPLITS=n_splits,
-        BLOCK_H=block_h,
-        num_warps=1,
     )
 
 
@@ -1408,6 +1218,41 @@ def _mhc_mixes_config(num_tokens: int, k_tiles: int) -> tuple[int, int, int]:
     return block_m, num_warps, splits
 
 
+def _launch_mhc_mixes_project(
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    block_m: int,
+    num_warps: int,
+    splits: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split-K projection partials ``[splits, T, 24]`` and squared sums
+    ``[splits, T]`` of contiguous BF16 streams ``[T, 4, H]`` (T > 0), with
+    ``splits`` dividing the 64-wide K tiles."""
+    tokens, _, hidden_size = residual.shape
+    k = 4 * hidden_size
+    k_tiles = k // _MIXES_BLOCK_K
+    device = residual.device
+    projection = torch.empty((splits, tokens, 24), device=device, dtype=torch.float32)
+    square_sum = torch.empty((splits, tokens), device=device, dtype=torch.float32)
+    gluon_mhc_mixes_project_gfx950[(splits, triton.cdiv(tokens, block_m))](
+        residual,
+        weight,
+        projection,
+        square_sum,
+        tokens,
+        k_tiles // splits,
+        K=k,
+        BLOCK_M=block_m,
+        BLOCK_K=_MIXES_BLOCK_K,
+        NUM_WARPS=num_warps,
+        num_warps=num_warps,
+        # Interleaving the four-wave tile's MFMAs with the next K tile's loads
+        # makes it faster from 65 to 1024 tokens.
+        **({"schedule_hint": "mfma-schedule"} if num_warps == 4 else {}),
+    )
+    return projection, square_sum
+
+
 def launch_gluon_mhc_mixes_gfx950(
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -1444,26 +1289,10 @@ def launch_gluon_mhc_mixes_gfx950(
     comb = torch.empty((tokens, 4, 4), device=device, dtype=torch.float32)
     if tokens == 0:
         return pre, post, comb
-    k_tiles = k // _MIXES_BLOCK_K
-    block_m, num_warps, splits = _mhc_mixes_config(tokens, k_tiles)
-    projection = torch.empty((splits, tokens, 24), device=device, dtype=torch.float32)
-    square_sum = torch.empty((splits, tokens), device=device, dtype=torch.float32)
-    gluon_mhc_mixes_project_gfx950[(splits, triton.cdiv(tokens, block_m))](
-        residual,
-        weight,
-        projection,
-        square_sum,
-        tokens,
-        k_tiles // splits,
-        K=k,
-        BLOCK_M=block_m,
-        BLOCK_K=_MIXES_BLOCK_K,
-        NUM_WARPS=num_warps,
-        num_warps=num_warps,
-        # Interleaving the four-wave tile's MFMAs with the next K tile's loads
-        # makes it faster from 65 to 1024 tokens.
-        **({"schedule_hint": "mfma-schedule"} if num_warps == 4 else {}),
+    projection, square_sum = _launch_mhc_mixes_project(
+        residual, weight, *_mhc_mixes_config(tokens, k // _MIXES_BLOCK_K)
     )
+    splits = projection.shape[0]
     # Splits sit in registers for prefill, and also spread over lanes (and
     # waves when there are few tokens) as the split count grows.
     if splits <= 8:
@@ -1494,3 +1323,312 @@ def launch_gluon_mhc_mixes_gfx950(
         num_warps=_MIXES_REDUCE_WARPS,
     )
     return pre, post, comb
+
+
+# ===-----------------------------------------------------------------------===#
+# hc=4 pre-mapping of decode-sized batches (GLM-5.3-Flash): the mixes
+# projection above, then one CTA per token that sums the partials, forms the
+# pre/post/combination coefficients, collapses the streams and applies
+# RMSNorm, optionally also writing group-128 FP8 codes of the layer input.
+# The kernel boundary between the two launches is cheaper on gfx950 than a
+# device-scope grid barrier inside one launch.
+# ===-----------------------------------------------------------------------===#
+
+_DECODE_NUM_WARPS = 4
+
+
+def _mhc_pre_decode_metadata(grid, kernel, args):
+    tokens = args["num_tokens"]
+    hidden = args["HIDDEN_SIZE"]
+    return {
+        "name": kernel.name,
+        # Read the streams and partials, write the layer input (and codes).
+        "bytes": tokens * hidden * (8 + 2 + (1 if args["QUANT"] else 0))
+        + args["n_splits"] * tokens * 25 * 4,
+        "flops32": tokens * hidden * (8 + (4 if args["NORM"] else 0)),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_mhc_pre_decode_metadata,
+    do_not_specialize=("num_tokens", "n_splits"),
+)
+def gluon_mhc_pre_decode_gfx950(
+    residual,
+    projection,
+    square_sum,
+    hc_scale,
+    hc_base,
+    norm_weight,
+    layer_input,
+    post_mix,
+    comb_mix,
+    codes,
+    scales,
+    num_tokens,
+    n_splits,
+    HIDDEN_SIZE: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    RMS_EPS: gl.constexpr,
+    HC_EPS: gl.constexpr,
+    SINKHORN_ITERS: gl.constexpr,
+    NORM: gl.constexpr,
+    NORM_EPS: gl.constexpr,
+    QUANT: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    # One token per CTA so RMSNorm reduces in one pass. Each lane moves eight
+    # contiguous BF16 values (16-byte accesses) of a stream; the streams and
+    # the norm weight load while the partials are summed.
+    token = gl.program_id(0)
+    hidden_layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    dims = gl.arange(0, BLOCK_H, layout=hidden_layout)
+    dims_live = dims < HIDDEN_SIZE
+    stream_base = token * (4 * HIDDEN_SIZE) + dims
+    s0 = cdna4.buffer_load(residual, stream_base, mask=dims_live)
+    s1 = cdna4.buffer_load(residual, stream_base + HIDDEN_SIZE, mask=dims_live)
+    s2 = cdna4.buffer_load(residual, stream_base + 2 * HIDDEN_SIZE, mask=dims_live)
+    s3 = cdna4.buffer_load(residual, stream_base + 3 * HIDDEN_SIZE, mask=dims_live)
+    if NORM:
+        weight = cdna4.buffer_load(norm_weight, dims, mask=dims_live)
+
+    # The partials' 4x4 blocks (projection columns 0..15 and 8..23, and the
+    # squared sum) spread the splits over registers, lane groups and waves,
+    # as gluon_mhc_mixes_reduce_gfx950 does for decode.
+    SPLIT_REGS: gl.constexpr = 8
+    SPLIT_LANES: gl.constexpr = 4
+    SPLIT_BLOCK: gl.constexpr = SPLIT_REGS * SPLIT_LANES * NUM_WARPS
+    split_layout: gl.constexpr = gl.BlockedLayout(
+        [SPLIT_REGS, 1, 1], [SPLIT_LANES, 4, 4], [NUM_WARPS, 1, 1], [2, 1, 0]
+    )
+    matrix_layout: gl.constexpr = gl.SliceLayout(0, split_layout)
+    splits = gl.arange(
+        0, SPLIT_BLOCK, layout=gl.SliceLayout(1, gl.SliceLayout(2, split_layout))
+    )
+    split_rows = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, split_layout))
+    )
+    split_cols = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, split_layout))
+    )
+    split_matrix = split_rows[None, :, None] * 4 + split_cols[None, None, :]
+    head = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
+    comb = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
+    squares = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
+    for split_start in range(0, n_splits, SPLIT_BLOCK):
+        split = (split_start + splits)[:, None, None]
+        live = (split < n_splits) & (split_matrix >= 0)
+        row = split * num_tokens + token
+        head += cdna4.buffer_load(projection, row * 24 + split_matrix, mask=live)
+        comb += cdna4.buffer_load(projection, row * 24 + 8 + split_matrix, mask=live)
+        squares += cdna4.buffer_load(square_sum, row + split_matrix * 0, mask=live)
+    head = gl.sum(head, axis=0)
+    comb = gl.sum(comb, axis=0)
+    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
+
+    # Row 0 of ``head`` is the pre mix and row 1 the post mix.
+    rows = gl.arange(0, 4, layout=gl.SliceLayout(1, matrix_layout))[:, None]
+    cols = gl.arange(0, 4, layout=gl.SliceLayout(0, matrix_layout))[None, :]
+    matrix = rows * 4 + cols
+    head_scale = gl.where(rows == 0, gl.load(hc_scale), gl.load(hc_scale + 1))
+    head_base = gl.load(hc_base + matrix, mask=rows < 2, other=0.0)
+    head = 1.0 / (1.0 + gl.exp(-(head * inverse_rms * head_scale + head_base)))
+    gl.store(
+        post_mix + token * 4 + matrix - 4, head * 2.0, mask=(rows == 1) & (cols < 4)
+    )
+    pre = gl.where(rows == 0, head + HC_EPS, 0.0)
+    pre0 = gl.sum(gl.sum(gl.where(cols == 0, pre, 0.0), axis=1), axis=0)
+    pre1 = gl.sum(gl.sum(gl.where(cols == 1, pre, 0.0), axis=1), axis=0)
+    pre2 = gl.sum(gl.sum(gl.where(cols == 2, pre, 0.0), axis=1), axis=0)
+    pre3 = gl.sum(gl.sum(gl.where(cols == 3, pre, 0.0), axis=1), axis=0)
+
+    # The weighted stream sum is rounded to BF16 before RMSNorm reads it, as
+    # in the unfused path.
+    acc = pre0 * s0.to(gl.float32)
+    acc += pre1 * s1.to(gl.float32)
+    acc += pre2 * s2.to(gl.float32)
+    acc += pre3 * s3.to(gl.float32)
+    values = acc.to(gl.bfloat16)
+    if NORM:
+        normed = values.to(gl.float32)
+        variance = gl.sum(normed * normed, axis=0) / HIDDEN_SIZE
+        values = (normed * gl.rsqrt(variance + NORM_EPS) * weight.to(gl.float32)).to(
+            gl.bfloat16
+        )
+    cdna4.buffer_store(values, layer_input, token * HIDDEN_SIZE + dims, mask=dims_live)
+    if QUANT:
+        # Group-128 E4M3 codes and FP32 scales of the BF16 output, the token
+        # group quantizer's reciprocal form: scale max(amax, 1e-10) / 448 and
+        # codes clamp(x * (1 / scale)).
+        groups = gl.reshape(values.to(gl.float32), [BLOCK_H // 128, 128])
+        amax = gl.max(gl.abs(groups), axis=1)
+        scale = gl.maximum(amax, 1e-10) / 448.0
+        inverse = 1.0 / scale
+        quantized = gl.minimum(gl.maximum(groups * inverse[:, None], -448.0), 448.0)
+        quantized = gl.convert_layout(
+            gl.reshape(quantized.to(gl.float8e4nv), [BLOCK_H]), hidden_layout
+        )
+        cdna4.buffer_store(quantized, codes, token * HIDDEN_SIZE + dims, mask=dims_live)
+        group = gl.arange(
+            0, BLOCK_H // 128, layout=gl.SliceLayout(1, groups.type.layout)
+        )
+        cdna4.buffer_store(
+            scale,
+            scales,
+            token * (HIDDEN_SIZE // 128) + group,
+            mask=group < HIDDEN_SIZE // 128,
+        )
+
+    # The combination's Sinkhorn chain runs once the layer input's stores are
+    # issued. It is latency-bound on one element per lane: divide through the
+    # hardware reciprocal (~1 ulp), as gluon_mhc_mixes_reduce_gfx950 does.
+    comb = comb * inverse_rms * gl.load(hc_scale + 2) + gl.load(hc_base + 8 + matrix)
+    row_max = gl.max(comb, axis=1)
+    comb = gl.exp(comb - row_max[:, None])
+    row_sum = gl.sum(comb, axis=1)
+    comb = comb * _reciprocal(row_sum)[:, None] + HC_EPS
+    col_sum = gl.sum(comb, axis=0)
+    comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    for _ in gl.static_range(1, SINKHORN_ITERS):
+        row_sum = gl.sum(comb, axis=1)
+        comb = comb * _reciprocal(row_sum + HC_EPS)[:, None]
+        col_sum = gl.sum(comb, axis=0)
+        comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    gl.store(comb_mix + token * 16 + matrix, comb)
+
+
+def _mhc_pre_decode_splits(num_tokens: int, k_tiles: int) -> int:
+    """Projection K splits for the decode pre-mapping. Up to 128 tokens, the
+    most splits up to 128 that divide the K tiles: measured on MI355X at
+    hidden 4096, 128 splits (two K tiles a CTA) beat the mixes heuristic's
+    256 up to 64 tokens, because each token's CTA then sums half the
+    partials. Larger batches keep the heuristic's count."""
+    if num_tokens > 128:
+        return _mhc_mixes_config(num_tokens, k_tiles)[2]
+    return max(d for d in range(1, 129) if k_tiles % d == 0)
+
+
+def launch_gluon_mhc_pre_decode_gfx950(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    quantize: bool,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Run the hc=4 mHC pre-mapping in two launches: the mixes projection,
+    then one CTA per token for the coefficients, the stream collapse and the
+    optional RMSNorm and FP8 codes.
+
+    Args:
+        residual: Contiguous BF16 residual streams ``[..., 4, H]`` with ``H``
+            a multiple of 128 (the FP8 groups and the projection's K tiles).
+        fn: Contiguous FP32 mixing projection ``[24, 4 * H]``.
+        hc_scale: FP32 pre/post/combination scales ``[3]``.
+        hc_base: FP32 mixing biases ``[24]``.
+        rms_eps: Epsilon of the residual RMS normalization.
+        hc_eps: Epsilon of the pre mix and the Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: Optional BF16 or FP32 RMSNorm weight ``[H]`` applied to
+            the BF16-rounded stream collapse.
+        norm_eps: RMSNorm epsilon, given together with ``norm_weight``.
+        quantize: Also return the layer input's group-128 E4M3 codes
+            ``[tokens, H]`` and FP32 scales ``[tokens, H / 128]``, the token
+            group quantizer's reciprocal form (``GroupFp8Rows``).
+
+    Returns:
+        BF16 layer input ``[..., H]``, FP32 post mix ``[..., 4, 1]`` and
+        combination ``[..., 4, 4]`` indexed [input, output], plus the codes
+        and scales when ``quantize`` is set.
+    """
+    if (norm_weight is None) != (norm_eps is None):
+        raise ValueError("norm_weight and norm_eps must be provided together")
+    hidden_size = residual.shape[-1]
+    if residual.shape[-2] != 4 or hidden_size % 128:
+        raise ValueError(
+            "GFX950 mHC decode pre requires [..., 4, H] with H a multiple of 128"
+        )
+    if residual.dtype != torch.bfloat16 or fn.dtype != torch.float32:
+        raise ValueError("GFX950 mHC decode pre requires BF16 streams and FP32 fn")
+    if (
+        fn.shape != (24, 4 * hidden_size)
+        or hc_scale.shape != (3,)
+        or hc_base.shape != (24,)
+    ):
+        raise ValueError("GFX950 mHC decode pre projection/scale/base shapes")
+    if norm_weight is not None and norm_weight.shape != (hidden_size,):
+        raise ValueError("GFX950 mHC decode pre norm weight shape mismatch")
+    if sinkhorn_iters < 1:
+        raise ValueError("GFX950 mHC decode pre needs a Sinkhorn iteration")
+    tensors = (residual, fn, hc_scale, hc_base) + (
+        () if norm_weight is None else (norm_weight,)
+    )
+    if not all(t.is_contiguous() and t.device == residual.device for t in tensors):
+        raise ValueError("GFX950 mHC decode pre tensors must be contiguous, colocated")
+    # Buffer offsets are 32-bit; the streams are the largest buffer.
+    if residual.numel() >= 2**31:
+        raise ValueError("GFX950 mHC decode pre exceeds 32-bit buffer offsets")
+    outer_shape = residual.shape[:-2]
+    num_tokens = residual.numel() // (4 * hidden_size)
+    device = residual.device
+    layer_input = residual.new_empty((num_tokens, hidden_size))
+    post = torch.empty((num_tokens, 4), device=device, dtype=torch.float32)
+    comb = torch.empty((num_tokens, 16), device=device, dtype=torch.float32)
+    codes = scales = layer_input
+    if quantize:
+        codes = torch.empty(
+            (num_tokens, hidden_size), device=device, dtype=torch.float8_e4m3fn
+        )
+        scales = torch.empty(
+            (num_tokens, hidden_size // 128), device=device, dtype=torch.float32
+        )
+    if num_tokens:
+        streams = residual.view(num_tokens, 4, hidden_size)
+        k_tiles = 4 * hidden_size // _MIXES_BLOCK_K
+        block_m, num_warps, _ = _mhc_mixes_config(num_tokens, k_tiles)
+        projection, square_sum = _launch_mhc_mixes_project(
+            streams,
+            fn,
+            block_m,
+            num_warps,
+            _mhc_pre_decode_splits(num_tokens, k_tiles),
+        )
+        norm = norm_weight is not None
+        gluon_mhc_pre_decode_gfx950[(num_tokens,)](
+            streams,
+            projection,
+            square_sum,
+            hc_scale,
+            hc_base,
+            norm_weight if norm else fn,
+            layer_input,
+            post,
+            comb,
+            codes,
+            scales,
+            num_tokens,
+            projection.shape[0],
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_H=triton.next_power_of_2(hidden_size),
+            RMS_EPS=rms_eps,
+            HC_EPS=hc_eps,
+            SINKHORN_ITERS=sinkhorn_iters,
+            NORM=norm,
+            NORM_EPS=norm_eps if norm else 0.0,
+            QUANT=quantize,
+            NUM_WARPS=_DECODE_NUM_WARPS,
+            num_warps=_DECODE_NUM_WARPS,
+        )
+    outputs = (
+        layer_input.view(*outer_shape, hidden_size),
+        post.view(*outer_shape, 4, 1),
+        comb.view(*outer_shape, 4, 4),
+    )
+    return (*outputs, codes, scales) if quantize else outputs

@@ -1547,7 +1547,11 @@ class TestPrefillStateGuardPagesGPUTest:
 
         def make(conv, ssm):
             backend = KdaAttnBackend(
-                config, spec, enable_prefill_graph=False, kda_backend=solution
+                config,
+                spec,
+                enable_prefill_graph=False,
+                kda_backend=solution,
+                writes_state_checkpoints_in_forward=False,
             )
             backend.set_kv_pool(_ContractPool({0: (self.GROUP, conv, ssm)}))
             backend.bind_request_stop_flags(
