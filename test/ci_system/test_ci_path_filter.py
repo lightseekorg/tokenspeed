@@ -112,8 +112,6 @@ def test_shared_paths_require_every_group(path):
         f"{KERNEL}/ops/attention/mha/gluon.py",
         f"{KERNEL}/ops/attention/dsv41/_gluon/indexer.py",
         f"{KERNEL}/ops/moe/gluon.py",
-        f"{KERNEL}/ops/moe/aiter.py",
-        f"{KERNEL}/thirdparty/aiter/mxfp8.py",
         f"{KERNEL}/ops/communication/iris.py",
     ],
 )

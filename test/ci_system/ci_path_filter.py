@@ -122,7 +122,7 @@ RUNNER_GROUP_PATHS = {
 # that are not listed, such as ``triton``, are shared.
 KERNEL_PACKAGE = "tokenspeed-kernel/python/tokenspeed_kernel"
 VENDOR_KERNEL_SOLUTIONS = {
-    "amd": frozenset({"aiter", "gluon", "iris"}),
+    "amd": frozenset({"gluon", "iris"}),
     "npu": frozenset({"ascend"}),
     "nvidia": frozenset(
         {
@@ -148,7 +148,6 @@ VENDOR_KERNEL_SOLUTIONS = {
     ),
 }
 VENDOR_KERNEL_THIRDPARTY = {
-    "amd": frozenset({"aiter"}),
     "nvidia": frozenset(
         {
             "cuda",

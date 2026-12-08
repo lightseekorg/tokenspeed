@@ -1,0 +1,22 @@
+api_version: ci.tokenspeed.io/v1
+name: ut-minimax-m3.1-amd
+type: ut
+workflow_stage: unit-test
+triggers:
+  - per-commit
+  - manual
+runner:
+  labels:
+    - amd-mi35x-1gpu-test
+env:
+  CI: "true"
+  AITER_FLYDSL_FORCE_REDUCE: "1"
+install:
+  - bash test/ci_system/install_deps_rocm.sh
+  - AITER_USE_SYSTEM_TRITON=1 python3 -m pip install --no-build-isolation -r tokenspeed-kernel/python/requirements/rocm-aiter.txt
+ut:
+  commands:
+    - python3 -m pytest tokenspeed-kernel/test/ops/test_nvfp4_to_mxfp8.py tokenspeed-kernel/test/amd/gfx950/ops/moe/test_aiter_minimax_mxfp8.py -v
+    - python3 -m pytest test/runtime/models/test_minimax_m3.py test/runtime/test_minimax_m3_fused_qkv_indexer.py -v
+report:
+  github_step_summary: true

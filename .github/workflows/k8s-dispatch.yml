@@ -39,6 +39,7 @@ on:
           - test/ci/eval/kimi-k2.5-nvfp4-eagle3-evalscope-ocr-bench.yaml
           - test/ci/eval/kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-evalscope-aime26-amd.yaml
           - test/ci/eval/kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-aime26-amd.yaml
+          - test/ci/eval/minimax-m3.1-mxfp8-nvfp4-evalscope-gsm8k-amd.yaml
           - test/ci/eval/minimax-m3-nvfp4-dspark-evalscope-aime26.yaml
           - test/ci/eval/minimax-m3-nvfp4-evalscope-aime25.yaml
           - test/ci/eval/muse-spark-mxfp4-tp4ep4-evalscope-aime26-amd.yaml
@@ -63,6 +64,7 @@ on:
           - test/ci/ut/deepseek-v4.1-flash-pd-1p1d.yaml
           - test/ci/ut/qwen3.5-122b-a10b-nvfp4-epd-1e1p2d.yaml
           - test/ci/ut/qwen3.5-397b-a17b-nvfp4-pd-1p1d.yaml
+          - test/ci/ut/ut-minimax-m3.1-amd.yaml
           - test/ci/ut/ut-runtime-1gpu-part-i.yaml
           - test/ci/ut/ut-runtime-1gpu-part-ii.yaml
           - test/ci/ut/ut-runtime-2gpu.yaml

@@ -2441,12 +2441,6 @@ draft backends/pools, cache storage, field placement, readiness, and optional
 physical arena. The builder passes these values explicitly to PD; none are
 attached to the event loop or added to the allocation owner after construction.
 
-MSA's dense and sparse routers bind the same cache pool. The model's MSA
-component owns that cache description; the dense router receives an MHA
-compute configuration with the shared head geometry and its dense options.
-Changing that compute view never allocates a second cache or changes the
-model's storage family.
-
 `CacheRecipe` (`recipes/base.py`) is a template method: `setup_for_layers()` is
 the one place the four stages appear in order. `setup()` delegates to it with
 the complete layer window and a standalone capacity validator. A family fills in uniformly named

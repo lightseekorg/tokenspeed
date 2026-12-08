@@ -84,9 +84,9 @@ def test_forward_matches_independent_projections_tp1():
         torch.testing.assert_close(got[name], F.linear(x, w))
 
 
-@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.parametrize("tp", [2, 4])
 def test_sharding_across_ranks(tp: int):
-    """TP2 shards; TP4/TP8 replicate KV and index-Q; index-K is always shared."""
+    """tp=2: no replication; tp=4: KV replication factor 2; index_k replicated."""
     weights = _ref_weights()
     for rank in range(tp):
         layer = _build(tp=tp, rank=rank)

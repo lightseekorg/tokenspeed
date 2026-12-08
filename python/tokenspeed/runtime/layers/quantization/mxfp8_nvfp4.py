@@ -32,7 +32,6 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
-from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
@@ -80,14 +79,7 @@ class Mxfp8Nvfp4Config(Mxfp8Config):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        platform = current_platform()
-        if platform.is_amd:
-            if not platform.is_cdna4:
-                raise ValueError("MXFP8/NVFP4 execution on AMD requires gfx950")
-            # NVFP4 is checkpoint storage here. The selected AMD expert provider
-            # converts it to MXFP8 at load time; dense projections remain MXFP8.
-            return 95
-        return 100  # Native NVFP4 execution requires Blackwell.
+        return 100  # NVFP4 experts require Blackwell
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Mxfp8Nvfp4Config:
