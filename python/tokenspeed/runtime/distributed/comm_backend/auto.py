@@ -137,6 +137,8 @@ class AutoBackend(CommBackend):
         self._shard_exchanges: dict[tuple[Group, int], object] = {}
         # One-hop LL exchanges of small payloads (prepare_small_exchange).
         self._small_exchanges: dict[Group, object] = {}
+        # One-hop LL broadcasts from a group's first rank (prepare_broadcast).
+        self._broadcasts: dict[Group, object] = {}
 
     @property
     def nccl(self) -> NcclBackend:
@@ -426,6 +428,18 @@ class AutoBackend(CommBackend):
         return self._iris.get_prepared_all_gather(group, dtype)
 
     def broadcast_from_first_rank(self, tensor: torch.Tensor, group: Group) -> bool:
+        state = self._broadcasts.get(group)
+        # Only the size decides, which every rank of a call shares.
+        if state is not None and state.serves(tensor.numel() * tensor.element_size()):
+            from tokenspeed_kernel.ops.communication.cute_dsl import (
+                cute_dsl_ll_broadcast,
+            )
+
+            target = _aligned(tensor)
+            cute_dsl_ll_broadcast(state, target)
+            if target is not tensor:
+                tensor.copy_(target)
+            return True
         if (
             not current_platform().is_cdna4
             or len(group) not in (4, 8)
@@ -830,6 +844,30 @@ class AutoBackend(CommBackend):
         if state is None:
             return False
         self._small_exchanges[group] = state
+        return True
+
+    def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
+        # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
+        if group in self._broadcasts:
+            return self._broadcasts[group].cap_bytes >= cap_bytes
+        if len(group) < 2 or not current_platform().is_nvidia:
+            return False
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            create_ll_broadcast_state,
+        )
+
+        process_group = pg_manager.get_process_group("gloo", group)
+        state = create_ll_broadcast_state(
+            process_group,
+            torch.device("cuda", torch.cuda.current_device()),
+            root=torch.distributed.get_group_rank(process_group, group[0]),
+            cap_bytes=cap_bytes,
+            timeout_ns=timeout_ns,
+            eligible=not self._force_deterministic_rsag(),
+        )
+        if state is None:
+            return False
+        self._broadcasts[group] = state
         return True
 
     def all_gather_float_words_single(

@@ -328,8 +328,8 @@ def test_mix_workspaces_survive_release_and_later_growth(case: str) -> None:
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107 and native CUDA memory-saver hooks",
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107 and native CUDA memory-saver hooks",
 )
 @pytest.mark.parametrize(("hidden", "rank"), [(2560, 320), (2048, 256)])
 def test_packed_prefill_weights_survive_release(hidden, rank) -> None:

@@ -1356,6 +1356,7 @@ def test_executor_prepares_eager_prefill_metadata_before_any_layer(
     executor.prefill_graph = SimpleNamespace(
         select_buckets=lambda *_: (7, None) if use_graph else None,
         replay=lambda *_, **kwargs: events.append("graph"),
+        eager_padded_rows=lambda *_: None,
     )
     executor.model_runner = SimpleNamespace(
         forward=lambda *_, **__: events.append("eager")

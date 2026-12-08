@@ -51,6 +51,14 @@ README "GVR top-k"), which reads only each row's pools; its launch plans follow
 the row count and that static width, as for the DSA decode leaves. Elsewhere it
 takes the architecture's bounded logical selector or `torch.topk`.
 
+GFX950 (32 index heads, 1 to 8 query rows a request, ReLU scores) takes the
+Gluon decode selection instead (AMD ops README, "gfx950 KPool decode
+selection"): a scorer that splits the batch's index pages over the whole GPU
+and reads each page once for all its request's rows, the DSA decode top-k
+over the rows' pool counts, and a Gluon expansion. Its scorer also scores one
+part of each request's index pages (pages `i, i + n, ...`) with the whole
+row's scores, for splitting a selection over ranks.
+
 ## Selection split over tensor-parallel ranks
 
 Attention-TP ranks hold the same index cache and queries, so the runtime splits
@@ -71,7 +79,8 @@ that, alongside the fused `kpool_prefill_topk` and `kpool_decode_topk`:
   candidates (`dsa_merge_candidates`) are the row's selection;
   `kpool_decode_expand_pools` expands them. The portable leaf scores the part
   through a table of only its pages, with the part's share of the static
-  context bound as its score width, and selects as the dense decode does.
+  context bound as its score width, and selects as the dense decode does;
+  the gfx950 leaf runs the Gluon decode scorer over the part's pages.
 
 Both splits select the same set of pools as the unsplit selection, except
 pools whose FP32 scores tie a row's `topk_pools`-th within rounding: the gfx950

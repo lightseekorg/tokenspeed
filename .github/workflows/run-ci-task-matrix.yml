@@ -312,6 +312,72 @@ jobs:
             ${{ runner.temp }}/tokenspeed-mi450-sim
           key: ${{ steps.mi450-simulator-cache.outputs.cache-primary-key }}
 
+      - name: Identify NPU GSM8K cache
+        id: npu-gsm8k-key
+        if: env.IS_NPU_RUNNER == 'true' && matrix.name == 'eval-qwen3-0.6b-gsm8k-npu'
+        run: |
+          "${EVALSCOPE_VENV:-/tmp/evalscope-perf}/bin/python" - <<'PYTHON'
+          import os
+          from importlib.metadata import version
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("environment=" + "-".join(version(p) for p in ("evalscope", "datasets", "huggingface_hub")) + "\n")
+          PYTHON
+
+      - name: Restore NPU GSM8K cache
+        id: npu-gsm8k-cache
+        if: steps.npu-gsm8k-key.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hf-eval-cache
+          key: npu-gsm8k-v1-${{ steps.npu-gsm8k-key.outputs.environment }}-${{ hashFiles(format('{0}/{1}', env.WORK_DIR, matrix.config), format('{0}/.github/workflows/run-ci-task-matrix.yml', env.WORK_DIR)) }}
+
+      - name: Prepare NPU GSM8K cache
+        if: steps.npu-gsm8k-key.outcome == 'success'
+        env:
+          HF_HOME: ${{ runner.temp }}/hf-eval-cache
+          TASK_CONFIG: ${{ matrix.config }}
+          CACHE_HIT: ${{ steps.npu-gsm8k-cache.outputs.cache-hit }}
+        run: |
+          cd "$WORK_DIR"
+          prepare_dataset() {
+            "${EVALSCOPE_VENV:-/tmp/evalscope-perf}/bin/python" - <<'PYTHON'
+          import json
+          import os
+          import shlex
+          from pathlib import Path
+          import yaml
+          from evalscope.api.dataset.hub import DatasetHub
+          task = yaml.safe_load(Path(os.environ["TASK_CONFIG"]).read_text())
+          command = shlex.split(task["eval"]["command"])
+          args = json.loads(command[command.index("--dataset-args") + 1])["gsm8k"]
+          hub = DatasetHub(args["dataset_id"], data_source="huggingface", revision=args["dataset_revision"])
+          for split in ("train", "test"):
+              dataset = hub.load(split=split, subset="main")
+              print(f"GSM8K {split}: {len(dataset)} examples")
+          PYTHON
+          }
+          if [ "$CACHE_HIT" != true ]; then
+            for attempt in 1 2 3; do
+              if HF_HUB_OFFLINE=0 HF_DATASETS_OFFLINE=0 prepare_dataset; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo 'GSM8K cache preparation failed after three attempts.' >&2
+                exit 1
+              fi
+              sleep "$((attempt * 15))"
+            done
+          fi
+          # Verify the exact offline loading path before starting the model.
+          HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 prepare_dataset
+
+      - name: Save NPU GSM8K cache
+        if: steps.npu-gsm8k-key.outcome == 'success' && steps.npu-gsm8k-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/hf-eval-cache
+          key: ${{ steps.npu-gsm8k-cache.outputs.cache-primary-key }}
+
       - name: Execute CI task
         run: |
           cd "${{ env.WORK_DIR }}"

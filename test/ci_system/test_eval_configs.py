@@ -157,7 +157,7 @@ def test_evalscope_configs_use_expected_dataset_sources():
                 "dataset_hub", "huggingface"
             ), path
             dataset_args = json.loads(flag_value(tokens, "--dataset-args"))
-        expected_dataset_args = {dataset: expected["dataset_args"]}
+        expected_dataset_args = {dataset: dict(expected["dataset_args"])}
         if path.name in MUSE_SPARK_AIME26_CONFIGS.values():
             expected_dataset_args = {
                 dataset: {
@@ -165,6 +165,12 @@ def test_evalscope_configs_use_expected_dataset_sources():
                     "prompt_template": MUSE_SPARK_AIME26_PROMPT,
                 }
             }
+        if path.name == "qwen3-0.6b-evalscope-gsm8k-npu.yaml":
+            expected_dataset_args[dataset][
+                "dataset_revision"
+            ] = "740312add88f781978c0658806c59bc2815b9866"
+            assert "HF_HUB_OFFLINE=1" in tokens, path
+            assert "HF_DATASETS_OFFLINE=1" in tokens, path
         assert dataset_args == expected_dataset_args, path
 
     expected_counts = Counter(
@@ -454,7 +460,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
             assert task["score_threshold"] == 0.90
         elif is_recipe:
             assert task["perf_threshold"] == 0.95
-            assert task["perf_reference"] == {32: [32.0, 11750]}
+            assert task["perf_reference"] == {32: [38.0, 13900]}
         else:
             assert "perf_reference" not in task
             assert "perf_threshold" not in task

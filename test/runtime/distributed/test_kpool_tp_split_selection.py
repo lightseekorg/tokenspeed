@@ -235,11 +235,9 @@ def _check_decode(device: torch.device, group: tuple[int, ...], rank: int) -> No
 
     from tokenspeed.runtime.layers.attention.kpool import (
         select_kpool_decode_pools_split,
-        splits_decode_pages,
     )
 
     rows = len(_SEQ_LENS) * _Q_LEN
-    assert splits_decode_pages(num_rows=rows, tp_size=len(group))
     batch = _batch(device, rows=rows, requests=len(_SEQ_LENS), max_len=_MAX_SEQ_LEN)
     seq_lens = torch.tensor(_SEQ_LENS, dtype=torch.int32, device=device)
     width = _TOPK_POOLS * _POOL + _POOL - 1
