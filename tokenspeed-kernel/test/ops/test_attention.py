@@ -1042,5 +1042,54 @@ def test_triton_mha_decode_returns_lse_at_every_batch_size(
         check([int(n) for n in torch.randint(1, 900, (512,))])
 
 
+@pytest.mark.parametrize("batch", [8, 48])
+def test_triton_mha_decode_draft_deep_stage1_keeps_bits(
+    device: str, batch: int, monkeypatch: pytest.MonkeyPatch, require
+) -> None:
+    """K3.1 DSpark draft decodes (six 64-dim query heads per KV head, six
+    packed rows over a 2048-key window) whose key splits hold two tiles or
+    more take the sink-free, three-stage stage 1 on CDNA5; the output keeps
+    the bits of the two-stage stage 1 and matches an FP32 reference."""
+    from tokenspeed_kernel.ops.attention.mha._triton import decode
+
+    require("attention", "mha_decode_with_kvcache", "triton", torch.bfloat16, "q")
+    rows, window, page_size, head_dim = 6, 2048, 128, 64
+    lens = [window + rows + 37 * i % 50 for i in range(batch)]
+    k_cache, v_cache, table = _paged_cache(lens, page_size, 2, head_dim, device)
+    q = torch.randn(batch * rows, 12, head_dim, device=device, dtype=torch.bfloat16)
+
+    def run() -> torch.Tensor:
+        return mha_decode_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=table,
+            cache_seqlens=torch.tensor(lens, dtype=torch.int32, device=device),
+            max_seqlen_k=table.shape[1] * page_size,
+            max_seqlen_q=rows,
+            window_left=window - 1,
+            softmax_scale=head_dim**-0.5,
+            solution="triton",
+            block_draft=False,
+            batch_invariant=False,
+        )
+
+    deep = run()
+    out_ref, _ = torch_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        table,
+        lens,
+        [rows] * batch,
+        scale=head_dim**-0.5,
+        window_left=window - 1,
+        sinks=None,
+    )
+    torch.testing.assert_close(deep.float(), out_ref, rtol=2e-2, atol=2e-2)
+    monkeypatch.setattr(decode, "_FOLDED_DEEP_MAX_KV_SPLITS_CDNA5", 0)
+    assert torch.equal(run(), deep)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

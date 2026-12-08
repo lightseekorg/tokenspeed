@@ -44,6 +44,12 @@ _FOLDED_MAX_KV_SPLITS_CDNA5 = 64
 # unit asks for four waves per SIMD, so its last partial round overlaps the
 # first (48 requests x 6 rows: 27.9 -> 24.2 us, 24 requests: 19.6 -> 16.1 us).
 _FOLDED_OVERFLOW_WAVES_PER_EU_CDNA5 = 4
+# Those grids at most this many splits (two key tiles or more a split) map keys
+# without the window-sink selects and pipeline three stages deep (48 requests
+# x 6 rows: 19.3 -> 17.1 us, 16 x 6: 10.3 -> 8.9 us, 8 x 8: 7.3 -> 6.7 us);
+# one-tile splits keep two stages, which three would slow.
+_FOLDED_DEEP_MAX_KV_SPLITS_CDNA5 = 32
+_FOLDED_DEEP_NUM_STAGES_CDNA5 = 3
 
 
 @triton.jit(do_not_specialize=["kv_splits"])
@@ -84,6 +90,7 @@ def _fwd_folded_kernel_stage1(
     logit_cap: tl.constexpr,
     Lk: tl.constexpr,
     Lv: tl.constexpr,
+    SINK_FREE: tl.constexpr = False,
 ):
     """Partial attention of one key split for a block of ``BLOCK_M`` folded
     rows ``(query position, head of the KV group)`` of one request.
@@ -92,6 +99,8 @@ def _fwd_folded_kernel_stage1(
     ``seq_len - (MAX_SEQLEN_Q - 1 - t)`` keys (the last ``WINDOW_LEFT + 1`` of
     them under a sliding window). Writes each row's normalized partial and its
     base-2 log-sum-exp, ``-inf`` for a row that sees no key of the split.
+    ``SINK_FREE`` (``WINDOW_SINK`` 0) maps keys without the sink selects and
+    loads each tile's values with its keys; the values are the same.
     """
     cur_batch = tl.program_id(0)
     cur_kv_head = tl.program_id(1) // ROW_BLOCKS
@@ -120,8 +129,11 @@ def _fwd_folded_kernel_stage1(
     else:
         row_start = tl.zeros([BLOCK_M], dtype=tl.int32)
         kv_lo = 0
-    sink_len = tl.minimum(WINDOW_SINK, kv_lo)
-    visible_len = sink_len + seq_len - kv_lo
+    if SINK_FREE:
+        visible_len = seq_len - kv_lo
+    else:
+        sink_len = tl.minimum(WINDOW_SINK, kv_lo)
+        visible_len = sink_len + seq_len - kv_lo
     kv_len_per_split = tl.cdiv(tl.cdiv(visible_len, kv_splits), BLOCK_N) * BLOCK_N
     split_start = kv_len_per_split * split_kv_id
     split_end = tl.minimum(split_start + kv_len_per_split, visible_len)
@@ -140,7 +152,12 @@ def _fwd_folded_kernel_stage1(
     for start_n in range(split_start, split_end, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         key_ok = offs_n < split_end
-        token_indices = tl.where(offs_n < sink_len, offs_n, kv_lo + offs_n - sink_len)
+        if SINK_FREE:
+            token_indices = kv_lo + offs_n
+        else:
+            token_indices = tl.where(
+                offs_n < sink_len, offs_n, kv_lo + offs_n - sink_len
+            )
         page_indices = token_indices // PAGE_SIZE
         physical_pages = tl.load(
             page_table + cur_batch * page_table_stride_b + page_indices,
@@ -161,6 +178,15 @@ def _fwd_folded_kernel_stage1(
             mask=key_ok[:, None] & mask_d[None, :],
             other=0.0,
         )
+        if SINK_FREE:
+            v = tl.load(
+                V_Buffer
+                + v_loc[:, None]
+                + cur_kv_head * stride_buf_vh
+                + offs_dv[None, :],
+                mask=key_ok[:, None] & mask_dv[None, :],
+                other=0.0,
+            )
         qk = tl.dot(q, tl.trans(k.to(q.dtype)))
         if logit_cap > 0:
             # The cap applies to natural-scale logits; sm_scale_log2 carries log2(e).
@@ -168,21 +194,33 @@ def _fwd_folded_kernel_stage1(
             qk = logit_cap * tanh(qk / logit_cap) * 1.4426950408889634
         else:
             qk = qk * sm_scale_log2
-        visible = (
-            row_ok[:, None]
-            & key_ok[None, :]
-            & (
-                (token_indices[None, :] >= row_start[:, None])
-                | (token_indices[None, :] < WINDOW_SINK)
+        if SINK_FREE:
+            visible = (
+                row_ok[:, None]
+                & key_ok[None, :]
+                & (token_indices[None, :] >= row_start[:, None])
+                & (token_indices[None, :] < row_end[:, None])
             )
-            & (token_indices[None, :] < row_end[:, None])
-        )
+        else:
+            visible = (
+                row_ok[:, None]
+                & key_ok[None, :]
+                & (
+                    (token_indices[None, :] >= row_start[:, None])
+                    | (token_indices[None, :] < WINDOW_SINK)
+                )
+                & (token_indices[None, :] < row_end[:, None])
+            )
         qk = tl.where(visible, qk, float("-inf"))
-        v = tl.load(
-            V_Buffer + v_loc[:, None] + cur_kv_head * stride_buf_vh + offs_dv[None, :],
-            mask=key_ok[:, None] & mask_dv[None, :],
-            other=0.0,
-        )
+        if not SINK_FREE:
+            v = tl.load(
+                V_Buffer
+                + v_loc[:, None]
+                + cur_kv_head * stride_buf_vh
+                + offs_dv[None, :],
+                mask=key_ok[:, None] & mask_dv[None, :],
+                other=0.0,
+            )
         n_e_max = tl.maximum(tl.max(qk, 1), e_max)
         # A row that has seen no key yet keeps a -inf max; rescale from 0.
         safe_max = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
@@ -396,12 +434,14 @@ def decode_attention_fwd_folded(
         device=q.device,
     )
     extra_kargs = {}
+    num_stages = tiles["num_stages"]
     if current_platform().is_amd:
         waves_per_eu = tiles["waves_per_eu"]
+        draft_groups = (
+            current_platform().is_cdna5 and kv_group_num == 6 and block_dmodel == 64
+        )
         if (
-            current_platform().is_cdna5
-            and kv_group_num == 6
-            and block_dmodel == 64
+            draft_groups
             and bs * kv_head_num * row_blocks * splits
             > tiles["programs_per_cu"] * current_platform().sm_count
         ):
@@ -410,6 +450,13 @@ def decode_attention_fwd_folded(
             "waves_per_eu": waves_per_eu,
             "matrix_instr_nonkdim": 16,
         }
+        if (
+            draft_groups
+            and window_sink == 0
+            and splits <= _FOLDED_DEEP_MAX_KV_SPLITS_CDNA5
+        ):
+            num_stages = _FOLDED_DEEP_NUM_STAGES_CDNA5
+            extra_kargs["SINK_FREE"] = True
     if bs > 0:
         _fwd_folded_kernel_stage1[(bs, kv_head_num * row_blocks, splits)](
             q,
@@ -457,7 +504,7 @@ def decode_attention_fwd_folded(
             Lk=lk,
             Lv=lv,
             num_warps=tiles["num_warps"],
-            num_stages=tiles["num_stages"],
+            num_stages=num_stages,
             **extra_kargs,
         )
     if total_q > 0 and current_platform().is_cdna5:
