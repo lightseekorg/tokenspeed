@@ -3531,6 +3531,82 @@ def test_an_owned_decode_round_attends_its_gathered_query_in_place(
         assert torch.equal(got, expected), name
 
 
+class _LendingCommBackend(_ReplicatingCommBackend):
+    """``_ReplicatingCommBackend`` lending one exchange input per group, as a
+    backend that pulls inputs in place does: every acquire over a group
+    returns the same storage, and acquiring it again before an exchange has
+    sent it raises."""
+
+    def __init__(self):
+        super().__init__()
+        self.lent = {}
+        self.unsent = set()
+
+    def acquire_exchange_input(self, nbytes, like, group):
+        if group in self.unsent:
+            raise RuntimeError("a lent exchange input was acquired before it was sent")
+        lent = self.lent.get(group)
+        if lent is None or lent.numel() < nbytes:
+            lent = self.lent[group] = torch.empty(
+                nbytes, dtype=torch.uint8, device=like.device
+            )
+        self.unsent.add(group)
+        return lent[:nbytes]
+
+    def _send(self, input, group):
+        lent = self.lent.get(group)
+        if lent is not None and input.data_ptr() == lent.data_ptr():
+            self.unsent.discard(group)
+
+    def all_gather_single(self, output, input, group):
+        self._send(input, group)
+        super().all_gather_single(output, input, group)
+
+    def all_to_all_single(self, output, input, group, *args, **kwargs):
+        self._send(input, group)
+        super().all_to_all_single(output, input, group, *args, **kwargs)
+
+
+@requires_gpu
+@pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
+def test_an_owned_decode_round_writes_its_query_where_the_score_gather_sends_it(
+    monkeypatch, spec_width, requests
+) -> None:
+    """On CDNA5 an owned (KVP) decode round's folded index-K launch writes
+    the attention query into the score gather's input, in the rider rows
+    after the scores, so the gather sends it without a copy: bit for bit
+    the round that copies the rider there, under a backend that lends one
+    exchange input per group (nothing acquires another before the gather
+    sends it)."""
+    from tokenspeed.runtime.distributed.comm_backend import registry
+    from tokenspeed.runtime.models import glm5
+
+    if not current_platform().is_cdna5:
+        pytest.skip("the owned round folds its prologue on CDNA5")
+    _, _, _, decode = _owned_mxfp4_kvp2_round(monkeypatch, spec_width, requests)
+    monkeypatch.setattr(registry, "_global_backend", _LendingCommBackend())
+    sends = []
+    select = glm5.select_owned_dsa_topk
+
+    def selected(*args, rider, send, **kwargs):
+        sends.append((rider, send))
+        return select(*args, rider=rider, send=send, **kwargs)
+
+    monkeypatch.setattr(glm5, "select_owned_dsa_topk", selected)
+    in_place = decode()
+    ((rider, send),) = sends
+    rows = requests * spec_width
+    assert send.numel() == rows * (2048 * 4 + 12 * 576)
+    assert rider.data_ptr() == send.data_ptr() + rows * 2048 * 4
+    sends.clear()
+    monkeypatch.setattr(glm5, "acquire_owned_dsa_topk_input", lambda *a, **k: None)
+    copied = decode()
+    ((_, send),) = sends
+    assert send is None
+    for name, expected, got in zip(_OWNED_ROUND_RESULTS, copied, in_place):
+        assert torch.equal(got, expected), name
+
+
 @pytest.mark.parametrize(
     "case",
     [
