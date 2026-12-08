@@ -40,6 +40,19 @@ _NODE_MASK_BITS = 1024
 _failed_registrations: list[mmap.mmap] = []
 
 
+HOST_ALLOC_MODES = ("auto", "svm", "mmap_register")
+
+
+def resolve_host_alloc_mode(mode: str | None) -> str:
+    if mode is None:
+        mode = os.environ.get("TOKENSPEED_HOST_ALLOC_MODE", "auto")
+    if mode not in HOST_ALLOC_MODES:
+        raise ValueError(
+            f"Invalid Host L2 allocation mode {mode!r}; choose from {HOST_ALLOC_MODES}"
+        )
+    return mode
+
+
 def host_register_enabled() -> bool:
     """Whether the native CUDA host allocator currently uses registration."""
     import torch

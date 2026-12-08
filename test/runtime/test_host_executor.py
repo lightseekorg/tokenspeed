@@ -19,7 +19,9 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.cache.host_storage import (  # noqa: E402
+    HostCacheStorage,
     compute_host_group_packing,
+    compute_host_lcm_block_bytes,
     validate_host_group_packing,
 )
 
@@ -299,6 +301,408 @@ def _load_executor_module_without_triton(*, force_isolated=False):
 def _lanes_module():
     """The shared Host-transfer lane module the L2 write path delegates to."""
     return import_module("tokenspeed.runtime.cache.transfer.lanes")
+
+
+@pytest.mark.parametrize(
+    "backend, has_registration, defer_cann_register, expected_mode, io_backend",
+    [
+        ("io_uring", True, False, "mmap_register", "direct"),
+        (None, True, False, "svm", "direct"),
+        ("psync", True, False, "svm", "direct"),
+        ("io_uring", False, False, "svm", "direct"),
+        ("io_uring", False, True, "svm", "direct"),
+        ("io_uring", True, True, "mmap_register", "direct"),
+        ("io_uring", True, True, "mmap_register", "kernel"),
+    ],
+)
+def test_ascend_auto_resolves_and_defers_warmup(
+    backend,
+    has_registration,
+    defer_cann_register,
+    expected_mode,
+    io_backend,
+    monkeypatch,
+):
+    import torch
+    from tokenspeed_kernel.thirdparty.ascend import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.disk import DIRECT_IO_ALIGNMENT
+    from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
+    from tokenspeed.runtime.engine.rust_host import HostBootstrap
+
+    monkeypatch.setattr(host_memory, "_HOST_REGISTER_PROBE_CACHE", {})
+    module = _load_executor_module_without_triton(force_isolated=True)
+    warmed = []
+    monkeypatch.setattr(module, "BlockOwnerTranslation", BlockOwnerTranslation)
+    monkeypatch.setattr(module, "HostCacheStorage", HostCacheStorage)
+    monkeypatch.setattr(
+        module, "compute_host_lcm_block_bytes", compute_host_lcm_block_bytes
+    )
+    monkeypatch.setattr(
+        module,
+        "LayerwiseLoadTracker",
+        lambda _layers: SimpleNamespace(event_sets=[object()]),
+    )
+
+    cann = SimpleNamespace(
+        aclrtHostRegister=lambda *_args: 0,
+        aclrtHostUnregister=lambda *_args: 0,
+    )
+    npu = SimpleNamespace(
+        device=lambda _index: nullcontext(),
+        stream=lambda _stream: nullcontext(),
+        synchronize=lambda _index=None: None,
+        current_stream=lambda: None,
+    )
+
+    def load_runtime():
+        if not has_registration:
+            raise OSError("CANN host registration unavailable")
+        return cann
+
+    class _Workspace:
+        prepare_backend = staticmethod(
+            lambda *args, **kwargs: SimpleNamespace(
+                uses_device_tables=False, layer_ready=False
+            )
+        )
+        bind_staging_buffer = staticmethod(lambda _staging: None)
+        load_block_transfers = staticmethod(
+            lambda blocks, *, geometry: (len(blocks), (0, len(blocks)))
+        )
+
+    class _Lane:
+        def __init__(self, memory_saver, **kwargs):
+            self.workspace = _Workspace()
+
+        def start_d2h(self, blocks, **launch):
+            from tokenspeed_kernel.ops.kvcache.host_transfer import _transfer_staged_dma
+
+            _transfer_staged_dma(
+                "d2h",
+                launch["device_buffers"],
+                launch["host_buffer"],
+                SimpleNamespace(staged_group_slices=lambda *_: ()),
+                self.workspace,
+                None,
+                launch["stream"],
+                num_blocks=0,
+                geometry_offset=0,
+                num_geometry_rows=0,
+                grid_cap=None,
+            )
+            warmed.append(blocks)
+
+        start_h2d = start_d2h
+
+    monkeypatch.setattr(module, "HostTransferWorkspace", _Workspace)
+    monkeypatch.setattr(module, "HostTransferLane", _Lane)
+    monkeypatch.setattr(module, "device_module", npu)
+
+    def allocate_svm(nbytes, *, align, register_chunk_bytes, serialize, numa_node):
+        tensor = torch.empty(nbytes, dtype=torch.uint8)
+        tensor.is_pinned = lambda: True
+        return tensor
+
+    monkeypatch.setattr(host_memory, "_load_runtime", load_runtime)
+    with monkeypatch.context() as device_stubs:
+        device_stubs.setattr(torch, "get_device_module", lambda _device: npu)
+        device_stubs.setattr(host_allocation, "allocate_host_buffer", allocate_svm)
+        field = SimpleNamespace(
+            field_id="field",
+            device_buffer_index=0,
+            device_block_zero_offset_bytes=0,
+            block_stride_bytes=DIRECT_IO_ALIGNMENT,
+            payload_bytes=DIRECT_IO_ALIGNMENT,
+        )
+        pool = _SyntheticPool(
+            SimpleNamespace(
+                num_lcm_blocks=4,
+                buffers=(SimpleNamespace(device=SimpleNamespace(type="npu", index=0)),),
+                groups=(
+                    SimpleNamespace(
+                        group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                    ),
+                ),
+                consumers=(("field",),),
+            )
+        )
+        executor = module.HostCacheExecutor(
+            pool,
+            draft_pool=None,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            host_alloc_mode="auto",
+            defer_cann_register=defer_cann_register,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend=io_backend,
+            block_alignment=DIRECT_IO_ALIGNMENT,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+            disk_backend=backend,
+        )
+        try:
+            storage = executor.host_storage
+            assert storage.host_alloc_mode == expected_mode
+            mapped = expected_mode == "mmap_register"
+            assert host_memory.is_registered_host(storage.host_buffer, 0) == (
+                mapped and not defer_cann_register
+            )
+            if defer_cann_register and mapped:
+                from tokenspeed.runtime.execution.device import DeviceHandle
+
+                device_handle = DeviceHandle.__new__(DeviceHandle)
+                device_handle._l2 = executor
+                bootstrap = HostBootstrap.__new__(HostBootstrap)
+                bootstrap._host_storage_for_registration = storage
+                bootstrap._device = device_handle
+                assert not warmed
+                bootstrap.handoff_cann_host_registration()
+                bootstrap.mark_cann_host_registered(
+                    region_lengths=(storage.host_buffer_bytes,)
+                )
+                assert host_memory.is_registered_host(storage.host_buffer, 0)
+                assert not storage.host_buffer.is_pinned()
+                assert len(warmed) == (2 if io_backend == "kernel" else 0)
+                executor.finish_deferred_warmup()
+                assert len(warmed) == (2 if io_backend == "kernel" else 0)
+        finally:
+            executor.shutdown()
+
+
+@pytest.mark.parametrize("defer_cann_register", [False, True])
+@pytest.mark.parametrize("probe_status", [0, 507001])
+@pytest.mark.parametrize("host_alloc_mode", ["auto", "mmap_register"])
+def test_ascend_host_register_probe_handles_510_hosts_and_fails_before_alloc(
+    host_alloc_mode, probe_status, defer_cann_register, monkeypatch
+):
+    import mmap
+    import platform
+
+    import torch
+    from tokenspeed_kernel.thirdparty.ascend import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.disk import DIRECT_IO_ALIGNMENT
+    from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
+
+    monkeypatch.setattr(host_memory, "_HOST_REGISTER_PROBE_CACHE", {})
+    # Simulate a Linux 5.10 kernel (e.g. production mtos 22.03 5.10.0-218):
+    # mode selection must depend on the 1-page runtime probe, never kernel version.
+    monkeypatch.setattr(platform, "release", lambda: "5.10.0-218.mtos22.03.aarch64")
+
+    module = _load_executor_module_without_triton(force_isolated=True)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        module,
+        "logger",
+        SimpleNamespace(
+            info=lambda *a, **kw: None,
+            warning=lambda msg, *a, **kw: warnings.append(str(msg)),
+            error=lambda *a, **kw: None,
+            debug=lambda *a, **kw: None,
+        ),
+    )
+    monkeypatch.setattr(module, "BlockOwnerTranslation", BlockOwnerTranslation)
+    monkeypatch.setattr(
+        module, "compute_host_lcm_block_bytes", compute_host_lcm_block_bytes
+    )
+    monkeypatch.setattr(
+        module,
+        "LayerwiseLoadTracker",
+        lambda _layers: SimpleNamespace(event_sets=[object()]),
+    )
+
+    storage_allocations: list[str] = []
+
+    class _TrackingHostCacheStorage(HostCacheStorage):
+        def __init__(self, *args, **kwargs):
+            storage_allocations.append(kwargs["host_alloc_mode"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(module, "HostCacheStorage", _TrackingHostCacheStorage)
+
+    probe_calls: list[int] = []
+    cann = SimpleNamespace(
+        aclrtHostRegister=lambda _addr, size, _mode, _alias: (
+            probe_calls.append(size) or probe_status
+        ),
+        aclrtHostUnregister=lambda _addr: 0,
+    )
+    npu = SimpleNamespace(
+        device=lambda _index: nullcontext(),
+        stream=lambda _stream: nullcontext(),
+        synchronize=lambda _index=None: None,
+        current_stream=lambda: None,
+    )
+
+    class _Workspace:
+        prepare_backend = staticmethod(
+            lambda *args, **kwargs: SimpleNamespace(
+                uses_device_tables=False, layer_ready=False
+            )
+        )
+        bind_staging_buffer = staticmethod(lambda _staging: None)
+        load_block_transfers = staticmethod(
+            lambda blocks, *, geometry: (len(blocks), (0, len(blocks)))
+        )
+
+    class _Lane:
+        def __init__(self, memory_saver, **kwargs):
+            self.workspace = _Workspace()
+
+    monkeypatch.setattr(module, "HostTransferWorkspace", _Workspace)
+    monkeypatch.setattr(module, "HostTransferLane", _Lane)
+    monkeypatch.setattr(module, "device_module", npu)
+
+    def allocate_svm(nbytes, *, align, register_chunk_bytes, serialize, numa_node):
+        tensor = torch.empty(nbytes, dtype=torch.uint8)
+        tensor.is_pinned = lambda: True
+        return tensor
+
+    monkeypatch.setattr(host_memory, "_load_runtime", lambda: cann)
+    with monkeypatch.context() as device_stubs:
+        device_stubs.setattr(torch, "get_device_module", lambda _device: npu)
+        device_stubs.setattr(host_allocation, "allocate_host_buffer", allocate_svm)
+        field = SimpleNamespace(
+            field_id="field",
+            device_buffer_index=0,
+            device_block_zero_offset_bytes=0,
+            block_stride_bytes=DIRECT_IO_ALIGNMENT,
+            payload_bytes=DIRECT_IO_ALIGNMENT,
+        )
+        pool = _SyntheticPool(
+            SimpleNamespace(
+                num_lcm_blocks=4,
+                buffers=(SimpleNamespace(device=SimpleNamespace(type="npu", index=0)),),
+                groups=(
+                    SimpleNamespace(
+                        group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                    ),
+                ),
+                consumers=(("field",),),
+            )
+        )
+        kwargs = dict(
+            draft_pool=None,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            host_alloc_mode=host_alloc_mode,
+            defer_cann_register=defer_cann_register,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend="direct",
+            block_alignment=DIRECT_IO_ALIGNMENT,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+            disk_backend="io_uring",
+        )
+        if host_alloc_mode == "mmap_register" and probe_status != 0:
+            with pytest.raises(RuntimeError, match="host_alloc_mode=mmap_register"):
+                module.HostCacheExecutor(pool, **kwargs)
+            assert not storage_allocations
+            assert probe_calls == [mmap.PAGESIZE]
+            return
+
+        executor = module.HostCacheExecutor(pool, **kwargs)
+        try:
+            expected_mode = "mmap_register" if probe_status == 0 else "svm"
+            assert executor.host_storage.host_alloc_mode == expected_mode
+            assert storage_allocations == [expected_mode]
+            if probe_status != 0:
+                assert any(
+                    "falling back to host_alloc_mode=svm" in msg
+                    and f"status={probe_status}" in msg
+                    for msg in warnings
+                )
+                assert probe_calls == [mmap.PAGESIZE]
+            else:
+                assert probe_calls[0] == mmap.PAGESIZE
+        finally:
+            executor.shutdown()
+
+
+def test_warmup_restore_transfers_fences_and_quarantines_when_start_d2h_raises(
+    monkeypatch,
+):
+    import torch
+
+    l2_executor = _load_executor_module_without_triton(force_isolated=True)
+    monkeypatch.setattr(
+        l2_executor,
+        "device_module",
+        SimpleNamespace(current_stream=lambda: object()),
+    )
+
+    class _FakeMapping:
+        def __init__(self):
+            self.quarantined = False
+
+        def quarantine(self):
+            self.quarantined = True
+
+    class _FailingD2HLane:
+        def start_d2h(self, blocks, **_launch):
+            raise RuntimeError("mid-batch SDMA failure")
+
+    # 1. When start_d2h raises and synchronize() succeeds, the stream is fenced
+    #    and the mapping is not quarantined.
+    sync_calls = []
+
+    class _OkStream:
+        def synchronize(self):
+            sync_calls.append("sync")
+
+    mapping = _FakeMapping()
+    host_buf = torch.empty(16, dtype=torch.uint8)
+    host_buf.__dict__["_ascend_host_mapping"] = mapping
+    executor = l2_executor.HostCacheExecutor.__new__(l2_executor.HostCacheExecutor)
+    executor.layout = SimpleNamespace(
+        groups=(SimpleNamespace(fields=(object(),)),),
+        num_lcm_blocks=2,
+        buffers=(object(),),
+    )
+    executor.host_storage = SimpleNamespace(
+        num_host_lcm_blocks=2, host_buffer=host_buf
+    )
+    executor.snapshot_storage = None
+    executor._transfer_geometry = SimpleNamespace(layer_slices=())
+    executor._snapshot_geometry = None
+    executor._restore_l2_lane = _FailingD2HLane()
+    executor._restore_pool_lane = None
+    executor.load_stream = _OkStream()
+    executor.transfer_backend = "dma"
+    executor._load_workspaces = ()
+
+    with pytest.raises(RuntimeError, match="mid-batch SDMA failure"):
+        executor._warmup_restore_transfers()
+    assert sync_calls == ["sync"]
+    assert not mapping.quarantined
+
+    # 2. When start_d2h raises and synchronize() also fails, the mapping is
+    #    quarantined so backing memory is never unmapped during live DMA.
+    class _FailingStream:
+        def synchronize(self):
+            sync_calls.append("sync_fail")
+            raise RuntimeError("stream sync failed")
+
+    executor.load_stream = _FailingStream()
+    with pytest.raises(RuntimeError, match="mid-batch SDMA failure"):
+        executor._warmup_restore_transfers()
+    assert sync_calls == ["sync", "sync_fail"]
+    assert mapping.quarantined
 
 
 def _identity_owners(num_groups=1, bound=64):
@@ -1122,6 +1526,8 @@ class TestGroupAwareWireTest:
                 target_pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -1131,6 +1537,7 @@ class TestGroupAwareWireTest:
                 io_backend="kernel",
                 attn_tp_rank=0,
                 kvp_rank=0,
+                disk_backend=None,
                 nprocs_per_node=1,
                 world_cpu_group=None,
                 block_alignment=1,
@@ -1256,6 +1663,8 @@ class TestGroupAwareWireTest:
                         pool,
                         host_register_chunk_bytes=0,
                         host_register_serialize=False,
+                        host_alloc_mode="auto",
+                        defer_cann_register=False,
                         l2_tier=True,
                         host_ratio=1.0,
                         host_size_gb=0,
@@ -1264,6 +1673,7 @@ class TestGroupAwareWireTest:
                         io_backend=io_backend,
                         attn_tp_rank=0,
                         kvp_rank=0,
+                        disk_backend=None,
                         nprocs_per_node=1,
                         world_cpu_group=None,
                         block_alignment=1,
@@ -1616,6 +2026,8 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 l2_tier=l2_tier,
                 host_ratio=2.0,
                 host_size_gb=host_size_gb,
@@ -1624,6 +2036,7 @@ class TestHostMemoryShareTest:
                 io_backend="direct",
                 attn_tp_rank=0,
                 kvp_rank=0,
+                disk_backend=None,
                 nprocs_per_node=nprocs_per_node,
                 world_cpu_group=world_cpu_group,
                 block_alignment=block_alignment,
@@ -2284,6 +2697,8 @@ class TestCompactHostParentTest:
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 l2_tier=True,
                 host_ratio=2.0,
                 # Byte budgets count whole parents: 0.245 GB holds 7 and 0.06 GB
@@ -2299,6 +2714,7 @@ class TestCompactHostParentTest:
                 io_backend="direct",
                 attn_tp_rank=0,
                 kvp_rank=0,
+                disk_backend=None,
                 nprocs_per_node=1,
                 world_cpu_group=None,
                 block_alignment=block_alignment,
@@ -2442,6 +2858,8 @@ class TestCompactLayoutRoundTripTest:
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -2451,6 +2869,7 @@ class TestCompactLayoutRoundTripTest:
                 io_backend=io_backend,
                 attn_tp_rank=0,
                 kvp_rank=kvp_rank,
+                disk_backend=None,
                 nprocs_per_node=1,
                 world_cpu_group=None,
                 block_alignment=1,

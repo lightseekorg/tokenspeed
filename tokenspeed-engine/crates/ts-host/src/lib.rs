@@ -135,6 +135,130 @@ enum HostError {
     Io(#[from] std::io::Error),
 }
 
+fn attr_is_mmap_register(settings: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if settings.is_none() {
+        return Ok(false);
+    }
+    let value = settings.getattr("host_alloc_mode")?;
+    if value.is_none() {
+        return Ok(false);
+    }
+    Ok(value.extract::<String>()? == "mmap_register")
+}
+
+pub(crate) fn is_ascend_direct_protocol(protocol: &str) -> bool {
+    matches!(protocol, "ascend_direct" | "ascend")
+}
+
+/// Whether Mooncake AscendDirect buffer-pool mode is active in this process.
+/// Matches Mooncake's `TransferExecutorBase` check: any present
+/// `ASCEND_BUFFER_POOL` value enables buffer-pool mode except the exact string
+/// `"0:0"`. In buffer-pool mode Mooncake copies through its internal buffer
+/// pool instead of calling `aclrtHostRegister` on external Host L2 mappings, so
+/// Host L2 must not defer CANN registration to it.
+pub(crate) fn ascend_direct_buffer_pool_enabled() -> bool {
+    std::env::var_os("ASCEND_BUFFER_POOL").is_some_and(|raw| raw != "0:0")
+}
+
+fn l3_registers_cann_host(l3: Option<&ts_l3::Settings>) -> bool {
+    !ascend_direct_buffer_pool_enabled()
+        && l3.is_some_and(|settings| {
+            matches!(
+                &settings.store,
+                ts_l3::StoreSettings::Mooncake { setup, .. }
+                    if is_ascend_direct_protocol(&setup.protocol)
+            )
+        })
+}
+
+fn l3_cann_host_region_lengths(l3: Option<&ts_l3::Settings>) -> Option<Vec<usize>> {
+    l3.and_then(|settings| (settings.host.len > 0).then(|| vec![settings.host.len]))
+}
+
+/// Complete external CANN Host L2 registration and deferred restore warm-up.
+/// If warm-up fails after submitting DMA and the device fence cannot prove
+/// retirement, quarantine both the native registration owner and the backing
+/// Python allocation until process exit rather than unregistering live DMA.
+fn finish_cann_host_registration<Owner>(
+    owner: Owner,
+    mark_registered: impl FnOnce() -> Result<(), HostError>,
+    sync_host_cache: impl FnOnce() -> Result<(), HostError>,
+    retain_backing: impl FnOnce(),
+) -> Result<Owner, HostError> {
+    match mark_registered() {
+        Ok(()) => Ok(owner),
+        Err(error) => {
+            if let Err(sync_error) = sync_host_cache() {
+                tracing::error!(
+                    %sync_error,
+                    "Host cache device fence failed after deferred registration error; \
+                     quarantining native registration and backing Host mapping until process exit"
+                );
+                std::mem::forget(owner);
+                retain_backing();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Maximum time rank shutdown waits for queued Decode PD handoffs to flush
+/// before treating retirement as unproven and quarantining native state.
+const PD_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Stop the forward thread, drain PD handoffs, fence Host cache DMA when
+/// required, and release native subsystems. When PD flush times out or the
+/// device fence fails, DMA retirement is unproven: quarantine both the event
+/// loop (preventing L3/Peer/Disk unregistration) and the backing Python Host
+/// mapping until process exit.
+fn shutdown_event_loop<Loop>(
+    mut event_loop: Loop,
+    join_and_flush: impl FnOnce(&mut Loop) -> bool,
+    needs_host_cache_sync: bool,
+    sync_host_cache: impl FnOnce() -> Result<(), HostError>,
+    retain_backing: impl FnOnce(),
+    close_python: impl FnOnce() -> Result<(), HostError>,
+) -> Result<(), HostError> {
+    if !join_and_flush(&mut event_loop) {
+        tracing::warn!(
+            "PD handoff flush timed out during shutdown; \
+             quarantining native registrations and backing Host mapping until process exit"
+        );
+        std::mem::forget(event_loop);
+        retain_backing();
+        return Err(HostError::Interpreter(
+            "PD handoff flush timed out during shutdown".into(),
+        ));
+    }
+    if needs_host_cache_sync {
+        if let Err(sync_error) = sync_host_cache() {
+            tracing::error!(
+                %sync_error,
+                "Host cache device fence failed during shutdown; \
+                 quarantining native registrations and backing Host mapping until process exit"
+            );
+            std::mem::forget(event_loop);
+            retain_backing();
+            return Err(sync_error);
+        }
+    }
+    drop(event_loop);
+    close_python()
+}
+
+fn validate_cann_host_registration(
+    host_mmap_register: bool,
+    l3_registers: bool,
+    peer_registers: bool,
+) -> PyResult<()> {
+    if host_mmap_register && l3_registers && peer_registers {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "mmap_register Host L2 cannot be registered by both L3 Mooncake ascend_direct and peer sharing ascend_direct",
+        ));
+    }
+    Ok(())
+}
+
 /// The data plane's `DiskSettings` (`cache/disk.py`), or None without the
 /// Disk tier. Storage mismatches raise ValueError. Python inspection
 /// exceptions propagate to the caller.
@@ -143,7 +267,13 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
         return Ok(None);
     }
     let backend: String = settings.getattr("backend")?.extract()?;
+    let host_mmap_register = attr_is_mmap_register(settings)?;
     let backend = match backend.as_str() {
+        "psync" if host_mmap_register => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "mmap_register requires io_uring with the Disk tier",
+            ));
+        }
         "io_uring" => ts_disk::Backend::IoUring,
         "psync" => ts_disk::Backend::Psync,
         other => {
@@ -404,6 +534,9 @@ struct HostConfig {
     l3: Option<ts_l3::Settings>,
     /// With the Disk tier, its file and executor's settings.
     disk: Option<ts_control::disk::DiskSettings>,
+    /// Host L2 uses an Ascend `mmap_register` mapping that must outlive
+    /// in-flight Host cache DMA at shutdown.
+    host_mmap_register: bool,
     /// `--enable-eplb`: the rebalance's settings.
     eplb: Option<Eplb>,
     /// An EPD prefill node: it receives image embeddings from encode
@@ -625,6 +758,9 @@ impl HostConfig {
                 Some(ts_l3::Settings::from_python(&l3)?)
             }
         };
+        let disk_py = config.getattr("disk")?;
+        let host_mmap_register = attr_is_mmap_register(config)? || attr_is_mmap_register(&disk_py)?;
+        let disk = disk_settings(&disk_py)?;
         let reasoning = reasoning_grammar(&config.getattr("reasoning")?)?;
         let grammar_enabled = !config.getattr("grammar")?.is_none();
         Ok(Self {
@@ -716,7 +852,8 @@ impl HostConfig {
                 allow_reload_forward: config.getattr("allow_reload_forward")?.extract()?,
             },
             l3,
-            disk: disk_settings(&config.getattr("disk")?)?,
+            disk,
+            host_mmap_register,
             eplb: Eplb::from_python(&config.getattr("eplb")?)?,
             epd_admission: config
                 .getattr("epd_admission_max_waiting")?
@@ -925,7 +1062,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         Python::attach(|py| {
             let built = (|| {
                 let bootstrap = bootstrap.into_bound(py);
-                let outbox = outbox.into_bound(py);
+                let outbox = outbox.bind(py);
                 let scheduler = Scheduler::from_python(&bootstrap.getattr("scheduler")?)?;
                 let peer_sharing =
                     peer::Settings::from_python(&bootstrap.getattr("peer_sharing")?)?;
@@ -958,6 +1095,13 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                     peers.transfer.is_some(),
                     role,
                     replica_memory_transitions,
+                )?;
+                validate_cann_host_registration(
+                    config.host_mmap_register,
+                    l3_registers_cann_host(config.l3.as_ref()),
+                    peer_sharing
+                        .as_ref()
+                        .is_some_and(peer::Settings::owns_cann_host_registration),
                 )?;
                 if let Some(peer) = &peer_sharing {
                     config.controls.shared_weight_version = Some(peer.weight_version().to_owned());
@@ -1131,8 +1275,34 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         in_flight_depth = config.in_flight_depth,
         "serving"
     );
+    let retain_host_backing = || {
+        Python::attach(|py| std::mem::forget(bootstrap.clone_ref(py)));
+    };
+    let mark_cann_host_registered = |region_lengths: Option<Vec<usize>>| {
+        Python::attach(|py| {
+            bootstrap
+                .call_method1(py, "mark_cann_host_registered", (region_lengths,))
+                .map(drop)
+                .map_err(|error| python_error(py, error))
+        })
+    };
     // The L3 tier's executor connects its store before serving starts.
+    let l3_registers_cann_host = l3_registers_cann_host(config.l3.as_ref());
+    let l3_host_region_lengths = l3_cann_host_region_lengths(config.l3.as_ref());
+    if l3_registers_cann_host {
+        call("handoff_cann_host_registration")?;
+    }
     let l3 = config.l3.as_ref().map(ts_l3::Settings::start).transpose()?;
+    let l3 = if l3_registers_cann_host {
+        finish_cann_host_registration(
+            l3,
+            || mark_cann_host_registered(l3_host_region_lengths),
+            || call("synchronize_host_cache"),
+            retain_host_backing,
+        )?
+    } else {
+        l3
+    };
     // The Disk tier's file is allocated before serving starts.
     let disk_metrics = config.metrics.disk_metrics(exporter.as_ref());
     let disk = config
@@ -1170,7 +1340,16 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         .transpose()?;
     // Its endpoint serves the scheduler between the loop's rounds.
     let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
-    let mut peer = peer_sharing
+    let peer_registers_cann_host = peer_sharing
+        .as_ref()
+        .is_some_and(peer::Settings::owns_cann_host_registration);
+    let peer_host_region_lengths = peer_sharing
+        .as_ref()
+        .and_then(peer::Settings::cann_host_region_lengths);
+    if peer_registers_cann_host {
+        call("handoff_cann_host_registration")?;
+    }
+    let peer = peer_sharing
         .map(|settings| {
             peer::start(
                 settings,
@@ -1184,6 +1363,16 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         })
         .transpose()
         .map_err(HostError::Peer)?;
+    let (mut peer, disk) = if peer_registers_cann_host {
+        finish_cann_host_registration(
+            (peer, disk),
+            || mark_cann_host_registered(peer_host_region_lengths),
+            || call("synchronize_host_cache"),
+            retain_host_backing,
+        )?
+    } else {
+        (peer, disk)
+    };
     if let Some(peer) = &mut peer {
         let logical = metrics.as_ref().map(|m| Arc::clone(&m.peer));
         let physical = exporter
@@ -1251,6 +1440,24 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         call("enter_serving")?;
         Ok(true)
     })();
+    let needs_host_cache_sync =
+        config.host_mmap_register || l3_registers_cann_host || peer_registers_cann_host;
+    let close = |event_loop: EventLoop<PythonDataPlane, Option<EngineTransport>>| {
+        // Stop the forward thread, drain queued PD landing-fence handoffs, and
+        // finish Host cache DMA before peer/L3/Disk engines release fixed
+        // Host registrations.
+        shutdown_event_loop(
+            event_loop,
+            |event_loop| {
+                event_loop.data_plane_mut().join_forward_thread();
+                outbox.get().flush_within(PD_SHUTDOWN_FLUSH_TIMEOUT)
+            },
+            needs_host_cache_sync,
+            || call("synchronize_host_cache"),
+            retain_host_backing,
+            || call("close"),
+        )
+    };
     let served = match registered {
         Ok(true) => event_loop.run(&stop),
         // Stopped while serving the startup requests.
@@ -1258,18 +1465,13 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         Err(error) => {
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
-            drop(event_loop);
-            if let Err(close_error) = call("close") {
+            if let Err(close_error) = close(event_loop) {
                 tracing::error!(%close_error, "rank cleanup also failed");
             }
             return Err(error);
         }
     };
-    finish_serving(served, launcher, || {
-        // Stops the forward thread and tells the frontend the engine is gone.
-        drop(event_loop);
-        call("close")
-    })
+    finish_serving(served, launcher, || close(event_loop))
 }
 
 fn finish_serving(

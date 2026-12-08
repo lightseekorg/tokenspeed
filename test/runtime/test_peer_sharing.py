@@ -155,6 +155,8 @@ def _setup():
         register_chunk_bytes=0,
         register_serialize=False,
         numa_node=None,
+        host_alloc_mode="auto",
+        defer_cann_register=False,
         group_specs=(_spec("full", "full_history"), _spec("swa", "full_history")),
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,

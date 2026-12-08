@@ -243,6 +243,24 @@ impl Outbox {
         Ok(guard.as_ref().expect("worker initialized").tx.clone())
     }
 
+    /// Drain any queued Decode landing-fence handoffs within `timeout` before rank
+    /// teardown. Returns `true` if all queued handoffs finished, or `false` if the
+    /// worker timed out or disconnected without proving retirement.
+    pub fn flush_within(&self, timeout: Duration) -> bool {
+        let tx = {
+            let guard = self.handoff.lock();
+            guard.as_ref().map(|worker| worker.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return true;
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        if tx.send(HandoffJob::Flush(done_tx)).is_err() {
+            return false;
+        }
+        done_rx.recv_timeout(timeout).is_ok()
+    }
+
     fn flush_handoff(&self) {
         let tx = {
             let guard = self.handoff.lock();
@@ -650,6 +668,12 @@ release = fence.release
         .unwrap();
         assert!(entered, "handoff worker never reached fence.synchronize()");
 
+        assert!(
+            !outbox.flush_within(Duration::from_millis(30)),
+            "flush_within must time out while a prior RemotePrefill fence is blocked"
+        );
+        assert!(!handed_over.load(Ordering::Acquire));
+
         let (flush_done_tx, flush_done_rx) = mpsc::channel();
         let flush_outbox = Arc::clone(&outbox);
         let flusher = thread::spawn(move || {
@@ -669,6 +693,7 @@ release = fence.release
         Python::attach(|py| release.bind(py).call_method0("set").map(|_| ())).unwrap();
         flush_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         flusher.join().unwrap();
+        assert!(outbox.flush_within(Duration::from_secs(1)));
         assert!(handed_over.load(Ordering::Acquire));
         assert!(!failed.load(Ordering::Acquire));
     }

@@ -227,7 +227,7 @@ def disk_config():
         host_buffer=owner.data_ptr(), host_buffer_bytes=nbytes, host_owner=owner,
         groups=((1, nbytes, 1),), lcm_block_bytes=nbytes, num_host_lcm_blocks=1,
         num_disk_lcm_blocks=1, owner_rank=0, tp_rank=0, max_operations=1,
-        push_ring_bytes=0,
+        push_ring_bytes=0, host_alloc_mode='auto',
     )
 
 def invalid_configs(settings):
@@ -307,6 +307,33 @@ def inspection_config(settings):
     let byte_count = settings.getattr("host_buffer_bytes")?.extract::<usize>()?;
     let valid = disk_settings(&settings)?.unwrap();
     assert_eq!((valid.host.base, valid.host.len), (address, byte_count));
+    assert_eq!(valid.executor.backend, ts_disk::Backend::Psync);
+
+    let replace = py.import("dataclasses")?.getattr("replace")?;
+    let psync_kwargs = PyDict::new(py);
+    psync_kwargs.set_item("backend", "psync")?;
+    psync_kwargs.set_item("host_alloc_mode", "mmap_register")?;
+    let psync_mmap = replace.call((&settings,), Some(&psync_kwargs))?;
+    let Err(error) = disk_settings(&psync_mmap) else {
+        panic!("psync Disk backend was accepted under mmap_register");
+    };
+    assert!(error.is_instance_of::<PyValueError>(py), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("mmap_register requires io_uring with the Disk tier"),
+        "{error}"
+    );
+    drop(psync_mmap);
+
+    let uring_kwargs = PyDict::new(py);
+    uring_kwargs.set_item("backend", "io_uring")?;
+    uring_kwargs.set_item("host_alloc_mode", "mmap_register")?;
+    let uring_mmap = replace.call((&settings,), Some(&uring_kwargs))?;
+    let parsed_uring = disk_settings(&uring_mmap)?.unwrap();
+    assert_eq!(parsed_uring.executor.backend, ts_disk::Backend::IoUring);
+    drop(parsed_uring);
+    drop(uring_mmap);
 
     let invalid_configs = fixtures
         .get_item("invalid_configs")?
@@ -414,6 +441,389 @@ fn disk_settings_validates_host_tensor_storage_without_torch() {
         assert!(error.is_instance_of::<PyModuleNotFoundError>(py), "{error}");
         validate_disk_settings_with_torch(py)
             .unwrap_or_else(|error| panic!("{}", describe(py, &error)));
+    });
+}
+
+#[test]
+fn host_config_tracks_mmap_register_and_rejects_dual_cann_owners() {
+    interpreter();
+    let _imports = TORCH_IMPORT_LOCK.lock().unwrap();
+    Python::attach(|py| {
+        let _torch_override = match py.import("torch") {
+            Ok(_) => None,
+            Err(error) if error.is_instance_of::<PyModuleNotFoundError>(py) => Some(
+                TorchModuleOverride::install(py, torch_storage_stub(py).unwrap().as_any()).unwrap(),
+            ),
+            Err(error) => panic!("{}", describe(py, &error)),
+        };
+        let fixtures = PyDict::new(py);
+        fixtures
+            .set_item("using_stub", _torch_override.is_some())
+            .unwrap();
+        fixtures
+            .set_item(
+                "runtime_path",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../../python"),
+            )
+            .unwrap();
+        py.run(
+            cr#"
+import sys
+from types import SimpleNamespace
+import torch
+
+sys.path.insert(0, runtime_path)
+try:
+    from tokenspeed.runtime.cache.disk import DiskSettings
+finally:
+    sys.path.remove(runtime_path)
+
+_BASE = {
+    **dict.fromkeys((
+        'multimodal', 'lm_head_tp_under_dp', 'request_token_history',
+        'startup_requests', 'memory_saver', 'backup_device_kv',
+        'allow_reload_forward', 'epd_receive_enabled', 'eager_grammar',
+        'engine_metrics', 'transfer_metrics', 'l3_metrics', 'disk_metrics',
+        'batch_log', 'log_spec_accept_lengths', 'finish_log',
+        'log_request_stats', 'kv_events',
+    ), False),
+    **dict.fromkeys((
+        'pp_ranks', 'dp_ranks', 'spec_num_tokens',
+        'request_token_history_lookback', 'l3', 'disk', 'reasoning', 'grammar',
+        'eplb', 'epd_admission_max_waiting', 'prefill_delay',
+        'metrics_prometheus_dir', 'metrics_relay_endpoint',
+        'otlp_traces_endpoint', 'kv_events_publisher',
+    ), None),
+    **dict.fromkeys((
+        'engine_index', 'rank', 'ngram_context_len', 'dp_rank', 'attn_tp_rank',
+        'spec_num_steps',
+    ), 0),
+    **dict.fromkeys(('eos_token_ids', 'memory_regions', 'cache_state_group_ids'), ()),
+    'handshake_address': 'tcp://127.0.0.1:0', 'ready_response': b'\x80',
+    'logprob_servability': SimpleNamespace(
+        enable_output_logprobs=False, supports_prompt_logprobs=False,
+        logprob_order='torch', blockwise_logprob_order=False,
+        full_vocab_top_k=0, pipeline_parallel=False, disaggregated=False,
+    ),
+    'replica_ranks': (0,), 'collective_bind_host': '127.0.0.1',
+    'in_flight_depth': 1, 'vocab_size': 128, 'top_k_exclusive_max': 128,
+    'max_model_len': 256, 'max_req_input_len': 128, 'stream_interval': 1,
+    'physical_context_len': 256, 'kv_total_pages': 64, 'kv_token_capacity': 1024,
+    'metrics_model_name': 'test', 'metrics_app_key': '', 'engine_role': 'null',
+    'decode_log_interval': 1, 'host_alloc_mode': 'auto',
+}
+
+def make_disk(backend: str, mode: str):
+    owner = (torch.Tensor(torch.UntypedStorage(32)) if using_stub
+             else torch.zeros((2, 4), dtype=torch.float32))
+    nbytes = owner.numel() * owner.element_size()
+    return DiskSettings(
+        file='disk.bin', file_bytes=4096, backend=backend, queue_depth=1,
+        write_queue_depth=1, max_io_bytes=4096, write_bytes_per_second=4096,
+        host_buffer=owner.data_ptr(), host_buffer_bytes=nbytes, host_owner=owner,
+        groups=((1, nbytes, 1),), lcm_block_bytes=nbytes, num_host_lcm_blocks=1,
+        num_disk_lcm_blocks=1, owner_rank=0, tp_rank=0, max_operations=1,
+        push_ring_bytes=0, host_alloc_mode=mode,
+    )
+
+default_cfg = SimpleNamespace(**_BASE)
+host_only_mmap_cfg = SimpleNamespace(**(_BASE | {'host_alloc_mode': 'mmap_register'}))
+disk_mmap_cfg = SimpleNamespace(**(_BASE | {'disk': make_disk('io_uring', 'mmap_register')}))
+disk_psync_mmap_cfg = SimpleNamespace(**(_BASE | {
+    'host_alloc_mode': 'mmap_register', 'disk': make_disk('psync', 'mmap_register'),
+}))
+missing_mode_cfg = SimpleNamespace(**{k: v for k, v in _BASE.items() if k != 'host_alloc_mode'})
+missing_disk_mode_cfg = SimpleNamespace(**(_BASE | {
+    'disk': SimpleNamespace(backend='io_uring'),
+}))
+"#,
+            Some(&fixtures),
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{}", describe(py, &error)));
+
+        let parse = |name: &str| {
+            let cfg = fixtures.get_item(name).unwrap().unwrap();
+            crate::HostConfig::from_python(&cfg, false, ts_control::output::Role::Plain, false)
+        };
+
+        let default_cfg = parse("default_cfg").unwrap();
+        assert!(!default_cfg.host_mmap_register && default_cfg.disk.is_none());
+
+        let host_only = parse("host_only_mmap_cfg").unwrap();
+        assert!(host_only.host_mmap_register && host_only.disk.is_none());
+
+        let disk_mmap = parse("disk_mmap_cfg").unwrap();
+        assert!(disk_mmap.host_mmap_register);
+        assert_eq!(
+            disk_mmap.disk.as_ref().unwrap().executor.backend,
+            ts_disk::Backend::IoUring
+        );
+
+        let error = parse("disk_psync_mmap_cfg").err().unwrap();
+        assert!(error.is_instance_of::<PyValueError>(py), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("mmap_register requires io_uring with the Disk tier"),
+            "{error}"
+        );
+
+        for missing in ["missing_mode_cfg", "missing_disk_mode_cfg"] {
+            let error = parse(missing).err().unwrap();
+            assert!(
+                error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py),
+                "{missing}: {error}"
+            );
+        }
+
+        assert!(
+            crate::is_ascend_direct_protocol("ascend_direct")
+                && crate::is_ascend_direct_protocol("ascend")
+                && !crate::is_ascend_direct_protocol("rdma")
+                && !crate::is_ascend_direct_protocol("tcp")
+        );
+        for (mmap, l3, peer) in [
+            (false, true, true),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            crate::validate_cann_host_registration(mmap, l3, peer).unwrap();
+        }
+        let conflict = crate::validate_cann_host_registration(true, true, true).unwrap_err();
+        assert!(conflict.is_instance_of::<PyValueError>(py), "{conflict}");
+        let message = conflict.to_string();
+        assert!(
+            message.contains("mmap_register")
+                && message.contains("L3 Mooncake ascend_direct")
+                && message.contains("peer sharing ascend_direct"),
+            "{message}"
+        );
+    });
+}
+
+#[test]
+fn failed_device_fence_quarantines_native_registrations_and_backing_allocation() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct DropProbe(Arc<AtomicUsize>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // 1. Shutdown with a failing device fence must NOT drop the event loop
+    //    (native L3/Peer/Disk registrations), must retain the backing Python
+    //    Host allocation, and must NOT invoke Python close().
+    let drops = Arc::new(AtomicUsize::new(0));
+    let retained = AtomicBool::new(false);
+    let closed = AtomicBool::new(false);
+    let joined = AtomicBool::new(false);
+    let err = crate::shutdown_event_loop(
+        DropProbe(drops.clone()),
+        |_| {
+            joined.store(true, Ordering::SeqCst);
+            true
+        },
+        true,
+        || Err(crate::HostError::Interpreter("device sync failed".into())),
+        || retained.store(true, Ordering::SeqCst),
+        || {
+            closed.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("device sync failed"));
+    assert!(joined.load(Ordering::SeqCst));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert!(retained.load(Ordering::SeqCst));
+    assert!(!closed.load(Ordering::SeqCst));
+
+    // 1b. Shutdown whose PD handoff flush times out treats retirement as unproven:
+    //     it must NOT drop the event loop, must retain backing, and must NOT run close().
+    let drops = Arc::new(AtomicUsize::new(0));
+    let retained = AtomicBool::new(false);
+    let closed = AtomicBool::new(false);
+    let synced = AtomicBool::new(false);
+    let err = crate::shutdown_event_loop(
+        DropProbe(drops.clone()),
+        |_| false,
+        true,
+        || {
+            synced.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+        || retained.store(true, Ordering::SeqCst),
+        || {
+            closed.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("PD handoff flush timed out"));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert!(retained.load(Ordering::SeqCst));
+    assert!(!synced.load(Ordering::SeqCst));
+    assert!(!closed.load(Ordering::SeqCst));
+
+    // 2. Shutdown with a succeeding device fence drops the event loop before
+    //    calling Python close() and does not quarantine the backing allocation.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let retained = AtomicBool::new(false);
+    let closed_after_drop = AtomicBool::new(false);
+    crate::shutdown_event_loop(
+        DropProbe(drops.clone()),
+        |_| true,
+        true,
+        || Ok(()),
+        || retained.store(true, Ordering::SeqCst),
+        || {
+            closed_after_drop.store(drops.load(Ordering::SeqCst) == 1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!retained.load(Ordering::SeqCst));
+    assert!(closed_after_drop.load(Ordering::SeqCst));
+
+    // 3. Deferred warm-up failure followed by a failed device fence quarantines
+    //    the native registration owner and retains the backing Host allocation.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let retained = AtomicBool::new(false);
+    let err = crate::finish_cann_host_registration(
+        DropProbe(drops.clone()),
+        || Err(crate::HostError::Interpreter("warmup dma failed".into())),
+        || {
+            Err(crate::HostError::Interpreter(
+                "sync failed after warmup".into(),
+            ))
+        },
+        || retained.store(true, Ordering::SeqCst),
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("warmup dma failed"));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert!(retained.load(Ordering::SeqCst));
+
+    // 4. Deferred warm-up failure with a clean device fence drops the native
+    //    registration owner normally without quarantining.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let retained = AtomicBool::new(false);
+    let err = crate::finish_cann_host_registration(
+        DropProbe(drops.clone()),
+        || {
+            Err(crate::HostError::Interpreter(
+                "warmup failed cleanly".into(),
+            ))
+        },
+        || Ok(()),
+        || retained.store(true, Ordering::SeqCst),
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("warmup failed cleanly"));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!retained.load(Ordering::SeqCst));
+}
+
+#[test]
+fn ascend_direct_buffer_pool_disables_external_cann_handoff_and_peer_regions_extract() {
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os("ASCEND_BUFFER_POOL");
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("ASCEND_BUFFER_POOL", v),
+                None => std::env::remove_var("ASCEND_BUFFER_POOL"),
+            }
+        }
+    }
+    let _restore = RestoreEnv(prev);
+
+    // Match Mooncake TransferExecutorBase: only unset or exact "0:0" disables buffer pool.
+    std::env::remove_var("ASCEND_BUFFER_POOL");
+    assert!(!crate::ascend_direct_buffer_pool_enabled());
+    std::env::set_var("ASCEND_BUFFER_POOL", "0:0");
+    assert!(!crate::ascend_direct_buffer_pool_enabled());
+
+    for enabled in ["", "0", " 0:0 ", "false", "off", "none", "4:8"] {
+        std::env::set_var("ASCEND_BUFFER_POOL", enabled);
+        assert!(
+            crate::ascend_direct_buffer_pool_enabled(),
+            "expected buffer-pool enable for {enabled:?}"
+        );
+    }
+    std::env::remove_var("ASCEND_BUFFER_POOL");
+    assert!(!crate::ascend_direct_buffer_pool_enabled());
+
+    interpreter();
+    Python::attach(|py| {
+        let locals = PyDict::new(py);
+        py.run(
+            cr#"
+from types import SimpleNamespace
+host_addr = 0x1000_0000
+host_pool = SimpleNamespace(address=host_addr, groups=[])
+geometry = SimpleNamespace(
+    device=[],
+    host=host_pool,
+    regions=[
+        (0x0100_0000, 0x0010_0000),
+        (host_addr, 0x0020_0000),
+        (host_addr + 0x0020_0000, 0x0020_0000),
+        (host_addr + 0x0040_0000, 0x0010_0000),
+    ],
+    transfer_contract=b"",
+    host_virtual_bounds=[],
+    semantic_id=b"\x00" * 32,
+)
+peer_settings = SimpleNamespace(
+    geometry=geometry,
+    name="rank0",
+    incarnation=1,
+    deployment_id="dep",
+    weight_version="v1",
+    answer_timeout_s=1.0,
+    quarantine_s=1.0,
+    push_timeout_s=1.0,
+    record_lifetime_s=1.0,
+    node_leaders=[],
+    bind_host="127.0.0.1",
+    port=0,
+    push_host="127.0.0.1",
+    library="/tmp/libmooncake.so",
+    local_ip="127.0.0.1",
+    protocol="ascend_direct",
+    ib_device="",
+    source_role="prefill",
+)
+"#,
+            None,
+            Some(&locals),
+        )
+        .unwrap();
+        let peer_py = locals.get_item("peer_settings").unwrap().unwrap();
+        let settings = crate::peer::Settings::from_python(&peer_py)
+            .unwrap()
+            .unwrap();
+        assert!(settings.owns_cann_host_registration());
+        assert_eq!(
+            settings.cann_host_region_lengths(),
+            Some(vec![0x0020_0000, 0x0020_0000, 0x0010_0000])
+        );
+
+        std::env::set_var("ASCEND_BUFFER_POOL", "4:8");
+        assert!(crate::ascend_direct_buffer_pool_enabled());
+        assert!(!settings.owns_cann_host_registration());
     });
 }
 

@@ -249,6 +249,8 @@ def _host_storage(monkeypatch) -> HostCacheStorage:
         register_chunk_bytes=0,
         register_serialize=False,
         numa_node=None,
+        host_alloc_mode="auto",
+        defer_cann_register=False,
         group_specs=specs,
         num_host_lcm_blocks=8,
         block_alignment=DIRECT_IO_ALIGNMENT,

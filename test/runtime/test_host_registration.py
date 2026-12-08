@@ -171,6 +171,8 @@ def test_storage_registration_boundaries_preserve_cache_transfers(backend):
         register_chunk_bytes=8 * mmap.PAGESIZE,
         register_serialize=False,
         numa_node=None,
+        host_alloc_mode="auto",
+        defer_cann_register=False,
     )
     assert storage.register_chunk_bytes == 6 * mmap.PAGESIZE
     # A single transfer submission crosses several registrations, but its

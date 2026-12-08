@@ -232,6 +232,7 @@ class DiskSettings:
     tp_rank: int
     max_operations: int
     push_ring_bytes: int
+    host_alloc_mode: str
 
 
 def disk_file_path(server_args, *, global_rank: int) -> str:
@@ -277,6 +278,7 @@ def disk_settings(
         write_queue_depth=tuning.write_queue_depth,
         max_io_bytes=tuning.max_io_bytes,
         write_bytes_per_second=server_args.disk_tier_write_mbps * 1_000_000,
+        host_alloc_mode=host_storage.host_alloc_mode,
         host_buffer=int(host_storage.host_buffer.data_ptr()),
         host_buffer_bytes=int(host_storage.host_buffer_bytes),
         host_owner=host_storage.host_buffer,

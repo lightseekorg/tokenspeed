@@ -126,6 +126,8 @@ def construction(tmp_path):
         register_chunk_bytes=0,
         register_serialize=False,
         numa_node=None,
+        host_alloc_mode="auto",
+        defer_cann_register=False,
         group_specs=(
             CacheGroupSpec(
                 "full",

@@ -310,6 +310,8 @@ class HostCacheExecutor:
         host_size_gb: float,
         host_register_chunk_bytes: int,
         host_register_serialize: bool,
+        host_alloc_mode: str,
+        defer_cann_register: bool,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -317,6 +319,7 @@ class HostCacheExecutor:
         block_alignment: int,
         attn_tp_rank: int,
         kvp_rank: int,
+        disk_backend: str | None,
         nprocs_per_node: int,
         world_cpu_group,
         cache_observation_capacity: int = 0,
@@ -450,6 +453,54 @@ class HostCacheExecutor:
             raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
         if host_register_serialize and not chunked_registration:
             raise ValueError("Serialized registration requires a positive chunk size")
+        # Bypass the device-op kernel registry: Ascend host allocation mode
+        # resolution and mapping alignment are host-allocator hooks rather than
+        # dispatched device kernels.
+        ascend = self.layout.buffers[0].device.type == "npu"
+        if host_alloc_mode in ("svm", "mmap_register") and (not l2_tier or not ascend):
+            raise ValueError("Ascend Host allocation modes require local NPU Host L2")
+        if ascend and l2_tier and host_alloc_mode in ("auto", "mmap_register"):
+            need_probe = host_alloc_mode == "mmap_register" or (
+                host_alloc_mode == "auto" and disk_backend == "io_uring"
+            )
+            if not need_probe:
+                host_alloc_mode = "svm"
+            else:
+                from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+                    probe_ascend_host_register,
+                )
+
+                ascend_device = self.layout.buffers[0].device
+                if ascend_device.index is not None:
+                    ascend_device_index = int(ascend_device.index)
+                else:
+                    ascend_device_index = int(
+                        torch.get_device_module("npu").current_device()
+                    )
+                supported, reason = probe_ascend_host_register(ascend_device_index)
+                if host_alloc_mode == "auto":
+                    if supported:
+                        host_alloc_mode = "mmap_register"
+                    else:
+                        logger.warning(
+                            f"Ascend anonymous mmap Host L2 registration probe failed "
+                            f"({reason}); falling back to host_alloc_mode=svm"
+                        )
+                        host_alloc_mode = "svm"
+                elif not supported:
+                    raise RuntimeError(
+                        f"host_alloc_mode=mmap_register is not supported on NPU "
+                        f"{ascend_device_index}: {reason}"
+                    )
+        mapped_ascend = host_alloc_mode == "mmap_register"
+        mapping_alignment = mmap.PAGESIZE
+        if mapped_ascend:
+            from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+                HOST_MAPPING_ALIGNMENT,
+            )
+
+            mapping_alignment = HOST_MAPPING_ALIGNMENT
+        registered_mapping = chunked_registration or mapped_ascend
         align_host_buffer = l2_tier and (
             chunked_registration
             or block_alignment > 1
@@ -457,7 +508,7 @@ class HostCacheExecutor:
         )
         alignment_padding = (
             HOST_BUFFER_ALIGNMENT_BYTES - 1
-            if align_host_buffer and not chunked_registration
+            if align_host_buffer and not registered_mapping
             else 0
         )
         # Size each buffer using the effective pinned allocator configuration.
@@ -493,10 +544,10 @@ class HostCacheExecutor:
                         host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
-        if chunked_registration:
+        if registered_mapping:
             room = max(0, share_bytes - pool_pinned_bytes)
             fitting_l2_blocks = (
-                room // mmap.PAGESIZE * mmap.PAGESIZE
+                room // mapping_alignment * mapping_alignment
             ) // host_lcm_block_bytes
         else:
             fitting_l2_blocks = (
@@ -576,9 +627,13 @@ class HostCacheExecutor:
         # Both tiers count against the one check, at the sizes they pin.
         l2_allocation_bytes = l2_bytes + alignment_padding
         l2_pinned_bytes = (
-            registered_host_bytes(l2_bytes)
-            if chunked_registration
-            else pinned_host_bytes(l2_allocation_bytes)
+            -(-l2_bytes // mapping_alignment) * mapping_alignment
+            if mapped_ascend
+            else (
+                registered_host_bytes(l2_bytes)
+                if chunked_registration
+                else pinned_host_bytes(l2_allocation_bytes)
+            )
         )
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
@@ -613,7 +668,10 @@ class HostCacheExecutor:
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node,
+                    host_alloc_mode=host_alloc_mode,
+                    defer_cann_register=defer_cann_register,
                 )
+            logger.info(f"Host L2 host_alloc_mode={host_alloc_mode}")
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
             self.block_owners = BlockOwnerTranslation.for_host_pool(
@@ -643,6 +701,8 @@ class HostCacheExecutor:
                     register_chunk_bytes=0,
                     register_serialize=False,
                     numa_node=host_node,
+                    host_alloc_mode="auto",
+                    defer_cann_register=False,
                 )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
@@ -861,10 +921,18 @@ class HostCacheExecutor:
             self._write_staging.acquire(min_staging_bytes, device)
             self._load_staging.acquire(min_staging_bytes, device)
 
-        if (
-            l2_tier or snapshot_lcm_blocks or device.type == "npu"
-        ) and io_backend == "kernel":
+        self._restore_warmup_pending = (
+            bool(l2_tier or snapshot_lcm_blocks or device.type == "npu")
+            and io_backend == "kernel"
+        )
+        if not (defer_cann_register and l2_tier and host_alloc_mode == "mmap_register"):
+            self.finish_deferred_warmup()
+
+    def finish_deferred_warmup(self) -> None:
+        """Warm the restore lanes once their Host buffers are registered."""
+        if self._restore_warmup_pending:
             self._warmup_restore_transfers()
+            self._restore_warmup_pending = False
 
     def _warmup_restore_transfers(self) -> None:
         """Warm each Host tier's unflagged and layer-ready transfers cleanly."""
@@ -896,17 +964,34 @@ class HostCacheExecutor:
             )
             warmed_layer_ready = False
             for group_index in group_indices:
-                lane.start_d2h([(group_index, 1, 1)], **launch)
-                lane.start_h2d([(group_index, 1, 1)], **launch)
-                self.load_stream.synchronize()
-                if (
-                    not warmed_layer_ready
-                    and storage is self.host_storage
-                    and self._load_workspaces
-                    and geometry.layer_slices
-                ):
-                    warmed_layer_ready = True
-                    self._warmup_l2_layer_ready(group_index, storage, geometry)
+                submitted_dma = False
+                try:
+                    submitted_dma = True
+                    lane.start_d2h([(group_index, 1, 1)], **launch)
+                    lane.start_h2d([(group_index, 1, 1)], **launch)
+                    self.load_stream.synchronize()
+                    submitted_dma = False
+                    if (
+                        not warmed_layer_ready
+                        and storage is self.host_storage
+                        and self._load_workspaces
+                        and geometry.layer_slices
+                    ):
+                        warmed_layer_ready = True
+                        submitted_dma = True
+                        self._warmup_l2_layer_ready(group_index, storage, geometry)
+                        submitted_dma = False
+                except BaseException:
+                    if submitted_dma:
+                        try:
+                            self.load_stream.synchronize()
+                        except BaseException:
+                            mapping = storage.host_buffer.__dict__.get(
+                                "_ascend_host_mapping"
+                            )
+                            if mapping is not None:
+                                mapping.quarantine()
+                    raise
 
     def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> None:
         """Warm the L2 layer-ready H2D kernel and layer spin waiter at init."""
@@ -2039,3 +2124,8 @@ class HostCacheExecutor:
         with self._ack_lock:
             self._ready_load_acks.clear()
             self._cache_observations.clear()
+        if (
+            self.host_storage is not None
+            and self.host_storage.host_alloc_mode == "mmap_register"
+        ):
+            self.host_storage = None

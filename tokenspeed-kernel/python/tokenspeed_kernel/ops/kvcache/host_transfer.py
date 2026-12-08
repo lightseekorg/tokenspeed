@@ -1392,6 +1392,18 @@ def _ascend_stream_and_device(device: torch.device, stream) -> tuple[int, int]:
     return device_id, int(active_stream.npu_stream)
 
 
+def _pinned_for_transfer(host_buffer: torch.Tensor, device: torch.device) -> bool:
+    if device.type == "npu":
+        from tokenspeed_kernel.thirdparty.ascend.host_memory import is_registered_host
+
+        device_id = device.index
+        if device_id is None:
+            device_id = torch.get_device_module(device).current_device()
+        if is_registered_host(host_buffer, device_id):
+            return True
+    return host_buffer.is_pinned()
+
+
 def _copy_staging_host(
     direction: Literal["d2h", "h2d"],
     staging: torch.Tensor,
@@ -1400,13 +1412,11 @@ def _copy_staging_host(
     host_offsets: Sequence[int],
     sizes: Sequence[int],
     *,
-    stream,
+    ascend_stream: tuple[int, int] | None,
 ) -> None:
     if not sizes:
         return
-    if staging.device.type == "npu":
-        if not host_buffer.is_pinned():
-            raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
+    if ascend_stream is not None:
         from tokenspeed_kernel.thirdparty.ascend.memcpy import (
             ascend_memcpy_batch_async,
         )
@@ -1419,7 +1429,7 @@ def _copy_staging_host(
         else:
             dst_addrs = [staging_base + offset for offset in staging_offsets]
             src_addrs = [host_base + offset for offset in host_offsets]
-        device_id, stream_ptr = _ascend_stream_and_device(staging.device, stream)
+        device_id, stream_ptr = ascend_stream
         ascend_memcpy_batch_async(
             dst_addrs=dst_addrs,
             src_addrs=src_addrs,
@@ -1470,7 +1480,7 @@ def _transfer_staged_dma(
         host_buffer.device.type != "cpu"
         or host_buffer.dtype != torch.uint8
         or not host_buffer.is_contiguous()
-        or (device.type != "cpu" and not host_buffer.is_pinned())
+        or (device.type != "cpu" and not _pinned_for_transfer(host_buffer, device))
     ):
         raise ValueError("host_buffer must be contiguous pinned CPU uint8")
     group_slices = geometry.staged_group_slices(geometry_offset, num_geometry_rows)
@@ -1491,10 +1501,28 @@ def _transfer_staged_dma(
         group_slice.staged_block_bytes for group_slice in active_slices
     )
     staging = workspace.staging_buffer().acquire(max_block_bytes, device)
+    # Only the initial handoff needs to drain Torch's task queue. Inside
+    # the loop, Triton launches and ACL copies submit to the same native
+    # stream, and Python only builds metadata for those launches.
+    ascend_stream = None
+    host_chunk_bytes = None
+    if device.type == "npu":
+        from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+            host_registration_chunk_bytes,
+        )
+
+        ascend_stream = _ascend_stream_and_device(device, stream)
+        host_chunk_bytes = host_registration_chunk_bytes(host_buffer)
     staging_bytes = staging.numel()
     stage_direction = 0 if direction == "d2h" else 1
     host_lcm_bytes = geometry.host_lcm_block_bytes
     host_numel = host_buffer.numel()
+    # A zero chunk stride means external registration extents are unknown or
+    # non-uniform; parent blocks never cross a registration boundary, so cap
+    # coalescing at the Host LCM parent boundary.
+    effective_host_chunk_bytes = (
+        host_lcm_bytes if host_chunk_bytes == 0 else host_chunk_bytes
+    )
 
     for group_slice in active_slices:
         group_start = int(group_offsets[group_slice.group_index])
@@ -1537,11 +1565,23 @@ def _transfer_staged_dma(
                         raise IndexError(
                             "staged cache transfer range lies outside Host buffer"
                         )
-                    staging_offsets.append(
-                        staging_block_offset + (span_offset - span_base)
-                    )
-                    host_offsets.append(target_host_offset)
-                    sizes.append(span_bytes)
+                    staging_offset = staging_block_offset + (span_offset - span_base)
+                    if (
+                        sizes
+                        and staging_offsets[-1] + sizes[-1] == staging_offset
+                        and host_offsets[-1] + sizes[-1] == target_host_offset
+                        and (
+                            effective_host_chunk_bytes is None
+                            or host_offsets[-1] // effective_host_chunk_bytes
+                            == (target_host_offset + span_bytes - 1)
+                            // effective_host_chunk_bytes
+                        )
+                    ):
+                        sizes[-1] += span_bytes
+                    else:
+                        staging_offsets.append(staging_offset)
+                        host_offsets.append(target_host_offset)
+                        sizes.append(span_bytes)
 
             if direction == "d2h":
                 _stage_cache_blocks_triton(
@@ -1568,7 +1608,7 @@ def _transfer_staged_dma(
                     staging_offsets,
                     host_offsets,
                     sizes,
-                    stream=stream,
+                    ascend_stream=ascend_stream,
                 )
             else:
                 _copy_staging_host(
@@ -1578,7 +1618,7 @@ def _transfer_staged_dma(
                     staging_offsets,
                     host_offsets,
                     sizes,
-                    stream=stream,
+                    ascend_stream=ascend_stream,
                 )
                 _stage_cache_blocks_triton(
                     workspace._address_table,
@@ -1608,7 +1648,11 @@ def _validate_ranges(
         host_buffer.device.type != "cpu"
         or host_buffer.dtype != torch.uint8
         or not host_buffer.is_contiguous()
-        or not host_buffer.is_pinned()
+        or (
+            not _pinned_for_transfer(host_buffer, device_buffers[0].device)
+            if device_buffers
+            else not host_buffer.is_pinned()
+        )
     ):
         raise ValueError("host_buffer must be contiguous pinned CPU uint8")
     for buffer in device_buffers:
@@ -1643,7 +1687,7 @@ def _transfer_dma(
     stream=None,
 ) -> None:
     if device_buffers and device_buffers[0].device.type == "npu":
-        if not host_buffer.is_pinned():
+        if not _pinned_for_transfer(host_buffer, device_buffers[0].device):
             raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
         from tokenspeed_kernel.thirdparty.ascend.memcpy import (
             ascend_memcpy_batch_async,
