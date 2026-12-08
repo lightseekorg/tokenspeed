@@ -36,18 +36,29 @@ from tokenspeed_kernel.ops.kvcache.cute_dsl import (
     seed_rows,
 )
 
+_SMEM_PACKED_POW2_LIMIT = 192 * 1024
+_SMEM_PACKED_MAX_ENTRIES = 65535
+
 
 def hash_geometry(queries: int, topk: int) -> tuple[int, bool]:
     """Return table slots and shared placement for a fixed selection geometry.
 
-    At most 128 KiB of int64 keys and int32 owners leaves scan scratch on all
-    supported NVIDIA architectures. Larger shapes use budgeted global tables.
+    Shared tables pack ``(key_47b << 16) | owner_16b`` into one 8-byte slot so
+    shapes up to 16,384 selections (e.g. W8 x TopK=2048 at 1.5x = 24,576 slots,
+    192 KiB) stay entirely in SM90 shared memory alongside per-entry slot cache.
+    Larger shapes use budgeted global tables.
     """
     entries = queries * topk
     if entries <= 0:
         raise ValueError("offload selection width must be positive")
-    slots = 1 << (2 * entries - 1).bit_length()
-    return slots, slots * (8 + 4) <= 128 * 1024
+    pow2 = 1 << (2 * entries - 1).bit_length()
+    if entries <= _SMEM_PACKED_MAX_ENTRIES:
+        if pow2 * 8 <= _SMEM_PACKED_POW2_LIMIT:
+            return pow2, True
+        three_half = ((entries * 3 + 1) // 2 + 1023) & ~1023
+        if three_half * 8 <= _SMEM_PACKED_POW2_LIMIT:
+            return three_half, True
+    return pow2, False
 
 
 __all__ = [

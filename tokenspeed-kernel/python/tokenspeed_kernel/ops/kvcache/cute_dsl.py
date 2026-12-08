@@ -37,6 +37,18 @@ def _ptr(tensor, dtype):
     )
 
 
+def _copy_word(host, device):
+    import cutlass
+
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    alignment = row_bytes | host.data_ptr() | device.data_ptr()
+    if alignment % 16 == 0:
+        return 16, cutlass.Uint128
+    if alignment % 4 == 0:
+        return 4, cutlass.Uint32
+    return 1, cutlass.Uint8
+
+
 def _launch(key, factory, args, device):
     import cuda.bindings.driver as cuda
     from cutlass import cute
@@ -158,7 +170,8 @@ def cute_dsl_offload_materialize(
     History IDs, write destinations and scratch destinations are int64. Final
     attention read mappings may be int32 when the bound hot pool fits that ABI.
     Hash owners, per-request LRU slot indices and counts remain int32.
-    Scratch is allocated by the cache storage plan.
+    Scratch is allocated by the cache storage plan. Each request's miss IDs
+    and destinations form a compact prefix of length ``miss_counts``.
     ``entry_dest`` holds canonical destinations; hash arrays are empty for the
     shared-table geometry. Mutates tags/LRU/miss outputs and returns via output.
     """
@@ -168,6 +181,7 @@ def cute_dsl_offload_materialize(
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import HashResolve
 
+    topk = topk.contiguous()
     width = topk.shape[-1] * queries
     from tokenspeed_kernel.ops.kvcache.offload import hash_geometry
 
@@ -202,12 +216,14 @@ def cute_dsl_offload_materialize(
         args,
         device.device,
     )
-    cute_dsl_offload_copy_rows(
+    cute_dsl_offload_copy_rows_compacted(
         host,
         device,
-        miss_ids[: topk.numel()],
-        miss_dst[: topk.numel()],
-        writeback=False,
+        miss_ids,
+        miss_dst,
+        miss_counts,
+        batch=rids.numel(),
+        width=width,
     )
 
 
@@ -216,15 +232,8 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import CopyRows
 
-    row_bytes = device[0].numel() * device.element_size()
-    word = (
-        4
-        if row_bytes % 4 == 0
-        and host.data_ptr() % 4 == 0
-        and device.data_ptr() % 4 == 0
-        else 1
-    )
-    dtype = cutlass.Uint32 if word == 4 else cutlass.Uint8
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    word, dtype = _copy_word(host, device)
     args = (
         _ptr(host, dtype),
         _ptr(device, dtype),
@@ -241,6 +250,36 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
             args,
             device.device,
         )
+
+
+def cute_dsl_offload_copy_rows_compacted(
+    host, device, miss_ids, miss_dst, miss_counts, *, batch, width
+):
+    """Copy the first miss_counts[b] pairs in each width-strided request list."""
+    if not batch:
+        return
+
+    import cutlass
+    from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import CopyRowsCompacted
+
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    word, dtype = _copy_word(host, device)
+    miss_arrays = (miss_ids, miss_dst, miss_counts)
+    args = (
+        _ptr(host, dtype),
+        _ptr(device, dtype),
+        *(
+            _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
+            for t in miss_arrays
+        ),
+        cutlass.Int32(batch),
+    )
+    _launch(
+        ("copy_compacted", row_bytes, word, width, *(t.dtype for t in miss_arrays)),
+        lambda: CopyRowsCompacted(row_bytes // word, width),
+        args,
+        device.device,
+    )
 
 
 def _metadata(mode, tensors, n, geometry, *, extra):
@@ -299,15 +338,10 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import SeedRows
 
-    row_bytes = device[0].numel() * device.element_size()
-    word = (
-        4
-        if row_bytes % 4 == 0
-        and host.data_ptr() % 4 == 0
-        and device.data_ptr() % 4 == 0
-        else 1
-    )
-    dtype = cutlass.Uint32 if word == 4 else cutlass.Uint8
+    history_rows = history_rows.contiguous()
+    hot_rows = hot_rows.contiguous()
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    word, dtype = _copy_word(host, device)
     ptrs = (
         _ptr(host, dtype),
         _ptr(device, dtype),

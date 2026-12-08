@@ -360,18 +360,18 @@ def test_large_query_hash_scratch_is_prepaid():
     config = replace(
         config,
         hot_tokens=4096,
-        reserved_tokens=8,
+        reserved_tokens=16,
         topk=2048,
-        queries=8,
-        device_rows=8 * (4096 + 8),
+        queries=16,
+        device_rows=8 * (4096 + 16),
     )
     plan = plan_cache_storage(layout.bind(1), groups, offload=config)
     metadata = dict(plan.workspaces[0].metadata)
-    assert metadata["entry_dest"] == 8 * 8 * 2048
-    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 32768
-    smaller = replace(config, queries=4)
+    assert metadata["entry_dest"] == 8 * 16 * 2048
+    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 65536
+    smaller = replace(config, queries=8)
     small_metadata = smaller.metadata_counts()
-    assert small_metadata["hash_keys"] == small_metadata["hash_owners"] == 8 * 16384
+    assert small_metadata["hash_keys"] == small_metadata["hash_owners"] == 0
     # The allocator consumes exactly this list, so the global-table mode cannot
     # allocate a separate unbudgeted per-request hash after admission.
     assert metadata == config.metadata_counts()
