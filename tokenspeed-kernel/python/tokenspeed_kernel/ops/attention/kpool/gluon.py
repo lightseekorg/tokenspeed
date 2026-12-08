@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention.kpool.triton import (
     dense_kpool_decode_topk,
     expand_kpool_to_flat_kv,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -52,6 +53,10 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 _IS_AMD = current_platform().is_amd
 
 if _IS_AMD:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.kpool_decode import (
+        launch_gluon_kpool_decode_candidates_gfx950,
+        launch_gluon_kpool_decode_topk_gfx950,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         gluon_dsa_kpool_prefill_logits_gfx950,
         gluon_dsa_kpool_prefill_plan_logits_gfx950,
@@ -907,10 +912,81 @@ def _kpool_decode_topk_impl(
     )
 
 
-def gluon_kpool_decode_topk_gfx950(*args, **kwargs):
-    """Portable dense KPool decode scoring with gfx950 Gluon radix selection."""
-    return _kpool_decode_topk_impl(
-        *args, logical_topk=gluon_dsa_logical_topk_gfx950, **kwargs
+def gluon_kpool_decode_topk_gfx950(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    page_size: int,
+    kv_page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int = 1,
+    apply_relu: bool = True,
+    append_tail: bool = True,
+    chunk_pools: int = _DEFAULT_CHUNK_POOLS,
+    max_seq_len: int | None = None,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gluon KPool decode selection: one scorer launch shares each request's
+    pages among its rows, the DSA decode top-k selects pools from the scores,
+    and one launch expands them to FlatKV slots."""
+    del chunk_pools
+    if not apply_relu:
+        raise ValueError("gfx950 KPool decode selection requires apply_relu=True")
+    if q.dim() != 3 or q.shape[1] != 32 or q.dtype != torch.bfloat16:
+        raise ValueError(
+            f"gfx950 KPool decode selection requires BF16 q=[tokens, 32, 128], "
+            f"got {q.dtype} {tuple(q.shape)}"
+        )
+    if weights.shape != q.shape[:2] or weights.stride(-1) != 1:
+        raise ValueError("KPool weights must be [tokens, heads] with contiguous heads")
+    q_len_per_req = int(q_len_per_req)
+    tokens = q.shape[0]
+    if not 1 <= q_len_per_req <= 8 or tokens % q_len_per_req:
+        raise ValueError(
+            f"q_len_per_req={q_len_per_req} must be in 1..8 and divide tokens={tokens}"
+        )
+    requests = tokens // q_len_per_req
+    if seq_lens.numel() < requests:
+        raise ValueError(
+            f"seq_lens must cover {requests} requests, got {seq_lens.numel()}"
+        )
+    width = topk_pools * pool_size + (pool_size - 1 if append_tail else 0)
+    if out is None:
+        out = torch.empty((tokens, width), dtype=torch.int32, device=q.device)
+    if lens_out is None:
+        lens_out = torch.empty(tokens, dtype=torch.int32, device=q.device)
+    if tokens == 0:
+        return out, lens_out
+    max_pools = max(index_block_table.shape[1] * int(page_size), 1)
+    if max_seq_len is not None:
+        if int(max_seq_len) < 0:
+            raise ValueError(f"max_seq_len must be non-negative, got {max_seq_len}")
+        max_pools = min(max_pools, max(int(max_seq_len) // int(pool_size), 1))
+    return launch_gluon_kpool_decode_topk_gfx950(
+        q.contiguous(),
+        pooled_k_cache,
+        weights,
+        seq_lens[:requests].to(device=q.device, dtype=torch.int32).contiguous(),
+        index_block_table.to(device=q.device, dtype=torch.int32).contiguous(),
+        kv_block_table.to(device=q.device, dtype=torch.int32).contiguous(),
+        pool_size=int(pool_size),
+        page_size=int(page_size),
+        kv_page_size=int(kv_page_size),
+        topk_pools=int(topk_pools),
+        softmax_scale=float(softmax_scale),
+        q_len_per_req=q_len_per_req,
+        max_pools=max_pools,
+        append_tail=bool(append_tail),
+        out=out,
+        lens_out=lens_out,
+        warm_variants=is_warming_up(),
     )
 
 
@@ -921,10 +997,54 @@ def gluon_kpool_decode_topk_gfx1250(*args, **kwargs):
     )
 
 
-def gluon_kpool_decode_select_candidates_gfx950(*args, **kwargs):
-    """Portable dense part scoring with gfx950 Gluon radix selection."""
-    return _select_part_candidates_dense(
-        *args, logical_topk=gluon_dsa_logical_topk_gfx950, **kwargs
+def gluon_kpool_decode_select_candidates_gfx950(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    part: int,
+    num_parts: int,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int,
+    apply_relu: bool,
+    max_seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gluon part candidates: the decode scorer over the part's index pages
+    (scores bitwise the whole row's), the DSA decode top-k, and one launch
+    mapping part columns to pool ids with their scores."""
+    if not apply_relu:
+        raise ValueError("gfx950 KPool decode candidates require apply_relu=True")
+    q_len_per_req = int(q_len_per_req)
+    tokens = q.shape[0]
+    if not 1 <= q_len_per_req <= 8 or tokens % q_len_per_req:
+        raise ValueError(
+            f"q_len_per_req={q_len_per_req} must be in 1..8 and divide tokens={tokens}"
+        )
+    requests = tokens // q_len_per_req
+    max_pools = min(
+        max(index_block_table.shape[1] * int(page_size), 1),
+        max(int(max_seq_len) // int(pool_size), 1),
+    )
+    return launch_gluon_kpool_decode_candidates_gfx950(
+        q.contiguous(),
+        pooled_k_cache,
+        weights,
+        seq_lens[:requests].to(device=q.device, dtype=torch.int32).contiguous(),
+        index_block_table.to(device=q.device, dtype=torch.int32).contiguous(),
+        part=int(part),
+        num_parts=int(num_parts),
+        pool_size=int(pool_size),
+        page_size=int(page_size),
+        topk_pools=int(topk_pools),
+        softmax_scale=float(softmax_scale),
+        q_len_per_req=q_len_per_req,
+        max_pools=max_pools,
+        warm_variants=is_warming_up(),
     )
 
 
@@ -945,18 +1065,29 @@ _DECODE_TRAITS = {
     "topk_layout": frozenset({"global_slots"}),
 }
 
+# The gfx950 scorer runs one 32-head MFMA block per query row, at most eight
+# rows a request, after a ReLU; its 64-key tiles hold whole index pages.
+_GFX950_DECODE_TRAITS = {
+    **_DECODE_TRAITS,
+    "index_heads": frozenset({32}),
+    "q_len": frozenset(range(1, 9)),
+    "score_activation": frozenset({"relu"}),
+}
+
 
 if _IS_AMD:
-    for _name, _arch, _impl in (
+    for _name, _arch, _impl, _traits in (
         (
             "gluon_kpool_decode_topk_gfx950",
             ArchVersion(9, 5),
             gluon_kpool_decode_topk_gfx950,
+            _GFX950_DECODE_TRAITS,
         ),
         (
             "gluon_kpool_decode_topk_gfx1250",
             ArchVersion(12, 5),
             gluon_kpool_decode_topk_gfx1250,
+            _DECODE_TRAITS,
         ),
     ):
         register_kernel(
@@ -973,18 +1104,20 @@ if _IS_AMD:
                 {format_signature(q=dense_tensor_format(torch.bfloat16))}
             ),
             priority=Priority.SPECIALIZED,
-            traits=_DECODE_TRAITS,
+            traits=_traits,
         )(_impl)
-    for _name, _arch, _impl in (
+    for _name, _arch, _impl, _traits in (
         (
             "gluon_kpool_decode_select_candidates_gfx950",
             ArchVersion(9, 5),
             gluon_kpool_decode_select_candidates_gfx950,
+            _GFX950_DECODE_TRAITS,
         ),
         (
             "gluon_kpool_decode_select_candidates_gfx1250",
             ArchVersion(12, 5),
             gluon_kpool_decode_select_candidates_gfx1250,
+            _DECODE_TRAITS,
         ),
     ):
         register_kernel(
@@ -1001,7 +1134,7 @@ if _IS_AMD:
                 {format_signature(q=dense_tensor_format(torch.bfloat16))}
             ),
             priority=Priority.SPECIALIZED,
-            traits={**_DECODE_TRAITS, "topk_layout": frozenset({"pool_candidates"})},
+            traits={**_traits, "topk_layout": frozenset({"pool_candidates"})},
         )(_impl)
     register_kernel(
         "attention",
