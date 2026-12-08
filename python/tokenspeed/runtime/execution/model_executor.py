@@ -544,6 +544,9 @@ class ModelExecutorConfig:
     # Explicit bucket list overriding the ladder (see get_prefill_token_buckets).
     prefill_graph_capture_sizes: list[int] | None = None
     prefill_graph_decoder_capture_token_sizes: list[int] | None = None
+    # Opt-in: eager pure extends pad to the inner model's row tile
+    # (PrefillGraph.eager_padded_rows).
+    enable_eager_prefill_padding: bool = False
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
@@ -617,6 +620,7 @@ class ModelExecutorConfig:
             prefill_graph_capture_sizes=server_args.prefill_graph_capture_sizes,
             prefill_graph_decoder_capture_token_sizes=decoder_sizes,
             prefill_graph_capture_batch_sizes=server_args.prefill_graph_capture_batch_sizes,
+            enable_eager_prefill_padding=server_args.enable_eager_prefill_padding,
             state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",
@@ -1787,6 +1791,13 @@ class ModelExecutor:
             and mode.is_extend()
             and self.config.data_parallel_size == 1
         ):
+            padded_rows = self.prefill_graph.eager_padded_rows(
+                ctx, self._active_multimodal_context, model_kwargs
+            )
+            if padded_rows is not None:
+                return self.prefill_graph.run_eager_padded(
+                    ctx, input_ids, positions, padded_rows
+                )
             # The same execution metadata as replay, sized to eager's physical
             # input extent. This neither pads requests nor captures new graphs.
             self.attn_backend.prepare_prefill_metadata(

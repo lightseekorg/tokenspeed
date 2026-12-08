@@ -1468,6 +1468,137 @@ Block size, tile, and chunk are compile-time constants; row counts, spans,
 and `q_len_per_req` are runtime arguments (the decode row bucket takes at
 most four values).
 
+### gfx950 KPool prefill scoring
+
+`gluon_dsa_kpool_prefill_plan_logits_gfx950` launches
+`gluon_kpool_prefill_topk_fp8_plan_gfx950` to score one window of GLM KPool
+prefill logits through the physical-slot plan; `kpool/gluon.py` then selects
+each row's pools.
+
+#### Contract
+
+- Queries are BF16 `[tokens, 32, 128]` and weights BF16 or FP32, each with a
+  contiguous last axis. Keys are scaled-FP8 index pages: 16 rows of 128 FP8
+  bytes, then their FP32 scales, pages any 4-byte-aligned stride apart.
+- Row `t` sees workspace rows `[row_starts[t], row_ends[t])` of
+  `pool_workspace_slots` (int64 physical slots, request-major logical order).
+  Its window is its own pools `[pool_offset, pool_offset + window_cols)`,
+  stored at `logits[t, 0:count]` with `row_ends_out[t] = count`; columns past
+  `count` are not written. `logits` rows take any stride of contiguous
+  columns.
+- A score is `(sum_h w[t, h] * relu(q[t, h] . k) * key_scale) *
+  softmax_scale` in FP32. The head sum follows the MFMA layout's tree, or
+  with `ordered_head_fold` adds heads 0 through 31 in order; both are bitwise
+  equal to the one-row scorer this kernel replaced.
+
+#### Algorithm
+
+The same GEMM-with-epilogue as the bf16-plane scorer above: a program owns 8
+query rows (256 MFMA rows, `32x32x16` BF16 with the FP8 keys widened in
+registers) and shares every gathered 64-key tile across them, the chunk's
+key-row offsets and scales resolved once and staged in LDS, the key tiles on
+a three-stage async-copy pipeline. Rows of different requests in one block
+are scored in one pass per request, ascending, each over its own pools.
+Scores stay in the head reduction's layout through the store, so the
+epilogue needs no LDS layout change.
+
+The second grid axis splits each row block's window over programs by column
+chunks, program `j` taking chunks `j, j + splits, ...`: all resident
+programs sweep neighboring chunks together and find their keys in L2, while
+a long prefix's keys (10 MB at 300K tokens) exceed it. A chunk is a
+power-of-two number of 64-key tiles up to the 1024 staged key rows, chosen
+per launch with the split count from a cost model fit to MI355X timings:
+each CU runs `cdiv(programs, CUs)` programs, a program costs a start-up of
+12 tile scans plus its chunks, a chunk its tiles plus one tile of set-up, and
+a CU holding two programs at once finishes them in 85% of their serial time.
+A launch takes the cheapest layout, the widest chunks and then the fewest
+splits on ties. Long windows and many rows keep 1024-column chunks (a
+memory-capped row tile of a long prefix, about 1600 rows at 300K under a
+512 MB cap, fills the GPU in whole rounds instead of leaving a mostly idle
+last one), while a few row blocks over a short window take narrower chunks
+to occupy every CU: 64 rows over 2048 pools scan one 64-key tile per program
+on 256 programs, about 40% faster than two 1024-column chunks per row block.
+The ordered fold converts each tile's contributions to one thread per
+(row, key) and takes the last prefix of an in-thread inclusive scan, which
+adds the heads in order.
+
+The loop issues about as many vector instructions (widening, ReLU, head
+weights and sum, masks) as MFMA cycles and runs near a third of BF16 peak on
+gfx950; E4M3 queries on the FP8 MFMA measured no faster, so the queries stay
+BF16 and the scores exact.
+
+#### Compile keys and offsets
+
+The row count, window offset and width, chunk width, logits stride and the
+alignment of the row-metadata slices are runtime values, so serving batches
+compile one variant per head fold. Buffer loads and stores take 32-bit byte
+offsets from the first page of the cache view and of the logits; a view or
+logits extent of 2**31 bytes or more takes global loads and stores with
+64-bit offsets.
+
+### gfx950 KPool decode selection
+
+`launch_gluon_kpool_decode_topk_gfx950` in `dsa/kpool_decode.py` selects the
+GLM-5.3-Flash pooled-index (KPool) decode history in three steps: one scorer
+launch (`gluon_kpool_decode_topk_gfx950`), the DSA decode top-k over its
+scores, and one expansion launch (`gluon_kpool_decode_topk_expand_gfx950`).
+
+#### Contract
+
+- Queries are BF16 `[requests * q_len_per_req, 32, 128]` with `q_len_per_req`
+  1 to 8; weights are BF16 or FP32 with contiguous heads. Each index page
+  holds `page_size` (a divisor of 64) rows of 128 FP8 key bytes, then their
+  FP32 scales; pages may be padded and may lie past 2 GiB.
+- Row `j` of request `r` sees the `(seq_lens[r] - (q_len_per_req - 1) + j) //
+  pool_size` complete pools (bounded by `max_pools`). Each pool's score is
+  `softmax_scale * key_scale * sum_h w[h] * relu(q[h] . k)`, the heads
+  added in FP32 in the multi-row scorers' order; the scale applies after the
+  head sum since it is positive.
+- The output matches the portable path: a row of at most `topk_pools` pools
+  takes them all in order, a longer row the `topk_pools` best (ties at the
+  k-th score in the top-k's order), each pool expanded to its `pool_size`
+  FlatKV slots, then the row's incomplete-pool tokens, padded with -1, with
+  the valid count per row.
+- `launch_gluon_kpool_decode_logits_gfx950` is the scorer alone. Part `i` of
+  `n` scores each request's index pages `i, i + n, ...`, so the parts
+  partition a request's pools (for splitting a selection over ranks): column
+  `c` of a row is pool `c % page_size` of index page `i + (c // page_size) *
+  n`, a row's visible pools are a prefix of its part's columns, and
+  `row_pools` counts them. A pool's score does not depend on the part or on
+  its place in a tile, so the parts' scores are bitwise the whole row's.
+  `launch_gluon_kpool_decode_candidates_gfx950` (the gfx950 leaf of
+  `kpool_decode_select_candidates`) selects a part's best pools from those
+  scores with the same top-k and maps them to request-local pool ids with
+  their scores (`gluon_kpool_decode_topk_candidates_gfx950`).
+
+#### Algorithm
+
+The scorer is the standard-cache decode scorer's schedule over KPool pages:
+a grid sized to the GPU, every program reading all the requests' lengths and
+taking one equal run of the batch's index pages, request after request. Up to
+four rows a request, four warps take two rows by two 32-key halves, two
+programs a CU; eight rows (K5 verify pads six to eight) take eight warps of
+two rows each, one program a CU (four warps of four rows spill registers and
+ran about twice as long). Per request part it stages the page ids in LDS and
+copies four 16-row pages (64 keys) per stage into LDS with 64-bit per-lane
+addresses, on a four-stage pipeline, then multiplies the tile against all the
+request's rows: MFMA row `m` is query row `m // 32`, head `m % 32`, the keys
+widen to BF16, and each row's 32 heads reduce in registers. Copies past a
+run's last page re-read that page instead of being masked (a masked global
+copy branches, so an empty group would break the in-order wait counts), and
+the scores of those columns are not stored. Program 0 writes each row's
+visible pool count for the top-k.
+
+The scores are FP32 `[tokens, max_pools]` rows written up to each row's
+pools. The top-k takes each row's pool count as its length and emits
+positions (pool ids): up to 32 rows the two-kernel split over workgroups,
+otherwise one workgroup a row (on verify rows of 37K-75K pools the sampled
+split was slower than the two kernels at every row count). The expansion runs
+a workgroup a row. Row counts, lengths, table widths and `q_len_per_req` are
+runtime values; `q_len_per_req` buckets to a power of two (four scorer
+variants, all compiled at warmup), and the request count to a power of two of
+at least 64.
+
 ### gfx950 selected-slot sparse attention
 
 For dense BF16, E4M3, and E5M2 query and KV rows with 512 latent values,
@@ -1582,7 +1713,7 @@ row), and walks the union of their selections in 128-key tiles:
 At GLM-5.3's prefill shape (8192 rows, top-2048, union of two rows 1.09
 times one row) the core with its build is faster than the one-row core at 16
 and at 8 heads over every prefix length measured. Rows that share almost no
-keys (the kernel benchmark's extend selections over a 131K-token prefix,
+keys (the kernel benchmark's strided extends over a 131K-token prefix,
 whose adjacent rows share 1-2% of their slots by chance) gain nothing from
 the union: there the build keeps the rows' entries (about 24 us at 16 heads,
 39 at 8, for 8192 rows) and the pair runs 2.4% and 4.0% slower than the

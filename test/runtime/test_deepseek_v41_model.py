@@ -747,9 +747,14 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
             layer._forward_ffn(hidden[:, 0, :], image_mask, ctx, defer_reduce=True)
 
 
-@pytest.fixture
-def ordinary_dp_model(monkeypatch):
-    """Keep real model/communication code; emulate the missing peer and kernels."""
+@pytest.fixture(params=[(1, 2), (2, 1)], ids=["moe-ep2", "moe-tp2"])
+def ordinary_dp_model(monkeypatch, request):
+    """Keep real model/communication code; emulate the missing peer and kernels.
+
+    DP2 attention over MoE EP2, and over MoE TP2: both gather the peer's rows
+    over the two-rank MoE group and reduce-scatter back.
+    """
+    moe_tp_size, moe_ep_size = request.param
     from tokenspeed.runtime.distributed import comm_manager
     from tokenspeed.runtime.distributed.process_group_manager import ProcessGroupManager
 
@@ -758,8 +763,8 @@ def ordinary_dp_model(monkeypatch):
         world_size=2,
         attn_tp_size=1,
         dense_tp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=2,
+        moe_tp_size=moe_tp_size,
+        moe_ep_size=moe_ep_size,
     )
     manager = ProcessGroupManager()
     group = object()
@@ -812,10 +817,7 @@ def test_ordinary_dp_ep_rejects_tensor_parallel_layouts(
         moe_tp_size=moe_tp_size,
         moe_ep_size=moe_ep_size,
     )
-    with pytest.raises(
-        NotImplementedError,
-        match="ordinary attention DP/EP requires attention/dense/MoE TP1",
-    ):
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
         DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
@@ -823,6 +825,7 @@ def test_ordinary_dp_ep_rejects_tensor_parallel_layouts(
     "backend,attn_tp_size,dense_tp_size,moe_tp_size,moe_ep_size,disable_prefill_graph",
     [
         (MoeBackend.TRITON, 1, 1, 1, 2, True),
+        (MoeBackend.TRITON, 1, 1, 2, 1, True),
         (MoeBackend.TRITON, 2, 2, 1, 2, False),
         (MoeBackend.TRITON, 2, 2, 2, 1, False),
         (MoeBackend.MEGA_MOE, 1, 1, 1, 2, False),
@@ -895,7 +898,47 @@ def test_model_constructor_preserves_fused_ep_layout_requirement(monkeypatch):
         moe_tp_size=1,
         moe_ep_size=2,
     )
-    with pytest.raises(NotImplementedError, match="requires attention TP == MoE TPxEP"):
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
+
+
+@pytest.mark.parametrize(
+    "world_size,dense_tp_size,moe_tp_size,moe_ep_size",
+    [(2, 2, 2, 1), (4, 1, 2, 1)],
+)
+def test_per_gpu_dp_tp_moe_needs_tp1_dense_and_a_group_of_every_gpu(
+    monkeypatch, world_size, dense_tp_size, moe_tp_size, moe_ep_size
+):
+    # Attention TP1 / DP: dense TP2 is still refused, and so is an MoE TP group
+    # narrower than the world (DP4 over two MoE TP2 groups).
+    monkeypatch.setattr(v41, "get_moe_backend", lambda: MoeBackend.TRITON)
+    monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
+    mapping = v41.Mapping(
+        rank=0,
+        world_size=world_size,
+        attn_tp_size=1,
+        dense_tp_size=dense_tp_size,
+        moe_tp_size=moe_tp_size,
+        moe_ep_size=moe_ep_size,
+    )
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
+
+
+@pytest.mark.parametrize("backend", [MoeBackend.MEGA_MOE, MoeBackend.GLUON_PETIT])
+def test_fused_moe_rejects_attention_tp_groups_under_dp(monkeypatch, backend):
+    # Attention TP2 x DP2 over two MoE EP2 groups is neither full TP nor
+    # per-GPU DP; fused MoE backends no longer bypass the layout check.
+    monkeypatch.setattr(v41, "get_moe_backend", lambda: backend)
+    mapping = v41.Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=2,
+        dense_tp_size=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+    )
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
         DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 

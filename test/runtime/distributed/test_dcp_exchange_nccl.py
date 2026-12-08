@@ -25,16 +25,47 @@ from contextlib import nullcontext
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from test.runtime.rank_workers_test_utils import RankWorkers
+
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=180, suite="runtime-2gpu", exclusive_group="process-groups")
+
+
+def _setup(rank, world_size, rendezvous):
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    # Runtime imports may initialize CUDA, so select the rank's device first.
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world_size,
+        device_id=torch.device("cuda", rank),
+        timeout=timedelta(seconds=300),
+    )
+    group = tuple(range(world_size))
+    coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
+    process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+    process_group_manager.register_process_group("gloo", group, coordination)
+
+
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
+    workers = RankWorkers(_setup, tmp_path_factory.mktemp("ranks"), timeout_s=600)
+    yield workers
+    workers.close()
 
 
 def _candidate_inputs(rank, rows, width, phase):
@@ -82,10 +113,7 @@ def _check_candidates(result, counts, parts, topk):
         )
 
 
-def _candidate_worker(rank, degree, rendezvous, use_pynccl):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
-    # Runtime imports may initialize CUDA, so select the rank's device first.
+def _candidate_case(rank, use_pynccl):
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -93,21 +121,12 @@ def _candidate_worker(rank, degree, rendezvous, use_pynccl):
     )
     from tokenspeed.runtime.layers.attention.dcp.indexer import merge_index_candidates
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=90),
-    )
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
     graph = None
     try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=90))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
         backend = AutoBackend()
         backend.configure(use_pynccl=use_pynccl)
         set_global_backend(backend)
@@ -181,15 +200,13 @@ def _candidate_worker(rank, degree, rendezvous, use_pynccl):
         # NCCL shutdown waits for communicators retained by captured graphs.
         if graph is not None:
             graph.reset()
-        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("use_pynccl", [False, True])
-def test_packed_candidates_with_real_collectives_and_graph(tmp_path, use_pynccl):
+def test_packed_candidates_with_real_collectives_and_graph(ranks, use_pynccl):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    rendezvous = f"file://{tmp_path / 'rendezvous'}"
-    mp.spawn(_candidate_worker, args=(2, rendezvous, use_pynccl), nprocs=2, join=True)
+    ranks.run(2, _candidate_case, use_pynccl)
 
 
 _OWNER_TOPK = 512
@@ -229,9 +246,7 @@ def _owner_scorer(
     return records[..., 0], records[..., 1].view(torch.float32)
 
 
-def _row_owner_worker(rank, degree, rendezvous):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
+def _row_owner_case(rank):
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -240,28 +255,23 @@ def _row_owner_worker(rank, degree, rendezvous):
     from tokenspeed.runtime.layers.attention.dcp import indexer
     from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=90),
-    )
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
     graph = None
+    # Synthetic candidates replace the scorer so the exchange runs on any GPU.
+    active = torch.ones((), dtype=torch.int32, device=device)
+    # Ranks outlive the case, so the stand-in is patched in only for it.
+    scorer = mock.patch.object(
+        indexer, "dsa_index_candidates", partial(_owner_scorer, rank, degree, active)
+    )
+    scorer.start()
     try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=90))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
         backend = AutoBackend()
         # PyNccl has no all-to-all: the exchange goes through torch.distributed.
         backend.configure(use_pynccl=False)
         set_global_backend(backend)
-        # Synthetic candidates replace the scorer so the exchange runs on any GPU.
-        active = torch.ones((), dtype=torch.int32, device=device)
-        indexer.dsa_index_candidates = partial(_owner_scorer, rank, degree, active)
         placement = CachePlacement(64, _OWNER_COLUMNS + 1, group, rank)
         table = torch.arange(1, _OWNER_COLUMNS + 1, dtype=torch.int32, device=device)
         table = table.unsqueeze(0)
@@ -337,21 +347,16 @@ def _row_owner_worker(rank, degree, rendezvous):
         torch.cuda.synchronize()
         dist.barrier(group=coordination)
     finally:
+        scorer.stop()
         # NCCL shutdown waits for communicators retained by captured graphs.
         if graph is not None:
             graph.reset()
-        dist.destroy_process_group()
 
 
-def test_row_owner_candidates_with_real_collectives(tmp_path):
+def test_row_owner_candidates_with_real_collectives(ranks):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    mp.spawn(
-        _row_owner_worker,
-        args=(2, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=2,
-        join=True,
-    )
+    ranks.run(2, _row_owner_case)
 
 
 def _partial_inputs(rank, degree, dtype, phase):
@@ -398,9 +403,7 @@ def _check_partials(actual, rank, degree, dtype, phase, sink, keep_all_heads):
     assert actual.is_contiguous()
 
 
-def _partial_worker(rank, degree, rendezvous):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
+def _partial_case(rank):
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -409,6 +412,11 @@ def _partial_worker(rank, degree, rendezvous):
     )
     from tokenspeed.runtime.layers.attention.dcp.comm import combine_attention_partials
     from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    degree = dist.get_world_size()
+    device = torch.device("cuda", rank)
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
 
     # The packed LSE gather can select RSAG, whose workspace uses the same
     # resolved capacity bounds as a serving worker, even in an NCCL test.
@@ -421,21 +429,8 @@ def _partial_worker(rank, degree, rendezvous):
         speculative_algorithm=None,
     )
 
-    device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=90),
-    )
     graph = None
     try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=90))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
         backend = AutoBackend()
         backend.configure(use_pynccl=False)
         set_global_backend(backend)
@@ -499,18 +494,14 @@ def _partial_worker(rank, degree, rendezvous):
     finally:
         if graph is not None:
             graph.reset()
-        dist.destroy_process_group()
 
 
-def test_partial_exchange_with_real_collectives_and_graph(tmp_path):
+def test_partial_exchange_with_real_collectives_and_graph(ranks):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    mp.spawn(
-        _partial_worker,
-        args=(2, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=2,
-        join=True,
-    )
+    ranks.run(2, _partial_case)
+    # The case set the process's server arguments.
+    ranks.close()
 
 
 # K3.1's sparse prefill under KVP, on 576-wide FP8 latent rows.
@@ -600,9 +591,7 @@ def _records_leaf(dsa, group, rank, query_layout):
     return leaf
 
 
-def _records_worker(rank, degree, rendezvous, use_pynccl):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
+def _records_case(rank, use_pynccl):
     from types import SimpleNamespace
 
     from tokenspeed_kernel.platform import current_platform
@@ -620,152 +609,134 @@ def _records_worker(rank, degree, rendezvous, use_pynccl):
         gather_query_heads_rank_major,
     )
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=90),
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
+    backend = AutoBackend()
+    backend.configure(use_pynccl=use_pynccl)
+    set_global_backend(backend)
+    communicator = backend.nccl._get_or_create_resources(group)["pynccl_comm"]
+    if use_pynccl:
+        assert (
+            communicator is not None and communicator.available
+        ), "PyNCCL initialization failed"
+    context = (
+        communicator.change_state(enable=True, stream=torch.cuda.current_stream(device))
+        if use_pynccl
+        else nullcontext()
     )
-    try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=90))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
-        backend = AutoBackend()
-        backend.configure(use_pynccl=use_pynccl)
-        set_global_backend(backend)
-        communicator = backend.nccl._get_or_create_resources(group)["pynccl_comm"]
-        if use_pynccl:
-            assert (
-                communicator is not None and communicator.available
-            ), "PyNCCL initialization failed"
-        context = (
-            communicator.change_state(
-                enable=True, stream=torch.cuda.current_stream(device)
-            )
-            if use_pynccl
-            else nullcontext()
-        )
-        # The query-layout arm must run, not only agree: count its core's launches.
-        records_core = dsa.dsa_prefill_dcp_records
-        launches = []
+    # The query-layout arm must run, not only agree: count its core's launches.
+    records_core = dsa.dsa_prefill_dcp_records
+    launches = []
 
-        def counted_records_core(**kwargs):
-            launches.append(tuple(kwargs["q"].shape))
-            return records_core(**kwargs)
+    def counted_records_core(**kwargs):
+        launches.append(tuple(kwargs["q"].shape))
+        return records_core(**kwargs)
 
-        dsa.dsa_prefill_dcp_records = counted_records_core
-        cache = _records_cache(degree, rank, device)
-        pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=_RECORDS_HEADS,
-            head_dim=576,
-            v_head_dim=512,
-            scaling=192**-0.5,
-            logit_cap=0.0,
+    # Ranks outlive the case, so the counting core is patched in only for it.
+    patched = mock.patch.object(dsa, "dsa_prefill_dcp_records", counted_records_core)
+    cache = _records_cache(degree, rank, device)
+    pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=_RECORDS_HEADS,
+        head_dim=576,
+        v_head_dim=512,
+        scaling=192**-0.5,
+        logit_cap=0.0,
+    )
+    with patched, context:
+        # 1037 rows use the records core; 5 split keys and use packed partials.
+        for tokens, records_arm in ((1037, True), (5, False)):
+            slots, lengths = _records_selection(degree, tokens, device)
+            generator = torch.Generator().manual_seed(900 + rank)
+            q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
+            q = q.to(device=device, dtype=torch.bfloat16)
+            outputs = []
+            for query_layout in (False, True):
+                launches.clear()
+                leaf = _records_leaf(dsa, group, rank, query_layout)
+                outputs.append(
+                    leaf.forward_sparse_prefill(
+                        q=q,
+                        layer=layer,
+                        token_to_kv_pool=pool,
+                        kv_seq_lens=None,
+                        topk_slots=slots,
+                        topk_lens=lengths,
+                        max_seq_len=cache.shape[0] * degree,
+                    )
+                )
+                ran = query_layout and records_arm
+                shape = (degree, tokens, _RECORDS_HEADS, 576)
+                assert launches == ([shape] if ran else [])
+            off, on = outputs
+            assert off.shape == (tokens, _RECORDS_HEADS * 512)
+            # Bit for bit, signed zeros included.
+            assert torch.equal(off.view(torch.int16), on.view(torch.int16))
+            assert not off[0].any()
+        # The rank-major gather holds the token-major gather's bytes.
+        generator = torch.Generator().manual_seed(500 + rank)
+        q = torch.randn((7, _RECORDS_HEADS, 576), generator=generator)
+        q = q.to(device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+        rank_major = gather_query_heads_rank_major(q, group).view(torch.uint8)
+        token_major = gather_query_heads(q, group).view(torch.uint8)
+        assert torch.equal(
+            rank_major.permute(1, 0, 2, 3).reshape(token_major.shape),
+            token_major,
         )
-        with context:
-            # 1037 rows use the records core; 5 split keys and use packed partials.
-            for tokens, records_arm in ((1037, True), (5, False)):
-                slots, lengths = _records_selection(degree, tokens, device)
-                generator = torch.Generator().manual_seed(900 + rank)
-                q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
-                q = q.to(device=device, dtype=torch.bfloat16)
-                outputs = []
-                for query_layout in (False, True):
-                    launches.clear()
-                    leaf = _records_leaf(dsa, group, rank, query_layout)
-                    outputs.append(
-                        leaf.forward_sparse_prefill(
-                            q=q,
-                            layer=layer,
-                            token_to_kv_pool=pool,
-                            kv_seq_lens=None,
-                            topk_slots=slots,
-                            topk_lens=lengths,
-                            max_seq_len=cache.shape[0] * degree,
-                        )
+        # Through the exchange's lent input: the same bytes.
+        lent = gather_query_heads_lent(q, group)
+        assert lent.dtype == q.dtype
+        assert torch.equal(lent.view(torch.uint8), token_major)
+        # 48 heads x 2 ranks = 96, like K3.1's 12 x KVP8; trtllm-gen runs 96 as 128.
+        wide_heads = 48
+        gathered = wide_heads * degree
+        q = torch.randn((7, wide_heads, 576), generator=generator)
+        q = q.to(device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+        padded = gather_query_heads_padded(q, group, 128).view(torch.uint8)
+        assert padded.shape == (7, 128, 576)
+        token_major = gather_query_heads(q, group).view(torch.uint8)
+        assert torch.equal(padded[:, :gathered], token_major)
+        assert not padded[:, gathered:].any()
+        if current_platform().is_blackwell:
+            # trtllm-gen: padded query layout matches the leaf's padding bitwise.
+            wide = SimpleNamespace(**{**vars(layer), "tp_q_head_num": wide_heads})
+            slots, lengths = _records_selection(degree, 1037, device)
+            q = torch.randn((1037, wide_heads, 576), generator=generator)
+            q = q.to(device=device, dtype=torch.bfloat16)
+            outputs = []
+            for query_layout in (False, True):
+                leaf = _records_leaf(dsa, group, rank, query_layout)
+                leaf.kernel_solution = None
+                leaf.num_attention_heads = gathered
+                leaf.num_local_heads = wide_heads
+                leaf._dcp_records_core = False
+                leaf._dcp_padded_query = True
+                outputs.append(
+                    leaf.forward_sparse_prefill(
+                        q=q,
+                        layer=wide,
+                        token_to_kv_pool=pool,
+                        kv_seq_lens=None,
+                        topk_slots=slots,
+                        topk_lens=lengths,
+                        max_seq_len=cache.shape[0] * degree,
                     )
-                    ran = query_layout and records_arm
-                    shape = (degree, tokens, _RECORDS_HEADS, 576)
-                    assert launches == ([shape] if ran else [])
-                off, on = outputs
-                assert off.shape == (tokens, _RECORDS_HEADS * 512)
-                # Bit for bit, signed zeros included.
-                assert torch.equal(off.view(torch.int16), on.view(torch.int16))
-                assert not off[0].any()
-            # The rank-major gather holds the token-major gather's bytes.
-            generator = torch.Generator().manual_seed(500 + rank)
-            q = torch.randn((7, _RECORDS_HEADS, 576), generator=generator)
-            q = q.to(device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-            rank_major = gather_query_heads_rank_major(q, group).view(torch.uint8)
-            token_major = gather_query_heads(q, group).view(torch.uint8)
-            assert torch.equal(
-                rank_major.permute(1, 0, 2, 3).reshape(token_major.shape),
-                token_major,
-            )
-            # Through the exchange's lent input: the same bytes.
-            lent = gather_query_heads_lent(q, group)
-            assert lent.dtype == q.dtype
-            assert torch.equal(lent.view(torch.uint8), token_major)
-            # 48 heads x 2 ranks = 96, like K3.1's 12 x KVP8; trtllm-gen runs 96 as 128.
-            wide_heads = 48
-            gathered = wide_heads * degree
-            q = torch.randn((7, wide_heads, 576), generator=generator)
-            q = q.to(device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-            padded = gather_query_heads_padded(q, group, 128).view(torch.uint8)
-            assert padded.shape == (7, 128, 576)
-            token_major = gather_query_heads(q, group).view(torch.uint8)
-            assert torch.equal(padded[:, :gathered], token_major)
-            assert not padded[:, gathered:].any()
-            if current_platform().is_blackwell:
-                # trtllm-gen: padded query layout matches the leaf's padding bitwise.
-                wide = SimpleNamespace(**{**vars(layer), "tp_q_head_num": wide_heads})
-                slots, lengths = _records_selection(degree, 1037, device)
-                q = torch.randn((1037, wide_heads, 576), generator=generator)
-                q = q.to(device=device, dtype=torch.bfloat16)
-                outputs = []
-                for query_layout in (False, True):
-                    leaf = _records_leaf(dsa, group, rank, query_layout)
-                    leaf.kernel_solution = None
-                    leaf.num_attention_heads = gathered
-                    leaf.num_local_heads = wide_heads
-                    leaf._dcp_records_core = False
-                    leaf._dcp_padded_query = True
-                    outputs.append(
-                        leaf.forward_sparse_prefill(
-                            q=q,
-                            layer=wide,
-                            token_to_kv_pool=pool,
-                            kv_seq_lens=None,
-                            topk_slots=slots,
-                            topk_lens=lengths,
-                            max_seq_len=cache.shape[0] * degree,
-                        )
-                    )
-                off, on = outputs
-                assert off.shape == (1037, wide_heads * 512)
-                assert torch.equal(off.view(torch.int16), on.view(torch.int16))
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
-    finally:
-        dist.destroy_process_group()
+                )
+            off, on = outputs
+            assert off.shape == (1037, wide_heads * 512)
+            assert torch.equal(off.view(torch.int16), on.view(torch.int16))
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
 
 
 @pytest.mark.parametrize("use_pynccl", [False, True])
-def test_rank_major_core_matches_packed_partials(tmp_path, use_pynccl):
+def test_rank_major_core_matches_packed_partials(ranks, use_pynccl):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    mp.spawn(
-        _records_worker,
-        args=(2, f"file://{tmp_path / 'rendezvous'}", use_pynccl),
-        nprocs=2,
-        join=True,
-    )
+    ranks.run(2, _records_case, use_pynccl)
 
 
 def _decode_records_leaf(dsa, group, rank, requests, records_core):
@@ -816,9 +787,7 @@ def _assert_attends_live_slots(output, q, slots, lengths, degree, scaling):
     assert error.square().mean().sqrt() <= 0.02 * expected.square().mean().sqrt()
 
 
-def _decode_records_worker(rank, degree, rendezvous):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
+def _decode_records_case(rank):
     from types import SimpleNamespace
 
     from tokenspeed_kernel.ops.communication._iris import (
@@ -847,193 +816,179 @@ def _decode_records_worker(rank, degree, rendezvous):
         compact_owned_cache_slots,
     )
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=300),
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
+    backend = AutoBackend()
+    backend.configure(use_pynccl=True)
+    set_global_backend(backend)
+    communicator = backend.nccl._get_or_create_resources(group)["pynccl_comm"]
+    context = communicator.change_state(
+        enable=True, stream=torch.cuda.current_stream(device)
     )
-    try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
-        backend = AutoBackend()
-        backend.configure(use_pynccl=True)
-        set_global_backend(backend)
-        communicator = backend.nccl._get_or_create_resources(group)["pynccl_comm"]
-        context = communicator.change_state(
-            enable=True, stream=torch.cuda.current_stream(device)
-        )
-        # The records arm must run, not only agree: count its core's launches.
-        records_core = dsa.dsa_decode_dcp_records
-        launches = []
+    # The records arm must run, not only agree: count its core's launches.
+    records_core = dsa.dsa_decode_dcp_records
+    launches = []
 
-        def counted_records_core(**kwargs):
-            launches.append(tuple(kwargs["q"].shape))
-            return records_core(**kwargs)
+    def counted_records_core(**kwargs):
+        launches.append(tuple(kwargs["q"].shape))
+        return records_core(**kwargs)
 
-        dsa.dsa_decode_dcp_records = counted_records_core
-        cache = _records_cache(degree, rank, device)
-        pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=_RECORDS_HEADS,
-            head_dim=576,
-            v_head_dim=512,
-            scaling=192**-0.5,
-            logit_cap=0.0,
-        )
-        with context:
-            # Every launch reaches the records core. It rounds the FP8
-            # probabilities as the token-major decode does only where its dense
-            # core fills the grid in one split (128 requests' rows); rows split
-            # by their live keys (4 requests') or served by the row kernel (8
-            # ranks' 96 heads, from 64 rows) are held to FP32 attention.
-            for requests in (4, 128):
-                tokens = requests * 4
-                exact = requests == 128 and not gfx950_attention._use_row_records(
-                    tokens=tokens,
-                    heads=degree * _RECORDS_HEADS,
-                    q_dtype=torch.float8_e4m3fn,
-                    kv_dtype=torch.float8_e4m3fn,
-                    kv_lora_rank=512,
-                    qk_rope_head_dim=64,
-                )
-                slots, lengths = _records_selection(degree, tokens, device)
-                generator = torch.Generator().manual_seed(900 + rank)
-                q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
-                q = q.to(device=device, dtype=torch.bfloat16)
-                outputs = []
-                for probed in (False, True):
-                    launches.clear()
-                    leaf = _decode_records_leaf(dsa, group, rank, requests, probed)
-                    outputs.append(
-                        leaf.forward_sparse_decode(
-                            q=q,
-                            layer=layer,
-                            token_to_kv_pool=pool,
-                            bs=requests,
-                            topk_indices=slots,
-                            topk_lens=lengths,
-                        )
-                    )
-                    shape = (degree, tokens, _RECORDS_HEADS, 576)
-                    assert launches == ([shape] if probed else [])
-                off, on = outputs
-                assert off.shape == (tokens, _RECORDS_HEADS * 512)
-                if exact:
-                    # Bit for bit, signed zeros included.
-                    assert torch.equal(off.view(torch.int16), on.view(torch.int16))
-                else:
-                    for output in outputs:
-                        _assert_attends_live_slots(
-                            output, q, slots, lengths, degree, layer.scaling
-                        )
-                assert not off[0].any() and not on[0].any()
-
-                # The records core reads the query where an owned top-k's
-                # score gather landed its rider, bit for bit.
-                rider = leaf.dcp_decode_query_rider(layer, q)
-                assert rider is not None
-                gathered = rider.new_empty((degree, *rider.shape))
-                dist.all_gather_into_tensor(gathered, rider)
-                owned_slots, owned_lens = compact_owned_cache_slots(
-                    slots, lengths, leaf.cache_placement(layer)
-                )
-                launches.clear()
-                ridden = leaf.forward_sparse_decode(
-                    q=q,
-                    layer=layer,
-                    token_to_kv_pool=pool,
-                    bs=requests,
-                    topk_indices=owned_slots,
-                    topk_lens=owned_lens,
-                    topk_owned=True,
-                    gathered_query=gathered,
-                )
-                assert launches == [shape]
-                assert torch.equal(on.view(torch.int16), ridden.view(torch.int16))
-
-        # The drafter's shapes at K3.1's KVP8: 12 heads a rank, 576-wide FP8
-        # queries, 512-wide BF16 partials, 16 rows (4 verify rows of 4 requests).
-        rows, heads = 16, 12
-        exchange = IrisPullExchange(
-            IrisGroup(
-                get_or_create_context(heap_size=1 << 28),
-                dist.group.WORLD,
-                rank,
-                device,
-            ),
-            rows * heads * degree * (512 // 2 + 1) * 4,
-        )
-        exchange.peers.finish_prepare()
-        generator = torch.Generator().manual_seed(40 + rank)
-        q = torch.randn((rows, heads, 576), generator=generator)
-        q = q.to(device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-        output = torch.randn((rows, heads * degree, 512), generator=generator)
-        output = output.to(device=device, dtype=torch.bfloat16)
-        lse = (torch.randn((rows, heads * degree), generator=generator) * 3).to(device)
-        lse[1] = -torch.inf
-        output[1] = torch.nan
-        # References through NCCL, before the pull exchange is installed.
-        gathered = gather_query_heads(q, group)
-        combined = combine_attention_partials(
-            output, lse, group=group, rank=rank, sink=None, keep_all_heads=False
-        )
-        backend.iris.install_pull_exchange(group, exchange)
-
-        def lent():
-            return (
-                gather_query_heads_lent(q, group),
-                combine_attention_partials(
-                    output,
-                    lse,
-                    group=group,
-                    rank=rank,
-                    sink=None,
-                    keep_all_heads=False,
-                    lend_records=True,
-                ),
+    # Ranks outlive the case, so the counting core is patched in only for it.
+    patched = mock.patch.object(dsa, "dsa_decode_dcp_records", counted_records_core)
+    cache = _records_cache(degree, rank, device)
+    pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=_RECORDS_HEADS,
+        head_dim=576,
+        v_head_dim=512,
+        scaling=192**-0.5,
+        logit_cap=0.0,
+    )
+    with patched, context:
+        # Every launch reaches the records core. It rounds the FP8
+        # probabilities as the token-major decode does only where its dense
+        # core fills the grid in one split (128 requests' rows); rows split
+        # by their live keys (4 requests') or served by the row kernel (8
+        # ranks' 96 heads, from 64 rows) are held to FP32 attention.
+        for requests in (4, 128):
+            tokens = requests * 4
+            exact = requests == 128 and not gfx950_attention._use_row_records(
+                tokens=tokens,
+                heads=degree * _RECORDS_HEADS,
+                q_dtype=torch.float8_e4m3fn,
+                kv_dtype=torch.float8_e4m3fn,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
             )
+            slots, lengths = _records_selection(degree, tokens, device)
+            generator = torch.Generator().manual_seed(900 + rank)
+            q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
+            q = q.to(device=device, dtype=torch.bfloat16)
+            outputs = []
+            for probed in (False, True):
+                launches.clear()
+                leaf = _decode_records_leaf(dsa, group, rank, requests, probed)
+                outputs.append(
+                    leaf.forward_sparse_decode(
+                        q=q,
+                        layer=layer,
+                        token_to_kv_pool=pool,
+                        bs=requests,
+                        topk_indices=slots,
+                        topk_lens=lengths,
+                    )
+                )
+                shape = (degree, tokens, _RECORDS_HEADS, 576)
+                assert launches == ([shape] if probed else [])
+            off, on = outputs
+            assert off.shape == (tokens, _RECORDS_HEADS * 512)
+            if exact:
+                # Bit for bit, signed zeros included.
+                assert torch.equal(off.view(torch.int16), on.view(torch.int16))
+            else:
+                for output in outputs:
+                    _assert_attends_live_slots(
+                        output, q, slots, lengths, degree, layer.scaling
+                    )
+            assert not off[0].any() and not on[0].any()
 
-        def check(query, merged):
-            assert torch.equal(query.view(torch.uint8), gathered.view(torch.uint8))
-            assert torch.equal(merged.view(torch.int16), combined.view(torch.int16))
+            # The records core reads the query where an owned top-k's
+            # score gather landed its rider, bit for bit.
+            rider = leaf.dcp_decode_query_rider(layer, q)
+            assert rider is not None
+            gathered = rider.new_empty((degree, *rider.shape))
+            dist.all_gather_into_tensor(gathered, rider)
+            owned_slots, owned_lens = compact_owned_cache_slots(
+                slots, lengths, leaf.cache_placement(layer)
+            )
+            launches.clear()
+            ridden = leaf.forward_sparse_decode(
+                q=q,
+                layer=layer,
+                token_to_kv_pool=pool,
+                bs=requests,
+                topk_indices=owned_slots,
+                topk_lens=owned_lens,
+                topk_owned=True,
+                gathered_query=gathered,
+            )
+            assert launches == [shape]
+            assert torch.equal(on.view(torch.int16), ridden.view(torch.int16))
 
-        epoch = int(exchange.state[0])
-        for _ in range(2):
-            check(*lent())
-        # Both pulled through the exchange.
-        assert int(exchange.state[0]) > epoch
-        epoch = int(exchange.state[0])
-        # Queries and records it did not lend keep NCCL and its results.
-        check(
-            gather_query_heads(q, group),
+    # The drafter's shapes at K3.1's KVP8: 12 heads a rank, 576-wide FP8
+    # queries, 512-wide BF16 partials, 16 rows (4 verify rows of 4 requests).
+    rows, heads = 16, 12
+    exchange = IrisPullExchange(
+        IrisGroup(
+            get_or_create_context(heap_size=1 << 28),
+            dist.group.WORLD,
+            rank,
+            device,
+        ),
+        rows * heads * degree * (512 // 2 + 1) * 4,
+    )
+    exchange.peers.finish_prepare()
+    generator = torch.Generator().manual_seed(40 + rank)
+    q = torch.randn((rows, heads, 576), generator=generator)
+    q = q.to(device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    output = torch.randn((rows, heads * degree, 512), generator=generator)
+    output = output.to(device=device, dtype=torch.bfloat16)
+    lse = (torch.randn((rows, heads * degree), generator=generator) * 3).to(device)
+    lse[1] = -torch.inf
+    output[1] = torch.nan
+    # References through NCCL, before the pull exchange is installed.
+    gathered = gather_query_heads(q, group)
+    combined = combine_attention_partials(
+        output, lse, group=group, rank=rank, sink=None, keep_all_heads=False
+    )
+    backend.iris.install_pull_exchange(group, exchange)
+
+    def lent():
+        return (
+            gather_query_heads_lent(q, group),
             combine_attention_partials(
-                output, lse, group=group, rank=rank, sink=None, keep_all_heads=False
+                output,
+                lse,
+                group=group,
+                rank=rank,
+                sink=None,
+                keep_all_heads=False,
+                lend_records=True,
             ),
         )
-        assert int(exchange.state[0]) == epoch
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
-    finally:
-        dist.destroy_process_group()
+
+    def check(query, merged):
+        assert torch.equal(query.view(torch.uint8), gathered.view(torch.uint8))
+        assert torch.equal(merged.view(torch.int16), combined.view(torch.int16))
+
+    epoch = int(exchange.state[0])
+    for _ in range(2):
+        check(*lent())
+    # Both pulled through the exchange.
+    assert int(exchange.state[0]) > epoch
+    epoch = int(exchange.state[0])
+    # Queries and records it did not lend keep NCCL and its results.
+    check(
+        gather_query_heads(q, group),
+        combine_attention_partials(
+            output, lse, group=group, rank=rank, sink=None, keep_all_heads=False
+        ),
+    )
+    assert int(exchange.state[0]) == epoch
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
 
 
-def _decode_rider_worker(rank, degree, rendezvous):
-    """Run one rank's check that the token-major decode takes the query rider.
+def _decode_rider_case(rank):
+    """Check, on every rank, that the token-major decode takes the query rider.
 
-    All ``degree`` ranks call it together through ``rendezvous``; ``rank``
-    picks the device. Decoding from the rider that an owned top-k's score
-    gather lands matches decoding from the decode's own query gather, bit for
-    bit, and a query that holds every head offers no rider.
+    Decoding from the rider that an owned top-k's score gather lands matches
+    decoding from the decode's own query gather, bit for bit, and a query that
+    holds every head offers no rider.
     """
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
     from types import SimpleNamespace
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
@@ -1046,97 +1001,80 @@ def _decode_rider_worker(rank, degree, rendezvous):
         compact_owned_cache_slots,
     )
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=300),
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
+    backend = AutoBackend()
+    backend.configure(use_pynccl=False)
+    set_global_backend(backend)
+    cache = _records_cache(degree, rank, device)
+    pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=_RECORDS_HEADS,
+        head_dim=576,
+        v_head_dim=512,
+        scaling=192**-0.5,
+        logit_cap=0.0,
     )
-    try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
-        backend = AutoBackend()
-        backend.configure(use_pynccl=False)
-        set_global_backend(backend)
-        cache = _records_cache(degree, rank, device)
-        pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=_RECORDS_HEADS,
-            head_dim=576,
-            v_head_dim=512,
-            scaling=192**-0.5,
-            logit_cap=0.0,
-        )
-        requests = 4
-        tokens = requests * 4
-        slots, lengths = _records_selection(degree, tokens, device)
-        generator = torch.Generator().manual_seed(1900 + rank)
-        q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
-        q = q.to(device=device, dtype=torch.bfloat16)
-        leaf = _decode_records_leaf(dsa, group, rank, requests, records_core=False)
-        rider = leaf.dcp_decode_query_rider(layer, q)
-        assert rider is not None
-        # Every rank's rider lands after its scores, as the score gather has it.
-        score_bytes = tokens * leaf.index_topk * 4
-        send = rider.new_zeros(score_bytes + rider.numel())
-        send[score_bytes:].view_as(rider).copy_(rider)
-        landed = send.new_empty((degree, send.numel()))
-        dist.all_gather_into_tensor(landed, send)
-        gathered = landed[:, score_bytes:].view(degree, tokens, -1)
-        owned_slots, owned_lens = compact_owned_cache_slots(
-            slots, lengths, leaf.cache_placement(layer)
-        )
-        # The token-major decode gathers its query, or reads it where an owned
-        # top-k's score gather landed its rider: bit for bit the same output.
-        gathering = leaf.forward_sparse_decode(
-            q=q,
-            layer=layer,
-            token_to_kv_pool=pool,
-            bs=requests,
-            topk_indices=slots,
-            topk_lens=lengths,
-        )
-        riding = leaf.forward_sparse_decode(
-            q=q,
-            layer=layer,
-            token_to_kv_pool=pool,
-            bs=requests,
-            topk_indices=owned_slots,
-            topk_lens=owned_lens,
-            topk_owned=True,
-            gathered_query=gathered,
-        )
-        assert torch.equal(gathering.view(torch.int16), riding.view(torch.int16))
-        # A query holding every head gathers nothing, so nothing rides.
-        every_head = SimpleNamespace(
-            **{**vars(layer), "tp_q_head_num": _RECORDS_HEADS * degree}
-        )
-        assert leaf.dcp_decode_query_rider(every_head, q.repeat(1, degree, 1)) is None
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
-    finally:
-        dist.destroy_process_group()
+    requests = 4
+    tokens = requests * 4
+    slots, lengths = _records_selection(degree, tokens, device)
+    generator = torch.Generator().manual_seed(1900 + rank)
+    q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
+    q = q.to(device=device, dtype=torch.bfloat16)
+    leaf = _decode_records_leaf(dsa, group, rank, requests, records_core=False)
+    rider = leaf.dcp_decode_query_rider(layer, q)
+    assert rider is not None
+    # Every rank's rider lands after its scores, as the score gather has it.
+    score_bytes = tokens * leaf.index_topk * 4
+    send = rider.new_zeros(score_bytes + rider.numel())
+    send[score_bytes:].view_as(rider).copy_(rider)
+    landed = send.new_empty((degree, send.numel()))
+    dist.all_gather_into_tensor(landed, send)
+    gathered = landed[:, score_bytes:].view(degree, tokens, -1)
+    owned_slots, owned_lens = compact_owned_cache_slots(
+        slots, lengths, leaf.cache_placement(layer)
+    )
+    # The token-major decode gathers its query, or reads it where an owned
+    # top-k's score gather landed its rider: bit for bit the same output.
+    gathering = leaf.forward_sparse_decode(
+        q=q,
+        layer=layer,
+        token_to_kv_pool=pool,
+        bs=requests,
+        topk_indices=slots,
+        topk_lens=lengths,
+    )
+    riding = leaf.forward_sparse_decode(
+        q=q,
+        layer=layer,
+        token_to_kv_pool=pool,
+        bs=requests,
+        topk_indices=owned_slots,
+        topk_lens=owned_lens,
+        topk_owned=True,
+        gathered_query=gathered,
+    )
+    assert torch.equal(gathering.view(torch.int16), riding.view(torch.int16))
+    # A query holding every head gathers nothing, so nothing rides.
+    every_head = SimpleNamespace(
+        **{**vars(layer), "tp_q_head_num": _RECORDS_HEADS * degree}
+    )
+    assert leaf.dcp_decode_query_rider(every_head, q.repeat(1, degree, 1)) is None
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
 
 
-def test_token_major_decode_takes_the_query_rider(tmp_path):
+def test_token_major_decode_takes_the_query_rider(ranks):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    mp.spawn(
-        _decode_rider_worker,
-        args=(2, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=2,
-        join=True,
-    )
+    ranks.run(2, _decode_rider_case)
 
 
 @pytest.mark.parametrize("degree", [2, 8])
-def test_rank_major_decode_core_matches_packed_partials(tmp_path, degree):
+def test_rank_major_decode_core_matches_packed_partials(ranks, degree):
     if not torch.cuda.is_available() or torch.cuda.device_count() < degree:
         pytest.skip(f"requires {degree} GPUs")
     from tokenspeed_kernel.platform import ArchVersion, current_platform
@@ -1144,9 +1082,4 @@ def test_rank_major_decode_core_matches_packed_partials(tmp_path, degree):
     platform = current_platform()
     if not platform.is_amd or platform.arch_version != ArchVersion(9, 5):
         pytest.skip("the DSA decode records core registers on AMD gfx950 GPUs")
-    mp.spawn(
-        _decode_records_worker,
-        args=(degree, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=degree,
-        join=True,
-    )
+    ranks.run(degree, _decode_records_case)

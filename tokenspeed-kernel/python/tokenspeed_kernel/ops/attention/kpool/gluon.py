@@ -20,11 +20,11 @@
 
 """Hybrid AMD KPool prefill selection with fused Gluon scoring.
 
-Short single-window rows use the portable deterministic sort so equal scores
-have stable pool-ID ordering. Long rows and their running merges use
-architecture-native Gluon radix top-k. Pool-ID payload gathering and
-pool-to-FlatKV expansion remain portable Triton while those smaller stages are
-ported independently.
+Every row's pools are scored in one window and selected once. Rows of at most
+2048 pools use the portable deterministic sort so equal scores have stable
+pool-ID ordering; longer rows use the architecture-native Gluon top-k, whose
+selected columns a Gluon emit pass turns into pool ids. Pool-to-FlatKV
+expansion remains portable Triton.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.attention.kpool.triton import (
     _DEFAULT_CHUNK_POOLS,
     _empty_result,
@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention.kpool.triton import (
     dense_kpool_decode_topk,
     expand_kpool_to_flat_kv,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -52,6 +53,10 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 _IS_AMD = current_platform().is_amd
 
 if _IS_AMD:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.kpool_decode import (
+        launch_gluon_kpool_decode_candidates_gfx950,
+        launch_gluon_kpool_decode_topk_gfx950,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         gluon_dsa_kpool_prefill_logits_gfx950,
         gluon_dsa_kpool_prefill_plan_logits_gfx950,
@@ -102,124 +107,87 @@ def _validate_specialization(
         )
 
 
-def _normalized_window_width(
-    max_num_pools: int,
-    chunk_pools: int,
-    topk_pools: int,
-) -> int:
-    chunk_pools = max(int(chunk_pools), int(topk_pools))
-    chunk_pools = min(triton.next_power_of_2(chunk_pools), max(int(max_num_pools), 1))
-    return triton.next_power_of_2(chunk_pools)
+# Rows of at most this many pools fold heads in logical order and sort stably.
+_DETERMINISTIC_SORT_MAX_POOLS = 2048
 
 
-def _uses_deterministic_single_window_sort(
-    *,
-    max_num_pools: int,
-    window_width: int,
-) -> bool:
-    return max_num_pools <= window_width <= 2048
+def _uses_deterministic_sort(max_num_pools: int) -> bool:
+    return max_num_pools <= _DETERMINISTIC_SORT_MAX_POOLS
 
 
-@triton.jit
-def _gather_gluon_topk_kernel(
-    values,
-    selected_positions,
-    selected_lens,
-    payloads,
-    selected_values,
-    selected_payloads,
-    values_stride,
-    selected_stride,
-    payloads_stride,
-    output_stride,
-    payload_offset,
-    HAS_PAYLOADS: tl.constexpr,
-    TOPK: tl.constexpr,
-    BLOCK: tl.constexpr,
+def _window_width(max_num_pools: int) -> int:
+    """Logits columns of the one window that spans every row's pools.
+
+    Widths take four steps per power of two (powers of two up to the
+    deterministic sort's 2048, which needs them): the width-specialized
+    stages (the table-addressed and GFX1250 scorers, the selection plans)
+    compile a bounded set of variants, and a window wastes at most a quarter
+    of its columns, which would otherwise shrink the row tiles that fit
+    ``max_logits_bytes``. The scorer writes, and the selection reads, only
+    each row's own pools.
+    """
+    pools = max(int(max_num_pools), 1)
+    width = triton.next_power_of_2(pools)
+    if pools <= _DETERMINISTIC_SORT_MAX_POOLS:
+        return width
+    step = width // 8
+    return triton.cdiv(pools, step) * step
+
+
+@gluon.jit
+def _kpool_emit_selected_pools_kernel(
+    logits,
+    positions,
+    lens,
+    out,
+    logits_stride,
+    positions_stride,
+    out_stride,
+    TOPK: gl.constexpr,
+    WARP_SIZE: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
 ):
-    # Window widths and offsets follow the batch's longest prefix, so strides
-    # and payload_offset stay runtime values. Rows follow the token count;
-    # advance each row base in int64.
-    row = tl.program_id(0).to(tl.int64)
-    values += row * values_stride
-    selected_positions += row * selected_stride
-    payloads += row * payloads_stride
-    selected_values += row * output_stride
-    selected_payloads += row * output_stride
-    ranks = tl.arange(0, BLOCK)
-    selected_len = tl.load(selected_lens + row).to(tl.int32)
-    rank_valid = ranks < selected_len
-    positions = tl.load(
-        selected_positions + ranks,
-        mask=rank_valid & (ranks < TOPK),
-        other=0,
-    ).to(tl.int32)
-    position_valid = rank_valid & (ranks < TOPK) & (positions >= 0)
-    selected = tl.load(
-        values + positions,
-        mask=position_valid,
-        other=-float("inf"),
-    ).to(tl.float32)
-    valid = position_valid
-    if HAS_PAYLOADS:
-        payload = tl.load(
-            payloads + positions,
-            mask=valid,
-            other=-1,
-        ).to(tl.int32)
-    else:
-        payload = positions + payload_offset
-    valid &= payload >= 0
-    tl.store(
-        selected_values + ranks,
-        tl.where(valid, selected, -float("inf")),
-        mask=ranks < TOPK,
+    # A row's selected logical columns are its request-local pool ids. Ranks
+    # past its selection and pools with non-finite scores become -1. Rows
+    # follow the token count; advance each row base in int64.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [TOPK // (WARP_SIZE * NUM_WARPS)], [WARP_SIZE], [NUM_WARPS], [0]
     )
-    tl.store(
-        selected_payloads + ranks,
-        tl.where(valid, payload, -1),
-        mask=ranks < TOPK,
-    )
+    row = gl.program_id(0).to(gl.int64)
+    ranks = gl.arange(0, TOPK, layout=layout)
+    selected = ranks < gl.load(lens + row)
+    pools = gl.load(positions + row * positions_stride + ranks, mask=selected, other=-1)
+    selected &= pools >= 0
+    scores = gl.load(logits + row * logits_stride + pools, mask=selected, other=0.0)
+    finite = (scores == scores) & (gl.abs(scores) != float("inf"))
+    gl.store(out + row * out_stride + ranks, gl.where(selected & finite, pools, -1))
 
 
-def _gather_gluon_topk(
-    values: torch.Tensor,
+def _emit_selected_pools(
+    logits: torch.Tensor,
     positions: torch.Tensor,
     lens: torch.Tensor,
-    *,
-    topk: int,
-    payload_offset: int = 0,
-    payloads: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    selected_values = torch.empty(
-        (values.shape[0], topk), dtype=torch.float32, device=values.device
-    )
-    selected_payloads = torch.empty(
-        (values.shape[0], topk), dtype=torch.int32, device=values.device
-    )
-    payload_arg = positions if payloads is None else payloads
-    _gather_gluon_topk_kernel[(values.shape[0],)](
-        values,
+    out: torch.Tensor,
+) -> None:
+    topk = positions.shape[1]
+    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    num_warps = max(1, min(8, topk // warp_size))
+    _kpool_emit_selected_pools_kernel[(positions.shape[0],)](
+        logits,
         positions,
         lens,
-        payload_arg,
-        selected_values,
-        selected_payloads,
-        values_stride=values.stride(0),
-        selected_stride=positions.stride(0),
-        payloads_stride=payload_arg.stride(0),
-        output_stride=selected_values.stride(0),
-        payload_offset=int(payload_offset),
-        HAS_PAYLOADS=payloads is not None,
-        TOPK=int(topk),
-        BLOCK=triton.next_power_of_2(topk),
-        num_warps=8,
-        num_stages=1,
+        out,
+        logits.stride(0),
+        positions.stride(0),
+        out.stride(0),
+        TOPK=topk,
+        WARP_SIZE=warp_size,
+        NUM_WARPS=num_warps,
+        num_warps=num_warps,
     )
-    return selected_values, selected_payloads
 
 
-def _select_pools_chunked_gluon(
+def _select_pools_gluon(
     q: torch.Tensor,
     pooled_k_cache: torch.Tensor,
     weights: torch.Tensor,
@@ -235,19 +203,18 @@ def _select_pools_chunked_gluon(
     topk_pools: int,
     softmax_scale: float,
     max_num_pools: int,
-    chunk_pools: int,
     max_logits_bytes: int | None,
     score_logits: _SelectionStage,
     score_plan_logits: _SelectionStage,
     logical_topk: _SelectionStage,
 ) -> torch.Tensor:
-    """Score bounded windows and select candidates with stable short rows.
+    """Score every row's pools in one window and select its top pools.
 
-    Short selections that fit in one normalized window require logical head
-    accumulation and use deterministic sorting. Longer or split selections use
-    radix selection and let the scorer pick its fastest head reduction. Query
-    rows are tiled so the fused path honors the runtime's temporary-workspace
-    cap.
+    Rows of at most 2048 pools fold heads in logical order and sort stably,
+    so equal scores keep ascending pool ids. Longer rows take the scorer's
+    tree head reduction and one architecture-native selection over the whole
+    prefix, with no per-window selections to merge. Query rows are tiled so
+    the logits and selection workspaces honor ``max_logits_bytes``.
     """
     plan_parts = (pool_workspace_slots, row_starts, row_ends)
     has_prefill_plan = all(part is not None for part in plan_parts)
@@ -257,27 +224,20 @@ def _select_pools_chunked_gluon(
             "and row_ends together"
         )
     num_tokens = q.shape[0]
-    window_width = _normalized_window_width(
-        max_num_pools,
-        chunk_pools,
-        topk_pools,
-    )
-    use_deterministic_sort = _uses_deterministic_single_window_sort(
-        max_num_pools=max_num_pools,
-        window_width=window_width,
-    )
+    use_deterministic_sort = _uses_deterministic_sort(max_num_pools)
+    window_width = _window_width(max_num_pools)
     result = torch.empty((num_tokens, topk_pools), dtype=torch.int32, device=q.device)
     if num_tokens == 0:
         return result
 
-    # Include the persistent sort/radix intermediates, not only logits, when
-    # deriving the row tile. One row remains legal when its workspace alone
-    # exceeds the configured cap, matching the portable path.
+    # The cap covers the persistent sort or selection buffers as well as the
+    # logits. One row remains legal when its workspace alone exceeds the cap,
+    # matching the portable path; tiles split the rows evenly.
     if use_deterministic_sort:
         workspace_columns = 3 * window_width
     else:
-        workspace_columns = window_width + 10 * topk_pools
-    workspace_row_bytes = workspace_columns * torch.float32.itemsize + 4
+        workspace_columns = window_width + topk_pools
+    workspace_row_bytes = workspace_columns * torch.float32.itemsize + 8
     if max_logits_bytes is None:
         rows_per_tile = num_tokens
     else:
@@ -290,6 +250,7 @@ def _select_pools_chunked_gluon(
             num_tokens,
             max(1, max_logits_bytes // workspace_row_bytes),
         )
+        rows_per_tile = triton.cdiv(num_tokens, triton.cdiv(num_tokens, rows_per_tile))
 
     logits_workspace = torch.empty(
         (rows_per_tile, window_width), dtype=torch.float32, device=q.device
@@ -302,148 +263,97 @@ def _select_pools_chunked_gluon(
         sorted_pools_workspace = torch.empty(
             logits_workspace.shape, dtype=torch.int32, device=q.device
         )
-        radix_row_starts_workspace = None
-        selected_positions_workspace = None
-        selected_lens_workspace = None
     else:
-        sorted_vals_workspace = None
-        sorted_pools_workspace = None
-        radix_row_starts_workspace = torch.zeros(
+        selection_starts = torch.zeros(
             rows_per_tile, dtype=torch.int32, device=q.device
         )
-        selected_positions_workspace = torch.empty(
+        positions_workspace = torch.empty(
             (rows_per_tile, topk_pools), dtype=torch.int32, device=q.device
         )
-        selected_lens_workspace = torch.empty(
-            rows_per_tile, dtype=torch.int32, device=q.device
-        )
+        lens_workspace = torch.empty(rows_per_tile, dtype=torch.int32, device=q.device)
 
     for row_start in range(0, num_tokens, rows_per_tile):
         row_end = min(row_start + rows_per_tile, num_tokens)
         tile_rows = row_end - row_start
         tile_logits = logits_workspace[:tile_rows]
         tile_local_ends = local_row_ends_workspace[:tile_rows]
-        best_vals: torch.Tensor | None = None
-        best_pools: torch.Tensor | None = None
-
-        for offset in range(0, max_num_pools, window_width):
-            if has_prefill_plan:
-                assert pool_workspace_slots is not None
-                assert row_starts is not None
-                assert row_ends is not None
-                score_plan_logits(
-                    q[row_start:row_end],
-                    pooled_k_cache,
-                    weights[row_start:row_end],
-                    pool_workspace_slots,
-                    row_starts[row_start:row_end],
-                    row_ends[row_start:row_end],
-                    pool_size=pool_size,
-                    page_size=page_size,
-                    pool_offset=offset,
-                    window_cols=window_width,
-                    softmax_scale=softmax_scale,
-                    ordered_head_fold=use_deterministic_sort,
-                    out=tile_logits,
-                    row_ends_out=tile_local_ends,
-                )
-            else:
-                score_logits(
-                    q[row_start:row_end],
-                    pooled_k_cache,
-                    weights[row_start:row_end],
-                    causal_lens[row_start:row_end],
-                    req_ids[row_start:row_end],
-                    index_block_table,
-                    pool_size=pool_size,
-                    page_size=page_size,
-                    pool_offset=offset,
-                    window_cols=window_width,
-                    softmax_scale=softmax_scale,
-                    ordered_head_fold=use_deterministic_sort,
-                    out=tile_logits,
-                    row_ends_out=tile_local_ends,
-                )
-            if use_deterministic_sort:
-                assert sorted_vals_workspace is not None
-                assert sorted_pools_workspace is not None
-                tile_sorted_vals = sorted_vals_workspace[:tile_rows]
-                tile_sorted_pools = sorted_pools_workspace[:tile_rows]
-                _kpool_sort_topk_kernel[(tile_rows,)](
-                    tile_logits,
-                    tile_local_ends,
-                    tile_sorted_vals,
-                    tile_sorted_pools,
-                    offset,
-                    logits_stride=tile_logits.stride(0),
-                    pool_size=pool_size,
-                    chunk_pools=window_width,
-                    LENS_ARE_POOL_COUNTS=True,
-                    num_warps=8,
-                )
-                best_vals = tile_sorted_vals[:, :topk_pools]
-                best_pools = tile_sorted_pools[:, :topk_pools]
-                continue
-
-            assert radix_row_starts_workspace is not None
-            assert selected_positions_workspace is not None
-            assert selected_lens_workspace is not None
-            tile_radix_starts = radix_row_starts_workspace[:tile_rows]
-            tile_selected_positions = selected_positions_workspace[:tile_rows]
-            tile_selected_lens = selected_lens_workspace[:tile_rows]
-            logical_topk(
+        if has_prefill_plan:
+            assert pool_workspace_slots is not None
+            assert row_starts is not None
+            assert row_ends is not None
+            score_plan_logits(
+                q[row_start:row_end],
+                pooled_k_cache,
+                weights[row_start:row_end],
+                pool_workspace_slots,
+                row_starts[row_start:row_end],
+                row_ends[row_start:row_end],
+                pool_size=pool_size,
+                page_size=page_size,
+                pool_offset=0,
+                window_cols=window_width,
+                softmax_scale=softmax_scale,
+                ordered_head_fold=use_deterministic_sort,
+                out=tile_logits,
+                row_ends_out=tile_local_ends,
+            )
+        else:
+            score_logits(
+                q[row_start:row_end],
+                pooled_k_cache,
+                weights[row_start:row_end],
+                causal_lens[row_start:row_end],
+                req_ids[row_start:row_end],
+                index_block_table,
+                pool_size=pool_size,
+                page_size=page_size,
+                pool_offset=0,
+                window_cols=window_width,
+                softmax_scale=softmax_scale,
+                ordered_head_fold=use_deterministic_sort,
+                out=tile_logits,
+                row_ends_out=tile_local_ends,
+            )
+        if use_deterministic_sort:
+            tile_sorted_vals = sorted_vals_workspace[:tile_rows]
+            tile_sorted_pools = sorted_pools_workspace[:tile_rows]
+            _kpool_sort_topk_kernel[(tile_rows,)](
                 tile_logits,
-                tile_radix_starts,
                 tile_local_ends,
-                topk=topk_pools,
-                out=tile_selected_positions,
-                lens_out=tile_selected_lens,
+                tile_sorted_vals,
+                tile_sorted_pools,
+                0,
+                logits_stride=tile_logits.stride(0),
+                pool_size=pool_size,
+                chunk_pools=window_width,
+                LENS_ARE_POOL_COUNTS=True,
+                num_warps=8,
             )
-            vals, pools = _gather_gluon_topk(
-                tile_logits,
-                tile_selected_positions,
-                tile_selected_lens,
-                topk=topk_pools,
-                payload_offset=offset,
+            # Sorting starts past topk_pools (the caller's max_num_pools > topk_pools).
+            result[row_start:row_end].copy_(
+                torch.where(
+                    torch.isfinite(tile_sorted_vals[:, :topk_pools]),
+                    tile_sorted_pools[:, :topk_pools],
+                    -1,
+                )
             )
-            if best_vals is None:
-                best_vals, best_pools = vals, pools
-                continue
-
-            merged_vals = torch.cat((best_vals, vals), dim=1)
-            merged_pools = torch.cat((best_pools, pools), dim=1)
-            tile_local_ends.fill_(merged_vals.shape[1])
-            logical_topk(
-                merged_vals,
-                tile_radix_starts,
-                tile_local_ends,
-                topk=topk_pools,
-                out=tile_selected_positions,
-                lens_out=tile_selected_lens,
-            )
-            best_vals, best_pools = _gather_gluon_topk(
-                merged_vals,
-                tile_selected_positions,
-                tile_selected_lens,
-                topk=topk_pools,
-                payloads=merged_pools,
-            )
-
-        if best_pools is None or best_vals is None:
-            result[row_start:row_end].fill_(-1)
             continue
-        best_pools = torch.where(
-            torch.isfinite(best_vals), best_pools, torch.full_like(best_pools, -1)
-        )
-        if best_pools.shape[1] < topk_pools:
-            best_pools = torch.nn.functional.pad(
-                best_pools,
-                (0, topk_pools - best_pools.shape[1]),
-                value=-1,
-            )
-        result[row_start:row_end].copy_(best_pools)
 
-    return result.contiguous()
+        tile_positions = positions_workspace[:tile_rows]
+        tile_lens = lens_workspace[:tile_rows]
+        logical_topk(
+            tile_logits,
+            selection_starts[:tile_rows],
+            tile_local_ends,
+            topk=topk_pools,
+            out=tile_positions,
+            lens_out=tile_lens,
+        )
+        _emit_selected_pools(
+            tile_logits, tile_positions, tile_lens, result[row_start:row_end]
+        )
+
+    return result
 
 
 def _validate_prefill_plan(
@@ -497,7 +407,6 @@ def _select_prefill_pools(
     topk_pools: int,
     softmax_scale: float,
     max_num_pools: int,
-    chunk_pools: int,
     max_logits_bytes: int | None,
     score_logits: _SelectionStage,
     score_plan_logits: _SelectionStage,
@@ -510,7 +419,7 @@ def _select_prefill_pools(
     scoring_weights = weights
     if scoring_weights.dtype not in (torch.bfloat16, torch.float32):
         scoring_weights = scoring_weights.to(torch.float32)
-    return _select_pools_chunked_gluon(
+    return _select_pools_gluon(
         q.contiguous(),
         pooled_k_cache,
         scoring_weights.contiguous(),
@@ -525,7 +434,6 @@ def _select_prefill_pools(
         topk_pools=topk_pools,
         softmax_scale=softmax_scale,
         max_num_pools=max_num_pools,
-        chunk_pools=chunk_pools,
         max_logits_bytes=max_logits_bytes,
         score_logits=score_logits,
         score_plan_logits=score_plan_logits,
@@ -595,7 +503,6 @@ def _kpool_prefill_select_pools_fp8(
         topk_pools=topk_pools,
         softmax_scale=softmax_scale,
         max_num_pools=int(max_num_pools),
-        chunk_pools=_DEFAULT_CHUNK_POOLS,
         max_logits_bytes=max_logits_bytes,
         score_logits=score_logits,
         score_plan_logits=score_plan_logits,
@@ -647,6 +554,9 @@ def _kpool_prefill_topk_fp8(
         topk_pools=topk_pools,
         apply_relu=apply_relu,
     )
+    # One window spans every row's pools (_select_pools_gluon), so the
+    # portable path's window size does not apply.
+    del chunk_pools
 
     num_tokens = q.shape[0]
     if query_start_loc.dim() != 1 or query_start_loc.numel() < 2:
@@ -736,7 +646,6 @@ def _kpool_prefill_topk_fp8(
         topk_pools=topk_pools,
         softmax_scale=softmax_scale,
         max_num_pools=max_num_pools,
-        chunk_pools=chunk_pools,
         max_logits_bytes=max_logits_bytes,
         score_logits=score_logits,
         score_plan_logits=score_plan_logits,
@@ -787,9 +696,9 @@ def _kpool_prefill_topk_impl(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select KPool candidates with the production hybrid Gluon path.
 
-    Short selections of at most 2048 pools require ordered head accumulation
-    when they fit in one normalized scoring window. Longer or split selections
-    let the scorer use its faster balanced head reduction.
+    Rows of at most 2048 pools accumulate heads in logical order and sort
+    stably; longer rows take the scorer's tree head reduction and one
+    architecture-native top-k over their whole prefix (_select_pools_gluon).
     """
     return _kpool_prefill_topk_fp8(
         q,
@@ -907,10 +816,81 @@ def _kpool_decode_topk_impl(
     )
 
 
-def gluon_kpool_decode_topk_gfx950(*args, **kwargs):
-    """Portable dense KPool decode scoring with gfx950 Gluon radix selection."""
-    return _kpool_decode_topk_impl(
-        *args, logical_topk=gluon_dsa_logical_topk_gfx950, **kwargs
+def gluon_kpool_decode_topk_gfx950(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    page_size: int,
+    kv_page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int = 1,
+    apply_relu: bool = True,
+    append_tail: bool = True,
+    chunk_pools: int = _DEFAULT_CHUNK_POOLS,
+    max_seq_len: int | None = None,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gluon KPool decode selection: one scorer launch shares each request's
+    pages among its rows, the DSA decode top-k selects pools from the scores,
+    and one launch expands them to FlatKV slots."""
+    del chunk_pools
+    if not apply_relu:
+        raise ValueError("gfx950 KPool decode selection requires apply_relu=True")
+    if q.dim() != 3 or q.shape[1] != 32 or q.dtype != torch.bfloat16:
+        raise ValueError(
+            f"gfx950 KPool decode selection requires BF16 q=[tokens, 32, 128], "
+            f"got {q.dtype} {tuple(q.shape)}"
+        )
+    if weights.shape != q.shape[:2] or weights.stride(-1) != 1:
+        raise ValueError("KPool weights must be [tokens, heads] with contiguous heads")
+    q_len_per_req = int(q_len_per_req)
+    tokens = q.shape[0]
+    if not 1 <= q_len_per_req <= 8 or tokens % q_len_per_req:
+        raise ValueError(
+            f"q_len_per_req={q_len_per_req} must be in 1..8 and divide tokens={tokens}"
+        )
+    requests = tokens // q_len_per_req
+    if seq_lens.numel() < requests:
+        raise ValueError(
+            f"seq_lens must cover {requests} requests, got {seq_lens.numel()}"
+        )
+    width = topk_pools * pool_size + (pool_size - 1 if append_tail else 0)
+    if out is None:
+        out = torch.empty((tokens, width), dtype=torch.int32, device=q.device)
+    if lens_out is None:
+        lens_out = torch.empty(tokens, dtype=torch.int32, device=q.device)
+    if tokens == 0:
+        return out, lens_out
+    max_pools = max(index_block_table.shape[1] * int(page_size), 1)
+    if max_seq_len is not None:
+        if int(max_seq_len) < 0:
+            raise ValueError(f"max_seq_len must be non-negative, got {max_seq_len}")
+        max_pools = min(max_pools, max(int(max_seq_len) // int(pool_size), 1))
+    return launch_gluon_kpool_decode_topk_gfx950(
+        q.contiguous(),
+        pooled_k_cache,
+        weights,
+        seq_lens[:requests].to(device=q.device, dtype=torch.int32).contiguous(),
+        index_block_table.to(device=q.device, dtype=torch.int32).contiguous(),
+        kv_block_table.to(device=q.device, dtype=torch.int32).contiguous(),
+        pool_size=int(pool_size),
+        page_size=int(page_size),
+        kv_page_size=int(kv_page_size),
+        topk_pools=int(topk_pools),
+        softmax_scale=float(softmax_scale),
+        q_len_per_req=q_len_per_req,
+        max_pools=max_pools,
+        append_tail=bool(append_tail),
+        out=out,
+        lens_out=lens_out,
+        warm_variants=is_warming_up(),
     )
 
 
@@ -921,10 +901,54 @@ def gluon_kpool_decode_topk_gfx1250(*args, **kwargs):
     )
 
 
-def gluon_kpool_decode_select_candidates_gfx950(*args, **kwargs):
-    """Portable dense part scoring with gfx950 Gluon radix selection."""
-    return _select_part_candidates_dense(
-        *args, logical_topk=gluon_dsa_logical_topk_gfx950, **kwargs
+def gluon_kpool_decode_select_candidates_gfx950(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    part: int,
+    num_parts: int,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int,
+    apply_relu: bool,
+    max_seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gluon part candidates: the decode scorer over the part's index pages
+    (scores bitwise the whole row's), the DSA decode top-k, and one launch
+    mapping part columns to pool ids with their scores."""
+    if not apply_relu:
+        raise ValueError("gfx950 KPool decode candidates require apply_relu=True")
+    q_len_per_req = int(q_len_per_req)
+    tokens = q.shape[0]
+    if not 1 <= q_len_per_req <= 8 or tokens % q_len_per_req:
+        raise ValueError(
+            f"q_len_per_req={q_len_per_req} must be in 1..8 and divide tokens={tokens}"
+        )
+    requests = tokens // q_len_per_req
+    max_pools = min(
+        max(index_block_table.shape[1] * int(page_size), 1),
+        max(int(max_seq_len) // int(pool_size), 1),
+    )
+    return launch_gluon_kpool_decode_candidates_gfx950(
+        q.contiguous(),
+        pooled_k_cache,
+        weights,
+        seq_lens[:requests].to(device=q.device, dtype=torch.int32).contiguous(),
+        index_block_table.to(device=q.device, dtype=torch.int32).contiguous(),
+        part=int(part),
+        num_parts=int(num_parts),
+        pool_size=int(pool_size),
+        page_size=int(page_size),
+        topk_pools=int(topk_pools),
+        softmax_scale=float(softmax_scale),
+        q_len_per_req=q_len_per_req,
+        max_pools=max_pools,
+        warm_variants=is_warming_up(),
     )
 
 
@@ -945,18 +969,29 @@ _DECODE_TRAITS = {
     "topk_layout": frozenset({"global_slots"}),
 }
 
+# The gfx950 scorer runs one 32-head MFMA block per query row, at most eight
+# rows a request, after a ReLU; its 64-key tiles hold whole index pages.
+_GFX950_DECODE_TRAITS = {
+    **_DECODE_TRAITS,
+    "index_heads": frozenset({32}),
+    "q_len": frozenset(range(1, 9)),
+    "score_activation": frozenset({"relu"}),
+}
+
 
 if _IS_AMD:
-    for _name, _arch, _impl in (
+    for _name, _arch, _impl, _traits in (
         (
             "gluon_kpool_decode_topk_gfx950",
             ArchVersion(9, 5),
             gluon_kpool_decode_topk_gfx950,
+            _GFX950_DECODE_TRAITS,
         ),
         (
             "gluon_kpool_decode_topk_gfx1250",
             ArchVersion(12, 5),
             gluon_kpool_decode_topk_gfx1250,
+            _DECODE_TRAITS,
         ),
     ):
         register_kernel(
@@ -973,18 +1008,20 @@ if _IS_AMD:
                 {format_signature(q=dense_tensor_format(torch.bfloat16))}
             ),
             priority=Priority.SPECIALIZED,
-            traits=_DECODE_TRAITS,
+            traits=_traits,
         )(_impl)
-    for _name, _arch, _impl in (
+    for _name, _arch, _impl, _traits in (
         (
             "gluon_kpool_decode_select_candidates_gfx950",
             ArchVersion(9, 5),
             gluon_kpool_decode_select_candidates_gfx950,
+            _GFX950_DECODE_TRAITS,
         ),
         (
             "gluon_kpool_decode_select_candidates_gfx1250",
             ArchVersion(12, 5),
             gluon_kpool_decode_select_candidates_gfx1250,
+            _DECODE_TRAITS,
         ),
     ):
         register_kernel(
@@ -1001,7 +1038,7 @@ if _IS_AMD:
                 {format_signature(q=dense_tensor_format(torch.bfloat16))}
             ),
             priority=Priority.SPECIALIZED,
-            traits={**_DECODE_TRAITS, "topk_layout": frozenset({"pool_candidates"})},
+            traits={**_traits, "topk_layout": frozenset({"pool_candidates"})},
         )(_impl)
     register_kernel(
         "attention",
