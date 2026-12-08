@@ -38,7 +38,7 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import TopK
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
-from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MoE
+from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MLP, DeepseekV3MoE
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -196,6 +196,34 @@ def test_adds_shared_expert_to_routed_experts(rows: int) -> None:
         max_num_tokens_per_gpu=rows,
     )
     assert torch.equal(block(x, rows, rows), routed + block.shared_experts(x))
+
+
+@torch.no_grad()
+def test_calls_an_input_only_shared_expert() -> None:
+    """Shared experts whose forward takes only the input (DeepSeek-V3's MLP)
+    keep working when no producer FP8 rows are passed."""
+    block = _block((), None)
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        shared = DeepseekV3MLP(
+            hidden_size=_HIDDEN,
+            intermediate_size=_INTERMEDIATE,
+            hidden_act="silu",
+            mapping=Mapping(rank=0, world_size=1),
+            is_shared_expert=True,
+            batch_invariant=False,
+        )
+    shared.gate_up_proj.weight.data.copy_(block.shared_experts.gate_up_proj.weight)
+    shared.down_proj.weight.data.copy_(block.shared_experts.down_proj.weight)
+    block.shared_experts = shared
+    x = _input(13)
+
+    routed = block.experts(
+        hidden_states=x,
+        topk_output=block.topk(x, block.gate(x)),
+        num_global_tokens=13,
+        max_num_tokens_per_gpu=13,
+    )
+    assert torch.equal(block(x, 13, 13), routed + shared(x))
 
 
 @torch.no_grad()

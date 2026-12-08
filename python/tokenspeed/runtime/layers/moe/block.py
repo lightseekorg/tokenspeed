@@ -314,8 +314,12 @@ class MoEBlock(nn.Module):
                     and not self.shared_expert_fused
                     and num_tokens > 0
                 ):
-                    shared_output = self.shared_experts(
-                        hidden_states, x_fp8=shared_input_fp8
+                    # Only callers that quantized the input pass FP8 rows;
+                    # other models' shared experts keep their plain call.
+                    shared_output = (
+                        self.shared_experts(hidden_states)
+                        if shared_input_fp8 is None
+                        else self.shared_experts(hidden_states, x_fp8=shared_input_fp8)
                     )
 
         if deferred:
