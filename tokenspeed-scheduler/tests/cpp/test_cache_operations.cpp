@@ -171,14 +171,14 @@ TEST(CacheOperationTest, EveryTierTransferPairsBlocksOfEqualResidue) {
     std::vector<BlockTransfer> ok;
     ok.push_back(
         BlockTransfer{.group_id = 0, .source = same_bucket.front(), .destination = device.front(), .key = key});
-    EXPECT_NO_THROW(transfers.StartPrefixLoad(std::move(ok)));
+    EXPECT_NO_THROW(transfers.StartPrefixLoad(std::move(ok), std::nullopt));
 
     std::vector<BlockTransfer> crossed;
     crossed.push_back(BlockTransfer{.group_id = 0,
                                     .source = other_bucket.front(),
                                     .destination = device.front(),
                                     .key = CacheKey{.group_id = 0, .content_hash = ContentHash{"h1"}}});
-    EXPECT_THROW(transfers.StartPrefixLoad(std::move(crossed)), std::runtime_error);
+    EXPECT_THROW(transfers.StartPrefixLoad(std::move(crossed), std::nullopt), std::runtime_error);
 }
 
 TEST(CacheOperationTest, ALoadExportsEachTiersBlockIdWithItsOwnPacking) {
@@ -204,7 +204,7 @@ TEST(CacheOperationTest, ALoadExportsEachTiersBlockIdWithItsOwnPacking) {
     coordinator.Host().CacheHostBlock(host.back(), key, std::nullopt);
     std::vector<BlockTransfer> rows;
     rows.push_back(BlockTransfer{.group_id = 0, .source = host.back(), .destination = device.back(), .key = key});
-    const auto load = manager.StartPrefixLoad(std::move(rows));
+    const auto load = manager.StartPrefixLoad(std::move(rows), std::nullopt);
     ASSERT_EQ(load.transfers.size(), 1);
     EXPECT_EQ(load.transfers.front().source_page, 8);
     EXPECT_EQ(load.transfers.front().destination_page, 6);
@@ -804,7 +804,7 @@ TEST(CacheOperationTest, HostRestoredStateCheckpointRemainsCachedAfterLoadAckAnd
     std::vector<BlockTable> tables{BlockTable::FromBlocks(/*group_id=*/0, {std::move(destination)}, 0)};
     std::vector<BlockTransfer> pairs;
     pairs.push_back(BlockTransfer{.source = std::move(source), .destination = tables[0].Blocks()[0]});
-    const auto load = transfers.StartPrefixLoad(std::move(pairs));
+    const auto load = transfers.StartPrefixLoad(std::move(pairs), std::nullopt);
     coordinator.Free(tables);
     EXPECT_FALSE(coordinator.ClearDeviceCache()) << "load completion still owns the destination";
     transfers.CompleteLoadBack(load.op_id);
@@ -894,7 +894,7 @@ TEST(CacheOperationTest, HostHitsLoadWithoutKeys) {
     EXPECT_TRUE(admission->load_pairs[0].key.content_hash.empty());
 
     TierTransferManager transfers(coordinator);
-    LoadBackOperation op = transfers.StartPrefixLoad(std::move(admission->load_pairs));
+    LoadBackOperation op = transfers.StartPrefixLoad(std::move(admission->load_pairs), std::nullopt);
     EXPECT_EQ(transfers.PrefixLoadStats().ops, 1u);
     EXPECT_EQ(transfers.PrefixLoadStats().blocks, (std::vector<std::uint64_t>{1}));
     transfers.CompleteLoadBack(op.op_id);
@@ -1600,7 +1600,7 @@ TEST(CacheOperationTest, ShardedL3PartialReadUsesOrdinaryOwnerPreservingAdmissio
         }
         read.reset();
         TierTransferManager transfers(coordinator);
-        auto load = transfers.StartPrefixLoad(std::move(admission->load_pairs));
+        auto load = transfers.StartPrefixLoad(std::move(admission->load_pairs), std::nullopt);
         transfers.CompleteLoadBack(load.op_id);
         EXPECT_EQ(coordinator.Host().NumPinnedHostCachedBlocks(), 0);
         coordinator.Free(tables);

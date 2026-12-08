@@ -85,7 +85,9 @@ std::int64_t CapacityModel::protectedTokens() const {
     if (config_.role == Role::kP) {
         return 0;
     }
-    return static_cast<std::int64_t>(config_.overlap_schedule_depth) * decodeWidth();
+    // Without retraction the landing pays in advance for the final verify
+    // window and every still-in-flight window beyond the output limit.
+    return (std::int64_t{config_.overlap_schedule_depth} + (config_.disable_retraction ? 1 : 0)) * decodeWidth();
 }
 
 std::int64_t CapacityModel::DraftWindowTokens(const SchedulerConfig& config) {
@@ -159,7 +161,7 @@ std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t to
             return pages;
         };
         std::int64_t child_pages = token_limit == 0 ? 0 : tailHandoverBlocks(i) + copyInReserveBlocks(i);
-        if (groups_[i].prefix_closed) {
+        if (groups_[i].prefix_closed || config_.disable_retraction) {
             child_pages += ceilDiv(static_cast<std::int64_t>(token_limit) + protected_tokens, block_granularity);
         } else if (config_.role == Role::kD) {
             const std::int64_t dense_pages =
@@ -214,7 +216,7 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
             ceilDiv(max_total_tokens, block_granularity) +
             live_requests * ceilDiv(block_granularity - 1 + protected_tokens, block_granularity);
         const std::int64_t handover_pages = live_requests * (tailHandoverBlocks(i) + copyInReserveBlocks(i));
-        if (groups_[i].prefix_closed) {
+        if (groups_[i].prefix_closed || config_.disable_retraction) {
             group_pages[i] = dense_pages + handover_pages;
         } else {
             // A sliding request retains at most its window (or its whole

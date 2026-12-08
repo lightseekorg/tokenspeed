@@ -41,18 +41,35 @@ import torch
 
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
+    AdmissionReply,
     BatchTokenIDOutSlim,
     FlushCacheReqOutput,
     GetAdmissionReqOutput,
     GetInternalStateReqOutput,
     GetSharedPrefixPublicationReqInput,
     GetSharedPrefixPublicationReqOutput,
+    InternalResourceProof,
     MsgpackEncoder,
     PauseSchedulerReqInput,
+    PreparationLeaseId,
+    PreparationNoAllocation,
+    PreparationRetiredProof,
     ProfileReq,
     ProfileReqType,
+    ReadyCancel,
+    ReadyClaim,
+    ReadyLoadCounts,
+    ReadyLoadReport,
+    ReadyMigration,
+    ReadyMigrationStage,
+    ReadyNotice,
+    ReadyOutputIdentity,
+    RequestAdmissionSession,
+    RequestRetired,
+    RetirementResources,
     SessionParams,
     TokenizedGenerateReqInput,
+    TryAddReqInput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromMooncakeReqInput,
 )
@@ -124,6 +141,20 @@ def _generate_minimal() -> list[bytes]:
     )
 
 
+def _generate_prefill_session() -> list[bytes]:
+    return _add(
+        TokenizedGenerateReqInput(
+            rid="p-session",
+            input_ids=[1, 2],
+            sampling_params=SamplingParams(),
+            retirement_nonce="nonce:prefill",
+            admission_session=RequestAdmissionSession(
+                "p-session", 73, "nonce:prefill", 1000
+            ),
+        )
+    )
+
+
 def _generate_text() -> list[bytes]:
     # Every field gets a distinct non-default value: a decoder that swapped
     # two fields of one type would still re-encode byte for byte, so only
@@ -189,6 +220,9 @@ def _generate_text() -> list[bytes]:
             shared_prefix_tokens=[1, 3],
             peer_holder="10.0.0.2:7100",
             peer_expected_tokens=128,
+            ready_generation=42,
+            ready_deadline_unix_ms=1732500000000,
+            ready_reply_route="decode-result-42",
         )
     )
 
@@ -276,6 +310,22 @@ def _encode_request() -> list[bytes]:
         ],
     )
     return [bytes(f) for f in _ENCODER.encode(request)]
+
+
+def _ready_cancel() -> list[bytes]:
+    claim = ReadyClaim("r1", 7, "landing", 13, 17, "claim", "executor", 19)
+    return [bytes([6]), msgspec.msgpack.encode(ReadyCancel("r1", 7, claim))]
+
+
+def _ready_migration() -> list[bytes]:
+    claim = ReadyClaim("r1", 7, "landing", 13, 17, "claim", "executor", 19)
+    stage = ReadyMigrationStage(
+        "Failed", 6, "executor", 1732500000000, "failed", "Decode"
+    )
+    notice = ReadyNotice(
+        "Migration", claim, "result-route", 1, ReadyMigration(1, [stage]), 3
+    )
+    return [msgspec.msgpack.encode(notice)]
 
 
 def _abort() -> list[bytes]:
@@ -454,6 +504,13 @@ def _output_slim_tail() -> list[bytes]:
         output_top_logprobs_idx=[[[7, 1]], []],
         output_token_cumulative_probs_val=[[0.75], []],
         reasoning_tokens=[1, 0],
+        ready_load=ReadyLoadReport("D2", 901, 1780000000101, ReadyLoadCounts(4, 3, 2)),
+        ready_outputs=[
+            ReadyOutputIdentity(
+                21, ReadyClaim("a", 21, "D1", 14, 15, "claim", "D2", 23)
+            ),
+            None,
+        ],
     )
     return [bytes(f) for f in _ENCODER.encode(batch)]
 
@@ -581,12 +638,84 @@ def _handshake_ready_response() -> list[bytes]:
     ]
 
 
+def _request_retired() -> list[bytes]:
+    claim = ReadyClaim(
+        "retiring", 3, "source-native", 7, 2, "executor-native/9", "executor-native", 9
+    )
+    remaining = RetirementResources(0, 0, 0, 0, 0)
+    preparations = [
+        PreparationRetiredProof(
+            PreparationLeaseId(
+                "retiring", 3, "source-native", 7, 2, "loser-native", 4, 1000
+            ),
+            PreparationNoAllocation("loser-native", [2, 3], 120),
+        ),
+        PreparationRetiredProof(
+            PreparationLeaseId(
+                "retiring", 3, "source-native", 7, 2, "executor-native", 5, 1000
+            ),
+            InternalResourceProof(
+                "retiring",
+                9,
+                "executor-native",
+                [4, 5],
+                "cancelled",
+                remaining,
+                claim,
+                122,
+            ),
+        ),
+    ]
+    return [
+        bytes(frame)
+        for frame in _ENCODER.encode(
+            RequestRetired(
+                "retiring",
+                "retirement-attempt",
+                7,
+                "source-native",
+                0,
+                [0, 1],
+                "cancelled",
+                remaining,
+                claim,
+                123,
+                preparations,
+            )
+        )
+    ]
+
+
+def _try_add() -> list[bytes]:
+    request = TokenizedGenerateReqInput(
+        rid="r-min", input_ids=[1, 2, 3], sampling_params=SamplingParams()
+    )
+    attempt = TryAddReqInput("4b6129b3-a674-4fd6-915b-9fa72861f601", request)
+    return [
+        zmq_wire.REQ_TYPE_TRY_ADD,
+        *(bytes(frame) for frame in _ENCODER.encode(attempt)),
+    ]
+
+
+def _admission_reply() -> list[bytes]:
+    reply = AdmissionReply(
+        "r-min", 1, "4b6129b3-a674-4fd6-915b-9fa72861f601", "busy", "landing full"
+    )
+    return [msgspec.msgpack.encode(reply)]
+
+
 FIXTURES = {
+    "try_add": _try_add,
+    "admission_reply": _admission_reply,
+    "request_retired": _request_retired,
     "generate_minimal": _generate_minimal,
+    "generate_prefill_session": _generate_prefill_session,
     "generate_text": _generate_text,
     "generate_multimodal": _generate_multimodal,
     "encode_request": _encode_request,
     "abort": _abort,
+    "ready_cancel": _ready_cancel,
+    "ready_migration": _ready_migration,
     "control_pause": _control_pause,
     "control_profile": _control_profile,
     "control_update_distributed": _control_update_distributed,

@@ -158,6 +158,7 @@ fn a_decode_peer_hears_of_a_prompt_when_the_plan_with_its_last_chunk_reaches_the
                 tokens: (0..tokens).map(|t| 1000 * room as i32 + t).collect(),
                 max_new_tokens: 4,
                 max_cached_prefix_tokens: i32::MAX,
+                imported_ready: false,
             }])
             .unwrap();
     }

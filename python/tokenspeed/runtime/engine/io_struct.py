@@ -84,6 +84,15 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     replace: bool | None = None
 
 
+class RequestAdmissionSession(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    """Original ordinary-Add identity, independent of Ready decode metadata."""
+
+    rid: str
+    request_generation: int
+    retirement_nonce: str
+    deadline_unix_ms: int
+
+
 class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # The input text (None on the token-id-only and input-embeds paths)
     input_text: str | None = None
@@ -156,7 +165,160 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Router estimate of additional usable peer tokens beyond the local prefix.
     peer_expected_tokens: int | None = None
     return_full_vocab_topk: bool = False
+    ready_generation: int | None = None
+    ready_deadline_unix_ms: int | None = None
+    ready_reply_route: str | None = None
+    # Omitted means no optional native retirement receipt was requested.
+    retirement_nonce: str | None = None
+    admission_session: RequestAdmissionSession | None = None
     # array_like declaration order is the wire contract; append new fields here.
+
+
+class ReadyClaim(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    rid: str
+    request_generation: int
+    landing_id: str
+    residency_id: int
+    ready_generation: int
+    claim_id: str
+    executor_id: str
+    reservation_id: int
+
+
+class ReadyCancel(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    rid: str
+    request_generation: int
+    claim: ReadyClaim | None = None
+
+
+class ReadyOutputIdentity(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    request_generation: int
+    claim: ReadyClaim | None = None
+
+
+class ReadyMigrationStage(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    stage: str
+    version: int
+    observer_id: str
+    observed_at_unix_ms: int
+    outcome: str | None = None
+    failure_stage: str | None = None
+
+
+class ReadyMigration(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    version: int
+    stages: list[ReadyMigrationStage]
+
+
+class ReadyNotice(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    kind: str
+    claim: ReadyClaim
+    reply_route: str
+    prefix_end_seq: int
+    migration: ReadyMigration | None = None
+    producer_engine_index: int | None = None
+    retirement_nonce: str | None = None
+
+
+class TryAddReqInput(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    """One native atomic admission attempt; the nonce is never reused."""
+
+    attempt_nonce: str
+    request: TokenizedGenerateReqInput
+
+
+class AdmissionReply(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    """Authoritative Ready D TryAdd result; only busy proves no submission."""
+
+    rid: str
+    engine_index: int
+    attempt_nonce: str
+    status: str
+    message: str | None
+    native_admission_id: int | None = None
+
+
+class RetirementResources(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    """Request-owned native references; shared immutable cache entries are excluded."""
+
+    requests: int
+    slots: int
+    reservations: int
+    writes: int
+    transfers: int
+
+
+class PreparationLeaseId(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    rid: str
+    request_generation: int
+    landing_id: str
+    residency_id: int
+    ready_generation: int
+    target_id: str
+    query_epoch: int
+    deadline_unix_ms: int
+
+
+class InternalResourceProof(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    rid: str
+    admission_id: int
+    observer_id: str
+    replica_ranks: list[int]
+    outcome: str
+    remaining: RetirementResources
+    claim: ReadyClaim | None
+    observed_at_unix_ms: int
+
+
+class PreparationNoAllocation(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    observer_id: str
+    replica_ranks: list[int]
+    observed_at_unix_ms: int
+
+
+class PreparationQuiescent(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    observer_id: str
+    replica_ranks: list[int]
+    closed_query_epoch: int
+    remaining: RetirementResources
+    observed_at_unix_ms: int
+
+
+class PreparationRetiredProof(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    lease: PreparationLeaseId
+    disposition: PreparationNoAllocation | InternalResourceProof | PreparationQuiescent
+
+
+class RequestRetired(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    """Receipt emitted after the exact admission's actual fences joined on every rank."""
+
+    rid: str
+    retirement_nonce: str
+    admission_id: int
+    observer_id: str
+    producer_engine_index: int
+    replica_ranks: list[int]
+    outcome: str
+    remaining: RetirementResources
+    claim: ReadyClaim | None
+    observed_at_unix_ms: int
+    retired_preparations: list[PreparationRetiredProof]
+
+
+class ReadyLoadCounts(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    landing_cleanup: int
+    import_preparing: int
+    executor_owned: int
+    write_tasks_limit: int = 0
+    write_tasks_reserved: int = 0
+    unretired_transfers: int = 0
+
+
+class ReadyLoadReport(msgspec.Struct, tag=True, array_like=True, frozen=True):
+    instance_id: str
+    report_version: int
+    observed_at_unix_ms: int
+    counts: ReadyLoadCounts
 
 
 # Serialized form of BaseFinishReason.to_json() (or None while streaming) —
@@ -233,6 +395,8 @@ class BatchTokenIDOutSlim(BaseBatchReq, kw_only=True):
     # Request timing metadata: only terminal rows carry a map. Older producers omit it.
     request_timing: list[RequestTiming | None] = []
     output_full_vocab_topk: list[bytes] = []
+    ready_outputs: list[ReadyOutputIdentity | None] = []
+    ready_load: ReadyLoadReport | None = None
 
 
 class GetAdmissionReqInput(BaseReq, kw_only=True):
@@ -300,6 +464,15 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
 # - "wait":  stop admitting new ones, keep stepping until running requests drain.
 # - "keep":  freeze everything in place; resume picks up where it left off.
 PauseMode = Literal["abort", "wait", "keep"]
+
+
+class DrainReqInput(BaseReq, kw_only=True):
+    """Close admission permanently and wait for accepted work; keep routes alive."""
+
+
+class DrainReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str = ""
 
 
 class PauseSchedulerReqInput(BaseReq, kw_only=True):

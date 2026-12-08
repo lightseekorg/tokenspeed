@@ -75,8 +75,17 @@ class CacheTransferContract:
     transfer_schema: CacheTransferSchema = CacheTransferSchema()
     # Endpoint bindings; absent in the rank-independent bootstrap layout.
     field_addresses: dict[str, int] | None = None
+    # Effective MHA decode selection, agreed by every P/D rank at startup.
+    mha_decode_kernel_override: str | None = None
 
     def __post_init__(self) -> None:
+        if self.mha_decode_kernel_override is not None and (
+            not isinstance(self.mha_decode_kernel_override, str)
+            or not self.mha_decode_kernel_override
+        ):
+            raise CacheContractError(
+                "MHA decode kernel override must be a non-empty string"
+            )
         plan_group_ids = {group.group_id for group in self.plan.groups}
         spec_group_ids = {spec.group_id for spec in self.group_specs}
         if plan_group_ids != spec_group_ids:
@@ -118,6 +127,7 @@ def build_arena_cache_transfer_contract(
     arena: object,
     *,
     transfer_schema: CacheTransferSchema = CacheTransferSchema(),
+    mha_decode_kernel_override: str | None = None,
 ) -> tuple[CacheTransferContract, int]:
     """Build the PD wire envelope from the cache arena it transfers."""
     if not arena.supports_disaggregation:
@@ -127,6 +137,7 @@ def build_arena_cache_transfer_contract(
             plan=arena.plan,
             group_specs=tuple(arena.cache_group_specs),
             transfer_schema=transfer_schema,
+            mha_decode_kernel_override=mha_decode_kernel_override,
             field_addresses={
                 f.field_id: arena.field_address(f.field_id) for f in arena.plan.fields
             },

@@ -117,6 +117,24 @@ fn generate_minimal() {
 }
 
 #[test]
+fn generate_prefill_session() {
+    let sampling = SamplingParams {
+        top_k: 1 << 30,
+        ..Default::default()
+    };
+    let mut request = TokenizedGenerateReqInput::new("p-session", sampling);
+    request.input_ids = Some(vec![1, 2]);
+    request.retirement_nonce = Some("nonce:prefill".into());
+    request.admission_session = Some(ts_wire::RequestAdmissionSession {
+        rid: "p-session".into(),
+        request_generation: 73,
+        retirement_nonce: "nonce:prefill".into(),
+        deadline_unix_ms: 1000,
+    });
+    check_add("generate_prefill_session", request);
+}
+
+#[test]
 fn generate_text() {
     let stops = Some(StrOrList::Many(vec![s("</s>"), s("\n\n")]));
     let sampling_params = SamplingParams {
@@ -201,6 +219,11 @@ fn generate_text() {
             shared_prefix_tokens: vec![1, 3],
             peer_holder: Some(s("10.0.0.2:7100")),
             peer_expected_tokens: Some(128),
+            ready_generation: Some(42),
+            ready_deadline_unix_ms: Some(1732500000000),
+            ready_reply_route: Some(s("decode-result-42")),
+            retirement_nonce: None,
+            admission_session: None,
         },
     );
 }
@@ -333,6 +356,67 @@ fn encode_request() {
     // The feature travels as its own frame.
     let sizes: Vec<_> = fixture("encode_request").iter().map(Bytes::len).collect();
     assert_eq!(sizes[1..], [512]);
+}
+
+#[test]
+fn ready_cancel_fences_the_executor_registration() {
+    let frames = fixture("ready_cancel");
+    let cancel = EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+        rid: s("r1"),
+        request_generation: 7,
+        claim: Some(ts_wire::ReadyClaim {
+            rid: s("r1"),
+            request_generation: 7,
+            landing_id: s("landing"),
+            residency_id: 13,
+            ready_generation: 17,
+            claim_id: s("claim"),
+            executor_id: s("executor"),
+            reservation_id: 19,
+        }),
+    }));
+    assert_eq!(EngineRequest::from_frames(&frames).unwrap(), cancel);
+    assert_eq!(cancel.to_frames(), frames);
+}
+
+#[test]
+fn ready_migration_identifies_the_observer_and_preserves_the_terminal_outcome() {
+    let claim = ts_wire::ReadyClaim {
+        rid: s("r1"),
+        request_generation: 7,
+        landing_id: s("landing"),
+        residency_id: 13,
+        ready_generation: 17,
+        claim_id: s("claim"),
+        executor_id: s("executor"),
+        reservation_id: 19,
+    };
+    let mut stage = ts_wire::ReadyMigrationStage {
+        stage: s("Failed"),
+        version: 6,
+        observer_id: s("executor"),
+        observed_at_unix_ms: 1_732_500_000_000,
+        outcome: Some(s("failed")),
+        failure_stage: Some(s("Decode")),
+    };
+    assert!(stage.is_valid_for(&claim));
+    check(
+        "ready_migration",
+        ts_wire::ReadyNotice {
+            kind: s("Migration"),
+            claim: claim.clone(),
+            reply_route: s("result-route"),
+            prefix_end_seq: 1,
+            migration: Some(ts_wire::ReadyMigration {
+                version: 1,
+                stages: vec![stage.clone()],
+            }),
+            producer_engine_index: Some(3),
+            retirement_nonce: None,
+        },
+    );
+    stage.observer_id.clone_from(&claim.landing_id);
+    assert!(!stage.is_valid_for(&claim));
 }
 
 #[test]
@@ -537,6 +621,8 @@ fn no_tail() -> BatchTokenIDOutSlim {
         reasoning_tokens: vec![],
         num_resident_tokens: None,
         num_waiting_uncached_tokens: None,
+        ready_outputs: Vec::new(),
+        ready_load: None,
         request_timing: vec![],
         engine_index: 0,
         num_running: 0,
@@ -600,6 +686,33 @@ fn output_slim_tail() {
         output_top_logprobs_idx: vec![vec![vec![7, 1]], vec![]],
         output_token_cumulative_probs_val: vec![vec![0.75], vec![]],
         reasoning_tokens: vec![1, 0],
+        ready_load: Some(ts_wire::output::ReadyLoadReport {
+            instance_id: s("D2"),
+            report_version: 901,
+            observed_at_unix_ms: 1780000000101,
+            counts: ts_wire::output::ReadyLoadCounts {
+                landing_cleanup: 4,
+                import_preparing: 3,
+                executor_owned: 2,
+                ..Default::default()
+            },
+        }),
+        ready_outputs: vec![
+            Some(ts_wire::ReadyOutputIdentity {
+                request_generation: 21,
+                claim: Some(ts_wire::ReadyClaim {
+                    rid: s("a"),
+                    request_generation: 21,
+                    landing_id: s("D1"),
+                    residency_id: 14,
+                    ready_generation: 15,
+                    claim_id: s("claim"),
+                    executor_id: s("D2"),
+                    reservation_id: 23,
+                }),
+            }),
+            None,
+        ],
         ..no_tail()
     };
     let frames = fixture("output_slim_tail");
@@ -739,6 +852,9 @@ fn handshake_ready_response() {
             spatial_merge_size: Some(2),
             image_token_id: Some(248056),
             video_token_id: Some(248057),
+            retirement_instance_id: String::new(),
+            retirement_version: 0,
+            retirement_ranks: Vec::new(),
             output_vocab_size: Some(248000),
         },
     );
@@ -798,6 +914,18 @@ fn generate_from_an_older_client_preserves_session_and_tokens() {
     let Value::Array(mut fields) = decode_frames::<Value>(&frames[1..]).unwrap() else {
         panic!("generate messages must be arrays");
     };
+    // Older clients omitted the optional scoped ordinary Add identity.
+    assert_eq!(fields.pop(), Some(Value::Nil));
+    expected.admission_session = None;
+    // The optional receipt nonce is the new tail; an older client omitted it.
+    assert_eq!(fields.pop(), Some(Value::Nil));
+    expected.retirement_nonce = None;
+    assert_eq!(fields.pop(), Some(Value::from("decode-result-42")));
+    assert_eq!(fields.pop(), Some(Value::from(1732500000000_i64)));
+    assert_eq!(fields.pop(), Some(Value::from(42_i64)));
+    expected.ready_reply_route = None;
+    expected.ready_deadline_unix_ms = None;
+    expected.ready_generation = None;
     assert_eq!(fields.pop(), Some(Value::from(false)));
     assert_eq!(fields.pop(), Some(Value::from(128)));
     expected.peer_expected_tokens = None;
@@ -848,12 +976,91 @@ fn shared_prefix_publication_nonce_rank_and_namespace_cross_python_wire() {
 }
 
 #[test]
+fn atomic_admission_request_preserves_the_complete_request_payload() {
+    let frames = fixture("try_add");
+    let EngineRequest::TryAdd(request) = EngineRequest::from_frames(&frames).unwrap() else {
+        panic!("TryAdd type")
+    };
+    let EngineRequest::Add(original) =
+        EngineRequest::from_frames(&fixture("generate_minimal")).unwrap()
+    else {
+        panic!("Add type")
+    };
+    assert_eq!(request.request, *original);
+    assert_eq!(
+        request.attempt_nonce,
+        "4b6129b3-a674-4fd6-915b-9fa72861f601"
+    );
+    assert_eq!(EngineRequest::TryAdd(request).to_frames(), frames);
+}
+
+#[test]
+fn authoritative_admission_reply_round_trips_the_python_wire() {
+    let frames = fixture("admission_reply");
+    let reply = ts_wire::AdmissionReply {
+        rid: s("r-min"),
+        engine_index: 1,
+        attempt_nonce: s("4b6129b3-a674-4fd6-915b-9fa72861f601"),
+        status: s("busy"),
+        message: Some(s("landing full")),
+        native_admission_id: None,
+    };
+    check("admission_reply", reply.clone());
+    assert_eq!(
+        EngineOutput::from_frames(&frames).unwrap(),
+        EngineOutput::Admission(reply)
+    );
+}
+
+#[test]
+fn atomic_admission_rejects_legacy_payloads_without_an_attempt_identity() {
+    let mut legacy = fixture("generate_minimal");
+    legacy[0] = Bytes::from_static(&[ts_wire::frames::REQ_TYPE_TRY_ADD]);
+    assert!(EngineRequest::from_frames(&legacy).is_err());
+
+    let request = encode_frames(&Value::Array(vec![
+        "TryAddReqInput".into(),
+        Value::Nil,
+        decode_frames::<Value>(&legacy[1..]).unwrap(),
+    ]));
+    assert!(decode_frames::<ts_wire::TryAddReqInput>(&request).is_err());
+    let old_reply = encode_frames(&Value::Array(vec![
+        "AdmissionReply".into(),
+        "r-min".into(),
+        int(1),
+        "busy".into(),
+        "landing full".into(),
+    ]));
+    assert!(EngineOutput::from_frames(&old_reply).is_err());
+}
+
+#[test]
+fn native_retirement_and_preparation_proofs_match_the_python_wire() {
+    let frames = fixture("request_retired");
+    let EngineOutput::Retired(receipt) = EngineOutput::from_frames(&frames).unwrap() else {
+        panic!("native resource certificate output route");
+    };
+    assert!(receipt.is_valid());
+    assert_eq!(receipt.rid, "retiring");
+    assert_eq!(receipt.replica_ranks, [0, 1]);
+    assert_eq!(receipt.retired_preparations.len(), 2);
+    assert_eq!(EngineOutput::Retired(receipt).to_frames(), frames);
+}
+
+#[test]
 fn output_without_request_timing_preserves_the_existing_load_tail() {
     let frames = fixture("output_slim");
     let expected: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
     let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
         panic!("output messages must be arrays");
     };
+    // First strip the Ready extension: current main ends at full-vocab top-k.
+    assert_eq!(fields.pop(), Some(Value::Nil));
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
+    let current_main: BatchTokenIDOutSlim =
+        decode_frames(&encode_frames(&Value::Array(fields.clone()))).unwrap();
+    assert_eq!(current_main, expected);
+    // Older producers also omit timing and full-vocabulary rows.
     assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.last(), Some(&Value::from(3_000_000_000_i64)));

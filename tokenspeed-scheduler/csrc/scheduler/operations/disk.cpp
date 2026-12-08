@@ -66,6 +66,7 @@ void Scheduler::handleEvent(const cache::DiskDone& event) {
 }
 
 void Scheduler::prepareDisk(Request& request) {
+    if (request.ImportedReady()) return;
     static constexpr std::uint8_t kMaxDiskReadRetries = 4;
     const DiskConfig& limits = disk_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {

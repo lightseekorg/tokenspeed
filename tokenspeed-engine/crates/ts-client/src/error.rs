@@ -47,6 +47,14 @@ pub enum Error {
     /// The request cannot be submitted as given.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// Delivery may have committed; never requeue this request on another worker.
+    #[error("native admission outcome for `{rid}` is unknown: {reason}")]
+    AdmissionUncertain {
+        /// Original identity to cancel at the selected engine.
+        rid: String,
+        /// Lost or invalid authoritative acknowledgement.
+        reason: String,
+    },
     /// A request with this id is already in flight.
     #[error("request id `{0}` is already in flight")]
     DuplicateRequestId(String),
@@ -58,6 +66,14 @@ pub enum Error {
         /// The configured send timeout.
         timeout: Duration,
     },
+    /// The native owner did not retire within the explicit wait budget.
+    #[error("request `{rid}` on engine {engine_index} is still retiring after {timeout:?} (nonce {retirement_nonce})")]
+    RetirementTimeout {
+        rid: String,
+        engine_index: u16,
+        retirement_nonce: String,
+        timeout: Duration,
+    },
     /// The engines are gone; see [`StreamError`] for why.
     #[error("engines unavailable: {0}")]
     Unavailable(StreamError),
@@ -67,6 +83,23 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StreamError {
+    /// The consumer failed to drain a bounded Decode Ready stream.
+    #[error("Decode Ready result consumer exceeded the pending token limit")]
+    ReadyOutputBackpressure,
+    /// A Ready engine group cannot deliver results over its output route.
+    #[error("Decode Ready engine {engine_index} output route failed: {cause:?}")]
+    ReadyOutputRoute {
+        /// Engine reporting the terminal route failure.
+        engine_index: u16,
+        /// Queue overload or a disconnected output socket.
+        cause: ts_wire::frames::ReadyOutputFailure,
+    },
+    /// The claimed source or executor terminated the handoff.
+    #[error("Decode Ready handoff failed")]
+    ReadyHandoffFailed,
+    /// A matching executor skipped or overlapped the frontend token boundary.
+    #[error("Decode Ready output sequence does not follow the acknowledged prefix")]
+    ReadyOutputSequence,
     /// This client explicitly cancelled the stream. Engine resource
     /// retirement may still be in progress.
     #[error("the request was cancelled by this client")]
@@ -79,6 +112,9 @@ pub enum StreamError {
     /// The output socket failed.
     #[error("output socket failed: {0}")]
     Transport(String),
+    /// Native admission refused before installing this optional retirement owner.
+    #[error("native retirement admission refused: {0}")]
+    RetirementRefused(String),
     /// The client was dropped.
     #[error("the client was dropped")]
     ClientClosed,

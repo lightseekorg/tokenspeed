@@ -132,27 +132,43 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
     scheduler.SetCacheEventSink(std::make_shared<RustCacheEventSink>(std::move(observer)));
 }
 
+namespace {
+
+tokenspeed::RequestSpec RequestFromView(const RequestSpec& spec) {
+    return tokenspeed::RequestSpec{
+        .request_id = std::string(spec.request_id),
+        .admission_id = spec.admission_id,
+        .session_id = std::string(spec.session_id),
+        .cache_group_id = std::string(spec.cache_group_id),
+        .shared_prefix_tokens = to_std({spec.shared_prefix_tokens.data(), spec.shared_prefix_tokens.size()}),
+        .peer_holder = std::string(spec.peer_holder),
+        .tokens = to_std({spec.tokens.data(), spec.tokens.size()}),
+        .max_new_tokens = spec.max_new_tokens,
+        .imported_ready = spec.imported_ready,
+        .max_cached_prefix_tokens = spec.max_cached_prefix_tokens,
+    };
+}
+
+}  // namespace
+
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs) {
     std::vector<tokenspeed::RequestSpec> converted;
     {
-        // Each prompt is copied across the bridge.
         tokenspeed::ProfileSpan profile_span{"copyRequestSpecs"};
         converted.reserve(specs.size());
-        for (const RequestSpec& spec : specs) {
-            converted.push_back(tokenspeed::RequestSpec{
-                .request_id = std::string(spec.request_id),
-                .admission_id = spec.admission_id,
-                .session_id = std::string(spec.session_id),
-                .cache_group_id = std::string(spec.cache_group_id),
-                .shared_prefix_tokens = to_std({spec.shared_prefix_tokens.data(), spec.shared_prefix_tokens.size()}),
-                .peer_holder = std::string(spec.peer_holder),
-                .tokens = to_std({spec.tokens.data(), spec.tokens.size()}),
-                .max_new_tokens = spec.max_new_tokens,
-                .max_cached_prefix_tokens = spec.max_cached_prefix_tokens,
-            });
-        }
+        for (const RequestSpec& spec : specs) converted.push_back(RequestFromView(spec));
     }
     scheduler.SubmitRequests(converted);
+}
+
+std::unique_ptr<tokenspeed::AdmissionReservation> try_reserve_admission(
+    tokenspeed::Scheduler& scheduler, const RequestSpec& spec) {
+    return scheduler.TryReserveAdmission(RequestFromView(spec));
+}
+
+void submit_reserved_request(tokenspeed::Scheduler& scheduler, const RequestSpec& spec,
+                             std::unique_ptr<tokenspeed::AdmissionReservation> reservation) {
+    scheduler.SubmitReservedRequest(RequestFromView(spec), std::move(reservation));
 }
 
 namespace {
@@ -549,6 +565,42 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     return snapshot;
 }
 
+bool complete_ready_import(tokenspeed::Scheduler& scheduler, rust::Str rid, std::uint64_t admission, std::int32_t token) {
+    return scheduler.CompleteReadyImport(std::string(rid), admission, token);
+}
+
+bool retire_ready_import(tokenspeed::Scheduler& scheduler, rust::Str rid, std::uint64_t admission) {
+    return scheduler.RetireReadyImport(std::string(rid), admission);
+}
+
+rust::Vec<ReadyCandidate> ready_candidates(const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<ReadyCandidate> out;
+    for (const auto& candidate : scheduler.ReadyCandidates()) {
+        out.push_back(ReadyCandidate{candidate.request_id, candidate.admission_id, candidate.request_pool_index, candidate.ready_sequence});
+    }
+    return out;
+}
+
+ReadySupply ready_supply(const tokenspeed::Scheduler& scheduler) {
+    const auto supply = scheduler.ReadySupply();
+    return ReadySupply{supply.unclaimed, supply.imports, supply.pending_admission, supply.free_execution, supply.preparing_local, supply.preparing_cancelled, supply.imports_paused, supply.accepted_waiting, supply.free_resident};
+}
+
+bool claim_ready(tokenspeed::Scheduler& scheduler, const ReadyKey& key, bool local) {
+    return scheduler.ClaimReady(std::string(key.request_id), key.admission_id, std::string(key.claim_id),
+                                std::string(key.executor_id), std::string(key.reservation_id), local);
+}
+
+bool accept_ready(tokenspeed::Scheduler& scheduler, const ReadyKey& key) {
+    return scheduler.AcceptReady(std::string(key.request_id), key.admission_id, std::string(key.claim_id),
+                                std::string(key.executor_id), std::string(key.reservation_id));
+}
+
+bool retire_ready(tokenspeed::Scheduler& scheduler, const ReadyKey& key) {
+    return scheduler.RetireReady(std::string(key.request_id), key.admission_id, std::string(key.claim_id),
+                                std::string(key.executor_id), std::string(key.reservation_id));
+}
+
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
     return SchedulerSizes{
         .running = scheduler.RunningSize(),
@@ -662,11 +714,19 @@ std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::St
     return scheduler.RequestTokenSize(std::string(request_id));
 }
 
+bool request_retirement_pending(const tokenspeed::Scheduler& scheduler, rust::Str request_id,
+                                std::uint64_t admission_id) {
+    return scheduler.RequestRetirementPending(std::string(request_id), admission_id);
+}
+
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
     return scheduler.CanAbortBeforeAdmission(std::string(request_id));
 }
 
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler) { return scheduler.DefersDecodeState(); }
+bool is_waiting_for_first_decode(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
+    return scheduler.IsWaitingForFirstDecode(std::string(request_id));
+}
 
 bool storage_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StoragePending(); }
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageCurrentPending(); }

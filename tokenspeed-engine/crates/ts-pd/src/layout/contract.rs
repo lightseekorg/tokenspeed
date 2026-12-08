@@ -129,7 +129,9 @@ impl GroupSpec {
     /// a state group has none.
     pub fn block_granularity(&self) -> Result<i64, LayoutError> {
         match (self.rows_per_page, self.entry_stride_tokens) {
-            (Some(rows), Some(stride)) => Ok(rows * stride),
+            (Some(rows), Some(stride)) => rows
+                .checked_mul(stride)
+                .ok_or_else(|| LayoutError::new("cache block token granularity overflow")),
             _ => Err(LayoutError::new(format!(
                 "group {:?}: block_granularity is undefined for a state group",
                 self.group_id
@@ -291,6 +293,9 @@ pub struct Plan {
 pub struct Contract {
     /// The memory plan.
     pub plan: Plan,
+    /// Effective explicit MHA decode kernel override; absent uses the ordinary
+    /// selection policy. All ranks and cache-transfer peers must agree.
+    pub mha_decode_kernel_override: Option<String>,
     /// The groups' semantics, in the scheduler's order.
     pub group_specs: Vec<GroupSpec>,
     /// The partitioned fields, by field.
@@ -309,6 +314,7 @@ pub struct Contract {
 impl PartialEq for Contract {
     fn eq(&self, other: &Self) -> bool {
         self.plan == other.plan
+            && self.mha_decode_kernel_override == other.mha_decode_kernel_override
             && self.group_specs == other.group_specs
             && self.partitions == other.partitions
             && self.field_addresses == other.field_addresses
@@ -544,6 +550,10 @@ impl Contract {
             LayoutError::new(format!("invalid cache transfer contract: {error}"))
         };
         let parse = || -> Result<Self, LayoutError> {
+            let mha_decode_kernel_override = match payload.get("mha_decode_kernel_override") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(string(value, "mha_decode_kernel_override")?),
+            };
             let plan = key(&payload, name, "plan")?
                 .as_object()
                 .ok_or_else(|| LayoutError::new("plan must be a JSON object"))?;
@@ -607,7 +617,13 @@ impl Contract {
                     parse_partition(key(entry, "transfer field", "partition")?)?,
                 ));
             }
-            Self::new(plan, group_specs, partitions, field_addresses)
+            Self::new(
+                plan,
+                group_specs,
+                partitions,
+                field_addresses,
+                mha_decode_kernel_override,
+            )
         };
         parse().map_err(invalid)
     }
@@ -619,7 +635,13 @@ impl Contract {
         group_specs: Vec<GroupSpec>,
         partitions: Vec<(String, Partition)>,
         field_addresses: Option<BTreeMap<String, u64>>,
+        mha_decode_kernel_override: Option<String>,
     ) -> Result<Self, LayoutError> {
+        if mha_decode_kernel_override.as_deref() == Some("") {
+            return Err(LayoutError::new(
+                "mha_decode_kernel_override must be a non-empty string or null",
+            ));
+        }
         let plan_groups: HashSet<&str> = plan.groups.iter().map(|g| g.group_id.as_str()).collect();
         let spec_groups: HashSet<&str> = group_specs.iter().map(|s| s.group_id.as_str()).collect();
         if plan_groups != spec_groups {
@@ -700,6 +722,7 @@ impl Contract {
         }
         Ok(Self {
             plan,
+            mha_decode_kernel_override,
             group_specs,
             partitions: partitions.into_iter().collect(),
             field_addresses,
@@ -828,8 +851,14 @@ fn global_shape(field: &FieldLayout, partition: Option<&Partition>) -> Vec<i64> 
 /// (`validate_cache_peer_layout`): the same prefix granularity, groups in
 /// the same order with the same semantics, and the same fields per group
 /// with the same dtype, partitioning and global shape. Shard counts may
-/// differ: each side shards its groups on its own.
+/// differ: each side shards its groups on its own. Effective explicit MHA
+/// decode kernel overrides must match, including whether one is present.
 pub fn validate_peer(layout: &Contract, peer: &Contract) -> Result<(), LayoutError> {
+    if layout.mha_decode_kernel_override != peer.mha_decode_kernel_override {
+        return Err(LayoutError::new(
+            "Cache P/D contract mismatch: mha_decode_kernel_override",
+        ));
+    }
     if layout.plan.prefix_granularity != peer.plan.prefix_granularity {
         return Err(LayoutError::new(
             "Cache P/D contract mismatch: prefix_granularity",

@@ -509,75 +509,154 @@ void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
     cache_event_sink_ = std::move(sink);
 }
 
+void Scheduler::validateRequestSpec(const RequestSpec& spec) const {
+    const std::int32_t max_token_limit = CapacityModel::MaxRequestTokenLimit(config_);
+    if (cache_event_sink_ && spec.admission_id == 0) {
+        throw std::invalid_argument("cache events require the control plane admission identity");
+    }
+    if (spec.tokens.empty()) {
+        throw std::invalid_argument("Scheduler: request tokens must be non-empty");
+    }
+    if (spec.tokens.size() > static_cast<std::size_t>(max_token_limit)) {
+        throw std::invalid_argument("Scheduler: prompt exceeds the int32 token limit");
+    }
+    if (config_.role != Role::kD && config_.max_kv_page_num > 0 &&
+        (static_cast<std::int64_t>(spec.tokens.size()) + config_.prefix_granularity - 1) / config_.prefix_granularity >
+            config_.max_kv_page_num) {
+        throw std::invalid_argument("Scheduler: prompt exceeds max_kv_page_num");
+    }
+    if (requests_by_id_.contains(spec.request_id) || admission_reservations_->pending.contains(spec.request_id)) {
+        throw std::invalid_argument("Scheduler: duplicate request id '" + spec.request_id + "'");
+    }
+    if (config_.disable_retraction && spec.max_new_tokens == 0) {
+        throw std::invalid_argument("Scheduler: completion admission requires a positive finite output budget");
+    }
+    if (config_.require_ready_claim && spec.admission_id == 0) {
+        throw std::invalid_argument("Scheduler: Ready claims require a nonzero admission identity");
+    }
+    if (spec.imported_ready && !config_.require_ready_claim) {
+        throw std::invalid_argument("Scheduler: a Ready import requires claim-gated execution");
+    }
+    if (spec.max_new_tokens < 0) {
+        throw std::invalid_argument("Scheduler: max_new_tokens must be non-negative");
+    }
+    if (spec.shared_prefix_tokens.size() > 64 || std::ranges::any_of(spec.shared_prefix_tokens, [&](auto boundary) {
+            return boundary <= 0 || static_cast<std::size_t>(boundary) >= spec.tokens.size();
+        }))
+        throw std::invalid_argument("Scheduler: invalid shared prefix boundaries");
+    if (spec.max_cached_prefix_tokens < 0) {
+        throw std::invalid_argument("Scheduler: max_cached_prefix_tokens must be non-negative");
+    }
+    const std::int64_t generation_reserve =
+        config_.role == Role::kP ? 0 : std::max<std::int64_t>(spec.max_new_tokens, config_.decode_input_tokens);
+    const std::int64_t token_limit = static_cast<std::int64_t>(spec.tokens.size()) + generation_reserve;
+    if (token_limit > max_token_limit) {
+        throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) + " exceeds " +
+                                    std::to_string(max_token_limit) +
+                                    ", the int32 token range less its decode and rounding headroom");
+    }
+    if (token_limit > max_single_request_tokens_) {
+        throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
+                                    " exceeds cache capacity " + std::to_string(max_single_request_tokens_));
+    }
+}
+
+void Scheduler::insertRequests(std::vector<std::unique_ptr<Request>> pending_requests) {
+    submitted_requests_ = submitted_requests_ || !pending_requests.empty();
+    requests_.reserve(requests_.size() + pending_requests.size());
+    for (auto& request : pending_requests) {
+        const bool inserted = requests_by_id_.emplace(request->Id(), request.get()).second;
+        FatalCheck(inserted, "validated request id became duplicate before insertion");
+        requests_.push_back(std::move(request));
+    }
+}
+
+std::unique_ptr<AdmissionReservation> Scheduler::TryReserveAdmission(const RequestSpec& spec) {
+    if (!config_.require_ready_claim || config_.role != Role::kD) {
+        throw std::invalid_argument("Scheduler: authoritative admission requires Ready D completion reservations");
+    }
+    validateRequestSpec(spec);
+    refreshCompletionPressure();
+    if (req_pool_allocator_.AvailableSlots() == 0 || bootstrap_paused_) return nullptr;
+    if (spec.imported_ready) {
+        const ReadySupplySnapshot supply = ReadySupply();
+        if (ready_import_paused_ || supply.imports >= static_cast<std::size_t>(config_.max_batch_size / 2)) {
+            return nullptr;
+        }
+    }
+    auto request = std::make_unique<Request>(
+        spec, config_.prefix_granularity,
+        config_.role == Role::kD ||
+            (config_.role == Role::kP &&
+             config_.decode_allocation_policy != SchedulerConfig::DecodeAllocationPolicy::kDeferred));
+    ExecutionPlan plan;
+    AdmissionFeedback feedback;
+    FirstChunkOutcome outcome =
+        schedulePrefillFirstChunk(plan, feedback, request.get(), request->PrefillSize(), config_.decode_input_tokens,
+                                  std::numeric_limits<std::int64_t>::max(), /*yield_tokens=*/0, /*must_complete=*/true,
+                                  FirstChunkPurpose::kReserve);
+    if (!outcome.event) return nullptr;
+    // Decode prefix matching claims whole cached pages; the peer fills every
+    // fresh prompt page. No deferred local copy can outlive an unpinned source.
+    FatalCheck(std::ranges::all_of(plan.pages_to_copy, [](const auto& group) { return group.second.empty(); }) &&
+                   plan.Operations().empty(),
+               "Ready admission preparation must not defer local copy operations");
+    request->AdmissionResourcesPtr()->prepared_admission = std::make_unique<PreparedAdmission>(
+        PreparedAdmission{std::move(*outcome.event), std::move(plan), outcome.state_prefix_cached});
+    return std::unique_ptr<AdmissionReservation>(
+        new AdmissionReservation{*this, admission_reservations_, spec, std::move(request)});
+}
+
+void Scheduler::SubmitReservedRequest(const RequestSpec& spec, std::unique_ptr<AdmissionReservation> reservation) {
+    if (!reservation || reservation->owner_ != this || !reservation->request_ || reservation->spec_ != spec) {
+        throw std::invalid_argument("Scheduler: reservation owner or request content does not match");
+    }
+    if (requests_by_id_.contains(spec.request_id)) {
+        throw std::invalid_argument("Scheduler: duplicate request id '" + spec.request_id + "'");
+    }
+    std::vector<std::unique_ptr<Request>> pending;
+    pending.push_back(reservation->TakeRequest());
+    insertRequests(std::move(pending));
+}
+
 void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     ProfileSpan profile_span{"Scheduler::SubmitRequests"};
     std::unordered_set<std::string> request_ids;
     request_ids.reserve(request_specs.size());
-    std::vector<std::unique_ptr<Request>> pending_requests;
-    pending_requests.reserve(request_specs.size());
-    const std::int32_t max_token_limit = CapacityModel::MaxRequestTokenLimit(config_);
-    const bool awaits_bootstrap = config_.role == Role::kD ||
-                                  (config_.role == Role::kP && config_.decode_allocation_policy !=
-                                                                   SchedulerConfig::DecodeAllocationPolicy::kDeferred);
     for (const RequestSpec& spec : request_specs) {
-        if (cache_event_sink_ && spec.admission_id == 0) {
-            throw std::invalid_argument("cache events require the control plane admission identity");
-        }
-        if (spec.tokens.empty()) {
-            throw std::invalid_argument("Scheduler: request tokens must be non-empty");
-        }
-        if (config_.role != Role::kD && config_.max_kv_page_num > 0 &&
-            (static_cast<std::int64_t>(spec.tokens.size()) + config_.prefix_granularity - 1) /
-                    config_.prefix_granularity >
-                config_.max_kv_page_num) {
-            throw std::invalid_argument("Scheduler: prompt exceeds max_kv_page_num");
-        }
-        if (requests_by_id_.contains(spec.request_id) || !request_ids.insert(spec.request_id).second) {
+        validateRequestSpec(spec);
+        if (!request_ids.insert(spec.request_id).second) {
             throw std::invalid_argument("Scheduler: duplicate request id '" + spec.request_id + "'");
         }
-        if (spec.max_new_tokens < 0) {
-            throw std::invalid_argument("Scheduler: max_new_tokens must be non-negative");
-        }
-        if (spec.shared_prefix_tokens.size() > 64 || std::ranges::any_of(spec.shared_prefix_tokens, [&](auto boundary) {
-                return boundary <= 0 || static_cast<std::size_t>(boundary) >= spec.tokens.size();
-            }))
-            throw std::invalid_argument("Scheduler: invalid shared prefix boundaries");
-        if (spec.max_cached_prefix_tokens < 0) {
-            throw std::invalid_argument("Scheduler: max_cached_prefix_tokens must be non-negative");
-        }
-        const std::int64_t generation_reserve =
-            config_.role == Role::kP ? 0 : std::max<std::int64_t>(spec.max_new_tokens, config_.decode_input_tokens);
-        const std::int64_t token_limit = static_cast<std::int64_t>(spec.tokens.size()) + generation_reserve;
-        if (token_limit > max_token_limit) {
-            throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) + " exceeds " +
-                                        std::to_string(max_token_limit) +
-                                        ", the int32 token range less its decode and rounding headroom");
-        }
-        if (token_limit > max_single_request_tokens_) {
-            throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
-                                        " exceeds cache capacity " + std::to_string(max_single_request_tokens_));
-        }
-        pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
     }
-
-    // With prefix caching, every first admission reads the prompt's page
-    // hashes (the request keeps them). Hash them in the round the request
-    // arrives, not in the prefill round, which admits many long prompts at
-    // once. Without it, admission hashes nothing, and neither does this. Only
-    // a batch that passed validation is hashed, so a rejected one stays cheap.
-    if (!config_.disable_prefix_cache) {
-        for (const std::unique_ptr<Request>& request : pending_requests) {
-            request->PromptPrefixHashes();
+    if (config_.require_ready_claim) {
+        // Legacy callers and internal imports cannot bypass the authority.
+        // The batch owns all guards before any request becomes runnable.
+        std::vector<std::unique_ptr<AdmissionReservation>> reservations;
+        reservations.reserve(request_specs.size());
+        for (const RequestSpec& spec : request_specs) {
+            auto reservation = TryReserveAdmission(spec);
+            if (!reservation) throw AdmissionBusy{};
+            reservations.push_back(std::move(reservation));
         }
+        std::vector<std::unique_ptr<Request>> pending;
+        pending.reserve(reservations.size());
+        for (auto& reservation : reservations) pending.push_back(reservation->TakeRequest());
+        insertRequests(std::move(pending));
+        return;
     }
-
-    submitted_requests_ = submitted_requests_ || !pending_requests.empty();
-    requests_.reserve(requests_.size() + pending_requests.size());
-    for (std::size_t i = 0; i < request_specs.size(); ++i) {
-        const bool inserted = requests_by_id_.emplace(request_specs[i].request_id, pending_requests[i].get()).second;
-        FatalCheck(inserted, "validated request id became duplicate before insertion");
-        requests_.push_back(std::move(pending_requests[i]));
+    std::vector<std::unique_ptr<Request>> pending;
+    pending.reserve(request_specs.size());
+    for (const RequestSpec& spec : request_specs) {
+        auto request = std::make_unique<Request>(
+            spec, config_.prefix_granularity,
+            config_.role == Role::kD ||
+                (config_.role == Role::kP &&
+                 config_.decode_allocation_policy != SchedulerConfig::DecodeAllocationPolicy::kDeferred));
+        if (!config_.disable_prefix_cache) request->PromptPrefixHashes();
+        pending.push_back(std::move(request));
     }
+    insertRequests(std::move(pending));
 }
 
 std::size_t Scheduler::BootstrappingSize() const {
@@ -677,18 +756,17 @@ std::size_t Scheduler::PrefillInflightSize() const {
 std::int32_t Scheduler::ActiveLcmBlocks() const {
     const std::int32_t active = coordinator_.NumActiveLcmBlocks();
 #ifndef NDEBUG
-    // Debug builds walk the live requests' tables, as the count was taken
-    // before the tables kept it, and fail on any drift. The walk sees only
-    // page-holding requests, so this must not be read while a bound table
-    // is still outside one (between Admit and the FSM event that takes it).
+    // Prepared admissions own real tables even before joining requests_.
     std::vector<std::span<const BlockTable>> request_tables;
-    request_tables.reserve(requests_.size());
-    for (const auto& request : requests_) {
-        if (!request->HoldsPages()) {
-            continue;
+    const auto add_tables = [&](const Request& request) {
+        if (request.HoldsPages()) request_tables.emplace_back(request.BlockTablesRef());
+        const auto* admission = request.AdmissionResourcesPtr();
+        if (admission && admission->prepared_admission) {
+            request_tables.emplace_back(admission->prepared_admission->event.BlockTables());
         }
-        request_tables.emplace_back(request->BlockTablesRef());
-    }
+    };
+    for (const auto& request : requests_) add_tables(*request);
+    for (const auto& [id, request] : admission_reservations_->pending) add_tables(*request);
     _assert(active == coordinator_.CountActiveLcmBlocks(request_tables),
             "the tables' active-parent count drifted from their contents");
 #endif
@@ -753,10 +831,32 @@ std::int32_t Scheduler::RequestTokenSize(const std::string& id) const {
     return it == requests_by_id_.end() ? -1 : it->second->TokenSize();
 }
 
+bool Scheduler::RequestRetirementPending(const std::string& id, std::uint64_t admission_id) const {
+    if (id.empty() || admission_id == 0) return true;
+    const auto active = requests_by_id_.find(id);
+    if (active != requests_by_id_.end() && active->second->AdmissionId() == admission_id) return true;
+    const auto prepared = admission_reservations_->pending.find(id);
+    if (prepared != admission_reservations_->pending.end() && prepared->second->AdmissionId() == admission_id) {
+        return true;
+    }
+    return tier_transfers_.RequestRetirementPending(id, admission_id);
+}
+
 bool Scheduler::CanAbortBeforeAdmission(const std::string& id) const {
     const auto it = requests_by_id_.find(id);
-    return config_.role == Role::kFused && it != requests_by_id_.end() &&
-           it->second->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking>();
+    if (it == requests_by_id_.end()) return false;
+    const Request& request = *it->second;
+    if (request.ImportedReady()) {
+        // No addresses have been offered until the target's landing plan.
+        return request.IsAnyOf<fsm::Bootstrapping, fsm::Submitted>();
+    }
+    return config_.role == Role::kFused && request.IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking>();
+}
+
+bool Scheduler::IsWaitingForFirstDecode(const std::string& id) const {
+    if (config_.role != Role::kD) return false;
+    const auto it = requests_by_id_.find(id);
+    return it != requests_by_id_.end() && it->second->Is<fsm::PrefillDone>() && it->second->ResultsInFlight() == 0;
 }
 
 std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_step) const {
@@ -851,6 +951,13 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
                              fsm::Retracted>()) {
             candidates.push_back(request.get());
         }
+    }
+    if (config_.require_ready_claim) {
+        // Preserve ordinary decode order. Unallocated imports compete only
+        // after already queued P-to-D landings had their chance this round.
+        std::stable_partition(candidates.begin(), candidates.end(), [](const Request* request) {
+            return !request->ImportedReady() || !request->Is<fsm::Submitted>();
+        });
     }
     ++plan_calls_;
     lone_requests_.StartPlan();

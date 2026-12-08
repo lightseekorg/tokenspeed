@@ -897,6 +897,1470 @@ async fn a_scheduler_takes_no_encode_requests() {
     assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
 }
 
+async fn ready_client(instance: &'static str) -> (EngineClient, FakeEngine) {
+    let handshake = ipc_address("ready");
+    let connect = tokio::spawn(EngineClient::connect(config(
+        &handshake,
+        1,
+        Routing::BootstrapRoom,
+    )));
+    let engine = common::start_as(&handshake, 0, 0, 1, Role::Ready(instance));
+    (connect.await.unwrap().unwrap(), engine)
+}
+
+fn ready_request(rid: &str, generation: u64) -> TokenizedGenerateReqInput {
+    TokenizedGenerateReqInput {
+        ready_generation: Some(generation),
+        ready_reply_route: Some("test-route".into()),
+        ready_deadline_unix_ms: Some(u64::MAX),
+        bootstrap_room: Some(1),
+        ..request(rid, Some(256))
+    }
+}
+
+fn ready_claim(rid: &str, landing: &str, executor: &str) -> ts_wire::ReadyClaim {
+    ts_wire::ReadyClaim {
+        rid: rid.into(),
+        request_generation: 17,
+        landing_id: landing.into(),
+        executor_id: executor.into(),
+        claim_id: "claim".into(),
+        reservation_id: 23,
+        residency_id: 19,
+        ready_generation: 11,
+    }
+}
+
+async fn notice(client: &EngineClient, kind: &str, claim: &ts_wire::ReadyClaim) {
+    let received = tokio::time::timeout(Duration::from_secs(5), client.next_ready_notice())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.kind, kind);
+    assert_eq!(&received.claim, claim);
+}
+
+async fn local_executor(
+    client: &EngineClient,
+    engine: &mut FakeEngine,
+    claim: &ts_wire::ReadyClaim,
+) {
+    engine.notice("ClaimConfirmed", claim);
+    engine.notice("ExecutorHello", claim);
+    notice(client, "ClaimConfirmed", claim).await;
+    notice(client, "ExecutorHello", claim).await;
+    assert!(client
+        .accept_executor(0, claim.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        engine.next_received().await,
+        EngineRequest::ExecutorAccepted(Box::new(claim.clone()))
+    );
+}
+
+#[tokio::test]
+async fn local_ready_requires_source_confirmation_and_gates_early_output() {
+    let (client, mut engine) = ready_client("landing").await;
+    let claim = ready_claim("local", "landing", "landing");
+    let stream = client.generate(ready_request("local", 17)).await.unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Add(_)
+    ));
+    assert!(matches!(
+        client.accept_executor(0, claim.clone()).await,
+        Err(Error::InvalidRequest(_))
+    ));
+    engine.ready_token(&claim, 99, None);
+    local_executor(&client, &mut engine, &claim).await;
+    engine.ready_token(&claim, 2, Some("length"));
+    let chunks = collect(stream).await;
+    assert_eq!(tokens(&chunks), [2]);
+    assert_eq!(chunks[0].completion_tokens, 2);
+    assert_eq!(client.in_flight(), [0]);
+}
+
+#[tokio::test]
+async fn remote_bind_moves_output_and_released_stage_cannot_abort_a_new_generation() {
+    let (landing, mut source) = ready_client("source").await;
+    let (executor, mut target) = ready_client("target").await;
+    let claim = ready_claim("moved", "source", "target");
+    let old = landing.generate(ready_request("moved", 17)).await.unwrap();
+    assert!(matches!(
+        source.next_received().await,
+        EngineRequest::Add(_)
+    ));
+
+    target.notice("ExecutorHello", &claim);
+    source.notice("ClaimConfirmed", &claim);
+    notice(&executor, "ExecutorHello", &claim).await;
+    notice(&landing, "ClaimConfirmed", &claim).await;
+    let stream = executor
+        .accept_executor(0, claim.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        target.next_received().await,
+        EngineRequest::ExecutorAccepted(Box::new(claim.clone()))
+    );
+    assert_eq!(executor.in_flight(), [1]);
+    let mut stale = claim.clone();
+    stale.reservation_id += 1;
+    source.notice("LandingReleased", &stale);
+    notice(&landing, "LandingReleased", &stale).await;
+    assert_eq!(landing.in_flight(), [1]);
+    source.notice("LandingReleased", &claim);
+    notice(&landing, "LandingReleased", &claim).await;
+    assert_eq!(landing.in_flight(), [0]);
+
+    let fresh = landing.generate(ready_request("moved", 18)).await.unwrap();
+    assert!(matches!(
+        source.next_received().await,
+        EngineRequest::Add(_)
+    ));
+    drop(old);
+    assert_eq!(landing.in_flight(), [1]);
+    target.ready_token(&claim, 2, Some("length"));
+    assert_eq!(tokens(&collect(stream).await), [2]);
+    assert_eq!(executor.in_flight(), [0]);
+    // The control reply fences every earlier message on the source socket.
+    let flush = ControlRequest::FlushCache(FlushCacheReqInput {
+        rid: None,
+        http_worker_ipc: None,
+    });
+    landing.control(flush).await.unwrap();
+    assert!(matches!(
+        source.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    drop(fresh);
+}
+
+#[tokio::test]
+async fn failed_ready_output_reaches_streams_and_notice_waiters_over_the_input_socket() {
+    let (client, mut engine) = ready_client("worker").await;
+    let mut stream = client.generate(ready_request("waiting", 17)).await.unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Add(_)
+    ));
+    let cause = ts_wire::frames::ReadyOutputFailure::Overloaded;
+    engine.fail_output(cause);
+    let expected = StreamError::ReadyOutputRoute {
+        engine_index: 0,
+        cause,
+    };
+    assert_eq!(next(&mut stream).await, Some(Err(expected.clone())));
+    assert!(
+        matches!(client.next_ready_notice().await, Err(Error::Unavailable(reason)) if reason == expected)
+    );
+    assert!(
+        matches!(client.generate(ready_request("next", 18)).await, Err(Error::Unavailable(reason)) if reason == expected)
+    );
+    assert_eq!(client.in_flight(), [0]);
+}
+
+#[tokio::test]
+async fn slow_ready_consumer_aborts_only_its_request() {
+    let (client, mut engine) = ready_client("worker").await;
+    let mut slow = client.generate(ready_request("slow", 17)).await.unwrap();
+    let healthy = client.generate(ready_request("healthy", 17)).await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            engine.next_received().await,
+            EngineRequest::Add(_)
+        ));
+    }
+    local_executor(
+        &client,
+        &mut engine,
+        &ready_claim("slow", "worker", "worker"),
+    )
+    .await;
+    local_executor(
+        &client,
+        &mut engine,
+        &ready_claim("healthy", "worker", "worker"),
+    )
+    .await;
+    for seq in 2..=66 {
+        engine.ready_token(&ready_claim("slow", "worker", "worker"), seq, None);
+    }
+    assert_eq!(
+        engine.next_received().await,
+        cancel("slow", 17, Some(ready_claim("slow", "worker", "worker")))
+    );
+    assert_eq!(client.in_flight(), [1]);
+    engine.ready_token(
+        &ready_claim("healthy", "worker", "worker"),
+        2,
+        Some("length"),
+    );
+    assert_eq!(tokens(&collect(healthy).await), [2]);
+    for seq in 2..=65 {
+        let output = next(&mut slow).await.unwrap().unwrap();
+        assert_eq!(output.output_ids, [seq]);
+    }
+    assert_eq!(
+        next(&mut slow).await,
+        Some(Err(StreamError::ReadyOutputBackpressure))
+    );
+    assert!(next(&mut slow).await.is_none());
+    assert_eq!(client.in_flight(), [0]);
+}
+
+#[tokio::test]
+async fn ready_pause_and_resume_leave_existing_output_stream_open() {
+    let (client, mut engine) = ready_client("worker").await;
+    let running = client.generate(ready_request("running", 17)).await.unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Add(_)
+    ));
+    local_executor(
+        &client,
+        &mut engine,
+        &ready_claim("running", "worker", "worker"),
+    )
+    .await;
+    for paused in [true, false] {
+        client.set_ready_paused(paused).await.unwrap();
+        assert_eq!(
+            engine.next_received().await,
+            EngineRequest::ReadyPause(paused)
+        );
+        assert_eq!(client.in_flight(), [1]);
+    }
+    engine.ready_token(
+        &ready_claim("running", "worker", "worker"),
+        2,
+        Some("length"),
+    );
+    assert_eq!(tokens(&collect(running).await), [2]);
+}
+
+#[tokio::test]
+async fn legacy_landing_rejects_ready_without_enrolling_a_request() {
+    let (client, mut engines) = connect(1, Routing::BootstrapRoom).await;
+    assert!(matches!(
+        client.generate(ready_request("legacy", 17)).await,
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(client.set_ready_paused(true).await.is_err());
+    assert_eq!(client.in_flight(), [0]);
+    let flush = ControlRequest::FlushCache(FlushCacheReqInput {
+        rid: None,
+        http_worker_ipc: None,
+    });
+    client.control(flush).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Control(_)
+    ));
+}
+
+#[tokio::test]
+async fn ready_output_rejects_stale_bindings_and_fails_a_gap() {
+    let (client, mut engine) = ready_client("worker").await;
+    let claim = ready_claim("reused", "worker", "worker");
+    let mut stream = client.generate(ready_request("reused", 17)).await.unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Add(_)
+    ));
+    local_executor(&client, &mut engine, &claim).await;
+    let mut stale = claim.clone();
+    stale.request_generation = 16;
+    engine.ready_token(&stale, 2, Some("length"));
+    stale = claim.clone();
+    stale.reservation_id += 1;
+    engine.ready_token(&stale, 2, Some("length"));
+    engine.ready_token(&claim, 2, None);
+    engine.ready_token(&claim, 2, None);
+    engine.ready_token(&claim, 4, Some("length"));
+    let first = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first.output_ids, [2]);
+    assert_eq!(first.ready_output.unwrap().claim, Some(claim));
+    assert_eq!(
+        next(&mut stream).await,
+        Some(Err(StreamError::ReadyOutputSequence))
+    );
+    assert!(next(&mut stream).await.is_none());
+    assert_eq!(
+        engine.next_received().await,
+        cancel(
+            "reused",
+            17,
+            Some(ready_claim("reused", "worker", "worker"))
+        )
+    );
+    assert_eq!(client.in_flight(), [0]);
+}
+
+fn cancel(rid: &str, generation: u64, claim: Option<ts_wire::ReadyClaim>) -> EngineRequest {
+    EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+        rid: rid.into(),
+        request_generation: generation,
+        claim,
+    }))
+}
+
+#[tokio::test]
+async fn ready_cancellation_names_the_attempt_before_claim_and_executor_after_binding() {
+    let (client, mut engine) = ready_client("target").await;
+    let stream = client.generate(ready_request("r", 4)).await.unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Add(_)
+    ));
+    drop(stream);
+    assert_eq!(engine.next_received().await, cancel("r", 4, None));
+
+    let claim = ready_claim("r", "source", "target");
+    engine.notice("ExecutorHello", &claim);
+    notice(&client, "ExecutorHello", &claim).await;
+    let mut imported = client
+        .accept_executor(0, claim.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        engine.next_received().await,
+        EngineRequest::ExecutorAccepted(Box::new(claim.clone()))
+    );
+    assert!(client.abort("r").await.unwrap());
+    assert_eq!(
+        engine.next_received().await,
+        cancel("r", 17, Some(claim.clone()))
+    );
+    // The main client abort API now also ends the local stream. The Ready
+    // cancellation still carries the exact executor claim on the wire.
+    assert!(next(&mut imported)
+        .await
+        .unwrap()
+        .unwrap()
+        .finish_reason
+        .is_some());
+    assert!(next(&mut imported).await.is_none());
+    assert_eq!(client.in_flight(), [0]);
+}
+
+async fn ready_dp_client() -> (EngineClient, FakeEngine, FakeEngine) {
+    let handshake = ipc_address("ready-dp");
+    let connect = tokio::spawn(EngineClient::connect(config(
+        &handshake,
+        2,
+        Routing::BootstrapRoom,
+    )));
+    let source = common::start_as(&handshake, 0, 0, 2, Role::Ready("source"));
+    let target = common::start_as(&handshake, 1, 1, 2, Role::Ready("target"));
+    (connect.await.unwrap().unwrap(), source, target)
+}
+
+async fn ready_dp_claim(
+    client: &EngineClient,
+    source: &mut FakeEngine,
+    target: &FakeEngine,
+    rid: &str,
+) -> (ts_wire::ReadyClaim, RequestStream) {
+    let claim = ready_claim(rid, "source", "target");
+    let mut req = ready_request(rid, 17);
+    req.data_parallel_rank = Some(0);
+    let stage = client.generate(req).await.unwrap();
+    assert!(matches!(
+        source.next_received().await,
+        EngineRequest::Add(_)
+    ));
+    target.notice("ExecutorHello", &claim);
+    notice(client, "ExecutorHello", &claim).await;
+    assert!(client.accept_executor(1, claim.clone()).await.is_err());
+    target.notice("ClaimConfirmed", &claim);
+    target.notice("Fence", &claim);
+    notice(client, "Fence", &claim).await;
+    assert!(client.accept_executor(1, claim.clone()).await.is_err());
+    source.notice("ClaimConfirmed", &claim);
+    notice(client, "ClaimConfirmed", &claim).await;
+    (claim, stage)
+}
+
+#[tokio::test]
+async fn shared_client_separates_landing_and_executor_and_routes_immediate_output() {
+    let (client, mut source, mut target) = ready_dp_client().await;
+    let (claim, old) = ready_dp_claim(&client, &mut source, &target, "move").await;
+    let accept = client.accept_executor(1, claim.clone());
+    let send = async {
+        assert_eq!(
+            target.next_received().await,
+            EngineRequest::ExecutorAccepted(Box::new(claim.clone()))
+        );
+        target.ready_token(&claim, 2, None);
+    };
+    let (bound, ()) = tokio::join!(accept, send);
+    let mut output = bound.unwrap().unwrap();
+    assert_eq!(client.in_flight(), [1, 1]);
+    assert_eq!(next(&mut output).await.unwrap().unwrap().output_ids, [1002]);
+    // A stale source terminal cannot retire this generation's submission.
+    let mut stale = claim.clone();
+    stale.reservation_id += 1;
+    source.unbound_ready_abort(&claim);
+    source.notice("LandingReleased", &stale);
+    notice(&client, "LandingReleased", &stale).await;
+    assert_eq!(client.in_flight(), [1, 1]);
+    drop(old);
+    assert_eq!(client.in_flight(), [1, 1]);
+    source.notice("LandingReleased", &claim);
+    notice(&client, "LandingReleased", &claim).await;
+    assert_eq!(client.in_flight(), [0, 1]);
+    assert!(client
+        .accept_executor(1, claim.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        target.next_received().await,
+        EngineRequest::ExecutorAccepted(Box::new(claim.clone()))
+    );
+    target.ready_token(&claim, 3, Some("length"));
+    assert_eq!(tokens(&collect(output).await), [1003]);
+    assert_eq!(client.in_flight(), [0, 0]);
+    assert!(client.accept_executor(1, claim).await.is_err());
+    client
+        .control(ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        source.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    assert!(matches!(
+        target.next_received().await,
+        EngineRequest::Control(_)
+    ));
+}
+
+#[tokio::test]
+async fn shared_client_aborts_both_stages_and_fails_only_the_matching_claim() {
+    let (client, mut source, mut target) = ready_dp_client().await;
+    let (claim, mut stage) = ready_dp_claim(&client, &mut source, &target, "cancel-both").await;
+    let mut result = client
+        .accept_executor(1, claim.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        target.next_received().await,
+        EngineRequest::ExecutorAccepted(_)
+    ));
+    assert!(!client.abort_ready_attempt(&claim.rid, 16).await.unwrap());
+    assert!(client.abort_ready_attempt(&claim.rid, 17).await.unwrap());
+    for endpoint in [&mut target, &mut source] {
+        assert_eq!(
+            endpoint.next_received().await,
+            cancel(&claim.rid, 17, Some(claim.clone()))
+        );
+    }
+    assert!(client.accept_executor(1, claim.clone()).await.is_err());
+    let mut stale = claim.clone();
+    stale.request_generation -= 1;
+    source.notice("Failed", &stale);
+    notice(&client, "Failed", &stale).await;
+    assert_eq!(client.in_flight(), [1, 1]);
+    source.notice("Failed", &claim);
+    notice(&client, "Failed", &claim).await;
+    assert_eq!(
+        next(&mut stage).await,
+        Some(Err(StreamError::ReadyHandoffFailed))
+    );
+    assert_eq!(
+        next(&mut result).await,
+        Some(Err(StreamError::ReadyHandoffFailed))
+    );
+    assert_eq!(client.in_flight(), [0, 0]);
+}
+
+#[tokio::test]
+async fn shared_client_close_retires_both_stage_registrations() {
+    let (client, mut source, mut target) = ready_dp_client().await;
+    let (claim, mut stage) = ready_dp_claim(&client, &mut source, &target, "close-both").await;
+    let mut result = client
+        .accept_executor(1, claim.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        target.next_received().await,
+        EngineRequest::ExecutorAccepted(_)
+    ));
+    target.shut_down();
+    assert_eq!(next(&mut stage).await, Some(Err(StreamError::EngineDead)));
+    assert_eq!(next(&mut result).await, Some(Err(StreamError::EngineDead)));
+    assert_eq!(client.in_flight(), [0, 0]);
+}
+
+#[tokio::test]
+async fn ready_load_requires_live_incarnation_new_version_and_source_freshness() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use ts_wire::output::{ReadyLoadCounts, ReadyLoadReport};
+    let (client, source, target) = ready_dp_client().await;
+    let claim = ready_claim("load-fence", "source", "target");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let report = |id: &str, ver, stamp| ReadyLoadReport {
+        instance_id: id.to_owned(),
+        report_version: ver,
+        observed_at_unix_ms: stamp,
+        counts: ReadyLoadCounts {
+            landing_cleanup: (id == "source") as u64,
+            import_preparing: (id == "target") as u64,
+            executor_owned: 0,
+            ..Default::default()
+        },
+    };
+    // Fence each producer's PUSH, which is independent of the other producer.
+    source.load_report(Some(report("source", 8, now)), 0);
+    source.notice("LoadFence", &claim);
+    notice(&client, "LoadFence", &claim).await;
+    target.load_report(Some(report("target", 2, now - 10_000)), 0);
+    target.notice("LoadFence", &claim);
+    notice(&client, "LoadFence", &claim).await;
+    assert!(client.fresh_loads(Duration::from_secs(3)).is_empty());
+    target.load_report(Some(report("target", 3, now)), 0);
+    target.notice("LoadFence", &claim);
+    notice(&client, "LoadFence", &claim).await;
+    let valid = client.fresh_loads(Duration::from_secs(3));
+    assert_eq!(valid.len(), 2);
+    assert_eq!(
+        valid[0]
+            .1
+            .ready_load
+            .as_ref()
+            .unwrap()
+            .counts
+            .landing_cleanup,
+        1
+    );
+    assert_eq!(
+        valid[1]
+            .1
+            .ready_load
+            .as_ref()
+            .unwrap()
+            .counts
+            .import_preparing,
+        1
+    );
+    for invalid in [
+        None,
+        Some(report("retired", 999, now)),
+        Some(report("source", 7, now)),
+        Some(report("source", 8, now)),
+    ] {
+        source.load_report(invalid, 85);
+    }
+    source.notice("LoadFence", &claim);
+    notice(&client, "LoadFence", &claim).await;
+    assert_eq!(client.fresh_loads(Duration::from_secs(3)), valid);
+    // Source clocks may be corrected backwards. A valid higher version after
+    // the correction must recover freshness without waiting for wall time to catch up.
+    source.load_report(Some(report("source", 9, now + 120_000)), 0);
+    source.notice("LoadFence", &claim);
+    notice(&client, "LoadFence", &claim).await;
+    assert!(client.fresh_loads(Duration::from_secs(3)).is_empty());
+    source.load_report(Some(report("source", 10, now)), 0);
+    source.notice("LoadFence", &claim);
+    notice(&client, "LoadFence", &claim).await;
+    let mut accepted = report("target", 4, now);
+    accepted.counts.import_preparing = 0;
+    accepted.counts.executor_owned = 1;
+    target.load_report(Some(accepted.clone()), 1);
+    target.notice("LoadFence", &claim);
+    notice(&client, "LoadFence", &claim).await;
+    let latest = client.fresh_loads(Duration::from_secs(3));
+    assert_eq!(latest[1].1.num_running, 1);
+    assert_eq!(latest[1].1.ready_load.as_ref(), Some(&accepted));
+}
+
+fn milestone(
+    claim: &ts_wire::ReadyClaim,
+    stage: &str,
+    version: u64,
+    observer: &str,
+    outcome: Option<&str>,
+) -> ts_wire::ReadyNotice {
+    ts_wire::ReadyNotice {
+        kind: "Migration".into(),
+        producer_engine_index: None,
+        retirement_nonce: None,
+        claim: claim.clone(),
+        reply_route: "test-route".into(),
+        prefix_end_seq: 1,
+        migration: Some(ts_wire::ReadyMigration {
+            version: 1,
+            stages: vec![ts_wire::ReadyMigrationStage {
+                stage: stage.into(),
+                version,
+                observer_id: observer.into(),
+                observed_at_unix_ms: 800 + version,
+                outcome: outcome.map(str::to_owned),
+                failure_stage: outcome
+                    .filter(|v| *v != "success")
+                    .map(|_| "Handoff".into()),
+            }],
+        }),
+    }
+}
+
+#[tokio::test]
+async fn migration_record_merges_two_services_without_recounting_or_replacing_milestones() {
+    let (landing, source) = ready_client("source").await;
+    let (executor, target) = ready_client("target").await;
+    let claim = ready_claim("migrate", "source", "target");
+    let d1 = milestone(&claim, "ClaimConfirmed", 1, "source", None);
+    let released = milestone(&claim, "LandingReleased", 4, "source", None);
+    let imported = milestone(&claim, "Imported", 2, "target", None);
+    let done = milestone(&claim, "Completed", 6, "target", Some("success"));
+    // The executor completes before the landing release reaches the frontend.
+    target.ready_notice(done.clone());
+    target.ready_notice(done.clone());
+    target.ready_notice(imported);
+    source.ready_notice(d1.clone());
+    source.ready_notice(released.clone());
+    let mut conflict = d1.clone();
+    conflict.migration.as_mut().unwrap().stages[0].observed_at_unix_ms += 1;
+    source.ready_notice(conflict);
+    for (client, engine) in [(&executor, &target), (&landing, &source)] {
+        engine.notice("Fence", &claim);
+        for _ in 0..3 {
+            notice(client, "Migration", &claim).await;
+        }
+        notice(client, "Fence", &claim).await;
+    }
+    let record = landing
+        .migration_record(&claim, Some(&executor))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.claim, claim);
+    let stages = record.migration.unwrap().stages;
+    assert_eq!(
+        stages.iter().map(|s| s.version).collect::<Vec<_>>(),
+        [1, 2, 4, 6]
+    );
+    assert_eq!(stages[0].observed_at_unix_ms, 801);
+    assert_eq!(stages[3].outcome.as_deref(), Some("success"));
+    assert_eq!(landing.in_flight(), [0]);
+    assert_eq!(executor.in_flight(), [0]);
+    let mut stale = claim.clone();
+    stale.reservation_id += 1;
+    // A source connection cannot add an observation from a retired/unregistered executor.
+    source.ready_notice(milestone(&stale, "Completed", 6, "target", Some("success")));
+    source.notice("Fence", &stale);
+    notice(&landing, "Fence", &stale).await;
+    assert!(landing
+        .migration_record(&stale, Some(&executor))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        executor
+            .migration_record(&claim, Some(&landing))
+            .unwrap()
+            .unwrap()
+            .migration
+            .unwrap()
+            .stages,
+        stages
+    );
+}
+
+#[tokio::test]
+async fn migration_observer_must_match_the_registered_reporting_engine() {
+    let (client, source, target) = ready_dp_client().await;
+    let claim = ready_claim("producer-binding", "source", "target");
+    let done = milestone(&claim, "Completed", 6, "target", Some("success"));
+    source.ready_notice(done.clone());
+    source.notice("Fence", &claim);
+    notice(&client, "Fence", &claim).await;
+    assert!(client.migration_record(&claim, None).unwrap().is_none());
+    target.ready_notice(done);
+    notice(&client, "Migration", &claim).await;
+    source.ready_notice(milestone(&claim, "LandingReleased", 4, "source", None));
+    notice(&client, "Migration", &claim).await;
+    let record = client.migration_record(&claim, None).unwrap().unwrap();
+    assert_eq!(record.producer_engine_index, None);
+    assert_eq!(
+        record
+            .migration
+            .unwrap()
+            .stages
+            .into_iter()
+            .map(|s| s.version)
+            .collect::<Vec<_>>(),
+        [4, 6]
+    );
+}
+
+#[tokio::test]
+async fn an_unbound_executor_can_be_cancelled_only_on_its_exact_target() {
+    let (client, _source, mut target) = ready_dp_client().await;
+    let claim = ready_claim("unaccepted", "source", "target");
+    assert!(client.cancel_executor(0, &claim).await.is_err());
+    client.cancel_executor(1, &claim).await.unwrap();
+    assert_eq!(
+        target.next_received().await,
+        cancel("unaccepted", claim.request_generation, Some(claim))
+    );
+    assert_eq!(client.in_flight(), [0, 0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_mutating_broadcasts_have_one_order_on_every_dp_engine() {
+    let (client, mut engines) = connect(8, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let client = std::sync::Arc::new(client);
+    for _ in 0..32 {
+        let drain = client.clone();
+        let flush = client.clone();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let other = barrier.clone();
+        let drain = tokio::spawn(async move {
+            barrier.wait().await;
+            drain.drain().await
+        });
+        let flush = tokio::spawn(async move {
+            other.wait().await;
+            flush
+                .control(ControlRequest::FlushCache(FlushCacheReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                }))
+                .await
+        });
+        assert_eq!(drain.await.unwrap().unwrap().len(), engines.len());
+        assert_eq!(flush.await.unwrap().unwrap().len(), engines.len());
+        let mut order = Vec::new();
+        for engine in &mut engines {
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let EngineRequest::Control(request) = engine.next_received().await else {
+                    panic!("expected control")
+                };
+                received.push(request.tag());
+            }
+            if order.is_empty() {
+                order = received;
+            } else {
+                assert_eq!(received, order);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pending_drain_does_not_hold_the_broadcast_lock_while_awaiting_ack() {
+    let handshake = ipc_address("pending-drain");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &handshake,
+        2,
+        Routing::BootstrapRoom,
+    )));
+    let mut engines = vec![
+        common::start_as(&handshake, 0, 0, 2, Role::Ready("drain-dp0")),
+        common::start_as(&handshake, 1, 1, 2, Role::Ready("drain-dp1")),
+    ];
+    let client = std::sync::Arc::new(connecting.await.unwrap().unwrap());
+    let draining = client.clone();
+    let drain = tokio::spawn(async move { draining.drain().await });
+    for engine in &mut engines {
+        assert!(
+            matches!(engine.next_received().await, EngineRequest::Control(request) if matches!(*request, ControlRequest::Drain(_)))
+        );
+    }
+    assert!(!drain.is_finished());
+    let query = client.control(ControlRequest::IsSchedulerPaused(
+        IsSchedulerPausedReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        },
+    ));
+    let mutation = client.control(ControlRequest::FlushCache(FlushCacheReqInput {
+        rid: None,
+        http_worker_ipc: None,
+    }));
+    let (query, mutation) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(query, mutation)
+    })
+    .await
+    .unwrap();
+    assert_eq!(query.unwrap().len(), 2);
+    assert_eq!(mutation.unwrap().len(), 2);
+    assert!(!drain.is_finished());
+    for engine in &engines {
+        engine.control_reply(ControlOutput::Drain(ts_wire::control::DrainReqOutput {
+            rid: None,
+            http_worker_ipc: None,
+            success: true,
+            message: String::new(),
+        }));
+    }
+    assert_eq!(drain.await.unwrap().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn cancelling_the_drain_ack_wait_keeps_the_control_route_available() {
+    let (client, mut engine) = ready_client("cancelled-drain-ack").await;
+    let client = std::sync::Arc::new(client);
+    let draining = client.clone();
+    let drain = tokio::spawn(async move { draining.drain().await });
+    assert!(
+        matches!(engine.next_received().await, EngineRequest::Control(request) if matches!(*request, ControlRequest::Drain(_)))
+    );
+    drain.abort();
+    assert!(drain.await.unwrap_err().is_cancelled());
+    let replies = client
+        .control(ControlRequest::IsSchedulerPaused(
+            IsSchedulerPausedReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    engine.control_reply(ControlOutput::Drain(ts_wire::control::DrainReqOutput {
+        rid: None,
+        http_worker_ipc: None,
+        success: true,
+        message: String::new(),
+    }));
+    let replies = client
+        .control(ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+}
+
+#[tokio::test]
+async fn atomic_admission_requires_an_authoritative_reply_and_preserves_early_outputs() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    assert!(client.supports_try_add());
+    let mut engines = engines;
+    let attempt = client.try_generate(request("atomic", Some(1)));
+    tokio::pin!(attempt);
+    tokio::select! {
+        result = &mut attempt => panic!("returned before native ACK: {}", result.is_ok()),
+        received = engines[0].received.recv() => assert!(matches!(received, Some(EngineRequest::TryAdd(_)))),
+    }
+    engines[0].token("atomic", Some("length"));
+    engines[0].admission_reply("atomic", "accepted");
+    let ts_client::AdmissionResult::Accepted(stream) = attempt.await.unwrap() else {
+        panic!("accepted")
+    };
+    assert_eq!(collect(stream).await.len(), 1);
+    assert_eq!(client.in_flight(), vec![0]);
+}
+
+#[tokio::test]
+async fn atomic_busy_leaves_no_stream_or_abort_and_can_be_requeued() {
+    let (client, mut engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let attempt = client.try_generate(request("busy", Some(1)));
+    tokio::pin!(attempt);
+    tokio::select! {
+        _ = &mut attempt => panic!("no native ACK"),
+        _ = engines[0].received.recv() => {},
+    }
+    engines[0].admission_reply("busy", "busy");
+    assert!(matches!(
+        attempt.await.unwrap(),
+        ts_client::AdmissionResult::Busy
+    ));
+    assert_eq!(client.in_flight(), vec![0]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), engines[0].received.recv())
+            .await
+            .is_err()
+    );
+    let retry = client.try_generate(request("busy", Some(1)));
+    tokio::pin!(retry);
+    tokio::select! {
+        _ = &mut retry => panic!("no native ACK"),
+        received = engines[0].received.recv() => assert!(matches!(received, Some(EngineRequest::TryAdd(_)))),
+    }
+    engines[0].admission_reply("busy", "accepted");
+    let ts_client::AdmissionResult::Accepted(stream) = retry.await.unwrap() else {
+        panic!("accepted")
+    };
+    drop(stream);
+    assert!(
+        matches!(engines[0].received.recv().await, Some(EngineRequest::Abort(rids)) if rids == ["busy"])
+    );
+}
+
+#[tokio::test]
+async fn cancelling_unknown_atomic_admission_aborts_the_original_identity() {
+    let (client, mut engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    {
+        let attempt = client.try_generate(request("uncertain", Some(1)));
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = &mut attempt => panic!("no native ACK"),
+            received = engines[0].received.recv() => assert!(matches!(received, Some(EngineRequest::TryAdd(_)))),
+        }
+    }
+    assert!(
+        matches!(engines[0].received.recv().await, Some(EngineRequest::Abort(rids)) if rids == ["uncertain"])
+    );
+    assert_eq!(client.in_flight(), vec![0]);
+}
+
+#[tokio::test]
+async fn lost_atomic_ack_is_uncertain_not_busy() {
+    let (client, mut engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let attempt = client.try_generate(request("lost", Some(1)));
+    tokio::pin!(attempt);
+    tokio::select! {
+        _ = &mut attempt => panic!("no native ACK"),
+        _ = engines[0].received.recv() => {},
+    }
+    engines[0].shut_down();
+    assert!(matches!(attempt.await, Err(Error::AdmissionUncertain { rid, .. }) if rid == "lost"));
+}
+
+#[tokio::test]
+async fn atomic_admission_does_not_fallback_on_an_old_engine() {
+    incompatible_atomic_peer_is_refused(Role::LegacyScheduler).await;
+}
+
+#[tokio::test]
+async fn atomic_admission_refuses_uncorrelated_v1_capability() {
+    incompatible_atomic_peer_is_refused(Role::UncorrelatedScheduler).await;
+}
+
+#[tokio::test]
+async fn atomic_admission_refuses_nonce_free_request_layout() {
+    incompatible_atomic_peer_is_refused(Role::AtomicWithoutNonce("TryAddReqInput")).await;
+}
+
+#[tokio::test]
+async fn atomic_admission_refuses_nonce_free_reply_layout() {
+    incompatible_atomic_peer_is_refused(Role::AtomicWithoutNonce("AdmissionReply")).await;
+}
+
+async fn incompatible_atomic_peer_is_refused(role: Role) {
+    let address = ipc_address("old-native");
+    let listener = ClientListener::bind(config(
+        &address,
+        1,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    ))
+    .await
+    .unwrap();
+    let mut engine = common::start_as(listener.handshake_address(), 0, 0, 1, role);
+    let client = listener.accept().await.unwrap();
+    assert!(!client.supports_try_add());
+    assert!(matches!(
+        client.begin_try_generate(request("old", Some(1))).await,
+        Err(Error::InvalidRequest(_))
+    ));
+    assert_eq!(client.in_flight(), vec![0]);
+    // The ordinary control reply is a socket FIFO barrier: no TryAdd may have
+    // been sent before it, even when the caller skips supports_try_add().
+    client
+        .control(ControlRequest::IsSchedulerPaused(
+            IsSchedulerPausedReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine.received.recv().await,
+        Some(EngineRequest::Control(control))
+            if matches!(*control, ControlRequest::IsSchedulerPaused(_))
+    ));
+    assert!(engine.received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn atomic_admission_capability_requires_every_registered_rank() {
+    let address = ipc_address("mixed-native");
+    let listener = ClientListener::bind(config(
+        &address,
+        2,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    ))
+    .await
+    .unwrap();
+    let _upgraded = common::start_as(listener.handshake_address(), 0, 0, 2, Role::Scheduler);
+    let _old = common::start_as(listener.handshake_address(), 1, 1, 2, Role::LegacyScheduler);
+    let client = listener.accept().await.unwrap();
+    assert!(!client.supports_try_add());
+    let mut pinned = request("pinned-upgraded", Some(1));
+    pinned.data_parallel_rank = Some(0);
+    assert!(matches!(
+        client.try_generate(pinned).await,
+        Err(Error::InvalidRequest(_))
+    ));
+    assert_eq!(client.in_flight(), vec![0, 0]);
+}
+
+#[tokio::test]
+async fn pending_atomic_ack_allows_other_rank_send_and_ordered_drain() {
+    use std::sync::Arc;
+    let (client, mut engines) = connect(2, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let client = Arc::new(client);
+    let submission = Arc::new(tokio::sync::Mutex::new(()));
+    let mut first = request("lost-ack-dp0", Some(1));
+    first.data_parallel_rank = Some(0);
+    let pending = {
+        let _send = submission.lock().await;
+        tokio::time::timeout(Duration::from_secs(5), client.begin_try_generate(first))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    let first_ack = tokio::spawn(pending.accepted());
+
+    let mut second = request("accepted-dp1", Some(1));
+    second.data_parallel_rank = Some(1);
+    let pending = {
+        let _send = submission.lock().await;
+        tokio::time::timeout(Duration::from_secs(5), client.begin_try_generate(second))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(
+        engines[1].next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    engines[1].admission_reply("accepted-dp1", "accepted");
+    let ts_client::AdmissionResult::Accepted(stream) = pending.accepted().await.unwrap() else {
+        panic!("accepted")
+    };
+    engines[1].token("accepted-dp1", Some("length"));
+    assert_eq!(collect(stream).await.len(), 1);
+
+    let draining = client.clone();
+    let drain = tokio::spawn(async move {
+        let _send = submission.lock().await;
+        draining.drain().await
+    });
+    for engine in &mut engines {
+        assert!(matches!(engine.next_received().await,
+            EngineRequest::Control(request) if matches!(*request, ControlRequest::Drain(_))));
+        engine.control_reply(ControlOutput::Drain(ts_wire::control::DrainReqOutput {
+            rid: None,
+            http_worker_ipc: None,
+            success: true,
+            message: String::new(),
+        }));
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!first_ack.is_finished());
+    first_ack.abort();
+    assert!(matches!(first_ack.await, Err(error) if error.is_cancelled()));
+    assert!(
+        matches!(engines[0].next_received().await, EngineRequest::Abort(rids) if rids == ["lost-ack-dp0"])
+    );
+    assert_eq!(client.in_flight(), vec![0, 0]);
+}
+
+#[tokio::test]
+async fn dropping_sent_admission_before_awaiting_ack_cancels_its_ready_attempt() {
+    let (client, mut engine) = ready_client("pending-owner-drop").await;
+    let mut input = request("sent-then-dropped", Some(1));
+    input.ready_generation = Some(73);
+    input.bootstrap_room = Some(91);
+    let pending = client.begin_try_generate(input).await.unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    assert_eq!(client.in_flight(), vec![1]);
+    drop(pending);
+    assert!(matches!(engine.next_received().await,
+        EngineRequest::ReadyCancel(cancel) if cancel.rid == "sent-then-dropped" && cancel.request_generation == 73));
+    assert_eq!(client.in_flight(), vec![0]);
+}
+
+#[tokio::test]
+async fn terminal_before_atomic_ack_does_not_allow_reusing_the_pending_rid() {
+    let (client, mut engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let pending = client
+        .begin_try_generate(request("pending-terminal", Some(1)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    engines[0].token("pending-terminal", Some("length"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.in_flight() != [0] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let duplicate = client
+        .begin_try_generate(request("pending-terminal", Some(1)))
+        .await;
+    assert!(matches!(duplicate, Err(Error::DuplicateRequestId(rid)) if rid == "pending-terminal"));
+    engines[0].admission_reply("pending-terminal", "accepted");
+    let ts_client::AdmissionResult::Accepted(stream) = pending.accepted().await.unwrap() else {
+        panic!("accepted")
+    };
+    assert_eq!(collect(stream).await.len(), 1);
+    let retry = client
+        .begin_try_generate(request("pending-terminal", Some(1)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    engines[0].admission_reply("pending-terminal", "busy");
+    assert!(matches!(
+        retry.accepted().await.unwrap(),
+        ts_client::AdmissionResult::Busy
+    ));
+}
+
+async fn delayed_admission_reply_cannot_own_reused_rid(status: &str) {
+    let (client, mut engine) = ready_client("reused-admission").await;
+    let old = client
+        .begin_try_generate(ready_request("reused-admission-rid", 73))
+        .await
+        .unwrap();
+    let EngineRequest::TryAdd(old_attempt) = engine.next_received().await else {
+        panic!("old atomic request");
+    };
+    drop(old);
+    assert_eq!(
+        engine.next_received().await,
+        cancel("reused-admission-rid", 73, None)
+    );
+    let current = client
+        .begin_try_generate(ready_request("reused-admission-rid", 74))
+        .await
+        .unwrap();
+    let EngineRequest::TryAdd(new_attempt) = engine.next_received().await else {
+        panic!("new atomic request");
+    };
+    assert_ne!(old_attempt.attempt_nonce, new_attempt.attempt_nonce);
+    let completion = current.accepted();
+    tokio::pin!(completion);
+
+    // The explicit control reply shares the output socket with the old ACK,
+    // so its arrival proves the client has processed that ACK without a sleep.
+    let barrier = client.drain();
+    tokio::pin!(barrier);
+    tokio::select! {
+        result = &mut barrier => panic!("unacknowledged barrier returned: {result:?}"),
+        received = engine.received.recv() => assert!(matches!(received,
+            Some(EngineRequest::Control(request)) if matches!(*request, ControlRequest::Drain(_)))),
+    }
+    engine.admission_reply_with_nonce("reused-admission-rid", &old_attempt.attempt_nonce, status);
+    engine.control_reply(ControlOutput::Drain(ts_wire::control::DrainReqOutput {
+        rid: None,
+        http_worker_ipc: None,
+        success: true,
+        message: String::new(),
+    }));
+    assert_eq!(barrier.await.unwrap().len(), 1);
+    tokio::select! {
+        biased;
+        result = &mut completion => panic!("old {status} completed a new admission: {}", result.is_ok()),
+        () = std::future::ready(()) => {},
+    }
+    assert_eq!(client.in_flight(), [1]);
+    engine.admission_reply("reused-admission-rid", "accepted");
+    let ts_client::AdmissionResult::Accepted(stream) = completion.await.unwrap() else {
+        panic!("only the new native ACK may accept the new request")
+    };
+    drop(stream);
+    assert_eq!(
+        engine.next_received().await,
+        cancel("reused-admission-rid", 74, None)
+    );
+    assert_eq!(client.in_flight(), [0]);
+}
+
+#[tokio::test]
+async fn delayed_busy_cannot_own_reused_admission() {
+    delayed_admission_reply_cannot_own_reused_rid("busy").await;
+}
+
+#[tokio::test]
+async fn delayed_accepted_cannot_own_reused_admission() {
+    delayed_admission_reply_cannot_own_reused_rid("accepted").await;
+}
+
+#[tokio::test]
+async fn delayed_rejected_cannot_own_reused_admission() {
+    delayed_admission_reply_cannot_own_reused_rid("rejected").await;
+}
+
+#[tokio::test]
+async fn admission_reply_must_match_both_selected_engine_and_attempt_nonce() {
+    let handshake = ipc_address("admission-producer-match");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &handshake,
+        2,
+        Routing::BootstrapRoom,
+    )));
+    let mut engines = vec![
+        common::start_as(&handshake, 0, 0, 2, Role::Ready("nonce-dp0")),
+        common::start_as(&handshake, 1, 1, 2, Role::Ready("nonce-dp1")),
+    ];
+    let client = connecting.await.unwrap().unwrap();
+    let mut request = ready_request("nonce-route", 97);
+    request.data_parallel_rank = Some(0);
+    let pending = client.begin_try_generate(request).await.unwrap();
+    let EngineRequest::TryAdd(attempt) = engines[0].next_received().await else {
+        panic!("atomic request")
+    };
+    let completion = pending.accepted();
+    tokio::pin!(completion);
+    let barrier = client.drain();
+    tokio::pin!(barrier);
+    for engine in &mut engines {
+        tokio::select! {
+            result = &mut barrier => panic!("unacknowledged barrier returned: {result:?}"),
+            received = engine.received.recv() => assert!(matches!(received,
+                Some(EngineRequest::Control(request)) if matches!(*request, ControlRequest::Drain(_)))),
+        }
+    }
+    engines[0].admission_reply_with_nonce("nonce-route", "a-different-attempt", "accepted");
+    engines[1].admission_reply_with_nonce("nonce-route", &attempt.attempt_nonce, "busy");
+    for engine in &engines {
+        engine.control_reply(ControlOutput::Drain(ts_wire::control::DrainReqOutput {
+            rid: None,
+            http_worker_ipc: None,
+            success: true,
+            message: String::new(),
+        }));
+    }
+    assert_eq!(barrier.await.unwrap().len(), 2);
+    tokio::select! {
+        biased;
+        result = &mut completion => panic!("foreign ACK completed admission: {}", result.is_ok()),
+        () = std::future::ready(()) => {},
+    }
+    assert_eq!(client.in_flight(), [1, 0]);
+    engines[0].admission_reply_with_nonce("nonce-route", &attempt.attempt_nonce, "accepted");
+    let ts_client::AdmissionResult::Accepted(stream) = completion.await.unwrap() else {
+        panic!("accepted")
+    };
+    drop(stream);
+    assert_eq!(
+        engines[0].next_received().await,
+        cancel("nonce-route", 97, None)
+    );
+    assert_eq!(client.in_flight(), [0, 0]);
+}
+
+#[tokio::test]
+async fn atomic_retirement_keeps_its_ticket_after_cancel_and_busy_is_an_error_not_a_receipt() {
+    let address = ipc_address("retirement-atomic");
+    let client = tokio::spawn(EngineClient::connect(config(
+        &address,
+        1,
+        Routing::BootstrapRoom,
+    )));
+    let mut engine = common::start_as(&address, 0, 0, 1, Role::RetirementReady("retiring-native"));
+    let client = client.await.unwrap().unwrap();
+    client.enable_request_retirement(2).unwrap();
+    let mut input = ready_request("retiring-atomic", 17);
+    input.retirement_nonce = Some("caller-retirement-nonce".into());
+    let (pending, ticket) = client
+        .begin_try_generate_with_retirement(input)
+        .await
+        .unwrap();
+    let EngineRequest::TryAdd(attempt) = engine.next_received().await else {
+        panic!("the same atomic submission path");
+    };
+    assert_eq!(
+        attempt.request.retirement_nonce.as_deref(),
+        Some("caller-retirement-nonce")
+    );
+    assert_ne!(attempt.attempt_nonce, "caller-retirement-nonce");
+    engine.admission_installed("retiring-atomic", 23);
+    let ts_client::AdmissionResult::Accepted(stream) = pending.accepted().await.unwrap() else {
+        panic!("native accepted");
+    };
+    drop(stream);
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::ReadyCancel(_)
+    ));
+    assert!(matches!(
+        ticket.wait(Duration::ZERO).await,
+        Err(Error::RetirementTimeout { .. })
+    ));
+    let receipt = ts_wire::RequestRetired {
+        rid: "retiring-atomic".into(),
+        retirement_nonce: "caller-retirement-nonce".into(),
+        admission_id: 23,
+        observer_id: "retiring-native".into(),
+        producer_engine_index: 0,
+        replica_ranks: vec![0],
+        outcome: "cancelled".into(),
+        remaining: Default::default(),
+        claim: None,
+        observed_at_unix_ms: 123,
+        retired_preparations: Vec::new(),
+    };
+    engine.retired(receipt.clone());
+    assert_eq!(ticket.wait(Duration::from_secs(2)).await.unwrap(), receipt);
+    assert_eq!(client.next_retired_notice().await.unwrap(), receipt);
+    let (pending, refused) = client
+        .begin_try_generate_with_retirement(ready_request("busy-retirement", 18))
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    engine.admission_reply("busy-retirement", "busy");
+    assert!(matches!(
+        pending.accepted().await.unwrap(),
+        ts_client::AdmissionResult::Busy
+    ));
+    assert!(matches!(
+        refused.wait(Duration::from_secs(2)).await,
+        Err(Error::Unavailable(StreamError::RetirementRefused(_)))
+    ));
+}
+
+#[tokio::test]
+async fn cancelling_before_atomic_acceptance_keeps_late_native_enrollment_bound_to_the_ticket() {
+    let address = ipc_address("retirement-early-cancel");
+    let client = tokio::spawn(EngineClient::connect(config(
+        &address,
+        1,
+        Routing::BootstrapRoom,
+    )));
+    let mut engine = common::start_as(&address, 0, 0, 1, Role::RetirementReady("late-native"));
+    let client = client.await.unwrap().unwrap();
+    client.enable_request_retirement(2).unwrap();
+    let mut input = ready_request("cancel-before-accept", 17);
+    input.retirement_nonce = Some("retire-before-accept".into());
+    let (pending, ticket) = client
+        .begin_try_generate_with_retirement(input)
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    drop(pending);
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::ReadyCancel(_)
+    ));
+    // The admission waiter is gone, but its original atomic-to-retirement binding
+    // must survive so an ACK from this exact cancelled send can still be verified.
+    engine.admission_installed("cancel-before-accept", 31);
+    let receipt = ts_wire::RequestRetired {
+        rid: "cancel-before-accept".into(),
+        retirement_nonce: "retire-before-accept".into(),
+        admission_id: 31,
+        observer_id: "late-native".into(),
+        producer_engine_index: 0,
+        replica_ranks: vec![0],
+        outcome: "cancelled".into(),
+        remaining: Default::default(),
+        claim: None,
+        observed_at_unix_ms: 123,
+        retired_preparations: Vec::new(),
+    };
+    engine.retired(receipt.clone());
+    assert_eq!(ticket.wait(Duration::from_secs(2)).await.unwrap(), receipt);
+    assert_eq!(client.next_retired_notice().await.unwrap(), receipt);
+}
+
+#[tokio::test]
+async fn a_late_hello_after_consumed_native_retirement_cannot_reopen_the_ticket_on_the_wire() {
+    let address = ipc_address("retirement-late-hello");
+    let client = tokio::spawn(EngineClient::connect(config(
+        &address,
+        1,
+        Routing::BootstrapRoom,
+    )));
+    let engine = common::start_as(&address, 0, 0, 1, Role::RetirementReady("target-native"));
+    let client = client.await.unwrap().unwrap();
+    client.enable_request_retirement(1).unwrap();
+    let claim = ready_claim("imported", "source-native", "target-native");
+    let mut notice = ts_wire::ReadyNotice {
+        kind: "RetirementEnrolled".into(),
+        claim: claim.clone(),
+        reply_route: "test-route".into(),
+        prefix_end_seq: 1,
+        migration: None,
+        producer_engine_index: None,
+        retirement_nonce: Some("import-nonce".into()),
+    };
+    engine.ready_notice(notice.clone());
+    assert_eq!(
+        client.next_ready_notice().await.unwrap().kind,
+        "RetirementEnrolled"
+    );
+    let ticket = client
+        .observe_executor_retirement(0, &claim, "import-nonce")
+        .unwrap();
+    let proof = ts_wire::RequestRetired {
+        rid: "imported".into(),
+        retirement_nonce: "import-nonce".into(),
+        admission_id: claim.reservation_id,
+        observer_id: "target-native".into(),
+        producer_engine_index: 0,
+        replica_ranks: vec![0],
+        outcome: "cancelled".into(),
+        remaining: Default::default(),
+        claim: Some(claim),
+        observed_at_unix_ms: 123,
+        retired_preparations: Vec::new(),
+    };
+    engine.retired(proof.clone());
+    assert_eq!(ticket.wait(Duration::from_secs(2)).await.unwrap(), proof);
+    assert_eq!(client.next_retired_notice().await.unwrap(), proof);
+    notice.kind = "ExecutorHello".into();
+    engine.ready_notice(notice);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), client.next_ready_notice())
+            .await
+            .is_err(),
+        "an old hello cannot be forwarded as a new executor enrollment"
+    );
+    let (_pending, _ticket) = client
+        .begin_try_generate_with_retirement(ready_request("fresh-after-late-hello", 18))
+        .await
+        .expect("the consumed old ticket cannot occupy the only tracking slot again");
+}
+
 #[test]
 fn consuming_output_rows_preserves_request_timing_and_legacy_missing_values() {
     use ts_wire::BatchTokenIDOutSlim;

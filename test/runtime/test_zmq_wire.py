@@ -37,8 +37,11 @@ from transformers import PretrainedConfig
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
     AbortReq,
+    AdmissionReply,
+    MsgpackDecoder,
     MsgpackEncoder,
     TokenizedGenerateReqInput,
+    TryAddReqInput,
 )
 from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
@@ -86,6 +89,27 @@ def test_generate_request_roundtrip():
     assert io.sampling_params.seed == 1234
 
 
+@pytest.mark.parametrize("nonce", [None, 7])
+def test_atomic_admission_requires_a_string_attempt_identity(nonce):
+    raw_request = msgspec.msgpack.decode(_encode_payload(_make_request()))
+    malformed = msgspec.msgpack.encode(["TryAddReqInput", nonce, raw_request])
+    with pytest.raises(msgspec.ValidationError):
+        MsgpackDecoder(TryAddReqInput).decode([malformed])
+    malformed_reply = msgspec.msgpack.encode(
+        ["AdmissionReply", "r1", 0, nonce, "busy", None]
+    )
+    with pytest.raises(msgspec.ValidationError):
+        MsgpackDecoder(AdmissionReply).decode([malformed_reply])
+
+
+def test_atomic_admission_rejects_pre_nonce_messages():
+    with pytest.raises(msgspec.ValidationError):
+        MsgpackDecoder(TryAddReqInput).decode([_encode_payload(_make_request())])
+    old_reply = msgspec.msgpack.encode(["AdmissionReply", "r1", 0, "busy", None])
+    with pytest.raises(msgspec.ValidationError):
+        MsgpackDecoder(AdmissionReply).decode([old_reply])
+
+
 def test_decode_resolves_seed_and_normalizes():
     # The pickle path's input processor runs resolve_seed + normalize; the
     # msgpack path must do the same after decode. Pin the side effects:
@@ -118,7 +142,7 @@ def test_generate_request_is_tagged_positional_tuple():
     raw = msgspec.msgpack.decode(_encode_payload(req))
     assert isinstance(raw, list)
     assert raw[0] == "TokenizedGenerateReqInput"
-    assert len(raw) == 25  # tag + 24 fields (data_parallel_rank appended last)
+    assert len(raw) == 35  # tag plus all fields through admission_session
     assert raw[1] == "x"  # rid
     assert raw[2] is None  # http_worker_ipc
     assert raw[3] is None  # input_text
@@ -126,15 +150,33 @@ def test_generate_request_is_tagged_positional_tuple():
     assert isinstance(raw[5], list) and len(raw[5]) == 29  # SamplingParams
     assert raw[6] is False  # return_logprob
     assert raw[10] is True  # stream
+    assert raw[33] is None  # optional native retirement receipt
+    assert raw[34] is None  # optional ordinary Add session identity
 
 
-def test_the_dp_pin_rides_last():
-    # The wire is append-only: the attention-DP pin, the newest field, stays
-    # the request's last element.
+def test_ready_ingress_extends_the_existing_positional_wire():
     req = _make_request(rid="x", input_ids=[9])
     req.data_parallel_rank = 3
     raw = msgspec.msgpack.decode(_encode_payload(req))
-    assert raw[-1] == 3
+    assert raw[24] == 3
+    assert raw[25:] == [None, None, [], None, None, None, None, None, None, None]
+    req.ready_generation = 2
+    req.ready_deadline_unix_ms = 9000
+    req.ready_reply_route = "results/attempt-2"
+    req.retirement_nonce = "attempt-2:decode"
+    assert msgspec.msgpack.decode(_encode_payload(req))[30:] == [
+        2,
+        9000,
+        "results/attempt-2",
+        "attempt-2:decode",
+        None,  # ordinary Add session is independent of D Ready metadata
+    ]
+    previous = msgspec.msgpack.encode(raw[:30])
+    [decoded] = zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_ADD, previous])
+    assert decoded.data_parallel_rank == 3
+    assert decoded.ready_generation is None
+    assert decoded.retirement_nonce is None
+    assert decoded.admission_session is None
 
 
 def test_sampling_params_wire_order():

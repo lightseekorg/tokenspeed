@@ -248,6 +248,50 @@ class _Outbox:
         self.calls.append("restore_registration")
 
 
+@pytest.mark.parametrize(
+    "first,second,accepted",
+    [
+        (None, None, True),
+        (
+            "fa3_mha_decode_with_kvcache_single_split",
+            "fa3_mha_decode_with_kvcache_single_split",
+            True,
+        ),
+        (None, "fa3_mha_decode_with_kvcache_single_split", False),
+        ("fa3_mha_decode_with_kvcache_single_split", None, False),
+        (
+            "fa3_mha_decode_with_kvcache_single_split",
+            "fa3_mha_decode_with_kvcache",
+            False,
+        ),
+    ],
+)
+def test_bootstrap_rejects_mha_decode_override_mismatch(first, second, accepted):
+    server = BootstrapServer(0, cache_layouts=True)
+    try:
+        for rank, override in enumerate((first, second)):
+            settings = _prefill_settings(
+                _server_args(server.port), _kv_args(rank), _topology(rank), "127.0.0.1"
+            )
+            payload = json.loads(settings.bootstrap_payload)
+            wire = json.loads(payload["cache_layout"])
+            # Build the additive wire field explicitly so the old native
+            # parser's silent acceptance is exercised by the regression.
+            if override is not None:
+                wire["mha_decode_kernel_override"] = override
+            payload["cache_layout"] = json.dumps(wire)
+            status, body = _http(
+                settings.bootstrap_url, body={**payload, "rank_port": 7000 + rank}
+            )
+            if rank == 0 or accepted:
+                assert status == 200, body
+            else:
+                assert status == 500, body
+                assert "incompatible layouts" in body
+    finally:
+        server.close()
+
+
 def test_prefill_settings_publish_the_logical_layout_and_keep_the_landing_one():
     server = BootstrapServer(0, cache_layouts=True)
     try:
@@ -325,6 +369,7 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
             retirement_timeout_s=None,
             heartbeat_interval_s=5.0,
             heartbeat_max_failures=2,
+            ready_write_tasks=0,
         ),
     )
     assert decode.mode == "decode"

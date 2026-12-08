@@ -161,6 +161,11 @@ from tokenspeed.runtime.multimodal.inputs import (
     multimodal_context_for_forward,
 )
 from tokenspeed.runtime.multimodal.shm_transport import prepare_shm_features
+from tokenspeed.runtime.pd.admission_sessions import (
+    AdmissionSessionSettings,
+    session_settings,
+)
+from tokenspeed.runtime.pd.decode_ready import ReadySettings, settings_for_rank
 from tokenspeed.runtime.pd.host_peer import (
     build_host_peer,
     enable_mooncake_ipv6_for_host,
@@ -615,6 +620,8 @@ class HostConfig:
     handshake_address: str
     engine_index: int
     ready_response: bytes
+    decode_ready: ReadySettings | None
+    admission_sessions: AdmissionSessionSettings | None
     in_flight_depth: int
     vocab_size: int
     eos_token_ids: tuple[int, ...]
@@ -1090,7 +1097,7 @@ class HostDataPlane:
         """Forget requests that ended. Their grammar matchers and
         shared-memory features go behind every forward launched before this,
         the ones that may read them."""
-        requests = [(rid, self._requests.pop(rid)) for rid in rids]
+        requests = [(rid, self._requests[rid]) for rid in rids]
         retirement_slots = []
         if retirement_id is not None:
             retirement_slots = [
@@ -1106,8 +1113,6 @@ class HostDataPlane:
             )
             for _, request in requests
         ):
-            # A release is a data-plane task: it runs behind a drafter's
-            # pending round.
             self._device.settle()
         if retirement_id is not None:
             self._device.retire_replay(retirement_id, retirement_slots)
@@ -1118,16 +1123,12 @@ class HostDataPlane:
                 )
             if request.grammar is not None:
                 request.grammar.release()
+                # Later SHM cleanup can fail: retry must not free this matcher twice.
+                request.grammar = None
             features = request.multimodal_inputs
             if features is not None and features.has_pending_shm_features():
-                try:
-                    features.release_shm_features()
-                except Exception:
-                    # Nothing waits on the release: log the leak rather than
-                    # stop serving.
-                    logger.exception(
-                        f"releasing the shared-memory features of {rid} failed"
-                    )
+                features.release_shm_features()
+            del self._requests[rid]
 
     def land(
         self,
@@ -1805,7 +1806,22 @@ class HostBootstrap:
                 if server_args.reasoning_parser
                 else None
             )
+            decode_ready = None
+            if server_args.disaggregation_mode == "decode":
+                decode_ready = settings_for_rank(
+                    server_args,
+                    device.transfer,
+                    tokenizer,
+                    max_batch_size,
+                    max_resident_requests,
+                )
+                if decode_ready is not None:
+                    ready_response.instance_id = decode_ready.instance_id
             self.config = HostConfig(
+                decode_ready=decode_ready,
+                admission_sessions=session_settings(
+                    server_args.request_admission_session_config, decode_ready
+                ),
                 handshake_address=server_args.zmq_handshake_endpoint(),
                 engine_index=server_args.zmq_engine_index + dp_rank,
                 ready_response=zmq_wire.encode(ready_response),

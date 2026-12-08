@@ -177,6 +177,7 @@ class TestPrefillCaptureArgsTest:
             query_shard_size=1,
             query_shard_rank=0,
             enable_memory_saver=False,
+            requires_forward_coordination=False,
             enable_dp_local_cuda_graph=False,
         )
         with pytest.raises((TypeError), match=("prefill_graph_capture_batch_sizes")):
@@ -1743,6 +1744,7 @@ class TestPrefillRoleGraphsTest:
             query_shard_size=1,
             query_shard_rank=0,
             enable_memory_saver=False,
+            requires_forward_coordination=False,
             prefill_graph_max_tokens=256,
             acl_graph_memory_policy="discard",
         )

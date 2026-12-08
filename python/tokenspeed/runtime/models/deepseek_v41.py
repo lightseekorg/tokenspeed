@@ -147,6 +147,7 @@ from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
 )
+from tokenspeed.runtime.execution.numerical_choices import ModelDecodeNumerics
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     DeepseekV41AttentionBackend,
@@ -1404,7 +1405,20 @@ def _row_plan(layer_id: int, ced_decoder_start: int, ctx: ForwardContext) -> V41
     return V41RowPlan(view.metadata, view.metadata, None, None, None)
 
 
-class DeepseekV41Attention(nn.Module):
+class DeepseekV41Attention(nn.Module, ModelDecodeNumerics):
+    def ready_decode_numerical_facts(self) -> tuple[tuple[str, object], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        # Ready admits unsharded cache owners. The prepared projection, not
+        # the cache dtype alone, selects the fused attention entry.
+        if self.fused_q_weight is not None and len(self.mapping.attn.qcp_group) == 1:
+            operation = "dsv41_selected_attention_fp8"
+        elif current_platform().is_cdna4 or current_platform().is_cdna5:
+            operation = "dsv41_selected_attention_rope"
+        else:
+            operation = "dsv41_selected_attention"
+        return (kernel_choice("attention", operation, None),)
+
     def __init__(
         self,
         config,

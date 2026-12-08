@@ -223,6 +223,7 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
         router_aux_loss_coef=0.001,
         mlp_only_layers=[],
         layer_types=None,
+        full_attention_interval: int | None = None,
         **kwargs,
     ):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
@@ -231,6 +232,9 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
+        self.full_attention_interval = full_attention_interval
+        self._configured_layer_types: tuple[str, ...] | None = None
+        self.layer_types = layer_types
         self.num_attention_heads = num_attention_heads
         self.num_key_value_heads = num_key_value_heads
         self.hidden_act = hidden_act
@@ -265,6 +269,20 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
 
     @property
     def layers_block_type(self):
+        if self._configured_layer_types is not None:
+            if len(self._configured_layer_types) != self.num_hidden_layers:
+                raise ValueError("layer_types must describe every decoder layer")
+            return [
+                HybridLayerType.full_attention.value if kind == FULL_ATTENTION else kind
+                for kind in self._configured_layer_types
+            ]
+        if (
+            type(self.full_attention_interval) is not int
+            or self.full_attention_interval <= 0
+        ):
+            raise ValueError(
+                "Qwen3.5 requires explicit layer_types or a positive full_attention_interval"
+            )
         layer_type_list = []
 
         for layer_index in range(self.num_hidden_layers):
@@ -277,15 +295,12 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
 
     @property
     def layer_types(self):
-        """Per-layer cache-group labels: "full_attention" / "linear_attention".
-
-        Same interleaving as ``layers_block_type``, translated to the label
-        vocabulary of ``cache_spec`` (``HybridLayerType.full_attention``
-        serializes as the checkpoint's "attention", which the KV-cache layer
-        has no retention entry for). A property rather than an ``__init__``
-        attribute because NextN drafts overwrite ``full_attention_interval``
-        after construction (models/qwen3_5_nextn.py).
-        """
+        """The checkpoint schedule; None leaves a metadata-only config unspecified."""
+        if (
+            self._configured_layer_types is None
+            and self.full_attention_interval is None
+        ):
+            return None
         return [
             (
                 FULL_ATTENTION
@@ -294,6 +309,24 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
             )
             for layer_type in self.layers_block_type
         ]
+
+    @layer_types.setter
+    def layer_types(self, value: list[str] | None) -> None:
+        if value is not None and (
+            len(value) != self.num_hidden_layers
+            or any(kind not in (FULL_ATTENTION, "linear_attention") for kind in value)
+        ):
+            raise ValueError(
+                "layer_types must contain one full_attention or linear_attention label per layer"
+            )
+        self._configured_layer_types = None if value is None else tuple(value)
+
+    def to_dict(self):
+        result = super().to_dict()
+        result.pop("_configured_layer_types", None)
+        if self._configured_layer_types is not None:
+            result["layer_types"] = list(self._configured_layer_types)
+        return result
 
     @property
     def linear_layer_ids(self):

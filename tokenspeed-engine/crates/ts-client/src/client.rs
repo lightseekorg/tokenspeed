@@ -27,7 +27,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -39,8 +39,8 @@ use tokio::{
 };
 use tracing::{debug, warn};
 use ts_wire::{
-    frames::{REQUEST_ADD, REQUEST_CONTROL, REQUEST_ENCODE},
-    output::{FinishDetails, PromptTopLogprobs, TopLogprobs},
+    frames::{REQUEST_ADD, REQUEST_CONTROL, REQUEST_ENCODE, REQUEST_TRY_ADD},
+    output::{FinishDetails, PromptTopLogprobs, ReadyLoadReport, TopLogprobs},
     BatchTokenIDOutSlim, ControlOutput, ControlRequest, EncodeRequest, EngineOutput, EngineRequest,
     RequestOutput, StrOrList, TokenizedGenerateReqInput,
 };
@@ -55,6 +55,9 @@ use crate::{
 /// One step of a request's output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputChunk {
+    /// Ready attempt and accepted executor. The cumulative completion count
+    /// is the inclusive token sequence end within this attempt.
+    pub ready_output: Option<ts_wire::ReadyOutputIdentity>,
     /// Token ids generated this step.
     pub output_ids: Vec<i32>,
     /// The finish type (`"stop"`, `"length"`, `"abort"`) on the last chunk.
@@ -126,6 +129,7 @@ impl OutputChunk {
         Ok(rids.into_iter().enumerate().map(move |(i, rid)| {
             let reason = take(&mut batch.finished_reasons, i);
             let chunk = Self {
+                ready_output: take(&mut batch.ready_outputs, i),
                 request_timing: take(&mut batch.request_timing, i),
                 output_full_vocab_topk: take(&mut batch.output_full_vocab_topk, i).to_vec(),
                 output_ids: take(&mut batch.output_ids, i),
@@ -169,6 +173,7 @@ impl From<&RequestOutput<'_>> for OutputChunk {
             pair.map(|(a, b)| (a.to_vec(), b.to_vec()))
         }
         Self {
+            ready_output: row.ready_output.cloned(),
             request_timing: row.request_timing.cloned(),
             output_ids: row.output_ids.to_vec(),
             finish_reason: row.finish_reason.map(str::to_owned),
@@ -190,7 +195,7 @@ impl From<&RequestOutput<'_>> for OutputChunk {
 }
 
 /// An engine's latest scheduler load, as reported with its outputs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineLoad {
     /// Running requests.
     pub num_running: i64,
@@ -206,14 +211,9 @@ pub struct EngineLoad {
     pub num_resident_tokens: Option<i64>,
     /// Pending uncached prompt work; absent on older engines.
     pub num_waiting_uncached_tokens: Option<i64>,
+    /// The version and native occupancy of a participating Ready engine.
+    pub ready_load: Option<ReadyLoadReport>,
     received_at: Option<Instant>,
-}
-
-impl EngineLoad {
-    /// Reported within `max_age`.
-    fn received_within(&self, max_age: Duration) -> bool {
-        self.received_at.is_some_and(|at| at.elapsed() < max_age)
-    }
 }
 
 type StreamItem = std::result::Result<OutputChunk, StreamError>;
@@ -241,7 +241,90 @@ impl Engine {
     }
 }
 
+impl Engine {
+    fn observe_load(&self, batch: &BatchTokenIDOutSlim) {
+        let mut load = lock(&self.load);
+        match &batch.ready_load {
+            Some(report) => {
+                if !self.info.ready.takes_ready_requests()
+                    || report.instance_id != self.info.ready.instance_id
+                    || report.report_version == 0
+                    || report.observed_at_unix_ms == 0
+                    || load
+                        .ready_load
+                        .as_ref()
+                        .is_some_and(|old| old.report_version >= report.report_version)
+                {
+                    return;
+                }
+            }
+            None if self.info.ready.takes_ready_requests() => return,
+            None => {}
+        }
+        *load = EngineLoad {
+            num_running: batch.num_running,
+            num_waiting: batch.num_waiting,
+            kv_active_pages: batch.kv_active_pages,
+            kv_total_pages: batch.kv_total_pages,
+            kv_used_pages: batch.kv_used_pages,
+            num_resident_tokens: batch.num_resident_tokens,
+            num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
+            ready_load: batch.ready_load.clone(),
+            received_at: Some(Instant::now()),
+        };
+    }
+}
+
+/// Ready v1 streams one token per chunk without logprobs.
+const MAX_READY_OUTPUT_CHUNKS: usize = 64;
+
+// One logical request may span two engines on this same connection. The
+// submitted stage retains its own stream and load count until LandingReleased.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Submitted,
+    Imported,
+}
+
+#[derive(Default)]
+struct Stages {
+    submitted: Option<Pending>,
+    imported: Option<Pending>,
+}
+
+impl Stages {
+    fn slot(&mut self, stage: Stage) -> &mut Option<Pending> {
+        match stage {
+            Stage::Submitted => &mut self.submitted,
+            Stage::Imported => &mut self.imported,
+        }
+    }
+
+    fn output_stage(&self, engine: Option<usize>) -> Stage {
+        if self
+            .imported
+            .as_ref()
+            .is_some_and(|p| Some(p.engine) == engine)
+        {
+            Stage::Imported
+        } else {
+            Stage::Submitted
+        }
+    }
+}
+
+type Registrations = HashMap<String, Stages>;
+
 struct Pending {
+    // The submitted handle ceases to own cancellation after the same client
+    // binds the remote executor. Only a stage terminal removes that entry.
+    handed_off: bool,
+    cancelled: bool,
+    queued: Arc<AtomicUsize>,
+    claim: Option<ts_wire::ReadyClaim>,
+    accepted: bool,
+    generation: Option<u64>,
+    delivered_sequence: i64,
     engine: usize,
     tx: mpsc::UnboundedSender<StreamItem>,
     // Counts from the latest output, used when the client ends the stream.
@@ -255,6 +338,12 @@ struct Pending {
 impl Pending {
     fn abort_chunk(&self) -> OutputChunk {
         OutputChunk {
+            ready_output: self
+                .generation
+                .map(|request_generation| ts_wire::ReadyOutputIdentity {
+                    request_generation,
+                    claim: self.claim.clone(),
+                }),
             output_ids: Vec::new(),
             finish_reason: Some("abort".to_owned()),
             prompt_tokens: self.prompt_tokens,
@@ -275,10 +364,58 @@ impl Pending {
     }
 }
 
+impl Pending {
+    fn cancellation(&self, rid: &str) -> EngineRequest {
+        match self.generation {
+            Some(request_generation) => {
+                EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+                    rid: rid.to_owned(),
+                    request_generation,
+                    claim: self.claim.clone(),
+                }))
+            }
+            None => EngineRequest::Abort(vec![rid.to_owned()]),
+        }
+    }
+}
+
 /// A control operation awaiting every engine's reply.
 struct ControlWaiter {
     replies: Vec<ControlOutput>,
     done: oneshot::Sender<Vec<ControlOutput>>,
+}
+
+/// A partially sent mutation has an unknown DP-wide outcome. The owned turn
+/// closes further admission on send failure or cancellation, but ends before
+/// waiting for ACKs so a caller may bound that wait without closing the route.
+struct ControlBroadcast<'a> {
+    shared: &'a Shared,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+    completed: bool,
+}
+
+impl ControlBroadcast<'_> {
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ControlBroadcast<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.shared.close(StreamError::Transport(
+                "mutating control broadcast did not reach every engine; its DP-wide outcome is unknown".to_owned(),
+            ));
+        }
+    }
+}
+
+struct AdmissionWaiter {
+    engine: usize,
+    attempt_nonce: String,
+    queued: Arc<AtomicUsize>,
+    retirement_nonce: Option<String>,
+    done: oneshot::Sender<ts_wire::AdmissionReply>,
 }
 
 struct Shared {
@@ -287,12 +424,19 @@ struct Shared {
     routing: Routing,
     send_timeout: Duration,
     input: RouterSendHalf,
-    requests: Mutex<HashMap<String, Pending>>,
+    requests: Mutex<Registrations>,
+    admissions: Mutex<HashMap<String, AdmissionWaiter>>,
+    migrations: Mutex<crate::migration::MigrationHistory>,
+    retirements: crate::retirement::Registry,
+    admission_sessions: Arc<crate::admission_session::Registry>,
     /// The control operation in flight per reply tag: replies carry no
     /// engine or request id, so one operation of a kind is out at a time.
     controls: Mutex<HashMap<&'static str, ControlWaiter>>,
     /// Serializes the control operations of each kind.
     control_turns: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>,
+    /// One complete mutating broadcast at a time, never held while replies wait.
+    /// Different DP engines must observe Drain and later mutations in one order.
+    control_broadcast: tokio::sync::Mutex<()>,
     /// The first reason the client closed, also the flag that refuses new
     /// requests once set. A watch channel publishes it to supervisors that
     /// would otherwise learn of the close only from a failed request.
@@ -306,6 +450,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn atomic_admission_compatible(ready: &ts_wire::EngineCoreReadyResponse) -> bool {
+    ready.takes(REQUEST_TRY_ADD)
+        && [
+            ("TryAddReqInput", ts_wire::TryAddReqInput::FIELDS),
+            ("AdmissionReply", ts_wire::AdmissionReply::FIELDS),
+        ]
+        .into_iter()
+        .all(|(name, expected)| {
+            ready.positional_layouts.get(name).is_some_and(|fields| {
+                fields
+                    .iter()
+                    .map(String::as_str)
+                    .eq(expected.iter().copied())
+            })
+        })
 }
 
 /// Whether the engine publishes load on its output wire: every engine that
@@ -421,50 +582,148 @@ impl Shared {
         }
     }
 
-    /// Remove only this admission. A finished stream can outlive its map
-    /// entry, and must never remove a later request using the same id.
-    fn forget(&self, rid: &str, tx: &mpsc::UnboundedSender<StreamItem>) -> Option<Pending> {
-        let mut requests = lock(&self.requests);
-        if !requests.get(rid)?.tx.same_channel(tx) {
-            return None;
+    /// Remove one stage and its routing load while holding the request lock.
+    fn remove(&self, requests: &mut Registrations, rid: &str, stage: Stage) -> Option<Pending> {
+        let stages = requests.get_mut(rid)?;
+        let pending = stages.slot(stage).take()?;
+        if stages.submitted.is_none() && stages.imported.is_none() {
+            requests.remove(rid);
         }
-        let pending = requests.remove(rid).expect("matched above");
         self.engines[pending.engine]
             .in_flight
             .fetch_sub(1, Ordering::Relaxed);
         Some(pending)
     }
 
-    /// Send the abort and return the original sender for matching the request.
-    async fn send_abort(&self, rid: &str) -> Result<Option<mpsc::UnboundedSender<StreamItem>>> {
-        let (engine, tx) = match lock(&self.requests).get(rid) {
-            Some(pending) => (pending.engine, pending.tx.clone()),
-            None => return Ok(None),
-        };
-        let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
-        self.send(engine, frames).await?;
-        Ok(Some(tx))
+    /// A stale stream must never unregister a later use of its request id.
+    fn forget(&self, rid: &str, stage: Stage, queued: &Arc<AtomicUsize>) -> Option<Pending> {
+        let mut requests = lock(&self.requests);
+        let current = requests.get_mut(rid)?.slot(stage).as_ref()?;
+        if current.handed_off || !Arc::ptr_eq(&current.queued, queued) {
+            return None;
+        }
+        self.remove(&mut requests, rid, stage)
     }
 
-    fn dispatch(&self, batch: BatchTokenIDOutSlim) {
+    /// Cancel the execution owner and any source this client still holds.
+    /// The exact claim guards a later occupancy if the caller lost the race
+    /// with LandingReleased and a new admission.
+    fn cancel_removed(
+        self: &Arc<Self>,
+        requests: &mut Registrations,
+        rid: &str,
+        stage: Stage,
+        removed: &Pending,
+    ) {
+        let mut targets = vec![(removed.engine, removed.cancellation(rid))];
+        if stage == Stage::Imported {
+            let source = requests
+                .get_mut(rid)
+                .and_then(|s| s.submitted.as_mut())
+                .filter(|p| p.handed_off && p.claim == removed.claim);
+            if let Some(source) = source {
+                source.cancelled = true;
+                targets.push((source.engine, source.cancellation(rid)));
+            }
+        }
+        let shared = self.clone();
+        let rid = rid.to_owned();
+        self.runtime.spawn(async move {
+            for (engine, cancel) in targets {
+                if let Err(error) = shared.send(engine, cancel.to_frames()).await {
+                    warn!(rid,%error,"failed to cancel a retired request stream");
+                }
+            }
+        });
+    }
+
+    /// The engine stamps its own index before sending over the group's shared
+    /// output socket. Verify the registered incarnation before changing a stream
+    /// or publishing a control notice to the adapter.
+    fn ready_producer_matches(&self, notice: &ts_wire::ReadyNotice) -> bool {
+        let Some(index) = notice.producer_engine_index else {
+            return notice.migration.is_none();
+        };
+        let Some(engine) = index
+            .checked_sub(self.first_engine_index)
+            .and_then(|i| self.engines.get(usize::from(i)))
+        else {
+            return false;
+        };
+        let ready = &engine.info.ready;
+        if !ready.takes_ready_requests() {
+            return false;
+        }
+        let id = &ready.instance_id;
+        let role_matches = match notice.kind.as_str() {
+            "ClaimConfirmed" | "Failed" | "LandingReleased" => id == &notice.claim.landing_id,
+            "ExecutorHello" | "RetirementEnrolled" => id == &notice.claim.executor_id,
+            "Migration" => notice.migration.is_some(),
+            _ => true,
+        };
+        role_matches
+            && notice.migration.as_ref().is_none_or(|delta| {
+                delta.version == 1
+                    && !delta.stages.is_empty()
+                    && delta.stages.len() <= 6
+                    && delta
+                        .stages
+                        .iter()
+                        .all(|stage| &stage.observer_id == id && stage.is_valid_for(&notice.claim))
+            })
+    }
+
+    fn observe_ready(&self, notice: &ts_wire::ReadyNotice) {
+        if notice.migration.is_some() {
+            lock(&self.migrations).observe(notice);
+        }
+        let claim = &notice.claim;
+        let mut requests = lock(&self.requests);
+        if notice.kind == "Failed" {
+            for stage in [Stage::Submitted, Stage::Imported] {
+                let matches = requests
+                    .get_mut(&claim.rid)
+                    .and_then(|s| s.slot(stage).as_ref())
+                    .is_some_and(|p| p.claim.as_ref() == Some(claim));
+                if matches {
+                    if let Some(pending) = self.remove(&mut requests, &claim.rid, stage) {
+                        let _ = pending.tx.send(Err(StreamError::ReadyHandoffFailed));
+                    }
+                }
+            }
+            return;
+        }
+        let Some(pending) = requests
+            .get_mut(&claim.rid)
+            .and_then(|s| s.submitted.as_mut())
+        else {
+            return;
+        };
+        if pending.generation != Some(claim.request_generation)
+            || self.engines[pending.engine].info.ready.instance_id != claim.landing_id
+        {
+            return;
+        }
+        match notice.kind.as_str() {
+            "ClaimConfirmed" if pending.claim.is_none() => pending.claim = Some(claim.clone()),
+            "LandingReleased"
+                if claim.executor_id != claim.landing_id
+                    && pending.claim.as_ref() == Some(claim) =>
+            {
+                self.remove(&mut requests, &claim.rid, Stage::Submitted);
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch(self: &Arc<Self>, batch: BatchTokenIDOutSlim) {
         let slot = batch
             .engine_index
             .checked_sub(i64::from(self.first_engine_index))
             .and_then(|slot| usize::try_from(slot).ok())
             .filter(|slot| *slot < self.engines.len());
         match slot {
-            Some(slot) => {
-                *lock(&self.engines[slot].load) = EngineLoad {
-                    num_running: batch.num_running,
-                    num_waiting: batch.num_waiting,
-                    kv_active_pages: batch.kv_active_pages,
-                    kv_total_pages: batch.kv_total_pages,
-                    kv_used_pages: batch.kv_used_pages,
-                    num_resident_tokens: batch.num_resident_tokens,
-                    num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
-                    received_at: Some(Instant::now()),
-                };
-            }
+            Some(slot) => self.engines[slot].observe_load(&batch),
             None => debug!(
                 engine_index = batch.engine_index,
                 "output from an unknown engine index"
@@ -483,7 +742,10 @@ impl Shared {
         let mut discarded = Vec::new();
         let mut requests = lock(&self.requests);
         for (rid, chunk) in rows.by_ref() {
-            let Some(pending) = requests.get_mut(&rid) else {
+            let stage = requests
+                .get(&rid)
+                .map_or(Stage::Submitted, |s| s.output_stage(slot));
+            let Some(pending) = requests.get_mut(&rid).and_then(|s| s.slot(stage).as_mut()) else {
                 // Cancelled while its output was in flight.
                 debug!(rid, "output for a request that is not in flight");
                 discarded.push(Ok(chunk));
@@ -492,6 +754,62 @@ impl Shared {
             // A closed receiver means the stream is being dropped; its drop
             // forgets the request.
             let finished = chunk.finish_reason.is_some();
+            if pending.handed_off
+                || pending.generation
+                    != chunk
+                        .ready_output
+                        .as_ref()
+                        .map(|output| output.request_generation)
+            {
+                discarded.push(Ok(chunk));
+                continue;
+            }
+            if let Some(identity) = &chunk.ready_output {
+                if slot != Some(pending.engine)
+                    || (pending.accepted && identity.claim != pending.claim)
+                    || (!pending.accepted && (identity.claim.is_some() || !finished))
+                {
+                    discarded.push(Ok(chunk));
+                    continue;
+                }
+                // The frontend owns P's first token. The D stream starts at two.
+                // A terminal with no token confirms the current boundary. Before
+                // binding, a failed landing can end at zero or at the P boundary.
+                let sequence = chunk.completion_tokens;
+                let length = chunk.output_ids.len();
+                if pending.accepted
+                    && length == 1
+                    && sequence > 0
+                    && sequence <= pending.delivered_sequence
+                {
+                    discarded.push(Ok(chunk));
+                    continue;
+                }
+                let valid_sequence = if pending.accepted {
+                    (length == 1 && pending.delivered_sequence.checked_add(1) == Some(sequence))
+                        || (length == 0 && finished && sequence == pending.delivered_sequence)
+                } else {
+                    finished && length == 0 && (0..=1).contains(&sequence)
+                };
+                let error = if !valid_sequence {
+                    Some(StreamError::ReadyOutputSequence)
+                } else if pending.queued.fetch_add(1, Ordering::Relaxed) >= MAX_READY_OUTPUT_CHUNKS
+                {
+                    Some(StreamError::ReadyOutputBackpressure)
+                } else {
+                    None
+                };
+                if let Some(error) = error {
+                    let pending = self
+                        .remove(&mut requests, &rid, stage)
+                        .expect("present above");
+                    let _ = pending.tx.send(Err(error));
+                    self.cancel_removed(&mut requests, &rid, stage, &pending);
+                    discarded.push(Ok(chunk));
+                    continue;
+                }
+                pending.delivered_sequence = sequence;
+            }
             pending.prompt_tokens = chunk.prompt_tokens;
             pending.completion_tokens = chunk.completion_tokens;
             pending.cached_tokens = chunk.cached_tokens;
@@ -501,13 +819,94 @@ impl Shared {
                 discarded.push(error.0);
             }
             if finished {
-                let pending = requests.remove(&rid).expect("present above");
-                self.engines[pending.engine]
-                    .in_flight
-                    .fetch_sub(1, Ordering::Relaxed);
+                self.remove(&mut requests, &rid, stage);
             }
         }
         drop(requests);
+    }
+
+    fn dispatch_admission(&self, reply: ts_wire::AdmissionReply) {
+        let mut admissions = lock(&self.admissions);
+        let waiter = admissions.get(&reply.rid).filter(|waiter| {
+            self.engines[waiter.engine].info.index == reply.engine_index
+                && waiter.attempt_nonce == reply.attempt_nonce
+        });
+        let nonce = waiter
+            .and_then(|waiter| waiter.retirement_nonce.clone())
+            .or_else(|| {
+                self.retirements.atomic_retirement_nonce(
+                    reply.engine_index,
+                    &reply.rid,
+                    &reply.attempt_nonce,
+                )
+            })
+            .or_else(|| {
+                self.retirements
+                    .contains(reply.engine_index, &reply.rid, &reply.attempt_nonce)
+                    .then(|| reply.attempt_nonce.clone())
+            });
+        if let Some(nonce) = nonce.as_deref() {
+            let result = match reply.status.as_str() {
+                "accepted" | "retirement_started" => reply
+                    .native_admission_id
+                    .ok_or_else(|| {
+                        Error::InvalidRequest("native enrollment lacks admission identity".into())
+                    })
+                    .and_then(|admission| {
+                        self.retirements
+                            .installed(reply.engine_index, &reply.rid, nonce, admission)
+                    }),
+                "busy" | "rejected" if reply.native_admission_id.is_none() => {
+                    self.retirements.refuse(
+                        reply.engine_index,
+                        &reply.rid,
+                        nonce,
+                        reply
+                            .message
+                            .clone()
+                            .unwrap_or_else(|| "native admission refused".into()),
+                    )
+                }
+                _ => Err(Error::InvalidRequest(
+                    "native admission reply has an invalid resource disposition".into(),
+                )),
+            };
+            if let Err(error) = result {
+                drop(admissions);
+                self.close(StreamError::Transport(error.to_string()));
+                return;
+            }
+        }
+        if nonce.is_some() || waiter.is_some() {
+            let engine = self
+                .engines
+                .iter()
+                .find(|engine| engine.info.index == reply.engine_index)
+                .expect("matched native admission engine");
+            debug!(event="native_admission_reply_recorded", rid = %reply.rid, engine_index = reply.engine_index,
+                attempt_nonce = %reply.attempt_nonce, status = %reply.status,
+                native_admission_id = ?reply.native_admission_id,
+                has_native_admission_id = reply.native_admission_id.is_some(),
+                native_message = reply.message.as_deref().unwrap_or(""),
+                retirement_nonce = nonce.as_deref().unwrap_or(""),
+                native_incarnation = %engine.info.ready.retirement_instance_id,
+                "native admission reply matched and resource disposition recorded");
+        }
+        if waiter.is_none() {
+            return;
+        }
+        let waiter = admissions.remove(&reply.rid).expect("matched waiter");
+        let _ = waiter.done.send(reply);
+    }
+
+    fn forget_admission(&self, rid: &str, queued: &Arc<AtomicUsize>) {
+        let mut admissions = lock(&self.admissions);
+        if admissions
+            .get(rid)
+            .is_some_and(|w| Arc::ptr_eq(&w.queued, queued))
+        {
+            admissions.remove(rid);
+        }
     }
 
     fn dispatch_control(&self, output: ControlOutput) {
@@ -529,9 +928,15 @@ impl Shared {
         // Every stream ends with the first close reason, even when a second
         // close reaches this point before the drain.
         let reason = publish_close(&self.closed_tx, reason);
+        self.retirements.close(reason.clone());
+        self.admission_sessions.close(reason.clone());
         // Dropping a waiter ends its operation with the reason.
         lock(&self.controls).clear();
-        let drained: Vec<Pending> = lock(&self.requests).drain().map(|(_, p)| p).collect();
+        lock(&self.admissions).clear();
+        let drained: Vec<Pending> = lock(&self.requests)
+            .drain()
+            .flat_map(|(_, stages)| [stages.submitted, stages.imported].into_iter().flatten())
+            .collect();
         for pending in drained {
             self.engines[pending.engine]
                 .in_flight
@@ -541,13 +946,20 @@ impl Shared {
     }
 }
 
-/// A connection to one engine group: every attention-DP rank's engine.
-///
-/// Dropping the client closes it with [`StreamError::ClientClosed`], unless
-/// it closed earlier.
+/// The authoritative native result of one atomic admission attempt.
+pub enum AdmissionResult {
+    /// The engine owns the request and its capacity until native retirement.
+    Accepted(RequestStream),
+    /// No request state or transfer was created; the caller may requeue it.
+    Busy,
+}
+
+/// A connection to every attention-DP rank in one engine group.
+/// Dropping the client ends open streams with [`StreamError::ClientClosed`].
 pub struct EngineClient {
     shared: Arc<Shared>,
     tasks: Vec<JoinHandle<()>>,
+    ready_notices: tokio::sync::Mutex<mpsc::Receiver<ts_wire::ReadyNotice>>,
 }
 
 /// The client's sockets, bound and waiting for the engines.
@@ -595,6 +1007,7 @@ impl ClientListener {
                 connected_at,
             })
             .collect();
+        let (ready_tx, ready_rx) = mpsc::channel(64);
         let (closed_tx, _) = watch::channel(None);
         let shared = Arc::new(Shared {
             engines,
@@ -603,17 +1016,26 @@ impl ClientListener {
             send_timeout: config.send_timeout,
             input,
             requests: Mutex::new(HashMap::new()),
+            admissions: Mutex::new(HashMap::new()),
+            migrations: Mutex::default(),
+            retirements: crate::retirement::Registry::default(),
+            admission_sessions: Arc::default(),
             controls: Mutex::new(HashMap::new()),
             control_turns: Mutex::new(HashMap::new()),
+            control_broadcast: tokio::sync::Mutex::new(()),
             closed_tx,
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
         });
         let tasks = vec![
-            tokio::spawn(receive_outputs(shared.clone(), connected.output)),
-            tokio::spawn(drain_input(input_recv)),
+            tokio::spawn(receive_outputs(shared.clone(), connected.output, ready_tx)),
+            tokio::spawn(drain_input(shared.clone(), input_recv)),
         ];
-        Ok(EngineClient { shared, tasks })
+        Ok(EngineClient {
+            shared,
+            tasks,
+            ready_notices: tokio::sync::Mutex::new(ready_rx),
+        })
     }
 }
 
@@ -631,19 +1053,31 @@ impl EngineClient {
 
     /// Each engine's latest reported load, in index order.
     pub fn loads(&self) -> Vec<EngineLoad> {
-        self.shared.engines.iter().map(|e| *lock(&e.load)).collect()
+        self.shared
+            .engines
+            .iter()
+            .map(|e| lock(&e.load).clone())
+            .collect()
     }
 
     /// A complete set of reported loads, keyed by attention-DP rank.
     /// Missing capacity or an expired report makes the whole set unavailable.
     pub fn fresh_loads(&self, max_age: Duration) -> Vec<(i64, EngineLoad)> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
         self.shared
             .engines
             .iter()
             .map(|engine| {
-                let load = *lock(&engine.load);
-                (load.kv_total_pages > 0 && load.received_within(max_age))
-                    .then_some((engine.info.ready.data_parallel_rank, load))
+                let load = lock(&engine.load).clone();
+                let fresh_at_source = load.ready_load.as_ref().is_none_or(|report| {
+                    now.is_some_and(|now| {
+                        now.abs_diff(Duration::from_millis(report.observed_at_unix_ms)) < max_age
+                    })
+                });
+                (load.kv_total_pages > 0
+                    && fresh_at_source
+                    && load.received_at.is_some_and(|at| at.elapsed() < max_age))
+                .then_some((engine.info.ready.data_parallel_rank, load))
             })
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default()
@@ -706,6 +1140,14 @@ impl EngineClient {
             .collect()
     }
 
+    /// Every rank declares attempt-bound atomic admission and matching layouts.
+    pub fn supports_try_add(&self) -> bool {
+        self.shared
+            .engines
+            .iter()
+            .all(|engine| atomic_admission_compatible(&engine.info.ready))
+    }
+
     /// A future that resolves when this client closes, with the reason.
     ///
     /// A client closes permanently the first time the engine group cannot
@@ -759,6 +1201,168 @@ impl EngineClient {
     /// a reused id. Dropping the stream before its last chunk sends a
     /// best-effort abort to the engine.
     pub async fn generate(&self, request: TokenizedGenerateReqInput) -> Result<RequestStream> {
+        self.submit(request, None).await.map(|(stream, _)| stream)
+    }
+
+    /// Bound the pending and unconsumed retirement receipts on this connection.
+    /// Repeating the same capacity is harmless; changing it on a live client is rejected.
+    pub fn enable_request_retirement(&self, capacity: usize) -> Result<()> {
+        if self
+            .shared
+            .engines
+            .iter()
+            .any(|engine| !crate::retirement::compatible(&engine.info.ready))
+        {
+            return Err(Error::InvalidRequest(
+                "every native engine must declare request_retirement_v1".into(),
+            ));
+        }
+        self.shared.retirements.enable(capacity)?;
+        self.shared.admission_sessions.enable(capacity)
+    }
+
+    /// Every native route supports the distinct closed-session protocol.
+    pub fn supports_admission_seal(&self) -> bool {
+        self.shared
+            .engines
+            .iter()
+            .all(|engine| crate::admission_session::compatible(&engine.info.ready))
+    }
+
+    /// Every ordinary Add route negotiates the exact scoped session layout.
+    pub fn supports_admission_session_add(&self) -> bool {
+        self.shared
+            .engines
+            .iter()
+            .all(|engine| crate::admission_session::add_compatible(&engine.info.ready))
+    }
+
+    /// Resolve a deterministic request route without advancing load-balancing state.
+    /// Unpinned aggregated requests do not have a stable route before submission.
+    pub fn request_engine_index(&self, request: &TokenizedGenerateReqInput) -> Result<u16> {
+        if matches!(self.shared.routing, Routing::Aggregated(_))
+            && request.data_parallel_rank.is_none()
+        {
+            return Err(Error::InvalidRequest(
+                "an admission session requires a deterministic native route".into(),
+            ));
+        }
+        Ok(self.shared.engines[self.shared.route(request)?].info.index)
+    }
+
+    /// Close only the selected native admission session, after earlier sends on that route.
+    /// The caller must serialize this with its submissions and impose its retirement budget.
+    pub async fn seal_request_admission(
+        &self,
+        engine_index: u16,
+        session: ts_wire::RequestAdmissionSession,
+    ) -> Result<crate::AdmissionSessionSeal> {
+        let index = engine_index
+            .checked_sub(self.shared.first_engine_index)
+            .map(usize::from)
+            .filter(|index| *index < self.shared.engines.len())
+            .ok_or_else(|| Error::InvalidRequest("admission seal engine is unknown".into()))?;
+        let pending = self
+            .shared
+            .admission_sessions
+            .register(&self.shared.engines[index].info, session)?;
+        self.shared
+            .send(
+                index,
+                ts_wire::EngineRequest::SealAdmission(Box::new(pending.request.clone()))
+                    .to_frames(),
+            )
+            .await?;
+        pending.wait().await
+    }
+
+    /// Submit on the ordinary generation path and retain a separate native retirement owner.
+    /// A supplied nonce is preserved; omission creates one before the send is registered.
+    pub async fn generate_with_retirement(
+        &self,
+        mut request: TokenizedGenerateReqInput,
+    ) -> Result<(RequestStream, crate::RequestRetirement)> {
+        request
+            .retirement_nonce
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        let (stream, retirement) = self.submit(request, None).await?;
+        Ok((
+            stream,
+            retirement.expect("requested receipt registered before send"),
+        ))
+    }
+
+    /// Preserve atomic capacity admission while registering the retirement ticket before send.
+    pub async fn begin_try_generate_with_retirement(
+        &self,
+        mut request: TokenizedGenerateReqInput,
+    ) -> Result<(PendingAdmission, crate::RequestRetirement)> {
+        request
+            .retirement_nonce
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        let (tx, rx) = oneshot::channel();
+        let (stream, retirement) = self.submit(request, Some(tx)).await?;
+        Ok((
+            PendingAdmission { stream, rx },
+            retirement.expect("requested receipt registered before send"),
+        ))
+    }
+
+    /// Take an import already enrolled by the native output notice, before accepting it.
+    /// Pending and unconsumed exact registrations share one ticket; an unknown or changed
+    /// claim, engine incarnation or nonce is rejected.
+    pub fn observe_executor_retirement(
+        &self,
+        engine_index: u16,
+        claim: &ts_wire::ReadyClaim,
+        nonce: &str,
+    ) -> Result<crate::RequestRetirement> {
+        let engine = engine_index
+            .checked_sub(self.shared.first_engine_index)
+            .and_then(|index| self.shared.engines.get(usize::from(index)))
+            .ok_or_else(|| Error::InvalidRequest("retirement executor engine is unknown".into()))?;
+        self.shared
+            .retirements
+            .observe_executor(&engine.info, claim, nonce)
+    }
+
+    /// The next verified native certificate, independent of output-stream cancellation.
+    pub async fn next_retired_notice(&self) -> Result<ts_wire::RequestRetired> {
+        self.shared.retirements.next().await
+    }
+
+    /// Atomically ask the engine to accept this request and its capacity budget.
+    ///
+    /// Only `Busy` proves that nothing was submitted. An error or cancellation
+    /// after sending has an uncertain outcome: cancel the original request and
+    /// never replay it on another worker. Dropping this future sends that cancel.
+    /// An engine without compatible `try_add_v2` is rejected before sending.
+    pub async fn try_generate(
+        &self,
+        request: TokenizedGenerateReqInput,
+    ) -> Result<AdmissionResult> {
+        self.begin_try_generate(request).await?.accepted().await
+    }
+
+    /// Send an atomic admission attempt without waiting for its acceptance ACK.
+    ///
+    /// Callers may serialize this send with Drain, then release that submission
+    /// lock before awaiting [`PendingAdmission::accepted`]. The returned owner
+    /// preserves cancellation of the original request throughout the ACK wait.
+    pub async fn begin_try_generate(
+        &self,
+        request: TokenizedGenerateReqInput,
+    ) -> Result<PendingAdmission> {
+        let (tx, rx) = oneshot::channel();
+        let (stream, _) = self.submit(request, Some(tx)).await?;
+        Ok(PendingAdmission { stream, rx })
+    }
+
+    async fn submit(
+        &self,
+        request: TokenizedGenerateReqInput,
+        acknowledgement: Option<oneshot::Sender<ts_wire::AdmissionReply>>,
+    ) -> Result<(RequestStream, Option<crate::RequestRetirement>)> {
         let rid = match &request.rid {
             Some(StrOrList::One(rid)) => rid.clone(),
             _ => {
@@ -770,26 +1374,63 @@ impl EngineClient {
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
-        self.shared.require(REQUEST_ADD)?;
+        // A cancelled request's reply may still be in flight when its RID is
+        // reused. Bind this admission independently of its Ready output identity.
+        let attempt_nonce = acknowledgement
+            .as_ref()
+            .map(|_| uuid::Uuid::new_v4().to_string());
+        let atomic = attempt_nonce.is_some();
+        if atomic {
+            if let Some(engine) = self
+                .shared
+                .engines
+                .iter()
+                .find(|engine| !atomic_admission_compatible(&engine.info.ready))
+            {
+                return Err(Error::InvalidRequest(format!(
+                    "engine {} does not support attempt-bound atomic admission with compatible layouts",
+                    engine.info.index
+                )));
+            }
+        } else {
+            self.shared.require(REQUEST_ADD)?;
+        }
         let engine = self.shared.route(&request)?;
+        if let Some(session) = &request.admission_session {
+            if !crate::admission_session::add_compatible(&self.shared.engines[engine].info.ready)
+                || !session.is_valid()
+                || session.rid != rid
+                || request.retirement_nonce.as_deref() != Some(session.retirement_nonce.as_str())
+                || request
+                    .ready_generation
+                    .is_some_and(|generation| generation != session.request_generation)
+                || request
+                    .ready_deadline_unix_ms
+                    .is_some_and(|deadline| deadline != session.deadline_unix_ms)
+                || request.ready_generation.is_some() != request.ready_deadline_unix_ms.is_some()
+            {
+                return Err(Error::InvalidRequest(
+                    "native ordinary Add lacks compatible admission session capability or identity"
+                        .into(),
+                ));
+            }
+        }
+        if request.ready_generation.is_some()
+            && !self.shared.engines[engine]
+                .info
+                .ready
+                .takes_ready_requests()
+        {
+            return Err(Error::InvalidRequest(
+                "the landing engine lacks Decode Ready support".into(),
+            ));
+        }
         debug!(rid, engine, routing = ?self.shared.routing, bootstrap_room = request.bootstrap_room, "generate request routed");
         let (tx, rx) = mpsc::unbounded_channel();
-        let stream = RequestStream {
-            shared: self.shared.clone(),
-            rid: rid.clone(),
-            tx: tx.downgrade(),
-            rx,
-            done: false,
-        };
-        let pending = Pending {
-            engine,
-            tx,
-            prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
-            completion_tokens: 0,
-            cached_tokens: 0,
-            reasoning_tokens: 0,
-            spec_verify_ct: None,
-        };
+        let queued = Arc::new(AtomicUsize::new(0));
+        let ready = request.ready_generation.is_some();
+        let retirement_nonce = request.retirement_nonce.clone();
+        let retirement;
         {
             // Register before sending: outputs can arrive before `send`
             // returns.
@@ -797,19 +1438,88 @@ impl EngineClient {
             if let Some(reason) = self.shared.closed() {
                 return Err(Error::Unavailable(reason));
             }
-            if requests.contains_key(&rid) {
+            // A terminal output can precede its admission ACK. That attempt
+            // still owns its reply identity even after output routing retires.
+            if requests.contains_key(&rid) || lock(&self.shared.admissions).contains_key(&rid) {
                 return Err(Error::DuplicateRequestId(rid));
             }
-            requests.insert(rid.clone(), pending);
+            retirement = retirement_nonce
+                .as_deref()
+                .map(|nonce| {
+                    self.shared.retirements.register(
+                        &self.shared.engines[engine].info,
+                        &rid,
+                        nonce,
+                        None,
+                    )
+                })
+                .transpose()?;
+            if let (Some(ticket), Some(attempt)) = (&retirement, &attempt_nonce) {
+                self.shared.retirements.bind_atomic(ticket, attempt)?;
+            }
+            requests.insert(
+                rid.clone(),
+                Stages {
+                    submitted: Some(Pending {
+                        prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        reasoning_tokens: 0,
+                        spec_verify_ct: None,
+                        engine,
+                        tx,
+                        generation: request.ready_generation,
+                        delivered_sequence: 1,
+                        queued: queued.clone(),
+                        claim: None,
+                        accepted: false,
+                        cancelled: false,
+                        handed_off: false,
+                    }),
+                    imported: None,
+                },
+            );
             self.shared.engines[engine]
                 .in_flight
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let frames = EngineRequest::Add(Box::new(request)).to_frames();
-        // The stream owns the registration across this await, including a
-        // failed send or a caller dropping the submission future.
+        if let Some(done) = acknowledgement {
+            lock(&self.shared.admissions).insert(
+                rid.clone(),
+                AdmissionWaiter {
+                    engine,
+                    attempt_nonce: attempt_nonce.clone().expect("atomic acknowledgement"),
+                    queued: queued.clone(),
+                    retirement_nonce,
+                    done,
+                },
+            );
+        }
+        let frames = if let Some(attempt_nonce) = attempt_nonce {
+            EngineRequest::TryAdd(Box::new(ts_wire::TryAddReqInput {
+                attempt_nonce,
+                request,
+            }))
+        } else {
+            EngineRequest::Add(Box::new(request))
+        }
+        .to_frames();
+        // Own cancellation before the first await, including a cancelled send
+        // whose delivery may already have committed at the native engine.
+        let stream = RequestStream {
+            stage: Stage::Submitted,
+            shared: self.shared.clone(),
+            rid,
+            rx,
+            queued,
+            ready,
+            done: false,
+        };
+        if let Some(reason) = self.shared.closed() {
+            return Err(Error::Unavailable(reason));
+        }
         self.shared.send(engine, frames).await?;
-        Ok(stream)
+        Ok((stream, retirement))
     }
 
     /// Run a control operation on every engine and return their replies,
@@ -822,6 +1532,29 @@ impl EngineClient {
     /// connection closes. A send failure closes the connection because a partial
     /// broadcast cannot be safely correlated with subsequent operations.
     pub async fn control(&self, request: ControlRequest) -> Result<Vec<ControlOutput>> {
+        if matches!(&request, ControlRequest::Drain(_)) {
+            for engine in &self.shared.engines {
+                if !engine
+                    .info
+                    .ready
+                    .positional_layouts
+                    .0
+                    .iter()
+                    .any(|(name, fields)| {
+                        name == "DrainReqInput"
+                            && fields
+                                .iter()
+                                .map(String::as_str)
+                                .eq(ts_wire::control::DrainReqInput::FIELDS.iter().copied())
+                    })
+                {
+                    return Err(Error::InvalidRequest(format!(
+                        "engine {} does not support service drain",
+                        engine.info.index
+                    )));
+                }
+            }
+        }
         self.shared.require(REQUEST_CONTROL)?;
         let tag = request.reply_tag();
         let turn = lock(&self.shared.control_turns)
@@ -854,6 +1587,15 @@ impl EngineClient {
                     },
                 );
             }
+            let broadcast = if request.mutates_serving_state() {
+                Some(ControlBroadcast {
+                    shared: &shared,
+                    _turn: shared.control_broadcast.lock().await,
+                    completed: false,
+                })
+            } else {
+                None
+            };
             let frames = EngineRequest::Control(Box::new(request)).to_frames();
             for engine in 0..shared.engines.len() {
                 if let Err(error) = shared.send(engine, frames.clone()).await {
@@ -864,6 +1606,9 @@ impl EngineClient {
                     return Err(error);
                 }
             }
+            if let Some(broadcast) = broadcast {
+                broadcast.complete();
+            }
             replies.await.map_err(|_| {
                 Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
             })
@@ -873,6 +1618,17 @@ impl EngineClient {
             self.shared.close(reason.clone());
             Err(Error::Unavailable(reason))
         })
+    }
+
+    /// Close service admissions on every engine and wait for accepted work to
+    /// retire. The caller supplies its shutdown deadline; an elapsed deadline
+    /// does not mean DMA or output delivery has completed.
+    pub async fn drain(&self) -> Result<Vec<ControlOutput>> {
+        self.control(ControlRequest::Drain(ts_wire::control::DrainReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        }))
+        .await
     }
 
     /// Send an EPD encode server an item to embed. Nothing answers: the
@@ -889,49 +1645,283 @@ impl EngineClient {
         self.shared.send(engine, frames).await
     }
 
-    /// Send the wire abort and end the local stream with an `"abort"` chunk
-    /// after any queued outputs. The chunk carries the latest reported token
-    /// counts and verify rounds. Before the first output, it uses the submitted
-    /// prompt length.
-    ///
-    /// Returns `true` if the abort was sent and `false` if no request was in
-    /// flight. A concurrent terminal result takes precedence if it arrives
-    /// before local detachment. A failed or interrupted send leaves any still
-    /// active stream attached for retry. Use a fresh id for each submission.
-    pub async fn abort(&self, rid: &str) -> Result<bool> {
-        let Some(tx) = self.shared.send_abort(rid).await? else {
-            return Ok(false);
-        };
-        if let Some(pending) = self.shared.forget(rid, &tx) {
-            let _ = pending.tx.send(Ok(pending.abort_chunk()));
+    /// Pause or resume new peer pulls on every replica served by this connection.
+    pub async fn set_ready_paused(&self, paused: bool) -> Result<()> {
+        self.shared.require(ts_wire::frames::REQUEST_READY_PAUSE)?;
+        for engine in 0..self.shared.engines.len() {
+            self.shared
+                .send(engine, EngineRequest::ReadyPause(paused).to_frames())
+                .await?;
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Send an ordinary abort and end this client's stream with
-    /// [`StreamError::Cancelled`], after any outputs already queued.
-    /// Returns `true` only if this call closed the stream; `false` if no
-    /// request was in flight or a finish, error or another cancel won.
-    ///
-    /// A failed send or a dropped cancel future leaves the stream attached
-    /// (unless it ended independently), so cancellation can be retried.
-    /// The engine may already have received the abort in either case.
-    /// Success is local closure, not an engine/cache/transfer retirement
-    /// fence. Use a fresh request id for any subsequent submission.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Zmq`] for an abort-send socket failure or
-    /// [`Error::SendTimeout`] when sending exceeds the configured deadline.
-    /// The stream remains attached for retry unless it ended independently.
+    /// Read a stage notification for the external result adapter. The adapter checks
+    /// the source's confirmation independently before accepting the executor.
+    pub async fn next_ready_notice(&self) -> Result<ts_wire::ReadyNotice> {
+        let mut status = self.shared.closed_tx.subscribe();
+        let mut notices = self.ready_notices.lock().await;
+        tokio::select! {
+            biased;
+            reason = status.wait_for(Option::is_some) => {
+                let reason = reason.ok().and_then(|value| value.clone()).unwrap_or(StreamError::ClientClosed);
+                Err(Error::Unavailable(reason))
+            }
+            notice = notices.recv() => notice.ok_or_else(|| Error::Unavailable(self.shared.closed().unwrap_or(StreamError::ClientClosed))),
+        }
+    }
+
+    /// Read the most recent retained observations for this full migration claim.
+    /// Give the other frontend when landing and execution use different connections.
+    /// Milestones are sorted by protocol phase. Reading has no accounting side effects.
+    pub fn migration_record(
+        &self,
+        claim: &ts_wire::ReadyClaim,
+        peer: Option<&Self>,
+    ) -> Result<Option<ts_wire::ReadyNotice>> {
+        let local = lock(&self.shared.migrations).get(claim);
+        let remote = peer.and_then(|p| lock(&p.shared.migrations).get(claim));
+        match (local, remote) {
+            (Some(mut record), Some(other)) => {
+                crate::migration::merge(&mut record, &other)?;
+                Ok(Some(record))
+            }
+            (record, None) | (None, record) => Ok(record),
+        }
+    }
+
+    fn executor_index(&self, engine_index: u16, claim: &ts_wire::ReadyClaim) -> Result<usize> {
+        self.shared
+            .engines
+            .iter()
+            .position(|e| {
+                e.info.index == engine_index
+                    && e.info.ready.instance_id == claim.executor_id
+                    && e.info.ready.takes_ready_requests()
+            })
+            .ok_or_else(|| Error::InvalidRequest("unknown Decode Ready executor".into()))
+    }
+
+    /// Cancel an exact prepared or accepted executor even before its output stream
+    /// has been registered. A later reuse of the rid has a different claim.
+    pub async fn cancel_executor(
+        &self,
+        engine_index: u16,
+        claim: &ts_wire::ReadyClaim,
+    ) -> Result<()> {
+        let engine = self.executor_index(engine_index, claim)?;
+        let cancel = EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+            rid: claim.rid.clone(),
+            request_generation: claim.request_generation,
+            claim: Some(claim.clone()),
+        }));
+        self.shared.send(engine, cancel.to_frames()).await
+    }
+
+    /// Register an imported request's output and cancellation target before sending
+    /// ExecutorAccepted. A local executor continues on its original request stream.
+    /// Repeating an already-bound claim re-sends the acknowledgement and
+    /// returns None; its original stream remains the sole output consumer.
+    pub async fn accept_executor(
+        &self,
+        engine_index: u16,
+        claim: ts_wire::ReadyClaim,
+    ) -> Result<Option<RequestStream>> {
+        let engine = self.executor_index(engine_index, &claim)?;
+        let rid = claim.rid.clone();
+        if let Some(reason) = self.shared.closed() {
+            return Err(Error::Unavailable(reason));
+        }
+        let stream = {
+            let mut requests = lock(&self.shared.requests);
+            if let Some(reason) = self.shared.closed() {
+                return Err(Error::Unavailable(reason));
+            }
+            if let Some(pending) = requests.get(&rid).and_then(|s| s.imported.as_ref()) {
+                if pending.engine != engine
+                    || pending.claim.as_ref() != Some(&claim)
+                    || pending.cancelled
+                {
+                    return Err(Error::DuplicateRequestId(rid));
+                }
+                // The lifetime of an imported output can exceed its landing stage.
+                // Re-acknowledge the same live stream after LandingReleased, too.
+                None
+            } else if claim.landing_id == claim.executor_id {
+                let pending = requests
+                    .get_mut(&rid)
+                    .and_then(|s| s.submitted.as_mut())
+                    .filter(|p| {
+                        !p.cancelled && p.engine == engine && p.claim.as_ref() == Some(&claim)
+                    })
+                    .ok_or_else(|| {
+                        Error::InvalidRequest(
+                            "local Ready claim is not confirmed or has ended".into(),
+                        )
+                    })?;
+                pending.accepted = true;
+                None
+            } else {
+                let source = requests.get_mut(&rid).and_then(|s| s.submitted.as_mut());
+                let owns_landing = self
+                    .shared
+                    .engines
+                    .iter()
+                    .any(|e| e.info.ready.instance_id == claim.landing_id);
+                match (owns_landing, source) {
+                    (true, Some(pending))
+                        if !pending.cancelled
+                            && !pending.handed_off
+                            && pending.claim.as_ref() == Some(&claim)
+                            && self.shared.engines[pending.engine].info.ready.instance_id
+                                == claim.landing_id =>
+                    {
+                        pending.handed_off = true
+                    }
+                    (true, _) => {
+                        return Err(Error::InvalidRequest(
+                            "Ready landing has no matching live claim".into(),
+                        ))
+                    }
+                    (false, Some(_)) => return Err(Error::DuplicateRequestId(rid)),
+                    (false, None) => {}
+                }
+                let stages = requests.entry(rid.clone()).or_default();
+                let (tx, rx) = mpsc::unbounded_channel();
+                let queued = Arc::new(AtomicUsize::new(0));
+                stages.imported = Some(Pending {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                    spec_verify_ct: None,
+                    engine,
+                    tx,
+                    generation: Some(claim.request_generation),
+                    delivered_sequence: 1,
+                    queued: queued.clone(),
+                    claim: Some(claim.clone()),
+                    accepted: true,
+                    handed_off: false,
+                    cancelled: false,
+                });
+                self.shared.engines[engine]
+                    .in_flight
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(RequestStream {
+                    shared: self.shared.clone(),
+                    rid,
+                    rx,
+                    queued,
+                    ready: true,
+                    done: false,
+                    stage: Stage::Imported,
+                })
+            }
+        };
+        self.shared
+            .send(
+                engine,
+                EngineRequest::ExecutorAccepted(Box::new(claim)).to_frames(),
+            )
+            .await?;
+        Ok(stream)
+    }
+
+    /// Ask the engine to abort a request. Its stream then ends with an
+    /// `"abort"` chunk. Returns `false` if the request is not in flight.
+    pub async fn abort(&self, rid: &str) -> Result<bool> {
+        self.end_local(rid, false).await
+    }
+
+    /// Cancel a request and finish its local stream with a cancellation error.
     pub async fn cancel(&self, rid: &str) -> Result<bool> {
-        let Some(tx) = self.shared.send_abort(rid).await? else {
-            return Ok(false);
+        self.end_local(rid, true).await
+    }
+
+    async fn end_local(&self, rid: &str, cancelled: bool) -> Result<bool> {
+        // Snapshot the identity and cancellation frames under one lock. A late
+        // send must never look up a newer admission reusing the same rid.
+        let (stage, queued, targets) = {
+            let mut requests = lock(&self.shared.requests);
+            let Some(stages) = requests.get_mut(rid) else {
+                return Ok(false);
+            };
+            let (stage, pending) = if let Some(p) = &stages.imported {
+                (Stage::Imported, p)
+            } else if let Some(p) = &stages.submitted {
+                (Stage::Submitted, p)
+            } else {
+                return Ok(false);
+            };
+            let queued = pending.queued.clone();
+            let targets = [&mut stages.imported, &mut stages.submitted]
+                .into_iter()
+                .flatten()
+                .map(|pending| {
+                    pending.cancelled = true;
+                    (pending.engine, pending.cancellation(rid).to_frames())
+                })
+                .collect::<Vec<_>>();
+            (stage, queued, targets)
         };
-        let Some(pending) = self.shared.forget(rid, &tx) else {
-            return Ok(false);
+        let mut failure = None;
+        for (engine, frames) in targets {
+            if let Err(error) = self.shared.send(engine, frames).await {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let pending = self.shared.forget(rid, stage, &queued);
+        if let Some(pending) = pending {
+            let item = if cancelled {
+                Err(StreamError::Cancelled)
+            } else {
+                Ok(pending.abort_chunk())
+            };
+            let _ = pending.tx.send(item);
+            Ok(true)
+        } else {
+            Ok(!cancelled)
+        }
+    }
+
+    /// Cancel the source and any bound executor for this frontend attempt.
+    /// A late cancellation cannot affect a newer attempt using the same rid.
+    pub async fn abort_ready_attempt(&self, rid: &str, generation: u64) -> Result<bool> {
+        self.abort_matching(rid, Some(generation)).await
+    }
+
+    async fn abort_matching(&self, rid: &str, generation: Option<u64>) -> Result<bool> {
+        let targets = {
+            let mut requests = lock(&self.shared.requests);
+            let Some(stages) = requests.get_mut(rid) else {
+                return Ok(false);
+            };
+            [&mut stages.imported, &mut stages.submitted]
+                .into_iter()
+                .flatten()
+                .filter(|p| generation.is_none_or(|wanted| p.generation == Some(wanted)))
+                .map(|p| {
+                    p.cancelled = true;
+                    (p.engine, p.cancellation(rid).to_frames())
+                })
+                .collect::<Vec<_>>()
         };
-        let _ = pending.tx.send(Err(StreamError::Cancelled));
+        if targets.is_empty() {
+            return Ok(false);
+        }
+        let mut failure = None;
+        for (engine, frames) in targets {
+            if let Err(error) = self.shared.send(engine, frames).await {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
         Ok(true)
     }
 }
@@ -945,13 +1935,60 @@ impl Drop for EngineClient {
     }
 }
 
+/// An atomic request whose send completed but whose native acceptance is pending.
+/// Dropping this owner or its ACK wait cancels only the original request; an
+/// unknown outcome is never converted into Busy or resubmitted elsewhere.
+pub struct PendingAdmission {
+    stream: RequestStream,
+    rx: oneshot::Receiver<ts_wire::AdmissionReply>,
+}
+
+impl PendingAdmission {
+    /// Wait for the authoritative native decision without holding a send lock.
+    pub async fn accepted(self) -> Result<AdmissionResult> {
+        let Self { mut stream, rx } = self;
+        let reply = rx.await.map_err(|_| Error::AdmissionUncertain {
+            rid: stream.rid.clone(),
+            reason: stream.shared.closed().map_or_else(
+                || "admission reply channel closed".to_owned(),
+                |reason| reason.to_string(),
+            ),
+        })?;
+        match reply.status.as_str() {
+            "accepted" => Ok(AdmissionResult::Accepted(stream)),
+            "busy" | "rejected" => {
+                // A definitive refusal needs no Abort and must not leave an
+                // in-flight count or cancellation route behind.
+                stream
+                    .shared
+                    .forget(&stream.rid, stream.stage, &stream.queued);
+                stream.done = true;
+                if reply.status == "busy" {
+                    Ok(AdmissionResult::Busy)
+                } else {
+                    Err(Error::InvalidRequest(
+                        reply
+                            .message
+                            .unwrap_or_else(|| "native admission rejected".into()),
+                    ))
+                }
+            }
+            other => Err(Error::AdmissionUncertain {
+                rid: stream.rid.clone(),
+                reason: format!("invalid native admission status {other:?}"),
+            }),
+        }
+    }
+}
+
 /// The outputs of one request, in order.
 pub struct RequestStream {
+    stage: Stage,
     shared: Arc<Shared>,
     rid: String,
-    /// Admission identity without keeping the output channel open.
-    tx: mpsc::WeakUnboundedSender<StreamItem>,
     rx: mpsc::UnboundedReceiver<StreamItem>,
+    queued: Arc<AtomicUsize>,
+    ready: bool,
     done: bool,
 }
 
@@ -968,6 +2005,9 @@ impl RequestStream {
             return None;
         }
         let item = self.rx.recv().await;
+        if self.ready && matches!(&item, Some(Ok(_))) {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+        }
         self.done = match &item {
             Some(Ok(chunk)) => chunk.finish_reason.is_some(),
             Some(Err(_)) | None => true,
@@ -978,27 +2018,27 @@ impl RequestStream {
 
 impl Drop for RequestStream {
     fn drop(&mut self) {
+        self.shared.forget_admission(&self.rid, &self.queued);
         if self.done {
             return;
         }
-        let Some(tx) = self.tx.upgrade() else {
+        let Some(pending) = self.shared.forget(&self.rid, self.stage, &self.queued) else {
             return;
         };
-        let Some(pending) = self.shared.forget(&self.rid, &tx) else {
-            return;
-        };
-        let shared = self.shared.clone();
-        let frames = EngineRequest::Abort(vec![self.rid.clone()]).to_frames();
-        let rid = self.rid.clone();
-        self.shared.runtime.spawn(async move {
-            if let Err(error) = shared.send(pending.engine, frames).await {
-                warn!(rid, %error, "failed to abort a dropped request");
-            }
-        });
+        self.shared.cancel_removed(
+            &mut lock(&self.shared.requests),
+            &self.rid,
+            self.stage,
+            &pending,
+        );
     }
 }
 
-async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
+async fn receive_outputs(
+    shared: Arc<Shared>,
+    mut output: PullSocket,
+    notices: mpsc::Sender<ts_wire::ReadyNotice>,
+) {
     loop {
         let message = match output.recv().await {
             Ok(message) => message,
@@ -1014,6 +2054,46 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
             }
         };
         match EngineOutput::from_frames(&message.into_vec()) {
+            Ok(EngineOutput::Ready(notice)) => {
+                if !shared.ready_producer_matches(&notice) {
+                    debug!(
+                        kind = notice.kind,
+                        "ignoring Ready notice from a mismatched producer"
+                    );
+                    continue;
+                }
+                if let Some(engine) = notice
+                    .producer_engine_index
+                    .and_then(|index| index.checked_sub(shared.first_engine_index))
+                    .and_then(|index| shared.engines.get(usize::from(index)))
+                {
+                    match shared.retirements.observe_ready(&engine.info, &notice) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(error) => {
+                            shared.close(StreamError::Transport(error.to_string()));
+                            return;
+                        }
+                    }
+                }
+                shared.observe_ready(&notice);
+                if notices.send(*notice).await.is_err() {
+                    return;
+                }
+            }
+            Ok(EngineOutput::Retired(receipt)) => {
+                if let Err(error) = shared.retirements.receive(*receipt) {
+                    shared.close(StreamError::Transport(error.to_string()));
+                    return;
+                }
+            }
+            Ok(EngineOutput::AdmissionSealed(reply)) => {
+                if let Err(error) = shared.admission_sessions.receive(*reply) {
+                    shared.close(StreamError::Transport(error.to_string()));
+                    return;
+                }
+            }
+            Ok(EngineOutput::Admission(reply)) => shared.dispatch_admission(reply),
             Ok(EngineOutput::Batch(batch)) => shared.dispatch(*batch),
             Ok(EngineOutput::Control(output)) => shared.dispatch_control(*output),
             // This client sends no control calls.
@@ -1033,15 +2113,32 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
     }
 }
 
-/// Engines send nothing on the input socket after registering. Receiving
-/// keeps the socket's peer bookkeeping current.
-async fn drain_input(mut input: RouterRecvHalf) {
+/// A Ready engine signals output failure over this independent socket even
+/// when the frontend's results or stage-notice consumer has stopped reading.
+async fn drain_input(shared: Arc<Shared>, mut input: RouterRecvHalf) {
     loop {
         match input.recv().await {
-            Ok(message) => warn!(
-                frames = message.len(),
-                "unexpected message on the input socket"
-            ),
+            Ok(message) => {
+                let frames = message.into_vec();
+                if let [identity, frame] = frames.as_slice() {
+                    if let (Some(cause), Some(engine)) = (
+                        ts_wire::frames::ReadyOutputFailure::from_frame(frame),
+                        shared.engines.iter().find(|engine| {
+                            engine.identity == *identity && engine.info.ready.takes_ready_requests()
+                        }),
+                    ) {
+                        shared.close(StreamError::ReadyOutputRoute {
+                            engine_index: engine.info.index,
+                            cause,
+                        });
+                        return;
+                    }
+                }
+                warn!(
+                    frames = frames.len(),
+                    "unexpected message on the input socket"
+                );
+            }
             Err(error) => {
                 debug!(%error, "input socket receive ended");
                 return;
@@ -1049,6 +2146,10 @@ async fn drain_input(mut input: RouterRecvHalf) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/broadcast.rs"]
+mod broadcast_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1095,6 +2196,11 @@ mod tests {
             routing: Routing::Aggregated(LoadBalance::RoundRobin),
             send_timeout: Duration::from_secs(5),
             input,
+            admissions: Mutex::new(HashMap::new()),
+            migrations: Mutex::new(crate::migration::MigrationHistory::default()),
+            retirements: crate::retirement::Registry::default(),
+            admission_sessions: Arc::new(crate::admission_session::Registry::default()),
+            control_broadcast: tokio::sync::Mutex::new(()),
             requests: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             control_turns: Mutex::new(HashMap::new()),
@@ -1110,14 +2216,24 @@ mod tests {
         shared.engines[0].in_flight.fetch_add(1, Ordering::Relaxed);
         lock(&shared.requests).insert(
             "racing".to_owned(),
-            Pending {
-                engine: 0,
-                tx,
-                prompt_tokens: 3,
-                completion_tokens: 0,
-                cached_tokens: 0,
-                reasoning_tokens: 0,
-                spec_verify_ct: None,
+            Stages {
+                submitted: Some(Pending {
+                    handed_off: false,
+                    cancelled: false,
+                    queued: Arc::new(AtomicUsize::new(0)),
+                    claim: None,
+                    accepted: false,
+                    generation: None,
+                    delivered_sequence: 0,
+                    engine: 0,
+                    tx,
+                    prompt_tokens: 3,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                    spec_verify_ct: None,
+                }),
+                imported: None,
             },
         );
 

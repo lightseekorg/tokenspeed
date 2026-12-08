@@ -513,6 +513,42 @@ pub struct GdsStats {
 
 const ENGINE_LABELS: [&str; 3] = ["model_name", "app_key", "dp_rank"];
 
+/// Native Ready populations at one scheduling instant. Imports include
+/// requests in preparation or execution and can overlap the other states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyCounts {
+    /// Candidates still available at their landing replica.
+    pub unclaimed: usize,
+    /// Claimed work being prepared for this replica to run.
+    pub preparing: usize,
+    /// Frontend accepted, waiting for a native execution slot.
+    pub accepted_waiting: usize,
+    /// Outstanding imported requests on this replica.
+    pub imports: usize,
+    /// Bootstrapping or submitted, before receiving a native slot.
+    pub pending_admission: usize,
+    /// Cancelled source or destination reservations waiting for proof of write retirement.
+    pub awaiting_retirement: usize,
+}
+
+/// The executor selected by an exclusive claim at the source.
+pub enum ClaimExecutor {
+    /// The landing replica.
+    Local,
+    /// A different replica.
+    Remote,
+}
+
+/// Rank-local terminal observation of an actual D-to-D write job.
+pub enum WriteOutcome {
+    /// Every payload byte landed.
+    Success,
+    /// The worker failed and all access is known to have retired.
+    Failed,
+    /// Access may remain active; both reservations stay pinned.
+    Quarantined,
+}
+
 /// Physical pool releases since startup; cache-reference removal is not a release.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheReleaseStats {
@@ -599,6 +635,9 @@ pub struct EngineMetrics {
     /// Logical peer metrics for this DP owner.
     pub peer: Arc<PeerMetrics>,
     labels: [String; 3],
+    ready_claims: Metric,
+    ready_population: Metric,
+    last_ready: Option<ReadyCounts>,
     spec_decode_accept_length: Metric,
     request_spec_decode_accept_length: Metric,
     prefix_cache_hit_ratio: Metric,
@@ -691,6 +730,19 @@ impl EngineMetrics {
         let names = &ENGINE_LABELS;
         Self {
             peer: Arc::new(PeerMetrics::new(exporter, labels)),
+            ready_claims: Metric::counter(
+                exporter,
+                "tokenspeed:decode_ready_claims",
+                "Exclusive Ready claims confirmed by all source ranks, one per logical claim.",
+                &["model_name", "app_key", "dp_rank", "executor"],
+            ),
+            ready_population: Metric::gauge(
+                exporter,
+                "tokenspeed:decode_ready_requests",
+                "Native Ready request counts by state. Imports can overlap the other states.",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
+            last_ready: None,
             spec_decode_accept_length: Metric::histogram(
                 exporter,
                 "tokenspeed:spec_decode_accept_length",
@@ -1177,6 +1229,36 @@ impl EngineMetrics {
             exported_compiles: 0,
             exported_compile_seconds: 0.0,
         }
+    }
+
+    /// Count a confirmed logical claim once, on the source DP leader.
+    pub fn record_ready_claim(&self, executor: ClaimExecutor) {
+        let [model, app, dp] = self.labels();
+        let executor = match executor {
+            ClaimExecutor::Local => "local",
+            ClaimExecutor::Remote => "remote",
+        };
+        self.ready_claims.inc(&[model, app, dp, executor], 1.);
+    }
+
+    /// Export native populations only when at least one changes.
+    pub fn record_ready_counts(&mut self, counts: ReadyCounts) {
+        if self.last_ready == Some(counts) {
+            return;
+        }
+        let [model, app, dp] = self.labels();
+        for (state, count) in [
+            ("unclaimed", counts.unclaimed),
+            ("preparing", counts.preparing),
+            ("accepted_waiting", counts.accepted_waiting),
+            ("imports", counts.imports),
+            ("pending_admission", counts.pending_admission),
+            ("awaiting_retirement", counts.awaiting_retirement),
+        ] {
+            self.ready_population
+                .set(&[model, app, dp, state], count as f64);
+        }
+        self.last_ready = Some(counts);
     }
 
     fn labels(&self) -> [&str; 3] {
@@ -1803,6 +1885,10 @@ impl EngineMetrics {
 /// disaggregated engine.
 #[derive(Debug)]
 pub struct KvTransferMetrics {
+    ready_writes: Metric,
+    ready_write_bytes: Metric,
+    ready_quarantined_bytes: Metric,
+    ready_write_seconds: Metric,
     labels: [String; 2],
     latency: Metric,
     handoffs: Metric,
@@ -1831,6 +1917,31 @@ impl KvTransferMetrics {
             )
         };
         Self {
+            ready_writes: Metric::counter(
+                exporter,
+                "tokenspeed:decode_ready_shard_writes",
+                "Submitted D-to-D native write jobs observed by the source, per TP shard.",
+                &["model_name", "app_key", "outcome"],
+            ),
+            ready_write_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:decode_ready_written_bytes",
+                "KV payload bytes of successful D-to-D writes summed over source shards.",
+                &names,
+            ),
+            ready_quarantined_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:decode_ready_quarantined_bytes",
+                "Source shard bytes quarantined after a write job lacked retirement evidence.",
+                &names,
+            ),
+            ready_write_seconds: Metric::histogram(
+                exporter,
+                "tokenspeed:decode_ready_shard_write_seconds",
+                "Seconds from shard write submission to terminal observation, including nonce check and polling.",
+                &["model_name", "app_key", "outcome"],
+                &[0.0001, 0.001, 0.01, 0.1, 1.0, 10.0, 60.0],
+            ),
             labels: [model_name.to_owned(), app_key.to_owned()],
             handoffs: Metric::counter(
                 exporter, "tokenspeed:kv_handoffs",
@@ -1884,6 +1995,27 @@ impl KvTransferMetrics {
                 &names,
             ),
         }
+    }
+
+    /// One physical job, including a failed nonce check. Control retries
+    /// that replay its receipt must not count it twice.
+    pub fn record_ready_write(&self, outcome: WriteOutcome, planned_bytes: u64, seconds: f64) {
+        let base = [self.labels[0].as_str(), self.labels[1].as_str()];
+        let label = match outcome {
+            WriteOutcome::Success => {
+                self.ready_write_bytes.inc(&base, planned_bytes as f64);
+                "success"
+            }
+            WriteOutcome::Failed => "failed",
+            WriteOutcome::Quarantined => {
+                self.ready_quarantined_bytes
+                    .inc(&base, planned_bytes as f64);
+                "quarantined"
+            }
+        };
+        let labels = [base[0], base[1], label];
+        self.ready_writes.inc(&labels, 1.);
+        self.ready_write_seconds.observe(&labels, seconds);
     }
 
     /// One failed cleanup attempt or one throttled stall report, not a request count.

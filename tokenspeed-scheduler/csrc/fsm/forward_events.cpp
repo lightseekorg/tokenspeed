@@ -41,7 +41,7 @@ SchedulePrefillFirstChunkEvent::operator()(Submitted&& state) {
     ForwardResources resources{
         .token_container = token_container,
         .prefix_granularity = prefix_granularity,
-        .req_pool_index = req_pool_allocator_->Allocate(),
+        .req_pool_index = std::move(req_pool_index_),
         .block_tables = std::move(block_tables_),
         .copy_in_blocks = std::move(copy_in_blocks_),
         .cache_progress = std::move(cache_progress_),

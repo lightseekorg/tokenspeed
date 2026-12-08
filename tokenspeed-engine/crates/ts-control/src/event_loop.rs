@@ -249,6 +249,14 @@ impl PendingRooms {
     }
 }
 
+/// Resources acquired before ordinary admission installs any request state.
+#[derive(Default)]
+struct SubmissionResources {
+    room: Option<RoomLease>,
+    capacity: Option<ts_scheduler::AdmissionReservation>,
+    admission_nonce: Option<String>,
+}
+
 /// An admitted request on its way to the scheduler.
 struct Submission {
     rid: String,
@@ -259,6 +267,7 @@ struct Submission {
     /// Holds the request's PD bootstrap room until `TransferPeer::register`
     /// takes ownership (or the submission ends before scheduling).
     _room_lease: Option<RoomLease>,
+    capacity: Option<ts_scheduler::AdmissionReservation>,
 }
 
 /// Maximum number of external embedding items in one bounded prefill admission.
@@ -311,12 +320,13 @@ pub trait DataPlane {
     /// Latest completed replay fence in host queue order. Never waits.
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError>;
 
-    /// Forget requests that ended.
+    /// Retire the admitted data-plane owners behind their last forward. The receiver
+    /// resolves only after real cleanup succeeds; queueing the task is not retirement.
     fn release(
         &mut self,
         rids: &[String],
         retirement_id: Option<u64>,
-    ) -> Result<(), DataPlaneError>;
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError>;
 
     /// D role: apply a landed remote prefill's device-side effects before
     /// the request's first decode: the prefill node's drafter candidates
@@ -326,6 +336,18 @@ pub trait DataPlane {
         spec_candidates: Option<(i32, Vec<i32>)>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError>;
+
+    /// Queue a greedy landing and return a receiver that resolves once its
+    /// forward-thread slot updates have run. A Ready-capable data plane must
+    /// implement this fence.
+    fn land_ready(
+        &mut self,
+        _slot: Option<i32>,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError> {
+        Err(DataPlaneError(
+            "data plane does not support a Ready landing fence".into(),
+        ))
+    }
 
     /// A frozen round's idle forward, when another attention-DP rank runs a
     /// batch; returns once it ran.
@@ -511,6 +533,8 @@ pub struct Load {
     pub num_resident_tokens: i64,
     /// Waiting prompts less observed cache hits, plus unscheduled prefill tokens.
     pub num_waiting_uncached_tokens: i64,
+    /// The coordinator's native populations contributing to this rank's load.
+    pub ready_counts: ts_wire::output::ReadyLoadCounts,
 }
 
 /// The frontend: requests in, outputs out.
@@ -524,6 +548,26 @@ pub trait Frontend {
 
     /// Send one round's outputs.
     fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load);
+
+    /// Publish a stage notification on the existing engine-to-adapter connection.
+    fn ready(&mut self, _notice: ts_wire::ReadyNotice) {
+        unreachable!("a Decode Ready host requires a stage-aware frontend")
+    }
+
+    /// Publish a replica-agreed native admission retirement certificate.
+    fn retired(&mut self, _receipt: ts_wire::RequestRetired) {
+        unreachable!("request retirement requires a certificate-aware frontend")
+    }
+
+    /// Publish a distinct all-rank closed-session decision.
+    fn admission_sealed(&mut self, _reply: ts_wire::AdmissionSealReply) {
+        unreachable!("admission session sealing requires a proof-aware frontend")
+    }
+
+    /// Confirm or refuse an atomic native admission attempt.
+    fn admission(&mut self, _reply: ts_wire::AdmissionReply) {
+        unreachable!("atomic admission requires an acknowledgement-aware frontend")
+    }
 
     /// Send a control operation's reply.
     fn reply(&mut self, output: ControlOutput);
@@ -544,6 +588,30 @@ impl<F: Frontend> Frontend for Option<F> {
     fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load) {
         if let Some(frontend) = self {
             frontend.send(outputs, load);
+        }
+    }
+
+    fn ready(&mut self, notice: ts_wire::ReadyNotice) {
+        if let Some(frontend) = self {
+            frontend.ready(notice);
+        }
+    }
+
+    fn retired(&mut self, receipt: ts_wire::RequestRetired) {
+        if let Some(frontend) = self {
+            frontend.retired(receipt);
+        }
+    }
+
+    fn admission_sealed(&mut self, reply: ts_wire::AdmissionSealReply) {
+        if let Some(frontend) = self {
+            frontend.admission_sealed(reply);
+        }
+    }
+
+    fn admission(&mut self, reply: ts_wire::AdmissionReply) {
+        if let Some(frontend) = self {
+            frontend.admission(reply);
         }
     }
 
@@ -680,6 +748,10 @@ impl PrefillDelay {
 /// that runs without it.
 #[derive(Default)]
 pub struct Subsystems {
+    /// Explicit role-neutral CPU admission-session history, absent when disabled.
+    pub admission_sessions: Option<crate::admission_session::SessionBook>,
+    /// Decode Ready for a peer-consumption pool.
+    pub ready: Option<crate::ready::Coordinator>,
     /// The PD transfer peer of a disaggregated engine.
     pub transfer: Option<Box<dyn TransferPeer + Send>>,
     /// EPD: the embedding receiver of a multimodal prefill node's first
@@ -734,6 +806,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     data_plane: D,
     frontend: F,
     outputs: OutputProcessor,
+    retirements: crate::retirement::Tracker,
+    retirement_instance_id: Option<String>,
     config: LoopConfig,
     ranks: Ranks,
     transfer: Option<Box<dyn TransferPeer + Send>>,
@@ -755,6 +829,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     shared_l2: Option<Pool>,
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
+    ready: Option<crate::ready::Coordinator>,
+    admission_sessions: Option<crate::admission_session::SessionBook>,
     /// Admissions waiting for their grammars to compile, in arrival order.
     grammar_queue: Vec<(Submission, GrammarKey, Instant)>,
     /// The last cumulative prefix-hit counters reported, for deltas.
@@ -774,6 +850,13 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     cache_ops: CacheOps,
     replay_retirements: Option<ReplayRetirements>,
     controls: Controls,
+    /// Permanent admission closure for service shutdown, independent of scheduler pause.
+    service_draining: bool,
+    /// All DP members closed admissions and completed the same drain barrier.
+    service_drain_complete: bool,
+    service_drain_reply_pending: bool,
+    /// A signal requests process exit; a control drain keeps result routes alive.
+    stop_after_drain: bool,
     /// Memory calls wait in arrival order so replies of each type stay FIFO.
     memory_calls: VecDeque<MemoryCall>,
     /// A scheduler resume cancels memory calls at the next common gate.
@@ -870,6 +953,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         ranks: Ranks,
         subsystems: Subsystems,
     ) -> Self {
+        assert!(
+            subsystems.ready.is_none() || subsystems.admission_sessions.is_some(),
+            "Ready requires explicit common admission-session history"
+        );
         if let Some(delay) = &config.prefill_delay {
             tracing::info!(?delay, "prefill delay gate on");
         }
@@ -884,6 +971,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .then(ReplayRetirements::default);
         Self {
             controls: Controls::new(config.controls.clone()),
+            service_draining: false,
+            service_drain_complete: false,
+            service_drain_reply_pending: false,
+            stop_after_drain: false,
             batch_logger: BatchLogger::new(config.batch_log.clone()),
             history: config
                 .request_token_history
@@ -895,11 +986,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             shared_l2: subsystems.shared_l2.map(Pool::new),
             peer: subsystems.peer,
             peer_now_us: 0,
+            ready: subsystems.ready,
+            admission_sessions: subsystems.admission_sessions,
             scheduler: scheduler.lock_arc(),
             data_plane,
             replay_retirements,
             frontend,
             outputs,
+            retirements: Default::default(),
+            retirement_instance_id: None,
             config,
             ranks,
             transfer: subsystems.transfer,
@@ -1056,7 +1151,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn requests_idle(&self) -> bool {
         // The scheduler's counts are a pass over its requests per state: ask
         // for them only once the loop's own state says nothing runs.
-        if !self.in_flight.is_empty()
+        if !self.retirements.is_empty()
+            || self.ready.as_ref().is_some_and(|r| !r.is_idle())
+            || !self.in_flight.is_empty()
             || self.cache_ops.open() != 0
             || self.replay_retirements_pending()
             || self.outputs.num_running() != 0
@@ -1140,6 +1237,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         stop_requested: bool,
         submitted: Vec<EngineRequest>,
     ) -> Result<bool, LoopError> {
+        // A peer servicer answers from the scheduler between rounds, and the
+        // loop releases it only while it waits on the device or on an idle
+        // frontend. A loop waiting on a transfer -- a prefill engine on its
+        // PD sends, a landing on its reads -- does neither and spins
+        // through empty rounds, so it hands the scheduler to a waiting
+        // servicer once per round; with none waiting this costs one atomic
+        // read.
+        self.ensure_retirement_identity()?;
         if self.mixed_peer_memory.is_none() {
             self.check_memory_participation()?;
         }
@@ -1154,7 +1259,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut outputs: Vec<StreamedOutput> = Vec::new();
         let mut released: Vec<String> = Vec::new();
 
-        let received = if self.owns_frontend() {
+        let mut received = if self.owns_frontend() {
             let wait = (submitted.is_empty()
                 && (self.idle() || self.waiting_for_embeddings())
                 && self.dp_idle)
@@ -1172,7 +1277,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         // Nothing reaches a rank whose frontend is gone: it stops as on a
         // stop request, so every rank stops after this round.
-        let stop_requested = stop_requested || self.frontend.closed();
+        let frontend_failed = self.frontend.closed();
+        if frontend_failed {
+            if let Some(ready) = self.ready.as_mut() {
+                received.extend(ready.frontend_failure());
+            }
+        }
+        let stop_requested = stop_requested || frontend_failed;
         let storage_report = self
             .l3
             .as_ref()
@@ -1195,9 +1306,30 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             replay_completed,
         )?;
         let mut busy = self.agree_replay_retirements(replay_completed) || !messages.is_empty();
+        if stop && self.ready.is_some() {
+            self.stop_after_drain = true;
+            self.service_draining = true;
+            self.service_drain_complete = false;
+            self.ready.as_mut().expect("Ready pool").begin_drain();
+        }
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&peer_reports)?;
+        if let Some(sessions) = self.admission_sessions.as_mut() {
+            if messages.iter().any(|m| {
+                matches!(
+                    m,
+                    EngineRequest::Add(_)
+                        | EngineRequest::TryAdd(_)
+                        | EngineRequest::SealAdmission(_)
+                )
+            }) {
+                let now = sessions.observe_ingress_clock(&mut self.ranks)?;
+                if let Some(ready) = self.ready.as_mut() {
+                    ready.observe_ingress_clock(now);
+                }
+            }
+        }
         self.admit(messages, &mut outputs, &mut released)?;
         self.apply_pause_transitions(&mut outputs, &mut released)?;
         self.promote_embeddings(decisions, &mut outputs, &mut released)?;
@@ -1212,7 +1344,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         // Every round on every rank, so the attention-DP ranks agree on the
         // flushes and weight operations they run together.
-        let (memory_resident, release_pending, nccl_release_pending) = self.gate()?;
+        let (memory_resident, release_pending, nccl_release_pending, service_drain_pending) =
+            self.gate()?;
         if release_pending && self.config.controls.replica_memory_transitions {
             // The gate may have just started a release drain.
             self.apply_pause_transitions(&mut outputs, &mut released)?;
@@ -1255,6 +1388,53 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.record_storage_metrics()?;
 
         let mut events = Vec::new();
+        let mut ready_admissions = Vec::new();
+        if let Some(ready) = self.ready.as_mut() {
+            let mut done = Committed::default();
+            ready.set_service_paused(self.controls.admit_blocked() || ready.draining());
+            ready.step(&mut crate::ready::Round {
+                admission_sessions: self
+                    .admission_sessions
+                    .as_mut()
+                    .expect("startup checked admission sessions"),
+                metrics: self
+                    .metrics
+                    .as_mut()
+                    .filter(|_| self.ranks.replica.index() == 0),
+                scheduler: &mut self.scheduler,
+                device: &mut self.data_plane,
+                outputs: &mut self.outputs,
+                frontend: &mut self.frontend,
+                ranks: &mut self.ranks,
+                limits: &self.config.limits,
+                transport: self
+                    .transfer
+                    .as_mut()
+                    .and_then(|p| p.ready_transport())
+                    .expect("startup checked Decode Ready transport"),
+                completed: &mut done,
+                admissions: &mut ready_admissions,
+            })?;
+            for rid in ready.take_pd_cancellations() {
+                self.transfer.as_mut().expect("Ready transfer").cancel(&rid);
+            }
+            absorb(done, &mut events, &mut outputs, &mut released);
+        }
+        self.enroll_ready_retirements()?;
+        ready_admissions.retain(|(admission, _)| !released.contains(&admission.rid));
+        let (ready_admissions, ready_leases) = ready_admissions
+            .into_iter()
+            .map(|(admission, capacity)| {
+                (
+                    admission,
+                    SubmissionResources {
+                        capacity: Some(capacity),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unzip();
+        self.register_assigned(ready_admissions, ready_leases, &mut outputs, &mut released)?;
         if !forward_allowed {
             // Frozen: what is dispatched commits, no forward is planned, and
             // the attention-DP ranks stay in step. With memory released not
@@ -1371,14 +1551,108 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             || !events.is_empty()
             || !outputs.is_empty()
             || !released.is_empty();
-        if !released.is_empty() {
-            let retirement_id = self.issue_replay_retirement();
-            self.data_plane.release(&released, retirement_id)?;
+        // Validate the whole batch before retiring Ready owners or queuing a
+        // forward operation. A revoked same-round preparation has native
+        // resources, but register_assigned never installed a Python owner.
+        let release_plan = self
+            .retirements
+            .plan_releases(&released)
+            .map_err(LoopError::Control)?;
+        let mut migration_finishes = Vec::new();
+        if let Some(ready) = self.ready.as_mut() {
+            outputs.retain(|output| ready.owns_output(&output.rid));
+            let transport = self
+                .transfer
+                .as_mut()
+                .and_then(|p| p.ready_transport())
+                .expect("Ready transport");
+            if self.ranks.replica.index() == 0 {
+                migration_finishes = ready.executor_finishes(&released, &outputs);
+            }
+            for rid in &released {
+                if let Some(enrollment) = self
+                    .retirements
+                    .entries()
+                    .values()
+                    .find(|pending| pending.enrollment.rid == *rid)
+                {
+                    if let Some(claim) =
+                        ready.retirement_claim(rid, enrollment.enrollment.admission)
+                    {
+                        self.retirements
+                            .bind_claim(rid, claim)
+                            .map_err(LoopError::Control)?;
+                    }
+                }
+                if ready.imported(rid) {
+                    if let Some(admission) = ready.retiring_import(rid) {
+                        self.scheduler.retire_ready_import(rid, admission);
+                    }
+                }
+                ready.release(rid, transport);
+            }
         }
+        if !released.is_empty() {
+            // Retire preparation in the same round as its request. The next
+            // round admits frontend input before draining these queues, so a
+            // stale entry could otherwise bind to a new admission of this rid.
+            // Final release already implies any embedding receive has settled.
+            let ended: HashSet<&str> = released.iter().map(String::as_str).collect();
+            self.grammar_queue
+                .retain(|(submission, _, _)| !ended.contains(submission.rid.as_str()));
+            self.withheld
+                .retain(|submission| !ended.contains(submission.rid.as_str()));
+            self.staged
+                .retain(|submission| !ended.contains(submission.rid.as_str()));
+            for (rid, admission) in &release_plan.native_only {
+                tracing::info!(event="request_release_native_only", %rid, admission,
+                    observer_id=self.retirement_instance_id.as_deref().expect("initialized retirement incarnation"),
+                    replica_ranks=?self.ranks.replica.ranks(),
+                    "retiring a native preparation without a Python request owner");
+            }
+            if !release_plan.data_plane.is_empty() {
+                let rids = release_plan
+                    .data_plane
+                    .iter()
+                    .map(|(rid, _)| rid.clone())
+                    .collect::<Vec<_>>();
+                let retirement_id = self.issue_replay_retirement();
+                let completion = self.data_plane.release(&rids, retirement_id)?;
+                self.retirements
+                    .releasing(release_plan.data_plane, completion, retirement_id)
+                    .map_err(LoopError::Control)?;
+            }
+        }
+        self.enroll_ready_retirements()?;
+        // Queue removal above can drop unsubmitted physical reservations.
+        // Reap them under exclusive scheduler access before reporting capacity.
+        self.scheduler.reap_admission_reservations();
         if self.owns_frontend() {
             let sizes = self.scheduler.sizes();
+            let (num_running, ready_counts) = match &self.ready {
+                Some(ready) => {
+                    let (landing_cleanup, import_preparing, executor_owned) = ready.load_counts();
+                    let (write_tasks_limit, write_tasks_reserved, unretired_transfers) =
+                        ready.load_health();
+                    (
+                        // A remote landing remains PrefillDone until its native writes
+                        // retire. Only Decoding contributes execution load on D.
+                        sizes.decoding,
+                        ts_wire::output::ReadyLoadCounts {
+                            landing_cleanup,
+                            import_preparing,
+                            executor_owned,
+                            write_tasks_limit,
+                            write_tasks_reserved,
+                            unretired_transfers,
+                        },
+                    )
+                }
+                None => (self.outputs.num_running(), Default::default()),
+            };
             let load = Load {
-                num_running: self.outputs.num_running() as i64,
+                ready_counts,
+                num_running: num_running as i64,
                 num_waiting: sizes.waiting as i64,
                 kv_active_pages: i64::from(self.active_pages()),
                 kv_total_pages: self.config.kv_total_pages,
@@ -1399,9 +1673,31 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.reported_load = Some(load);
                 self.last_load_report = Some(Instant::now());
             }
+            // The socket FIFO must deliver a terminal token batch before its
+            // execution outcome. A failed result route stops both publications.
+            for finish in migration_finishes {
+                self.frontend.ready(finish);
+            }
         }
+        // Terminal publication precedes this independent all-resource certificate.
+        let physical_releases_retired = self.publish_retirements()?;
         // A deferred pause or release resolves once the scheduler drained.
-        self.finish_drain(release_pending, nccl_release_pending)?;
+        self.finish_drain(
+            release_pending,
+            nccl_release_pending,
+            physical_releases_retired,
+        )?;
+        // Every rank joins once any DP member received Drain. A peer without
+        // local intent may still accept requests and cannot acknowledge shutdown.
+        if service_drain_pending
+            && self.converge(self.service_draining && self.service_drained())?
+        {
+            self.service_drain_complete = true;
+            if self.service_drain_reply_pending {
+                self.service_drain_reply_pending = false;
+                self.controls.reply(control::service_drain_reply(true, ""));
+            }
+        }
         let replies = self.controls.take_replies();
         busy |= !replies.is_empty();
         for reply in replies {
@@ -1410,6 +1706,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         drop(round_span);
         if busy {
             held_spans.keep();
+        }
+        if self.ready.is_some() && stop {
+            self.stop_after_drain = true;
+            self.service_draining = true;
+            self.ready.as_mut().expect("Ready pool").begin_drain();
+        }
+        if self.stop_after_drain {
+            // A control-only drain must keep the native host alive until its
+            // frontend has flushed migrated callbacks and terminal outputs.
+            return self.converge(self.service_drained());
         }
         Ok(stop)
     }
@@ -1429,6 +1735,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let plan = self
             .scheduler
             .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
+        if let Some(ready) = self.ready.as_mut() {
+            if let Some(rows) = plan.remote_prefill() {
+                ready.bootstrap(&rows.request_ids);
+            }
+        }
         let has_device_copies = plan.has_pages_to_copy();
         let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
@@ -1992,6 +2303,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             Lookup::Compiling => unreachable!("only a compiled or invalid grammar starts"),
         };
+        if let Some(ready) = &self.ready {
+            if let Err(reason) = ready.validate_grammar_bootstrap(rid, &grammar) {
+                let failed = self.outputs.fail_unscheduled(rid, &reason, Some(400));
+                outputs.extend(failed.outputs);
+                released.extend(failed.released);
+                return Ok(false);
+            }
+        }
         let matcher = Grammars::matcher(&grammar).map_err(LoopError::Control)?;
         let stop_token_ids = matcher.stop_token_ids();
         let (handle, matcher) = ts_grammar::table::register(matcher);
@@ -2435,60 +2754,79 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         submission.rid,
                         submission.bootstrap,
                         submission._room_lease,
+                        submission.capacity,
                         submission.embeddings,
                     ),
                 )
             })
             .unzip();
-        if let Err(error) = self.scheduler.submit_requests(&specs) {
-            // SubmitRequests validates the whole batch before inserting it.
-            // No transfer may start for requests the scheduler rejected.
-            let reason = format!("Scheduler submission failed: {}", error.what());
-            for (rid, bootstrap, _room_lease, _) in requests {
+        let mut requests = requests;
+        let failures = if requests.iter().any(|request| request.3.is_some()) {
+            // Ready uses the exact physical reservation acquired before grammar
+            // admission. Moving it into Request never reacquires pages or a row.
+            specs
+                .iter()
+                .zip(&mut requests)
+                .map(|(spec, request)| {
+                    let reservation = request
+                        .3
+                        .take()
+                        .expect("Ready submissions all own reservations");
+                    self.scheduler
+                        .submit_reserved_request(spec, reservation)
+                        .err()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            // Ordinary chunked admission retains its batch validation semantics.
+            let failure = self
+                .scheduler
+                .submit_requests(&specs)
+                .err()
+                .map(|error| error.what().to_owned());
+            vec![failure; requests.len()]
+        };
+        let now = std::time::Instant::now();
+        for ((rid, bootstrap, mut room_lease, _capacity, embeddings), failure) in
+            requests.into_iter().zip(failures)
+        {
+            if let Some(error) = failure {
                 if let (Some(transfer), Some(bootstrap)) = (self.transfer.as_mut(), bootstrap) {
                     transfer.abort_room(&rid, bootstrap.room);
                 }
-                let failed = self.outputs.fail_unscheduled(&rid, &reason, Some(400));
+                let failed = self.outputs.fail_unscheduled(
+                    &rid,
+                    &format!("Scheduler submission failed: {error}"),
+                    Some(400),
+                );
                 outputs.extend(failed.outputs);
                 released.extend(failed.released);
+                continue;
             }
-            return Ok(());
-        }
-        // EPD: a received request's rows are rebuilt from the replica's
-        // shards on the forward thread, in item order, before its first
-        // forward. Only the first pipeline stage receives them (it alone
-        // holds a receiver and the publisher), and its items were all copied
-        // out by now. A rank that receives an item whole has nothing to
-        // rebuild.
-        let rebuild: Vec<(String, Vec<usize>)> = if self
-            .embeddings
-            .as_ref()
-            .is_some_and(|receiver| receiver.shards())
-        {
-            requests
-                .iter()
-                .filter(|(_, _, _, embeddings)| !embeddings.is_empty())
-                .map(|(rid, _, _, embeddings)| {
-                    (
-                        rid.clone(),
-                        embeddings.iter().map(|item| item.index).collect(),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !rebuild.is_empty() {
-            self.data_plane.epd_rebuild(&rebuild)?;
-        }
-        let now = std::time::Instant::now();
-        for (rid, bootstrap, mut room_lease, _) in requests {
+            if self
+                .embeddings
+                .as_ref()
+                .is_some_and(|receiver| receiver.shards())
+                && !embeddings.is_empty()
+            {
+                self.data_plane.epd_rebuild(&[(
+                    rid.clone(),
+                    embeddings.iter().map(|item| item.index).collect(),
+                )])?;
+            }
             self.outputs.mark_submitted(&rid, now);
             if let (Some(transfer), Some(bootstrap)) = (self.transfer.as_mut(), &bootstrap) {
                 let route = room_lease
                     .as_mut()
                     .and_then(|lease| lease.prefill_route.take());
                 transfer.register_at_route(&rid, bootstrap, route)?;
+                if self.ready.as_ref().is_some_and(|r| r.tracks(&rid)) {
+                    transfer
+                        .ready_transport()
+                        .expect("Ready transport")
+                        .track_landing(&rid)
+                        .map_err(LoopError::Control)?;
+                }
                 // An abort may precede this round's batched submission.
                 if self.outputs.state(&rid).is_some_and(|state| state.to_abort) {
                     transfer.cancel(&rid);
@@ -2575,7 +2913,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// attention-DP rank holds one of the same kind. One blocking weight
     /// operation per round. Returns whether every rank's memory is resident
     /// and whether any rank has a pending memory release or NCCL release.
-    fn gate(&mut self) -> Result<(bool, bool, bool), LoopError> {
+    fn gate(&mut self) -> Result<(bool, bool, bool, bool), LoopError> {
         let _span = profile::span("EventLoop::gate");
         let flushes = self
             .deferred_flushes
@@ -2594,6 +2932,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut all_have_head = head.is_some() && reload_ready;
         let mut all_have_internal = internal.is_some();
         let mut memory_resident = !self.controls.memory_released();
+        let mut service_drain_pending = self.service_draining;
         let mut release_pending = matches!(self.controls.drain(), Some(Drain::Release(_)));
         let coordinated = self.config.controls.replica_memory_transitions;
         let mut memory_ready = !self.memory_calls.is_empty();
@@ -2631,8 +2970,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 -i64::from(memory_ready),
                 i64::from(cancel_memory),
                 i64::from(memory_timed_out),
+                i64::from(service_drain_pending),
             ];
-            let row = if coordinated { &row[..] } else { &row[..12] };
+            let row = &row[..];
             let reduced = if self.ranks.replica.size() == 1
                 && self.in_flight.is_empty()
                 && self.copies_confirmed_at.is_none()
@@ -2649,6 +2989,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // A resume reaches DP engines independently. None may forward
             // until every peer can join its device collectives again.
             memory_resident = reduced[7] == 0;
+            service_drain_pending = reduced[15] != 0;
             release_pending = reduced[8] != 0;
             nccl_release_pending = reduced[8] == 2;
             if coordinated {
@@ -2681,6 +3022,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                      same rounds on every rank"
                         .to_owned(),
                 ));
+            }
+        }
+        if service_drain_pending {
+            // This is the DP-agreed point, not a local control arrival. Every
+            // expert rank must stop periodic snapshots and finish accepted
+            // placements in the same rounds, including an idle DP member.
+            if let Some(controller) = self.eplb.as_mut() {
+                controller.begin_drain();
             }
         }
         let ready = if all_have_head {
@@ -2731,7 +3080,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         self.controls.defer_weight_op(op);
                     }
                     self.deferred_flushes = flushes;
-                    return Ok((memory_resident, release_pending, nccl_release_pending));
+                    return Ok((
+                        memory_resident,
+                        release_pending,
+                        nccl_release_pending,
+                        service_drain_pending,
+                    ));
                 }
             }
         } else {
@@ -2767,7 +3121,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 );
             }
         }
-        Ok((memory_resident, release_pending, nccl_release_pending))
+        Ok((
+            memory_resident,
+            release_pending,
+            nccl_release_pending,
+            service_drain_pending,
+        ))
     }
 
     fn refuse_queued_memory(&mut self, count: usize, reason: &str) {
@@ -3459,6 +3818,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// retirements, and no forward or cancelled embedding receive can still
     /// finish a request.
     fn drained(&self) -> bool {
+        if self.retirements.physical_release_pending() {
+            return false;
+        }
+        if self.ready.as_ref().is_some_and(|r| !r.physical_idle()) {
+            return false;
+        }
         let sizes = self.scheduler.sizes();
         if sizes.waiting != 0
             || sizes.decoding != 0
@@ -3486,14 +3851,35 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         })
     }
 
+    /// Service shutdown retains preparation queues and finishes accepted work.
+    /// DMA with unknown retirement keeps this false, even after its deadline.
+    fn service_drained(&self) -> bool {
+        self.requests_idle()
+            && self.grammar_queue.is_empty()
+            && self.withheld.is_empty()
+            && self.staged.is_empty()
+            && self.transfers_idle()
+            && !self.scheduler.storage_progress_pending()
+            && !self.controls.has_pending_operations()
+            && self.cache_clear_started.is_none()
+            && self.deferred_flushes == 0
+            && !self.startup_cache_clear
+            && !self.collective_resume_pending
+            && self
+                .eplb
+                .as_ref()
+                .is_none_or(|controller| controller.phase() == eplb::Phase::Idle)
+    }
+
     /// Resolve a local pause once drained; release memory only once every
     /// rank has stopped admissions and drained its work; NCCL also needs intent.
     fn finish_drain(
         &mut self,
         release_pending: bool,
         nccl_release_pending: bool,
+        physical_releases_retired: bool,
     ) -> Result<(), LoopError> {
-        let drained = self.controls.admit_blocked() && self.drained();
+        let drained = self.controls.admit_blocked() && self.drained() && physical_releases_retired;
         let nccl_ready = !nccl_release_pending
             || matches!(
                 self.controls.drain(),
@@ -3695,6 +4081,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Act on a control operation as it arrives.
     fn control(&mut self, request: ControlRequest) -> Result<(), LoopError> {
+        if self.service_draining && !self.service_drain_complete {
+            if let Some(reply) = control::service_drain_refusal(&request) {
+                self.controls.reply(reply);
+                return Ok(());
+            }
+        }
+        if self.ready.is_some()
+            && (control::is_weight_load(&request)
+                || matches!(request, ControlRequest::ReloadForward(_)))
+        {
+            self.controls.reply(control::gated_reply(&request,false,
+                "Decode Ready pool identity is immutable; drain and restart before changing model weights or forward code".into()));
+            return Ok(());
+        }
         if self.mixed_peer_memory == Some(true) {
             match &request {
                 ControlRequest::ReleaseMemoryOccupation(_) => {
@@ -3766,6 +4166,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             _ => None,
         };
         match self.controls.handle(request, refusal) {
+            Effect::ServiceDrain => {
+                // Frozen memory or scheduler state needs an explicit resume;
+                // shutdown must not cancel accepted work or implicitly remap it.
+                if self.controls.admit_blocked()
+                    || self.controls.memory_released()
+                    || self.controls.weights_busy()
+                {
+                    self.controls.reply(control::service_drain_reply(false,
+                        "resume scheduler and memory and finish weight operations before service drain"));
+                } else if self.service_drain_reply_pending {
+                    self.controls.reply(control::service_drain_reply(
+                        false,
+                        "service drain already pending",
+                    ));
+                } else {
+                    self.service_draining = true;
+                    self.service_drain_complete = false;
+                    self.service_drain_reply_pending = true;
+                    if let Some(ready) = self.ready.as_mut() {
+                        ready.begin_drain();
+                    }
+                }
+            }
             Effect::DemoteSessions(ids, ended) => {
                 let changed = self.scheduler.demote_sessions(&ids, ended);
                 // All mirrored schedulers must apply the metadata mutation before
@@ -4284,11 +4707,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
                 PdEvent::RemotePrefillDone(done) => {
                     let rid = done.rid.clone();
-                    events.push(pd_event(
-                        ForwardEventKind::PdRemotePrefillDone,
-                        &rid,
-                        done.bootstrap_token,
-                    ));
                     if self
                         .outputs
                         .state(&rid)
@@ -4302,6 +4720,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             done.bootstrap_topk_row,
                             done.kv_ready_at,
                         );
+                        if self.ready.is_some() {
+                            self.outputs.acknowledge_prefill_output(&rid);
+                        }
+                    }
+                    let deferred = self.ready.is_some()
+                        && self
+                            .outputs
+                            .state(&rid)
+                            .is_some_and(|state| !state.finished());
+                    if !deferred {
+                        events.push(pd_event(
+                            ForwardEventKind::PdRemotePrefillDone,
+                            &rid,
+                            done.bootstrap_token,
+                        ));
                     }
                     absorb(
                         self.outputs.finish_remote_prefill_only(&rid),
@@ -4317,7 +4750,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .spec_candidate_ids
                         .map(|ids| (done.request_pool_index, ids));
                     let slot = still_decoding.then_some(done.request_pool_index);
-                    if candidates.is_some() || slot.is_some() {
+                    if deferred {
+                        if candidates.is_some() {
+                            return Err(LoopError::Control(
+                                "Decode Ready does not support drafter candidates".into(),
+                            ));
+                        }
+                        let admission = self.outputs.state(&rid).expect("live landing").admission;
+                        let fence = self.data_plane.land_ready(slot);
+                        self.ready.as_mut().expect("Ready enabled").land_source(
+                            &rid,
+                            admission,
+                            done.bootstrap_token,
+                            fence,
+                        );
+                    } else if candidates.is_some() || slot.is_some() {
                         // Both are device writes the request's first decode
                         // reads, so they ride the FIFO ahead of it.
                         self.data_plane.land(candidates, slot)?;
@@ -4491,6 +4938,76 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .ok_or(bootstrap.room)
     }
 
+    fn admission_reply(
+        &mut self,
+        rid: String,
+        attempt_nonce: String,
+        status: &str,
+        message: Option<String>,
+    ) {
+        self.frontend.admission(ts_wire::AdmissionReply {
+            rid,
+            engine_index: 0,
+            attempt_nonce,
+            status: status.to_owned(),
+            message,
+            native_admission_id: None,
+        });
+    }
+
+    fn installed_admission_reply(
+        &mut self,
+        rid: String,
+        nonce: String,
+        status: &str,
+        admission: u64,
+    ) {
+        self.frontend.admission(ts_wire::AdmissionReply {
+            rid,
+            engine_index: 0,
+            attempt_nonce: nonce,
+            status: status.to_owned(),
+            message: None,
+            native_admission_id: Some(admission),
+        });
+    }
+
+    fn refuse_admission(
+        &mut self,
+        mut admission: Admission,
+        attempt_nonce: Option<&str>,
+        reason: &str,
+        code: u16,
+        outputs: &mut Vec<StreamedOutput>,
+    ) {
+        if let Some(attempt_nonce) = attempt_nonce {
+            self.admission_reply(
+                admission.rid,
+                attempt_nonce.to_owned(),
+                if code == 503 || code == 429 {
+                    "busy"
+                } else {
+                    "rejected"
+                },
+                Some(reason.to_owned()),
+            );
+        } else {
+            if let Some(nonce) = &admission.state.retirement_nonce {
+                self.admission_reply(
+                    admission.rid.clone(),
+                    nonce.clone(),
+                    "rejected",
+                    Some(reason.to_owned()),
+                );
+            }
+            admission.state.abort(reason, true, Some(code));
+            outputs.extend(
+                self.outputs
+                    .publish_finished_at_admission(&admission.rid, admission.state),
+            );
+        }
+    }
+
     /// Take a round's messages in arrival order. A control operation acts
     /// after the requests that arrived before it are admitted, so a pause
     /// withholds only what came after it.
@@ -4506,6 +5023,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut seen = HashSet::new();
         let mut staged_this_round = 0;
         for message in received {
+            // Unwrap only the atomic envelope; both request kinds use the
+            // same ingress and physical reservation path below.
+            let (message, attempt_nonce) = match message {
+                EngineRequest::TryAdd(attempt) => (
+                    EngineRequest::Add(Box::new(attempt.request)),
+                    Some(attempt.attempt_nonce),
+                ),
+                message => (message, None),
+            };
+            let atomic = attempt_nonce.is_some();
             let staged_bytes = match &message {
                 EngineRequest::Add(request)
                     if self.epd_gate.is_some()
@@ -4525,7 +5052,53 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 _ => None,
             };
             match message {
+                EngineRequest::SealAdmission(request) => {
+                    // Prior messages in this same input batch may own resources now.
+                    self.register(
+                        std::mem::take(&mut admissions),
+                        std::mem::take(&mut room_leases),
+                        outputs,
+                        released,
+                    )?;
+                    self.seal_admission_session(*request)?;
+                }
+                EngineRequest::ReadyCancel(cancel) => {
+                    if self
+                        .ready
+                        .as_ref()
+                        .is_some_and(|r| r.matches_cancel(&cancel))
+                    {
+                        if let Some(admission) = admissions
+                            .iter_mut()
+                            .find(|a: &&mut Admission| a.rid == cancel.rid)
+                        {
+                            admission.state.abort(
+                                "frontend cancelled Decode Ready request",
+                                false,
+                                None,
+                            );
+                        } else if self.outputs.state(&cancel.rid).is_some() {
+                            self.outputs.mark_abort(&cancel.rid, false);
+                            if let Some(transfer) = self.transfer.as_mut() {
+                                transfer.cancel(&cancel.rid);
+                            }
+                        }
+                    }
+                }
+                EngineRequest::ReadyPause(paused) => {
+                    if let Some(ready) = self.ready.as_mut() {
+                        ready.pause_peer_consumption(paused);
+                    }
+                }
+                EngineRequest::ExecutorAccepted(claim) => {
+                    if let Some(ready) = self.ready.as_mut() {
+                        ready.acknowledge(*claim);
+                    }
+                }
                 EngineRequest::Abort(rids) => {
+                    if self.ready.is_some() {
+                        continue;
+                    }
                     for rid in rids {
                         if let Some(mut pending) =
                             self.epd_gate.as_mut().and_then(|g| g.cancel(&rid))
@@ -4547,6 +5120,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         if let Some(transfer) = self.transfer.as_mut() {
                             transfer.cancel(&rid);
                         }
+                        if self.retire_waiting_decode(&rid, outputs, released)? {
+                            continue;
+                        }
                         // On the storage path the abort detaches the request
                         // from its storage work at the next round's head; one
                         // that holds no pages yet finishes there, and no
@@ -4564,13 +5140,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
                 EngineRequest::Add(request) => {
                     if let Some(StrOrList::One(rid)) = &request.rid {
-                        // The wire routes outputs by rid alone: an error for a
-                        // duplicate would terminate the original stream too.
-                        // Check before ingress, which can itself emit errors.
+                        // Never send an output-row refusal for a duplicate:
+                        // that would terminate the original stream as well.
                         if !seen.insert(rid.clone())
                             || self.outputs.state(rid).is_some()
                             || self.epd_gate.as_ref().is_some_and(|g| g.contains(rid))
                         {
+                            if atomic {
+                                self.admission_reply(
+                                    rid.clone(),
+                                    attempt_nonce.clone().expect("atomic envelope"),
+                                    "rejected",
+                                    Some("request id is already active".into()),
+                                );
+                            }
                             tracing::warn!(
                                 rid,
                                 "dropping duplicate request id; original request retained"
@@ -4578,97 +5161,226 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             continue;
                         }
                     }
+                    let ready_input = self.ready.is_some().then(|| request.clone());
+                    let session = match self.admission_sessions.as_mut() {
+                        Some(sessions) => sessions.observe_request(&request),
+                        None if request.admission_session.is_some() => {
+                            Err("native ordinary admission sessions are disabled".into())
+                        }
+                        None => Ok(None),
+                    };
                     match ingress::admit(*request, &self.config.limits) {
                         Some(Admitted::Run(mut admission)) => {
-                            if self.scheduler.request_token_size(&admission.rid) >= 0 {
-                                // Final output precedes scheduler retirement.
-                                // No old output state remains, so this refusal
-                                // can safely answer the new request.
-                                admission.state.abort(
-                                    "Request id is still retiring; retry with a new request id",
-                                    true,
-                                    Some(409),
+                            let session = match session {
+                                Ok(session) => session,
+                                Err(reason) => {
+                                    self.refuse_admission(
+                                        *admission,
+                                        attempt_nonce.as_deref(),
+                                        &reason,
+                                        400,
+                                        outputs,
+                                    );
+                                    continue;
+                                }
+                            };
+                            if admission.state.retirement_nonce.is_some()
+                                && !admission.embeddings.is_empty()
+                            {
+                                // EPD receive slots still use a timed quarantine after failure.
+                                // It is not a native fence and cannot qualify this certificate.
+                                self.refuse_admission(*admission, attempt_nonce.as_deref(),
+                                    "native request retirement is unavailable for EPD embedding receives", 400, outputs);
+                                continue;
+                            }
+                            if atomic && self.ready.is_none() {
+                                self.refuse_admission(
+                                    *admission,
+                                    attempt_nonce.as_deref(),
+                                    "atomic admission requires a Ready D engine",
+                                    400,
+                                    outputs,
                                 );
+                                continue;
+                            }
+                            if self.service_draining || (atomic && self.controls.admit_blocked()) {
+                                self.refuse_admission(
+                                    *admission,
+                                    attempt_nonce.as_deref(),
+                                    "Service admissions are paused or draining",
+                                    503,
+                                    outputs,
+                                );
+                                continue;
+                            }
+                            if self.retirements.contains_rid(&admission.rid)
+                                || self.scheduler.request_token_size(&admission.rid) >= 0
+                            {
+                                self.refuse_admission(
+                                    *admission,
+                                    attempt_nonce.as_deref(),
+                                    "Request id is still retiring; retry with a new request id",
+                                    409,
+                                    outputs,
+                                );
+                                continue;
+                            }
+                            let room = match self
+                                .reserve_bootstrap_room(admission.bootstrap.as_ref())
+                            {
+                                Ok(room) => room,
+                                Err(room) => {
+                                    self.refuse_admission(*admission, attempt_nonce.as_deref(), &format!("Bootstrap room {room} is already active; retry with a new bootstrap_room"), 409, outputs);
+                                    continue;
+                                }
+                            };
+                            admission.state.pd_timings =
+                                PdTimings::new(self.outputs.role(), Instant::now());
+                            if let Some(metadata_bytes) =
+                                staged_bytes.filter(|_| admission.bootstrap.is_some())
+                            {
+                                let gate = self.epd_gate.as_mut().expect("EPD admission enabled");
+                                if self.outputs.has_pending_abort(&admission.rid) {
+                                    admission.state.abort("AbortReq from client", false, None);
+                                } else if self.controls.releasing_or_released()
+                                    || self.controls.drain().is_some()
+                                {
+                                    admission.state.abort(
+                                        "PD worker is draining or released",
+                                        true,
+                                        Some(503),
+                                    );
+                                } else if staged_this_round >= crate::epd_admission::PER_ROUND
+                                    || !gate.has_capacity(metadata_bytes)
+                                {
+                                    admission.state.abort(
+                                        "EPD decode waiting capacity exhausted",
+                                        true,
+                                        Some(429),
+                                    );
+                                } else {
+                                    staged_this_round += 1;
+                                    gate.stage(admission, room, metadata_bytes);
+                                    continue;
+                                }
                                 outputs.extend(self.outputs.publish_finished_at_admission(
                                     &admission.rid,
                                     admission.state,
                                 ));
+                                continue;
+                            }
+                            self.outputs.assign_admission(&mut admission.state);
+                            admission.spec.admission_id = admission.state.admission;
+                            let capacity = if self.ready.is_some() {
+                                // Reserve real landing resources before tracking the bootstrap
+                                // or acknowledging. All TP members must make the same promise.
+                                let result = self.scheduler.try_reserve_admission(&admission.spec);
+                                let local = match &result {
+                                    Ok(Some(_)) => 1,
+                                    Ok(None) => 0,
+                                    Err(_) => 2,
+                                };
+                                let votes =
+                                    self.ranks.mesh.all_gather(&self.ranks.replica, &[local])?;
+                                if votes.iter().any(|vote| vote == &[2]) {
+                                    let reason = result.err().map_or_else(
+                                        || "peer rejected native admission".to_owned(),
+                                        |e| e.what().to_owned(),
+                                    );
+                                    self.refuse_admission(
+                                        *admission,
+                                        attempt_nonce.as_deref(),
+                                        &reason,
+                                        400,
+                                        outputs,
+                                    );
+                                    continue;
+                                }
+                                if !votes.iter().all(|vote| vote == &[1]) {
+                                    self.refuse_admission(
+                                        *admission,
+                                        attempt_nonce.as_deref(),
+                                        "native landing capacity is busy",
+                                        503,
+                                        outputs,
+                                    );
+                                    continue;
+                                }
+                                result.expect("every replica voted success")
                             } else {
-                                match self.reserve_bootstrap_room(admission.bootstrap.as_ref()) {
-                                    Ok(room_lease) => {
-                                        admission.state.pd_timings =
-                                            PdTimings::new(self.outputs.role(), Instant::now());
-                                        if let Some(metadata_bytes) =
-                                            staged_bytes.filter(|_| admission.bootstrap.is_some())
-                                        {
-                                            let gate = self
-                                                .epd_gate
-                                                .as_mut()
-                                                .expect("EPD admission enabled");
-                                            if self.outputs.has_pending_abort(&admission.rid) {
-                                                admission.state.abort(
-                                                    "AbortReq from client",
-                                                    false,
-                                                    None,
-                                                );
-                                            } else if self.controls.releasing_or_released()
-                                                || self.controls.drain().is_some()
-                                            {
-                                                admission.state.abort(
-                                                    "PD worker is draining or released",
-                                                    true,
-                                                    Some(503),
-                                                );
-                                            } else if staged_this_round
-                                                >= crate::epd_admission::PER_ROUND
-                                                || !gate.has_capacity(metadata_bytes)
-                                            {
-                                                admission.state.abort(
-                                                    "EPD decode waiting capacity exhausted",
-                                                    true,
-                                                    Some(429),
-                                                );
-                                            } else {
-                                                staged_this_round += 1;
-                                                gate.stage(admission, room_lease, metadata_bytes);
-                                                continue;
-                                            }
-                                            outputs.extend(
-                                                self.outputs.publish_finished_at_admission(
-                                                    &admission.rid,
-                                                    admission.state,
-                                                ),
-                                            );
-                                            continue;
-                                        }
-                                        admissions.push(*admission);
-                                        room_leases.push(room_lease);
-                                    }
-                                    Err(room) => {
-                                        tracing::warn!(
-                                            rid = admission.rid,
-                                            room,
-                                            "refusing request with an active bootstrap room"
-                                        );
-                                        admission.state.abort(
-                                            &format!(
-                                                "Bootstrap room {room} is already active; retry \
-                                                 with a new bootstrap_room"
-                                            ),
-                                            true,
-                                            Some(409),
-                                        );
-                                        outputs.extend(self.outputs.publish_finished_at_admission(
-                                            &admission.rid,
-                                            admission.state,
-                                        ));
-                                    }
+                                None
+                            };
+                            if let (Some(ready), Some(input)) = (&mut self.ready, &ready_input) {
+                                let result = if self.controls.admit_blocked() {
+                                    Err((503, "Decode Ready admissions paused".into()))
+                                } else {
+                                    ready.track_input(&input)
+                                };
+                                if let Err((code, reason)) = result {
+                                    self.refuse_admission(
+                                        *admission,
+                                        attempt_nonce.as_deref(),
+                                        &reason,
+                                        code,
+                                        outputs,
+                                    );
+                                    continue;
                                 }
                             }
+                            if let Some(session) = session {
+                                self.admission_sessions
+                                    .as_mut()
+                                    .expect("observed session history")
+                                    .mark_admitted(
+                                        &session.rid,
+                                        session.generation,
+                                        admission.state.admission,
+                                    )
+                                    .map_err(LoopError::Control)?;
+                            }
+                            if self.owns_frontend() {
+                                self.outputs.sample_ttft(
+                                    &mut admission.state,
+                                    admission.bootstrap.as_ref(),
+                                );
+                            }
+                            admissions.push(*admission);
+                            room_leases.push(SubmissionResources {
+                                room,
+                                capacity,
+                                admission_nonce: attempt_nonce,
+                            });
                         }
                         Some(Admitted::Refused { rid, state }) => {
-                            outputs
-                                .extend(self.outputs.publish_finished_at_admission(&rid, *state));
+                            if atomic {
+                                let reason = state
+                                    .finished_reason
+                                    .as_ref()
+                                    .and_then(|r| r.abort_message())
+                                    .map(str::to_owned);
+                                self.admission_reply(
+                                    rid,
+                                    attempt_nonce.expect("atomic envelope"),
+                                    "rejected",
+                                    reason,
+                                );
+                            } else {
+                                if let Some(nonce) = &state.retirement_nonce {
+                                    self.admission_reply(
+                                        rid.clone(),
+                                        nonce.clone(),
+                                        "rejected",
+                                        state
+                                            .finished_reason
+                                            .as_ref()
+                                            .and_then(|reason| reason.abort_message())
+                                            .map(str::to_owned),
+                                    );
+                                }
+                                outputs.extend(
+                                    self.outputs.publish_finished_at_admission(&rid, *state),
+                                );
+                            }
                         }
                         None => {}
                     }
@@ -4684,6 +5396,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
                 // The transport turns calls into operations and drops encode
                 // requests; a frontend that passes them on has nothing here.
+                EngineRequest::TryAdd(_) => unreachable!("atomic envelope unwrapped above"),
                 EngineRequest::Call(_) | EngineRequest::Encode(_) => {
                     tracing::warn!("dropping a message the scheduler does not take")
                 }
@@ -4691,6 +5404,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         self.outputs.sweep_pending_aborts();
         self.register(admissions, room_leases, outputs, released)
+    }
+
+    /// Cancel a landed request without waiting for a busy first-decode permit.
+    /// The scheduler predicate excludes transfers and already queued forwards;
+    /// its ordinary Abort FSM and the round's release fences still own cleanup.
+    fn retire_waiting_decode(
+        &mut self,
+        rid: &str,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<bool, LoopError> {
+        if !self.scheduler.is_waiting_for_first_decode(rid) {
+            return Ok(false);
+        }
+        let committed = self.outputs.finish_remote_prefill_only(rid);
+        // Apply before this round can plan another forward for the removed output.
+        self.scheduler
+            .advance(&committed.events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        outputs.extend(committed.outputs);
+        released.extend(committed.released);
+        Ok(true)
     }
 
     fn promote_embeddings(
@@ -4729,8 +5464,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// paused (registered, so an abort still reaches them).
     fn register(
         &mut self,
-        mut admissions: Vec<Admission>,
-        room_leases: Vec<Option<RoomLease>>,
+        admissions: Vec<Admission>,
+        room_leases: Vec<SubmissionResources>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
     ) -> Result<(), LoopError> {
@@ -4739,22 +5474,68 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         let _span = profile::span("EventLoop::register");
         tracing::debug!(admitted = admissions.len(), "requests admitted");
-        for admission in &mut admissions {
-            self.outputs.assign_admission(&mut admission.state);
-            admission.spec.admission_id = admission.state.admission;
+        self.register_assigned(admissions, room_leases, outputs, released)
+    }
+
+    /// Ready imports already have the admission identity carried by their
+    /// reservation. They otherwise use the same grammar and scheduling path.
+    fn register_assigned(
+        &mut self,
+        admissions: Vec<Admission>,
+        room_leases: Vec<SubmissionResources>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        if admissions.is_empty() {
+            return Ok(());
         }
         // The data plane learns a request before the scheduler can plan it.
+        for admission in &admissions {
+            self.retirements
+                .enroll(
+                    crate::retirement::Enrollment {
+                        rid: admission.rid.clone(),
+                        admission: admission.state.admission,
+                        retirement_nonce: admission.state.retirement_nonce.clone(),
+                        claim: admission
+                            .state
+                            .ready_output
+                            .as_ref()
+                            .and_then(|identity| identity.claim.clone()),
+                    },
+                    true,
+                )
+                .map_err(LoopError::Control)?;
+        }
         self.data_plane.admit(&admissions)?;
         let mut submissions = Vec::with_capacity(admissions.len());
-        for (admission, room_lease) in admissions.into_iter().zip(room_leases) {
+        for (admission, resources) in admissions.into_iter().zip(room_leases) {
+            let native_admission = admission.state.admission;
+            let retirement_nonce = admission.state.retirement_nonce.clone();
             self.outputs
                 .register(admission.rid.clone(), admission.state);
+            if let Some(attempt_nonce) = resources.admission_nonce {
+                self.installed_admission_reply(
+                    admission.rid.clone(),
+                    attempt_nonce,
+                    "accepted",
+                    native_admission,
+                );
+            } else if let Some(nonce) = retirement_nonce {
+                self.installed_admission_reply(
+                    admission.rid.clone(),
+                    nonce,
+                    "retirement_started",
+                    native_admission,
+                );
+            }
             let submission = Submission {
                 rid: admission.rid,
                 spec: admission.spec,
                 bootstrap: admission.bootstrap,
                 embeddings: admission.embeddings,
-                _room_lease: room_lease,
+                _room_lease: resources.room,
+                capacity: resources.capacity,
             };
             match admission.constraint {
                 Some(Constraint::Grammar(key)) => {
@@ -4782,6 +5563,335 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             submissions.push(submission);
         }
         self.route(submissions, outputs, released)
+    }
+    /// The same native replica identity is used for ordinary and Ready receipts.
+    pub fn retirement_registration(&mut self) -> Result<(String, Vec<u32>), LoopError> {
+        self.ensure_retirement_identity()?;
+        let mut ranks = self
+            .ranks
+            .replica
+            .ranks()
+            .iter()
+            .map(|rank| {
+                u32::try_from(*rank)
+                    .map_err(|_| LoopError::Control("retirement rank exceeds u32".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        ranks.sort_unstable();
+        Ok((
+            self.retirement_instance_id
+                .clone()
+                .expect("initialized retirement incarnation"),
+            ranks,
+        ))
+    }
+
+    fn ensure_retirement_identity(&mut self) -> Result<(), LoopError> {
+        if self.retirement_instance_id.is_some() {
+            return Ok(());
+        }
+        let identity = if let Some(ready) = &self.ready {
+            ready.instance_id().to_owned()
+        } else {
+            let mut random = [0u8; 16];
+            let generated = std::fs::File::open("/dev/urandom")
+                .and_then(|mut source| source.read_exact(&mut random));
+            let local = generated
+                .map(|_| random.to_vec())
+                .map_err(|error| error.to_string());
+            let reports = self.ranks.mesh.all_gather(
+                &self.ranks.replica,
+                &serde_json::to_vec(&local)
+                    .map_err(|error| LoopError::Control(error.to_string()))?,
+            )?;
+            let values = reports
+                .iter()
+                .map(|report| {
+                    serde_json::from_slice::<Result<Vec<u8>, String>>(report)
+                        .map_err(|error| LoopError::Control(error.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if values.iter().any(Result::is_err) {
+                return Err(LoopError::Control(
+                    "native retirement incarnation could not be generated on every rank".into(),
+                ));
+            }
+            values[0]
+                .as_ref()
+                .expect("all successful")
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        if identity.is_empty() {
+            return Err(LoopError::Control(
+                "native retirement incarnation is empty".into(),
+            ));
+        }
+        self.retirement_instance_id = Some(identity);
+        Ok(())
+    }
+
+    fn enroll_ready_retirements(&mut self) -> Result<(), LoopError> {
+        if let Some(ready) = self.ready.as_mut() {
+            for enrollment in ready
+                .take_retirement_enrollments()
+                .into_iter()
+                .chain(ready.take_retirement_upgrades())
+            {
+                self.retirements
+                    .enroll(enrollment, false)
+                    .map_err(LoopError::Control)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rare recovery entry: seal admission without inventing an admitted-resource certificate.
+    fn seal_admission_session(
+        &mut self,
+        request: ts_wire::AdmissionSealRequest,
+    ) -> Result<(), LoopError> {
+        let rid = &request.session.rid;
+        let resources = self.outputs.state(rid).is_some()
+            || self.retirements.contains_rid(rid)
+            || self.scheduler.request_token_size(rid) >= 0
+            || self
+                .in_flight
+                .iter()
+                .any(|(batch, _, _)| batch.request_ids.iter().any(|id| id == rid))
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|peer| peer.request_retirement_pending(rid))
+            || self
+                .transfer
+                .as_mut()
+                .and_then(|peer| peer.ready_transport())
+                .is_some_and(|peer| peer.request_retirement_pending(rid))
+            || self
+                .ready
+                .as_ref()
+                .is_some_and(|ready| ready.session_has_resources(rid));
+        let mut reply = ts_wire::AdmissionSealReply {
+            seal_id: request.seal_id.clone(),
+            session: request.session.clone(),
+            producer_engine_index: 0,
+            not_submitted: None,
+            native_admission_id: None,
+            error: None,
+        };
+        let plan = self
+            .admission_sessions
+            .as_mut()
+            .ok_or_else(|| "native admission sessions are disabled".to_owned())
+            .and_then(|sessions| sessions.seal_current(&request));
+        match plan {
+            Ok(plan) => {
+                if let Some(admission) = plan.native_admission_id {
+                    reply.native_admission_id = Some(admission);
+                } else if resources {
+                    reply.error = Some(
+                        "native session has owners without an installed admission identity".into(),
+                    );
+                } else {
+                    let (observer_id, replica_ranks) = self.retirement_registration()?;
+                    reply.not_submitted = Some(ts_wire::RequestNotSubmitted {
+                        session: plan.request.session,
+                        observer_id,
+                        producer_engine_index: 0,
+                        replica_ranks,
+                        closed_at_unix_ms: plan.closed_at_unix_ms,
+                        remaining: Default::default(),
+                    });
+                }
+            }
+            Err(error) => reply.error = Some(error),
+        }
+        // The input relay fixes both the order and the collective position on every rank.
+        let local =
+            serde_json::to_vec(&reply).map_err(|error| LoopError::Control(error.to_string()))?;
+        let reports = self.ranks.mesh.all_gather(&self.ranks.replica, &local)?;
+        if reports.iter().any(|remote| remote != &local) {
+            reply.not_submitted = None;
+            reply.native_admission_id = None;
+            reply.error = Some(
+                "native replica members disagree on the admission session or its resources".into(),
+            );
+        }
+        if self.owns_frontend() {
+            self.frontend.admission_sealed(reply);
+        }
+        Ok(())
+    }
+
+    /// Returns the replica's physical release fence for Pause as well as receipts.
+    fn publish_retirements(&mut self) -> Result<bool, LoopError> {
+        // Actual Python release completions are rank-local. Carry a failure
+        // through the mandatory agreement before any rank leaves this round.
+        let release_error = self
+            .retirements
+            .poll_releases(self.replay_retirements.as_ref().map(|f| f.completed))
+            .err()
+            .map(|error| error.to_string());
+        for (enrollment, outcome) in self.outputs.take_retirement_ends() {
+            self.retirements
+                .ended(enrollment, outcome)
+                .map_err(LoopError::Control)?;
+        }
+        let mut local = Vec::with_capacity(self.retirements.entries().len());
+        for ((rid, admission), pending) in self.retirements.entries() {
+            let output = self.outputs.state(rid).is_some();
+            let scheduler = self.scheduler.request_retirement_pending(rid, *admission);
+            let forward = self
+                .in_flight
+                .iter()
+                .any(|(batch, _, _)| batch.request_ids.iter().any(|id| id == rid));
+            let transfer = self
+                .transfer
+                .as_ref()
+                .is_some_and(|peer| peer.request_retirement_pending(rid));
+            let native_ready = self
+                .transfer
+                .as_mut()
+                .and_then(|peer| peer.ready_transport())
+                .is_some_and(|peer| peer.request_retirement_pending(rid));
+            let ready = self
+                .ready
+                .as_ref()
+                .is_some_and(|ready| ready.request_retirement_pending(rid, *admission));
+            local.push(crate::retirement::Vote {
+                enrollment: pending.enrollment.clone(),
+                outcome: pending.outcome.clone(),
+                output,
+                scheduler,
+                forward,
+                transfer,
+                native_ready,
+                ready,
+                release_complete: pending.release_complete,
+            });
+        }
+        let observed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| LoopError::Control(error.to_string()))?
+            .as_millis();
+        let observed = u64::try_from(observed)
+            .map_err(|_| LoopError::Control("retirement timestamp exceeds u64".into()))?;
+        let reports = self.ranks.mesh.all_gather(
+            &self.ranks.replica,
+            &serde_json::to_vec(&(observed, release_error, &local))
+                .map_err(|error| LoopError::Control(error.to_string()))?,
+        )?;
+        let reports = reports
+            .iter()
+            .map(|report| {
+                serde_json::from_slice::<(u64, Option<String>, Vec<crate::retirement::Vote>)>(
+                    report,
+                )
+                .map_err(|error| LoopError::Control(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(error) = reports.iter().find_map(|(_, error, _)| error.as_ref()) {
+            return Err(DataPlaneError(error.clone()).into());
+        }
+        if reports.iter().any(|(_, _, votes)| {
+            votes.len() != local.len()
+                || votes.iter().zip(&local).any(|(remote, local)| {
+                    remote.enrollment != local.enrollment || remote.outcome != local.outcome
+                })
+        }) {
+            return Err(LoopError::Control(
+                "native retirement admissions differ across the replica".into(),
+            ));
+        }
+        let (observer_id, replica_ranks) = self.retirement_registration()?;
+        let physical_releases_retired = reports
+            .iter()
+            .all(|(_, _, votes)| votes.iter().all(|vote| vote.release_complete));
+        let now = Instant::now();
+        for (index, vote) in local.iter().enumerate() {
+            let key = (vote.enrollment.rid.clone(), vote.enrollment.admission);
+            if !reports.iter().all(|(_, _, votes)| votes[index].eligible()) {
+                if !vote.output {
+                    let pending = self
+                        .retirements
+                        .entries_mut()
+                        .get_mut(&key)
+                        .expect("enrolled");
+                    let since = *pending.pending_since.get_or_insert(now);
+                    if now.duration_since(since) >= Duration::from_secs(2)
+                        && pending
+                            .diagnostic_at
+                            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2))
+                    {
+                        pending.diagnostic_at = Some(now);
+                        tracing::warn!(
+                            event = "request_retirement_pending",
+                            rid = key.0,
+                            admission = key.1,
+                            observer_id,
+                            release_complete = vote.release_complete,
+                            scheduler = vote.scheduler,
+                            forward = vote.forward,
+                            transfer = vote.transfer,
+                            native_ready = vote.native_ready,
+                            ready = vote.ready,
+                            "native resource retirement is still pending; owners are retained"
+                        );
+                    }
+                }
+                continue;
+            }
+            let preparations = match self.ready.as_mut() {
+                Some(ready) => match ready.take_retired_preparations(&key.0, key.1) {
+                    Ok(proofs) => proofs,
+                    Err(_) => continue,
+                },
+                None => Vec::new(),
+            };
+            let pending = self.retirements.retired(&key);
+            let proof = crate::retirement::NativeRetirement {
+                enrollment: pending.enrollment,
+                observer_id: observer_id.clone(),
+                replica_ranks: replica_ranks.clone(),
+                outcome: pending.outcome,
+                remaining: Default::default(),
+                observed_at_unix_ms: reports[0].0,
+            };
+            if !proof.resource_proof().is_valid() {
+                return Err(LoopError::Control(
+                    "native retirement produced an invalid admission proof".into(),
+                ));
+            }
+            if let Some(ready) = self.ready.as_mut() {
+                ready.native_retired(proof.clone());
+            }
+            if self.owns_frontend() {
+                if let Some(nonce) = proof.enrollment.retirement_nonce {
+                    let receipt = ts_wire::RequestRetired {
+                        rid: key.0,
+                        retirement_nonce: nonce,
+                        admission_id: key.1,
+                        observer_id: proof.observer_id,
+                        producer_engine_index: 0,
+                        replica_ranks: proof.replica_ranks,
+                        outcome: proof.outcome,
+                        remaining: proof.remaining,
+                        claim: proof.enrollment.claim,
+                        observed_at_unix_ms: proof.observed_at_unix_ms,
+                        retired_preparations: preparations,
+                    };
+                    if !receipt.is_valid() {
+                        return Err(LoopError::Control(
+                            "native retirement has an invalid preparation proof".into(),
+                        ));
+                    }
+                    self.frontend.retired(receipt);
+                }
+            }
+        }
+        Ok(physical_releases_retired)
     }
 }
 

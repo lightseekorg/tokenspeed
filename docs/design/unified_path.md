@@ -3051,8 +3051,16 @@ After target forward, borrowed input storage and collective counts are restored.
 The context's `input_num_tokens` keeps the packed target extent until sampling and
 NaN checks consume the target outputs.
 
-By default attention DP ranks agree on one physical capacity while actual request
-counts may differ or be zero. Padding retains one physical anchor, contributes
+When execution groups span attention DP workers, ranks agree on one physical
+capacity while actual request counts may differ or be zero. The executor's
+explicit `requires_forward_coordination` capability comes from the mapping,
+separately from the DP count used for routing and per-replica capacity. Fully
+local workers select and pad decode graphs by their local batch; the host need
+not supply global token counts. A shared-storage rendezvous may still supply
+those counts, but peer prefill or graph capacity does not constrain independent
+execution. Coordinated workers continue to require the global decode-or-idle
+phase and capture bound; missing metadata never selects a local fallback.
+Padding retains one physical anchor, contributes
 no acceptance reward, writes to the dummy slot and discards outputs.
 The live-row mask must exclude padding from expert-load accounting.
 

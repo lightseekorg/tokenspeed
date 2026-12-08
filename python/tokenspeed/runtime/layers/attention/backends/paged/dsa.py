@@ -356,6 +356,19 @@ class DSABackend(PagedAttentionBackend):
     _history_prefill: bool = False
     history_prefill: HistoryPrefillPlan | None = None
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        selected = (
+            self.kernel_solution
+            if self.decode_kernel_plan is None
+            else self.decode_kernel_plan.spec.name
+        )
+        return (
+            kernel_choice("attention", "dsa_decode", selected),
+            kernel_choice("attention", "mla_project_value", None),
+        )
+
     def __init__(self, config: AttnConfig, spec: DSAConfig, *, kernel_page_size: int):
         if len(config.kvp_group) > 1 and (
             spec.index_topk <= 0 or spec.index_topk & (spec.index_topk - 1)

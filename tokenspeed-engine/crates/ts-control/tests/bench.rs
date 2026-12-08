@@ -278,8 +278,14 @@ impl DataPlane for InstantDevice {
         unreachable!("no recurrent State in the benchmark")
     }
 
-    fn release(&mut self, _: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
-        Ok(())
+    fn release(
+        &mut self,
+        _: &[String],
+        _: Option<u64>,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError> {
+        let (done, completion) = std::sync::mpsc::channel();
+        done.send(Ok(())).unwrap();
+        Ok(completion)
     }
 
     fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {

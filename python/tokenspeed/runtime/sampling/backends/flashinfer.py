@@ -357,6 +357,11 @@ class FlashInferSamplingBackend(SamplingBackend):
             self._generator_state_bytes
         )
 
+    def supports_position_keyed_sampling(self) -> bool:
+        return (
+            self.config.sampling_stream == "per-request" and not self._uses_legacy_coins
+        )
+
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         return SpeculativeSamplingPools(
             temperature=self._temperature_pool,
@@ -411,7 +416,6 @@ class FlashInferSamplingBackend(SamplingBackend):
         super()._import_slot_payload(slot, src[self._generator_image_bytes :], stream)
 
     def _init_shared_buffers(self, config: SamplingBackendConfig) -> None:
-
         max_pad_bs = self._dp_max_pad_bs
         max_n = config.max_draft_tokens_per_req
         # Persistent coin buffers, filled within verify() for the position-keyed
@@ -660,7 +664,6 @@ class FlashInferSamplingBackend(SamplingBackend):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-
         logits = logits_output.next_token_logits
 
         if self._dspark_sampling:

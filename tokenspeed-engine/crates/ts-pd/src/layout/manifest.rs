@@ -146,6 +146,61 @@ impl Manifest {
     }
 }
 
+fn logical_slot_ranges(
+    spec: &GroupSpec,
+    prefix_len: i64,
+    prompt_len: i64,
+    state_prefix_cached: bool,
+) -> Result<[std::ops::Range<i64>; 2], LayoutError> {
+    if spec.full_suffix() {
+        let granularity = spec.block_granularity()?;
+        let mut begin = if spec.replayable {
+            0
+        } else {
+            prefix_len.div_euclid(granularity)
+        };
+        if spec.attn_kind == "sliding_window" {
+            let window = spec.sliding_window_tokens.unwrap_or(0);
+            let retained_begin = (prompt_len - window + 1).max(0);
+            begin = begin.max(retained_begin.div_euclid(granularity));
+        }
+        let ceil = |tokens: i64| {
+            tokens.div_euclid(granularity) + i64::from(tokens.rem_euclid(granularity) != 0)
+        };
+        let end = ceil(prompt_len);
+        let sink_begin = prefix_len.div_euclid(granularity);
+        let sink_end = ceil(spec.sink_tokens.min(prompt_len));
+        return Ok([sink_begin..sink_end, begin.max(sink_end)..end]);
+    }
+    Ok([
+        STATE_LIVE_SLOT..if state_prefix_cached {
+            STATE_LIVE_SLOT
+        } else {
+            STATE_LIVE_SLOT + 1
+        },
+        0..0,
+    ])
+}
+
+/// Count exactly the ordinary PD slots without allocating from an untrusted
+/// prompt length. Ready compares this with its bounded wire manifest first.
+pub fn logical_slot_count(
+    spec: &GroupSpec,
+    prefix_len: i64,
+    prompt_len: i64,
+    state_prefix_cached: bool,
+) -> Result<usize, LayoutError> {
+    logical_slot_ranges(spec, prefix_len, prompt_len, state_prefix_cached)?
+        .into_iter()
+        .try_fold(0usize, |count, range| {
+            let width = usize::try_from(range.end.saturating_sub(range.start).max(0))
+                .map_err(|_| LayoutError::new("cache manifest slot count is out of range"))?;
+            count
+                .checked_add(width)
+                .ok_or_else(|| LayoutError::new("cache manifest slot count overflow"))
+        })
+}
+
 /// The block-table slots one group transfers for a prompt (`_logical_slots`):
 /// a `full_suffix` group every retained block from the one holding
 /// `prefix_len` through the final partial block; a replayable group sends
@@ -166,42 +221,6 @@ pub fn logical_slots(
             .flatten()
             .collect(),
     )
-}
-
-/// Sink and tail slots, without allocating from a peer's claimed token count.
-pub fn logical_slot_ranges(
-    spec: &GroupSpec,
-    prefix_len: i64,
-    prompt_len: i64,
-    state_prefix_cached: bool,
-) -> Result<[std::ops::Range<i64>; 2], LayoutError> {
-    if spec.full_suffix() {
-        let granularity = spec.block_granularity()?;
-        if granularity <= 0 {
-            return Err(LayoutError::new("invalid block granularity"));
-        }
-        let mut begin = if spec.replayable {
-            0
-        } else {
-            prefix_len.div_euclid(granularity)
-        };
-        if spec.attn_kind == "sliding_window" {
-            // The next decode token attends the preceding window - 1 tokens:
-            // every block intersecting that retained tail goes.
-            let window = spec.sliding_window_tokens.unwrap_or(0);
-            let retained_begin = (prompt_len - window + 1).max(0);
-            begin = begin.max(retained_begin.div_euclid(granularity));
-        }
-        let end = (prompt_len + granularity - 1).div_euclid(granularity);
-        let sink_begin = prefix_len.div_euclid(granularity);
-        let sink_end = (spec.sink_tokens.min(prompt_len) + granularity - 1).div_euclid(granularity);
-        return Ok([sink_begin..sink_end, begin.max(sink_end)..end]);
-    }
-    Ok(if state_prefix_cached {
-        [0..0, 0..0]
-    } else {
-        [0..0, STATE_LIVE_SLOT..STATE_LIVE_SLOT + 1]
-    })
 }
 
 /// Check a manifest against the contract whose blocks it names
@@ -466,7 +485,7 @@ pub fn build_selection(
                 return Err(LayoutError::new(format!(
                     "group {:?} has no transfer policy",
                     spec.group_id
-                )))
+                )));
             }
         };
         groups.push(GroupSelection {

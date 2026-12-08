@@ -46,6 +46,8 @@ namespace tokenspeed::fsm {
 struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefillFirstChunkEvent> {
     using InvalidTransitionHandler<SchedulePrefillFirstChunkEvent>::operator();
 
+    // The event takes its row together with its pages. A prepared Ready
+    // admission may retain the event until Bootstrap makes it runnable.
     // `awaits_result`: a completed prefill parks in PrefillAwaitingResult
     // until its final chunk's result lands (the P role, whose remote decode
     // needs the bootstrap token that arrives with it).
@@ -58,7 +60,7 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
                                    std::vector<BlockTransfer> load_pairs, bool awaits_result)
         : tokens_this_round_{tokens_this_round},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event},
-          req_pool_allocator_{req_pool_allocator},
+          req_pool_index_{req_pool_allocator->Allocate()},
           source_{source},
           coordinator_{coordinator},
           block_tables_{std::move(block_tables)},
@@ -70,11 +72,12 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
 
     std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling> operator()(Submitted&& state);
     std::vector<BlockTransfer> TakeLoadPairs() { return std::exchange(load_pairs_, {}); }
+    std::span<const BlockTable> BlockTables() const { return block_tables_; }
 
 private:
     std::int32_t tokens_this_round_{};
     std::int32_t reserve_num_tokens_in_next_schedule_event_{};
-    ReqPoolAllocator* req_pool_allocator_{};
+    ReqPoolIndex req_pool_index_;
     PrefillSource source_{PrefillSource::kLocal};
     CacheCoordinator* coordinator_{};
     std::vector<BlockTable> block_tables_;

@@ -321,6 +321,8 @@ impl HistoryRows {
 /// One request's output to the frontend this step.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamedOutput {
+    /// Identity of the originating attempt and its accepted executor.
+    pub ready_output: Option<ts_wire::ReadyOutputIdentity>,
     /// Request id.
     pub rid: String,
     /// Tokens generated since the last output.
@@ -564,6 +566,7 @@ pub struct RequestMetrics {
 /// The admitted requests and their outputs.
 pub struct OutputProcessor {
     states: HashMap<String, RequestState>,
+    retirement_ends: Vec<(crate::retirement::Enrollment, String)>,
     /// Aborts for requests not registered yet, oldest first.
     pending_aborts: VecDeque<(String, Instant)>,
     /// Verify width with speculation.
@@ -629,6 +632,7 @@ impl OutputProcessor {
     ) -> Self {
         Self {
             states: HashMap::new(),
+            retirement_ends: Vec::new(),
             pending_aborts: VecDeque::new(),
             spec_num_tokens,
             stream_interval,
@@ -735,6 +739,38 @@ impl OutputProcessor {
         }
     }
 
+    /// Terminal metadata survives removal of result state; it is not a resource ACK.
+    fn record_retirement_end(&mut self, rid: &str, state: &RequestState) {
+        if state.admission == 0 {
+            return;
+        }
+        self.retirement_ends.push((
+            crate::retirement::Enrollment {
+                rid: rid.to_owned(),
+                admission: state.admission,
+                retirement_nonce: state.retirement_nonce.clone(),
+                claim: state
+                    .ready_output
+                    .as_ref()
+                    .and_then(|identity| identity.claim.clone()),
+            },
+            if state.to_abort {
+                if state.abort_notify_client {
+                    "failed"
+                } else {
+                    "cancelled"
+                }
+            } else {
+                "completed"
+            }
+            .into(),
+        ));
+    }
+
+    pub(crate) fn take_retirement_ends(&mut self) -> Vec<(crate::retirement::Enrollment, String)> {
+        std::mem::take(&mut self.retirement_ends)
+    }
+
     /// Complete terminal response metadata and collect existing request stats.
     fn complete_request(
         &mut self,
@@ -743,6 +779,7 @@ impl OutputProcessor {
         outputs: &mut [StreamedOutput],
     ) {
         self.complete_response(rid, state, outputs);
+        self.record_retirement_end(rid, state);
         if self.metrics_enabled {
             if let Some(usage) = &state.peer_usage {
                 if usage.lookup_at.is_some() || usage.admission_at.is_some() {
@@ -1220,6 +1257,68 @@ impl OutputProcessor {
             }
         }
         state.check_finished(false);
+    }
+
+    /// Bind outputs before the first accepted decode. Replayed acknowledgements
+    /// must name the same registration and the same immutable claim.
+    pub fn bind_ready(&mut self, claim: &ts_wire::ReadyClaim) -> bool {
+        let Some(state) = self.states.get_mut(&claim.rid) else {
+            return false;
+        };
+        let Some(identity) = state.ready_output.as_deref_mut() else {
+            return false;
+        };
+        if identity.request_generation != claim.request_generation
+            || state.admission != claim.reservation_id
+            || identity
+                .claim
+                .as_ref()
+                .is_some_and(|current| current != claim)
+        {
+            return false;
+        }
+        identity.claim = Some(claim.clone());
+        true
+    }
+
+    /// The frontend already owns the P-stage token at this boundary.
+    pub fn acknowledge_prefill_output(&mut self, rid: &str) {
+        if let Some(state) = self.states.get_mut(rid) {
+            state.send_token_offset = state.output_ids.len();
+        }
+    }
+
+    /// End the landing stage after transfer retirement without emitting a client result.
+    pub fn release_landing(&mut self, rid: &str) {
+        if let Some(state) = self.states.remove(rid) {
+            self.record_retirement_end(rid, &state);
+        }
+    }
+
+    /// Mark a deadline or protocol failure before the normal retirement path.
+    pub fn fail_ready(&mut self, rid: &str, reason: &str, code: u16) {
+        if let Some(state) = self.states.get_mut(rid) {
+            if !state.finished() {
+                state.abort(reason, true, Some(code));
+            }
+        }
+    }
+
+    /// Deliver the terminal error while the native slot is pinned by an unconfirmed device fence.
+    pub(crate) fn fail_quarantined_ready(&mut self, rid: &str) -> Option<StreamedOutput> {
+        self.fail_ready(rid, "Decode Ready source landing fence failed", 503);
+        let state = self.states.get_mut(rid)?;
+        if !state.abort_notify_client {
+            return None;
+        }
+        Self::stream_state(
+            rid,
+            state,
+            self.stream_interval,
+            self.spec_num_tokens,
+            self.metrics_enabled,
+            Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+        )
     }
 
     /// D role: end a request that needs no decode step after its remote
@@ -2214,6 +2313,7 @@ impl OutputProcessor {
             )
         });
         Some(StreamedOutput {
+            ready_output: state.ready_output.as_deref().cloned(),
             request_timing: None,
             rid: rid.to_owned(),
             output_ids,

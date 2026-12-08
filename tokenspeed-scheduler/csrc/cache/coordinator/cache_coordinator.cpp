@@ -1248,7 +1248,7 @@ void CacheCoordinator::cacheDeviceCompletedBlocksForGroup(std::size_t group_inde
                                                           const CompletedPages& completed, std::uint64_t access_epoch) {
     if (completed.preserve_source_blocks) {
         // Register may replace duplicate refs. Only the publication view may
-        // change: the request pins the actual PD sources until its terminal ACK.
+        // change: transfers and Ready continuation keep their actual KV pages.
         BlockTable publication_table = table;
         std::vector<CacheBlockRef> checkpoints(completed.state_checkpoint_blocks.begin(),
                                                completed.state_checkpoint_blocks.end());

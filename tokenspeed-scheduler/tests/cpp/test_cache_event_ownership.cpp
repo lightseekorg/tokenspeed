@@ -50,14 +50,14 @@ TEST(CacheRestoreIdentityTest, WireIdRolloverPreservesGenerationAndTicketOwnersh
     TierTransferManagerTestAccess::SetNextOperation(manager, std::numeric_limits<std::uint32_t>::max());
     auto first_slot = request_slots.Allocate();
     first_slot.BindOwner("a", 11);
-    const auto first =
-        manager.StartSnapshotRestore("a", std::move(first_slot), DecodeSlotIndex{},
-                                     std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), {}, {}, 0);
+    const auto first = manager.StartSnapshotRestore("a", std::move(first_slot), DecodeSlotIndex{},
+                                                    std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), {}, {},
+                                                    0, /*admission_id=*/11);
     auto second_slot = request_slots.Allocate();
     second_slot.BindOwner("b", 22);
-    const auto second =
-        manager.StartSnapshotRestore("b", std::move(second_slot), DecodeSlotIndex{},
-                                     std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), {}, {}, 0);
+    const auto second = manager.StartSnapshotRestore("b", std::move(second_slot), DecodeSlotIndex{},
+                                                     std::make_shared<SnapshotSlotIndex>(blob_slots.Allocate()), {}, {},
+                                                     0, /*admission_id=*/22);
     EXPECT_EQ(first.op_id, std::numeric_limits<std::uint32_t>::max());
     EXPECT_EQ(first.telemetry.op_generation, 0u);
     EXPECT_EQ(second.op_id, 0u);
@@ -92,11 +92,11 @@ TEST(CacheRestoreIdentityTest, PrefixLoadWireIdsAlsoCarryTheirOwnersWrapGenerati
     TierTransferManager manager(coordinator);
     TierTransferManagerTestAccess::SetNextOperation(manager, std::numeric_limits<std::uint32_t>::max());
     const BlockTransfer row{.group_id = 0, .source = host.front(), .destination = device.front(), .key = key};
-    const auto first = manager.StartPrefixLoad({row});
+    const auto first = manager.StartPrefixLoad({row}, std::nullopt);
     EXPECT_EQ(first.op_id, std::numeric_limits<std::uint32_t>::max());
     EXPECT_EQ(first.telemetry.op_generation, 0u);
     manager.CompleteLoadBack(first.op_id);
-    const auto second = manager.StartPrefixLoad({row});
+    const auto second = manager.StartPrefixLoad({row}, std::nullopt);
     EXPECT_EQ(second.op_id, 0u);
     EXPECT_EQ(second.telemetry.op_generation, 1u);
     manager.CompleteLoadBack(second.op_id);
@@ -203,6 +203,75 @@ TEST_F(CacheEventOwnershipTest, CancellationCannotReleaseTheRestoringOwnerBefore
     EXPECT_EQ(scheduler_->FreeRequestSlots(), 1);
     AckRestores(restore_plan_);
     EXPECT_EQ(sink_->slots.size(), 6u) << "duplicate ACK cannot release twice";
+}
+
+TEST_F(CacheEventOwnershipTest, RequestRetirementPendingFailsClosedForMissingIdentity) {
+    const Scheduler& observed = *scheduler_;
+    EXPECT_TRUE(observed.RequestRetirementPending("", 11));
+    EXPECT_TRUE(observed.RequestRetirementPending("unregistered", 0));
+    EXPECT_TRUE(observed.RequestRetirementPending("", 0));
+    // An absent valid identity is only one clear scheduler fence, never an ACK.
+    EXPECT_FALSE(observed.RequestRetirementPending("unregistered", 11));
+    EXPECT_EQ(observed.FreeRequestSlots(), Config().max_resident_requests);
+}
+
+TEST_F(CacheEventOwnershipTest, RequestRetirementPendingIncludesFinishedRegistrationAndSeparatesAdmissions) {
+    auto request = MakeRequestSpec("reused", 1);
+    request.admission_id = 11;
+    Submit(request);
+    const Scheduler& observed = *scheduler_;
+    EXPECT_TRUE(observed.RequestRetirementPending("reused", 11));
+    EXPECT_FALSE(observed.RequestRetirementPending("reused", 22));
+    EXPECT_FALSE(observed.RequestRetirementPending("other", 11));
+    PlanOnce();
+    SendForwardDone("reused", {42});
+    SendAbortEvent("reused");
+    ASSERT_NE(observed.RequestTokenSize("reused"), -1);
+    EXPECT_TRUE(observed.RequestRetirementPending("reused", 11));
+    PlanOnce();
+    ASSERT_EQ(observed.RequestTokenSize("reused"), -1);
+    EXPECT_FALSE(observed.RequestRetirementPending("reused", 11));
+    request.admission_id = 22;
+    Submit(request);
+    EXPECT_FALSE(observed.RequestRetirementPending("reused", 11));
+    EXPECT_TRUE(observed.RequestRetirementPending("reused", 22));
+}
+
+TEST_F(CacheEventOwnershipTest, RequestRetirementPendingRetainsTheRestoreAfterRequestErasure) {
+    DriveToRestoring();
+    SendAbortEvent("a");
+    PlanOnce();
+    ASSERT_EQ(scheduler_->RequestTokenSize("a"), -1);
+    const Scheduler& observed = *scheduler_;
+    EXPECT_EQ(observed.FreeRequestSlots(), 0);
+    EXPECT_TRUE(observed.RequestRetirementPending("a", 11));
+    EXPECT_FALSE(observed.RequestRetirementPending("a", 22));
+    EXPECT_FALSE(observed.RequestRetirementPending("other", 11));
+    AckRestores(restore_plan_);
+    EXPECT_EQ(observed.FreeRequestSlots(), 1);
+    EXPECT_FALSE(observed.RequestRetirementPending("a", 11));
+    AckRestores(restore_plan_);
+    EXPECT_FALSE(observed.RequestRetirementPending("a", 11));
+}
+
+TEST_F(CacheEventOwnershipTest, RequestRetirementPendingRetainsTheSnapshotStoreAfterRequestErasure) {
+    auto request = MakeRequestSpec("a", 2);
+    request.admission_id = 11;
+    Submit(request);
+    PlanOnce();
+    SendForwardDone("a", {42});
+    AckImageStores(PlanOnce());
+    SendForwardDone("a", {43});
+    const auto image = PlanOnce();
+    ASSERT_NE(FindSnapshotStore(image), nullptr);
+    SendAbortEvent("a");
+    PlanOnce();
+    ASSERT_EQ(scheduler_->RequestTokenSize("a"), -1);
+    const Scheduler& observed = *scheduler_;
+    EXPECT_TRUE(observed.RequestRetirementPending("a", 11));
+    EXPECT_FALSE(observed.RequestRetirementPending("a", 22));
+    AckImageStores(image);
+    EXPECT_FALSE(observed.RequestRetirementPending("a", 11));
 }
 
 TEST_F(CacheEventOwnershipTest, SchedulerKeepsTheSinkThroughPendingTicketDestruction) {

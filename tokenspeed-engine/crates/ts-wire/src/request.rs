@@ -111,6 +111,26 @@ wire_struct! {
         pub peer_expected_tokens: Option<u64> = None,
         /// Request binary full-vocabulary head/tail rows, with top_logprobs_num K.
         pub return_full_vocab_topk: bool = false,
+        /// Frontend identity of this attempt and the original deadline, before queuing.
+        pub ready_generation: Option<u64> = None,
+        pub ready_deadline_unix_ms: Option<u64> = None,
+        /// Opaque, single-use registration for the final output stream.
+        pub ready_reply_route: Option<String> = None,
+        /// Optional exact-attempt receipt requested on the ordinary release path.
+        pub retirement_nonce: Option<String> = None,
+        /// Independent ordinary-Add session; does not make a prefill a Ready D.
+        pub admission_session: Option<crate::RequestAdmissionSession> = None,
+    }
+}
+
+wire_struct! {
+    /// One atomic admission attempt, distinct from other uses of the same request id.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TryAddReqInput: array("TryAddReqInput") {
+        /// Fresh client-generated identity echoed by the authoritative reply.
+        pub attempt_nonce: String,
+        /// The ordinary generation payload; ADD itself keeps its existing layout.
+        pub request: TokenizedGenerateReqInput,
     }
 }
 
@@ -148,6 +168,11 @@ impl TokenizedGenerateReqInput {
             peer_holder: None,
             peer_expected_tokens: None,
             return_full_vocab_topk: false,
+            ready_generation: None,
+            ready_deadline_unix_ms: None,
+            ready_reply_route: None,
+            retirement_nonce: None,
+            admission_session: None,
         }
     }
 }

@@ -28,13 +28,15 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import AbstractContextManager
-from multiprocessing import connection
 from multiprocessing.connection import Connection
-from typing import Any
 
 import psutil
+
+from tokenspeed.runtime.entrypoints.ready_messages import (
+    receive_ready_messages as receive_ready_messages,
+)
 
 _process_shutdown_started = False
 

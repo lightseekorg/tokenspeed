@@ -219,9 +219,14 @@ impl Library {
         &self.path
     }
 
+    /// Whether contiguous spans can be read through a native segment handle.
+    pub fn reads_spans(&self) -> bool {
+        self.read.is_some()
+    }
+
     /// Whether the library has the one-sided READ entries.
     pub fn reads(&self) -> bool {
-        self.read.is_some() && self.read_pages.is_some()
+        self.reads_spans() && self.read_pages.is_some()
     }
 }
 

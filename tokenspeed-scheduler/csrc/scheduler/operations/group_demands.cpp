@@ -50,7 +50,7 @@ std::int32_t groupReserveTokens(const CacheGroupConfig& group, const PrefillRese
     if (group.attn_kind == AttnKind::kState) {
         return 0;
     }
-    if (group.attn_kind == AttnKind::kSlidingWindow) {
+    if (group.attn_kind == AttnKind::kSlidingWindow && !reserve.reserve_completion) {
         // A replayable group holds no shared hit pages and shapes each local
         // prefill chunk to its trailing retention window (SparseSuffix), so
         // prepaying slots immediately past chunk 1's boundary would leave dead

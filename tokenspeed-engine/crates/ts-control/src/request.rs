@@ -273,6 +273,10 @@ impl StreamOutputTiming {
 /// One admitted request.
 #[derive(Debug, Clone)]
 pub struct RequestState {
+    /// Present only for generation-fenced Ready requests.
+    pub ready_output: Option<Box<ts_wire::ReadyOutputIdentity>>,
+    /// Optional caller receipt identity, preserved independently of result publication.
+    pub retirement_nonce: Option<String>,
     /// Present on requests dispatched with a peer hint.
     pub peer_usage: Option<PeerUsage>,
     /// Prompt token ids.
@@ -424,6 +428,8 @@ impl RequestState {
             stream,
             stream_interval,
             return_logprob,
+            ready_output: None,
+            retirement_nonce: None,
             logprob_start_len: (prompt_len - 1).max(0),
             top_logprobs_num: 0,
             returns_input_logprobs: false,

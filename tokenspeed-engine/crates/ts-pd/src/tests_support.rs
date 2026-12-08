@@ -52,10 +52,11 @@ impl NativeLibrary {
         let source = directory.join("native.c");
         let path = directory.join("libnative.so");
         let native = format!(
-            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n{NATIVE}",
+            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define WRITE_FAIL_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n{NATIVE}",
             c_path(&directory.join("write-blocked")),
             c_path(&directory.join("write-entered")),
             c_path(&directory.join("owner-alive")),
+            c_path(&directory.join("write-fails")),
             c_path(&directory.join("unregister-fails")),
             c_path(&directory.join("write-fail-session")),
         );
@@ -138,6 +139,12 @@ impl NativeLibrary {
             }
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Inject a native payload error without any retirement evidence.
+    #[allow(dead_code)]
+    pub(crate) fn fail_writes(&self) {
+        std::fs::write(self.directory.join("write-fails"), b"").expect("fail native writes");
     }
 
     /// Make every later deregistration fail, keeping the range registered.
@@ -320,10 +327,23 @@ static int copy(Engine *sender, Engine *receiver,
     return 0;
 }
 
+int ts_mooncake_read(void *raw, const char *session, const uint64_t *sources,
+                     const uint64_t *destinations, const uint64_t *lengths, size_t count) {
+    Engine *receiver = raw;
+    pthread_mutex_lock(&mutex);
+    Engine *sender = target(receiver, session);
+    int result = sender ? 0 : -2;
+    for (size_t i = 0; !result && i < count; ++i)
+        result = copy(sender, receiver, sources[i], destinations[i], lengths[i]);
+    pthread_mutex_unlock(&mutex);
+    return result;
+}
+
 int ts_mooncake_write(void *raw, const char *session, const uint64_t *sources,
                       const uint64_t *destinations, const uint64_t *lengths, size_t count) {
     Engine *sender = raw;
     if (!wait_for_write_release()) return -4;
+    if (access(WRITE_FAIL_PATH, F_OK) == 0) return -5;
     if (fail_write_to(session)) return -5;
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);
@@ -339,6 +359,7 @@ int ts_mooncake_write_pages(void *raw, const char *session, const int64_t *sourc
                             size_t field_count, size_t max_batch) {
     Engine *sender = raw;
     if (!wait_for_write_release()) return -4;
+    if (access(WRITE_FAIL_PATH, F_OK) == 0) return -5;
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);
     int result = receiver ? 0 : -2;

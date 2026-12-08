@@ -56,6 +56,7 @@
 #include "scheduler/operations/cache.h"
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
+#include "scheduler/admission_reservation.h"
 #include "scheduler/types.h"
 
 namespace tokenspeed {
@@ -128,6 +129,40 @@ public:
     static constexpr std::int64_t kStalledRoundsBeforeWarning{1024};
     static constexpr std::int64_t kNoProgressAbortPlans{4096};
 
+    struct ReadyCandidate {
+        std::string request_id;
+        std::uint64_t admission_id;
+        std::int32_t request_pool_index;
+        std::uint64_t ready_sequence;
+    };
+    struct ReadySupplySnapshot {
+        std::size_t free_execution{};
+        std::size_t free_resident{};
+        std::size_t preparing_local{};
+        std::size_t accepted_waiting{};
+        std::size_t unclaimed{};
+        std::size_t pending_admission{};
+        // Cancellation still occupies the import quota but supplies no future decode.
+        std::size_t preparing_cancelled{};
+        std::size_t imports{};
+        bool imports_paused{};
+    };
+    ReadySupplySnapshot ReadySupply() const;
+    std::vector<ReadyCandidate> ReadyCandidates() const;
+    bool ClaimReady(const std::string& request_id, std::uint64_t admission_id, const std::string& claim_id,
+                    const std::string& executor_id, const std::string& reservation_id, bool local_executor);
+    bool AcceptReady(const std::string& request_id, std::uint64_t admission_id, const std::string& claim_id,
+                     const std::string& executor_id, const std::string& reservation_id);
+    // Source-side evidence that the transport stopped and either the executor
+    // was accepted or the attempt was cancelled. A generic PD ack cannot release it.
+    bool RetireReady(const std::string& request_id, std::uint64_t admission_id, const std::string& claim_id,
+                     const std::string& executor_id, const std::string& reservation_id);
+    bool CompleteReadyImport(const std::string& request_id, std::uint64_t admission_id, std::int32_t bootstrap_token);
+    bool RetireReadyImport(const std::string& request_id, std::uint64_t admission_id);
+    // Authoritative admission is supported by Ready D's physical completion
+    // reservation. Null means Busy with no submitted request or live guard.
+    std::unique_ptr<AdmissionReservation> TryReserveAdmission(const RequestSpec& spec);
+    void SubmitReservedRequest(const RequestSpec& spec, std::unique_ptr<AdmissionReservation> reservation);
     void SubmitRequests(const std::vector<RequestSpec>& request_specs);
     // Install before submission. The scheduler keeps the sink alive through
     // destruction of every request and in-flight slot owner.
@@ -357,9 +392,16 @@ public:
     // Excludes local prefill compute and aborted-transfer cleanup.
     std::size_t PrefillInflightSize() const;
     std::int32_t RequestTokenSize(const std::string& id) const;
-    // Only fused, page-less requests can finish without the normal forward/PD
+    // Exact admission-owned requests and cache-operation references. Observation
+    // never advances planning, reaps reservations or retires a transfer. Empty
+    // IDs or zero admissions remain pending; false is only this scheduler fence.
+    bool RequestRetirementPending(const std::string& id, std::uint64_t admission_id) const;
+    // Page-less fused requests and unallocated Ready imports can finish without the forward/PD
     // completion fence. This is a read-only check for the head event channel.
     bool CanAbortBeforeAdmission(const std::string& id) const;
+
+    // KV has landed, but no decode has acquired its first execution permit.
+    bool IsWaitingForFirstDecode(const std::string& id) const;
     // Maximum logical request extent that one request can reserve in an
     // otherwise reclaimable device pool. The runtime must enforce this limit
     // before submitting requests.
@@ -498,10 +540,11 @@ private:
     // a chunk's forward; one that would not is skipped (no capacity failure),
     // and one whose in-forward checkpoint block does not fit fails for
     // capacity rather than ending at the checkpoint.
+    enum class FirstChunkPurpose { kSchedule, kReserve };
     FirstChunkOutcome schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request,
                                                 std::int32_t remaining, std::int32_t decode_input_tokens,
                                                 std::int64_t kv_token_limit, std::int32_t yield_tokens,
-                                                bool must_complete);
+                                                bool must_complete, FirstChunkPurpose purpose);
     std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
@@ -965,7 +1008,11 @@ private:
                                   bool new_prompts_sealed, std::int32_t decode_reserve);
     void scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
 
+    void validateRequestSpec(const RequestSpec& spec) const;
+    void insertRequests(std::vector<std::unique_ptr<Request>> requests);
+
     SchedulerConfig config_;
+    std::shared_ptr<AdmissionReservations> admission_reservations_{std::make_shared<AdmissionReservations>()};
     const CheckpointConfig checkpoints_;
     const std::shared_ptr<CheckpointProductionStats> checkpoint_stats_{std::make_shared<CheckpointProductionStats>()};
     std::unique_ptr<PrefillPolicy> prefill_policy_;
@@ -973,6 +1020,11 @@ private:
     // slots before the sink's last reference can be destroyed.
     std::shared_ptr<CacheEventSink> cache_event_sink_;
     bool submitted_requests_{false};
+    std::uint64_t ready_sequence_{0};
+    bool ready_import_paused_{false};
+    bool bootstrap_paused_{false};
+    void refreshCompletionPressure();
+    void markReady(Request& request, std::int32_t bootstrap_token);
     ReqPoolAllocator req_pool_allocator_;
     DecodeSlotAllocator decode_slots_;
     // One slot per retracted request: the index of its slot-state blob in

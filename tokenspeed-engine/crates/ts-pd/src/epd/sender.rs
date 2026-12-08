@@ -30,6 +30,7 @@
 //! their send slot ([`EmbeddingSender::send`]), and learns which rooms
 //! concluded, whose slots it then reuses.
 
+use crate::{Copy, PeerConfig, StartError, Transport};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -48,7 +49,6 @@ use crate::{
     control::{EmbeddingChunk, EmbeddingSender, Readiness},
     http,
     status::TransferPoll,
-    Copy, PeerConfig, StartError, Transport,
 };
 
 /// How often the message thread checks for shutdown and expiry.

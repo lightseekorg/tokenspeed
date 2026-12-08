@@ -32,6 +32,7 @@
 //! Every route, manifest and copy is planned here, over the rank's cache
 //! transfer contract ([`crate::layout`]).
 
+use crate::{Copy, PeerConfig, StartError, Transport};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
@@ -60,7 +61,6 @@ use crate::{
     },
     status::{RoomTable, TransferPoll},
     wire::{self, StatusMessage},
-    Copy, PeerConfig, StartError, Transport,
 };
 
 /// A request still bootstrapping this long after registration is reported.
@@ -2260,6 +2260,10 @@ impl TransferPeer for PrefillPeer {
 
     fn has_in_flight(&self) -> bool {
         !self.order.is_empty()
+    }
+
+    fn request_retirement_pending(&self, rid: &str) -> bool {
+        self.senders.contains_key(rid)
     }
 
     fn has_room(&self, room: u64) -> bool {

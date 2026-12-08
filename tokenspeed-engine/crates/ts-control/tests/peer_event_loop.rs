@@ -449,11 +449,17 @@ impl DataPlane for HookedDevice {
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
         Ok(0)
     }
-    fn release(&mut self, rids: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
+    fn release(
+        &mut self,
+        rids: &[String],
+        _: Option<u64>,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError> {
         for r in rids {
             self.gen.remove(r);
         }
-        Ok(())
+        let (send, receive) = std::sync::mpsc::channel();
+        send.send(Ok(())).unwrap();
+        Ok(receive)
     }
     fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
         Ok(())

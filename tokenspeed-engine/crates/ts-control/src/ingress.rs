@@ -306,6 +306,8 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
     let invalid = request
         .validation_error
         .clone()
+        .or_else(|| request.retirement_nonce.as_ref().filter(|nonce| nonce.is_empty() || nonce.len() > 128)
+            .map(|_| "retirement_nonce must contain between 1 and 128 UTF-8 bytes".into()))
         .or_else(|| embeddings.as_ref().err().cloned())
         .or(unanswerable)
         .or_else(|| {
@@ -370,6 +372,13 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         request.return_logprob,
     );
     state.metric_media = metric_media;
+    state.retirement_nonce = request.retirement_nonce.clone();
+    state.ready_output = request.ready_generation.map(|request_generation| {
+        Box::new(ts_wire::ReadyOutputIdentity {
+            request_generation,
+            claim: None,
+        })
+    });
     state.reasoning_tokens = limits
         .reasoning_usage
         .as_ref()
@@ -442,6 +451,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         request_id: rid.clone(),
         // Registration allocates this after all admission checks have passed.
         admission_id: 0,
+        imported_ready: false,
         session_id: request.cache_session_id.unwrap_or_default(),
         cache_group_id: request.cache_group_id.unwrap_or_default(),
         shared_prefix_tokens: request.shared_prefix_tokens,
@@ -771,6 +781,11 @@ fn refusal(
                 return Some(reason);
             }
         }
+    }
+    // Input-only vocabulary rows and multimodal hash pads may exceed the
+    // output vocabulary, but neither uses negative prompt token ids.
+    if input_ids.iter().any(|&id| id < 0) {
+        return Some("prompt token ids must be nonnegative".to_owned());
     }
     let constrained = [
         &params.json_schema,
@@ -1354,6 +1369,25 @@ mod tests {
                 admission.state.input_logprob_rows.as_ref().map(Vec::len),
                 (start < 3).then_some((3 - start) as usize)
             );
+        }
+    }
+
+    #[test]
+    fn negative_prompt_tokens_are_refused_without_requesting_logprobs() {
+        for multimodal in [false, true] {
+            let limits = IngressLimits {
+                multimodal,
+                ..limits()
+            };
+            for negative in [i32::MIN, -1] {
+                for position in 0..3 {
+                    let mut input_ids = vec![10; 3];
+                    input_ids[position] = negative;
+                    let input = request("negative-input", input_ids, SamplingParams::default());
+                    assert!(refused_message(admit(input, &limits).unwrap())
+                        .contains("prompt token ids must be nonnegative"));
+                }
+            }
         }
     }
 

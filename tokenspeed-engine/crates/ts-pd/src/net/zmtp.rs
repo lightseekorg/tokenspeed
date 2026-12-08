@@ -356,6 +356,21 @@ pub(super) async fn serve(
     limits: ReceiveLimits,
     handshake_timeout: Duration,
 ) {
+    serve_dispatch(
+        listener,
+        std::sync::Arc::new(move |frames| incoming.send(frames).is_ok()),
+        limits,
+        handshake_timeout,
+    )
+    .await;
+}
+
+pub(super) async fn serve_dispatch(
+    listener: TcpListener,
+    incoming: std::sync::Arc<dyn Fn(Vec<Bytes>) -> bool + Send + Sync>,
+    limits: ReceiveLimits,
+    handshake_timeout: Duration,
+) {
     // The listener owns its peer tasks; dropping this set closes every stream.
     let mut peers = JoinSet::new();
     loop {
@@ -375,7 +390,7 @@ pub(super) async fn serve(
                             Connection::handshake(stream, SocketType::Pull, limits)).await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ZMTP handshake timed out"))??;
                         while let Some(frames) = connection.recv().await? {
-                            if incoming.send(frames).is_err() { break; }
+                            if !incoming(frames) { break; }
                         }
                         Ok::<_, io::Error>(())
                     }.await;

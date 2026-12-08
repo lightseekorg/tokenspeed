@@ -39,6 +39,10 @@
 #include "scheduler/request_spec.h"
 #include "utils.h"
 
+namespace tokenspeed {
+struct PreparedAdmission;
+}
+
 namespace tokenspeed::fsm {
 
 // Who fills a first chunk's pages: this engine's forward, the PD peer's
@@ -158,6 +162,12 @@ struct PeerHit {
 enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
 
 struct AdmissionResources {
+    AdmissionResources(TokenContainer* tokens, std::int32_t granularity);
+    AdmissionResources(AdmissionResources&&) noexcept;
+    AdmissionResources& operator=(AdmissionResources&&) noexcept;
+    ~AdmissionResources();
+
+    std::unique_ptr<PreparedAdmission> prepared_admission;
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
     // Last admission probe's hit, for load reporting only; never reused by admission.

@@ -261,6 +261,34 @@ def test_settings_include_the_draft_checkpoint_identity(construction, tmp_path):
     assert target_only.deployment_id != with_draft.deployment_id
 
 
+def test_deployment_identity_separates_effective_mha_decode_override(
+    construction, monkeypatch
+):
+    from tokenspeed_kernel.selection import kernel_override
+
+    args, model, _, kwargs = construction
+    key = "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_MHA_DECODE_WITH_KVCACHE"
+    fixed = "fa3_mha_decode_with_kvcache_single_split"
+    monkeypatch.delenv(key, raising=False)
+
+    def identity():
+        return cache_deployment_id(args, model, None, for_peer=True, **kwargs)
+
+    ordinary = identity()
+    with kernel_override("attention", "mha_decode_with_kvcache", fixed):
+        selected = identity()
+        assert selected != ordinary
+        monkeypatch.setenv(key, "fa3_mha_decode_with_kvcache")
+        environment = identity()
+        assert environment not in (ordinary, selected)
+        # Environment wins; an overridden context must not alter the contract.
+        with kernel_override("attention", "mha_decode_with_kvcache", "unused"):
+            assert identity() == environment
+        monkeypatch.delenv(key)
+        assert identity() == selected
+    assert identity() == ordinary
+
+
 def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
     args, model, _, factory_kwargs = construction
     # Off, the producer facts are those of a build without the option, so

@@ -257,7 +257,7 @@ class Plane:
     def note_committed(self, launched):
         self.note("note_committed")
 
-    def release(self, rids):
+    def release(self, rids, retirement_id):
         self.note("release")
 
     def check_memory_transition(self, tags, release):
@@ -391,6 +391,7 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
             tokens: vec![1, 2, 3],
             max_new_tokens: 8,
             max_cached_prefix_tokens: i32::MAX,
+            imported_ready: false,
         },
         state,
         sampling_params: ts_wire::SamplingParams::default(),
@@ -451,7 +452,12 @@ fn the_forward_thread_runs_the_queue_and_the_control_thread_its_queries() {
     assert_eq!(data_plane.complete(forward).unwrap().output_tokens, [100]);
     let polled = data_plane.poll_cache_events().unwrap();
     assert_eq!(polled.len(), 1);
-    data_plane.release(&["r".to_owned()], None).unwrap();
+    data_plane
+        .release(&["r".to_owned()], None)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
     // Answered once everything queued before it ran.
     data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
     drop(data_plane);

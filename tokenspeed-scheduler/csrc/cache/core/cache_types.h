@@ -269,8 +269,8 @@ struct CheckpointPublication {
     // publish anything but kFinal: the copy-in spends blocks the request
     // holds (CacheCoordinator::Admit).
     OwnerTail owner_tail{OwnerTail::kFinal};
-    // A transfer still reads the original physical pages: publish references
-    // through a copy, without redirecting the owner to canonical blocks.
+    // A transfer or an active Ready continuation needs its original pages:
+    // publish a copy of the references without redirecting the live owner.
     bool preserve_source_blocks{false};
     // This point is a natural checkpoint of the recurrent state (prompt end,
     // finish, retraction, a junction-cut chunk end): every State group

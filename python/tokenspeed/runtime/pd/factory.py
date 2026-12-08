@@ -22,6 +22,8 @@
 
 import dataclasses
 
+from tokenspeed_kernel.selection import resolve_kernel_override
+
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import CacheMemoryPlan
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
     build_cache_transfer_schema,
@@ -81,6 +83,9 @@ def get_kv_args(
     ``logical_plan`` is the complete layout before PP physical narrowing, or
     None when the arena already holds the complete plan.
     """
+    mha_decode_kernel_override = resolve_kernel_override(
+        "attention", "mha_decode_with_kvcache", None
+    )
     # One big model, one arena: a draft's continuation-layer planes live in
     # the target pool's merged plan, so exactly one typed slab registration is
     # published for both target and draft caches.
@@ -96,6 +101,7 @@ def get_kv_args(
     layout, base_addr = build_arena_cache_transfer_contract(
         token_to_kv_pool.arena,
         transfer_schema=transfer_schema,
+        mha_decode_kernel_override=mha_decode_kernel_override,
     )
     # Chunk-pipeline: the arena holds only this stage's layers (narrowed
     # plan), which is what local source addressing must use. The WIRE
@@ -107,6 +113,7 @@ def get_kv_args(
         wire_layout = CacheTransferContract(
             plan=logical_plan,
             group_specs=token_to_kv_pool.arena.cache_group_specs,
+            mha_decode_kernel_override=mha_decode_kernel_override,
             transfer_schema=build_cache_transfer_schema(
                 logical_plan,
                 model_config=model_config,

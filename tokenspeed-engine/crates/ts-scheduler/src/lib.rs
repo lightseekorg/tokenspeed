@@ -40,7 +40,10 @@ pub mod profile;
 
 pub use cache_events::{CacheEventObserver, CacheObservationLosses};
 
-use std::ptr::NonNull;
+use std::{
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
 
 use pyo3::{ffi as pyffi, prelude::*};
 
@@ -115,6 +118,8 @@ mod ffi {
         /// Most prompt tokens a prefix-cache hit may cover; `i32::MAX` is
         /// no bound.
         max_cached_prefix_tokens: i32,
+        /// Reserve this decode landing for a remote Ready import.
+        imported_ready: bool,
     }
 
     /// The kind of a [`ForwardEvent`].
@@ -183,6 +188,39 @@ mod ffi {
         extend_replay_lens: Vec<i32>,
         /// Extend (prefill) rows come first; the rest are decodes.
         num_extends: usize,
+    }
+
+    /// An unclaimed local landing, in publication order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ReadyCandidate {
+        request_id: String,
+        admission_id: u64,
+        request_pool_index: i32,
+        ready_sequence: u64,
+    }
+
+    /// One native snapshot of the capacity available to the claim controller.
+    #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+    struct ReadySupply {
+        unclaimed: usize,
+        imports: usize,
+        pending_admission: usize,
+        free_execution: usize,
+        preparing_local: usize,
+        preparing_cancelled: usize,
+        imports_paused: bool,
+        accepted_waiting: usize,
+        free_resident: usize,
+    }
+
+    /// The full native claim key. The source and destination have distinct admissions.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ReadyKey {
+        request_id: String,
+        admission_id: u64,
+        claim_id: String,
+        executor_id: String,
+        reservation_id: String,
     }
 
     /// One cache group's block table over a batch's rows.
@@ -1029,6 +1067,8 @@ mod ffi {
         #[namespace = "tokenspeed"]
         type Scheduler;
         #[namespace = "tokenspeed"]
+        type AdmissionReservation;
+        #[namespace = "tokenspeed"]
         type ExecutionPlan;
 
         fn cache_event_protocol_version() -> u32;
@@ -1039,6 +1079,15 @@ mod ffi {
         ) -> Result<()>;
 
         fn submit_requests(scheduler: Pin<&mut Scheduler>, specs: &[RequestSpec]) -> Result<()>;
+        fn try_reserve_admission(
+            scheduler: Pin<&mut Scheduler>,
+            spec: &RequestSpec,
+        ) -> Result<UniquePtr<AdmissionReservation>>;
+        fn submit_reserved_request(
+            scheduler: Pin<&mut Scheduler>,
+            spec: &RequestSpec,
+            reservation: UniquePtr<AdmissionReservation>,
+        ) -> Result<()>;
         fn next_execution_plan(
             scheduler: Pin<&mut Scheduler>,
             allow_prefill: bool,
@@ -1123,6 +1172,18 @@ mod ffi {
             input_ids: &[i32],
             max_prefix_tokens: i32,
         ) -> Result<SharedPrefixPublication>;
+        fn complete_ready_import(
+            scheduler: Pin<&mut Scheduler>,
+            rid: &str,
+            admission: u64,
+            token: i32,
+        ) -> Result<bool>;
+        fn retire_ready_import(scheduler: Pin<&mut Scheduler>, rid: &str, admission: u64) -> bool;
+        fn ready_candidates(scheduler: &Scheduler) -> Vec<ReadyCandidate>;
+        fn ready_supply(scheduler: &Scheduler) -> ReadySupply;
+        fn claim_ready(scheduler: Pin<&mut Scheduler>, key: &ReadyKey, local: bool) -> bool;
+        fn accept_ready(scheduler: Pin<&mut Scheduler>, key: &ReadyKey) -> bool;
+        fn retire_ready(scheduler: Pin<&mut Scheduler>, key: &ReadyKey) -> bool;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
@@ -1144,7 +1205,13 @@ mod ffi {
         fn kv_event_tokens(batch: &KvEventBatch) -> &[i32];
         fn kv_event_media(batch: &KvEventBatch) -> &[u8];
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
+        fn request_retirement_pending(
+            scheduler: &Scheduler,
+            request_id: &str,
+            admission_id: u64,
+        ) -> bool;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
+        fn is_waiting_for_first_decode(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
         fn storage_pending(scheduler: &Scheduler) -> bool;
         fn storage_current_pending(scheduler: &Scheduler) -> bool;
@@ -1245,11 +1312,12 @@ pub use ffi::{
     DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent, ForwardEventKind, GdsStatsView,
     KvEventView, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView,
     PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PinSampleView,
-    PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView, SchedulerSizes,
-    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView,
-    SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
-    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
-    StorageStatsView, StorageTickView, TransferBatchView,
+    PrefillGateProbe, PrefixHitView, ReadyCandidate, ReadyKey, ReadySupply, RequestSpec,
+    SchedulerAbortView, SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView,
+    SharedL2LookupView, SharedL2OpKind, SharedL2OpView, SharedL2PoolStatsView,
+    SharedL2ProxyBlockView, SharedL2ReservationView, StorageCancellationView, StorageDoneView,
+    StorageKeyView, StorageOpKind, StorageOpView, StorageStatsView, StorageTickView,
+    TransferBatchView,
 };
 
 fn record_cache_observation(
@@ -1345,15 +1413,53 @@ pub fn python_module(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyModule
     Ok(module)
 }
 
+// Only the scheduler's exclusive owner, or the last shared owner after all
+// scheduler access has ended, may destroy these native resources.
+struct RetiredAdmission(cxx::UniquePtr<ffi::AdmissionReservation>);
+
+// SAFETY: transport into the retirement queue never accesses the native object.
+unsafe impl Send for RetiredAdmission {}
+
+struct SchedulerOwner {
+    // Field order matters: native resources must die before their pools.
+    retired: Mutex<Vec<RetiredAdmission>>,
+    _python: Py<PyAny>,
+}
+
+/// Owns actual Ready D landing resources until submitted or retired.
+/// Drop queues retirement; the next owner mutation or admission snapshot
+/// releases the resources. The last shared owner also drains them on teardown.
+pub struct AdmissionReservation {
+    raw: cxx::UniquePtr<ffi::AdmissionReservation>,
+    owner: Arc<SchedulerOwner>,
+}
+
+// SAFETY: independent Drop only queues the pointer under a mutex. Native
+// destruction and submission require exclusive access to the owning Scheduler.
+unsafe impl Send for AdmissionReservation {}
+
+impl Drop for AdmissionReservation {
+    fn drop(&mut self) {
+        let raw = std::mem::replace(&mut self.raw, cxx::UniquePtr::null());
+        if !raw.is_null() {
+            self.owner
+                .retired
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(RetiredAdmission(raw));
+        }
+    }
+}
+
 /// A scheduler owned by a Python `tokenspeed_scheduler.Scheduler` object and
 /// driven from Rust.
 ///
-/// Python must not call into the scheduler while this exists; the control
-/// thread is its only user.
+/// Python must not call into the scheduler while this or any reservation
+/// exists; the control thread is its only user.
 pub struct Scheduler {
     raw: NonNull<ffi::Scheduler>,
     /// Keeps the C++ scheduler alive.
-    _owner: Py<PyAny>,
+    owner: Arc<SchedulerOwner>,
 }
 
 // SAFETY: the scheduler has no thread affinity; exclusive access goes through
@@ -1382,16 +1488,20 @@ impl Scheduler {
     /// Drive the scheduler a Python `tokenspeed_scheduler.Scheduler` owns.
     pub fn from_python(object: &Bound<'_, PyAny>) -> PyResult<Self> {
         // SAFETY: the GIL is held (`Bound`), and the returned pointer lives as
-        // long as `object`, which `_owner` keeps alive.
+        // long as `object`, which `owner` keeps alive.
         let raw = unsafe { ts_scheduler_from_python(object.as_ptr()) };
         let raw = NonNull::new(raw).ok_or_else(|| PyErr::fetch(object.py()))?;
         Ok(Self {
             raw,
-            _owner: object.clone().unbind(),
+            owner: Arc::new(SchedulerOwner {
+                retired: Mutex::new(Vec::new()),
+                _python: object.clone().unbind(),
+            }),
         })
     }
 
     fn pinned(&mut self) -> std::pin::Pin<&mut ffi::Scheduler> {
+        self.reap_admission_reservations();
         // SAFETY: `raw` is valid (see `from_python`) and `&mut self` makes this
         // the only reference. The C++ object never moves.
         unsafe { std::pin::Pin::new_unchecked(self.raw.as_mut()) }
@@ -1400,6 +1510,23 @@ impl Scheduler {
     fn get(&self) -> &ffi::Scheduler {
         // SAFETY: as in `pinned`.
         unsafe { self.raw.as_ref() }
+    }
+
+    /// Release abandoned reservations on the scheduler's exclusive owner.
+    /// Immutable physical observations retain their occupancy until this runs.
+    pub fn reap_admission_reservations(&mut self) {
+        let retired = std::mem::take(
+            &mut *self
+                .owner
+                .retired
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        // Native destruction can invoke an observation callback. Never hold
+        // the retirement mutex across it.
+        for reservation in retired {
+            drop(reservation.0);
+        }
     }
 
     /// Install diagnostics before any admission; native ownership retains the observer.
@@ -1415,6 +1542,35 @@ impl Scheduler {
     pub fn submit_requests(&mut self, specs: &[RequestSpec]) -> Result<(), cxx::Exception> {
         let _span = profile::span("Scheduler::submit_requests");
         ffi::submit_requests(self.pinned(), specs)
+    }
+
+    /// Reserve actual Ready D landing resources before making a frontend promise.
+    /// None means Busy with no request submitted; invalid specs are errors.
+    pub fn try_reserve_admission(
+        &mut self,
+        spec: &RequestSpec,
+    ) -> Result<Option<AdmissionReservation>, cxx::Exception> {
+        let reservation = ffi::try_reserve_admission(self.pinned(), spec)?;
+        Ok((!reservation.is_null()).then(|| AdmissionReservation {
+            raw: reservation,
+            owner: Arc::clone(&self.owner),
+        }))
+    }
+
+    /// Move the same reservation into the ordinary native request lifecycle.
+    pub fn submit_reserved_request(
+        &mut self,
+        spec: &RequestSpec,
+        mut reservation: AdmissionReservation,
+    ) -> Result<(), String> {
+        if !Arc::ptr_eq(&self.owner, &reservation.owner) {
+            // Dropping a foreign guard must enqueue it on its original owner,
+            // not let C++ destroy it while this scheduler is being driven.
+            return Err("admission reservation belongs to another scheduler".into());
+        }
+        let raw = std::mem::replace(&mut reservation.raw, cxx::UniquePtr::null());
+        ffi::submit_reserved_request(self.pinned(), spec, raw)
+            .map_err(|error| error.what().to_owned())
     }
 
     /// Plan the next round. `allow_prefill` gates the fused role's prefill
@@ -1628,9 +1784,50 @@ impl Scheduler {
         ffi::shared_prefix_publication(self.get(), input_ids, max_prefix_tokens)
     }
 
-    /// Poll native capacity; token_step must be positive.
-    pub fn admission_snapshot(&self, token_step: i32) -> ffi::AdmissionSnapshot {
+    /// Retire abandoned reservations and poll capacity; token_step must be positive.
+    pub fn admission_snapshot(&mut self, token_step: i32) -> ffi::AdmissionSnapshot {
+        self.reap_admission_reservations();
         ffi::admission_snapshot(self.get(), token_step)
+    }
+
+    /// Commit a completed import to its immutable target admission.
+    pub fn complete_ready_import(
+        &mut self,
+        rid: &str,
+        admission: u64,
+        token: i32,
+    ) -> Result<bool, cxx::Exception> {
+        ffi::complete_ready_import(self.pinned(), rid, admission, token)
+    }
+
+    /// Retire a cancelled target reservation after every writer stopped.
+    pub fn retire_ready_import(&mut self, rid: &str, admission: u64) -> bool {
+        ffi::retire_ready_import(self.pinned(), rid, admission)
+    }
+
+    /// Snapshot local landings in publication order.
+    pub fn ready_candidates(&self) -> Vec<ReadyCandidate> {
+        ffi::ready_candidates(self.get())
+    }
+
+    /// Sample permits and slots on this scheduler.
+    pub fn ready_supply(&self) -> ReadySupply {
+        ffi::ready_supply(self.get())
+    }
+
+    /// Confirm an exclusive local or remote claim against the live native admission.
+    pub fn claim_ready(&mut self, key: &ReadyKey, local: bool) -> bool {
+        ffi::claim_ready(self.pinned(), key, local)
+    }
+
+    /// Permit first decode after an identity-matched frontend acknowledgement.
+    pub fn accept_ready(&mut self, key: &ReadyKey) -> bool {
+        ffi::accept_ready(self.pinned(), key)
+    }
+
+    /// Release a remote consumer's source only after transfer and handoff have retired.
+    pub fn retire_ready(&mut self, key: &ReadyKey) -> bool {
+        ffi::retire_ready(self.pinned(), key)
     }
 
     /// Request and physical block counts: a pass over the requests per
@@ -1669,10 +1866,22 @@ impl Scheduler {
         ffi::request_token_size(self.get(), request_id)
     }
 
+    /// Whether this exact admission still owns scheduler resources. The caller
+    /// reaps abandoned admission guards first; this observation never does so.
+    /// Empty request IDs and zero admissions conservatively remain pending.
+    pub fn request_retirement_pending(&self, request_id: &str, admission_id: u64) -> bool {
+        ffi::request_retirement_pending(self.get(), request_id, admission_id)
+    }
+
     /// Whether the request holds no pages yet, so an abort can finish it
     /// without the forward or PD completion fence.
     pub fn can_abort_before_admission(&self, request_id: &str) -> bool {
         ffi::can_abort_before_admission(self.get(), request_id)
+    }
+
+    /// KV has landed and the first local decode has no execution permit yet.
+    pub fn is_waiting_for_first_decode(&self, request_id: &str) -> bool {
+        ffi::is_waiting_for_first_decode(self.get(), request_id)
     }
 
     /// Whether a cache group defers its decode state to a request's end

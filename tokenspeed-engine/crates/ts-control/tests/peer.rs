@@ -412,6 +412,7 @@ fn spec(request_id: &str, tokens: Vec<i32>, holder: &str) -> RequestSpec {
         tokens,
         max_new_tokens: 4,
         max_cached_prefix_tokens: i32::MAX,
+        imported_ready: false,
     }
 }
 

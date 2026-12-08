@@ -52,9 +52,11 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/group_demands.cpp
     csrc/scheduler/operations/prefill_chunk.cpp
 
+    csrc/scheduler/admission_reservation.cpp
     csrc/scheduler/capacity_model.cpp
     csrc/scheduler/kv_cache_events.cpp
     csrc/scheduler/lone_request_recovery.cpp
+    csrc/scheduler/ready.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
     csrc/scheduler/prefill_policy.cpp
@@ -205,6 +207,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_event_ownership.cpp
         tests/cpp/test_forced_retraction_limit.cpp
         tests/cpp/test_capacity_model.cpp
+        tests/cpp/test_admission_reservation.cpp
         tests/cpp/test_shared_l2_pool.cpp
         tests/cpp/test_shared_l2_proxy.cpp
         tests/cpp/test_shadow_occupancy.cpp

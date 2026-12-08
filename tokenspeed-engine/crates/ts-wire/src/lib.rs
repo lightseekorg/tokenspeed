@@ -27,12 +27,15 @@
 //! fixture decodes here and re-encodes byte for byte (`tests/conformance.rs`).
 //!
 //! Field order of the array-layout structs is the wire contract. To add a
-//! field, append it on both sides with a default and regenerate the fixtures.
+//! optional field, append it on both sides with a default and regenerate the
+//! fixtures. Required protocol changes need an explicit capability version;
+//! atomic admission uses `try_add_v2` for its required attempt nonce.
 
 #![forbid(unsafe_code)]
 
 #[macro_use]
 pub mod codec;
+pub mod admission_session;
 pub mod control;
 pub mod error;
 pub mod frames;
@@ -40,13 +43,18 @@ pub mod handshake;
 pub mod msgpack;
 pub mod multimodal;
 pub mod output;
+pub mod ready;
 pub mod request;
 pub mod request_timing;
+pub mod retirement;
 pub mod sampling;
 pub mod tensor;
 pub mod topk;
 pub mod value;
 
+pub use admission_session::{
+    AdmissionSealReply, AdmissionSealRequest, RequestAdmissionSession, RequestNotSubmitted,
+};
 pub use codec::{decode_bytes, decode_frames, encode_frames, Dict, StrOrList, Wire};
 pub use control::{ControlOutput, ControlRequest};
 pub use error::{Error, Result};
@@ -57,9 +65,16 @@ pub use handshake::{
 pub use multimodal::{
     EncodeRequest, Modality, MultimodalDataItem, MultimodalInputs, ShmTensorHandle,
 };
-pub use output::{BatchTokenIDOutSlim, RequestOutput};
-pub use request::{SessionParams, TokenizedGenerateReqInput};
+pub use output::{AdmissionReply, BatchTokenIDOutSlim, RequestOutput};
+pub use ready::{
+    ReadyCancel, ReadyClaim, ReadyMigration, ReadyMigrationStage, ReadyNotice, ReadyOutputIdentity,
+};
+pub use request::{SessionParams, TokenizedGenerateReqInput, TryAddReqInput};
 pub use request_timing::{RequestClock, RequestTimestamp, RequestTiming, RequestTimingEvents};
+pub use retirement::{
+    InternalResourceProof, PreparationDisposition, PreparationLeaseId, PreparationNoAllocation,
+    PreparationQuiescent, PreparationRetiredProof, RequestRetired, RetirementResources,
+};
 pub use sampling::SamplingParams;
 pub use tensor::Tensor;
 pub use value::Value;

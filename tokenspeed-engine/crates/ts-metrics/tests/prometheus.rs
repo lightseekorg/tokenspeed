@@ -863,6 +863,92 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
 }
 
 #[test]
+fn ready_claims_and_rank_writes_have_separate_populations_and_units() {
+    use ts_metrics::{ClaimExecutor, ReadyCounts, WriteOutcome};
+    let directory = scratch_dir("ready-pool");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let mut engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".into(),
+            app_key: String::new(),
+            dp_rank: 2,
+        },
+    );
+    let physical = KvTransferMetrics::new(&exporter, "m", "");
+    engine.record_ready_claim(ClaimExecutor::Local);
+    engine.record_ready_claim(ClaimExecutor::Remote);
+    let counts = ReadyCounts {
+        unclaimed: 3,
+        preparing: 1,
+        accepted_waiting: 2,
+        imports: 4,
+        pending_admission: 5,
+        awaiting_retirement: 2,
+    };
+    engine.record_ready_counts(counts);
+    engine.record_ready_counts(ReadyCounts {
+        unclaimed: 0,
+        ..counts
+    });
+    for bytes in [100, 200] {
+        physical.record_ready_write(WriteOutcome::Success, bytes, 0.01);
+    }
+    physical.record_ready_write(WriteOutcome::Failed, 500, 0.02);
+    physical.record_ready_write(WriteOutcome::Quarantined, 1000, 0.03);
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    let value = |name: &str, label: &str| -> f64 {
+        text.lines()
+            .find(|line| line.starts_with(&format!("tokenspeed:{name}{{")) && line.contains(label))
+            .unwrap_or_else(|| panic!("missing sample {name} {label}"))
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(value("decode_ready_claims_total", "executor=\"local\""), 1.);
+    assert_eq!(
+        value("decode_ready_claims_total", "executor=\"remote\""),
+        1.
+    );
+    assert_eq!(value("decode_ready_requests", "state=\"unclaimed\""), 0.);
+    assert_eq!(
+        value("decode_ready_requests", "state=\"pending_admission\""),
+        5.
+    );
+    assert_eq!(value("decode_ready_requests", "state=\"imports\""), 4.);
+    assert_eq!(
+        value("decode_ready_requests", "state=\"awaiting_retirement\""),
+        2.
+    );
+    assert_eq!(value("decode_ready_written_bytes_total", ""), 300.);
+    assert_eq!(value("decode_ready_quarantined_bytes_total", ""), 1000.);
+    assert_eq!(
+        value("decode_ready_shard_writes_total", "outcome=\"success\""),
+        2.
+    );
+    assert_eq!(
+        value("decode_ready_shard_writes_total", "outcome=\"failed\""),
+        1.
+    );
+    assert_eq!(
+        value(
+            "decode_ready_shard_write_seconds_count",
+            "outcome=\"quarantined\""
+        ),
+        1.
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn host_state_recovery_gain_is_independent_of_loaded_kv_tokens() {
     let directory = scratch_dir("recovery-gain");
     let exporter = Exporter::new(&MetricsConfig {

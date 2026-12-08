@@ -37,16 +37,20 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
-use tokio::runtime::Runtime;
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc as async_mpsc, oneshot, watch},
+};
 use ts_wire::{
     control::ControlReplySlim,
     decode_frames, encode_frames,
-    frames::{REQ_TYPE_CONTROL, REQ_TYPE_ENCODE},
+    frames::{ReadyOutputFailure, REQ_TYPE_CONTROL, REQ_TYPE_ENCODE},
     handshake::{STATUS_HELLO, STATUS_READY},
+    output::ReadyLoadReport,
     BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineOutput,
     EngineRequest, HandshakeInitMessage, ReadyMessage,
 };
@@ -77,6 +81,9 @@ pub enum TransportError {
     /// The frontend's INIT named no input or output address.
     #[error("INIT carried no input or output address")]
     NoAddresses,
+    /// Ready requires a bounded output queue supported by the channel.
+    #[error("invalid Decode Ready output queue limit or registration capability")]
+    ReadyOutputLimit,
     /// The I/O runtime could not start.
     #[error("starting the transport runtime: {0}")]
     Runtime(#[from] std::io::Error),
@@ -159,50 +166,183 @@ enum Outgoing {
     /// One round's outputs and the scheduler's load, encoded on the I/O
     /// runtime's thread: at a large batch, encoding them is a sizable part
     /// of a round, which the loop then does not wait for.
-    Batch(Vec<StreamedOutput>, Load),
+    Batch(Vec<StreamedOutput>, Load, Option<ReadyLoadReport>),
+    /// Confirm shutdown only after the preceding rows and this sentinel
+    /// have all been sent on the socket.
+    Shutdown(oneshot::Sender<()>),
 }
 
 impl Outgoing {
     /// The message's frames, with `engine_index` naming the producer.
-    fn into_frames(self, engine_index: u16) -> Vec<Bytes> {
+    fn into_frames(self, engine_index: u16) -> (Vec<Bytes>, Option<oneshot::Sender<()>>) {
         match self {
-            Outgoing::Frames(frames) => frames,
-            Outgoing::Batch(outputs, load) => {
-                EngineOutput::Batch(Box::new(output_batch(outputs, engine_index, load))).to_frames()
+            Outgoing::Frames(frames) => (frames, None),
+            Outgoing::Shutdown(done) => (EngineOutput::Dead.to_frames(), Some(done)),
+            Outgoing::Batch(outputs, load, ready_load) => {
+                let mut batch = output_batch(outputs, engine_index, load);
+                batch.ready_load = ready_load;
+                (EngineOutput::Batch(Box::new(batch)).to_frames(), None)
             }
         }
     }
 }
 
-type OutgoingSender = tokio::sync::mpsc::UnboundedSender<Outgoing>;
+/// One producer (the control loop) and one socket writer. The Ready sender
+/// latches the first failure before retiring any rows it could not publish.
+#[derive(Clone)]
+enum OutgoingSender {
+    Legacy(async_mpsc::UnboundedSender<Outgoing>),
+    Ready {
+        queue: async_mpsc::Sender<Outgoing>,
+        failure: watch::Sender<Option<ReadyOutputFailure>>,
+    },
+}
 
-/// Push every message from the returned channel on `output`, as engine
-/// `engine_index`'s.
-fn spawn_output(runtime: &Runtime, mut output: PushSocket, engine_index: u16) -> OutgoingSender {
-    let (outputs, mut output_rx) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
-    runtime.spawn(async move {
-        while let Some(outgoing) = output_rx.recv().await {
-            let frames = outgoing.into_frames(engine_index);
-            if let Err(error) = output.send(message(frames)).await {
-                tracing::warn!(%error, "output send failed");
-                return;
+fn fail_route(failure: &watch::Sender<Option<ReadyOutputFailure>>, cause: ReadyOutputFailure) {
+    if failure.send_if_modified(|state| {
+        if state.is_some() {
+            return false;
+        }
+        *state = Some(cause);
+        true
+    }) {
+        tracing::error!(?cause, "Decode Ready frontend output route failed");
+    }
+}
+
+impl OutgoingSender {
+    fn send(&self, outgoing: Outgoing) {
+        match self {
+            Self::Legacy(queue) => {
+                if queue.send(outgoing).is_err() {
+                    tracing::warn!("frontend output channel closed");
+                }
+            }
+            Self::Ready { queue, failure } => {
+                if failure.borrow().is_some() {
+                    return;
+                }
+                match queue.try_send(outgoing) {
+                    Ok(()) => (),
+                    // An empty load heartbeat can be refreshed by a later round.
+                    Err(async_mpsc::error::TrySendError::Full(Outgoing::Batch(rows, _, _)))
+                        if rows.is_empty() =>
+                    {
+                        ()
+                    }
+                    Err(async_mpsc::error::TrySendError::Full(_)) => {
+                        fail_route(failure, ReadyOutputFailure::Overloaded)
+                    }
+                    Err(async_mpsc::error::TrySendError::Closed(_)) => {
+                        fail_route(failure, ReadyOutputFailure::Disconnected)
+                    }
+                }
             }
         }
-    });
-    outputs
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self, Self::Ready { failure, .. } if failure.borrow().is_some())
+    }
+}
+
+async fn push(output: &mut PushSocket, outgoing: Outgoing, engine_index: u16) -> bool {
+    let (frames, shutdown) = outgoing.into_frames(engine_index);
+    if let Err(error) = output.send(message(frames)).await {
+        tracing::warn!(%error, "output send failed");
+        return false;
+    }
+    if let Some(done) = shutdown {
+        let _ = done.send(());
+    }
+    true
+}
+
+/// A Ready route bounds all batches, stage notices and control replies in
+/// the same FIFO. The single socket write in flight is outside the queue.
+fn spawn_output(
+    runtime: &Runtime,
+    mut output: PushSocket,
+    engine_index: u16,
+    ready_queue: Option<(usize, watch::Sender<Option<ReadyOutputFailure>>)>,
+) -> OutgoingSender {
+    if let Some((limit, failure)) = ready_queue {
+        let (queue, mut rx) = async_mpsc::channel(limit);
+        let socket_failure = failure.clone();
+        runtime.spawn(async move {
+            while let Some(outgoing) = rx.recv().await {
+                if socket_failure.borrow().is_some() {
+                    return;
+                }
+                if !push(&mut output, outgoing, engine_index).await {
+                    fail_route(&socket_failure, ReadyOutputFailure::Disconnected);
+                    return;
+                }
+            }
+        });
+        OutgoingSender::Ready { queue, failure }
+    } else {
+        let (queue, mut rx) = async_mpsc::unbounded_channel();
+        runtime.spawn(async move {
+            while let Some(outgoing) = rx.recv().await {
+                if !push(&mut output, outgoing, engine_index).await {
+                    return;
+                }
+            }
+        });
+        OutgoingSender::Legacy(queue)
+    }
+}
+
+/// Called after the control loop and its device/transfer retirement have ended.
+/// Keep the writer live until the last accepted output reaches the socket.
+async fn drain_ready_output(
+    queue: &async_mpsc::Sender<Outgoing>,
+    deadline: Duration,
+) -> Result<(), ReadyOutputFailure> {
+    let (done, sent) = oneshot::channel();
+    tokio::time::timeout(deadline, async {
+        queue
+            .send(Outgoing::Shutdown(done))
+            .await
+            .map_err(|_| ReadyOutputFailure::Disconnected)?;
+        sent.await.map_err(|_| ReadyOutputFailure::Disconnected)
+    })
+    .await
+    .map_err(|_| ReadyOutputFailure::DrainTimeout)?
 }
 
 /// Tell the frontend this engine is gone, so it fails what waits on it, and
 /// close the sockets.
-fn hang_up(outputs: &OutgoingSender, runtime: Option<Runtime>) {
-    let _ = outputs.send(Outgoing::Frames(EngineOutput::Dead.to_frames()));
-    if let Some(runtime) = runtime {
-        // Give the sentinel a moment to leave before the sockets close.
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
-        runtime.shutdown_timeout(Duration::from_secs(1));
+fn hang_up(
+    outputs: &OutgoingSender,
+    runtime: Option<Runtime>,
+    failure_report: Option<tokio::task::JoinHandle<()>>,
+) {
+    let Some(runtime) = runtime else { return };
+    let deadline = Duration::from_secs(1);
+    match outputs {
+        OutgoingSender::Ready { queue, failure } => runtime.block_on(async {
+            if !outputs.failed() {
+                if let Err(cause) = drain_ready_output(queue, deadline).await {
+                    fail_route(failure, cause);
+                }
+            }
+            if outputs.failed() {
+                if let Some(report) = failure_report {
+                    if !matches!(tokio::time::timeout(deadline, report).await, Ok(Ok(()))) {
+                        tracing::error!("could not finish signaling the failed frontend route");
+                    }
+                }
+            }
+        }),
+        OutgoingSender::Legacy(_) => {
+            outputs.send(Outgoing::Frames(EngineOutput::Dead.to_frames()));
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+        }
     }
+    runtime.shutdown_timeout(deadline);
 }
-
 /// Who asked for a control operation the loop has: the reply goes back as
 /// the operation's own reply, or as a call's.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,11 +367,13 @@ struct Retry {
 /// A connected engine's request and output channels.
 pub struct EngineTransport {
     engine_index: u16,
+    ready_load_source: Option<(String, u64)>,
     requests: mpsc::Receiver<EngineRequest>,
     /// The input socket closed: the frontend is gone, and the socket does
     /// not reconnect.
     closed: bool,
     outputs: OutgoingSender,
+    failure_report: Option<tokio::task::JoinHandle<()>>,
     /// By reply tag, who asked for each operation the loop has of that
     /// kind, in the order it received them.
     askers: HashMap<&'static str, VecDeque<Asker>>,
@@ -248,10 +390,48 @@ impl EngineTransport {
         ready: EngineCoreReadyResponse,
         init_timeout: Duration,
     ) -> Result<Self, TransportError> {
-        let runtime = runtime("ts-transport")?;
-        let (mut input, output) =
-            runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
+        let limit = ready.takes_ready_requests().then_some(64);
+        Self::connect_with_ready_output_limit(
+            handshake_address,
+            engine_index,
+            ready,
+            init_timeout,
+            limit,
+        )
+    }
 
+    /// Register a scheduler, using its configured output backlog for a Ready replica.
+    pub fn connect_with_ready_output_limit(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        ready_output_limit: Option<usize>,
+    ) -> Result<Self, TransportError> {
+        if ready.takes_ready_requests() != ready_output_limit.is_some()
+            || ready_output_limit
+                .is_some_and(|limit| limit == 0 || limit > tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            return Err(TransportError::ReadyOutputLimit);
+        }
+        let runtime = runtime("ts-transport")?;
+        let (input, output) =
+            runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
+        let (mut to_frontend, mut input) = input.split();
+        let mut failure_report = None;
+        let ready_queue = ready_output_limit.map(|limit| {
+            let (failure, mut observed) = watch::channel(None::<ReadyOutputFailure>);
+            failure_report = Some(runtime.spawn(async move {
+                if observed.changed().await.is_ok() {
+                    let cause = (*observed.borrow_and_update()).expect("a terminal failure");
+                    let frame = Bytes::from_static(cause.frame());
+                    if let Err(error) = to_frontend.send(ZmqMessage::from(frame)).await {
+                        tracing::error!(%error, "failed to signal the frontend on its control route");
+                    }
+                }
+            }));
+            (limit, failure)
+        });
         let (request_tx, requests) = mpsc::channel();
         runtime.spawn(async move {
             loop {
@@ -274,11 +454,13 @@ impl EngineTransport {
                 }
             }
         });
-        let outputs = spawn_output(&runtime, output, engine_index);
+        let outputs = spawn_output(&runtime, output, engine_index, ready_queue);
         Ok(Self {
+            ready_load_source: ready.takes_ready_requests().then(|| (ready.instance_id, 0)),
             engine_index,
             requests,
             closed: false,
+            failure_report,
             outputs,
             askers: HashMap::new(),
             retries: Vec::new(),
@@ -346,15 +528,9 @@ impl EngineTransport {
             message,
             engine_index: i64::from(self.engine_index),
         };
-        if self
-            .outputs
-            .send(Outgoing::Frames(
-                EngineOutput::ControlReply(reply).to_frames(),
-            ))
-            .is_err()
-        {
-            tracing::warn!("output channel closed; dropping a control reply");
-        }
+        self.outputs.send(Outgoing::Frames(
+            EngineOutput::ControlReply(reply).to_frames(),
+        ));
     }
 
     /// The input task ended (its socket failed): note it once.
@@ -396,6 +572,8 @@ pub fn output_batch(
         kv_used_pages: load.kv_used_pages,
         num_resident_tokens: Some(load.num_resident_tokens),
         num_waiting_uncached_tokens: Some(load.num_waiting_uncached_tokens),
+        ready_outputs: Vec::new(),
+        ready_load: None,
         finish_reason_details: Vec::with_capacity(n),
         spec_verify_ct: Vec::new(),
         accept_draft_tokens: Vec::new(),
@@ -407,7 +585,11 @@ pub fn output_batch(
         output_top_logprobs_idx: Vec::with_capacity(n),
         output_full_vocab_topk: Vec::new(),
     };
+    let ready = outputs.iter().any(|output| output.ready_output.is_some());
     for output in outputs {
+        if ready {
+            batch.ready_outputs.push(output.ready_output);
+        }
         batch.request_timing.push(output.request_timing);
         batch.rids.as_mut().expect("set above").push(output.rid);
         // The logprob ids are the tokens the logprobs belong to.
@@ -512,13 +694,68 @@ impl Frontend for EngineTransport {
     }
 
     fn closed(&self) -> bool {
-        self.closed
+        self.closed || self.outputs.failed()
     }
 
     fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load) {
-        if self.outputs.send(Outgoing::Batch(outputs, load)).is_err() {
-            tracing::warn!("output channel closed; dropping a batch");
+        // Stamp on the control thread. Time in the socket queue ages this observation.
+        let ready_load = self
+            .ready_load_source
+            .as_mut()
+            .map(|(instance_id, version)| {
+                *version = version
+                    .checked_add(1)
+                    .expect("Ready load version exhausted");
+                ReadyLoadReport {
+                    instance_id: instance_id.clone(),
+                    report_version: *version,
+                    observed_at_unix_ms: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .expect("system clock predates epoch")
+                        .as_millis() as u64,
+                    counts: load.ready_counts,
+                }
+            });
+        self.outputs
+            .send(Outgoing::Batch(outputs, load, ready_load));
+    }
+
+    fn admission(&mut self, mut reply: ts_wire::AdmissionReply) {
+        reply.engine_index = self.engine_index;
+        self.outputs
+            .send(Outgoing::Frames(EngineOutput::Admission(reply).to_frames()));
+    }
+
+    fn admission_sealed(&mut self, mut reply: ts_wire::AdmissionSealReply) {
+        reply.producer_engine_index = self.engine_index;
+        if let Some(proof) = &mut reply.not_submitted {
+            proof.producer_engine_index = self.engine_index;
+            let native_proof = serde_json::to_string(proof)
+                .expect("native closed-session proof contains only wire values");
+            tracing::info!(event="request_admission_session_sealed", rid=%proof.session.rid,
+                seal_id=%reply.seal_id, native_proof=%native_proof,
+                "Native replica sealed an unsubmitted admission session with zero resources");
         }
+        if let Some(error) = &reply.error {
+            tracing::error!(event="request_admission_seal_failed", rid=%reply.session.rid,
+                seal_id=%reply.seal_id, %error, "Native session could not certify absence");
+        }
+        self.outputs.send(Outgoing::Frames(
+            EngineOutput::AdmissionSealed(Box::new(reply)).to_frames(),
+        ));
+    }
+
+    fn retired(&mut self, mut receipt: ts_wire::RequestRetired) {
+        receipt.producer_engine_index = self.engine_index;
+        self.outputs.send(Outgoing::Frames(
+            EngineOutput::Retired(Box::new(receipt)).to_frames(),
+        ));
+    }
+
+    fn ready(&mut self, mut notice: ts_wire::ReadyNotice) {
+        notice.producer_engine_index = Some(self.engine_index);
+        let frames = EngineOutput::Ready(Box::new(notice)).to_frames();
+        self.outputs.send(Outgoing::Frames(frames));
     }
 
     fn reply(&mut self, mut output: ControlOutput) {
@@ -541,9 +778,7 @@ impl Frontend for EngineTransport {
         } = &asker
         else {
             let frames = EngineOutput::Control(Box::new(output)).to_frames();
-            if self.outputs.send(Outgoing::Frames(frames)).is_err() {
-                tracing::warn!("output channel closed; dropping a control reply");
-            }
+            self.outputs.send(Outgoing::Frames(frames));
             return;
         };
         let (success, message) = output.outcome();
@@ -566,7 +801,11 @@ impl Frontend for EngineTransport {
 
 impl Drop for EngineTransport {
     fn drop(&mut self) {
-        hang_up(&self.outputs, self.runtime.take());
+        hang_up(
+            &self.outputs,
+            self.runtime.take(),
+            self.failure_report.take(),
+        );
     }
 }
 
@@ -593,7 +832,7 @@ impl EncodeIntake {
         let runtime = runtime("ts-encode-intake")?;
         let (mut input, output) =
             runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
-        let outputs = spawn_output(&runtime, output, engine_index);
+        let outputs = spawn_output(&runtime, output, engine_index, None);
         let (incoming, messages) = mpsc::channel();
         let replies = outputs.clone();
         runtime.spawn(async move {
@@ -623,7 +862,7 @@ impl EncodeIntake {
                                 )),
                                 engine_index: i64::from(engine_index),
                             };
-                            let _ = replies.send(Outgoing::Frames(
+                            replies.send(Outgoing::Frames(
                                 EngineOutput::ControlReply(reply).to_frames(),
                             ));
                         }
@@ -659,7 +898,7 @@ impl Intake for EncodeIntake {
 
 impl Drop for EncodeIntake {
     fn drop(&mut self) {
-        hang_up(&self.outputs, self.runtime.take());
+        hang_up(&self.outputs, self.runtime.take(), None);
     }
 }
 
@@ -678,10 +917,12 @@ mod tests {
         let (request_tx, requests) = mpsc::channel();
         let (outputs, sent) = tokio::sync::mpsc::unbounded_channel();
         let transport = EngineTransport {
+            ready_load_source: None,
             engine_index,
             requests,
             closed: false,
-            outputs,
+            failure_report: None,
+            outputs: OutgoingSender::Legacy(outputs),
             askers: HashMap::new(),
             retries: Vec::new(),
             runtime: None,
@@ -708,7 +949,7 @@ mod tests {
     fn sent(sent: &mut Sent) -> Vec<EngineOutput> {
         let mut outputs = Vec::new();
         while let Ok(outgoing) = sent.try_recv() {
-            outputs.push(EngineOutput::from_frames(&outgoing.into_frames(2)).unwrap());
+            outputs.push(EngineOutput::from_frames(&outgoing.into_frames(2).0).unwrap());
         }
         outputs
     }
@@ -822,10 +1063,9 @@ mod tests {
         assert!(refusal.message.unwrap().contains("not idle"));
     }
 
-    #[test]
-    fn a_round_s_outputs_go_out_with_the_engine_index_and_load() {
-        let (mut transport, _requests, mut outputs) = transport(2);
-        let output = StreamedOutput {
+    fn token_row() -> StreamedOutput {
+        StreamedOutput {
+            ready_output: None,
             output_full_vocab_topk: Vec::new(),
             rid: "r0".to_owned(),
             request_timing: None,
@@ -841,7 +1081,70 @@ mod tests {
             spec: None,
             input_logprobs: None,
             output_top_logprobs: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_ready_shutdown_flushes_live_rows_or_reports_its_deadline() {
+        let (queue, mut stalled) = async_mpsc::channel(1);
+        assert!(queue
+            .try_send(Outgoing::Batch(vec![token_row()], Load::default(), None))
+            .is_ok());
+        assert_eq!(
+            drain_ready_output(&queue, Duration::ZERO).await,
+            Err(ReadyOutputFailure::DrainTimeout)
+        );
+        let draining =
+            tokio::spawn(async move { drain_ready_output(&queue, Duration::from_secs(5)).await });
+        let (row, _) = stalled.recv().await.unwrap().into_frames(0);
+        assert!(matches!(
+            EngineOutput::from_frames(&row),
+            Ok(EngineOutput::Batch(_))
+        ));
+        let (end, completion) = stalled.recv().await.unwrap().into_frames(0);
+        assert_eq!(EngineOutput::from_frames(&end).unwrap(), EngineOutput::Dead);
+        assert!(!draining.is_finished());
+        completion.unwrap().send(()).unwrap();
+        assert_eq!(draining.await.unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn stalled_ready_output_closes_the_route_and_keeps_cancellation_live() {
+        let (mut transport, requests, _) = transport(2);
+        let (queue, mut stalled) = async_mpsc::channel(2);
+        let (failure, observed) = watch::channel(None);
+        transport.outputs = OutgoingSender::Ready { queue, failure };
+        transport.send(vec![token_row()], Load::default());
+        transport.reply(flushed(true));
+        transport.send(Vec::new(), Load::default());
+        assert!(!transport.closed(), "a load heartbeat can be refreshed");
+        transport.send(vec![token_row()], Load::default());
+        // Neither the socket nor any consumer of the bounded queue has run.
+        assert!(transport.closed());
+        assert_eq!(*observed.borrow(), Some(ReadyOutputFailure::Overloaded));
+        let cancel = EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+            rid: "r0".to_owned(),
+            request_generation: 1,
+            claim: None,
+        }));
+        requests.send(cancel.clone()).unwrap();
+        assert_eq!(transport.receive(None), [cancel]);
+        transport.send(vec![token_row()], Load::default());
+        assert!(matches!(
+            stalled.try_recv().unwrap(),
+            Outgoing::Batch(_, _, _)
+        ));
+        assert!(matches!(stalled.try_recv().unwrap(), Outgoing::Frames(_)));
+        assert!(stalled.try_recv().is_err());
+        // Reading the queue later cannot reopen a failed attempt.
+        transport.send(vec![token_row()], Load::default());
+        assert!(stalled.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_round_s_outputs_go_out_with_the_engine_index_and_load() {
+        let (mut transport, _requests, mut outputs) = transport(2);
+        let output = token_row();
         let load = Load {
             num_running: 1,
             num_waiting: 3,
@@ -850,6 +1153,7 @@ mod tests {
             kv_used_pages: 9,
             num_resident_tokens: 5_000_000_000,
             num_waiting_uncached_tokens: 3_000_000_000,
+            ready_counts: Default::default(),
         };
         transport.send(vec![output.clone()], load);
         let [EngineOutput::Batch(batch)] = <[_; 1]>::try_from(sent(&mut outputs)).unwrap() else {
@@ -874,14 +1178,56 @@ mod tests {
     }
 
     #[test]
+    fn ready_heartbeats_stamp_the_source_before_output_queue_drain() {
+        let (mut transport, _requests, mut outputs) = transport(2);
+        transport.ready_load_source = Some(("worker-epoch".into(), 0));
+        let counts = ts_wire::output::ReadyLoadCounts {
+            landing_cleanup: 2,
+            import_preparing: 3,
+            executor_owned: 1,
+            ..Default::default()
+        };
+        transport.send(
+            Vec::new(),
+            Load {
+                ready_counts: counts,
+                ..Load::default()
+            },
+        );
+        transport.send(vec![token_row()], Load::default());
+        let sampled = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let reports: Vec<_> = sent(&mut outputs)
+            .into_iter()
+            .map(|row| match row {
+                EngineOutput::Batch(batch) => batch.ready_load.unwrap(),
+                _ => panic!("expected load batch"),
+            })
+            .collect();
+        assert_eq!(reports[0].instance_id, "worker-epoch");
+        assert_eq!(reports[0].report_version, 1);
+        assert_eq!(reports[1].report_version, 2);
+        assert_eq!(reports[0].counts, counts);
+        assert_eq!(reports[1].counts, Default::default());
+        assert!((1..=sampled).contains(&reports[0].observed_at_unix_ms));
+        assert!(
+            (reports[0].observed_at_unix_ms..=sampled).contains(&reports[1].observed_at_unix_ms)
+        );
+    }
+
+    #[test]
     fn a_closed_input_is_noticed_after_its_last_messages() {
         let (request_tx, requests) = mpsc::channel();
         let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
         let mut transport = EngineTransport {
+            ready_load_source: None,
             engine_index: 0,
             requests,
             closed: false,
-            outputs,
+            failure_report: None,
+            outputs: OutgoingSender::Legacy(outputs),
             askers: HashMap::new(),
             retries: Vec::new(),
             runtime: None,

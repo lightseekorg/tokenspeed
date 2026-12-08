@@ -506,6 +506,14 @@ pub fn start(
         }
         "decode" => {
             let config = DecodeConfig {
+                ready_write_tasks: role_settings.getattr("ready_write_tasks")?.extract()?,
+                ready_control_port: role_settings.getattr("ready_control_port")?.extract()?,
+                ready_control_key: role_settings
+                    .getattr("ready_control_key")?
+                    .extract::<Option<Vec<u8>>>()?
+                    .map(|key| ts_pd::ready::ControlKey::new(&key))
+                    .transpose()
+                    .map_err(PyRuntimeError::new_err)?,
                 peer: config,
                 arena_base: role_settings.getattr("arena_base")?.extract()?,
                 layout: role_settings

@@ -1462,6 +1462,7 @@ dependencies = [
  "tokenspeed-wire",
  "tokio",
  "tracing",
+ "uuid",
  "zeromq",
 ]
 
@@ -1483,6 +1484,7 @@ dependencies = [
  "parking_lot",
  "pyo3",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
@@ -1589,6 +1591,8 @@ name = "tokenspeed-pd"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "ring",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokenspeed-collective",
@@ -1633,6 +1637,7 @@ name = "tokenspeed-wire"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "serde",
  "thiserror 2.0.21",
 ]
 

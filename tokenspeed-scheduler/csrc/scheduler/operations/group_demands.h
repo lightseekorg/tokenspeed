@@ -59,6 +59,9 @@ struct PrefillReserve {
     // role at first-chunk admission (Request::AdmissionHeadroom); 0 on later
     // chunks and on the P role.
     std::int32_t prompt_headroom_tokens{};
+    // Pre-allocate the entire continuation on every token-spanned group,
+    // including sliding groups whose expired prefix may remain shared.
+    bool reserve_completion{false};
     // Sliding-window growth recycling cannot fund, prepaid by a first chunk
     // beside another page holder (docs/design/scheduler.md §1): the prefix hit
     // and the prompt left for later local chunks, both 0 on later chunks and

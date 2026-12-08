@@ -34,6 +34,7 @@ from torch import nn
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.numerical_choices import ModelDecodeNumerics
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
@@ -61,7 +62,13 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
-class Dots3NoteIndexer(nn.Module):
+class Dots3NoteIndexer(nn.Module, ModelDecodeNumerics):
+    def ready_decode_numerical_facts(self) -> tuple[tuple[str, object], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        # This indexer's rotation runs independently of the main prologue.
+        return (kernel_choice("embedding", "rope", None),)
+
     def __init__(self, config, rotary_emb, quant_config, prefix):
         super().__init__()
         self.num_heads = config.index_n_heads
@@ -98,7 +105,14 @@ class Dots3NoteIndexer(nn.Module):
         return q, k, self.weights_proj(hidden_states)[0]
 
 
-class Dots3NoteAttention(nn.Module):
+class Dots3NoteAttention(nn.Module, ModelDecodeNumerics):
+    def ready_decode_numerical_facts(self) -> tuple[tuple[str, object], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        if self.indexer is None:
+            return ()
+        return (kernel_choice("attention", "dsa_decode_topk", None),)
+
     def __init__(self, config, mapping, layer_id, quant_config=None, prefix=""):
         super().__init__()
         self.layer_id = layer_id

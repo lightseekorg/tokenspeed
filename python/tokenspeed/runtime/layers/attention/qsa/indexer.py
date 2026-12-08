@@ -39,6 +39,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
     slice_to_real_tokens,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.numerical_choices import ModelDecodeNumerics
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
     qwen4_exp_backend,
 )
@@ -62,8 +63,31 @@ from tokenspeed.runtime.utils.env import envs
 _DRAFT_INVALID_POSITION = torch.iinfo(torch.int64).min
 
 
-class QSAIndexer(nn.Module):
+class QSAIndexer(nn.Module, ModelDecodeNumerics):
     """Config-driven QSA indexer backed by TokenSpeed cache groups."""
+
+    def ready_decode_numerical_facts(self) -> tuple[tuple[str, object], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        path = envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get()
+        if path not in ("auto", "stream", "logits"):
+            raise ValueError(f"Unsupported QSA top-k path: {path!r}")
+        facts = [("qsa_topk_path", path)]
+        if path == "auto":
+            facts.append(
+                (
+                    "qsa_max_logits_bytes",
+                    envs.TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB.get() << 20,
+                )
+            )
+        if path in ("auto", "logits"):
+            facts.extend(
+                kernel_choice("attention", op, None)
+                for op in ["qsa_block_scores", "qsa_block_topk_select"]
+            )
+        if path in ("auto", "stream"):
+            facts.append(kernel_choice("attention", "qsa_block_topk_stream", None))
+        return tuple(facts)
 
     def __init__(
         self,

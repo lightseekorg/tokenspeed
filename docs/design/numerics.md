@@ -8,6 +8,15 @@ invalidates the training signal.
 
 ## The contract
 
+An optional `--logits-gemm-override` selects an existing registered kernel only
+for the unquantized LM head. Omission preserves the existing LM-head selection.
+It passes the dtype cast, bias and explicit override through the normal GEMM
+entry and does not change FP8 projections or expert execution. A conflicting
+global GEMM override, a quantized head or a bitwise numerics envelope is refused;
+none of these choices is silently discarded. This scoped choice is not a
+declaration of model-wide batch invariance: the complete model still requires
+the same numerical acceptance, including quantized projections and collectives.
+
 `--numerics rl-bitwise` is the one bitwise envelope. It promises, within one
 deployment (fixed world size, parallel layout, model, kernels):
 
@@ -703,7 +712,7 @@ require `+0.0`. Both use the same reduction; `torch` is unchanged. The shared
 logprob dispatcher rejects unknown orders, including the old `megatron` name,
 so programmatic callers cannot silently switch arithmetic after the rename.
 
-## Prefix hits resume at any token: KV bitwise, recurrent state within tolerance
+## Prefix hits resume at any token: the numerical envelope still applies
 
 A prefix hit resumes a prompt at the token count a previous request stopped
 at -- its prompt end, its finish, or a chunk end -- not at a page boundary
@@ -713,6 +722,28 @@ attends to, and chunked prefill already starts forwards at arbitrary
 positions, so a KV-only model produces the same tokens and logprobs with a
 hit at any `T` as it does cold, bitwise, and the invariance harness asserts
 that.
+
+(`docs/design/cache-concepts.md`, "Token-level prefix hits"). For attention
+layers, a query row depends only on the K/V rows it attends to, and chunked
+prefill already starts forwards at arbitrary positions. This does not by
+itself make the floating-point forward independent of its shape. Under a
+verified rl-bitwise model and its supported kernel paths, a KV-only model
+must produce the same tokens and logprobs with a hit at any `T` as it does
+cold, bitwise, and the invariance harness asserts that. Under auto, a full
+prefill and a prefix-hit extend can select different reduction shapes and
+produce different KV values. Position-keyed sampling preserves the random
+stream; it does not make different model scores equal. A single-split decode
+attention leaf likewise does not establish prefill or projection invariance.
+
+First-decode Ready must preserve the actual source KV that the request owns,
+including its active physical pages after prefix publication. That byte-copy
+contract is separate from comparing two independently computed prefills. Test
+migration using an observed source payload and a target with conflicting
+cached canonical pages, then compare its continuation with a local execution
+of that same source state. Separately retain the strict cold/extend token and
+logprob comparison for the launch being evaluated. A migration pass does not
+close a failing cold/extend comparison, and a model's unverified bitwise
+profile must not be enabled merely to run that comparison.
 
 Recurrent layers (GDN, KDA, Mamba2) are different: their chunked kernels group
 tokens in kernel chunks counted from each forward's first token, so resuming
@@ -750,6 +781,20 @@ differs only by the batch-dependent rounding any other batch composition
 would produce. The only request-keyed Device rows not in the image are
 token-derived (the committed-token history, the n-gram tail) and are reseeded
 from the control plane's token list, as on any slot handoff.
+
+First-decode Ready has a narrower boundary: prefill produced exactly one
+output token and the landing has never run decode for that admission. Its
+sampling exporter's prepared marker is false, so the executor initializes
+the ordinary sampling pools from the original resolved parameters. The
+bootstrap token is the next decode input; the KV frontier remains the prompt
+length, and the next random draw uses prompt length plus one. Admission and
+slot identities never enter the random key. This permits greedy sampling and
+backends declaring position-keyed sampling (FlashInfer with
+`--sampling-stream per-request`, and Triton). Legacy batch/coin streams are
+refused, and sampling stream selection participates in the Ready deployment
+fingerprint. Other private attention or drafter state still requires a
+transport contract. This boundary does not implement arbitrary mid-decode
+migration or penalty-history reconstruction.
 
 This is the test oracle for the suspend/resume path on both retracting
 roles: run a fixed prompt set under rl-bitwise twice, once plainly and once
@@ -930,6 +975,12 @@ runtime behavior on other platforms and widths. Tests preserve the old formula
 independently and compare weights/IDs byte-for-byte on ties, cutoff ties, bias,
 identity candidates, near ties, batch packing/reordering and CUDA graph replay.
 This does not promise cross-version PyTorch tie compatibility.
+
+Ready compatibility includes the scoped logits selection and the effective global
+GEMM override resolved by the kernel selector. Ranks with different selections
+cannot share a Ready identity. These output choices remain outside the KV cache
+producer identity: they affect continuation compatibility, not the KV produced
+for a fixed token sequence.
 
 ## Input and output vocabularies
 

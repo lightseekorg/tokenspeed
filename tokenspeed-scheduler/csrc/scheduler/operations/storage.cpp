@@ -180,6 +180,7 @@ void Scheduler::releaseStorage(Request& request) {
 }
 
 void Scheduler::prepareStorage(Request& request) {
+    if (request.ImportedReady()) return;
     if (!storage_transfers_) return;
     const auto& limits = storage_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {

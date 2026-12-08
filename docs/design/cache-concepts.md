@@ -1391,11 +1391,17 @@ through a mutable window the allocator hands out
 (`GroupAllocator::BlocksToPublish`) to `PrefixCacheIndex::RegisterFullBlocks`;
 the window keeps the table's page ids current when it closes.
 The index never sees a `BlockTable`; the allocator remains its only mutator.
-While P holds transfer sources, `CompletedPages::preserve_source_blocks`
-publishes copied references instead: the request keeps the physical pages
-already exported to its transfers. Ordinary fused/D publication deduplicates;
-an owner that will write past a published tail follows the reserved copy-in
-contract below.
+While P holds transfer sources, and while Ready D continues a received
+request, `CompletedPages::preserve_source_blocks` publishes copied references
+instead. The active owner keeps its actual physical KV pages even when the
+index retains another canonical block. Token-hash equality does not imply
+bitwise-equal KV across prefill shapes, so a Ready continuation must not change
+its computation state during cache publication. Ready completion pages were
+already reserved; preserving these owners adds no allocation or capacity
+counter. Terminal publication may deduplicate after forwards and transfers
+retire. Ordinary fused/non-Ready D publication still deduplicates; an owner
+that will write past a published tail follows the reserved copy-in contract
+below.
 
 <a id="the-coordinator-layer-csrccachecoordinator"></a>
 ## The coordinator layer (`csrc/cache/coordinator/`)
@@ -4078,3 +4084,11 @@ row counts and payload bytes. Unsupported timing devices report no duration.
 These observations do not alter admission or retention. Full planning-attempt,
 cleaning and dependency-mutation profile spans include failed attempts; the
 committed-plan time counter alone is not total cache or scheduler CPU time.
+
+
+Qwen3.5 checkpoints may declare the hybrid layer schedule explicitly with
+layer_types, including nonperiodic schedules. Configuration preserves that
+schedule and its serialization; only the legacy schema derives it from a
+positive full_attention_interval. Classification requires one known label per
+physical decoder layer. A NextN draft replaces the target schedule with its
+single full-attention layer before building the cache plan.

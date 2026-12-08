@@ -211,13 +211,14 @@ bool TierTransferManager::HasPinnedStoresInFlight() const {
     });
 }
 
-LoadBackOperation TierTransferManager::StartPrefixLoad(std::vector<BlockTransfer> block_transfers) {
+LoadBackOperation TierTransferManager::StartPrefixLoad(std::vector<BlockTransfer> block_transfers,
+                                                       std::optional<RequestOwner> owner) {
     _assert(!block_transfers.empty(), "prefix load requires at least one block transfer");
     for (const BlockTransfer& pair : block_transfers) {
         _assert(coordinator_.Host().IsHostCachedBlock(pair.source->Location()),
                 "pinned Host block lost its cache entry before load emission");
     }
-    LoadBackOperation op = startLoadBack(std::move(block_transfers));
+    LoadBackOperation op = startLoadBack(std::move(block_transfers), std::move(owner));
     ++prefix_load_stats_.ops;
     for (const CacheTransfer& transfer : op.transfers) {
         ++prefix_load_stats_.blocks[transfer.group_id];
@@ -225,15 +226,22 @@ LoadBackOperation TierTransferManager::StartPrefixLoad(std::vector<BlockTransfer
     return op;
 }
 
-LoadBackOperation TierTransferManager::startLoadBack(std::vector<BlockTransfer> block_transfers) {
+LoadBackOperation TierTransferManager::startLoadBack(std::vector<BlockTransfer> block_transfers,
+                                                     std::optional<RequestOwner> owner) {
     std::vector<CacheTransfer> transfers = resolveTransfers(block_transfers);
     const std::uint32_t op_id = nextOpId();
-    const bool inserted = load_backs_.emplace(op_id, std::move(block_transfers)).second;
+    const auto [record, inserted] = load_backs_.emplace(
+        op_id, InFlightLoadBack{.transfers = std::move(block_transfers), .owner = std::move(owner)});
     _assert(inserted, "duplicate loadback op id");
     return LoadBackOperation{
         .op_id = op_id,
         .transfers = std::move(transfers),
-        .telemetry = PrefixLoadTelemetry{.op_generation = (next_op_id_ - 1) >> 32},
+        .request_id = record->second.owner ? record->second.owner->request_id : std::string{},
+        .telemetry =
+            PrefixLoadTelemetry{
+                .admission_id = record->second.owner ? record->second.owner->admission_id : 0,
+                .op_generation = (next_op_id_ - 1) >> 32,
+            },
     };
 }
 
@@ -470,10 +478,23 @@ void TierTransferManager::CompleteLoadBack(std::uint32_t op_id) {
     load_backs_.erase(op_id);
 }
 
+bool TierTransferManager::RequestRetirementPending(const std::string& request_id, std::uint64_t admission_id) const {
+    if (request_id.empty() || admission_id == 0) return true;
+    return std::ranges::any_of(load_backs_,
+                               [&](const auto& entry) {
+                                   return entry.second.owner && entry.second.owner->Matches(request_id, admission_id);
+                               }) ||
+           std::ranges::any_of(
+               snapshot_stores_,
+               [&](const auto& entry) { return entry.second.owner.Matches(request_id, admission_id); }) ||
+           std::ranges::any_of(snapshot_restores_,
+                               [&](const auto& entry) { return entry.second.owner.Matches(request_id, admission_id); });
+}
+
 std::vector<std::unordered_set<std::int32_t>> TierTransferManager::LoadBackDestinations() const {
     std::vector<std::unordered_set<std::int32_t>> destinations(static_cast<std::size_t>(coordinator_.NumGroups()));
-    for (const auto& [op_id, transfers] : load_backs_) {
-        for (const BlockTransfer& transfer : transfers) {
+    for (const auto& [op_id, operation] : load_backs_) {
+        for (const BlockTransfer& transfer : operation.transfers) {
             const GroupAllocator& allocator = coordinator_.Allocator(static_cast<std::int32_t>(transfer.group_id));
             destinations[transfer.group_id].insert(allocator.ResolveCacheBlockId(*transfer.destination));
         }
@@ -596,7 +617,8 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
 
 std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartRetractionStores(
     const std::string& request_id, std::int32_t request_pool_index, std::shared_ptr<SnapshotSlotIndex> blob_slot,
-    std::span<const BlockTable> tables, std::int32_t num_tokens, RetractionImageSplit split) {
+    std::span<const BlockTable> tables, std::int32_t num_tokens, RetractionImageSplit split,
+    std::uint64_t admission_id) {
     _assert(blob_slot != nullptr && blob_slot->valid(), "a retraction image needs its blob slot");
     _assert(!split.shortfall, "a retraction takes only an image its split holds");
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kRetraction)];
@@ -691,8 +713,10 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
             .snapshot_slot = blob_slot->slot_,
             .transfers = resolveTransfers(taken->store_pairs),
         };
-        const auto [record, inserted] = snapshot_stores_.emplace(
-            op_id, InFlightSnapshotStore{.destinations = std::move(destinations), .blob_slot = std::move(blob_slot)});
+        const auto [record, inserted] =
+            snapshot_stores_.emplace(op_id, InFlightSnapshotStore{.owner = RequestOwner{request_id, admission_id},
+                                                                  .destinations = std::move(destinations),
+                                                                  .blob_slot = std::move(blob_slot)});
         _assert(inserted, "duplicate snapshot store op id");
         image_stores.push_back(StoreWait{.op_id = op_id, .in_flight = record->second.in_flight});
     }
@@ -703,7 +727,7 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
 SnapshotRestoreOperation TierTransferManager::StartSnapshotRestore(
     const std::string& request_id, ReqPoolIndex request_pool_index, DecodeSlotIndex decode_slot,
     std::shared_ptr<SnapshotSlotIndex> blob_slot, std::vector<BlockTransfer> load_pairs,
-    std::vector<BlockTransfer> snapshot_pairs, std::uint64_t access_epoch) {
+    std::vector<BlockTransfer> snapshot_pairs, std::uint64_t access_epoch, std::uint64_t admission_id) {
     _assert(request_pool_index.valid(), "a restore imports the slot-state blob into a request-pool row");
     _assert(blob_slot != nullptr && blob_slot->valid(), "a restore imports from the image's blob slot");
     for (const BlockTransfer& pair : load_pairs) {
@@ -719,6 +743,7 @@ SnapshotRestoreOperation TierTransferManager::StartSnapshotRestore(
         .source_tier = std::vector<HostTier>(load_pairs.size(), HostTier::kL2),
         .telemetry =
             RestoreTelemetry{
+                .admission_id = admission_id,
                 .op_generation = (next_op_id_ - 1) >> 32,
                 .slot_generation = request_pool_index.generation(),
                 .slot_previous_admission_id = request_pool_index.previous_admission_id(),
@@ -740,7 +765,7 @@ SnapshotRestoreOperation TierTransferManager::StartSnapshotRestore(
                      std::make_move_iterator(snapshot_pairs.end()));
     const bool inserted =
         snapshot_restores_
-            .emplace(op.op_id, InFlightSnapshotRestore{.request_id = request_id,
+            .emplace(op.op_id, InFlightSnapshotRestore{.owner = RequestOwner{request_id, admission_id},
                                                        .transfers = std::move(transfers),
                                                        .blob_slot = std::move(blob_slot),
                                                        .request_pool_index = std::move(request_pool_index),
@@ -757,7 +782,7 @@ void TierTransferManager::CompleteSnapshotStore(std::uint32_t op_id) {
 
 std::optional<std::string> TierTransferManager::SnapshotRestoreRequest(std::uint32_t op_id) const {
     const auto it = snapshot_restores_.find(op_id);
-    return it == snapshot_restores_.end() ? std::nullopt : std::optional<std::string>{it->second.request_id};
+    return it == snapshot_restores_.end() ? std::nullopt : std::optional<std::string>{it->second.owner.request_id};
 }
 
 TierTransferManager::RestoredSlots TierTransferManager::CompleteSnapshotRestore(std::uint32_t op_id, bool publish) {

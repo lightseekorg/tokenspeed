@@ -43,6 +43,9 @@ struct RequestSpec {
     std::string peer_holder;
     std::vector<std::int32_t> tokens;
     std::int32_t max_new_tokens{0};
+    // A target-owned admission for a Ready import never shares its destination
+    // pages with a cached prefix, nor can a peer offer it for another handoff.
+    bool imported_ready{false};
     // Upper bound on the prompt prefix the first admission's probe may claim
     // from the prefix cache, in tokens. A request that returns prompt logprobs
     // from position `s` sets this to `s`, so every position at or after `s` is
@@ -51,6 +54,8 @@ struct RequestSpec {
     // after retraction relaxes it to the positions whose forward results had
     // landed before the retraction: their logits already exist.
     std::int32_t max_cached_prefix_tokens{std::numeric_limits<std::int32_t>::max()};
+
+    bool operator==(const RequestSpec&) const = default;
 };
 
 // One prefill chunk's model inputs. The input covers `extend_len` tokens

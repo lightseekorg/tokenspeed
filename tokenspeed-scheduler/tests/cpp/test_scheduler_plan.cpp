@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "integration_test_helper.h"
+#include "cache_test_access.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -135,6 +136,53 @@ TEST_F(LoadBackViaCacheTestSuite, LoadBack_TriggeredAfterPrefetchPopulatesHostCa
     }
     EXPECT_TRUE(r1_in_forward || !lb.empty())
         << "host cache hit should trigger LoadBack inline or r1 should be in forward";
+}
+
+TEST_F(LoadBackViaCacheTestSuite, RequestRetirementPendingRetainsAnUnacknowledgedPrefixLoad) {
+    SetupHostCache();
+    auto request = MakeRequestSpec("loaded", 2, 1);
+    request.admission_id = 51;
+    // Cache pressure need not evict this exact prefix. Remove its Device
+    // entries through the real evictor, retaining the completed Host stores.
+    // Only the resulting real load operation can exercise its owner fence.
+    Request prefix(request, PrefixGranularity(), false);
+    auto& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    for (const auto& hash : prefix.PromptPrefixHashes()) {
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{hash}};
+        if (const auto location = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, key)) {
+            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, 0, *location));
+        }
+    }
+    Submit(request);
+    const auto loaded = PlanOnce();
+    ASSERT_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(loaded).empty());
+    SendForwardDone("loaded", {42});
+    SendAbortEvent("loaded");
+    PlanOnce();
+    ASSERT_EQ(scheduler_->RequestTokenSize("loaded"), -1);
+    const Scheduler& observed = *scheduler_;
+    EXPECT_TRUE(observed.RequestRetirementPending("loaded", 51));
+    EXPECT_FALSE(observed.RequestRetirementPending("loaded", 52));
+    for (const auto& cache : ExtractCacheOpsOfKind<LoadBackBatch>(loaded)) {
+        for (const auto op_id : std::get<LoadBackBatch>(cache).op_ids) SendLoadBackDone(op_id);
+    }
+    EXPECT_FALSE(observed.RequestRetirementPending("loaded", 51));
+}
+
+TEST_F(LoadBackViaCacheTestSuite, RequestRetirementPendingDoesNotWaitForImmutableCacheStores) {
+    auto request = MakeRequestSpec("cached", 2, 1);
+    request.admission_id = 61;
+    Submit(request);
+    PlanOnce();
+    SendForwardDone("cached", {42});
+    SendFinish("cached");
+    const auto cached = PlanOnce();
+    ASSERT_EQ(scheduler_->RequestTokenSize("cached"), -1);
+    ASSERT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(cached).empty());
+    const Scheduler& observed = *scheduler_;
+    EXPECT_FALSE(observed.RequestRetirementPending("cached", 61));
+    EXPECT_FALSE(observed.RequestRetirementPending("other", 61));
+    AckWriteBacks(cached);
 }
 
 TEST_F(SchedulerTestSuite, LoadBack_NotTriggeredWithoutHostCacheHit) {

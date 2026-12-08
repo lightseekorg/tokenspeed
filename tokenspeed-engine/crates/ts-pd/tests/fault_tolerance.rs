@@ -46,6 +46,7 @@ fn a_slow_embedding_can_land_after_the_unclaimed_room_timeout() {
         "early",
         None,
         Duration::from_secs(10),
+        None,
         true,
     );
     let (mut mesh, group) = single_rank();
@@ -240,6 +241,9 @@ fn extra_decode(
     waiting_timeout: Duration,
 ) -> (ts_pd::DecodePeer, ts_pd::DecodeOutbox) {
     ts_pd::DecodePeer::start(ts_pd::DecodeConfig {
+        ready_control_port: None,
+        ready_write_tasks: 0,
+        ready_control_key: None,
         peer: peer_config(library.path().to_path_buf(), destination),
         arena_base: destination.as_ptr() as u64,
         layout: layout(Some(destination.as_ptr() as u64)).into_bytes(),

@@ -80,6 +80,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
     _verify_scan_writes_replay = True
     _verify_conv_writes_rows = True
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        return (kernel_choice("attention", "gdn_decode_step", None),)
+
     def __init__(
         self,
         config: AttnConfig,

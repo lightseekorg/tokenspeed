@@ -112,8 +112,10 @@ class LogprobConfig:
 
 @dataclass(frozen=True)
 class CpuConfig:
+    decode_ready = None
     handshake_address: str
     ready_response: bytes
+    admission_sessions: object = None
     logprob_servability: LogprobConfig = LogprobConfig()
     engine_index: int = 0
     rank: int = 0

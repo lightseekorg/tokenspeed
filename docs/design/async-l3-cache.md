@@ -38,6 +38,10 @@ and workers, the identity, the Host allocation's address and geometry, and the
 store client's settings. Static checkpoint/layout/producer facts are collected
 once; weight-version changes combine that identity with explicit target/draft
 versions. Checkpoint agreement uses the caller's explicit CPU group.
+An explicit effective MHA decode kernel override also enters these producer
+facts: decode-produced KV and Ready continuations must not cross deployments
+with different choices. Its absence preserves the previous identity. The
+same selection is checked by the [P/D contract](../serving/disaggregation.md).
 Device construction retains responsibility for L2 copies and their Device
 buffers, streams and slot-state exporters.
 

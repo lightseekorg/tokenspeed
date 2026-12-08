@@ -96,6 +96,11 @@ class Mamba2AttnBackend(CapacityPrefillBackend):
     # Chunk plans need only live bounds, so packing would add work to eager forwards.
     _capacity_layout_when_uncaptured = False
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        return (kernel_choice("attention", "mamba2_state_update", None),)
+
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
         super().__init__(config, spec)
         mamba2 = config.component(Mamba2Config)

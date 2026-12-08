@@ -76,6 +76,13 @@ and update the `ts-wire` structs to match. Give every new field a distinct,
 non-default value in the generator: a field decoded into the wrong slot still
 re-encodes to the same bytes, so only the value checks catch it.
 
+Atomic Ready admission uses the try_add_v2 capability. Its TryAddReqInput
+envelope and AdmissionReply both require the same fresh attempt nonce, so a
+late reply cannot resolve a different use of the request ID. Legacy TryAdd
+payloads are rejected rather than decoded as Add; ordinary Add keeps its
+existing layout. The Python data-plane decoder also refuses TryAdd because
+only the native control plane can commit its capacity and emit the ACK.
+
 The optional `output_token_cumulative_probs_val` tail carries each selected
 token's cumulative probability diagnostic alongside its logprob. The control
 plane retains the same token ordering, stop truncation and streaming slices

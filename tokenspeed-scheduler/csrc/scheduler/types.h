@@ -91,6 +91,9 @@ struct SchedulerConfig {
     // INT32_MIN, with no magnitude in int32, is rejected.
     // Lives here so every mirrored rank decides identically.
     std::int32_t debug_force_retraction_interval{0};
+    // D-only admission policies. Completion reservations are physical KV pages.
+    bool disable_retraction{false};
+    bool require_ready_claim{false};
     // Optional bound on successful debug-forced retractions per Request.
     // Omission preserves unlimited forcing. A supplied value must be positive
     // and requires a nonzero interval; ordinary capacity recovery ignores it.

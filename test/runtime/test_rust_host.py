@@ -1017,3 +1017,121 @@ def test_reused_external_id_binds_the_new_admissions_stops(executor):
         scheduler.next_execution_plan()
         assert scheduler.request_token_size("reused") == -1
         plane.release(["reused"])
+
+
+def test_failed_grammar_release_preserves_the_request_owner_for_diagnosis(
+    executor, monkeypatch
+):
+    from tokenspeed.runtime.grammar.host_grammar import HostGrammar
+
+    plane = _data_plane(DeviceHandle(executor))
+    plane.admit(
+        [("retiring", 41, msgspec.msgpack.encode(_resolved("retiring")), [], 10, None)]
+    )
+    # No grammar backend is available on the fake device. The real matcher owner
+    # still exercises release failure at the ordinary data-plane boundary.
+    plane.attach_grammars([("retiring", 91, [])])
+    failures = 0
+
+    def failed_release(self):
+        nonlocal failures
+        failures += 1
+        raise RuntimeError("injected grammar release failure")
+
+    monkeypatch.setattr(HostGrammar, "release", failed_release)
+    with pytest.raises(RuntimeError, match="injected grammar release failure"):
+        plane.release(["retiring"])
+    with pytest.raises(RuntimeError, match="injected grammar release failure"):
+        plane.release(["retiring"])
+    assert failures == 2
+
+
+def test_failed_shared_memory_release_never_reports_success(executor, monkeypatch):
+    from tokenspeed.runtime.multimodal.inputs import (
+        Modality,
+        MultimodalDataItem,
+        MultimodalInputs,
+    )
+    from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
+
+    plane = _data_plane(DeviceHandle(executor))
+    plane.admit(
+        [
+            (
+                "retiring-shm",
+                42,
+                msgspec.msgpack.encode(_resolved("retiring-shm")),
+                [],
+                10,
+                None,
+            )
+        ]
+    )
+    handle = ShmTensorHandle.publish(torch.tensor([3], dtype=torch.int32))
+    inputs = MultimodalInputs(
+        mm_items=[MultimodalDataItem(modality=Modality.IMAGE, feature_shm=handle)]
+    )
+    plane._requests["retiring-shm"].multimodal_inputs = inputs
+
+    def failed_release(self):
+        raise RuntimeError("injected shared memory release failure")
+
+    monkeypatch.setattr(MultimodalInputs, "release_shm_features", failed_release)
+    try:
+        with pytest.raises(
+            RuntimeError, match="injected shared memory release failure"
+        ):
+            plane.release(["retiring-shm"])
+        with pytest.raises(
+            RuntimeError, match="injected shared memory release failure"
+        ):
+            plane.release(["retiring-shm"])
+    finally:
+        handle.release()
+
+
+def test_retry_after_partial_release_never_frees_a_grammar_twice(executor, monkeypatch):
+    from tokenspeed.runtime.grammar.host_grammar import HostGrammar
+    from tokenspeed.runtime.multimodal.inputs import (
+        Modality,
+        MultimodalDataItem,
+        MultimodalInputs,
+    )
+    from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
+
+    plane = _data_plane(DeviceHandle(executor))
+    plane.admit(
+        [("partial", 43, msgspec.msgpack.encode(_resolved("partial")), [], 10, None)]
+    )
+    plane.attach_grammars([("partial", 92, [])])
+    handle = ShmTensorHandle.publish(torch.tensor([4], dtype=torch.int32))
+    inputs = MultimodalInputs(
+        mm_items=[MultimodalDataItem(modality=Modality.IMAGE, feature_shm=handle)]
+    )
+    plane._requests["partial"].multimodal_inputs = inputs
+    grammar_releases = []
+    shm_releases = 0
+    release_shm = MultimodalInputs.release_shm_features
+
+    def release_grammar(self):
+        grammar_releases.append(self.handle)
+
+    def fail_once(self):
+        nonlocal shm_releases
+        shm_releases += 1
+        if shm_releases == 1:
+            raise RuntimeError("injected partial release failure")
+        release_shm(self)
+
+    monkeypatch.setattr(HostGrammar, "release", release_grammar)
+    monkeypatch.setattr(MultimodalInputs, "release_shm_features", fail_once)
+    try:
+        with pytest.raises(RuntimeError, match="injected partial release failure"):
+            plane.release(["partial"])
+        plane.release(["partial"])
+        assert grammar_releases == [92]
+        assert not inputs.has_pending_shm_features()
+        with pytest.raises(KeyError):
+            plane.release(["partial"])
+    finally:
+        handle.release()

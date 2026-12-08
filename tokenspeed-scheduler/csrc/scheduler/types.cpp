@@ -100,6 +100,13 @@ void SchedulerConfig::Validate() const {
         }
     }
     ValidateCapacityInputs();
+    if (require_ready_claim && !disable_retraction) {
+        throw std::invalid_argument("Scheduler: Ready claims require disable_retraction");
+    }
+    if (disable_retraction &&
+        (role != Role::kD || debug_force_retraction_interval != 0 || debug_force_retraction_max_per_request)) {
+        throw std::invalid_argument("Scheduler: completion admission requires a D role without debug retraction");
+    }
     if (prefill_scheduling_policy) {
         if (enable_short_prefill_first) {
             throw std::invalid_argument(

@@ -107,14 +107,44 @@ fn consuming_output_rows_preserves_columns_and_transfers_prompt_buffers() {
     let c = config("stages", "none", 1, Logprobs::Prompt, 5);
     let mut p = processor(&c);
     let rids: Vec<_> = (0..c.batch)
-        .map(|row| admit_one(request(&c, row), &c, &mut p).request_id)
+        .map(|row| {
+            let mut input = request(&c, row);
+            input.ready_generation = (row == 0).then_some(31);
+            admit_one(input, &c, &mut p).request_id
+        })
         .collect();
+    let claim = ts_wire::ReadyClaim {
+        rid: rids[0].clone(),
+        request_generation: 31,
+        landing_id: "source".into(),
+        residency_id: 17,
+        ready_generation: 3,
+        claim_id: "claim".into(),
+        executor_id: "target".into(),
+        reservation_id: p.state(&rids[0]).unwrap().admission,
+    };
+    let mut stale = claim.clone();
+    stale.reservation_id += 1;
+    assert!(!p.bind_ready(&stale));
+    assert!(p.bind_ready(&claim));
     let view = batch(&c, &rids, true);
     let plan = p.logprob_plan(&view);
     let output = p
         .commit(&view, plan.input.as_ref(), &result(&c, 0))
         .unwrap();
     let mut wire = output_batch(output.outputs, 0, Load::default());
+    assert_eq!(
+        wire.ready_outputs,
+        [
+            Some(ts_wire::ReadyOutputIdentity {
+                request_generation: 31,
+                claim: Some(claim),
+            }),
+            None,
+            None
+        ]
+    );
+
     wire.spec_verify_ct = vec![3, 4, 5];
     wire.accept_draft_tokens = vec![Some(1.5), None, Some(2.0)];
     wire.reasoning_tokens = vec![1, 2, 3];

@@ -50,6 +50,20 @@ public:
     const char* peer_local_reason{nullptr};
     const std::string& Id() const { return id_; }
     std::uint64_t AdmissionId() const { return admission_id_; }
+    bool ImportedReady() const { return imported_ready_; }
+    struct ReadyClaim {
+        std::string claim_id;
+        std::string executor_id;
+        std::string reservation_id;
+        bool local_executor;
+        bool accepted{false};
+    };
+    const std::optional<ReadyClaim>& Claim() const { return ready_claim_; }
+    void HoldReadyClaim(ReadyClaim claim) { ready_claim_ = std::move(claim); }
+    void AcceptReadyClaim() { ready_claim_.value().accepted = true; }
+    void MarkReady(std::uint64_t sequence) { ready_sequence_ = sequence; }
+    std::uint64_t ReadySequence() const { return ready_sequence_; }
+    bool ExportingReady() const { return ready_claim_ && !ready_claim_->local_executor; }
     std::uint64_t NextRestoreSequence() {
         if (restore_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
             throw std::overflow_error("request restore sequence exhausted");
@@ -236,9 +250,10 @@ public:
         return Is<fsm::Bootstrapping>() || (prefetch != nullptr && prefetch->AwaitsBootstrap());
     }
 
-    // True in every state that carries ForwardResources; Bootstrapping,
-    // Submitted, Prefetching, Retracted and Finished hold no pages (Restoring
-    // does: its fresh pages are being filled).
+    // True in every state that carries ForwardResources. Ready preparation
+    // may also own physical pages in AdmissionResources before it is runnable.
+    // Other Bootstrapping, Submitted, Prefetching, Retracted and Finished
+    // states hold no pages; Restoring owns fresh pages being filled.
     bool HoldsPages() const {
         return std::visit(Overloaded{
                               [](const fsm::HoldsForwardResources auto&) { return true; },
@@ -433,6 +448,9 @@ private:
 
     std::string id_;
     std::uint64_t admission_id_{0};
+    bool imported_ready_{false};
+    std::optional<ReadyClaim> ready_claim_;
+    std::uint64_t ready_sequence_{0};
     std::uint64_t restore_sequence_{0};
     std::string session_id_;
     std::string cache_group_id_;

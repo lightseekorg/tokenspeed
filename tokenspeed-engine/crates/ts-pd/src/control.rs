@@ -190,6 +190,11 @@ pub enum PdError {
 
 /// The transfer peer's control face.
 pub trait TransferPeer {
+    /// Cross-Decode transport, when this rank owns a decode cache.
+    fn ready_transport(&mut self) -> Option<&mut dyn crate::ready::ReadyTransport> {
+        None
+    }
+
     /// Track an admitted request, before the scheduler can plan it.
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError>;
 
@@ -241,6 +246,9 @@ pub trait TransferPeer {
     /// A transfer is still tracked or stopping: it may yet read or write
     /// the cache.
     fn has_in_flight(&self) -> bool;
+
+    /// Exact request-owned native transfer, including a cancellation awaiting its fence.
+    fn request_retirement_pending(&self, rid: &str) -> bool;
 
     /// Whether a tracked (including draining) request already owns `room`.
     /// Decided solely from replica-identical loop state, never from worker

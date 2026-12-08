@@ -33,6 +33,13 @@ until outstanding results land.
 An abort drains those results without publishing its completed pages.
 This cancellation rule applies to all engine roles, including when the
 extra count is zero.
+
+A client cancellation after remote KV lands must not wait for a first decode
+permit. The control plane queries the scheduler's PrefillDone state, with no
+forward result in flight, and immediately applies the existing Abort event.
+The ordinary data-plane release and replica retirement fences still complete
+before its resource certificate. A transfer in progress or an already queued
+decode does not satisfy that predicate and retains its existing owner lifetime.
 Retraction relinquishes the permit once the existing in-flight guards allow
 the request to leave; readmission obtains a new one ahead of fresh work.
 
@@ -76,6 +83,51 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
   stale records from a prior owner overwriting its restored live block.
 
 <a id="1-admission-is-per-chunk"></a>
+
+## Authoritative admission for Ready D
+
+Ready D requires completion reservation and no retraction. Its authoritative
+admission entry prepares the ordinary first remote-prefill admission before
+acknowledging a frontend. That admission owns a real request-pool row and the
+physical pages for the prompt, declared remaining output, and overlap/verify
+headroom. Sliding-window and State groups keep their existing group-demand
+rules. A cached prefix may share immutable pages; writable completion pages
+are already allocated. There is no separate logical capacity subtraction.
+
+An unsubmitted AdmissionReservation owns the request and its prepared
+first-chunk event. The request's AdmissionResources holds that event while
+grammar or Bootstrap is pending, so cancellation destroys the same slot and
+page owners without requiring a scheduling round. Submission checks the
+complete immutable RequestSpec and the originating scheduler, then moves the
+same request into the ordinary queue. Bootstrap makes it eligible to consume
+the prepared event; it does not allocate again. Pressure thresholds gate new
+preparations, never execution of a preparation that already owns its pages.
+
+Ready imports and legacy Add calls on this service use the same entry. A
+legacy batch acquires every guard before submitting any request; Busy drops
+all of those guards. Pending imports count toward the existing import quota,
+while free residency always comes directly from the physical row allocator.
+After the first remote-prefill operation is emitted, its ordinary PD lifetime
+owns the resources: cancellation or a failed transfer cannot release them
+until transport retirement and any outstanding forward results are known.
+Frontend disappearance, retries, and lease expiry do not retire those owners.
+
+An active Ready request retains its received and generated KV through every
+completed-page publication. The cache may index an existing canonical block,
+but publication must not redirect the live request to it: equal token hashes
+do not establish bitwise-equal KV when producers used different prefill shapes.
+This uses the same copied publication references as P transfer sources; the
+request keeps its original physical owners within its prepaid completion budget.
+After the final forward and transport retirement, ordinary terminal publication
+and RAII release still apply. This state-preservation rule does not promise
+bitwise equivalence between separate cold and cached prefill computations.
+
+The authority is limited to Ready D. P-role chunked prefill and ordinary
+non-Ready scheduling retain their existing queued admission behavior, and
+reject this authoritative API. Mirrored-rank agreement and idempotent
+frontend acknowledgement belong to the native control plane. A guard must not
+outlive its scheduler; the native binding retains the scheduler owner with it.
+
 ## 1. Admission is per chunk
 
 An optional `--chunk-prefill-kv-size` also bounds the KV read by a local
@@ -2656,3 +2708,220 @@ LRU/GDS policy described in [Cache concepts](cache-concepts.md#hybrid-recovery-e
 Explicit demotion causes distinguish superseded retention hints from a peer
 handoff. A policy choice changes retention without adding another forward path
 or requesting different checkpoint targets.
+
+## Pulling the first decode from another replica
+
+A Decode Ready pool separates the replica that receives the prefill (the
+landing replica) from the replica that performs the first decode. The landing
+replica can claim the request itself. Other replicas pull only when their own
+ready work leaves execution slots available. Replicas use the ordinary
+scheduler, request slots and cache groups on both sides. The prefill engine
+releases its source protection after its writes retire.
+
+### Starting a pool
+
+On each participating decode service select `--decode-consumption peer
+--decode-retraction-policy disabled --decode-ready-config pool.json`. Supply
+the same randomly generated 32-byte pool secret through
+TOKENSPEED_DECODE_READY_CONTROL_KEY as 64 hexadecimal digits. Use a distinct
+control port range for each colocated service. The rank endpoint uses the
+base control port plus global rank. List the advertised host and control
+port of each replica's leader in every member's peer list. For example, a
+two-service pool whose first member uses port 42100 could configure it as
+
+```json
+{
+  "version": 1,
+  "control_port": 42100,
+  "peers": [["decode-a", 42100], ["decode-b", 42200]],
+  "max_transfer_bytes": 268435456,
+  "max_write_tasks": 16,
+  "max_pending_requests": 128,
+  "max_pending_bytes": 16777216,
+  "max_admission_sessions": 32768,
+  "max_admission_session_bytes": 8388608,
+  "max_output_messages": 64,
+  "local_preference_ms": 20,
+  "request_timeout_ms": 30000
+}
+```
+
+Set the second service's control port to 42200. Use the same model, weights,
+tokenizer, parallel layout, protocol and supported cache representation.
+Version 1 targets text requests before the first decode, with one prefill
+token, a finite output budget, PP=1 and stream interval 1. Greedy sampling and
+position-keyed random sampling are supported; the latter must use a backend
+that reconstructs its sampling state from the original request identity, seed
+and absolute token position. A legacy batch-ordered random stream cannot be
+resumed on another replica and is rejected. Schema, regex, EBNF and structural
+tag constraints use the normal grammar backend on every participating replica.
+Each backend must either reconstruct its slot state on first decode or have an
+explicitly supported transfer representation. Unsupported cache/state layouts,
+history-dependent penalties, logprobs, sessions and custom sampling processors
+remain rejected. Use ordinary serving after startup, with immutable weights and
+forward code. Reconfigure pool membership and capabilities after draining.
+
+An attention-DP replica is one landing or executor. Each attention-TP group
+shares one instance ID and validates all its KV shards before publication.
+Within one service the frontend registers every DP replica on the same
+connection, with engine index equal to the configured base index plus the
+attention-DP rank. List the advertised address of every replica's TP leader
+in the pool. The listener port is the configured control port plus the
+leader's global rank. For DP2/TP1 on one host these are base and base+1.
+The frontend binds an imported stream to the executor identified by the
+claim even when both peers share a connection.
+
+Rank startup checks the Ready mode, fingerprint and shared secret across
+attention DP and the mirrored scheduler settings within each TP group.
+The fingerprint includes attention, dense, MoE, and LM-head partition sizes
+and the MoE communication backend. A deployment derives the same B for its
+DP replicas from common service arguments. Independently launched services
+may use different B values. Ranks sharing forward collectives also share
+the graph capture configuration, whose batch sizes depend on B.
+DP workers whose forward involves a cross-replica group agree on batch
+sizes each round. With MoE EP, a replica with no local tokens participates
+in the peer's expert collective through its idle forward. Only the executor
+emits result tokens. Fully replicated workers with no shared forward or L3
+group can advance independently.
+
+When several replicas share a deployment, a source can offer a newly published
+Ready request to those replicas first. Startup identifies sibling leaders from
+the deployment's attention-DP group and checks them against the pool roster.
+The source starts local_preference_ms once per native Ready generation, using
+the replica leader's monotonic clock. During that interval it answers probes
+and requests for the handoff description from sibling replicas. After the
+interval any pool member can compete. Repeated probes leave the deadline
+unchanged. A value of zero, or a deployment with just one replica, opens
+offers to the whole pool immediately. A sibling still allocates its own
+destination, receives KV and binds its own executor. The normal exclusive
+claim and native source protection apply to every accepted offer.
+
+The native scheduler reserves each admitted request's finite completion
+budget, including the overlap margin, in its token-spanned cache groups.
+Capacity pressure leaves new work waiting or rejects work that cannot fit.
+Imports stop at 80% active device LCM blocks and resume below 70%.
+Bootstrap admission stops at 95% and resumes below 85%. Existing claims,
+execution and retirement can progress across these watermarks. B bounds
+running requests per attention-DP replica. B is max-num-seqs divided by the
+attention-DP size, rounded down. The disaggregation-decode-extra-slots
+setting E already counts slots per replica, so B+E bounds resident requests.
+At most floor(B/2) imports may hold a reservation at once, including imports already executing. A replica can
+import work only with B at least 2. On DP2, max-num-seqs=4 gives B=2 and
+one import slot per replica. With max-num-seqs=2, B=1 and all decode is
+local. Ingress also has independent count, byte and deadline limits.
+
+Before pulling, the replica subtracts local waiting work, accepted requests
+awaiting a permit and outstanding preparations from its free execution slots.
+A local claim counts immediately, including for peer replies received in the
+same scheduling round. A pending import reserves its resident slot and transfer
+budget. While it waits for the copy, device fences or frontend acceptance,
+a local Ready request can start on a free execution slot. After acceptance the
+import joins the native decode queue in submission order. Later local arrivals
+keep their place behind that accepted request, and running requests keep their
+permits until completion.
+The transfer byte limit is
+a pool-wide in-flight budget. Each listed replica receives an equal share
+for each direction, so simultaneous imports and exports remain bounded on
+a shared network link. Unused shares stay available to their owners.
+
+max_write_tasks explicitly bounds native D-to-D writer tasks on each rank
+(1 through 4096). A source reserves one task and its nonce scratch slot on
+every TP shard before committing an exclusive remote claim. Failed reservation
+agreement drops all successful guards; the source remains available for local
+execution or another consumer. A target with an outstanding claim request keeps
+its bounded reservation and retries while the source lacks writer capacity;
+capacity pressure alone does not issue a non-submission receipt that a delayed
+retry could contradict. The task guard moves with the native job and is released
+only after proven retirement. Cancellation, an error status or a worker panic
+cannot release a task whose DMA may still be in flight.
+
+The host output queue holds up to max_output_messages token batches,
+stage notices and control replies, plus one socket write in flight.
+Load-only heartbeats may be skipped while full. If another result or
+control message cannot fit, the host signals overload on the independent
+input connection. The frontend fails this engine group’s streams and the
+host cancels its attempts through their ordinary retirement fences. On shutdown
+the writer flushes accepted messages and its final sentinel in order. A
+one-second flush timeout is reported on the input connection.
+
+A successful new local prefill bootstrap enables pulling. Pulls stop when
+the time since the last such bootstrap reaches
+TOKENSPEED_DECODE_PEER_PREFILL_IDLE_TIMEOUT_S (default 100 seconds).
+The frontend can also call set_ready_paused to change pull eligibility.
+Local generation, in-flight transfers and resource retirement continue.
+
+### Binding the output stream
+
+The frontend adapter allocates a unique rid for each attempt and adds
+ready_generation, ready_deadline_unix_ms and an opaque ready_reply_route
+to the decode request. It keeps the client's session open across the prefill,
+landing and final decode channels. The independent stage notifications are
+available through next_ready_notice on the native Frontend connection.
+
+1. Associate ClaimConfirmed from the landing replica with ExecutorHello from
+   the named executor. Match all claim fields, the route and the prefill
+   sequence boundary. Check the original request is still live and that the
+   prefill stage has completed with a continuation.
+2. Install the executor as the cancellation target and call accept_executor
+   on its frontend connection with its registered engine index and the
+   msgpack-encoded ReadyClaim. A local claim continues the original stream.
+   A remote claim binds output to the executor's connection. The first
+   decode consumes the prefill token and the next output follows it.
+3. LandingReleased ends the source stage. A cancellation or failed claim
+   ends the attempt. Keep both control connections available through
+   retirement. Issue a fresh rid and generation for a new client attempt.
+
+Descriptors bind the request generation, both process incarnations, the
+source residency and the target reservation. The target allocates native
+blocks and reconstructs its own slot and block table. Source release waits for
+native write retirement. A stalled result consumer has a bounded token
+queue and can fail independently of other requests.
+
+### Remote claim observations
+
+The source starts one migration when its native scheduler confirms a remote
+claim. The full ReadyClaim identifies that transfer across both engine
+connections. The replica leader appends each observation to the existing
+bounded frontend control stream. Local claims use the ordinary handoff notices.
+
+| Stage version | Observation | Reporting replica |
+| --- | --- | --- |
+| 1 | ClaimConfirmed after exclusive native claim | Landing |
+| 2 | Imported after all target shards finish their landing fences | Executor |
+| 3 | ExecutorAccepted after native acceptance and output binding agree on every rank | Executor |
+| 4 | LandingReleased after all source ranks retire the protected residency | Landing |
+| 5 | HandoffFailed if the source observes a failure before execution ownership is acknowledged | Landing |
+| 6 | Completed or Failed when the accepted executor finishes or cancels the request | Executor |
+
+Each observation in migration schema version 1 carries the reporting instance
+and UNIX time in milliseconds at the transition. The frontend merges immutable
+stage versions by claim across sockets. Observations on different replicas can
+arrive in either order, and their wall clocks can differ. In particular,
+source release can arrive after executor completion. A failed write with
+unknown retirement emits the failure immediately. A write that returns no
+receipt by the original request deadline emits the same failure stage with
+the deadline outcome. The landing leader emits it once. Both replicas retain
+their reservations and the transfer budget until every source shard provides
+a matching retirement receipt. A late success receipt permits cleanup of
+the failed attempt. The native Mooncake API exposes no per-write retirement
+fence after an error, so such a reservation can remain pinned indefinitely. While any source shard reports unknown retirement, its
+replica refuses new Bootstrap admissions, peer offers and remote claims. The
+target also closes new admission and pulls while a cancelled claimed grant
+still lacks the source's retirement proof. Existing local execution and transfer
+retirement continue. Every rank sees the same receipt agreement; a matching
+retired receipt clears only that shard's uncertainty, and the gate reopens only
+when all outstanding uncertainty is gone. No deadline or pause/resume clears
+this gate. The native transport separately rejects new Bootstrap registration,
+import enrollment and writer reservations after observing an unfenced write.
+Load reports expose write_tasks_limit, write_tasks_reserved and
+unretired_transfers; a nonzero last field means new admission is closed. An accepted executor continues to report its own
+final outcome after the landing replica exits.
+
+An unsuccessful outcome identifies cancellation, deadline expiry or failure
+and the phase in which it occurred. If a source-side failure crosses an
+already accepted executor's final result, the executor supplies the final
+execution outcome for that claim. The executor enqueues its final token batch
+before reporting completion on the same frontend connection. Client delivery,
+logical request status and usage come from the bound output stream. A caller
+can still disconnect or exceed its own output buffer. The observations carry
+no token usage and require no request-ID labels on Prometheus metrics.

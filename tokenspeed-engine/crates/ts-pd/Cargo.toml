@@ -13,7 +13,9 @@ name = "ts_pd"
 
 [dependencies]
 bytes.workspace = true
+ring = "0.17"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"

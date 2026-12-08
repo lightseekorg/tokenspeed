@@ -208,7 +208,7 @@ impl PendingFrontend {
             .detach(|| runtime().block_on(accept))
             .map_err(engine_error)?
             .map_err(engine_error)?;
-        let (outputs, receiver) = mpsc::unbounded_channel();
+        let (outputs, receiver) = mpsc::channel(256);
         Ok(Frontend {
             client: Arc::new(client),
             outputs,
@@ -231,6 +231,15 @@ struct LoadSnapshot {
     max_total_pages: i64,
     num_resident_tokens: Option<i64>,
     num_waiting_uncached_tokens: Option<i64>,
+    instance_id: Option<String>,
+    report_version: Option<u64>,
+    observed_at_unix_ms: Option<u64>,
+    ready_landing_cleanup: Option<u64>,
+    ready_import_preparing: Option<u64>,
+    ready_executor_owned: Option<u64>,
+    ready_write_tasks_limit: Option<u64>,
+    ready_write_tasks_reserved: Option<u64>,
+    ready_unretired_transfers: Option<u64>,
 }
 
 fn engine_dict<'py>(
@@ -257,8 +266,8 @@ fn engine_dict<'py>(
 struct Frontend {
     client: Arc<EngineClient>,
     /// Every request's outputs, in arrival order per request.
-    outputs: mpsc::UnboundedSender<Delivery>,
-    receiver: Arc<AsyncMutex<mpsc::UnboundedReceiver<Delivery>>>,
+    outputs: mpsc::Sender<Delivery>,
+    receiver: Arc<AsyncMutex<mpsc::Receiver<Delivery>>>,
 }
 
 #[pymethods]
@@ -299,6 +308,24 @@ impl Frontend {
             .into_iter()
             .map(|(dp_rank, load)| LoadSnapshot {
                 dp_rank,
+                instance_id: load.ready_load.as_ref().map(|r| r.instance_id.clone()),
+                report_version: load.ready_load.as_ref().map(|r| r.report_version),
+                observed_at_unix_ms: load.ready_load.as_ref().map(|r| r.observed_at_unix_ms),
+                ready_landing_cleanup: load.ready_load.as_ref().map(|r| r.counts.landing_cleanup),
+                ready_import_preparing: load.ready_load.as_ref().map(|r| r.counts.import_preparing),
+                ready_executor_owned: load.ready_load.as_ref().map(|r| r.counts.executor_owned),
+                ready_write_tasks_limit: load
+                    .ready_load
+                    .as_ref()
+                    .map(|r| r.counts.write_tasks_limit),
+                ready_write_tasks_reserved: load
+                    .ready_load
+                    .as_ref()
+                    .map(|r| r.counts.write_tasks_reserved),
+                ready_unretired_transfers: load
+                    .ready_load
+                    .as_ref()
+                    .map(|r| r.counts.unretired_transfers),
                 num_running_reqs: load.num_running,
                 num_waiting_reqs: load.num_waiting,
                 num_used_pages: load.kv_used_pages,
@@ -337,12 +364,79 @@ impl Frontend {
             let rid = stream.rid().to_owned();
             tokio::spawn(async move {
                 while let Some(item) = stream.next().await {
-                    if outputs.send((rid.clone(), item)).is_err() {
+                    if outputs.send((rid.clone(), item)).await.is_err() {
                         // The frontend is gone; dropping the stream aborts it.
                         return;
                     }
                 }
             });
+            Ok(())
+        })
+    }
+
+    /// Pause or resume peer pulls while local decode continues.
+    fn set_ready_paused<'py>(&self, py: Python<'py>, paused: bool) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client.set_ready_paused(paused).await.map_err(engine_error)
+        })
+    }
+
+    /// Return the merged migration as a msgpack ReadyNotice keyed by the full encoded
+    /// ReadyClaim. Pass the other Frontend for claims spanning separate connections.
+    #[pyo3(signature = (claim, peer=None))]
+    fn migration_record<'py>(
+        &self,
+        py: Python<'py>,
+        claim: Vec<u8>,
+        peer: Option<PyRef<'_, Frontend>>,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let claim = ts_wire::decode_bytes(&claim).map_err(engine_error)?;
+        let record = self
+            .client
+            .migration_record(
+                &claim,
+                peer.as_ref().map(|frontend| frontend.client.as_ref()),
+            )
+            .map_err(engine_error)?;
+        Ok(record.map(|record| PyBytes::new(py, &ts_wire::encode_frames(&record)[0])))
+    }
+
+    /// Receive a msgpack ReadyNotice for the result-channel adapter.
+    fn next_ready_notice<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let notice = client.next_ready_notice().await.map_err(engine_error)?;
+            let frames = ts_wire::encode_frames(&notice);
+            Python::attach(|py| Ok(PyBytes::new(py, &frames[0]).unbind()))
+        })
+    }
+
+    /// The adapter has verified the source claim, the output boundary and cancellation.
+    fn accept_executor<'py>(
+        &self,
+        py: Python<'py>,
+        engine_index: u16,
+        claim: Vec<u8>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let claim = ts_wire::decode_bytes(&claim).map_err(engine_error)?;
+        let client = self.client.clone();
+        let outputs = self.outputs.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            if let Some(mut stream) = client
+                .accept_executor(engine_index, claim)
+                .await
+                .map_err(engine_error)?
+            {
+                let rid = stream.rid().to_owned();
+                tokio::spawn(async move {
+                    while let Some(item) = stream.next().await {
+                        if outputs.send((rid.clone(), item)).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
             Ok(())
         })
     }
@@ -582,6 +676,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FrontendListener>()?;
     module.add_class::<PendingFrontend>()?;
     module.add_class::<Frontend>()?;
+    module.add_class::<LoadSnapshot>()?;
     module.add("EngineError", module.py().get_type::<EngineError>())?;
     module.add(
         "RequestCancelled",

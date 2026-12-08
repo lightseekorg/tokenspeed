@@ -374,6 +374,16 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
     (``_takes_decode_front``).
     """
 
+    def ready_decode_numerical_facts(self) -> tuple[tuple[str, object], ...]:
+        facts = super().ready_decode_numerical_facts()
+        return (
+            *facts,
+            (
+                "decode_front",
+                None if self.decode_front is None else self.decode_front.name,
+            ),
+        )
+
     def __init__(
         self,
         config: KimiLinearConfig,

@@ -256,6 +256,7 @@ pub(crate) fn pair_on_port_with_metrics(
         decode_allocation_policy,
         metrics,
         Duration::from_secs(60),
+        None,
         false,
     )
 }
@@ -279,6 +280,7 @@ pub(crate) fn pair_with_waiting_timeout(
         "early",
         None,
         waiting_timeout,
+        None,
         false,
     )
 }
@@ -294,6 +296,38 @@ pub(crate) fn pair_configured(
     decode_allocation_policy: &str,
     metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
     waiting_timeout: Duration,
+    ready_control_key: Option<ts_pd::ready::ControlKey>,
+    epd_admission: bool,
+) -> Pair {
+    pair_configured_with_layout(
+        library,
+        source,
+        destination,
+        bootstrap_timeout,
+        step_address,
+        port,
+        decode_allocation_policy,
+        metrics,
+        waiting_timeout,
+        ready_control_key,
+        layout,
+        epd_admission,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pair_configured_with_layout(
+    library: PathBuf,
+    source: &[u8],
+    destination: &[u8],
+    bootstrap_timeout: Duration,
+    step_address: Option<usize>,
+    port: u16,
+    decode_allocation_policy: &str,
+    metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
+    waiting_timeout: Duration,
+    ready_control_key: Option<ts_pd::ready::ControlKey>,
+    make_layout: fn(Option<u64>) -> String,
     epd_admission: bool,
 ) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
@@ -306,8 +340,8 @@ pub(crate) fn pair_configured(
             ..peer_config(library.clone(), source)
         },
         layout: PrefillLayout {
-            local: parse(layout(Some(source_base))),
-            wire: parse(layout(None)),
+            local: parse(make_layout(Some(source_base))),
+            wire: parse(make_layout(None)),
             arena_base: source_base,
             tp_size: 1,
             tp_rank: 0,
@@ -323,7 +357,7 @@ pub(crate) fn pair_configured(
             "pp_size": 1,
             "rank_ip": "127.0.0.1",
             "engine_rank": 0,
-            "cache_layout": layout(None),
+            "cache_layout": make_layout(None),
             "cache_fields_by_stage": [FIELDS],
             "decode_allocation_policy": decode_allocation_policy,
             "epd_admission": epd_admission,
@@ -340,12 +374,15 @@ pub(crate) fn pair_configured(
     .unwrap();
     let destination_base = destination.as_ptr() as u64;
     let (decode, decode_outbox) = DecodePeer::start(DecodeConfig {
+        ready_control_port: ready_control_key.as_ref().map(|_| 0),
+        ready_write_tasks: if ready_control_key.is_some() { 16 } else { 0 },
+        ready_control_key,
         peer: PeerConfig {
             metrics,
             ..peer_config(library, destination)
         },
         arena_base: destination_base,
-        layout: layout(Some(destination_base)).into_bytes(),
+        layout: make_layout(Some(destination_base)).into_bytes(),
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,

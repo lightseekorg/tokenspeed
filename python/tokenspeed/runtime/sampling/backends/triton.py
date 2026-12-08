@@ -718,6 +718,9 @@ class TritonSamplingBackend(SamplingBackend):
             return _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P
         return _SAMPLE_ROUTE_GUMBEL_GENERIC
 
+    def supports_position_keyed_sampling(self) -> bool:
+        return True
+
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
         self._top_k_pool[pool_idx].fill_(int(sp.top_k))

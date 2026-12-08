@@ -106,6 +106,7 @@ fn spec(request_id: &str, tokens: Vec<i32>) -> RequestSpec {
         tokens,
         max_new_tokens: 4,
         max_cached_prefix_tokens: i32::MAX,
+        imported_ready: false,
     }
 }
 
@@ -1740,6 +1741,97 @@ fn frozen_rounds_do_not_forward_or_abort_waiting_requests() {
     let plan = scheduler.next_execution_plan(true, false);
     assert!(plan.aborts().is_empty());
     assert_eq!(plan.forward_batches()[0].request_ids, ["paused"]);
+}
+
+fn ready_admission_scheduler() -> Scheduler {
+    interpreter();
+    let code = NEW_SCHEDULER.replace(
+        "result = ts.Scheduler(cfg)",
+        r#"
+cfg.role = ts.SchedulerConfig.Role.D
+cfg.disable_retraction = True
+cfg.require_ready_claim = True
+cfg.disable_prefix_cache = True
+cfg.cache_groups[0].transfer_policy = ts.CacheTransferPolicy.FullSuffix
+result = ts.Scheduler(cfg)
+"#,
+    );
+    Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap())
+}
+
+#[test]
+fn admission_reservation_cross_thread_drop_retires_only_on_the_owner() {
+    let mut scheduler = ready_admission_scheduler();
+    let baseline = scheduler.admission_snapshot(16);
+    let mut request = spec("foreign-drop", vec![1, 2]);
+    request.admission_id = 1;
+    let reservation = scheduler.try_reserve_admission(&request).unwrap().unwrap();
+    assert_eq!(
+        scheduler.admission_snapshot(16).free_slots,
+        baseline.free_slots - 1
+    );
+    std::thread::spawn(move || drop(reservation))
+        .join()
+        .unwrap();
+    // This immutable observation must still see the physical owner: foreign
+    // Drop may enqueue retirement, but cannot mutate the live native pools.
+    assert_eq!(scheduler.sizes().allocated_request_slots, 1);
+    let restored = scheduler.admission_snapshot(16);
+    assert_eq!(restored.free_slots, baseline.free_slots);
+    assert_eq!(restored.available_blocks, baseline.available_blocks);
+    assert_eq!(scheduler.sizes().allocated_request_slots, 0);
+}
+
+#[test]
+fn admission_reservation_keeps_native_pools_alive_after_scheduler_wrapper_drop() {
+    use std::sync::Arc;
+    use ts_scheduler::CacheEventObserver;
+    let mut scheduler = ready_admission_scheduler();
+    // The real C++ scheduler owns this observer; its destruction witnesses
+    // native owner lifetime even though an unsubmitted slot emits no event.
+    let lifetime = Arc::new(());
+    let weak = Arc::downgrade(&lifetime);
+    let (observer, _) = CacheEventObserver::new(move |_, _| {
+        let _ = &lifetime;
+    });
+    scheduler.install_cache_event_observer(observer).unwrap();
+    let mut request = spec("owner-lifetime", vec![1, 2]);
+    request.admission_id = 1;
+    let reservation = scheduler.try_reserve_admission(&request).unwrap().unwrap();
+    drop(scheduler);
+    assert!(weak.upgrade().is_some());
+    std::thread::spawn(move || drop(reservation))
+        .join()
+        .unwrap();
+    Python::attach(|py| {
+        py.import("gc").unwrap().call_method0("collect").unwrap();
+    });
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn admission_reservation_foreign_submit_retires_on_its_original_owner() {
+    let mut source = ready_admission_scheduler();
+    let mut other = ready_admission_scheduler();
+    let baseline = source.admission_snapshot(16);
+    let mut request = spec("wrong-scheduler", vec![1, 2]);
+    request.admission_id = 1;
+    let reservation = source.try_reserve_admission(&request).unwrap().unwrap();
+    let other = std::thread::spawn(move || {
+        let error = other
+            .submit_reserved_request(&request, reservation)
+            .unwrap_err();
+        assert!(error.contains("another scheduler"));
+        assert_eq!(other.sizes().allocated_request_slots, 0);
+        other
+    })
+    .join()
+    .unwrap();
+    assert_eq!(source.sizes().allocated_request_slots, 1);
+    let restored = source.admission_snapshot(16);
+    assert_eq!(restored.free_slots, baseline.free_slots);
+    assert_eq!(restored.available_blocks, baseline.available_blocks);
+    assert_eq!(other.sizes().allocated_request_slots, 0);
 }
 
 #[test]

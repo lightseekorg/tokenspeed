@@ -431,6 +431,26 @@ class CachePoolBinding:
     def slot_state_bytes(self) -> int:
         return slot_state_image_bytes(self.slot_state_rows(0))
 
+    def ready_decode_numerics(self) -> tuple[tuple[str, object], ...]:
+        """Collect this execution tree; wrappers may replace delegated cores."""
+        return (
+            (type(self).__qualname__, self.ready_decode_kernel_choices()),
+            *(
+                fact
+                for child in self.child_backends()
+                for fact in child.ready_decode_numerics()
+            ),
+        )
+
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        """Return this node's configurable first-decode kernel selections.
+
+        Composite children report their own choices. Leaves with multiple
+        implementations resolve registry overrides here exactly as at dispatch;
+        aliases and an explicit default must agree with the effective choice.
+        """
+        return ()
+
     def export_slot_state(
         self, slot: int, out: torch.Tensor, stream, *, admission_id: int
     ) -> None:
@@ -1003,6 +1023,16 @@ class AttentionBackend(CachePoolBinding, ABC):
     # ------------------------------------------------------------------
     # PD / speculative side state
     # ------------------------------------------------------------------
+
+    def restores_slot_state_from_remote_cache(self) -> bool:
+        """Whether this node rebuilds its private rows after a PD cache fence.
+
+        A positive answer covers this node only: every child is checked as its
+        own exporter. The bound cache must contain the complete endpoint state,
+        and the ordinary prepare/ready hooks must hydrate it before decoding.
+        Retraction's byte-image interface alone does not provide this contract.
+        """
+        return False
 
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear model-specific restore state before remote cache admission."""

@@ -168,6 +168,7 @@ fn scheduler_assignment_and_raii_release_share_bounded_host_identity() {
             tokens: vec![1, 2],
             max_new_tokens: 4,
             max_cached_prefix_tokens: i32::MAX,
+            imported_ready: false,
         }])
         .unwrap();
     drop(scheduler.next_execution_plan(true, false));
@@ -520,6 +521,7 @@ fn rejected_native_identity_is_explicit_loss_through_scheduler_teardown() {
             tokens: vec![1, 2],
             max_new_tokens: 4,
             max_cached_prefix_tokens: i32::MAX,
+            imported_ready: false,
         }])
         .unwrap();
     drop(scheduler.next_execution_plan(true, false));

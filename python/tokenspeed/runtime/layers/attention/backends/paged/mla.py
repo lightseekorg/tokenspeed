@@ -38,7 +38,12 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     kvp_decode_visible_lengths,
 )
 from tokenspeed_kernel.ops.metadata import broadcast_block_lengths
-from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import (
+    KernelPlan,
+    NoKernelFoundError,
+    resolve_kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -679,6 +684,22 @@ class MLAMetadataBackend(PagedMLABackend):
 
 class MLAAttnBackend(MLAMetadataBackend):
     """Run MLA attention with the provider selected for this numerical policy."""
+
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        operations = ["mla_decode_with_kvcache"]
+        if self.supports_mla_projected_value_decode:
+            operations.append("mla_decode_projected_value")
+        choices = []
+        for operation in operations:
+            override = resolve_kernel_override("attention", operation, None)
+            choice = (
+                f"override:{override}" if override is not None else self.kernel_solution
+            )
+            choices.append((operation, choice))
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        choices.append(kernel_choice("attention", "mla_project_value", None))
+        return tuple(choices)
 
     def __init__(self, config: AttnConfig, spec: MLAConfig, *, kernel_page_size: int):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)

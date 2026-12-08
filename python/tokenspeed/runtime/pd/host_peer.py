@@ -41,16 +41,19 @@ through it and a wake restores it.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import ipaddress
 import json
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import resolve_kernel_override
 
+from tokenspeed.runtime.pd.decode_ready import ReadyPool, control_key
 from tokenspeed.runtime.pd.topology import PDParallelTopology
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.network import (
@@ -63,7 +66,10 @@ from tokenspeed.runtime.utils.network import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.slot_state import SlotStateExporter
     from tokenspeed.runtime.pd.factory import KVArgs
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 
 @dataclass(frozen=True)
@@ -159,6 +165,11 @@ class DecodeSettings:
     retirement_timeout_s: float | None
     heartbeat_interval_s: float
     heartbeat_max_failures: int
+    ready_write_tasks: int
+    ready_control_port: int | None = None
+    ready_control_key: bytes | None = field(default=None, repr=False)
+    ready_pool: ReadyPool | None = None
+    ready_fingerprint: str | None = None
 
 
 def enable_mooncake_ipv6_for_host(hostname: str) -> None:
@@ -303,6 +314,69 @@ class HostDecodePeer(_HostPeer):
         self._outbox.remote_stream_ready(fences, device_type, device_index)
 
 
+def _ready_model_config_facts(config: dict[str, object]) -> dict[str, object]:
+    """Keep model semantics while omitting HF load-location/version metadata.
+
+    Checkpoint identity still uses the existing immutable weight manifest.
+    These two HF fields do not choose weights, cache geometry or runtime math.
+    """
+
+    def visit(value: object) -> object:
+        if isinstance(value, dict):
+            return {
+                key: visit(item)
+                for key, item in value.items()
+                if key not in {"_name_or_path", "transformers_version"}
+            }
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        return value
+
+    return {
+        key: visit(value)
+        for key, value in config.items()
+        if key not in {"_name_or_path", "transformers_version"}
+    }
+
+
+def validate_ready_slot_state(
+    exporters: tuple[SlotStateExporter, ...],
+    *,
+    runtime_states: RuntimeStates,
+    sampling_backend: SamplingBackend,
+) -> None:
+    """Check which request state a first-decode Ready import can reconstruct."""
+    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+
+    if not (
+        sampling_backend.reads_only_argmax()
+        or sampling_backend.supports_position_keyed_sampling()
+    ):
+        raise ValueError(
+            "Decode Ready requires position-keyed sampling without a legacy coin "
+            "stream; use --sampling-stream per-request without draft trees"
+        )
+    # Ready precedes the landing's first decode forward: its sampling exporter
+    # has an unprepared marker. The target's normal prepare_step reconstructs
+    # these rows from the original SamplingParams; offsets use the KV frontier.
+    # A backend may instead hydrate its own private rows from the already
+    # transferred endpoint cache, using the same callbacks as ordinary PD.
+    # Every other private owner still needs a transport contract of its own.
+    if any(
+        owner.slot_state_bytes()
+        for owner in exporters
+        if owner is not runtime_states
+        and owner is not sampling_backend
+        and not (
+            isinstance(owner, AttentionBackend)
+            and owner.restores_slot_state_from_remote_cache()
+        )
+    ):
+        raise ValueError(
+            "Decode Ready requires attention and drafters with no private slot payload"
+        )
+
+
 def build_host_peer(
     server_args,
     executor,
@@ -359,10 +433,91 @@ def build_host_peer(
             _prefill_settings(server_args, kv_args, topology, local_ip),
         )
     if server_args.disaggregation_mode == "decode":
+        pool = None
+        fingerprint = None
+        if server_args.decode_consumption == "peer":
+            from tokenspeed.runtime.cache.l3.factory import (
+                _kv_producer_options,
+                model_checkpoint_id,
+            )
+
+            pool = ReadyPool.load(server_args.decode_ready_config)
+            if model_config.is_multimodal_active:
+                raise ValueError("Decode Ready requires text-only decode")
+            if (
+                model_config.requires_request_token_history
+                != executor.runtime_states.has_request_token_history
+            ):
+                raise ValueError(
+                    "Decode Ready token-history storage disagrees with the model contract"
+                )
+            exporters = executor.slot_state_exporters()
+            validate_ready_slot_state(
+                exporters,
+                runtime_states=executor.runtime_states,
+                sampling_backend=executor.sampling_backend,
+            )
+            # The actual backend tree owns decode dispatch facts. L3's legacy
+            # MHA-only selector also exists for models whose core never uses it.
+            producer_options = {
+                key: value
+                for key, value in _kv_producer_options(
+                    server_args, draft_dtype=""
+                ).items()
+                if key != "mha_decode_kernel_override"
+            }
+            facts = (
+                "decode-ready-v1-first-decode",
+                model_checkpoint_id(server_args, model_config),
+                _ready_model_config_facts(model_config.hf_config.to_dict()),
+                model_config.requires_request_token_history,
+                (
+                    model_config.model_profile.request_token_history_lookback
+                    if model_config.model_profile is not None
+                    else None
+                ),
+                str(model_config.dtype),
+                server_args.kv_cache_dtype,
+                producer_options,
+                server_args.quantization,
+                server_args.kv_cache_quant_method,
+                server_args.sampling_backend,
+                server_args.sampling_stream,
+                server_args.grammar_backend,
+                server_args.logits_gemm_override,
+                resolve_kernel_override("gemm", "mm", None),
+                server_args.disable_any_whitespace,
+                server_args.reasoning_parser,
+                topology.tp_size,
+                topology.dp_size,
+                server_args.mapping.lm_head.tp_size,
+                server_args.mapping.moe_weight_sharing_size,
+                [
+                    (
+                        type(o).__qualname__,
+                        o.slot_state_bytes(),
+                    )
+                    for o in exporters
+                ],
+                executor.attn_backend.ready_decode_numerics(),
+                executor.ready_decode_model_numerics(),
+                [
+                    (list(t.shape), str(t.dtype))
+                    for t in executor.runtime_states.slot_state_rows(0)
+                ],
+            )
+            fingerprint = hashlib.sha256(
+                json.dumps(facts, sort_keys=True, default=str).encode()
+            ).hexdigest()
         return HostDecodePeer(
             outbox,
             settings,
             DecodeSettings(
+                ready_control_port=pool.port(global_rank) if pool is not None else None,
+                ready_control_key=control_key() if pool is not None else None,
+                ready_pool=pool,
+                ready_write_tasks=pool.max_write_tasks if pool is not None else 0,
+                ready_fingerprint=fingerprint,
                 arena_base=kv_args.kv_data_ptr,
                 layout=kv_args.cache_layout.to_wire_bytes(),
                 tp_size=topology.tp_size,

@@ -290,6 +290,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             "num_snapshot_pages", [](const tokenspeed::SchedulerConfig& c) { return c.snapshot_allocator.total_pages; },
             [](tokenspeed::SchedulerConfig& c, std::int32_t v) { c.snapshot_allocator.total_pages = v; })
         .def_rw("max_retracted_requests", &tokenspeed::SchedulerConfig::max_retracted_requests)
+        .def_rw("disable_retraction", &tokenspeed::SchedulerConfig::disable_retraction)
+        .def_rw("require_ready_claim", &tokenspeed::SchedulerConfig::require_ready_claim)
         .def_rw("debug_force_retraction_interval", &tokenspeed::SchedulerConfig::debug_force_retraction_interval)
         .def_rw("debug_force_retraction_max_per_request",
                 &tokenspeed::SchedulerConfig::debug_force_retraction_max_per_request)
@@ -352,6 +354,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("shared_prefix_tokens", &tokenspeed::RequestSpec::shared_prefix_tokens)
         .def_rw("peer_holder", &tokenspeed::RequestSpec::peer_holder)
         .def_rw("tokens", &tokenspeed::RequestSpec::tokens)
+        .def_rw("imported_ready", &tokenspeed::RequestSpec::imported_ready)
         .def_rw("max_new_tokens", &tokenspeed::RequestSpec::max_new_tokens)
         .def_rw("max_cached_prefix_tokens", &tokenspeed::RequestSpec::max_cached_prefix_tokens);
 
@@ -939,7 +942,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
     // `detail` as the message.
     nb::enum_<tokenspeed::AbortReason>(m, "AbortReason", nb::is_arithmetic())
         .value("ImageDoesNotFit", tokenspeed::AbortReason::kImageDoesNotFit)
-        .value("NoProgress", tokenspeed::AbortReason::kNoProgress);
+        .value("NoProgress", tokenspeed::AbortReason::kNoProgress)
+        .value("CompletionBudgetExceeded", tokenspeed::AbortReason::kCompletionBudgetExceeded);
     nb::class_<tokenspeed::SchedulerAbort>(m, "SchedulerAbort")
         .def_ro("request_id", &tokenspeed::SchedulerAbort::request_id)
         .def_ro("reason", &tokenspeed::SchedulerAbort::reason)
@@ -1032,6 +1036,23 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             return out;
         });
 
+    using ReadyCandidate = tokenspeed::Scheduler::ReadyCandidate;
+    using ReadySupply = tokenspeed::Scheduler::ReadySupplySnapshot;
+    nb::class_<ReadyCandidate>(m, "ReadyCandidate")
+        .def_ro("request_id", &ReadyCandidate::request_id)
+        .def_ro("admission_id", &ReadyCandidate::admission_id)
+        .def_ro("request_pool_index", &ReadyCandidate::request_pool_index)
+        .def_ro("ready_sequence", &ReadyCandidate::ready_sequence);
+    nb::class_<ReadySupply>(m, "ReadySupply")
+        .def_ro("free_execution", &ReadySupply::free_execution)
+        .def_ro("free_resident", &ReadySupply::free_resident)
+        .def_ro("accepted_waiting", &ReadySupply::accepted_waiting)
+        .def_ro("preparing_local", &ReadySupply::preparing_local)
+        .def_ro("unclaimed", &ReadySupply::unclaimed)
+        .def_ro("pending_admission", &ReadySupply::pending_admission)
+        .def_ro("preparing_cancelled", &ReadySupply::preparing_cancelled)
+        .def_ro("imports", &ReadySupply::imports)
+        .def_ro("imports_paused", &ReadySupply::imports_paused);
     nb::class_<tokenspeed::Scheduler>(m, "Scheduler")
         .def(nb::init<tokenspeed::SchedulerConfig>(), nb::arg("config"))
         .def("submit_requests",
@@ -1114,6 +1135,13 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
              "Count physical request rows, including unfinished restore or cancellation operations.")
         .def("active_decode_slots", &tokenspeed::Scheduler::ActiveDecodeSlots,
              "Count execution permits, including restore reservations and finishing forwards.")
+        .def("ready_candidates", &tokenspeed::Scheduler::ReadyCandidates)
+        .def("ready_supply", &tokenspeed::Scheduler::ReadySupply)
+        .def("claim_ready", &tokenspeed::Scheduler::ClaimReady)
+        .def("accept_ready", &tokenspeed::Scheduler::AcceptReady)
+        .def("retire_ready", &tokenspeed::Scheduler::RetireReady)
+        .def("complete_ready_import", &tokenspeed::Scheduler::CompleteReadyImport)
+        .def("retire_ready_import", &tokenspeed::Scheduler::RetireReadyImport)
         .def("ready_waiting_size", &tokenspeed::Scheduler::ReadyWaitingSize,
              "Count completed prefills waiting for their first local decode permit.")
         .def("prefilling_size", &tokenspeed::Scheduler::PrefillSize,
@@ -1144,6 +1172,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
              "Tails dropped because more than eight were published under one prior page.")
         .def("can_abort_before_admission", &tokenspeed::Scheduler::CanAbortBeforeAdmission, nb::arg("id"))
         .def("request_token_size", &tokenspeed::Scheduler::RequestTokenSize, nb::arg("id"))
+        .def("request_retirement_pending", &tokenspeed::Scheduler::RequestRetirementPending, nb::arg("id"),
+             nb::arg("admission_id"))
         .def("max_single_request_tokens", &tokenspeed::Scheduler::MaxSingleRequestTokens)
         .def("clear_l1_cache", &tokenspeed::Scheduler::ClearL1Cache)
         .def("clear_cache", &tokenspeed::Scheduler::ClearCache)

@@ -40,9 +40,33 @@ use crate::{
     error::{Error, Result},
     msgpack::{Decoder, Kind},
     multimodal::EncodeRequest,
-    output::BatchTokenIDOutSlim,
-    request::TokenizedGenerateReqInput,
+    output::{AdmissionReply, BatchTokenIDOutSlim},
+    request::{TokenizedGenerateReqInput, TryAddReqInput},
 };
+
+use crate::{ReadyCancel, ReadyClaim, ReadyNotice};
+
+/// Permit the executor named in an independently confirmed Ready claim.
+pub const REQ_TYPE_EXECUTOR_ACCEPTED: u8 = 0x04;
+pub const REQUEST_EXECUTOR_ACCEPTED: &str = "executor_accepted";
+/// Pause new peer pulls while local generation and cleanup continue.
+pub const REQ_TYPE_READY_PAUSE: u8 = 0x05;
+/// Ready registration capability for changing peer pull eligibility.
+pub const REQUEST_READY_PAUSE: &str = "ready_pause";
+/// Cancel a generation-fenced Ready request.
+pub const REQ_TYPE_READY_CANCEL: u8 = 0x06;
+/// Handshake capability for generation-bearing cancellation.
+pub const REQUEST_READY_CANCEL: &str = "ready_cancel";
+
+/// Atomic admission with an explicit authoritative reply.
+pub const REQ_TYPE_TRY_ADD: u8 = 0x07;
+/// Capability required before sending an atomic admission request.
+pub const REQUEST_TRY_ADD: &str = "try_add_v2";
+
+/// Close a complete Ready admission session, independently of execution cancellation.
+pub const REQ_TYPE_ADMISSION_SEAL: u8 = 0x08;
+/// Capability required before requesting an authoritative all-rank session seal.
+pub const REQUEST_ADMISSION_SEAL: &str = "request_admission_seal_v1";
 
 /// Type byte of an ADD message.
 pub const REQ_TYPE_ADD: u8 = 0x00;
@@ -66,6 +90,36 @@ pub const REQUEST_ENCODE: &str = "encode";
 /// frontend then treats the engine as dead.
 pub const ENGINE_CORE_DEAD: &[u8] = b"ENGINE_CORE_DEAD";
 
+/// A Ready engine reports its first outbound failure once, on the independent
+/// DEALER input socket. Its PUSH socket may be blocked on the frontend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadyOutputFailure {
+    /// The frontend did not consume outputs within the configured backlog.
+    Overloaded,
+    /// The output socket failed while sending a message.
+    Disconnected,
+    /// Queued outputs did not leave the socket within the shutdown deadline.
+    DrainTimeout,
+}
+
+impl ReadyOutputFailure {
+    /// The single frame sent after registration, in the reverse direction.
+    pub fn frame(self) -> &'static [u8] {
+        match self {
+            Self::Overloaded => b"READY_OUTPUT_OVERLOADED",
+            Self::Disconnected => b"READY_OUTPUT_DISCONNECTED",
+            Self::DrainTimeout => b"READY_OUTPUT_DRAIN_TIMEOUT",
+        }
+    }
+
+    /// Read a Ready engine's reverse-direction failure frame.
+    pub fn from_frame(frame: &[u8]) -> Option<Self> {
+        [Self::Overloaded, Self::Disconnected, Self::DrainTimeout]
+            .into_iter()
+            .find(|failure| failure.frame() == frame)
+    }
+}
+
 /// The ZMQ routing identity of engine `engine_index`: its index as two
 /// little-endian bytes.
 pub fn engine_identity(engine_index: u16) -> [u8; 2] {
@@ -75,6 +129,16 @@ pub fn engine_identity(engine_index: u16) -> [u8; 2] {
 /// A message on the engine's input socket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineRequest {
+    /// Seal all future admissions of an exact Ready session.
+    SealAdmission(Box<crate::AdmissionSealRequest>),
+    /// Frontend completed binding and installed the executor cancellation route.
+    ExecutorAccepted(Box<ReadyClaim>),
+    /// Pause or resume new peer pulls.
+    ReadyPause(bool),
+    /// Cancel exactly the indicated Ready attempt or executor.
+    ReadyCancel(Box<ReadyCancel>),
+    /// Admit only when the native capacity commitment can be acquired.
+    TryAdd(Box<TryAddReqInput>),
     /// Start a request.
     Add(Box<TokenizedGenerateReqInput>),
     /// Abort requests by id.
@@ -91,6 +155,19 @@ impl EngineRequest {
     /// The message's frames.
     pub fn to_frames(&self) -> Vec<Bytes> {
         let (type_frame, payload): (&'static [u8], _) = match self {
+            EngineRequest::SealAdmission(request) => {
+                (&[REQ_TYPE_ADMISSION_SEAL], encode_frames(request.as_ref()))
+            }
+            EngineRequest::ReadyCancel(cancel) => {
+                (&[REQ_TYPE_READY_CANCEL], encode_frames(cancel.as_ref()))
+            }
+            EngineRequest::ReadyPause(paused) => (&[REQ_TYPE_READY_PAUSE], encode_frames(paused)),
+            EngineRequest::ExecutorAccepted(claim) => {
+                (&[REQ_TYPE_EXECUTOR_ACCEPTED], encode_frames(claim.as_ref()))
+            }
+            EngineRequest::TryAdd(request) => {
+                (&[REQ_TYPE_TRY_ADD], encode_frames(request.as_ref()))
+            }
             EngineRequest::Add(request) => (&[REQ_TYPE_ADD], encode_frames(request.as_ref())),
             EngineRequest::Abort(rids) => (&[REQ_TYPE_ABORT], encode_frames(rids)),
             EngineRequest::Control(request) => {
@@ -116,6 +193,13 @@ impl EngineRequest {
             ));
         }
         match type_frame.as_ref() {
+            [REQ_TYPE_ADMISSION_SEAL] => Ok(Self::SealAdmission(Box::new(decode_frames(payload)?))),
+            [REQ_TYPE_READY_CANCEL] => Ok(Self::ReadyCancel(Box::new(decode_frames(payload)?))),
+            [REQ_TYPE_READY_PAUSE] => Ok(Self::ReadyPause(decode_frames(payload)?)),
+            [REQ_TYPE_EXECUTOR_ACCEPTED] => {
+                Ok(Self::ExecutorAccepted(Box::new(decode_frames(payload)?)))
+            }
+            [REQ_TYPE_TRY_ADD] => Ok(EngineRequest::TryAdd(Box::new(decode_frames(payload)?))),
             [REQ_TYPE_ADD] => Ok(EngineRequest::Add(Box::new(decode_frames(payload)?))),
             [REQ_TYPE_ABORT] => Ok(EngineRequest::Abort(decode_frames(payload)?)),
             [REQ_TYPE_CONTROL] if is_call(payload)? => {
@@ -140,6 +224,14 @@ fn is_call(payload: &[Bytes]) -> Result<bool> {
 /// A message on the engine's output socket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineOutput {
+    /// Authoritative result of closing an exact native admission session.
+    AdmissionSealed(Box<crate::AdmissionSealReply>),
+    /// Native capacity commitment accepted or refused before execution.
+    Admission(AdmissionReply),
+    /// Stage notification for the frontend adapter.
+    Ready(Box<ReadyNotice>),
+    /// All native ranks retired this exact request admission.
+    Retired(Box<crate::RequestRetired>),
     /// One step's outputs.
     Batch(Box<BatchTokenIDOutSlim>),
     /// A control operation's reply.
@@ -154,6 +246,10 @@ impl EngineOutput {
     /// The message's frames.
     pub fn to_frames(&self) -> Vec<Bytes> {
         match self {
+            EngineOutput::AdmissionSealed(reply) => encode_frames(reply.as_ref()),
+            EngineOutput::Admission(reply) => encode_frames(reply),
+            EngineOutput::Ready(notice) => encode_frames(notice.as_ref()),
+            EngineOutput::Retired(receipt) => encode_frames(receipt.as_ref()),
             EngineOutput::Batch(batch) => encode_frames(batch.as_ref()),
             EngineOutput::Control(output) => encode_frames(output.as_ref()),
             EngineOutput::ControlReply(reply) => encode_frames(reply),
@@ -170,6 +266,10 @@ impl EngineOutput {
                 tag if ControlOutput::knows(tag) => {
                     Ok(EngineOutput::Control(Box::new(decode_frames(frames)?)))
                 }
+                "AdmissionSealReply" => Ok(Self::AdmissionSealed(Box::new(decode_frames(frames)?))),
+                "AdmissionReply" => Ok(Self::Admission(decode_frames(frames)?)),
+                "ReadyNotice" => Ok(Self::Ready(Box::new(decode_frames(frames)?))),
+                "RequestRetired" => Ok(Self::Retired(Box::new(decode_frames(frames)?))),
                 "ControlReplySlim" => Ok(EngineOutput::ControlReply(decode_frames(frames)?)),
                 _ => Ok(EngineOutput::Batch(Box::new(decode_frames(frames)?))),
             },

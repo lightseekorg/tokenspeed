@@ -100,6 +100,11 @@ class MSAAttnBackend(PagedAttentionBackend):
 
     default_kernel_page_size = MSA_PAGE_SIZE
 
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        from tokenspeed.runtime.execution.numerical_choices import kernel_choice
+
+        return (kernel_choice("attention", "msa_decode_with_kvcache", None),)
+
     def __init__(self, config: AttnConfig, spec: MSAConfig, *, kernel_page_size: int):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
 

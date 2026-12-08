@@ -247,7 +247,6 @@ class SamplingBackend(ABC):
     token_derived_slot_state: tuple[str, ...] = ("_sampling_offsets_pool",)
 
     def __init__(self, config: SamplingBackendConfig) -> None:
-
         self.config = config
         self._prefill_state: PrefillSamplingState | None = None
         if (
@@ -518,6 +517,16 @@ class SamplingBackend(ABC):
             "vocab-shard sampling to warm"
         )
 
+    def supports_position_keyed_sampling(self) -> bool:
+        """Whether random draws depend on the request seed and token position.
+
+        First-decode Ready imports rebuild untouched sampling slots through
+        prepare_step. A batch-indexed or advancing coin stream cannot preserve
+        the same continuation when the executor's batch or slot changes.
+        """
+        return False
+
+    @property
     def reads_sparse_draft_q(self) -> bool:
         """Whether ``verify`` reads DFlash2's sparse ``RuntimeStates.future_draft_q``
         rather than the dense ``RuntimeStates.draft_probs`` rows."""

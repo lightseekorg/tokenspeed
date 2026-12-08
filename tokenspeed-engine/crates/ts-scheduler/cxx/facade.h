@@ -41,6 +41,9 @@ struct StorageOpView;
 struct ForwardBatchView;
 struct TransferBatchView;
 struct SchedulerAbortView;
+struct ReadyCandidate;
+struct ReadyKey;
+struct ReadySupply;
 struct SchedulerSizes;
 struct AdmissionSnapshot;
 struct PrefillGateProbe;
@@ -79,6 +82,10 @@ std::uint32_t cache_event_protocol_version();
 void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<CacheEventObserver> observer);
 
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
+std::unique_ptr<tokenspeed::AdmissionReservation> try_reserve_admission(
+    tokenspeed::Scheduler& scheduler, const RequestSpec& spec);
+void submit_reserved_request(tokenspeed::Scheduler& scheduler, const RequestSpec& spec,
+                             std::unique_ptr<tokenspeed::AdmissionReservation> reservation);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events);
@@ -112,6 +119,13 @@ bool shared_prefix_storage_enabled(const tokenspeed::Scheduler& scheduler);
 SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& scheduler,
                                                   rust::Slice<const std::int32_t> input_ids,
                                                   std::int32_t max_prefix_tokens);
+bool complete_ready_import(tokenspeed::Scheduler& scheduler, rust::Str rid, std::uint64_t admission, std::int32_t token);
+bool retire_ready_import(tokenspeed::Scheduler& scheduler, rust::Str rid, std::uint64_t admission);
+rust::Vec<ReadyCandidate> ready_candidates(const tokenspeed::Scheduler& scheduler);
+ReadySupply ready_supply(const tokenspeed::Scheduler& scheduler);
+bool claim_ready(tokenspeed::Scheduler& scheduler, const ReadyKey& key, bool local);
+bool accept_ready(tokenspeed::Scheduler& scheduler, const ReadyKey& key);
+bool retire_ready(tokenspeed::Scheduler& scheduler, const ReadyKey& key);
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
@@ -131,8 +145,11 @@ rust::Slice<const std::uint64_t> kv_event_hashes(const tokenspeed::KvEventBatch&
 rust::Slice<const std::int32_t> kv_event_tokens(const tokenspeed::KvEventBatch& batch);
 rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& batch);
 std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
+bool request_retirement_pending(const tokenspeed::Scheduler& scheduler, rust::Str request_id,
+                                std::uint64_t admission_id);
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler);
+bool is_waiting_for_first_decode(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool storage_pending(const tokenspeed::Scheduler& scheduler);
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler);
 bool storage_progress_pending(const tokenspeed::Scheduler& scheduler);
