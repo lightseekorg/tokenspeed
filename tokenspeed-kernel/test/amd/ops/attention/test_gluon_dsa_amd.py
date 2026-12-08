@@ -2803,6 +2803,74 @@ def test_dsa_dense_prefill_stores_into_the_callers_out(tokens) -> None:
     torch.testing.assert_close(out.view_as(expected), expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 unsplit FP8 prefill kernel")
+@pytest.mark.parametrize("num_heads", [12, 32])
+def test_dsa_dense_prefill_unsplit_fp8_tiles_match_the_decode_kernel(
+    num_heads,
+) -> None:
+    # An unsplit FP8 prefill (1024 tokens) runs the prefill kernel whose
+    # softmax stays in the score product's layout: within the order of its
+    # row sums of the decode kernel's unsplit launch, and as close to the
+    # fp32 reference, over rows with no, one, a tile and a bit, or a share
+    # of invalid keys, in one and two 16-head blocks.
+    device = "cuda"
+    tokens, num_slots, topk = 1024, 4160, 2048
+    softmax_scale = 576**-0.5
+    gen = _generator(device, 417)
+    q = _randn_bf16((tokens, num_heads, 576), device=device, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    kv_cache = _randn_bf16((num_slots, 576), device=device, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    topk_slots = torch.stack(
+        [
+            torch.randperm(num_slots, device=device, generator=gen)[:topk]
+            for _ in range(tokens)
+        ]
+    ).to(torch.int32)
+    topk_lens = torch.randint(
+        1, topk + 1, (tokens,), device=device, generator=gen, dtype=torch.int32
+    )
+    topk_lens[:4] = torch.tensor([0, 1, 65, topk], device=device)
+    topk_slots[3, 100:900:9] = -1
+    kwargs = dict(
+        q=q,
+        kv_cache=kv_cache,
+        sparse_kv_cache=None,
+        topk_slots=topk_slots,
+        topk_lens=topk_lens,
+        max_seqlen_k=num_slots,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=softmax_scale,
+        page_size=64,
+    )
+    got = gluon_dsa_prefill(**kwargs)
+    decode = gfx1250_dsa_backend._run_dense(
+        q,
+        kv_cache,
+        topk_slots,
+        topk_lens,
+        softmax_scale=softmax_scale,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_h=16,
+        max_seqlen_k=num_slots,
+        split_kv=False,
+    )
+    ref = torch_dsa_sparse_attention(
+        q, kv_cache[:, :512], kv_cache[:, 512:], topk_slots, topk_lens, softmax_scale
+    )
+    assert torch.equal(got[0], torch.zeros_like(got[0]))
+    torch.testing.assert_close(got.float(), decode.float(), rtol=1e-2, atol=1e-2)
+    got_error = (got.float() - ref.float()).abs()
+    decode_error = (decode.float() - ref.float()).abs()
+    assert got_error.max() <= 1.25 * decode_error.max()
+    assert got_error.mean() <= 1.05 * decode_error.mean()
+
+
 def test_dsa_decode_sparse_kvcache_trims_large_topk_for_tiny_lens() -> None:
     device = "cuda"
     tokens = 2
