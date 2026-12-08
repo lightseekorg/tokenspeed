@@ -40,6 +40,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _wmma_tdm_dense_kernel,
     gluon_wmma_tdm_dense_gfx1250,
     gluon_wmma_tdm_kda_qkvfab_gfx1250,
+    use_gluon_wmma_dense_decode_gfx1250,
     use_gluon_wmma_dense_gfx1250,
 )
 
@@ -324,6 +325,30 @@ def test_dense_mid_m_tiles_and_band():
     # The large-M kernel owns 512 rows; wide vocab shards stay on rocBLAS.
     assert not use_gluon_wmma_dense_gfx1250(512, 7168, 6288)
     assert not use_gluon_wmma_dense_gfx1250(96, 7168, 20480)
+
+
+# K3.1 TP8 layer 0's dense MLP gate/up is wider than the 64-row tile allows:
+# the decode entry takes it through 288 rows on its own tiles, while the rule
+# the large-M row tails ask still leaves it out.
+@pytest.mark.parametrize("m", [17, 32, 33, 64, 65, 192, 193, 288])
+def test_dense_k3_dense_mlp_gate_up_rows_match_torch(m):
+    n, k = 8448, 7168
+    assert use_gluon_wmma_dense_decode_gfx1250(m, k, n)
+    assert not use_gluon_wmma_dense_gfx1250(m, k, n)
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    storage = torch.full((m, n + 16), float("nan"), device="cuda", dtype=a.dtype)
+    out = storage[:, :n]
+    gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=None)
+    torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
+    assert torch.isnan(storage[:, n:]).all()
+
+
+def test_dense_k3_dense_mlp_gate_up_band():
+    assert use_gluon_wmma_dense_decode_gfx1250(16, 7168, 8448)
+    assert not use_gluon_wmma_dense_decode_gfx1250(289, 7168, 8448)
+    assert not use_gluon_wmma_dense_decode_gfx1250(96, 7168, 8704)
 
 
 @pytest.mark.parametrize("m", [321, 384, 511])

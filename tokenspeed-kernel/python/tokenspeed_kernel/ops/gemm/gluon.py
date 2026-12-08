@@ -2260,10 +2260,10 @@ else:
 
 def _gfx1250_wmma_dense_problem(m: int, n: int, k: int) -> bool:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
-        use_gluon_wmma_dense_gfx1250,
+        use_gluon_wmma_dense_decode_gfx1250,
     )
 
-    return use_gluon_wmma_dense_gfx1250(m, k, n)
+    return use_gluon_wmma_dense_decode_gfx1250(m, k, n)
 
 
 @register_kernel(
