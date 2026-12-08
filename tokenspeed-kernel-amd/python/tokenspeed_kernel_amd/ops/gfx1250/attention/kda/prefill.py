@@ -1246,10 +1246,13 @@ def _launch_state_walk(
         dtype=torch.bfloat16,
         device=initial_state.device,
     )
-    # A summary walks value rows and transfer rows; it halves its row block
-    # while that still fits on the CUs.
+    # A summary walks value rows and transfer rows; it halves its row block,
+    # down to 16 rows per warp, while that still fits on the CUs.
     summary_block = value_dim + key_dim
-    if 2 * planes * (groups - 1) <= cus:
+    while (
+        summary_block > 64
+        and 2 * planes * (groups - 1) * (value_dim + key_dim) // summary_block <= cus
+    ):
         summary_block //= 2
     gluon_kda_paged_prefill_group_summary_gfx1250[
         ((value_dim + key_dim) // summary_block, planes, groups - 1)
