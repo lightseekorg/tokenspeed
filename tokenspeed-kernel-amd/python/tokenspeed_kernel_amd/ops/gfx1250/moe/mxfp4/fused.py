@@ -2163,10 +2163,18 @@ def _precomputed_topk_route_small_m_gfx1250_kernel(
 
 
 # The histogram packs two counts of up to G into each int32, so G < 2^15.
-# Below that the one launch beat the staged route's four at every measured
-# batch, with or without a quantize riding it: 896 experts top-16 up to 2040
-# tokens (19.5 vs 29.8 us), 384 top-6 and 256 top-8 alike.
+# Below that the one launch beat the staged route, then four launches, at
+# every measured batch, with or without a quantize riding it: 896 experts
+# top-16 up to 2040 tokens (19.5 vs 29.8 us), 384 top-6 and 256 top-8 alike.
 _SMALL_ROUTE_MAX_GATES = (1 << 15) - 1
+# Lower limits for the FP8 route in graph captures by (experts, top-k), above
+# which the staged route's three launches, the cast riding the first, measured
+# faster on the GPU. Kimi K3 TP8, us small vs staged: the route alone at 1024
+# tokens 12.8 vs 13.5; the MoE layer in graphs at 1152 tokens 177.0 vs 172.0,
+# 1536 195.0 vs 186.5, 2047 230.7 vs 212.8. Eager calls keep the one launch:
+# the host bounds them, and the staged route's two more launches cost it more
+# (eager layer 292.1 vs 330.9, 300.7 vs 334.7, 303.5 vs 332.2).
+_FP8_GRAPH_SMALL_ROUTE_MAX_GATES = {(896, 16): 1024 * 16}
 _SMALL_ROUTE_NUM_WARPS = 4
 # Rows per placement program. Every program rebuilds the full histogram, while
 # the in-chunk rank costs CHUNK^2 compares; 64 rows measured fastest from 4 to
@@ -3140,9 +3148,11 @@ def _precomputed_topk_route_fp8(
 
     Returns the ``_precomputed_topk_route`` tuple followed by the FP8 input.
     Multi-token batches cast in spare programs of a routing launch: the
-    one-launch route up to its gate limit, then the staged route's count
-    launch. Other batches launch the standalone cast. Without ``gate_scale``
-    the staged route skips the route weights and returns ``None`` for them.
+    one-launch route up to its gate limit (in graph captures, up to the
+    lower limits of ``_FP8_GRAPH_SMALL_ROUTE_MAX_GATES``), then the staged
+    route's count launch. Other batches launch the standalone cast. Without
+    ``gate_scale`` the staged route skips the route weights and returns
+    ``None`` for them.
     """
     if (
         hidden_states.shape[0] > 1
@@ -3151,7 +3161,15 @@ def _precomputed_topk_route_fp8(
         and (act_scale is None or isinstance(act_scale, torch.Tensor))
     ):
         route_kwargs = {}
-        if _uses_small_route(topk_ids, num_experts):
+        max_small_gates = _SMALL_ROUTE_MAX_GATES
+        if torch.cuda.is_current_stream_capturing():
+            max_small_gates = _FP8_GRAPH_SMALL_ROUTE_MAX_GATES.get(
+                (num_experts, int(topk_ids.shape[-1])), max_small_gates
+            )
+        if (
+            _uses_small_route(topk_ids, num_experts)
+            and topk_ids.numel() <= max_small_gates
+        ):
             route_fn = _precomputed_topk_route_small_m_gfx1250
         elif _uses_staged_route(topk_ids, num_experts):
             route_fn = _precomputed_topk_route_large_m_gfx1250
