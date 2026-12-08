@@ -618,10 +618,12 @@ def _assert_no_cutedsl_compile(
         yield
         return
     from tokenspeed_kernel.ops.attention.kda._cute_dsl import retained_fold
+    from utils import assert_no_cute_compile
 
     compile_fn = getattr(retained_fold, compile_fn_name)
     before = compile_fn.cache_info()
-    yield
+    with assert_no_cute_compile():
+        yield
     after = compile_fn.cache_info()
     assert after.misses == before.misses, (
         f"unexpected CuTe DSL recompile in {compile_fn_name}: "
@@ -1274,9 +1276,12 @@ def test_packed_verify_convolution_uses_request_boundaries():
     torch.testing.assert_close(ring, before, atol=0, rtol=0)
 
 
-def test_retained_commit_graph_refresh_and_layer_subset():
+@pytest.mark.parametrize("contiguous_records", [False, True])
+def test_retained_commit_graph_refresh_and_layer_subset(contiguous_records):
     """Captured commit over a layer subset materializes only ended rows in those layers."""
-    args, keepalive, (convs, length, states), _ = _commit_case(4, stopped_slots=(3,))
+    args, keepalive, (convs, length, states), _ = _commit_case(
+        4, stopped_slots=(3,), contiguous_records=contiguous_records
+    )
     commit = _resolve_commit()
     # Noncontiguous record layer views must retain their parent strides;
     # record layers follow the descriptor rows. The layers a commit lists
@@ -1298,7 +1303,10 @@ def test_retained_commit_graph_refresh_and_layer_subset():
                 actual.copy_(initial)
         length.copy_(before_length)
 
-    commit(**subset)
+    with _assert_cutedsl_dispatch(
+        "_compile_batched_commit", expect_dispatch=contiguous_records
+    ):
+        commit(**subset)
     restore()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -1333,7 +1341,9 @@ def test_retained_commit_graph_refresh_and_layer_subset():
     # by no layer: their counts stay, whether the request continues (row 1,
     # slot 3) or ended in this forward (row 0, slot 1). Row 2 (slot 0) is
     # paged in group 1 and advances.
-    args, keepalive, (convs, length, _), _ = _commit_case(4, stopped_slots=(1,))
+    args, keepalive, (convs, length, _), _ = _commit_case(
+        4, stopped_slots=(1,), contiguous_records=contiguous_records
+    )
     args["read_indices"][1, 0] = 0
     args["write_indices"][1, 1] = 0
     subset = dict(

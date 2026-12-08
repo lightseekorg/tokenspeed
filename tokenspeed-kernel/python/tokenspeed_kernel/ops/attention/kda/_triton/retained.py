@@ -302,7 +302,7 @@ def retained_fold_state_tile(
     DIM: tl.constexpr,
     KEYS: tl.constexpr,
     ROWS: tl.constexpr,
-    EXPLICIT_FMA: tl.constexpr = False,
+    EXPLICIT_FMA: tl.constexpr,
 ):
     """Fold ``count`` retained records into one ``[ROWS, KEYS]`` state tile in FP32."""
     head64 = head.to(tl.int64)
@@ -1101,6 +1101,7 @@ def retained_batched_prepare_kernel(
                 DIM,
                 KEYS,
                 ROWS,
+                EXPLICIT_FMA=False,
             )
 
 
@@ -1234,4 +1235,5 @@ def retained_batched_materialize_kernel(
                 DIM,
                 KEYS,
                 ROWS,
+                EXPLICIT_FMA=False,
             )

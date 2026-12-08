@@ -992,7 +992,8 @@ class retained_batched_commit:
         sd = smem.allocate_tensor(
             Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
         )
-        sw = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
+        warps = const_expr(self.threads // 32)
+        sw = smem.allocate_tensor(Int32, cute.make_layout((warps,)), byte_alignment=16)
         su_base = _smem_addr(su)
         sk_base = _smem_addr(sk)
         sd_base = _smem_addr(sd)
@@ -1124,12 +1125,8 @@ class retained_batched_commit:
                 if lane_id == Int32(0):
                     _sts_i32(sw_base + warp_id * Int32(4), warp_mask)
                 cute.arch.sync_threads()
-                listed_mask = (
-                    _lds_i32(sw_base)
-                    | _lds_i32(sw_base + Int32(4))
-                    | _lds_i32(sw_base + Int32(8))
-                    | _lds_i32(sw_base + Int32(12))
-                )
+                for w in cutlass.range_constexpr(warps):
+                    listed_mask = listed_mask | _lds_i32(sw_base + Int32(w * 4))
 
             if in_batch:
                 begin = Int64(begin_raw)
@@ -1291,7 +1288,7 @@ class retained_batched_commit:
                     pages = _ldg_u64(layer_desc + Int64(_PAGES * 8))
 
                     w = Int32(0)
-                    while w < Int32(4):
+                    while w < Int32(warps):
                         mask = _lds_i32(sw_base + w * Int32(4))
                         while mask != Int32(0):
                             bit = _ctz32(mask)
@@ -1627,7 +1624,7 @@ def cutedsl_batched_commit_eligible(
     records: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
 ) -> bool:
     """Return True when inputs match the CuTe DSL 128-dim aligned fold fast path."""
-    # SMEM budget: 3 * capacity * 128 * 4B + 512B <= 48.5 KiB keeps >= 4 CTAs/SM.
+    # SMEM budget: 3 * capacity * 128 * 4B + 384B (min_blocks_per_mp=6 for capacity <= 16, 4 for 17..32).
     if head_dim != _DIM or history_capacity > 32:
         return False
     publishers = (batch + _THREADS - 1) // _THREADS
