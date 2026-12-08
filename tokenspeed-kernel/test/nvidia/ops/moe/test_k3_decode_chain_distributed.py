@@ -44,7 +44,7 @@ from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
 
 TOP_K, TP = 16, 8
 # Decode graph row counts at verify widths 1, 5 and 8, up to the chain's 64.
-BATCHES = (*range(1, 9), 10, 16, 20, 24, 32, 40, 56, 63, 64)
+BATCHES = (*range(1, 9), 10, 16, 20, 24, 32, 40, 48, 56, 63, 64)
 I_RANK, SHARED_RANK = 3072 // TP, 6144 // TP
 BETA, LINEAR_BETA, SCALE, EPS = 4.0, 25.0, 2.5, 1e-5
 # FP32 logits agree to ~1e-7; tokens whose 16th and 17th choices are closer may differ.
@@ -775,7 +775,7 @@ def _shards(batch, device, step):
 
 # Row counts of consecutive layer-chain steps: every count, crossing the
 # experts' B<=8 / B>8 modes and the o-projection's two-shot (B>32) both ways.
-LAYER_SEQUENCE = (64, 1, 32, 63, 8, 16, 2, 3, 40, 4, 5, 6, 7, 24, 10, 56, 20, 64, 1)
+LAYER_SEQUENCE = (64, 1, 32, 63, 8, 16, 2, 3, 40, 4, 5, 6, 7, 24, 10, 56, 20, 48, 64, 1)
 assert set(LAYER_SEQUENCE) == set(BATCHES)
 for limit in (8, 32):
     pairs = list(zip(LAYER_SEQUENCE, LAYER_SEQUENCE[1:]))
