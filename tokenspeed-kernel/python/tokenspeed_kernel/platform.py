@@ -384,14 +384,12 @@ class Platform:
     def override(cls, platform: PlatformInfo) -> None:
         """Override platform detection (for testing/debugging)."""
         cls._instance = platform
-        _clear_pdl_enabled()
 
     @classmethod
     def reset(cls) -> None:
         """Reset cached platform (for testing)."""
         cls._instance = None
         _detect_cuda_nvlink_topology.cache_clear()
-        _clear_pdl_enabled()
 
 
 def current_platform() -> PlatformInfo:
@@ -451,10 +449,12 @@ def max_active_ctas(kernel) -> int:
 # Whether PDL is requested: by default, or as last set through
 # ``pdl_enabled(overwrite)``.
 _pdl_requested = True
-# The request resolved on the current platform. Cleared whenever the request or
-# the platform changes, so a value resolved under ``Platform.override`` does not
-# outlive the override.
-_pdl_enabled: bool | None = None
+# The request resolved on ``_pdl_platform``. It is resolved again whenever the
+# request changes or the current platform is another object, however the
+# platform was swapped (``Platform.override``/``reset`` or a test assigning
+# ``Platform._instance``), so a value never outlives its platform.
+_pdl_enabled = False
+_pdl_platform: PlatformInfo | None = None
 
 
 def pdl_enabled(overwrite: bool | None = None) -> bool:
@@ -468,19 +468,15 @@ def pdl_enabled(overwrite: bool | None = None) -> bool:
         Whether PDL is requested and the current platform supports it (NVIDIA
         Hopper or newer).
     """
-    global _pdl_requested, _pdl_enabled
+    global _pdl_requested, _pdl_enabled, _pdl_platform
+    platform = current_platform()
     if overwrite is not None:
         _pdl_requested = bool(overwrite)
-        _pdl_enabled = None
-    if _pdl_enabled is None:
-        _pdl_enabled = _pdl_requested and current_platform().is_hopper_plus
+        _pdl_platform = None
+    if platform is not _pdl_platform:
+        _pdl_enabled = _pdl_requested and platform.is_hopper_plus
+        _pdl_platform = platform
     return _pdl_enabled
-
-
-def _clear_pdl_enabled() -> None:
-    """Drop the resolved PDL default after the platform changes."""
-    global _pdl_enabled
-    _pdl_enabled = None
 
 
 def resolve_enable_pdl(enable_pdl: bool | None) -> bool:

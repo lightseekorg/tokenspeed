@@ -76,5 +76,20 @@ def test_platform_override_re_resolves_the_default(
     assert pdl_enabled() == host_platform.is_hopper_plus
 
 
+def test_swapped_platform_instance_re_resolves_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+    h100_platform: PlatformInfo,
+    mi350_platform: PlatformInfo,
+) -> None:
+    # Tests that assign Platform._instance directly bypass override/reset; the
+    # default must still follow the platform it is read on.
+    monkeypatch.setattr(Platform, "_instance", h100_platform)
+    assert pdl_enabled(True)
+    monkeypatch.setattr(Platform, "_instance", mi350_platform)
+    assert not pdl_enabled()
+    monkeypatch.setattr(Platform, "_instance", h100_platform)
+    assert pdl_enabled()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
