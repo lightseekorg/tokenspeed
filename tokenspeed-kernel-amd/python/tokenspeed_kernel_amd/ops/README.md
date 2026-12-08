@@ -4883,3 +4883,44 @@ Each CTA walks the stages in plan order and runs its tasks of each stage. A
 stage reads only regions that earlier stages write, so the launch cannot
 deadlock. A task issues its weight loads before it polls its
 inputs. Thus weights stream while earlier stages compute.
+
+### gfx120x decode monokernels
+
+`ops/gfx120x/monokernel/` holds the RDNA4 building blocks: the mailbox
+(wave32, one pair per lane), the MXFP4 GEMV over an activation that each CTA
+expands to int8 in LDS once (`mx.py`), and the RMS norm (`norm.py`). The plan
+and the device schedule are gfx950's. `qwen3_5/` has the layer kernels of the
+dense Qwen3.5 decoder: `gluon_qwen3_5_delta_layer_gfx120x` (Gated DeltaNet)
+and `gluon_qwen3_5_attention_layer_gfx120x` (full attention).
+
+#### Contract
+
+- MXFP4 weights (`[N, K/8]` int32 packed E2M1 and `[N, K/32]` UE8M0 scales),
+  BF16 activations, a BF16 paged KV cache, FP32 recurrent state; 1 to
+  `MAX_ROWS` requests of one token each.
+- The kernels follow the regular path's math and rounding points, but sum
+  in another order (norms, attention splits, the recurrence). The new
+  residual, the V rows and the conv state match the regular kernels exactly;
+  the layer outputs, the K rows and the recurrent state match within the
+  tests' tolerances.
+- A launch has 64 CTAs of 16 warps with `waves_per_eu=8`, two per WGP, all
+  resident at the same time.
+- The caller owns the mailbox scratch buffer, the step counter and the shared
+  workspace (`scratch_pairs`, `WORKSPACE_BYTES`).
+
+#### Algorithm
+
+Every GEMV stage runs 32-row tasks (64 for the paired gate and up rows), so a
+weight streams from memory once, and a task's epilogue publishes its rows as
+one MXFP4 group of the next stage's input. A layer of two or more rows runs as
+two launches: through the recurrence or attention, then the output projection
+and the MLP.
+
+A layer of one row is memory-bound and runs as one launch. `COMPUTE_CTAS`
+CTAs, one per WGP, compute. The CTAs of the remaining WGPs only read: they
+follow the compute CTAs' progress word and bring the next weights into the
+memory-side cache within `LEAD_BYTES`, so the memory bus stays busy while a
+stage hands its output on. They continue into the next layer's first weight
+and leave their position for that layer's launch. The attention layer's
+readers also read the request's KV cache after the first projection, up to
+`SPREAD_TOKENS` of context; beyond that, every CTA takes an attention task.
