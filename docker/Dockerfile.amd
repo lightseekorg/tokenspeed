@@ -44,4 +44,8 @@ RUN MAX_JOBS=${MAX_JOBS} \
     python3 test/ci_system/verify_rocm_stack.py mooncake \
         tokenspeed-kernel/python/requirements/rocm-thirdparty.txt
 
+# Memory-saver preload and Torch must load the same HIP/HSA runtime objects.
+RUN python3 test/ci_system/verify_rocm_stack.py runtime /opt/tokenspeed-rocm-runtime
+ENV LD_LIBRARY_PATH=/opt/tokenspeed-rocm-runtime:/opt/tokenspeed-rocm-runtime/torch:${LD_LIBRARY_PATH}
+
 CMD ["/bin/bash"]
