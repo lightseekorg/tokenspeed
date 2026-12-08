@@ -485,6 +485,7 @@ def _store_decode_tile(
     SITU_BETA: gl.constexpr,
     SITU_LINEAR_BETA: gl.constexpr,
     ACTIVATION_REDUCTION_N: gl.constexpr,
+    Y_CACHE_MODIFIER: gl.constexpr = "",
 ):
     """Finish one N tile of a multi-tile decode program with register stores.
 
@@ -540,6 +541,7 @@ def _store_decode_tile(
         Y + rows.to(gl.int64)[:, None] * stride_y_m + offs_n[None, :] * stride_y_n,
         out,
         mask=row_mask[:, None] & (offs_n[None, :] < yN),
+        cache_modifier=Y_CACHE_MODIFIER,
     )
 
 
@@ -626,6 +628,7 @@ def _matmul_decode(
     N_TILES: gl.constexpr = 1,
     W_KPLANE_ROWS: gl.constexpr = 0,
     W_CACHE_MODIFIER: gl.constexpr = "",
+    Y_CACHE_MODIFIER: gl.constexpr = "",
 ):
     # Decode is a small-M, M-ragged MoE GEMM with a fixed baseline schedule.
     gl.static_assert(
@@ -909,6 +912,7 @@ def _matmul_decode(
                         SITU_BETA,
                         SITU_LINEAR_BETA,
                         ACTIVATION_REDUCTION_N,
+                        Y_CACHE_MODIFIER,
                     )
                     acc = gl.zeros(
                         (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout
@@ -968,6 +972,7 @@ def _matmul_decode(
                     SITU_BETA,
                     SITU_LINEAR_BETA,
                     ACTIVATION_REDUCTION_N,
+                    Y_CACHE_MODIFIER,
                 )
                 acc = gl.zeros(
                     (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout
@@ -1081,6 +1086,7 @@ def _matmul_decode(
             y_desc,
             [off_m.to(gl.int32), (OUT_BLOCK_N * pid_n).to(gl.int32)],
             out_smem,
+            cache_modifier=Y_CACHE_MODIFIER,
         )
         gl.amd.cdna5.tdm.async_wait(0)
 
