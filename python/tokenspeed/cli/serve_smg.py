@@ -261,7 +261,7 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
 
 
 def _gateway_args_with_default_policy(
-    gateway_args: list[str], engine_count: int = 1
+    gateway_args: list[str], engine_count: int
 ) -> list[str]:
     """Front smg's backend with the ``passthrough`` routing policy, or with
     ``round_robin`` across an attention-DP engine's replicas.
@@ -738,7 +738,7 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
 
 
 def _gateway_args_with_defaults(
-    gateway_args: list[str], tokenizer: str | None = None, engine_count: int = 1
+    gateway_args: list[str], engine_count: int, tokenizer: str | None = None
 ) -> list[str]:
     gateway_args = _gateway_args_with_default_port(gateway_args)
     gateway_args = _gateway_args_with_default_reasoning_parser(gateway_args, tokenizer)
@@ -1131,7 +1131,7 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
     except ServeConfigError as error:
         sys.stderr.write(f"ts serve: {error}\n")
         sys.exit(2)
-    gateway_args = _gateway_args_with_defaults(gateway_args, tokenizer, layout.count)
+    gateway_args = _gateway_args_with_defaults(gateway_args, layout.count, tokenizer)
     gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
     user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
     user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
