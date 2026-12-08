@@ -74,6 +74,18 @@ _DENSE_M64_SPLIT_MAX_N = 4096
 # Seven keeps the shared gate/up's split 8; the 1536-deep 2304-column
 # projection, which a split slows, stays whole.
 _DENSE_M64_SPLIT_MIN_K_TILES = 7
+# The K3.1 TP8 decode projections the 64-row tile gives 32 columns instead
+# run 32-row tiles of 32 columns through 32 rows and of 64 columns from 33,
+# their row tiles adjacent on one XCD, on the same K tiles and split, so
+# every output keeps its sum (cold weights, MI455X: qkvfab 24/48/64 rows
+# 10.55/10.83/11.66 -> 7.90/10.22/10.75 us, o_proj 4.28/4.71/4.20 ->
+# 3.26/3.79/3.95, latent up 6.66/6.88/7.82 -> 4.95/6.36/6.73, q_b/wq_b
+# 4.12/4.72/5.50 -> 3.32/3.95/3.95, shared down 3.29/4.75/5.01 ->
+# 3.13/3.56/3.65).
+_DENSE_M32_WEIGHTS = frozenset(
+    {(6288, 7168), (7168, 3584), (7168, 1536), (6400, 1536), (7168, 768)}
+)
+_DENSE_M32_NARROW_MAX_M = 32
 # 1-16 rows run one 16-row tile per program, and through this many columns
 # 16 x 64 tiles split K by the same rule, on 256-deep K tiles when each split
 # still gets _DENSE_M64_SPLIT_MIN_K_TILES of them (6-12 rows: shared gate/up
@@ -999,6 +1011,25 @@ def _dense_m64_tiles(
     return 32, 256 if k % 256 == 0 else 128, _WARP_BASES_4, None
 
 
+def _dense_m64_launch(
+    m: int, k: int, n: int
+) -> tuple[int, int, int, tuple[tuple[int, int], ...], int | None, int]:
+    """Return ``(block_m, block_n, block_k, warp_bases, split_k, num_xcds)``
+    for 17-64 rows: ``_dense_m64_tiles``' 64-row tile, or for
+    ``_DENSE_M32_WEIGHTS`` 32-row tiles over the same K tiles and split.
+
+    A ``split_k`` of None leaves the split to ``_dense_split_k``.
+    """
+    block_n, block_k, warp_bases, split_k = _dense_m64_tiles(k, n)
+    if (n, k) not in _DENSE_M32_WEIGHTS:
+        return 64, block_n, block_k, warp_bases, split_k, 1
+    if split_k is None:
+        # The split the 64 x 32 grid takes, which fixes every output's sum.
+        split_k = _dense_split_k(n, block_n, k // block_k, _DENSE_BUFFERS)
+    block_n = 32 if m <= _DENSE_M32_NARROW_MAX_M else 64
+    return 32, block_n, block_k, _WARP_BASES_4, split_k, _LARGEM_NUM_XCDS
+
+
 def _dense_m16_tiles(
     k: int, n: int
 ) -> tuple[int, int, tuple[tuple[int, int], ...], int | None]:
@@ -1190,17 +1221,20 @@ def gluon_wmma_tdm_dense_gfx1250(
         _launch_dense_mid_m(A, B, out, split_k)
         return out
     if _use_dense_m64_tile(m):
-        block_n, block_k, warp_bases, m64_split = _dense_m64_tiles(k, n)
+        block_m, block_n, block_k, warp_bases, m64_split, num_xcds = (
+            _dense_m64_launch(m, k, n)
+        )
         _launch_wmma_tdm_dense_tiles(
             A,
             B,
             out,
-            block_m=64,
+            block_m=block_m,
             block_n=block_n,
             block_k=block_k,
             warp_bases=warp_bases,
             split_k=m64_split if split_k is None else split_k,
             num_buffers=_DENSE_BUFFERS,
+            num_xcds=num_xcds,
         )
         return out
     block_n, block_k, warp_bases, m16_split, num_buffers = _dense_m16_launch(k, n)
@@ -2032,17 +2066,21 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
             "for output columns inside the projection"
         )
     if _use_dense_m64_tile(A.shape[0]):
-        # 6288 columns leave a 16-column tail in the last 32-column tile.
+        # 6288 columns leave a 16-column tail in the last column tile.
+        block_m, block_n, block_k, warp_bases, split_k, num_xcds = _dense_m64_launch(
+            A.shape[0], 7168, 6288
+        )
         _launch_wmma_tdm_dense_tiles(
             A,
             B,
             out,
-            block_m=64,
-            block_n=32,
-            block_k=256,
-            warp_bases=_WARP_BASES_4,
-            split_k=1,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            warp_bases=warp_bases,
+            split_k=split_k,
             num_buffers=_DENSE_BUFFERS,
+            num_xcds=num_xcds,
         )
         return out
     block_n, block_k, warp_bases, split_k = _dense_m16_tiles(7168, 6288)
