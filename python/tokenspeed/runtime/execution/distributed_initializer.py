@@ -185,13 +185,15 @@ class DistributedInitializer:
         before_memory_profile: Callable[[], None] | None = None,
     ) -> float:
         torch.get_device_module(config.device).set_device(config.gpu_id)
-        if config.device == "cuda" and current_platform().is_amd:
+        if config.device == "cuda" and current_platform().is_cdna4:
             # The HSA runtime allocates kernel scratch on demand, outside the
             # caching allocator. Under memory pressure the allocator keeps
             # every byte it freed cached, and the next launch that needs more
             # scratch aborts with HSA_STATUS_ERROR_OUT_OF_RESOURCES. Capping
             # the allocator 2 GiB short of the device keeps that much free:
             # past the cap it releases cached blocks and retries instead.
+            # Measured on gfx950, where 2 GiB is 0.7% of the memory; other
+            # AMD GPUs keep their whole memory.
             total = torch.cuda.get_device_properties(config.gpu_id).total_memory
             torch.cuda.set_per_process_memory_fraction(
                 1 - (2 << 30) / total, config.gpu_id
