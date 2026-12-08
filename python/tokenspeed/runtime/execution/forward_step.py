@@ -1712,7 +1712,8 @@ class ForwardStepRunner:
                     allow_defer=(
                         ctx.forward_mode.is_decode()
                         and ctx.num_extends == 0
-                        and ctx.output_layout.decode_width == 4
+                        and ctx.output_layout.decode_width
+                        == self.config.spec_num_tokens
                     ),
                 )
             self.attn_backend.commit_state_after_acceptance(

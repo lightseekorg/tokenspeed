@@ -622,8 +622,9 @@ pub struct LoopConfig {
     pub controls: ControlConfig,
     /// The batch log's settings.
     pub batch_log: BatchLogConfig,
-    /// The scheduler records KV cache events: every rank drains them each
-    /// round, and the rank with a publisher sends them.
+    /// This rank's scheduler records KV cache events and drains them once per
+    /// round; in serving, only the replica leader with an active publisher
+    /// enables this.
     pub kv_events: bool,
     /// An EPD prefill node: a request whose images an encode node embeds
     /// waits for the embeddings before it is scheduled. Its first stage
@@ -873,6 +874,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(delay) = &config.prefill_delay {
             tracing::info!(?delay, "prefill delay gate on");
         }
+        assert!(
+            subsystems.kv_events.is_none() || config.kv_events,
+            "a KV event publisher requires LoopConfig.kv_events = true"
+        );
         let epd_gate = config
             .epd_admission
             .filter(|_| outputs.role() == crate::output::Role::Decode)

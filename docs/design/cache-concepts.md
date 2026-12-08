@@ -3239,6 +3239,43 @@ not require a GDN component. Recurrent shapes and replay settings are read
 only when that component exists; a recurrent layer label without matching
 linear-attention geometry still fails during recipe construction.
 
+### Splitting a KPool selection over attention-TP ranks
+
+Attention TP shards the attention heads, not the indexer: every rank of the
+attention-TP group projects the same index queries over the whole index
+cache, so a replicated selection repeats the same work on every rank.
+`KPoolRuntime` (GLM-5.3-Flash) splits it instead, with the group as its one
+parameter; a group of one rank selects every row whole.
+
+* **Prefill splits rows.** Rank `r` of `P` selects plan rows `r, r + P, ...`
+  (`KPoolRowShare`, built once per forward with the plan): a row's cost
+  follows its visible pools, and striding gives every rank the same mix of
+  each request's rows, whatever the batch's prefixes. It selects them as
+  request-local pool ids (`kpool_prefill_select_pools`); one all-gather of
+  the ids (2 KiB a row, a quarter of the expanded slots) puts every row on
+  every rank, and each rank expands them to FlatKV slots
+  (`kpool_expand_pools`). The selection treats rows independently under the
+  batch's `max_num_pools`, so a row selects what the whole batch selects
+  for it.
+* **Decode splits each row's pages.** A decode round has too few rows
+  (requests times the verify width) to share, over long histories. Rank `r`
+  scores every row's index pages `r, r + P, ...` and keeps their best
+  `topk_pools` with scores (`kpool_decode_select_candidates`); one
+  all-gather of the `(pool, score)` records and a merge on every rank
+  (`dsa_merge_candidates`) select each row's best `topk_pools`, which each
+  rank expands (`kpool_decode_expand_pools`). A rank scores a pool as the
+  whole-row scorer does, so the merge selects the whole row's pools. The row count is static per captured graph, so whether a round
+  splits, and its collective, are fixed per graph and equal on every rank.
+* **Exactness.** Either split selects the set of pools the replicated
+  selection does, except pools whose FP32 scores tie a row's
+  `topk_pools`-th within rounding. The gfx950 scorers round a row's scores
+  with its place in a tile, and the radix selectors break exact ties in
+  arrival order, so the replicated selection already swaps such pools
+  between ranks and runs (about one pool in one row of a thousand on random
+  keys); a split hands every rank the same selection instead. Neither
+  fixes the order of a row's pools, which the radix selectors emit in a
+  run-dependent order.
+
 ## Code placement
 
 * Prefix-matching code (prefix hashing, match/lookup, reuse boundaries) lives
@@ -3803,6 +3840,13 @@ The runtime retires replay before reading or reusing its old State block or
 request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
+
+With retained GDN history, the two banks track ownership and accepted
+counts while the records themselves follow resident request slots. Each
+record holds FP32 normalized keys, corrections, and one log decay per
+value head. The cache recipe reserves that storage for all resident slots
+before sizing the arena. Retirement folds the records into the same dense
+State pages used for snapshots and transfers.
 
 ## Hybrid recovery eviction
 
