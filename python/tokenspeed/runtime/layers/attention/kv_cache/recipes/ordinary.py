@@ -284,12 +284,20 @@ class OrdinaryRecipe(CacheRecipe):
         else:
             config = self.draft_attn_config
             local_layer_id = layer_id - self.num_target_layers
-        return _config_layer_fields(
+        fields = _config_layer_fields(
             config,
             prefix_granularity=self.prefix_granularity,
             layer_id=layer_id,
             local_layer_id=local_layer_id,
             occurrence=occurrence,
+        )
+        if group_id != DRAFT_SLIDING_ATTENTION:
+            return fields
+        # Groups share a plane by occurrence, and a plane gives one page
+        # stride per group. A draft window page differs in size from the
+        # target pages at the same occurrence, so it gets planes of its own.
+        return tuple(
+            replace(field, plane_id=f"draft.{field.plane_id}") for field in fields
         )
 
     # ---- capacity: logical token caps after resident storage sizing ----
