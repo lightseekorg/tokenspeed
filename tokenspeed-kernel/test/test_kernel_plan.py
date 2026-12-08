@@ -634,6 +634,7 @@ def test_moe_apply_forwards_or_rejects_routing_staged(
         expert_id_repeats=False,
         fast_math=False,
         combine_order="rank",
+        features=frozenset(),
         solution="reference",
     )
     x = torch.arange(12).float().reshape(3, 4)
