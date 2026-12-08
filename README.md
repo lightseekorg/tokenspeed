@@ -3,7 +3,7 @@
 </p>
 
 [![Publish nightly](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml/badge.svg)](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml)
-[![Documentation](https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/assets/badges/documentation.svg)](https://lightseek.org/tokenspeed)
+[![Documentation](https://raw.githubusercontent.com/lightseekorg/tokenspeed/7310f728ba0460891ee3bcddc8e8881d7afd3287/assets/badges/documentation.svg)](https://lightseek.org/tokenspeed)
 
 TokenSpeed is a speed-of-light LLM inference engine designed for **agentic workloads**, with TensorRT-LLM-level performance and vLLM-level usability. The goal is to be the most performant inference engine for production agentic workloads.
 
