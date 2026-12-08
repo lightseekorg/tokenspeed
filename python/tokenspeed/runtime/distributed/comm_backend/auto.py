@@ -853,10 +853,11 @@ class AutoBackend(CommBackend):
         if (
             current_platform().is_cdna4
             and len(group) in (4, 8)
-            and not self._group_spans_nodes(group)
+            and self._iris_reaches(group)
             and not self._force_deterministic_rsag()
         ):
-            # broadcast_from_first_rank routes these groups to Iris.
+            # broadcast_from_first_rank routes these groups to Iris; a world
+            # the Iris heap cannot map keeps the generic broadcast.
             return self._iris.prepare_broadcast(group, cap_bytes)
         if len(group) < 2 or not current_platform().is_nvidia:
             return False
