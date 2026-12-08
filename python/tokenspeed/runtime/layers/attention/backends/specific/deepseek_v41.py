@@ -946,6 +946,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_selections.clear()
         self._prepared_swa_writes.clear()
         self._index_geometry.clear()
+        self._prefill_indices.clear()
         self._decode_schedules.clear()
         self._local_decode_selections.clear()
         if not 0 <= num_extends <= bs:
