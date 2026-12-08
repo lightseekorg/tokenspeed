@@ -4122,6 +4122,34 @@ class DeepseekV41Model(nn.Module):
             done.record(self.aux_stream)
         return done
 
+    def _engram_prefetch(
+        self,
+        next_layer_id: int,
+        state: V41RowState,
+        *,
+        stage_end: int,
+    ) -> EngramPrefetch | None:
+        """Build a prefetch request when the next layer serves MXFP8 rows.
+
+        Args:
+            next_layer_id: Index of the following layer in ``self.layers``.
+            state: Current stage row state supplying Engram hash IDs.
+            stage_end: Exclusive upper layer bound for the current stage.
+
+        Returns:
+            An ``EngramPrefetch`` for ``self.layers[next_layer_id]`` when it
+            falls inside ``stage_end`` and serves MXFP8 rows, or None.
+        """
+        if next_layer_id >= stage_end:
+            return None
+        next_engram = self.layers[next_layer_id].engram
+        if next_engram is None:
+            return None
+        next_hashes = state.hashes[:, next_engram.layer_hash_index]
+        if not next_engram.serves_mxfp8_rows(next_hashes):
+            return None
+        return EngramPrefetch(next_engram, next_hashes)
+
     def _run_layer(
         self,
         layer: DeepseekV41DecoderLayer,
@@ -4167,11 +4195,9 @@ class DeepseekV41Model(nn.Module):
             if layer.layer_id + 1 < stage_end
             else None
         )
-        engram_prefetch = None
-        if next_engram is not None:
-            next_hashes = state.hashes[:, next_engram.layer_hash_index]
-            if next_engram.serves_mxfp8_rows(next_hashes):
-                engram_prefetch = EngramPrefetch(next_engram, next_hashes)
+        engram_prefetch = self._engram_prefetch(
+            layer.layer_id + 1, state, stage_end=stage_end
+        )
         hidden, pre_mix, pending_post, tap, next_rows = layer(
             hidden,
             pre_mix,
@@ -4418,11 +4444,12 @@ class DeepseekV41Model(nn.Module):
             return hidden, captured
         ctx.attn_backend.begin_indexer_stage()
         pending_post = None
+        engram_rows = None
         if self._decoder_starts_at_source(ctx):
             # The encoder already wrote global KV and captured the source input tap.
             counts = self.decoder_collective_counts(ctx, state.rows)
             with report_collective_sizing(ctx, state.rows, counts):
-                h, pre_mix, post, _, _ = self.layers[start](
+                h, pre_mix, post, _, engram_rows = self.layers[start](
                     h,
                     pre_mix,
                     state.positions,
@@ -4431,7 +4458,9 @@ class DeepseekV41Model(nn.Module):
                     pending_post=None,
                     allow_ffn_reduce_fusion=False,
                     capture_input=False,
-                    engram_prefetch=None,
+                    engram_prefetch=self._engram_prefetch(
+                        start + 1, state, stage_end=len(self.layers)
+                    ),
                     decoder_view=ctx.attn_backend.decoder_view(),
                 )
                 if post is not None:
@@ -4440,7 +4469,6 @@ class DeepseekV41Model(nn.Module):
         if layers:
             counts = self.decoder_collective_counts(ctx, state.rows)
             with report_collective_sizing(ctx, state.rows, counts):
-                engram_rows = None
                 for layer in layers:
                     h, pre_mix, pending_post, engram_rows = self._run_layer(
                         layer,
