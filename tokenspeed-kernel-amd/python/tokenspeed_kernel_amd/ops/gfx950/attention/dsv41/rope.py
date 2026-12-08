@@ -30,7 +30,19 @@ _NUM_WARPS = 4
 __all__ = ["launch_gluon_dsv41_rope_inplace_gfx950"]
 
 
-@gluon.jit(do_not_specialize=("x_token_stride", "x_head_stride", "heads"))
+def _rope_metadata(grid, kernel, args):
+    rows = grid[0] * args["heads"]
+    return {
+        "name": kernel.name,
+        # Each row's rotated values are read and written in place.
+        "bytes": 2 * rows * args["ROTARY_DIM"] * args["x"].element_size(),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_rope_metadata,
+    do_not_specialize=("x_token_stride", "x_head_stride", "heads"),
+)
 def gluon_dsv41_rope_inplace_gfx950(
     x,
     positions,

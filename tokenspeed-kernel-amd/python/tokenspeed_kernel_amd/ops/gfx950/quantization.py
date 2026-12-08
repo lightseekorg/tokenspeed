@@ -248,7 +248,19 @@ def _ue8m0_group32_codes(groups):
     return (groups * inverse[:, None]).to(gl.float8e4nv), exponent
 
 
-@gluon.jit(do_not_specialize=("x_stride",))
+def _silu_and_mul_group32_metadata(grid, kernel, args):
+    rows = grid[0]
+    inner = args["I"]
+    return {
+        "name": kernel.name,
+        # BF16 gate and up in, E4M3 out, one UE8M0 byte per group.
+        "bytes": rows * inner * (4 + 1) + rows * (inner // 32),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_silu_and_mul_group32_metadata, do_not_specialize=("x_stride",)
+)
 def gluon_silu_and_mul_fp8_group32_ue8m0_gfx950(
     x,
     q,
@@ -331,7 +343,18 @@ def launch_gluon_silu_and_mul_fp8_group32_ue8m0_gfx950(
     return q, scales
 
 
-@gluon.jit(do_not_specialize=("x_stride",))
+def _rmsnorm_group32_metadata(grid, kernel, args):
+    rows = grid[0]
+    k = args["K"]
+    return {
+        "name": kernel.name,
+        # BF16 rows and weight in; BF16 rows, E4M3 codes and one UE8M0 byte per
+        # group out.
+        "bytes": rows * k * (2 + 2 + 1) + k * 2 + rows * (k // 32),
+    }
+
+
+@gluon.jit(launch_metadata=_rmsnorm_group32_metadata, do_not_specialize=("x_stride",))
 def gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
     x,
     weight,
@@ -352,10 +375,10 @@ def gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
     lane = gl.arange(0, 32, layout=gl.SliceLayout(0, layout))
     column = group[:, None] * 32 + lane[None, :]
     live = group < K // 32
-    values = cdna4.buffer_load(x + row * x_stride, column, mask=live[:, None]).to(
-        gl.float32
-    )
-    w = cdna4.buffer_load(weight, column, mask=live[:, None]).to(gl.float32)
+    values = cdna4.buffer_load(
+        x + row * x_stride, column, mask=live[:, None], other=0.0
+    ).to(gl.float32)
+    w = cdna4.buffer_load(weight, column, mask=live[:, None], other=0.0).to(gl.float32)
     inverse = gl.rsqrt(gl.sum(gl.sum(values * values, 1), 0) / K + EPS)
     rounded = (values * inverse * w).to(gl.bfloat16)
     cdna4.buffer_store(rounded, normalized + row * K, column, mask=live[:, None])
