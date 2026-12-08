@@ -91,7 +91,6 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     STATE_TABLE_SLOTS,
     InForwardStateCheckpoints,
     compute_group_state_block_indices,
-    compute_state_block_indices,
     in_forward_state_checkpoints,
     scan_checkpoint_plan,
 )
