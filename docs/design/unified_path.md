@@ -1075,16 +1075,18 @@ one replay decision on every rank that runs the round's collectives: no
 attention DP, no pipeline. Tensor- and expert-parallel ranks run the same
 round, so they replay alike.
 
-A block drafter (DFlash, DSpark) over an MLA draft writes the round's draft
-context K/V eagerly, as its rows follow the round's tokens, and replays the
-block draft: the block forward and the proposal sampling, recorded per
-request count. The block rows of an MLA draft are decode rows whatever the
-round, so before a replay the host stages the block-end lengths and positions
-and refreshes the draft decode metadata over the graph's fixed buffers
-(`for_graph_replay`), as the decode graph's refresh does; the graph fills the
-block-end lengths in place, and the attention stays at its breaks. A round
-replays under the same conditions as Eagle's decode steps: a pure extend at a
-captured count, no attention DP, query shard or pipeline.
+A block drafter (DFlash, DSpark) writes the round's draft context K/V
+eagerly, as its rows follow the round's tokens, and replays the block draft:
+the block forward and the proposal sampling, recorded per request count. The
+block forward reads the draft's decode metadata whatever the round (an MLA
+draft's block rows are decode rows; an MHA draft's block decode ignores the
+extend count), so before a replay the host stages the block-end lengths and
+positions and refreshes the draft decode metadata over the graph's fixed
+buffers (`for_graph_replay`), as the decode graph's refresh does; the graph
+fills the block-end lengths in place, and the attention stays at its breaks.
+The capture, the staging and the eager block draft use the same extend
+count. A round replays under the same conditions as Eagle's decode steps: a
+pure extend at a captured count, no attention DP, query shard or pipeline.
 
 A one-layer draft whose rows meet only at attention (the MTP heads of Qwen3.5
 and Qwen4-Exp, each a `SplitExtendDraft`) splits its extend rounds. A row's
