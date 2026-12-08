@@ -152,8 +152,15 @@ class RankWorkers:
             )
 
     def _stop(self) -> None:
+        if self.outbox is None:
+            return
         for process in self.processes:
             if process.is_alive():
                 process.kill()
             process.join()
+            process.close()
+        for channel in [*self.inboxes, self.outbox]:
+            channel.close()
+            # A killed rank leaves its inbox unread; exiting must not wait to flush it.
+            channel.cancel_join_thread()
         self.processes, self.inboxes, self.outbox = [], [], None
