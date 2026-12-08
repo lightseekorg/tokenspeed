@@ -449,9 +449,9 @@ def test_padding_rows_without_experts_leave_the_live_rows_unchanged(
     k3_experts, rows, live, do_finalize
 ):
     """A padded graph's filler rows (NaN here) routed to no expert (ids -1, as
-    the bounded top-k gives them) leave the live rows' expert outputs bit for
-    bit those of the same rows when the filler takes experts of its own (the
-    first 16, as the unbounded top-k routes a NaN row)."""
+    the bounded top-k gives them) leave the live rows' expert outputs
+    bit-for-bit identical to those of the same rows when the filler takes
+    experts of its own (the first 16, as the unbounded top-k routes a NaN row)."""
     w = k3_experts
     x = _activations(rows, w.hidden_size, seed=rows) * 4
     x[live:] = float("nan")
