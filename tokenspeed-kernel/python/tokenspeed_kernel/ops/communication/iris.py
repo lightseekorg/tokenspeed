@@ -145,6 +145,52 @@ def iris_symmetric_heap(group: dist.ProcessGroup, rank: int, device: torch.devic
     return context, IrisGroup(context, group, rank, device)
 
 
+def create_iris_row_shards(
+    shapes: list[tuple[int, int]], device: torch.device
+) -> tuple[object, list[torch.Tensor], torch.Tensor, list[int]]:
+    """Allocate uint8 row shards that every world rank can read, in a
+    dedicated Iris heap; every world rank calls it with the same shapes.
+
+    Returns:
+        ``(context, shards, bases, offsets)``; see ``iris_mxfp8_row_gather``.
+    """
+    from tokenspeed_kernel.ops.communication._iris.row_gather import (
+        create_row_shards,
+    )
+
+    return create_row_shards(shapes, device)
+
+
+def iris_mxfp8_row_gather(
+    bases: torch.Tensor,
+    shard_offset: int,
+    rows_per_rank: int,
+    n_rows: int,
+    dim: int,
+    indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather canonical packed MXFP8 rows of a table row-sharded over Iris
+    heaps (``create_iris_row_shards``), reading each row from its owner.
+
+    Args:
+        bases: Every rank's heap base, as returned with the shards.
+        shard_offset: The table's shard offset in every heap.
+        rows_per_rank: Rows a shard holds; rank r owns rows from r * rows_per_rank.
+        n_rows: Global rows; other ids give zero codes and floor scales.
+        dim: Codes a row, a multiple of 256; scales follow, dim / 32 bytes.
+        indices: CUDA int32/int64 ``[tokens, columns]`` row ids.
+
+    Returns:
+        E4M3 codes ``[tokens, columns * dim]`` and UE8M0 scales
+        ``[tokens, columns * dim / 32]``.
+    """
+    from tokenspeed_kernel.ops.communication._iris.row_gather import (
+        iris_mxfp8_row_gather as gather,
+    )
+
+    return gather(bases, shard_offset, rows_per_rank, n_rows, dim, indices, None, None)
+
+
 def iris_maps_world() -> bool | None:
     """``discover_iris_world``'s cached answer, or None before it ran."""
     from tokenspeed_kernel.ops.communication._iris import maps_world
