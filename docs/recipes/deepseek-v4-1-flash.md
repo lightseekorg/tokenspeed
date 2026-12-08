@@ -178,23 +178,29 @@ lifetime.
 
 To share the tables, follow these steps:
 
-1. Start every instance with the same checkpoint, revision, Engram table
-   layout, `--engram-group-size` (the total number of participating GPUs), and
-   `--engram-group-store`, where the workers meet at startup: a fresh directory
-   on a file system they all see or, when their hosts share no file system,
-   `tcp://HOST:PORT` of a store server. For each group launch, start a fresh
-   server before the group's instances and keep it running until they have
-   loaded:
+1. If the participating hosts do not share a file system, start a fresh TCP
+   store server on the store host for each group launch before starting the
+   instances, and keep it running until all instances have loaded:
 
    ```bash
    python -m tokenspeed.runtime.models.engram_group_store --serve 10.0.0.1:29600
    ```
 
+   Replace `10.0.0.1:29600` with a bindable address and free port on the store
+   host, and pass the same `HOST:PORT` in each instance's `--engram-group-store`
+   flag. Skip this step if all instances share a file system and will use a
+   fresh directory instead.
+2. Start every instance with the same checkpoint, revision, Engram table
+   layout, `--engram-group-size` (the total number of participating GPUs), and
+   `--engram-group-store` (either a fresh shared directory or `tcp://HOST:PORT`
+   for the server started in step 1).
+
    For example, two separately launched two-GPU instances both take
    `--engram-group-size 4 --engram-group-store /shared/run-42/engram`, or
    `--engram-group-size 4 --engram-group-store tcp://10.0.0.1:29600`. Replace
-   `/shared/run-42/engram` with a fresh directory on your shared file system.
-2. Choose a table placement for every instance. By default, the rows occupy
+   `/shared/run-42/engram` with a fresh directory on your shared file system, or
+   replace `10.0.0.1:29600` with your store server's address and port.
+3. Choose a table placement for every instance. By default, the rows occupy
    HBM. Add `--engram-host-table` on every instance to place each slice in its
    GPU's host NUMA memory. Both placements use the same packed-row lookup as a
    shared host table and read the rank's local query IDs directly.

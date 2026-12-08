@@ -71,6 +71,10 @@ def parse_store_address(address: str) -> tuple[str, int]:
 
     Returns:
         The ``(hostname, port)`` tuple with brackets stripped for IPv6.
+
+    Raises:
+        ValueError: ``address`` is not ``HOST:PORT`` or ``[IPV6]:PORT`` with a
+            port in 1..65535.
     """
     match = _ADDRESS.fullmatch(address)
     if match is None or not 0 < int(match[3]) < 65536:
@@ -151,6 +155,14 @@ def join_engram_group(
 
     Returns:
         The open store and this member's rank in [0, size).
+
+    Raises:
+        ValueError: Another member already registered different group settings
+            (size or placement), or ``open_engram_group_store`` rejected the
+            store.
+        RuntimeError: Every rank in ``[0, size)`` has already been assigned
+            because the group is full or the store is stale from an earlier
+            launch.
     """
     group_store = open_engram_group_store(store, timeout)
     spec = json.dumps([size, host]).encode()
