@@ -491,6 +491,7 @@ def test_mxfp8_nvfp4_provider_hardware_admission(
     pytest.importorskip("aiter")
     config = _tiny_config()
     config.text_config.intermediate_size = 256
+    config.architectures = ["MiniMaxM3SparseForConditionalGeneration"]
     config.quantization_config = {
         "quant_method": "mxfp8",
         "activation_scheme": "dynamic",
