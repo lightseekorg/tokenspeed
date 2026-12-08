@@ -753,6 +753,50 @@ def test_kimi_k3_tp_situ_cached_prefill_launch_matches_matmul_gfx1250(
     torch.testing.assert_close(cached, generic, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("num_tokens", [32, 65])
+def test_kimi_k3_tp_situ_streamed_prefill_weights_match_gfx1250(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    assert fused._prefill_w_cache_modifier(896, 3584, 768, 1791 * 16) == ""
+    assert fused._prefill_w_cache_modifier(896, 3584, 768, 1792 * 16) == ".cs"
+    assert fused._prefill_w_cache_modifier(896, 384, 3584, 1791 * 16) == ""
+    assert fused._prefill_w_cache_modifier(896, 384, 3584, 1792 * 16) == ".cs"
+    assert fused._prefill_w_cache_modifier(16, 384, 3584, 1 << 20) == ""
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
+        num_tokens
+    )
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    monkeypatch.setattr(
+        fused, "_PREFILL_FP8_SHAPE_TILES", {(16, 3584, 384, 16, True): ({}, {}, 0, 0)}
+    )
+
+    def apply() -> tuple[torch.Tensor, list, list]:
+        with monkeypatch.context() as patch:
+            launches = _record_matmul_launches(patch)
+            out = kernel_moe_apply(
+                plan,
+                hidden_states,
+                module,
+                router_logits,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+            ).clone()
+        modifiers = [kwargs.get("W_CACHE_MODIFIER", "") for _, _, kwargs, _ in launches]
+        return out, modifiers, [compiled for *_, compiled in launches]
+
+    cached, cached_modifiers, cached_kernels = apply()
+    monkeypatch.setattr(
+        fused, "_PREFILL_STREAMED_WEIGHTS", {(16, 3584, 768): 1, (16, 384, 3584): 1}
+    )
+    streamed, streamed_modifiers, streamed_kernels = apply()
+    torch.cuda.synchronize()
+    assert (cached_modifiers, streamed_modifiers) == (["", ""], [".cs", ".cs"])
+    assert all(s is not c for s, c in zip(streamed_kernels, cached_kernels))
+    assert torch.count_nonzero(cached).item() > 0
+    torch.testing.assert_close(streamed, cached, atol=0, rtol=0)
+
+
 # Up to 20 routed rows per expert the SiTU apply runs the decode GEMMs, which
 # write the bits of the prefill GEMMs.
 def test_kimi_k3_tp_situ_decode_cut_matches_prefill_gfx1250(
