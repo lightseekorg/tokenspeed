@@ -38,8 +38,8 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.quantization import (
         launch_gluon_quantize_fp8_group32_ue8m0_gfx950,
         launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950,
-        launch_gluon_silu_and_mul_fp8_group128_gfx950,
         launch_gluon_silu_and_mul_fp8_group32_ue8m0_gfx950,
+        launch_gluon_silu_and_mul_fp8_group128_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.quantization import (
         launch_gluon_quantize_fp8_group32_ue8m0_gfx1250,
@@ -172,11 +172,12 @@ if current_platform().is_amd:
             or weight.shape != (x.shape[1],)
             or not weight.is_contiguous()
             or weight.dtype != x.dtype
-            or eps <= 0
         ):
             raise ValueError(
                 "Expected BF16 [M,K] input and [K] weight, K divisible by 32"
             )
+        if eps <= 0:
+            raise ValueError("RMSNorm epsilon must be positive")
         return launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(x, weight, eps)
 
     @register_kernel(
