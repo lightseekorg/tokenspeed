@@ -118,7 +118,8 @@ def test_deepep_routes_unique_rows_and_joins_attention_tp(
         events.append("combine")
         return source * 2 * expected_live[:, None]
 
-    def gather(rows, *, group, scattered_num_tokens):
+    def gather(rows, *, group, scattered_num_tokens, safe=True):
+        _ = safe
         assert group == (4, 5) and scattered_num_tokens == counts
         torch.testing.assert_close(rows, full_routed[start : start + len(source)])
         return full_routed

@@ -1898,6 +1898,10 @@ def amd_rsag_all_gather(
         assert (hidden_states.shape[0] == local_num_tokens) and (
             hidden_states.shape[-1] <= state.hidden_dim
         ), f"{hidden_states.shape=}|{local_num_tokens=}|{hidden_states.device=} Mismatched shape"
+        if local_num_tokens > 0:
+            assert (
+                hidden_states.is_contiguous()
+            ), "hidden_states must be contiguous for AMD RSAG all_gather"
         local_numel = local_num_tokens * state.hidden_dim
         global_offset = local_token_offset * state.hidden_dim
         grid = (amd_rsag_num_blocks(local_numel, state.device),)

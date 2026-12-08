@@ -170,7 +170,7 @@ def check_all_gather(
     torch.testing.assert_close(result_unsafe, expected, atol=0, rtol=0)
 
     # Reject non-contiguous and non-16B-aligned inputs explicitly (no silent copy).
-    if current_platform().is_nvidia and local_tokens > 1:
+    if local_tokens > 1:
         padded = torch.empty(
             (local_tokens, hidden_size + 16), dtype=torch.bfloat16, device=device
         )
