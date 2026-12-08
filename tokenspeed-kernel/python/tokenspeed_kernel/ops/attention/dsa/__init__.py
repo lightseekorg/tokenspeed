@@ -1106,8 +1106,11 @@ def dsa_decode_dcp_records_workspace_bytes(
 ) -> int:
     """Bytes of the ``workspace`` :func:`dsa_decode_dcp_records` writes for a
     decode of this size, which :func:`dsa_decode_dcp_records_supported`
-    accepts: its key splits, the records first. Host values only; arguments
-    as for :func:`dsa_decode_dcp_records_supported`."""
+    accepts: its key splits, the records first; 0 where it takes none
+    (gfx1250's, whose key splits keep the core's own workspace). Host values
+    only; arguments as for :func:`dsa_decode_dcp_records_supported`."""
+    if current_platform().is_cdna5:
+        return 0
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
         gluon_dsa_decode_dcp_records_workspace_bytes_gfx950,
     )
@@ -1151,7 +1154,8 @@ def dsa_decode_dcp_records(
         q_len_per_req: Query rows per request.
         workspace: Optional flat contiguous int32 storage of at least
             :func:`dsa_decode_dcp_records_workspace_bytes` bytes for the key
-            splits, such as a buffer the records' exchange reads in place.
+            splits, such as a buffer the records' exchange reads in place;
+            None where that is 0.
         Others: As for :func:`dsa_prefill_dcp_records`; ``slot_order`` as
             for :func:`dsa_decode`.
 

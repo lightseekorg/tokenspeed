@@ -132,6 +132,16 @@ _OWNED_INDEX_COLUMN_ALIGN = 16
 # on GB300 at TP8 the exchanges cost less than the core saves above ~3k rows.
 _ROW_SHARD_MIN_ROWS = 4096
 
+# The dense decode cores whose rank-major records core (dsa_decode_dcp_records)
+# writes what they write.
+_DCP_DECODE_RECORDS_CORES = frozenset(
+    {
+        "gluon_dsa_decode_gfx950",
+        "gluon_dsa_decode_gfx1250",
+        "gluon_dsa_decode_lse_gfx1250",
+    }
+)
+
 
 def _projected(
     latent: torch.Tensor, heads: int, projection: ValueProjection | None
@@ -787,14 +797,15 @@ class DSABackend(PagedAttentionBackend):
     def _probe_dcp_decode_records_core(self) -> bool:
         """Whether the head-sharded KVP decode may run the DCP records core.
 
-        ``dsa_decode_dcp_records`` is gfx950's dense ``dsa_decode`` core
-        reading the rank-major gather, its split reduction writing the
+        ``dsa_decode_dcp_records`` is the platform's dense ``dsa_decode``
+        core reading the rank-major gather, its output written as the
         partials exchange's records, so it stands in only where every decode
         selection the forward makes (``_sparse_leaf_probes``: one row per
-        request and the verify rows) picks ``gluon_dsa_decode_gfx950``
-        without a plan. An FP8 cache only, as :meth:`_probe_dcp_records_core`.
-        Boot configuration only, so every rank of the group agrees; the
-        records op selects per decode size (``dsa_decode_dcp_records_supported``).
+        request and the verify rows) picks that core
+        (``_DCP_DECODE_RECORDS_CORES``) without a plan. An FP8 cache only,
+        as :meth:`_probe_dcp_records_core`. Boot configuration only, so
+        every rank of the group agrees; the records op selects per decode
+        size (``dsa_decode_dcp_records_supported``).
         """
         if (
             len(self.kvp_group) <= 1
@@ -813,7 +824,7 @@ class DSABackend(PagedAttentionBackend):
                 )
             except NoKernelFoundError:
                 return False
-            if core.name != "gluon_dsa_decode_gfx950":
+            if core.name not in _DCP_DECODE_RECORDS_CORES:
                 return False
         return bool(decodes)
 
@@ -1162,14 +1173,19 @@ class DSABackend(PagedAttentionBackend):
         topk: int,
         q_dtype: torch.dtype,
         kv_dtype: torch.dtype,
+        gathered: bool,
     ) -> bool:
         """Whether a head-sharded decode of ``tokens`` rows of ``heads``
         query heads over ``topk`` compacted slots takes the records core
-        (``_forward_dcp_records_decode``)."""
+        (``_forward_dcp_records_decode``); ``gathered`` says whether an owned
+        top-k's score gather carried the group's query."""
         return (
             len(self.kvp_group) > 1
             and not self._query_holds_every_head(heads)
             and self._dcp_decode_records_core
+            # gfx1250's core reads only a query that gather carried; one it
+            # would gather itself keeps the token-major gather's exchange.
+            and (gathered or not current_platform().is_cdna5)
             and dsa_decode_dcp_records_supported(
                 tokens=tokens,
                 heads=heads * len(self.kvp_group),
@@ -2935,6 +2951,7 @@ class DSABackend(PagedAttentionBackend):
                 topk=topk_slots.shape[1],
                 q_dtype=q_view.dtype,
                 kv_dtype=kv_cache.dtype,
+                gathered=gathered_query is not None,
             )
             if gathered_query is not None and keep_all_heads:
                 raise ValueError(
@@ -3035,8 +3052,8 @@ class DSABackend(PagedAttentionBackend):
             q = gather_query_heads_rank_major(q_view, self.kvp_group)
         else:
             q = self._rank_major_query(gathered_query, q_view)
-        # The records lead the workspace, where an exchange that pulls in
-        # place reads them.
+        # The records lead a workspace the core takes, where an exchange that
+        # pulls in place reads them; a core taking none packs them anew.
         workspace_bytes = dsa_decode_dcp_records_workspace_bytes(
             tokens=q.shape[1],
             heads=q.shape[0] * q.shape[2],
@@ -3046,6 +3063,11 @@ class DSABackend(PagedAttentionBackend):
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
         )
+        workspace = None
+        if workspace_bytes:
+            workspace = acquire_exchange_input(workspace_bytes, q, self.kvp_group).view(
+                torch.int32
+            )
         records = dsa_decode_dcp_records(
             q=q,
             kv_cache=kv_cache,
@@ -3061,9 +3083,7 @@ class DSABackend(PagedAttentionBackend):
             k_scale=1.0,
             solution=self.kernel_solution,
             slot_order=self.slot_order,
-            workspace=acquire_exchange_input(workspace_bytes, q, self.kvp_group).view(
-                torch.int32
-            ),
+            workspace=workspace,
         )
         # The core writes BF16 partials for its FP8 query, and the combine
         # keeps their dtype: the BF16 output the other arm casts to.

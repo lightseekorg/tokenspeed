@@ -152,6 +152,16 @@ def _dsa_selected_dense_wmma_tile(
 
 
 @gluon.jit
+def _rank_major_heads(heads, stride_r, stride_h, HEADS_PER_RANK: gl.constexpr):
+    """Offsets of ``heads`` from their token's row where the rows are
+    rank-major, as a KVP group's gathered query lays them: head ``h`` is head
+    ``h % HEADS_PER_RANK`` of rank ``h // HEADS_PER_RANK``, whose rows start
+    ``stride_r`` apart."""
+    heads = heads.to(tl.int64)
+    return (heads // HEADS_PER_RANK) * stride_r + (heads % HEADS_PER_RANK) * stride_h
+
+
+@gluon.jit
 def _dsa_selected_dense_wmma_kernel(
     q,
     kv_lora,
@@ -179,6 +189,7 @@ def _dsa_selected_dense_wmma_kernel(
     stride_lse_h: tl.int64,
     stride_topk_t: tl.int64,
     total_slots: tl.int32,
+    stride_q_r,
     num_heads: gl.constexpr,
     TOPK: gl.constexpr,
     KV_LORA_RANK: gl.constexpr,
@@ -191,12 +202,15 @@ def _dsa_selected_dense_wmma_kernel(
     OUTPUT_WITHIN_2GB: gl.constexpr,
     KV_SPLITS: gl.constexpr,
     RETURN_LSE: gl.constexpr,
+    HEADS_PER_RANK: gl.constexpr = 0,
 ):
     """Wave32 WMMA attention with a two-stage selected-row TDM pipeline.
 
     Split launches leave online-softmax partials for the reduce; an unsplit
     launch writes the normalized output, and with ``RETURN_LSE`` the
-    natural-log LSE the reduce would have.
+    natural-log LSE the reduce would have. With ``HEADS_PER_RANK`` the query
+    rows are rank-major (``_rank_major_heads``); ``stride_q_r`` is None, so
+    absent from the compiled signature, otherwise.
     """
 
     WARP_SIZE: gl.constexpr = 32
@@ -267,16 +281,30 @@ def _dsa_selected_dense_wmma_kernel(
     )
     d_lora = gl.arange(0, KV_LORA_RANK, layout=gl.SliceLayout(0, q_lora_load_layout))
     q_base = token.to(tl.int64) * stride_q_t
-    q_lora_val = gl.amd.cdna5.buffer_load(
-        q,
-        (
-            q_base
-            + h_lora[:, None].to(tl.int64) * stride_q_h
-            + d_lora[None, :].to(tl.int64)
-        ).to(tl.int32),
-        mask=h_lora[:, None] < num_heads,
-        other=0.0,
-    )
+    if HEADS_PER_RANK == 0:
+        q_lora_val = gl.amd.cdna5.buffer_load(
+            q,
+            (
+                q_base
+                + h_lora[:, None].to(tl.int64) * stride_q_h
+                + d_lora[None, :].to(tl.int64)
+            ).to(tl.int32),
+            mask=h_lora[:, None] < num_heads,
+            other=0.0,
+        )
+    else:
+        q_lora_val = gl.amd.cdna5.buffer_load(
+            q,
+            (
+                q_base
+                + _rank_major_heads(
+                    h_lora[:, None], stride_q_r, stride_q_h, HEADS_PER_RANK
+                )
+                + d_lora[None, :].to(tl.int64)
+            ).to(tl.int32),
+            mask=h_lora[:, None] < num_heads,
+            other=0.0,
+        )
     q_lora_dot = gl.convert_layout(q_lora_val, q_dot_layout)
     if HAS_ROPE:
         h_rope = head_base + gl.arange(
@@ -285,16 +313,30 @@ def _dsa_selected_dense_wmma_kernel(
         d_rope = gl.arange(
             0, ROPE_LAYOUT_DIM, layout=gl.SliceLayout(0, q_rope_load_layout)
         )
-        q_rope_val = gl.amd.cdna5.buffer_load(
-            q,
-            (
-                q_base
-                + h_rope[:, None].to(tl.int64) * stride_q_h
-                + (KV_LORA_RANK + d_rope[None, :]).to(tl.int64)
-            ).to(tl.int32),
-            mask=h_rope[:, None] < num_heads,
-            other=0.0,
-        )
+        if HEADS_PER_RANK == 0:
+            q_rope_val = gl.amd.cdna5.buffer_load(
+                q,
+                (
+                    q_base
+                    + h_rope[:, None].to(tl.int64) * stride_q_h
+                    + (KV_LORA_RANK + d_rope[None, :]).to(tl.int64)
+                ).to(tl.int32),
+                mask=h_rope[:, None] < num_heads,
+                other=0.0,
+            )
+        else:
+            q_rope_val = gl.amd.cdna5.buffer_load(
+                q,
+                (
+                    q_base
+                    + _rank_major_heads(
+                        h_rope[:, None], stride_q_r, stride_q_h, HEADS_PER_RANK
+                    )
+                    + (KV_LORA_RANK + d_rope[None, :]).to(tl.int64)
+                ).to(tl.int32),
+                mask=h_rope[:, None] < num_heads,
+                other=0.0,
+            )
         q_rope_dot = gl.convert_layout(q_rope_val, q_dot_layout)
     else:
         q_rope_dot = q_lora_dot
@@ -1258,16 +1300,29 @@ def _split_partials(
     launches on one stream share the workspace instead of allocating from the
     graph pool on every call.
     """
-    stats_shape = (q.shape[0], num_kv_splits, q.shape[1])
+    return _split_partials_for(
+        q.shape[0], q.shape[1], q.device, num_kv_splits, kv_lora_rank
+    )
+
+
+def _split_partials_for(
+    tokens: int,
+    heads: int,
+    device: torch.device,
+    num_kv_splits: int,
+    kv_lora_rank: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`_split_partials` of ``tokens`` rows of ``heads`` heads."""
+    stats_shape = (tokens, num_kv_splits, heads)
     stats_numel = stats_shape[0] * stats_shape[1] * stats_shape[2]
     acc_numel = stats_numel * kv_lora_rank
     numel = acc_numel + 2 * stats_numel
-    workspace = _SPLIT_PARTIALS.get(q.device)
+    workspace = _SPLIT_PARTIALS.get(device)
     if workspace is None or workspace.numel() < numel:
         if workspace is not None:
             _RETIRED_SPLIT_PARTIALS.append(workspace)
-        workspace = torch.empty((numel,), dtype=torch.float32, device=q.device)
-        _SPLIT_PARTIALS[q.device] = workspace
+        workspace = torch.empty((numel,), dtype=torch.float32, device=device)
+        _SPLIT_PARTIALS[device] = workspace
     # The reducer reads acc through a TDM descriptor; keep it at the base.
     partial_acc = workspace[:acc_numel].view(*stats_shape, kv_lora_rank)
     partial_m = workspace[acc_numel : acc_numel + stats_numel].view(stats_shape)
@@ -1415,10 +1470,16 @@ def _run_dense(
     ) = None,
     split_waves: int | None = None,
     max_splits: int = 16,
+    heads_per_rank: int = 0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """The dense-cache decode; with ``value_projection`` (``weight``,
     ``gate``, ``out``) its latent projected as
-    ``launch_gluon_mla_project_value_gfx1250`` would, returning that ``out``."""
+    ``launch_gluon_mla_project_value_gfx1250`` would, returning that ``out``.
+
+    With ``heads_per_rank`` the query is rank-major, ``[ranks, tokens,
+    heads_per_rank, dim]`` (each rank's rows contiguous, the ranks any
+    distance apart), read in place as the token-major query of the ranks'
+    heads in order, bit for bit."""
     dense = _flatten_dense_cache(kv_cache)
     expected_dim = kv_lora_rank + qk_rope_head_dim
     if (
@@ -1429,11 +1490,36 @@ def _run_dense(
             f"{expected_dim}, got dtype={dense.dtype}, shape={tuple(dense.shape)}"
         )
     dense = dense.contiguous()
-    q = q.contiguous()
-    if out is None:
-        out = _allocate_output(q, kv_lora_rank)
+    if heads_per_rank:
+        ranks, tokens, local_heads, _ = q.shape
+        if (
+            local_heads != heads_per_rank
+            or q.stride(3) != 1
+            or value_projection is not None
+        ):
+            raise ValueError(
+                "a rank-major dense decode takes a [ranks, tokens, "
+                "heads_per_rank, dim] query with unit inner stride and no "
+                "value projection"
+            )
+        heads = ranks * local_heads
+        q_strides = (q.stride(1), q.stride(2), q.stride(0))
+        if out is None:
+            out = torch.empty(
+                (tokens, heads, kv_lora_rank),
+                dtype=torch.bfloat16 if q.dtype in _FP8_DTYPES else q.dtype,
+                device=q.device,
+            )
+        rank_major = {"HEADS_PER_RANK": heads_per_rank}
+    else:
+        q = q.contiguous()
+        tokens, heads = q.shape[0], q.shape[1]
+        q_strides = (q.stride(0), q.stride(1), None)
+        if out is None:
+            out = _allocate_output(q, kv_lora_rank)
+        rank_major = {}
     lse = (
-        torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)
+        torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
         if return_lse
         else None
     )
@@ -1442,8 +1528,8 @@ def _run_dense(
     block_k = 64 if is_fp8 else 32
     if split_kv:
         num_kv_splits = _select_num_kv_splits(
-            num_tokens=q.shape[0],
-            num_heads=q.shape[1],
+            num_tokens=tokens,
+            num_heads=heads,
             topk_width=topk_slots.shape[1],
             max_seqlen_k=max_seqlen_k,
             block_h=block_h,
@@ -1456,12 +1542,12 @@ def _run_dense(
         num_kv_splits = 1
     needs_reduce = num_kv_splits > 1
     if needs_reduce:
-        partial_m, partial_l, partial_acc = _split_partials(
-            q, num_kv_splits, kv_lora_rank
+        partial_m, partial_l, partial_acc = _split_partials_for(
+            tokens, heads, q.device, num_kv_splits, kv_lora_rank
         )
     else:
         partial_m = partial_l = partial_acc = out
-    grid = (q.shape[0], triton.cdiv(q.shape[1], block_h), num_kv_splits)
+    grid = (tokens, triton.cdiv(heads, block_h), num_kv_splits)
     _dsa_selected_dense_wmma_kernel[grid](
         q,
         dense,
@@ -1473,8 +1559,8 @@ def _run_dense(
         partial_l,
         partial_acc,
         lse_arg,
-        q.stride(0),
-        q.stride(1),
+        q_strides[0],
+        q_strides[1],
         dense.stride(0),
         dense.stride(0),
         out.stride(0),
@@ -1489,7 +1575,8 @@ def _run_dense(
         lse_arg.stride(1) if lse is not None else 0,
         topk_slots.stride(0),
         dense.shape[0],
-        q.shape[1],
+        q_strides[2],
+        heads,
         topk_slots.shape[1],
         KV_LORA_RANK=kv_lora_rank,
         # Layout constructors require a positive static extent. HAS_ROPE
@@ -1506,6 +1593,7 @@ def _run_dense(
         num_warps=4,
         # 32-head tiles need more registers than four waves a SIMD leave.
         waves_per_eu=4 if is_fp8 and block_h <= 16 else 0,
+        **rank_major,
     )
     if value_projection is not None and needs_reduce:
         weight, gate, projected = value_projection
@@ -1537,7 +1625,7 @@ def _run_dense(
         )
         return projected
     if needs_reduce:
-        _dsa_selected_wmma_reduce_kernel[(q.shape[0], q.shape[1])](
+        _dsa_selected_wmma_reduce_kernel[(tokens, heads)](
             partial_m,
             partial_l,
             partial_acc,
@@ -1819,6 +1907,122 @@ def launch_gluon_dsa_decode_gfx1250(
         result, lse = result
         return _finish(result, out), lse
     return _finish(result, out)
+
+
+def gluon_dsa_decode_dcp_records_supported_gfx1250(
+    *,
+    tokens: int,
+    heads: int,
+    topk: int,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+) -> bool:
+    """Whether :func:`launch_gluon_dsa_decode_dcp_records_gfx1250` takes a
+    decode of ``tokens`` rows of ``heads`` gathered heads over ``topk``
+    slots: an FP8 query over an FP8 cache with a 512-wide latent, every
+    record within 32-bit offsets. Host values only."""
+    words = kv_lora_rank // 2 + 1
+    return (
+        q_dtype == kv_dtype
+        and q_dtype in _FP8_DTYPES
+        and kv_lora_rank == 512
+        and qk_rope_head_dim in (0, 64)
+        and tokens > 0
+        and topk > 0
+        and tokens * heads * words * 2 < 1 << 31
+    )
+
+
+def launch_gluon_dsa_decode_dcp_records_gfx1250(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    softmax_scale: float,
+    page_size: int,
+    logit_cap: float = 0.0,
+    k_scale: float = 1.0,
+    workspace: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """:func:`launch_gluon_dsa_decode_gfx1250` with ``return_lse`` on a
+    rank-major query ``[ranks, tokens, local_heads, dim]`` (each rank's rows
+    contiguous, the ranks any distance apart), read in place, its output and
+    LSE packed by ``dispatch_dcp_attention_partials`` into new DCP records:
+    int32 ``[ranks, tokens, local_heads, kv_lora_rank / 2 + 1]``. Bit for
+    bit the token-major decode's records wherever its ``max_seqlen_k`` is at
+    least the selection width. It takes no ``workspace``: the key splits
+    keep the core's own."""
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
+        dispatch_dcp_attention_partials,
+    )
+
+    del qk_nope_head_dim
+    if logit_cap != 0.0:
+        raise ValueError("Gluon DSA does not support logit_cap")
+    if workspace is not None:
+        raise ValueError("gfx1250 DSA decode records take no workspace")
+    ranks, tokens, local_heads, head_dim = q.shape
+    heads = ranks * local_heads
+    width = topk_slots.shape[1]
+    if (
+        not gluon_dsa_decode_dcp_records_supported_gfx1250(
+            tokens=tokens,
+            heads=heads,
+            topk=width,
+            q_dtype=q.dtype,
+            kv_dtype=kv_cache.dtype,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+        )
+        or head_dim != kv_lora_rank + qk_rope_head_dim
+    ):
+        raise ValueError(
+            f"gfx1250 DSA records take FP8 [ranks, tokens, local_heads, "
+            f"{kv_lora_rank + qk_rope_head_dim}] queries over an FP8 cache, got "
+            f"{q.dtype} {tuple(q.shape)} over {kv_cache.dtype}"
+        )
+    if topk_slots.dtype != torch.int32 or topk_lens.shape != (tokens,):
+        raise ValueError("DSA records take int32 slots and one length per row")
+    # The core reads each rank's rows in place through 32-bit offsets, in
+    # 16-byte vectors.
+    if (
+        q.stride(3) != 1
+        or q.stride(2) != head_dim
+        or q.stride(1) != local_heads * head_dim
+        or q.stride(0) % 16
+        or q.data_ptr() % 16
+        or ((ranks - 1) * q.stride(0) + tokens * q.stride(1)) * q.element_size()
+        >= 1 << 31
+    ):
+        q = q.contiguous()
+    schedule = _select_decode_schedule(
+        num_tokens=tokens,
+        num_heads=heads,
+        topk_width=width,
+        max_seqlen_k=width,
+        block_k=64,
+        kv_lora_rank=kv_lora_rank,
+    )
+    out, lse = _run_dense(
+        q,
+        kv_cache,
+        topk_slots.contiguous(),
+        topk_lens.to(torch.int32).contiguous(),
+        softmax_scale=float(softmax_scale) * float(k_scale),
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        max_seqlen_k=width,
+        split_kv=True,
+        return_lse=True,
+        heads_per_rank=local_heads,
+        **schedule,
+    )
+    return dispatch_dcp_attention_partials(out, lse, degree=ranks)
 
 
 def gluon_dsa_decode_projected_value_supported_gfx1250(
