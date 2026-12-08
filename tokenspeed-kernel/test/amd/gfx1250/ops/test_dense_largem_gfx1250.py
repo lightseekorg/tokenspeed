@@ -196,17 +196,20 @@ def test_largem_warp_pipeline_bulk_n(m, n, k, bulk_n):
 # CTAs holds run on their own on reductions from 768 deep, outputs under 4096
 # columns only from 3584 deep: qkvfab past 2560 rows, MLA qkv-a (one round
 # through 4096 rows) past 4096 and 8192, latent up, o_proj and shared down
-# past 2304. Longer tails, single rounds, shallower reductions and narrow
-# shallow outputs keep one launch.
+# past 2304. So does qkvfab's 512-row tail at 3072 rows. Other tails, single
+# rounds, shallower reductions and narrow shallow outputs keep one launch.
 @pytest.mark.parametrize(
     "m,n,k,lead",
     [
         (2576, 6288, 7168, 2560),
         (3071, 6288, 7168, 2560),
-        (3072, 6288, 7168, 3072),
+        (3072, 6288, 7168, 2560),
+        (3328, 6288, 7168, 3328),
+        (5120, 6288, 7168, 5120),
         (2560, 6288, 7168, 2560),
         (8480, 6288, 7168, 8192),
         (3072, 3648, 7168, 3072),
+        (2816, 7168, 3584, 2816),
         (4112, 3648, 7168, 4096),
         (8480, 3648, 7168, 8192),
         (2560, 7168, 3584, 2304),
@@ -240,6 +243,27 @@ def test_largem_row_tail_matches_launches_of_its_own(m, n):
     rest = mm_mod.gluon_wmma_tdm_dense_gfx1250(a[lead:], b, split_k=None)
     torch.testing.assert_close(actual[:lead], head, atol=0, rtol=0)
     torch.testing.assert_close(actual[lead:], rest, atol=0, rtol=0)
+
+
+def test_largem_qkvfab_largem_row_tail_keeps_one_launch_bits(monkeypatch):
+    m, n, k = 3072, 6288, 7168
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    grids = []
+    kernel = mm_mod._wmma_tdm_dense_largem_kernel
+
+    class Recorder:
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(mm_mod, "_wmma_tdm_dense_largem_kernel", Recorder())
+    actual = _project(a, b)
+    assert grids == [(4 * 50,)]
+    monkeypatch.setattr(mm_mod, "_warp_pipeline_lead", lambda m, n, k, c: m)
+    whole = _project(a, b)
+    torch.testing.assert_close(actual, whole, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("m,n,k", [(8192, 6288, 7168), (7937, 2304, 1536)])

@@ -61,6 +61,11 @@ _LARGEM_TAIL_MAX_N = 256
 _LARGEM_ROW_TAIL_MIN_K = 768
 _LARGEM_ROW_TAIL_NARROW_K = 3584
 _LARGEM_ROW_TAIL_NARROW_MIN_N = 4096
+# On these shapes below _LARGEM_WIDE_M rows, a tail of exactly _LARGEM_MIN_M
+# rows past such a lead runs on the large-M kernel's own 128 x 128 tiles, which
+# round like the warp pipeline kernel, so the output keeps the single launch's
+# bits (qkvfab 3072 rows as 2560 + 512: 143.7 -> 133.4 us).
+_LARGEM_ROW_TAIL_LARGEM_SHAPES = {(7168, 6288)}
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
 _DENSE_M64_MAX_N = 8192
@@ -3200,6 +3205,17 @@ def _warp_pipeline_lead(m: int, n: int, k: int, cluster: tuple[int, int]) -> int
         if _warp_pipeline_rounds(lead, n, k, lead_cluster) < rounds:
             return lead if use_gluon_wmma_dense_gfx1250(m - lead, k, n) else m
         lead -= 256
+    if (
+        m - lead == _LARGEM_MIN_M
+        and m < _LARGEM_WIDE_M
+        and (k, n) in _LARGEM_ROW_TAIL_LARGEM_SHAPES
+    ):
+        lead_cluster = _largem_warp_pipeline_cluster(lead, n)
+        if (
+            lead_cluster is not None
+            and _warp_pipeline_rounds(lead, n, k, lead_cluster) < rounds
+        ):
+            return lead
     return m
 
 
@@ -3214,7 +3230,10 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
         lead = _warp_pipeline_lead(m, n, k, cluster)
         if lead < m:
             _launch_largem(A[:lead], B, out[:lead])
-            gluon_wmma_tdm_dense_gfx1250(A[lead:], B, out=out[lead:], split_k=None)
+            if m - lead < _LARGEM_MIN_M:
+                gluon_wmma_tdm_dense_gfx1250(A[lead:], B, out=out[lead:], split_k=None)
+            else:
+                _launch_largem_tiles(A[lead:], B, out[lead:])
             return
     if cluster is not None:
         cta_m, cta_n = cluster
