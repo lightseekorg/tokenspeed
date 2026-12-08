@@ -68,8 +68,13 @@ BF16 rounding before MXFP8 quantization. This is not native FP4 expert execution
 
 Use an AITER/FlyDSL build providing `ActivationType.Swiglu`, per-1x32 MXFP8
 quantization, interleaved expert layouts and `swiglu_limit`. Validation used
-`amd-aiter==0.1.29` and `flydsl==0.4.2`; use builds compatible with your ROCm
-and PyTorch environment. ROCm setup builds
+`amd-aiter==0.1.29` and `flydsl==0.4.2`. The optional
+`tokenspeed-kernel/python/requirements/rocm-aiter.txt` pins the AITER v0.1.29
+source commit and FlyDSL version. After installing the ROCm environment,
+set `AITER_USE_SYSTEM_TRITON=1` and install that file with
+`python3 -m pip install --no-build-isolation -r` followed by its path. This
+builds AITER against the installed PyTorch and retains the existing Triton.
+ROCm setup builds
 `torch_memory_saver==0.0.10` from source with `TMS_PLATFORM=hip`; PyPI's CUDA
 wheels are not a substitute.
 

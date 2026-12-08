@@ -1,0 +1,4 @@
+# Optional AITER provider; install after the ROCm PyTorch/kernel environment.
+# AITER v0.1.29, built against the installed ROCm/PyTorch instead of a CUDA wheel.
+amd-aiter @ git+https://github.com/ROCm/aiter.git@a0c4b69c146d94e393984bbe553b704e8c89a5e4
+flydsl==0.4.2
