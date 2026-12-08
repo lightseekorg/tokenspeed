@@ -50,3 +50,33 @@ family's GVR top-k (`gvr_decode_topk`, DSA
 README "GVR top-k"), which reads only each row's pools; its launch plans follow
 the row count and that static width, as for the DSA decode leaves. Elsewhere it
 takes the architecture's bounded logical selector or `torch.topk`.
+
+## Selection split over tensor-parallel ranks
+
+Attention-TP ranks hold the same index cache and queries, so the runtime splits
+a selection over them instead of repeating it. Two pairs of entry points serve
+that, alongside the fused `kpool_prefill_topk` and `kpool_decode_topk`:
+
+- `kpool_prefill_select_pools` returns the planned prefill selection as
+  request-local pool ids, before `kpool_expand_pools` maps them to FlatKV
+  slots. A leaf must select each row from its own inputs and the batch's
+  `max_num_pools` (the scoring windows) alone: any subset of the rows selects
+  what the whole batch selects for them. The runtime selects a strided share
+  of the rows on each rank and all-gathers the ids, a quarter of the expanded
+  slots' bytes.
+- `kpool_decode_select_candidates` keeps one part of every decode row's pools:
+  part `p` of `P` scores the row's index pages `p, p + P, ...` and returns its
+  `topk_pools` best pool ids with their FP32 scores. A leaf must score a pool
+  as the whole-row selection does, so the best `topk_pools` of all parts'
+  candidates (`dsa_merge_candidates`) are the row's selection;
+  `kpool_decode_expand_pools` expands them. The portable leaf scores the part
+  through a table of only its pages, with the part's share of the static
+  context bound as its score width, and selects as the dense decode does.
+
+Both splits select the same set of pools as the unsplit selection, except
+pools whose FP32 scores tie a row's `topk_pools`-th within rounding: the gfx950
+scorers round a row's scores with its place in a tile, so such pools may swap,
+as they already do between devices and runs of an unsplit selection (about
+one pool in one row of a thousand on random keys). Neither split fixes the
+order of a row's pools, which the radix selectors emit in a run-dependent
+order.

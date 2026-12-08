@@ -41,7 +41,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, suite="runtime-2gpu")
+register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
 WORLD = 2
 HIDDEN = 1024

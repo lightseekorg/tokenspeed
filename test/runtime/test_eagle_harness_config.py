@@ -34,7 +34,7 @@ from transformers import PretrainedConfig
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=2, suite="runtime-1gpu")
+register_cuda_ci(est_time=2, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     _routes_experts,

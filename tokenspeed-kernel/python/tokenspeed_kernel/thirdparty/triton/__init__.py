@@ -18,4 +18,4 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Vendored TensorRT-LLM CuTe DSL single-pass multi-CTA radix top-k kernels."""
+"""Vendored portable Triton helpers."""

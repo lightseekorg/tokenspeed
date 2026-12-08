@@ -37,7 +37,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=20, suite="runtime-1gpu")
+register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.distributed.comm_backend.emulated import (  # noqa: E402
     EmulatedRankBackend,
