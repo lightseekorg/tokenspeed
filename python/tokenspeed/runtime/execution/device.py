@@ -2174,7 +2174,10 @@ def build_device_side(
             backend=None,
         )
         # The sampler's packed verify outputs leave attention-TP rank 0 in one hop.
-        if not server_args.disable_sampling_tp_sync:
+        if (
+            len(server_args.mapping.attn.tp_group) > 1
+            and not server_args.disable_sampling_tp_sync
+        ):
             words = verify_outputs_words(
                 padded_sampling_rows(
                     max_batch_size, len(server_args.mapping.attn.tp_group)
