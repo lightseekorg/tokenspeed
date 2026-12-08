@@ -206,7 +206,10 @@ what FlashInfer's routing kernel would write, with each expert's routes in
 token order; the expert outputs and their combination do not depend on that
 order. A row that picks one expert several times, as the argmax top-k does for
 a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
-routing. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+routing. A biased-sigmoid top-k given `num_token_non_padded` (a device row
+count) gives the rows past it ids -1 and weights 0, so a padded decode graph's
+filler rows take no permuted row. Up to 8,192 routes (512 rows at top-16) are
+planned this way, while
 autotuning, larger batches, and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
@@ -1068,9 +1071,13 @@ values do not recompile it.
 ## Kimi-K3 TP8 decode chain (`_cute_dsl/k3_decode.py`)
 
 On Blackwell with one TP8 group shared by attention and MoE, a decode forward
-(speculative verify included) of 1-8, 16, 32, or 64 token rows that a captured
-decode graph runs takes every MoE layer through one chain of vendored CuTe DSL
-kernels (`thirdparty/cute_dsl/k3_decode`).
+(speculative verify included) of at most 64 token rows (`MAX_ROWS`, the rows the
+mailboxes hold) that a captured decode graph runs takes every MoE layer through
+one chain of vendored CuTe DSL kernels (`thirdparty/cute_dsl/k3_decode`). When
+bound, before capture, the chain compiles one variant per row count of the
+decode graphs (requests times the verify width), so the graph ladder is the row
+bucketing: the chain adds no padding, and a padded graph's filler rows take no
+expert (step 3).
 The kernels hand rows to each other through Lamport mailboxes in multicast
 symmetric memory instead of NCCL collectives:
 
@@ -1083,7 +1090,11 @@ symmetric memory instead of NCCL collectives:
    A NaN logit (a padded graph row's) counts as a zero sigmoid, so the row
    ranks by bias instead of tying all 896 experts.
 3. Persistent MXFP4 experts compute this rank's intermediate slice of the
-   chosen experts and combine them into a weighted latent partial.
+   chosen experts and combine them into a weighted latent partial. They group
+   only the routes of the leading live rows. The model passes the live-row
+   count as a device tensor, and the decode refresh rewrites it before each
+   replay, so a padded graph's filler rows take no expert and publish a zero
+   partial.
 4. One tail kernel all-reduces the partials, applies the latent RMSNorm, runs
    this rank's up-projection rows, adds the shared expert (run on a side
    stream), and multicasts the output row.
@@ -1104,8 +1115,10 @@ polls the shared rows from their mailbox. Those tails keep their release after
 the output multicast: a release at entry lets kernels in that can
 hold the SMs the side stream still needs. The forward rejoins that side stream once
 at its end (`KimiK3DecodeMoE.join`), since a CUDA graph capture fails while a
-forked stream is not joined. These only reorder work; the outputs are the same
-bit for bit.
+forked stream is not joined. Above 8 rows the shared expert's down rows run
+beside the routed experts on every SM the experts' grid leaves, and on at least
+the tuned split count, which then caps that grid. These only reorder work; the
+outputs are the same bit for bit.
 
 Up to 8 rows a decode step is bound by HBM bandwidth, which the attention core
 and the all-reduces leave idle, so the chain prefetches weights into L2
@@ -1127,8 +1140,8 @@ Blackwell TRT-LLM. `supports()` in `_cute_dsl/k3_decode_support.py` (no
 MXFP4 experts behind an ungrouped sigmoid top-16 router over 896 experts, a
 linear SiTU cap, a BF16 router, PDL enabled, and no batch-invariant reduction.
 The model then binds it where both hold for every MoE layer, the node decodes
-(not a prefill-only disaggregated role), the group has multicast, and the
-decode graphs run a supported row count. Under speculative decoding the
+(not a prefill-only disaggregated role), the group has multicast, and some
+decode graph runs at most 64 rows. Under speculative decoding the
 shared expert uses the splits tuned for verify steps. Each MoE layer keeps a contiguous copy
 of its router rows and latent-down shard (about 7.7 MiB per layer at TP8)
 beside the mailboxes and scratch.

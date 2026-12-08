@@ -388,6 +388,7 @@ def kpool_decode_topk(
     tokens, num_heads, head_dim = q.shape
     traits = {
         "q_len": int(q_len_per_req),
+        "index_heads": int(num_heads),
         "head_dim": int(head_dim),
         "page_size": int(page_size),
         "pool_size": int(pool_size),
@@ -489,7 +490,8 @@ def kpool_prefill_topk(
         softmax_scale: Scale applied to indexer scores.
         apply_relu: Whether to apply ReLU before top-k selection.
         append_tail: Whether to append visible partial-pool tokens.
-        chunk_pools: Number of pools scored per reduction window.
+        chunk_pools: Pools scored per reduction window by the portable
+            path; the AMD Gluon path scores each row's prefix in one window.
         req_ids: Optional precomputed request id for every query token.
         causal_lens: Optional precomputed visible raw-token length per query.
         pool_workspace_slots: Optional physical pooled-cache slots concatenated
@@ -847,6 +849,7 @@ def kpool_decode_select_candidates(
     tokens, num_heads, head_dim = q.shape
     traits = {
         "q_len": int(q_len_per_req),
+        "index_heads": int(num_heads),
         "head_dim": int(head_dim),
         "page_size": int(page_size),
         "pool_size": int(pool_size),

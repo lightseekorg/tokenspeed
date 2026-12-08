@@ -1157,6 +1157,8 @@ Zeroed kernel state (split-K and arrival counters from
 each stream's eager buffer and each capture session's arena, which the graph
 replays without zeroing. The executor registers the region before warmup and
 capture; it keeps both their addresses and their zeros across a release.
+Kernel packages' own per-stream caches (the AMD split-K partials and gfx950
+DSA top-k workspaces) join it through `add_state_region_setter`.
 
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values

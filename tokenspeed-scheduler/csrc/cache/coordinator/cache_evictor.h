@@ -354,6 +354,7 @@ public:
     // Drop every Host index entry, preserving external I/O references, and
     // count the invalidated entries under flush.
     void InvalidateHostEntries();
+    void InvalidateDiskEntries();
     // Evicts an unpinned Disk entry and, for a State checkpoint, the other
     // State groups' unpinned entries at its hash, as EvictHostCachedBlock does
     // on the Host. False when the entry itself is pinned or gone.

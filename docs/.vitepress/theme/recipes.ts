@@ -664,6 +664,7 @@ export const recipes: Recipe[] = [
           ...kimiK31NvidiaArgs.slice(0, -2),
           "--kv-parallel-size 8",
           "--decode-context-parallel-size 8",
+          "--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 56 64",
           ...kimiK31MultiNodeArgs,
           ...kimiK31NvidiaArgs.slice(-2)
         ],
