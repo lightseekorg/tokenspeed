@@ -414,6 +414,7 @@ def _commit_case(
     request_slot_dtype=torch.int32,
     contiguous_records=False,
     capacity=8,
+    prior_count=2,
 ):
     """Build a 3-layer, 2-group retained commit test case with 3 active rows and 1 padding row."""
     heads, dim, channels, layers = 2, 128, 768, 3
@@ -471,7 +472,9 @@ def _commit_case(
     # Each row's verify started its window at this ring row; row 3 is padding.
     qkv_ring_heads = [(window + 3 * row) % qkv_ring_rows for row in range(4)]
     snapshot_rows = torch.tensor(
-        [[2, head] for head in qkv_ring_heads], device="cuda", dtype=torch.int32
+        [[prior_count, head] for head in qkv_ring_heads],
+        device="cuda",
+        dtype=torch.int32,
     )
     expected_replay = replay.clone()
     for row in range(3):
@@ -480,7 +483,7 @@ def _commit_case(
             torch.tensor([0, 0])
             if ended[row]
             else torch.tensor(
-                [2 + take, (qkv_ring_heads[row] + take) % qkv_ring_rows + 1]
+                [prior_count + take, (qkv_ring_heads[row] + take) % qkv_ring_rows + 1]
             )
         )
     originals, convs, states, descriptors = [], [], [], []
@@ -531,7 +534,7 @@ def _commit_case(
                 (conv[source], qkv[start : start + take].float().T), dim=-1
             )[:, -3:]
             expected_state[target] = _fold(
-                state[target], records, slot, layer, 2 + take
+                state[target], records, slot, layer, prior_count + take
             )
         descriptors.append(
             [
@@ -748,6 +751,7 @@ def test_batched_retained_commit_cutedsl_multichunk_groups_and_capacity(
         state_dtype=torch.bfloat16,
         contiguous_records=True,
         capacity=capacity,
+        prior_count=capacity - 4,
     )
     batch = 160
     # Place row 0 (continuing) in chunk 0, row 1 (ended) and row 2 (continuing,
