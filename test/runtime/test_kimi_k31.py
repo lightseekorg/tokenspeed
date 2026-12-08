@@ -644,22 +644,30 @@ def test_the_index_k_write_can_quantize_the_index_query_in_its_launch(width) -> 
     assert not fused.get_index_k_buffer(7).any()
 
 
-def _indexer_attention(*, index_topk: int):
-    """A real K3.1 sparse MLA layer (id 3) at small width on one rank."""
+def _indexer_attention(
+    *,
+    index_topk: int,
+    hidden_size: int = 256,
+    heads: int = 2,
+    q_lora_rank: int = 128,
+    kv_lora_rank: int = 128,
+):
+    """A real K3.1 sparse MLA layer (id 3) on one rank, at small width unless
+    the sizes are given."""
     from tokenspeed.runtime.distributed import Mapping
     from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
 
     config = KimiLinearConfig(
-        hidden_size=256,
+        hidden_size=hidden_size,
         num_hidden_layers=4,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        q_lora_rank=128,
-        kv_lora_rank=128,
+        num_attention_heads=heads,
+        num_key_value_heads=heads,
+        q_lora_rank=q_lora_rank,
+        kv_lora_rank=kv_lora_rank,
         linear_attn_config={
             "kda_layers": [1, 2, 3],
             "full_attn_layers": [4],
-            "num_heads": 2,
+            "num_heads": heads,
             "head_dim": 128,
             "short_conv_kernel_size": 4,
             "use_full_rank_gate": True,
@@ -1325,6 +1333,71 @@ def test_cdna5_decode_rounds_project_the_index_keys_with_the_a_rows(
                 rtol=2**-7,
                 atol=1e-5,
             )
+        else:
+            assert keys is None
+
+
+@requires_gpu
+def test_cdna5_k31_tp8_decode_rounds_pack_where_the_gemms_agree(monkeypatch) -> None:
+    """At K3.1's TP8 shapes a decode round of 65-128 rows also projects in one
+    GEMM over the packed projection: it runs the separate qkv/gate and indexer
+    GEMMs' tiles there, so the a-rows and the index keys and head weights are
+    theirs bit for bit. Rounds of 17-64 rows and past 128 keep the separate
+    projections."""
+    from tokenspeed_kernel.ops import gemm
+
+    torch.manual_seed(0)
+    attention = _indexer_attention(
+        index_topk=2048, hidden_size=7168, heads=12, q_lora_rank=1536, kv_lora_rank=512
+    )
+    indexer = attention.indexer
+    with torch.no_grad():
+        for linear in (
+            attention.fused_qkv_a_proj_with_mqa,
+            indexer.wk,
+            indexer.weights_proj,
+        ):
+            linear.weight.normal_(0.0, 0.02)
+    indexer.fuse_key_weight_projections()
+    attention.fuse_query_projections()
+    attention.pack_decode_round_projection()
+    if not current_platform().is_cdna5:
+        assert not attention.packed_decode_rounds
+        return
+    assert tuple(attention.decode_projection.shape) == (3808, 7168)
+
+    calls = []
+
+    def attend(positions, hidden, q_a, latent, gate, ctx, comm, *, index_key_weights):
+        keys = None if index_key_weights is None else index_key_weights.clone()
+        calls.append((q_a.clone(), latent.clone(), gate.clone(), keys))
+        return q_a, None
+
+    monkeypatch.setattr(attention, "_attend", attend)
+    monkeypatch.setattr(
+        attention,
+        "_gate_project_output",
+        lambda attn_output, gate, ctx, projection_out: attn_output,
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda x, ctx: x)
+    ctx = SimpleNamespace(num_extends=0)
+    for rows in (64, 65, 72, 96, 128, 129):
+        hidden = torch.randn(rows, 7168, device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad():
+            attention.forward(
+                torch.arange(rows, device="cuda"),
+                hidden,
+                ctx,
+                comm,
+                projection_out=None,
+            )
+            expected = attention._project_qkv_gate_a(hidden, ctx, comm, None, None)
+            want_keys = gemm.mm(hidden, indexer.wk_weights_proj_weight)
+        q_a, latent, gate, keys = calls.pop()
+        for got, want in zip((q_a, latent, gate), expected):
+            assert torch.equal(got, want)
+        if 65 <= rows <= 128:
+            assert torch.equal(keys, want_keys)
         else:
             assert keys is None
 

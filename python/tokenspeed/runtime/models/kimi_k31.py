@@ -116,6 +116,12 @@ _DECODE_FRONT_MAX_ROWS = 32
 # head weights in one GEMM: 16-row tiles, where the indexer's own split-K GEMV
 # and its reduction cost 4.3 us a layer more (MI455X, 8 rows).
 _PACKED_DECODE_MAX_ROWS = 16
+# K3.1 TP8 decode rounds of these rows pack too: there the packed GEMM and the
+# separate qkv/gate and indexer GEMMs all run 64x32 tiles over 256-wide K
+# without a split, so every column is bit-identical, and the one GEMM saves
+# 7.5 us a layer (MI455X, 72-128 rows).
+_PACKED_DECODE_BITWISE_ROWS = range(65, 129)
+_PACKED_DECODE_BITWISE_SHAPE = (3808, 7168)
 
 
 class KimiK31Indexer(nn.Module):
@@ -594,7 +600,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
 
     def pack_decode_round_projection(self) -> None:
         """Pack ``pack_decode_projection`` on CDNA5 for ``forward``'s decode
-        rounds of up to ``_PACKED_DECODE_MAX_ROWS`` rows to project the
+        rounds of up to ``_PACKED_DECODE_MAX_ROWS`` rows (and, at K3.1 TP8
+        shapes, of ``_PACKED_DECODE_BITWISE_ROWS`` rows) to project the
         a-rows and the indexer's keys and head weights in one GEMM, as the
         decode chain does: the indexer's own skinny GEMM splits K deep and
         reduces in a second launch. Bitwise numerics (which keep [wk;
@@ -622,10 +629,18 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         """``(q_a, latent_cache, gate, index_key_weights)`` of a decode round
         from one GEMM over ``decode_projection``, or None where the round
         takes the separate projections."""
+        rows = hidden_states.shape[0]
         if (
             not self.packed_decode_rounds
             or ctx.num_extends != 0
-            or hidden_states.shape[0] > _PACKED_DECODE_MAX_ROWS
+            or (
+                rows > _PACKED_DECODE_MAX_ROWS
+                and not (
+                    rows in _PACKED_DECODE_BITWISE_ROWS
+                    and tuple(self.decode_projection.shape)
+                    == _PACKED_DECODE_BITWISE_SHAPE
+                )
+            )
         ):
             return None
         indexer = self.indexer
