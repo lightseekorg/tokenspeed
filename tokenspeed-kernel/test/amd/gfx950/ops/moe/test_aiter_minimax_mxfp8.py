@@ -260,7 +260,7 @@ def test_release_resume():
     import sys
     from pathlib import Path
 
-    import torch_memory_saver
+    torch_memory_saver = pytest.importorskip("torch_memory_saver")
 
     source = (
         "import sys, runpy; "

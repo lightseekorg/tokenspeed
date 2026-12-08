@@ -30,10 +30,13 @@ COPY . /workspace
 
 # Install every TokenSpeed package from this checkout. tokenspeed-kernel-amd
 # must be present before tokenspeed-kernel resolves its ROCm requirements.
+# Build torch_memory_saver for HIP, matching install_kernel_deps_rocm.sh.
 RUN MAX_JOBS=${MAX_JOBS} \
     python3 -m pip install --force-reinstall --no-deps \
         ./tokenspeed-kernel-amd --no-build-isolation && \
     MAX_JOBS=${MAX_JOBS} \
+    TMS_PLATFORM=hip \
+    PIP_NO_BINARY=torch_memory_saver \
     TOKENSPEED_KERNEL_BACKEND=rocm \
     python3 -m pip install tokenspeed-kernel/python/ --no-build-isolation && \
     WORKSPACE=/workspace bash test/ci_system/install_tokenspeed_engine.sh && \
