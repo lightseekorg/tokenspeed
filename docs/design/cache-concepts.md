@@ -3266,6 +3266,10 @@ parameter; a group of one rank selects every row whole.
   rank expands (`kpool_decode_expand_pools`). A rank scores a pool as the
   whole-row scorer does, so the merge selects the whole row's pools. The row count is static per captured graph, so whether a round
   splits, and its collective, are fixed per graph and equal on every rank.
+  The split adds a fixed cost (the candidate selection, all-gather and
+  merge) that only the saved page reads of long enough histories repay; a
+  graph cannot see the histories, so the row gate is a compromise over the
+  history lengths served (`_DECODE_SPLIT_MIN_ROWS`).
 * **Exactness.** Either split selects the set of pools the replicated
   selection does, except pools whose FP32 scores tie a row's
   `topk_pools`-th within rounding. The gfx950 scorers round a row's scores

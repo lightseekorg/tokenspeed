@@ -86,9 +86,13 @@ _PREFILL_ROW_SPLIT_MIN_ROWS = 1024
 
 
 # Fewer decode rows: a rank scoring a quarter of every row's pages saves less
-# than the candidate all-gather and merge cost. One MTP verify request (4 rows)
-# already saves a quarter of its selection (MI355X TP4, 150K-300K context).
-_DECODE_SPLIT_MIN_ROWS = 4
+# than its candidate selection, the all-gather and the merge add (about 30 us
+# a layer on MI355X TP4 with the gfx950 Gluon scorer). The saving grows with
+# the rows' histories, which a captured graph cannot see: a split pays from
+# about 32-72 MTP verify rows at 300K-600K tokens a request, from 128-192 at
+# 150K, and never at 32K. 48 rows loses the least summed over those histories
+# (docs/design/cache-concepts.md, "Splitting a KPool selection").
+_DECODE_SPLIT_MIN_ROWS = 48
 
 
 @dataclass(frozen=True)
