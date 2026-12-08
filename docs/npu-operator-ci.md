@@ -282,7 +282,7 @@ The [model workflow](https://github.com/lightseekorg/tokenspeed/blob/main/.githu
 | Setting | Value |
 | --- | --- |
 | Model checkpoint | `/data/weights/Qwen3-0.6B` from the runner's read-only mount |
-| Evaluation data | First 100 GSM8K examples, fetched separately |
+| Evaluation data | First 100 GSM8K examples from a pinned, cached dataset |
 | Decoding | Greedy, with thinking disabled |
 | Concurrent requests | 4 |
 | Generation limit | 1,024 tokens |
@@ -308,3 +308,12 @@ Model runner images have the following optional preinstallation and caching beha
 - Images can additionally provide sccache 0.21.0 at a versioned executable path to cache Rust libraries and dependencies, capped at 512 MB. Older images continue without Rust caching. Rust binaries, dynamic libraries, procedural macros, and build-script executables still compile and link normally.
 - A matching build environment can reuse unchanged compilation results across source revisions. Compiler, flags, source, and header checks remain enabled. Checkout paths are normalized for cache lookup, while Rust environment dependencies that embed manifest paths retain their original values in the key. Both caches use the wheel cache's fork isolation and report per-job hits and misses. Each job owns its sccache socket and stops the server before publishing the compiler cache.
 - An image can expose a separate EvalScope 1.15.1 environment through `EVALSCOPE_VENV`; the model task validates and reuses it. Older images keep the task-local installation path.
+
+GSM8K uses a separate Actions cache restored into the job's temporary Hugging
+Face directory. Its exact key includes the dataset task, preparation workflow,
+and EvalScope, Datasets, and Hub versions. On a miss, preparation downloads the
+pinned dataset with bounded retries, then verifies both train and test splits
+through EvalScope in offline mode. The cache is saved before model evaluation,
+so a later model failure does not discard it. Fork jobs restore but never save
+this cache; a `main` run populates the cache available to subsequent PRs. The
+assessment itself runs offline, avoiding Hub metadata requests even on a cache hit.
