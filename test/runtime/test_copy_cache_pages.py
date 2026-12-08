@@ -276,6 +276,7 @@ class TestFinishTailHitCopyCudaTest:
                 block_placement_policy="hole-first",
                 prefix_cache_gds_prefill_cost=None,
                 prefix_cache_gds_disk_block_costs=(),
+                evict_host_tail_checkpoints_first=False,
                 num_device_pages=page_count,
                 max_scheduled_tokens=256,
                 max_batch_size=4,
@@ -509,6 +510,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                 block_placement_policy="hole-first",
                 prefix_cache_gds_prefill_cost=None,
                 prefix_cache_gds_disk_block_costs=(),
+                evict_host_tail_checkpoints_first=False,
                 num_device_pages=scheduler_cache_geometry_from_pool(
                     pool
                 ).num_device_pages,

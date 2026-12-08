@@ -441,7 +441,10 @@ void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> e
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
                   rust::Slice<const StorageDoneView> done, rust::Slice<const DiskDoneView> disk_done,
+                  bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events) {
+    if (disk_degraded) scheduler.DisableDisk();
+    for (auto op_id : disk_quarantined) scheduler.QuarantineDiskOperation(op_id);
     // One batch, in the order the Python hooks built it: the storage clock,
     // the cancellations, the storage and Disk completions, then the Host
     // copies' ACKs.
@@ -477,7 +480,11 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
         });
     }
     for (const DiskDoneView& completion : disk_done) {
-        execution_event.With(tokenspeed::cache::DiskDone{.op_id = completion.op_id, .success = completion.success});
+        execution_event.With(tokenspeed::cache::DiskDone{
+            .op_id = completion.op_id,
+            .success = completion.success,
+            .failed_rows = std::vector<std::size_t>(completion.failed_rows.begin(), completion.failed_rows.end()),
+        });
     }
     for (const CacheEvent& event : cache_events) {
         switch (event.kind) {
@@ -565,8 +572,13 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
         .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .host_total_blocks = scheduler.HostPoolTotalBlocks(),
+        .host_free_blocks = scheduler.HostPoolFreeBlocks(),
+        .host_cached_entries = scheduler.HostPoolCachedBlocks(),
     };
 }
+
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
 
@@ -663,6 +675,7 @@ bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::St
 
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler) { return scheduler.DefersDecodeState(); }
 
+bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler) { return scheduler.DiskHasQuarantined(); }
 bool storage_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StoragePending(); }
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageCurrentPending(); }
 bool storage_progress_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageProgressPending(); }
@@ -986,9 +999,10 @@ rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& 
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
     // The commit fence is acknowledged from the device, behind the commit, and
     // a retraction whose image was refused may leave its state folds as the
-    // plan's only device work.
-    if (plan.remote_decode.has_value() || plan.remote_prefill.has_value() ||
-        plan.state_commit_fence.has_value() || !plan.state_folds.empty()) {
+    // plan's only device work. Completed prefill remote decodes publish on the
+    // control thread off the forward queue, so they need no device execution.
+    if (plan.remote_prefill.has_value() || plan.state_commit_fence.has_value() ||
+        !plan.state_folds.empty()) {
         return true;
     }
     for (const auto& [group_id, pages] : plan.pages_to_zero) {

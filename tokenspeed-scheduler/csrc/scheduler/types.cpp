@@ -77,6 +77,7 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
     }
     auto eviction = PrefixCacheEvictionConfig::Parse(prefix_cache_evict_policy, cost);
     eviction.disk_block_costs = prefix_cache_gds_disk_block_costs;
+    eviction.evict_host_tail_checkpoints_first = evict_host_tail_checkpoints_first;
     eviction.Validate();
     if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
         (HasDiskCache() ? eviction.disk_block_costs.size() != cache_groups.size() : !eviction.disk_block_costs.empty()))
@@ -86,13 +87,17 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
 
 void SchedulerConfig::Validate() const {
     const auto eviction = ResolveEvictionConfig();
-    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds && disable_prefix_cache) {
-        throw std::invalid_argument("Scheduler: gds requires prefix caching");
+    if (evict_host_tail_checkpoints_first && host_write_policy != HostWritePolicy::kWriteBack) {
+        throw std::invalid_argument("--kvstore-evict-tail-checkpoints-first requires write_back");
     }
-    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
-        std::ranges::none_of(
-            cache_groups, [](const auto& group) { return group.attn_kind == AttnKind::kState && !group.replayable; })) {
-        throw std::invalid_argument("Scheduler: gds requires a cacheable State group");
+    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || evict_host_tail_checkpoints_first) {
+        const std::string policy = evict_host_tail_checkpoints_first ? "--kvstore-evict-tail-checkpoints-first" : "gds";
+        if (disable_prefix_cache) throw std::invalid_argument("Scheduler: " + policy + " requires prefix caching");
+        if (std::ranges::none_of(cache_groups, [](const auto& group) {
+                return group.attn_kind == AttnKind::kState && !group.replayable;
+            })) {
+            throw std::invalid_argument("Scheduler: " + policy + " requires a cacheable State group");
+        }
     }
     ValidateCapacityInputs();
     if (prefill_scheduling_policy) {
@@ -163,6 +168,11 @@ void SchedulerConfig::Validate() const {
     if (demote_superseded_state_checkpoints && !state_checkpoint_in_forward && role != Role::kD) {
         throw std::invalid_argument(
             "Scheduler: demote_superseded_state_checkpoints requires state_checkpoint_in_forward");
+    }
+    if (short_prefill_aging != ShortPrefillAging::kBypass && !enable_short_prefill_first &&
+        prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirst) {
+        throw std::invalid_argument(
+            "Scheduler: non-default --short-prefill-aging requires short-prefill-first scheduling");
     }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(

@@ -75,3 +75,10 @@ repos:
         entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_gpu=)(?!.*\bwire_driver\.subprocess\b).*\bWireDriver\('
         args: [--multiline]
         files: ^test/runtime/.*\.py$
+      # Tests that start multi-process groups run one at a time (exclusive_group).
+      - id: runtime-tests-process-groups-exclusive
+        name: runtime tests starting multi-process groups register exclusive_group
+        language: pygrep
+        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_(gpu|group)=).*\b(init_process_group\(|RankWorkers\(|mp\.spawn\(|multiprocessing\.spawn\(|start_processes\(|torch\.distributed\.run\b|torchrun\b)'
+        args: [--multiline]
+        files: ^test/runtime/.*\.py$

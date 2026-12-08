@@ -579,11 +579,50 @@ class CommManager:
 
         return hidden_states, residual
 
+    def post_attn_all_reduce_group(self, ctx: ForwardContext) -> Group | None:
+        """The group ``post_attn_comm`` all-reduces the attention output over
+        on this forward, when that all-reduce is its only work (no residual
+        gather or slice); otherwise None."""
+        if self.query_sharded or not self.mapping.has_attn_tp:
+            return None
+        if not self.use_all_reduce(self.is_moe):
+            return None
+        if self.layer_id > 0 and not self.use_all_reduce(self.prev_is_moe):
+            return None
+        return self.mapping.attn.tp_group
+
+    def post_mlp_all_reduce_group(self, ctx: ForwardContext) -> Group | None:
+        """The group ``post_mlp_comm`` all-reduces the MLP output over on this
+        forward, when it does; otherwise None."""
+        if self.is_moe:
+            return (
+                self.mapping.moe.tp_ep_group
+                if self.moe_output_all_reduced(ctx)
+                else None
+            )
+        if not self.mapping.dense.has_tp:
+            return None
+        if self._shard(ctx) is None and self.use_all_reduce(is_moe=False):
+            return self.mapping.dense.tp_group
+        return None
+
     def pre_mlp_comm(self, hidden_states: torch.Tensor, ctx: ForwardContext):
         if self.is_moe:
             return self.pre_moe_comm(hidden_states, ctx)
         else:
             return self.pre_dense_comm(hidden_states, ctx)
+
+    def pre_mlp_comm_keeps_rows(self, ctx: ForwardContext) -> bool:
+        """Whether ``pre_mlp_comm`` returns its input unchanged on this
+        forward (no all-gather of other ranks' rows), so values derived from
+        the input rows, such as their quantized form, still match the MLP's."""
+        if self.is_moe:
+            return not self.mapping.moe.has_tp_ep or (
+                self._shard(ctx) is None and self.use_all_reduce(is_moe=True)
+            )
+        return not self.mapping.dense.has_tp or (
+            self._shard(ctx) is None and self.use_all_reduce(is_moe=False)
+        )
 
     def pre_dense_comm(self, hidden_states: torch.Tensor, ctx: ForwardContext):
         if not self.mapping.dense.has_tp:

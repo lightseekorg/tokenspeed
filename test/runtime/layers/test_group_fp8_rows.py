@@ -123,6 +123,47 @@ def test_norm_output_rows_feed_the_gemm_without_a_quantize_launch(monkeypatch, m
     )
 
 
+def _group_rows(rows: torch.Tensor):
+    """``rows``' reciprocal-form group-128 codes and scales (``GroupFp8Rows``)."""
+    from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
+
+    groups = rows.float().view(rows.shape[0], -1, 128)
+    amax = groups.abs().amax(-1).clamp_min(1e-10)
+    # Tensor divisors: PyTorch multiplies by the reciprocal of a scalar one.
+    scales = amax / torch.full_like(amax, 448.0)
+    inverse = torch.ones_like(scales) / scales
+    codes = (groups * inverse[..., None]).clamp(-448.0, 448.0)
+    return GroupFp8Rows(
+        codes.to(torch.float8_e4m3fn).view(rows.shape), scales.contiguous()
+    )
+
+
+@pytest.mark.parametrize("m", [4, 8, 96])
+def test_swiglu_rows_feed_the_down_projection_in_one_launch(monkeypatch, m):
+    from tokenspeed_kernel.ops.activation import silu_and_mul
+
+    from tokenspeed.runtime.layers.activation import SiluAndMul
+    from tokenspeed.runtime.layers.dense.fp8 import apply_on_rows
+
+    # GLM-5.3-Flash's shared expert down projection at TP4, clamped SwiGLU.
+    layer = _linear(monkeypatch, 4096, 512)
+    activation = SiluAndMul(10.0)
+    gate_up = (torch.randn(m, 1024, device="cuda") * 3).bfloat16()
+    layer.forward_with_activation(gate_up, activation)
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        actual, _ = layer.forward_with_activation(gate_up, activation)
+        torch.cuda.synchronize()
+    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    # From 8 rows one kernel computes the SwiGLU and its codes; below, the
+    # decode GEMM quantizes the separate SwiGLU's BF16 rows itself.
+    fused = m >= 8
+    assert any("silu_and_mul_fp8_group128" in name for name in launched) == fused
+    assert not any("quantize" in name for name in launched), launched
+    activated = silu_and_mul(gate_up, None, limit=10.0)
+    expected = apply_on_rows(layer, activated, _group_rows(activated))
+    assert torch.equal(actual, expected)
+
+
 def test_only_float32_block_scaled_linears_take_producer_rows(monkeypatch):
     from tokenspeed.runtime.layers.dense.fp8 import takes_group_fp8_rows
     from tokenspeed.runtime.layers.linear import ReplicatedLinear

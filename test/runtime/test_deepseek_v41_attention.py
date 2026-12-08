@@ -69,6 +69,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41Attention,
     v41_mxfp8_config,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -450,7 +451,10 @@ def test_ratio2_prefill_replay_preserves_prefix_kv():
     ctx = _ctx(backend, capacity, mode)
     with active_forward(ctx), backend.prefill_graph_scope():
         staged(ctx)
-        graph = BreakableCapture(run_segments_while_capturing=True)
+        graph = BreakableCapture(
+            run_segments_while_capturing=True,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with graph:
             actual = staged(ctx)
 
@@ -559,12 +563,19 @@ def test_ced_source_replay_matches_eager_across_narrowing():
         ):
             decode(ctx)
         ctx.is_prefill_graph_dummy = True
-        encoder = BreakableCapture(run_segments_while_capturing=True)
+        encoder = BreakableCapture(
+            run_segments_while_capturing=True,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with encoder:
             encode(ctx)
         land()
         decode(ctx)
-        decoder = BreakableCapture(pool=encoder.pool, run_segments_while_capturing=True)
+        decoder = BreakableCapture(
+            pool=encoder.pool,
+            run_segments_while_capturing=True,
+            memory_saver_adapter=encoder.memory_saver_adapter,
+        )
         with decoder:
             output = decode(ctx)
 
@@ -879,3 +890,97 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
         expected.float().norm().clamp_min(1e-12)
     )
     assert relative_rms < 1e-3, relative_rms.item()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_joint_query_matches_independent_projections_after_weight_reload():
+    config = _config()
+    config.q_lora_rank = 128
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            24,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.24.attn",
+            aux_stream=None,
+        )
+    layers = (attn.wq_b, attn.indexer.wq_b)
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    with torch.no_grad():
+        for layer in layers:
+            layer.weight.copy_(
+                torch.randn(layer.weight.shape, generator=gen).to(torch.float8_e4m3fn)
+            )
+            layer.weight_scale_inv.fill_(126)
+            layer.quant_method.prepare_weight_scales(layer)
+        attn.prepare_joint_query()
+        weight_ptr = attn.joint_q_weight.data_ptr()
+        scale_ptr = attn.joint_q_scales.data_ptr()
+        for exponent in (127, 125):
+            # Simulate a loader replacing canonical storage on a later update.
+            layers[1].weight_scale_inv.data = torch.full_like(
+                layers[1].weight_scale_inv, exponent
+            )
+            attn.prepare_joint_query()
+            assert attn.joint_q_weight.data_ptr() == weight_ptr
+            assert attn.joint_q_scales.data_ptr() == scale_ptr
+            for rows in (0, 1, 37):
+                latent = (
+                    torch.randn((rows, config.q_lora_rank), generator=gen)
+                    .bfloat16()
+                    .npu()
+                )
+                main, index = attn._project_joint_query(latent)
+                for layer, combined in zip(layers, (main, index), strict=True):
+                    expected, _ = layer(latent, block_scale=None, output_dtype=None)
+                    torch.testing.assert_close(
+                        combined.cpu(), expected.cpu(), rtol=0, atol=0
+                    )
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_joint_compressor_matches_separate_bf16_projections():
+    config = _config()
+    config.q_lora_rank = 128
+    config.index_n_heads = 32
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=None,
+        )
+    gen = torch.Generator(device="cpu").manual_seed(20)
+    with torch.no_grad():
+        for layer in (attn.wq_b, attn.indexer.wq_b):
+            layer.weight_scale_inv.fill_(127)
+            layer.quant_method.prepare_weight_scales(layer)
+        attn.prepare_joint_query()
+        layers = (attn.compressor.wkv_wgate, attn.indexer.weights_proj)
+        weights = [
+            torch.randn(layer.weight.shape, generator=gen).bfloat16()
+            for layer in layers
+        ]
+        for layer, weight in zip(layers, weights, strict=True):
+            layer.weight.copy_(weight)
+        attn.prepare_joint_compressor()
+        for rows in (0, 1, 37, 512):
+            x = torch.randn((rows, config.hidden_size), generator=gen).bfloat16()
+            content_gate, index_weight = attn._project_joint_compressor(x.npu())
+            torch.testing.assert_close(
+                content_gate.cpu(),
+                x.float() @ weights[0].float().T,
+                rtol=2e-5,
+                atol=2e-5,
+            )
+            torch.testing.assert_close(
+                index_weight.cpu(),
+                (x.float() @ weights[1].float().T).bfloat16(),
+                rtol=0,
+                atol=0,
+            )

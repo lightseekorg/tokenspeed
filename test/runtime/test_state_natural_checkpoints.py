@@ -66,6 +66,7 @@ def _scheduler(
         block_placement_policy="hole-first",
         prefix_cache_gds_prefill_cost=prefill_cost,
         prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=64,
         max_scheduled_tokens=token_budget,
         max_batch_size=1,

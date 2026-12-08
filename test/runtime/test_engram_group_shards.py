@@ -45,6 +45,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*", "b200-*", "h100-*"],
     disabled_on_runners_reason="Engram group FABRIC coverage runs on GB GPUs with a shared IMEX channel",
+    exclusive_group="process-groups",
 )
 
 

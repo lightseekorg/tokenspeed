@@ -409,9 +409,8 @@ class QwenGDNRecipe(CacheRecipe):
         num_layers = sum(
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
-        rows = self.attn_config.max_bs * int(
-            self.server_args.speculative_num_draft_tokens
-        )
+        verify_width = int(self.server_args.speculative_num_draft_tokens)
+        rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
         if (
@@ -419,31 +418,45 @@ class QwenGDNRecipe(CacheRecipe):
             and not self.server_args.decode_monokernel
             and self.server_args.pipeline_parallel_size == 1
             and not self.draft_tree
-            and int(self.server_args.speculative_num_draft_tokens) == 4
         ):
-            from tokenspeed_kernel.ops.attention.gdn import gdn_pending_replay_supported
+            from tokenspeed_kernel.ops.attention.gdn import (
+                gdn_pending_replay_supported,
+                gdn_retained_replay_supported,
+            )
 
             from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
             from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
                 deferred_gdn_metadata_bytes,
+                gdn_retained_record_bytes,
             )
 
-            if gdn_pending_replay_supported(
-                self.attn_config.dtype,
-                geometry=(key_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim),
-                state_dtype={"bfloat16": torch.bfloat16, "float32": torch.float32}[
-                    state_dtype
-                ],
-            ):
-                # The second payload bank is batch-sized; only ownership
-                # records are indexed by the whole request pool.
-                capacity = self.attn_config.max_bs
-                metadata = deferred_gdn_metadata_bytes(
+            geometry = (key_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
+            dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[state_dtype]
+            slot_count = RequestSlotLayout(
+                self.attn_config.max_resident_requests
+            ).capacity
+            metadata = deferred_gdn_metadata_bytes(
+                layers=num_layers,
+                capacity=self.attn_config.max_bs,
+                slot_count=slot_count,
+            )
+            history_capacity = self.server_args.gdn_history_capacity
+            if history_capacity is not None:
+                if not gdn_retained_replay_supported(
+                    self.attn_config.dtype, state_dtype=dtype, verify_width=verify_width
+                ):
+                    raise ValueError(
+                        "this platform does not support the configured GDN retained verify"
+                    )
+                retained = gdn_retained_record_bytes(
                     layers=num_layers,
-                    capacity=capacity,
-                    slot_count=RequestSlotLayout(
-                        self.attn_config.max_resident_requests
-                    ).capacity,
+                    slot_count=slot_count,
+                    history_capacity=history_capacity,
+                    geometry=geometry,
                 )
+                return payload + parameters + metadata + retained
+            if verify_width == 4 and gdn_pending_replay_supported(
+                self.attn_config.dtype, geometry=geometry, state_dtype=dtype
+            ):
                 return 2 * payload + parameters + metadata
         return payload + parameters

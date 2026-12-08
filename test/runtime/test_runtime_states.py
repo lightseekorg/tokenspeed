@@ -216,6 +216,7 @@ def _scheduled_batch():
         block_placement_policy="hole-first",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=_PAGES,
         max_scheduled_tokens=64,
         max_batch_size=2,

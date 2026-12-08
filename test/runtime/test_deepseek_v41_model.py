@@ -105,11 +105,12 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     is_engram_embed_checkpoint_name,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=120, suite="runtime-1gpu")
+register_cuda_ci(est_time=120, suite="runtime-1gpu", exclusive_group="process-groups")
 
 _ENGRAM_INDEX = "model.safetensors.index.json"
 
@@ -746,9 +747,14 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
             layer._forward_ffn(hidden[:, 0, :], image_mask, ctx, defer_reduce=True)
 
 
-@pytest.fixture
-def ordinary_dp_model(monkeypatch):
-    """Keep real model/communication code; emulate the missing peer and kernels."""
+@pytest.fixture(params=[(1, 2), (2, 1)], ids=["moe-ep2", "moe-tp2"])
+def ordinary_dp_model(monkeypatch, request):
+    """Keep real model/communication code; emulate the missing peer and kernels.
+
+    DP2 attention over MoE EP2, and over MoE TP2: both gather the peer's rows
+    over the two-rank MoE group and reduce-scatter back.
+    """
+    moe_tp_size, moe_ep_size = request.param
     from tokenspeed.runtime.distributed import comm_manager
     from tokenspeed.runtime.distributed.process_group_manager import ProcessGroupManager
 
@@ -757,8 +763,8 @@ def ordinary_dp_model(monkeypatch):
         world_size=2,
         attn_tp_size=1,
         dense_tp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=2,
+        moe_tp_size=moe_tp_size,
+        moe_ep_size=moe_ep_size,
     )
     manager = ProcessGroupManager()
     group = object()
@@ -811,10 +817,7 @@ def test_ordinary_dp_ep_rejects_tensor_parallel_layouts(
         moe_tp_size=moe_tp_size,
         moe_ep_size=moe_ep_size,
     )
-    with pytest.raises(
-        NotImplementedError,
-        match="ordinary attention DP/EP requires attention/dense/MoE TP1",
-    ):
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
         DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
@@ -822,6 +825,7 @@ def test_ordinary_dp_ep_rejects_tensor_parallel_layouts(
     "backend,attn_tp_size,dense_tp_size,moe_tp_size,moe_ep_size,disable_prefill_graph",
     [
         (MoeBackend.TRITON, 1, 1, 1, 2, True),
+        (MoeBackend.TRITON, 1, 1, 2, 1, True),
         (MoeBackend.TRITON, 2, 2, 1, 2, False),
         (MoeBackend.TRITON, 2, 2, 2, 1, False),
         (MoeBackend.MEGA_MOE, 1, 1, 1, 2, False),
@@ -894,7 +898,47 @@ def test_model_constructor_preserves_fused_ep_layout_requirement(monkeypatch):
         moe_tp_size=1,
         moe_ep_size=2,
     )
-    with pytest.raises(NotImplementedError, match="requires attention TP == MoE TPxEP"):
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
+
+
+@pytest.mark.parametrize(
+    "world_size,dense_tp_size,moe_tp_size,moe_ep_size",
+    [(2, 2, 2, 1), (4, 1, 2, 1)],
+)
+def test_per_gpu_dp_tp_moe_needs_tp1_dense_and_a_group_of_every_gpu(
+    monkeypatch, world_size, dense_tp_size, moe_tp_size, moe_ep_size
+):
+    # Attention TP1 / DP: dense TP2 is still refused, and so is an MoE TP group
+    # narrower than the world (DP4 over two MoE TP2 groups).
+    monkeypatch.setattr(v41, "get_moe_backend", lambda: MoeBackend.TRITON)
+    monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
+    mapping = v41.Mapping(
+        rank=0,
+        world_size=world_size,
+        attn_tp_size=1,
+        dense_tp_size=dense_tp_size,
+        moe_tp_size=moe_tp_size,
+        moe_ep_size=moe_ep_size,
+    )
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
+        DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
+
+
+@pytest.mark.parametrize("backend", [MoeBackend.MEGA_MOE, MoeBackend.GLUON_PETIT])
+def test_fused_moe_rejects_attention_tp_groups_under_dp(monkeypatch, backend):
+    # Attention TP2 x DP2 over two MoE EP2 groups is neither full TP nor
+    # per-GPU DP; fused MoE backends no longer bypass the layout check.
+    monkeypatch.setattr(v41, "get_moe_backend", lambda: backend)
+    mapping = v41.Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=2,
+        dense_tp_size=2,
+        moe_tp_size=1,
+        moe_ep_size=2,
+    )
+    with pytest.raises(NotImplementedError, match="V4.1 supports full TP"):
         DeepseekV41Model(_config(), mapping, None, "model", host_table=False)
 
 
@@ -1719,7 +1763,10 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         )
 
         monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", shifted)
-        cap = BreakableCapture(run_segments_while_capturing=True)
+        cap = BreakableCapture(
+            run_segments_while_capturing=True,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with active_forward(ctx):
             cap.stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(cap.stream):
@@ -1836,10 +1883,6 @@ def _capture_mhc_step(forward, saver):
 )
 @torch.inference_mode()
 def test_packed_mhc_uses_consumer_decode_rows(rows, kept, mode, has_stream, expected):
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
-
     _require_packed_mhc()
     saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
     layer, forward = _packed_mhc_layer_case(rows, kept, mode, has_stream)
@@ -3322,7 +3365,10 @@ def _capture_prefill_stage_with_pinned_allocator(_rank):
     backend.prepare_prefill_stage(ctx, capacity, decoder=False)
     counts = torch.empty_like(backend.prefill_stage.counts)
     torch.cuda.synchronize()
-    graph = BreakableCapture(run_segments_while_capturing=True)
+    graph = BreakableCapture(
+        run_segments_while_capturing=True,
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+    )
     with active_forward(ctx), graph:
         for _ in range(8):
             # Queue work ahead of the upload, then leave the next capture
@@ -3862,7 +3908,9 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
         for _ in range(2):
             encoder(ctx)
         torch.cuda.synchronize()
-        encoder_capture = BreakableCapture()
+        encoder_capture = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
         with encoder_capture:
             encoder_state = encoder(ctx)
         encoder_state = encoder_state.encoder_replay_view()
@@ -3906,7 +3954,10 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
             model.decoder_forward(statics, ctx)
         torch.cuda.synchronize()
         rearm()
-        decoder_capture = BreakableCapture(pool=encoder_capture.pool)
+        decoder_capture = BreakableCapture(
+            pool=encoder_capture.pool,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with decoder_capture:
             decoder_hidden, decoder_taps = model.decoder_forward(statics, ctx)
         rearm()

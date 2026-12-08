@@ -24,16 +24,17 @@
 
 """KV cache events: their wire schema and the publisher configuration.
 
-Every rank's Rust control plane drains its scheduler's events and the
-attention-TP group's first rank publishes them over ZMQ (``ts-control``'s
-``kv_events``). These structs are the payload's schema as a consumer decodes
-it with msgspec; the publisher's encoding matches them byte for byte.
+Only each replica's leader (attention-TP rank 0 on the first pipeline stage)
+records, drains, and publishes its scheduler's KV cache events over ZMQ
+(``ts-control``'s ``kv_events``); non-leader TP/PP ranks mirror the scheduler
+without KV event tracking. These structs are the payload's schema as a consumer
+decodes it with msgspec; the publisher's encoding matches them byte for byte.
 """
 
 from typing import Any
 
 import msgspec
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 
 class EventBatch(
@@ -125,14 +126,17 @@ class KVEventsConfig(BaseModel):
     enable_kv_cache_events: bool = False
     """Whether to publish scheduler KV cache mutation events."""
 
+    @model_validator(mode="after")
+    def _validate_active_publisher_fields(self) -> "KVEventsConfig":
+        """Range-check only fields actually consumed by an active publisher."""
+        if self.enable_kv_cache_events and self.publisher in (None, "zmq"):
+            if self.buffer_steps < 0:
+                raise ValueError("buffer_steps must be >= 0")
+            if self.max_queue_size < 0:
+                raise ValueError("max_queue_size must be >= 0")
+        return self
+
     @classmethod
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":
         """Parse the CLI value for the event publisher config."""
         return KVEventsConfig.model_validate_json(cli_value)
-
-
-def kv_events_enabled(config: str | None) -> bool:
-    """Whether ``--kv-events-config`` turns the scheduler's KV events on."""
-    if not config:
-        return False
-    return KVEventsConfig.from_cli(config).enable_kv_cache_events

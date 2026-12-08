@@ -539,3 +539,24 @@ def test_adaptive_dspark_rejects_sonic_with_speculative_sampling():
                 "--enable-speculative-sampling",
             ]
         )
+
+
+@pytest.mark.parametrize("k", [0, 128])
+def test_full_vocab_output_uses_registry_selection(k):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--enable-output-logprobs",
+            "--logprob-order",
+            "blockwise",
+            "--full-vocab-top-k",
+            str(k),
+        ]
+    )
+    assert args.full_vocab_top_k == k
+
+
+def test_full_vocab_output_rejects_removed_solution_argument():
+    with pytest.raises(SystemExit):
+        prepare_server_args(["--model", "x", "--full-vocab-top-k-solution", "torch"])

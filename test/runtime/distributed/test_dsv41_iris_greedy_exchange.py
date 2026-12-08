@@ -46,7 +46,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=120, suite="runtime-4gpu")
+register_cuda_ci(est_time=120, suite="runtime-4gpu", exclusive_group="process-groups")
 
 # DSv4.1-Flash at TP4: 129280 / 4 columns a rank, 127 candidate tiles (odd).
 _VOCAB = 129280
@@ -126,12 +126,13 @@ def _is_collective_library(name):
     return "nccl" in lowered or "rccl" in lowered
 
 
-def _time_us(fn, coordination, iters=200):
+def _time_us(fn, coordination, graphs, iters=200):
     """Mean microseconds per CUDA graph replay of ``fn``, the graph, its output.
 
     Every rank must capture: a rank timing eagerly against peers replaying
     would mismatch the collectives, so a capture failure on any rank fails
-    all of them.
+    all of them. The graph is also appended to ``graphs``, which the worker
+    releases before process-group teardown.
     """
     for _ in range(5):
         fn()
@@ -144,6 +145,7 @@ def _time_us(fn, coordination, iters=200):
             fn()
         torch.cuda.current_stream().wait_stream(stream)
         cuda_graph = torch.cuda.CUDAGraph()
+        graphs.append(cuda_graph)
         with torch.cuda.graph(cuda_graph):
             out = fn()
     except Exception as exc:  # noqa: BLE001 -- reported on every rank below
@@ -201,6 +203,10 @@ def _worker(rank, degree, rendezvous):
         device_id=device,
         timeout=timedelta(seconds=300),
     )
+    # Every captured graph, reset before teardown: process-group shutdown
+    # blocks while a graph that captured RCCL collectives is alive, so a failed
+    # check would otherwise hang the workers instead of reporting.
+    graphs = []
     try:
         group = tuple(range(degree))
         coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
@@ -232,7 +238,7 @@ def _worker(rank, degree, rendezvous):
             walk_ref[rows] = out.clone()
             walk_rccl_kernels |= _kernel_names(lambda: walk(local_base, anchors, out))
             walk_rccl_us[rows], graph, _ = _time_us(
-                lambda: walk(local_base, anchors, out), coordination
+                lambda: walk(local_base, anchors, out), coordination, graphs
             )
             replayed = _replayed(graph, out)
             assert torch.equal(replayed, walk_ref[rows]), f"walk rows={rows} replay"
@@ -244,7 +250,7 @@ def _worker(rank, degree, rendezvous):
             argmax_ref[rows] = tokens.clone()
             argmax_rccl_kernels |= _kernel_names(lambda: argmax(local_logits))
             argmax_rccl_us[rows], graph, tokens = _time_us(
-                lambda: argmax(local_logits), coordination
+                lambda: argmax(local_logits), coordination, graphs
             )
             replayed = _replayed(graph, tokens)
             assert torch.equal(replayed, argmax_ref[rows]), f"argmax rows={rows}"
@@ -285,7 +291,7 @@ def _worker(rank, degree, rendezvous):
             assert not any(map(_is_collective_library, kernels)), sorted(kernels)
             assert any("iris_pull_exchange" in name for name in kernels), kernels
             iris_us, graph, _ = _time_us(
-                lambda: walk(local_base, anchors, out), coordination
+                lambda: walk(local_base, anchors, out), coordination, graphs
             )
             replayed = _replayed(graph, out)
             assert torch.equal(replayed, walk_ref[rows]), f"walk rows={rows} replay"
@@ -304,7 +310,7 @@ def _worker(rank, degree, rendezvous):
             assert not any(map(_is_collective_library, kernels)), sorted(kernels)
             assert any("iris_lamport_word_max" in name for name in kernels), kernels
             iris_us, graph, tokens = _time_us(
-                lambda: argmax(local_logits), coordination
+                lambda: argmax(local_logits), coordination, graphs
             )
             replayed = _replayed(graph, tokens)
             assert torch.equal(replayed, argmax_ref[rows]), f"argmax rows={rows} graph"
@@ -323,6 +329,8 @@ def _worker(rank, degree, rendezvous):
             print("\n" + "\n".join(report), flush=True)
         dist.barrier()
     finally:
+        for graph in graphs:
+            graph.reset()
         dist.destroy_process_group()
 
 

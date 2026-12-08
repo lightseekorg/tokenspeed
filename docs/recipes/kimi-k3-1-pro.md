@@ -50,7 +50,12 @@ For a deployment on 2 nodes with 4 GPUs each, the command adds the
 distributed-launch flags `--nnodes`, `--node-rank`, and `--dist-init-addr`.
 Replace `<first-node>:<port>` with the first node's address and a free port on
 it. On 2 nodes of 4 Vera Rubin (SM107) GPUs, the command also adds
-`--kv-parallel-size 8 --decode-context-parallel-size 8`.
+`--kv-parallel-size 8 --decode-context-parallel-size 8`. Its
+`--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 56 64`
+captures a decode graph for each of 1 to 16 requests, so the Kimi-K3 decode
+chain runs 3 and 5 to 7 concurrent requests at their own 24 to 56 verify rows,
+and 9 to 15 requests run at their own 72 to 120 rows, instead of padding them
+to a larger graph.
 
 ### Tune NVIDIA prefill graphs
 

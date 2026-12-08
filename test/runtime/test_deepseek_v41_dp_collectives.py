@@ -61,7 +61,7 @@ from tokenspeed.runtime.layers.moe.utils import MoeBackend
 from tokenspeed.runtime.models import deepseek_v41 as v41
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class _GlooCommTransport:

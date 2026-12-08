@@ -191,7 +191,9 @@ class KimiLinearMoEDeepEP(nn.Module):
         ctx: ForwardContext | None,
         *,
         prefix_is_sharded: bool,
+        live_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        del live_rows  # The decode window mask below gives the filler rows no expert.
         if prefix_is_sharded:
             raise ValueError("DeepEP requires a replicated residual")
         if ctx is None:
