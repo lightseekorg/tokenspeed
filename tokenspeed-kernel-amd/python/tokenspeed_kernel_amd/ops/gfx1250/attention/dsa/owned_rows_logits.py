@@ -485,9 +485,11 @@ def _score_run(
     code_ring=None,
     scale_ring=None,
     TAIL_ROWS: gl.constexpr = 0,
+    ROW_RELATIVE: gl.constexpr = False,
 ):
     """Score request ``request``'s group rows over keys ``[candidate_start,
-    candidate_end)``, each row storing the keys in its ``[begins, ends)``.
+    candidate_end)``, each row storing the keys in its ``[begins, ends)``;
+    ROW_RELATIVE stores a row's key ``begins + j`` at its logits column ``j``.
     MXFP4: ``q`` holds E2M1 code bytes, ``q_scales`` their UE8M0 scale bytes
     (strides in bytes), and ``index_k_fp8`` and ``index_k_scale`` the plane's
     bytes.
@@ -624,6 +626,8 @@ def _score_run(
         MXFP4,
     )
     row_offsets = rows * logits_stride
+    if ROW_RELATIVE:
+        row_offsets -= begins
     if TAIL_ROWS:
         gl.static_assert(code_ring is not None, "a tail block scores ring tiles")
         tail_query, tail_query_scales, tail_weights = _query_block(
@@ -971,13 +975,15 @@ def _owned_rows_logits_kernel(
     SEQ_LENS: gl.constexpr,
     WORKSPACE: gl.constexpr,
     MXFP4: gl.constexpr,
+    ROW_RELATIVE: gl.constexpr = False,
 ):
     # Program (i, j): request i's rows over the j-th run of its key span.
     # SEQ_LENS: ``lengths`` holds each request's sequence length, of which
     # verify row j of q_len sees seq_len - (q_len - 1) + j keys, and
     # ``pages`` one block-table row per request. WORKSPACE: rows see the
     # workspace rows [starts, lengths), ``pages`` holds each workspace row's
-    # cache slot, and the group spans the union of its rows' ranges.
+    # cache slot, and the group spans the union of its rows' ranges; with
+    # ROW_RELATIVE a row's logits start at its range's first workspace row.
     # Otherwise ``lengths`` holds every row's length and ``pages`` every
     # row's pages.
     request = gl.program_id(0)
@@ -1042,6 +1048,7 @@ def _owned_rows_logits_kernel(
         NUM_WARPS,
         WORKSPACE,
         MXFP4,
+        ROW_RELATIVE=ROW_RELATIVE,
     )
 
 
@@ -1720,25 +1727,23 @@ def prefill_rows_logits_supported(
     *,
     page_size: int,
     logits_rows: int,
+    logits_width: int | None = None,
 ) -> bool:
     """Whether :func:`launch_gluon_dsa_prefill_rows_logits_gfx1250` scores
-    ``logits_rows``-row chunks of these prefill rows: FP8 queries over a packed
-    FP8 plane or mxfp4 queries over an mxfp4 plane (:func:`_plane_format`),
-    every offset (and every slot) within int32."""
+    ``logits_rows``-row chunks of these prefill rows (into ``logits_width``
+    columns, if given): FP8 queries over a packed FP8 plane or mxfp4 queries
+    over an mxfp4 plane (:func:`_plane_format`), every offset (and every
+    slot) within int32."""
     if _plane_format(q, q_scales, index_k_cache) is None:
         return False
     if page_size != _PAGE_SIZE:
         return False
-    return all(
-        nbytes < 2**31
-        for nbytes in (
-            index_k_cache.nbytes,
-            q.nbytes,
-            weights.nbytes,
-            q_scales.nbytes,
-            logits_rows * kv_workspace_slots.numel() * 4,
-        )
-    )
+    extents = [index_k_cache.nbytes, q.nbytes, weights.nbytes, q_scales.nbytes]
+    if logits_width is None:
+        extents.append(logits_rows * kv_workspace_slots.numel() * 4)
+    else:
+        extents += [kv_workspace_slots.nbytes, logits_rows * logits_width * 4]
+    return all(nbytes < 2**31 for nbytes in extents)
 
 
 def launch_gluon_dsa_prefill_rows_logits_gfx1250(
@@ -1752,6 +1757,7 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
     *,
     page_size: int,
     softmax_scale: float,
+    logits_width: int | None = None,
 ) -> torch.Tensor:
     """Score prefill rows over workspace rows, ``_PREFILL_ROWS`` consecutive rows per
     program sharing every key tile of the union of their ``[row_starts,
@@ -1762,18 +1768,26 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
     range is written, NaN and infinite scores as -inf;
     :func:`prefill_rows_logits_supported` must hold. A NaN head score (a
     NaN query or key scale) adds zero to its row's logit, as a negative one
-    does, where the decode scorers make the logit -inf.
+    does, where the decode scorers make the logit -inf. With
+    ``logits_width`` (at least the longest row) they are ``[rows,
+    logits_width]`` instead, row ``r``'s column ``j`` holding workspace row
+    ``row_starts[r] + j``.
     """
     rows = q.shape[0]
     width = kv_workspace_slots.numel()
-    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    logits = torch.empty(
+        (rows, width if logits_width is None else logits_width),
+        dtype=torch.float32,
+        device=q.device,
+    )
     if rows == 0 or width == 0:
         return logits
     groups = triton.cdiv(rows, _PREFILL_ROWS)
     device_index = q.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    tiles = triton.cdiv(width, _PREFILL_BLOCK_N)
+    # Runs are sized by a row's range, which the logits width bounds.
+    tiles = triton.cdiv(logits.shape[1], _PREFILL_BLOCK_N)
     cus = _device_compute_units(device_index)
     splits = max(1, min(triton.cdiv(_PREFILL_PROGRAMS_PER_CU * cus, groups), tiles))
     if (
@@ -1812,6 +1826,7 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
         SEQ_LENS=False,
         WORKSPACE=True,
         MXFP4=mxfp4,
+        **({} if logits_width is None else {"ROW_RELATIVE": True}),
         num_warps=_PREFILL_WARPS,
     )
     return logits

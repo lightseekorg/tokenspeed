@@ -290,6 +290,61 @@ def test_prefill_rows_count_nan_head_scores_as_zero():
     _assert_scores(logits, want)
 
 
+# Four sequences, each row over its own sequence's history: given the host
+# row lengths, the prefill facade scores into logits as wide as the longest
+# row (the wide plan's 65536 here) and selects the same columns in the same
+# order. 12 rows per sequence: 16-row groups straddle two sequences and the
+# split plan selects; 75: one program per row, or with the cap 100 rows per
+# pass of the workspace-wide logits and 244 of the narrower ones.
+@pytest.mark.parametrize(
+    ("rows_per_sequence", "capped"), [(12, False), (75, False), (75, True)]
+)
+def test_prefill_sequences_select_from_row_logits(
+    captured_logits, rows_per_sequence, capped
+):
+    torch.manual_seed(5)
+    sequences, history = 4, 40000
+    span = history + rows_per_sequence
+    width = sequences * span
+    pages = -(-width // _PAGE)
+    plane, _ = _random_plane(pages)
+    workspace = torch.randperm(pages * _PAGE, device="cuda")[:width]
+    tokens = sequences * rows_per_sequence
+    q, q_scales, _ = _mxfp4_query(tokens)
+    weights = torch.rand(tokens, 32, device="cuda")
+    rows = torch.arange(tokens)
+    starts_cpu = rows // rows_per_sequence * span
+    lens_cpu = history + rows % rows_per_sequence + 1
+    common = dict(
+        topk=2048,
+        softmax_scale=_SCALE,
+        batch_invariant=False,
+        index_k_cache=plane,
+        page_size=_PAGE,
+        q_scales=q_scales,
+        max_logits_bytes=100 * width * 4 if capped else None,
+        slot_order="selection",
+        index_k_format="mxfp4",
+        logits_dtype=torch.float32,
+    )
+    args = (
+        q,
+        weights,
+        workspace,
+        starts_cpu.to(device="cuda", dtype=torch.int32),
+        (starts_cpu + lens_cpu).to(device="cuda", dtype=torch.int32),
+    )
+    want, want_lens = dsa_ops.dsa_prefill_topk(*args, **common)
+    passes = len(captured_logits)
+    got, got_lens = dsa_ops.dsa_prefill_topk(
+        *args, candidate_lens_cpu=lens_cpu, **common
+    )
+    assert {logits.shape[1] for logits in captured_logits[:passes]} == {width}
+    assert {logits.shape[1] for logits in captured_logits[passes:]} == {65536}
+    assert torch.equal(got_lens, want_lens)
+    assert torch.equal(got, want)
+
+
 # KVP's owned pages: single rows, and MTP verify groups of six (and eight)
 # whose rows see one more key each.
 @pytest.mark.parametrize(
