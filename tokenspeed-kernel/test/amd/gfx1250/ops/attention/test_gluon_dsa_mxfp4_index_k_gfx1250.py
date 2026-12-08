@@ -293,9 +293,11 @@ def test_prefill_rows_count_nan_head_scores_as_zero():
 # Four sequences, each row over its own sequence's history: given the host
 # row lengths, the prefill facade scores into logits as wide as the longest
 # row (the wide plan's 65536 here) and selects the same columns in the same
-# order. 12 rows per sequence: 16-row groups straddle two sequences and the
-# split plan selects; 75: one program per row, or with the cap 100 rows per
-# pass of the workspace-wide logits and 244 of the narrower ones.
+# order, also given the sequences' first rows, which keep the scorer's
+# 16-row groups within sequences. 12 rows per sequence: 16-row groups
+# straddle two sequences and the split plan selects; 75: one program per
+# row, or with the cap 100 rows per pass of the workspace-wide logits and 244
+# of the narrower ones.
 @pytest.mark.parametrize(
     ("rows_per_sequence", "capped"), [(12, False), (75, False), (75, True)]
 )
@@ -336,13 +338,45 @@ def test_prefill_sequences_select_from_row_logits(
     )
     want, want_lens = dsa_ops.dsa_prefill_topk(*args, **common)
     passes = len(captured_logits)
-    got, got_lens = dsa_ops.dsa_prefill_topk(
-        *args, candidate_lens_cpu=lens_cpu, **common
-    )
+    for first_rows in (
+        None,
+        tuple(range(rows_per_sequence, tokens, rows_per_sequence)),
+    ):
+        got, got_lens = dsa_ops.dsa_prefill_topk(
+            *args, candidate_lens_cpu=lens_cpu, request_first_rows=first_rows, **common
+        )
+        assert torch.equal(got_lens, want_lens)
+        assert torch.equal(got, want)
     assert {logits.shape[1] for logits in captured_logits[:passes]} == {width}
     assert {logits.shape[1] for logits in captured_logits[passes:]} == {65536}
-    assert torch.equal(got_lens, want_lens)
-    assert torch.equal(got, want)
+
+
+# The grouped scorer's row table for a pass's rows [start, end) given the
+# rows at which another request's rows begin: a group starts at every
+# request's first row and every 16 rows within one, so no group holds two
+# requests' rows; no table where every request begins on a 16-row boundary
+# of the pass. The test above checks those selections against the
+# full-width logits' at 12 and 75 rows per sequence.
+@pytest.mark.parametrize(
+    ("first_rows", "start", "end", "groups"),
+    [
+        ((12, 24, 36), 0, 48, [0, 12, 24, 36, 48]),
+        ((40,), 0, 80, [0, 16, 32, 40, 56, 72, 80]),
+        ((32, 48), 0, 96, None),
+        ((), 0, 75, None),
+        ((40, 300), 32, 96, [0, 8, 24, 40, 56, 64]),
+        ((40, 300), 24, 96, None),
+    ],
+)
+def test_prefill_row_groups_follow_the_requests(first_rows, start, end, groups):
+    group, device = owned_rows_logits._PREFILL_ROWS, torch.device("cuda")
+    table = sparse_mla._request_group_rows(first_rows, start, end, group, device)
+    if groups is None:
+        assert table is None
+    else:
+        assert table.dtype == torch.int32 and table.tolist() == groups
+        again = sparse_mla._request_group_rows(first_rows, start, end, group, device)
+        assert again is table
 
 
 # KVP's owned pages: single rows, and MTP verify groups of six (and eight)

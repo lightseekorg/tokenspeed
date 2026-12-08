@@ -22,6 +22,7 @@
 
 SLOT_ORDERS = ("selection", "sorted")
 CANDIDATE_LENS_CPU_FEATURE = "candidate_lens_cpu"
+REQUEST_FIRST_ROWS_FEATURE = "request_first_rows"
 ROW_STARTS_CPU_FEATURE = "row_starts_cpu"
 INDEX_K_WORKSPACE_ROWS_FEATURE = "index_k_workspace_rows"
 COMBINE_ORDERS = ("rank", "slot")

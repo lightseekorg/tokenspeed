@@ -32,7 +32,10 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-from tokenspeed_kernel.traits import CANDIDATE_LENS_CPU_FEATURE
+from tokenspeed_kernel.traits import (
+    CANDIDATE_LENS_CPU_FEATURE,
+    REQUEST_FIRST_ROWS_FEATURE,
+)
 
 if current_platform().is_amd:
     _DSA_FULL_TOPK_WIDTHS = frozenset({512, 1024, 2048, 2049, 2050, 2051})
@@ -883,13 +886,14 @@ if current_platform().is_amd:
     def gluon_dsa_decode_topk_mxfp4_gfx1250(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_decode_topk_standard_gfx1250_impl(*args, **kwargs)
 
-    # Host row lengths size the logits of rows over several histories.
+    # Host row lengths size the logits of rows over several histories, whose
+    # first rows keep the scorer's row tiles within requests.
     @register_kernel(
         "attention",
         "dsa_prefill_topk",
         name="gluon_dsa_prefill_topk_mxfp4_gfx1250",
         solution="gluon",
-        features={CANDIDATE_LENS_CPU_FEATURE},
+        features={CANDIDATE_LENS_CPU_FEATURE, REQUEST_FIRST_ROWS_FEATURE},
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
             max_arch_version=ArchVersion(12, 5),

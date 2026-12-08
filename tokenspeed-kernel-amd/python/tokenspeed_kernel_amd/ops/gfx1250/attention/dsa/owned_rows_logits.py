@@ -203,14 +203,20 @@ def _group_rows(
     BLOCK_N: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     SEQ_LENS: gl.constexpr,
+    first_row=None,
 ):
     """Request ``request``'s group rows, which of them exist, the keys each
-    sees (within ``width``) and the ``pages`` row the group reads."""
+    sees (within ``width``) and the ``pages`` row the group reads; with
+    ``first_row`` the group is the ``group_size`` rows from it."""
     out_layout: gl.constexpr = gl.BlockedLayout(
         [1, BLOCK_N // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
     )
     local_rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, out_layout))
-    rows = request * group_size + local_rows
+    if first_row is None:
+        rows = request * group_size + local_rows
+    else:
+        gl.static_assert(not SEQ_LENS, "a row table groups workspace rows")
+        rows = first_row + local_rows
     row_valid = (local_rows < group_size) & (rows < num_rows)
     if SEQ_LENS:
         ends = gl.load(lengths + request) - (group_size - 1) + local_rows
@@ -219,7 +225,10 @@ def _group_rows(
     else:
         ends = gl.load(lengths + rows, mask=row_valid, other=0)
         # The group's last row holds the union of its rows' pages.
-        table_row = request * group_size + group_size - 1
+        if first_row is None:
+            table_row = request * group_size + group_size - 1
+        else:
+            table_row = first_row + group_size - 1
     ends = gl.where(row_valid, gl.minimum(gl.maximum(ends, 0), width), 0)
     return rows, row_valid, ends, table_row
 
@@ -341,12 +350,14 @@ def _query_block(
     NUM_WARPS: gl.constexpr,
     MXFP4: gl.constexpr,
     CONVERT_QUERY: gl.constexpr = True,
+    first_row=None,
 ):
     """Return the query operand, its scales (MXFP4; FP8 has none and returns
     the weights in their place) and the head weights of group rows ``[BASE,
     BASE + ROWS)`` in the layouts :func:`_store_tile_scores` scores them in.
     Without CONVERT_QUERY the operand stays in its load layout, for the
-    caller to convert to the WMMA operand layout."""
+    caller to convert to the WMMA operand layout. With ``first_row`` the
+    group is the ``group_size`` rows from it."""
     operand_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 64, ROWS)
     wmma_layout: gl.constexpr = _rows_wmma_layout(NUM_WARPS, 128 if MXFP4 else 64, ROWS)
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(0, operand_layout, k_width=16)
@@ -361,7 +372,10 @@ def _query_block(
     dims = gl.arange(0, KEY_BYTES, layout=gl.SliceLayout(0, q_load_layout))
     q_local, q_heads = _query_heads(m, ROW_WARPS)
     q_local += BASE
-    q_rows = request * group_size + q_local
+    if first_row is None:
+        q_rows = request * group_size + q_local
+    else:
+        q_rows = first_row + q_local
     q_valid = (q_local < group_size) & (q_rows < num_rows)
     query = gl.amd.cdna5.buffer_load(
         q,
@@ -377,7 +391,10 @@ def _query_block(
         query = gl.convert_layout(query, dot_a_layout)
     w_local, w_heads = _query_heads(gl.arange(0, ROWS * 32, layout=m_layout), ROW_WARPS)
     w_local += BASE
-    w_rows = request * group_size + w_local
+    if first_row is None:
+        w_rows = request * group_size + w_local
+    else:
+        w_rows = first_row + w_local
     w_valid = (w_local < group_size) & (w_rows < num_rows)
     head_weights = gl.amd.cdna5.buffer_load(
         weights,
@@ -394,7 +411,10 @@ def _query_block(
             ROW_WARPS,
         )
         s_local += BASE
-        s_rows = request * group_size + s_local
+        if first_row is None:
+            s_rows = request * group_size + s_local
+        else:
+            s_rows = first_row + s_local
         s_valid = (s_local < group_size) & (s_rows < num_rows)
         s_groups = gl.arange(0, GROUPS, layout=gl.SliceLayout(0, query_scale_layout))
         query_scales = gl.amd.cdna5.buffer_load(
@@ -486,8 +506,10 @@ def _score_run(
     scale_ring=None,
     TAIL_ROWS: gl.constexpr = 0,
     ROW_RELATIVE: gl.constexpr = False,
+    first_row=None,
 ):
-    """Score request ``request``'s group rows over keys ``[candidate_start,
+    """Score request ``request``'s group rows (with ``first_row``, the
+    ``group_size`` rows from it) over keys ``[candidate_start,
     candidate_end)``, each row storing the keys in its ``[begins, ends)``;
     ROW_RELATIVE stores a row's key ``begins + j`` at its logits column ``j``.
     MXFP4: ``q`` holds E2M1 code bytes, ``q_scales`` their UE8M0 scale bytes
@@ -624,6 +646,7 @@ def _score_run(
         HEAD_DIM,
         NUM_WARPS,
         MXFP4,
+        first_row=first_row,
     )
     row_offsets = rows * logits_stride
     if ROW_RELATIVE:
@@ -976,6 +999,7 @@ def _owned_rows_logits_kernel(
     WORKSPACE: gl.constexpr,
     MXFP4: gl.constexpr,
     ROW_RELATIVE: gl.constexpr = False,
+    group_rows=None,
 ):
     # Program (i, j): request i's rows over the j-th run of its key span.
     # SEQ_LENS: ``lengths`` holds each request's sequence length, of which
@@ -983,11 +1007,17 @@ def _owned_rows_logits_kernel(
     # ``pages`` one block-table row per request. WORKSPACE: rows see the
     # workspace rows [starts, lengths), ``pages`` holds each workspace row's
     # cache slot, and the group spans the union of its rows' ranges; with
-    # ROW_RELATIVE a row's logits start at its range's first workspace row.
-    # Otherwise ``lengths`` holds every row's length and ``pages`` every
-    # row's pages.
+    # ROW_RELATIVE a row's logits start at its range's first workspace row,
+    # and with ``group_rows`` group i is rows [group_rows[i],
+    # group_rows[i + 1]). Otherwise ``lengths`` holds every row's length and
+    # ``pages`` every row's pages.
     request = gl.program_id(0)
     split = gl.program_id(1)
+    first_row = None
+    if group_rows is not None:
+        gl.static_assert(WORKSPACE, "a row table groups workspace rows")
+        first_row = gl.load(group_rows + request)
+        group_size = gl.load(group_rows + request + 1) - first_row
     rows, row_valid, ends, table_row = _group_rows(
         request,
         lengths,
@@ -998,6 +1028,7 @@ def _owned_rows_logits_kernel(
         BLOCK_N,
         NUM_WARPS,
         SEQ_LENS,
+        first_row=first_row,
     )
     span_end = gl.max(ends, axis=0)
     if WORKSPACE:
@@ -1049,6 +1080,7 @@ def _owned_rows_logits_kernel(
         WORKSPACE,
         MXFP4,
         ROW_RELATIVE=ROW_RELATIVE,
+        first_row=first_row,
     )
 
 
@@ -1758,11 +1790,14 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
     page_size: int,
     softmax_scale: float,
     logits_width: int | None = None,
+    group_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Score prefill rows over workspace rows, ``_PREFILL_ROWS`` consecutive rows per
     program sharing every key tile of the union of their ``[row_starts,
     row_ends)`` ranges; ``kv_workspace_slots`` maps workspace rows to cache
-    slots.
+    slots. ``group_rows`` (int32, groups + 1 ascending rows from 0 to the
+    row count, at most ``_PREFILL_ROWS`` apart) names each program's rows
+    instead, so a group need not hold rows of two requests.
 
     Returns ``[rows, workspace rows]`` FP32 logits of which only each row's
     range is written, NaN and infinite scores as -inf;
@@ -1782,7 +1817,10 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
     )
     if rows == 0 or width == 0:
         return logits
-    groups = triton.cdiv(rows, _PREFILL_ROWS)
+    if group_rows is None:
+        groups = triton.cdiv(rows, _PREFILL_ROWS)
+    else:
+        groups = group_rows.numel() - 1
     device_index = q.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -1827,6 +1865,7 @@ def launch_gluon_dsa_prefill_rows_logits_gfx1250(
         WORKSPACE=True,
         MXFP4=mxfp4,
         **({} if logits_width is None else {"ROW_RELATIVE": True}),
+        **({} if group_rows is None else {"group_rows": group_rows}),
         num_warps=_PREFILL_WARPS,
     )
     return logits

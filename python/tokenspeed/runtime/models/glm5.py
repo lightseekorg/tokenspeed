@@ -156,6 +156,15 @@ def _int32_to_device(
     )
 
 
+def _first_rows_within(
+    first_rows: tuple[int, ...] | None, start: int, stop: int
+) -> tuple[int, ...] | None:
+    """The request first rows inside rows ``[start, stop)``, from ``start``."""
+    if first_rows is None:
+        return None
+    return tuple(row - start for row in first_rows if start < row < stop) or None
+
+
 def _select_every_candidate(
     row_starts: torch.Tensor, row_ends: torch.Tensor, topk: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -255,6 +264,9 @@ class PrefillTopkRowGroups:
             ``mine_rows`` the same on the device.
         position: Device row of the all-gather's output holding each shared
             row, in row order.
+        mine_first_rows: Where another request's rows begin among ``mine``
+            (``dsa_prefill_topk``'s ``request_first_rows``), if the call
+            has request first rows.
     """
 
     runs: tuple[tuple[str, slice], ...]
@@ -262,6 +274,7 @@ class PrefillTopkRowGroups:
     mine: torch.Tensor | None = None
     mine_rows: torch.Tensor | None = None
     position: torch.Tensor | None = None
+    mine_first_rows: tuple[int, ...] | None = None
 
 
 @dataclass
@@ -280,6 +293,9 @@ class GlmDsaPrefillTopK:
     row_starts: torch.Tensor | None = None
     row_ends: torch.Tensor | None = None
     candidate_lens_cpu: torch.Tensor | None = None
+    # Where another request's rows begin, where a request after the first
+    # reads a history (dsa_prefill_topk's request_first_rows), else None.
+    request_first_rows: tuple[int, ...] | None = None
     # DCP index metadata for owned-width tiles, reused by later indexer layers.
     dcp_index: DCPIndexMetadata | None = None
     # Each row's request, and the page table and page size kv_workspace_slots
@@ -1150,6 +1166,7 @@ class GlmDsaSparseAttentionMixin:
                 dcp_index=cached.dcp_index,
                 row_requests=cached.row_requests,
                 history_row_groups=cached.history_row_groups,
+                request_first_rows=cached.request_first_rows,
             )
 
         chunk_meta = ctx.attn_backend.chunked_prefill_metadata
@@ -1193,6 +1210,11 @@ class GlmDsaSparseAttentionMixin:
         candidate_lens_cpu = (
             prefix_lens_cpu.index_select(0, token_req_cpu) + token_offsets_cpu + 1
         )
+        # A scorer tile over two requests' rows walks both ranges, which only
+        # costs where the later request reads a history.
+        request_first_rows = None
+        if bool((prefix_lens_cpu[1:] > 0).any()):
+            request_first_rows = tuple(extend_cu_cpu[1:-1].tolist())
         seq_cu_cpu = torch.zeros(seq_lens_cpu.numel() + 1, dtype=torch.int64)
         torch.cumsum(seq_lens_cpu, dim=0, out=seq_cu_cpu[1:])
         row_starts_cpu = seq_cu_cpu.index_select(0, token_req_cpu)
@@ -1237,6 +1259,7 @@ class GlmDsaSparseAttentionMixin:
             topk=self.index_topk,
             dcp_index=None,
             row_requests=row_requests,
+            request_first_rows=request_first_rows,
         )
 
     def _select_prefill_topk_rows(
@@ -1255,6 +1278,7 @@ class GlmDsaSparseAttentionMixin:
         query_proj: Callable[[torch.Tensor], torch.Tensor] | None = None,
         index_k_format: str | None = None,
         row_groups: PrefillTopkRowGroups | None = None,
+        request_first_rows: tuple[int, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prefill top-k over the whole index-K plane, rows split over TP.
 
@@ -1269,14 +1293,21 @@ class GlmDsaSparseAttentionMixin:
         rows it selects for. When no row has more than ``topk`` candidates,
         every rank selects all of them by position without scoring.
         ``row_groups`` (:meth:`_plan_prefill_topk_row_groups`) selects each of
-        its row ranges as its own call would.
+        its row ranges as its own call would. ``request_first_rows``: where
+        another request's rows begin, for the scorer's row tiles.
         """
         # The host lengths are equal on every rank, so all skip the gather together.
         if q.shape[0] == 0 or int(candidate_lens_cpu.max()) <= topk:
             return _select_every_candidate(row_starts, row_ends, topk)
 
-        def select(rows, out=None, lens_out=None, host_rows=None):
-            # A device index of rows reads the host lengths through host_rows.
+        def select(rows, out=None, lens_out=None, host_rows=None, first_rows=None):
+            # A device index of rows reads the host lengths through host_rows
+            # and its request first rows from first_rows; a slice of rows
+            # finds them in request_first_rows.
+            if host_rows is None:
+                first_rows = _first_rows_within(
+                    request_first_rows, rows.start, rows.stop
+                )
             query, q_scales = self._scorer_index_query(
                 q[rows] if query_proj is None else query_proj(q[rows]),
                 index_k_cache,
@@ -1302,6 +1333,7 @@ class GlmDsaSparseAttentionMixin:
                 lens_out=lens_out,
                 index_k_format=index_k_format,
                 logits_dtype=self.indexer_logits_dtype,
+                request_first_rows=first_rows,
             )
 
         if row_groups is not None:
@@ -1351,12 +1383,14 @@ class GlmDsaSparseAttentionMixin:
         candidate_lens_cpu: torch.Tensor,
         topk: int,
         device: torch.device,
+        request_first_rows: tuple[int, ...] | None = None,
     ) -> PrefillTopkRowGroups:
         """How :meth:`_select_prefill_topk_rows` selects each range of
         ``row_groups`` (consecutive row ranges, together every row) as its
         own call would: by every candidate where no row has more than
         ``topk``, whole on every rank below the TP split, else each rank its
-        share. Host values only, equal on every rank."""
+        share. Host values only, equal on every rank; ``request_first_rows``
+        where another request's rows begin."""
         tp_size = self.mapping.attn.tp_size
         align = _PREFILL_TOPK_ROW_ALIGN
         runs: list[tuple[str, slice]] = []
@@ -1397,6 +1431,19 @@ class GlmDsaSparseAttentionMixin:
         mine = torch.cat(
             [torch.arange(a, b) for a, b in spans[self.mapping.attn.tp_rank]]
         )
+        # Each share after the first begins another request group's rows.
+        mine_first_rows = None
+        if request_first_rows is not None:
+            firsts, at = [], 0
+            for a, b in spans[self.mapping.attn.tp_rank]:
+                if b > a:
+                    if at:
+                        firsts.append(at)
+                    firsts += [
+                        row - a + at for row in request_first_rows if a < row < b
+                    ]
+                    at += b - a
+            mine_first_rows = tuple(firsts) or None
         # Where the all-gather lands each shared row, in row order.
         landed, positions = [0] * tp_size, []
         for g in range(len(shared)):
@@ -1411,6 +1458,7 @@ class GlmDsaSparseAttentionMixin:
             mine=mine,
             mine_rows=mine_rows,
             position=position,
+            mine_first_rows=mine_first_rows,
         )
 
     def _select_prefill_topk_row_groups(
@@ -1442,6 +1490,7 @@ class GlmDsaSparseAttentionMixin:
                     out=local[:count],
                     lens_out=local_lens[:count],
                     host_rows=groups.mine,
+                    first_rows=groups.mine_first_rows,
                 )
             gathered, gathered_lens = self._gather_prefill_topk_rows(
                 local, local_lens, gather_dtype
@@ -1516,11 +1565,13 @@ class GlmDsaSparseAttentionMixin:
         history_row_groups: (
             tuple[Any, tuple[PrefillTopkRowGroups | None, ...]] | None
         ) = None,
+        request_first_rows: tuple[int, ...] | None = None,
     ) -> GlmDsaPrefillTopK:
         """Prefill top-k of the round's rows. ``dcp_index`` and
         ``history_row_groups`` are this forward's previous indexer layer's DCP
         index metadata and history prefill row groups, or ``None``;
-        ``row_requests`` each row's request, if known."""
+        ``row_requests`` each row's request, if known;
+        ``request_first_rows`` where another request's rows begin."""
         q = indexer_output.query[:num_prefill_tokens].contiguous()
         # Raw BF16 weights view (may be column-split and noncompact); the top-k
         # scorer consumes the row/head strides and upcasts weights in-kernel.
@@ -1558,6 +1609,7 @@ class GlmDsaSparseAttentionMixin:
                         and history_row_groups[0] is history
                         else None
                     ),
+                    request_first_rows=request_first_rows,
                 )
             )
             history_row_groups = (history, row_groups)
@@ -1626,6 +1678,7 @@ class GlmDsaSparseAttentionMixin:
                 topk=topk,
                 query_proj=indexer_output.query_proj,
                 index_k_format=ctx.token_to_kv_pool.index_k_format,
+                request_first_rows=request_first_rows,
             )
         return GlmDsaPrefillTopK(
             workspace_indices=workspace_indices,
@@ -1646,6 +1699,7 @@ class GlmDsaSparseAttentionMixin:
             row_starts=row_starts,
             row_ends=row_ends,
             candidate_lens_cpu=candidate_lens_cpu,
+            request_first_rows=request_first_rows,
             dcp_index=owned_index,
             row_requests=row_requests,
             slot_page_table=None if row_requests is None else slot_page_table,
@@ -1667,6 +1721,7 @@ class GlmDsaSparseAttentionMixin:
         topk: int,
         query_proj: Callable[[torch.Tensor], torch.Tensor] | None,
         row_groups: tuple[PrefillTopkRowGroups | None, ...] | None = None,
+        request_first_rows: tuple[int, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[PrefillTopkRowGroups | None, ...]]:
         """Prefill top-k over KVP pages gathered per index group
         (``plan.index_groups``) from their owners, scored as an unsharded
@@ -1686,6 +1741,7 @@ class GlmDsaSparseAttentionMixin:
                 self.attn_mqa.layer_id, pool, group
             )
             rows = group.query
+            first_rows = _first_rows_within(request_first_rows, rows.start, rows.stop)
             parts = [
                 slice(part.query.start - rows.start, part.query.stop - rows.start)
                 for part in plan.groups
@@ -1695,7 +1751,11 @@ class GlmDsaSparseAttentionMixin:
                 groups = row_groups[i]
             elif len(parts) > 1:
                 groups = self._plan_prefill_topk_row_groups(
-                    parts, candidate_lens_cpu[rows], topk, row_starts.device
+                    parts,
+                    candidate_lens_cpu[rows],
+                    topk,
+                    row_starts.device,
+                    request_first_rows=first_rows,
                 )
             else:
                 groups = None
@@ -1714,6 +1774,7 @@ class GlmDsaSparseAttentionMixin:
                 query_proj=query_proj,
                 index_k_format=pool.index_k_format,
                 row_groups=groups,
+                request_first_rows=first_rows,
             )
             indices.append(selected)
             lens.append(selected_lens)
