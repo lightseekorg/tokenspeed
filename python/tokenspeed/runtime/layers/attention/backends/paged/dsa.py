@@ -71,6 +71,7 @@ from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSuppor
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
+    dsa_history_gather_lengths,
     dsa_history_gather_workspace_rows,
     dsa_kv_cache_row_elements,
     dsa_kvp_history_prefill,
@@ -313,12 +314,12 @@ class HistoryPrefillPlan:
     (``dsa_kvp_history_prefill``).
 
     Attributes:
-        groups: Request groups in request order. Every rank gathers every
-            group, one group's pages at a time.
+        groups: Request groups in request order, each at most one model
+            length of history; the prefill top-k shares each one out over TP.
         slots: ``[rows]`` int64 gathered slot of every history row, the rows
             numbered request-major over every extend request's prefix and
-            chunk (``dsa_prefill_topk``'s workspace rows); a group's rows
-            map into its own gathered pages.
+            chunk (``dsa_prefill_topk``'s workspace rows), in its KV group's
+            gathered latent pages.
         page_table: ``[requests, pages]`` int32 gathered page of every
             history page, which ``slots`` expands at ``page_size``.
         index_groups: The groups the index-K gather and the prefill top-k
@@ -329,7 +330,12 @@ class HistoryPrefillPlan:
             where no run joins two.
         index_slots: ``[rows]`` int64 slot of every history row in its index
             group's gathered index-K pages; ``slots`` where ``index_groups``
-            is ``groups``.
+            and ``kv_groups`` are ``groups``.
+        kv_groups: The groups the latent gather and the sparse core run over:
+            runs of consecutive ``groups`` whose latent pages fit the whole
+            workspace (``dsa_history_gather_lengths`` model lengths), formed
+            and gathered as ``index_groups`` are; ``groups`` where no run
+            joins two. Every rank gathers every one, one at a time.
     """
 
     groups: tuple[HistoryPrefillGroup, ...]
@@ -338,6 +344,7 @@ class HistoryPrefillPlan:
     page_size: int
     index_groups: tuple[HistoryPrefillGroup, ...]
     index_slots: torch.Tensor
+    kv_groups: tuple[HistoryPrefillGroup, ...]
 
 
 def _make_dense_leaf(
@@ -376,6 +383,10 @@ class DSABackend(PagedAttentionBackend):
     # pure extend.
     _history_prefill: bool = False
     _history_index_blocks: bool = False
+    # Model lengths of history the workspace holds (dsa_history_gather_lengths),
+    # and the rows of one, a request group's capacity.
+    _history_lengths: int = 1
+    _history_group_rows: int = 0
     history_prefill: HistoryPrefillPlan | None = None
 
     def __init__(self, config: AttnConfig, spec: DSAConfig, *, kernel_page_size: int):
@@ -605,6 +616,7 @@ class DSABackend(PagedAttentionBackend):
             and platform.is_cdna5
             and self.index_k_format == "mxfp4"
         )
+        self._history_lengths: int = dsa_history_gather_lengths(config)
         if self._history_prefill and not (
             padded_replay_opt_in and platform.is_cdna4_plus
         ):
@@ -1018,10 +1030,12 @@ class DSABackend(PagedAttentionBackend):
         rows = dsa_history_gather_workspace_rows(
             max_model_len, page_size=self.kernel_page_size
         )
+        self._history_group_rows = rows
         # Index-K rows packed in the plane's format (FP8 bytes then fp32
         # scales, or bf16 keys), one gather per group.
         row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
         if self._history_prefill:
+            rows *= self._history_lengths
             # A layer's top-k consumes its gathered index-K rows before the
             # layer gathers its latent rows, on the same stream.
             kv_bytes = rows * self.kv_row_elements * self.data_type.itemsize
@@ -1682,10 +1696,13 @@ class DSABackend(PagedAttentionBackend):
         """Group the extend requests and plan each group's page gather.
 
         Host arithmetic over the host page table and lengths, identical on
-        every rank; the device work is the plan's copies and one slot build.
-        Greedy grouping by gathered pages against the history workspace, a
-        request never splits; a request whose pages alone exceed it gathers
-        into a transient buffer (:meth:`_gather_history_pages`).
+        every rank; the device work is the plan's copies and its slot builds.
+        Greedy grouping by gathered pages against one model length of the
+        history workspace, a request never splits; a request whose pages
+        alone exceed it gathers into a transient buffer
+        (:meth:`_gather_history_pages`). Runs of groups that fit the whole
+        workspace, or the index-K landing, gather together (``kv_groups``,
+        ``index_groups``).
         """
         if self._history_workspace is None:
             raise RuntimeError(
@@ -1709,7 +1726,7 @@ class DSABackend(PagedAttentionBackend):
         if any(bool((owner < 0).any()) for owner in owners):
             raise RuntimeError("a history page of the KVP extend has no owner")
         counts = [torch.bincount(owner, minlength=degree) for owner in owners]
-        capacity = self._history_workspace.rows // page
+        capacity = self._history_group_rows // page
         table = torch.zeros((num_extends, max(map(len, pages))), dtype=torch.int32)
         groups: list[HistoryPrefillGroup] = []
         sends: list[int] = []
@@ -1753,7 +1770,6 @@ class DSABackend(PagedAttentionBackend):
             fetches.append(fetch)
             query_start += query_rows
             first = last + 1
-        page_table = self._upload_history_plan(table)
         history_rows = self._upload_history_plan(
             torch.tensor(history_lens, dtype=torch.int64)
         )
@@ -1768,21 +1784,25 @@ class DSABackend(PagedAttentionBackend):
                 num_tokens=sum(history_lens),
             )
 
-        slots = slots_of(page_table)
-        request_groups = tuple(groups)
-        index_groups, index_slots = request_groups, slots
-        runs = self._history_index_runs(sends, degree)
-        if len(runs) < len(groups):
-            index_table = torch.zeros_like(table)
-            valid = torch.arange(table.shape[1]) < torch.tensor(
-                [len(p) for p in pages]
-            ).unsqueeze(1)
+        valid = torch.arange(table.shape[1]) < torch.tensor(
+            [len(p) for p in pages]
+        ).unsqueeze(1)
+
+        def joined(
+            runs: list[range],
+        ) -> tuple[tuple[HistoryPrefillGroup, ...], torch.Tensor] | None:
+            """``runs`` as groups each gathered at once, with every history
+            page's gathered page in its run's landing; None where no run
+            joins two groups."""
+            if len(runs) == len(groups):
+                return None
+            run_table = torch.zeros_like(table)
             merged = []
             for run in runs:
                 head, tail = groups[run[0]], groups[run[-1]]
                 if len(run) == 1:
                     merged.append(head)
-                    index_table[head.requests] = table[head.requests]
+                    run_table[head.requests] = table[head.requests]
                     continue
                 # Group g's page at place p of owner k's share lands at
                 # k * (the run's sends) + (the sends of the run before g) + p.
@@ -1790,7 +1810,7 @@ class DSABackend(PagedAttentionBackend):
                 for g in run:
                     rows = groups[g].requests
                     gathered = table[rows]
-                    index_table[rows] = torch.where(
+                    run_table[rows] = torch.where(
                         valid[rows],
                         gathered // sends[g] * sent + before + gathered % sends[g],
                         0,
@@ -1805,7 +1825,30 @@ class DSABackend(PagedAttentionBackend):
                         ),
                     )
                 )
-            index_groups = tuple(merged)
+            return tuple(merged), run_table
+
+        request_groups = tuple(groups)
+        kv_runs = self._history_runs(
+            sends, degree, self._history_workspace.rows // page
+        )
+        if self._history_index_blocks:
+            index_page_bytes = page * index_k_row_bytes(
+                self.index_head_dim, self.index_k_format
+            )
+            index_runs = self._history_runs(
+                sends,
+                degree,
+                self._history_index_k_landing().nbytes // index_page_bytes,
+            )
+        else:
+            index_runs = [range(g, g + 1) for g in range(len(groups))]
+        kv_groups, kv_table = joined(kv_runs) or (request_groups, table)
+        page_table = self._upload_history_plan(kv_table)
+        slots = slots_of(page_table)
+        if index_runs == kv_runs:
+            index_groups, index_slots = kv_groups, slots
+        else:
+            index_groups, index_table = joined(index_runs) or (request_groups, table)
             index_slots = slots_of(self._upload_history_plan(index_table))
         return HistoryPrefillPlan(
             groups=request_groups,
@@ -1814,19 +1857,13 @@ class DSABackend(PagedAttentionBackend):
             page_size=page,
             index_groups=index_groups,
             index_slots=index_slots,
+            kv_groups=kv_groups,
         )
 
-    def _history_index_runs(self, sends: list[int], degree: int) -> list[range]:
+    @staticmethod
+    def _history_runs(sends: list[int], degree: int, capacity: int) -> list[range]:
         """Runs of consecutive request groups, sending ``sends`` pages each
-        per rank, whose index-K pages land in the history buffer together
-        (:meth:`_history_index_k_landing`); one run per group unless
-        ``_history_index_blocks``."""
-        if not self._history_index_blocks:
-            return [range(g, g + 1) for g in range(len(sends))]
-        page_bytes = self.kernel_page_size * index_k_row_bytes(
-            self.index_head_dim, self.index_k_format
-        )
-        capacity = self._history_index_k_landing().nbytes // page_bytes
+        per rank, whose gathered pages fit ``capacity`` pages together."""
         runs: list[range] = []
         first = 0
         while first < len(sends):
@@ -1841,17 +1878,17 @@ class DSABackend(PagedAttentionBackend):
         return runs
 
     def _history_index_k_landing(self) -> torch.Tensor:
-        """Where a history prefill's index-K pages land: under
-        ``_history_index_blocks`` the whole buffer the latent rows share,
-        else the workspace's index-K rows."""
+        """Where a history prefill's index-K pages land: one model length of
+        the latent rows the buffer holds under ``_history_index_blocks``,
+        else of the workspace's index-K rows."""
         workspace = self._history_workspace
         if (
             self._history_index_blocks
             and workspace.kv.data_ptr() == workspace.index_k.data_ptr()
             and workspace.kv.nbytes > workspace.index_k.nbytes
         ):
-            return workspace.kv
-        return workspace.index_k
+            return workspace.kv[: self._history_group_rows]
+        return workspace.index_k[: self._history_group_rows]
 
     def _upload_history_plan(self, host: torch.Tensor) -> torch.Tensor:
         """A pageable upload blocks the host until the stream drains the
@@ -2383,10 +2420,10 @@ class DSABackend(PagedAttentionBackend):
         topk_lens = topk_lens.to(device=q.device, dtype=torch.int32).contiguous()
         if self.history_prefill is not None:
             # Over gathered histories: topk_slots are gathered slots
-            # (the plan's slot map), attended against each group's gathered
-            # pages with the query's heads; nothing to merge.
+            # (the plan's slot map), attended against each KV group's
+            # gathered pages with the query's heads; nothing to merge.
             out = self._attend_history_pages(
-                self.history_prefill.groups,
+                self.history_prefill.kv_groups,
                 q_view=q_view,
                 layer=layer,
                 token_to_kv_pool=token_to_kv_pool,
@@ -2498,7 +2535,7 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         max_seq_len: int,
     ) -> torch.Tensor:
-        """Per request group, gather the latent history pages and attend the
+        """Per KV group, gather the latent history pages and attend the
         group's rows against them with the query's heads."""
         kv_seq_lens = self._int32_lens(kv_seq_lens, q_view.device)
         if len(groups) == 1 and groups[0].query == slice(0, q_view.shape[0]):

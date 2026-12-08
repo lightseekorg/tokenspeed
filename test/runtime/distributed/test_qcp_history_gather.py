@@ -405,10 +405,12 @@ def _dsa_leaf(
     max_model_len: int,
     history_prefill: bool = False,
     kv_row_elements: int = DIM,
+    lengths: int = 1,
 ):
     """A GPU DSA leaf over the sharded cache, with the fields the index-K
     history gather reads (no device, no kernels); ``history_prefill`` gives
-    it the KVP history prefill's shared workspace buffer."""
+    it the KVP history prefill's shared workspace buffer, of ``lengths``
+    model lengths."""
     from tokenspeed.runtime.layers.attention.backends.paged import dsa
 
     backend = object.__new__(dsa.DSABackend)
@@ -423,6 +425,7 @@ def _dsa_leaf(
     backend.kvp_block_granularity = GRANULARITY
     backend.kvp_virtual_block_count = VIRTUAL_BLOCKS
     backend._history_prefill = history_prefill
+    backend._history_lengths = lengths
     backend._history_workspace = None
     backend.preallocate_history_gather_workspace(max_model_len)
     return backend
@@ -650,6 +653,55 @@ def test_a_joined_index_group_gathers_every_row_to_its_index_slot(index_k_format
     planes = _local_index_k_planes(index_k_format, page_size=PAGE)
     expected = expected_index_k_rows(index_k_format, _index_k_keys())
     _spawn(_run_joined_index_pages, index_k_format, planes, expected)
+
+
+def _run_joined_kv_pages(rank: int, port: int) -> None:
+    _join_kvp_group(rank, port)
+    # Two model lengths of 32 rows: request groups formed in one (requests 0
+    # and 1, then 2) gather their latent pages together.
+    leaf = _dsa_leaf(
+        rank, "fp8_scaled", max_model_len=32, history_prefill=True, lengths=2
+    )
+    table = _page_table()
+    plan = leaf._plan_history_prefill(
+        num_extends=3,
+        page_table_cpu=table,
+        extend_seq_lens_cpu=EXTEND,
+        extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+    )
+    assert [group_.requests for group_ in plan.groups] == [slice(0, 2), slice(2, 3)]
+    assert plan.index_groups is plan.groups
+    [joined] = plan.kv_groups
+    assert joined.requests == slice(0, 3) and joined.query == slice(0, 12)
+    assert joined.send_pages == sum(group_.send_pages for group_ in plan.groups)
+    latent = _local_plane(rank)
+    pool = SimpleNamespace(get_key_buffer=lambda layer_id: latent)
+    kv = leaf.gather_history_kv_pages(SimpleNamespace(layer_id=0), pool, joined)
+    assert kv.shape == (WORLD * joined.send_pages * PAGE, DIM)
+    assert kv.data_ptr() == leaf.history_gather_workspace().kv.data_ptr()
+    virtual_slots = build_prefill_kv_workspace_slots(
+        page_table=table,
+        seq_lens=SEQ_LENS,
+        max_seq_len=int(SEQ_LENS.max()),
+        page_size=PAGE,
+        device=torch.device("cpu"),
+        num_tokens=int(SEQ_LENS.sum()),
+    )
+    torch.testing.assert_close(
+        kv[plan.slots], _reference(virtual_slots), rtol=0, atol=0
+    )
+
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+def test_a_joined_kv_group_gathers_every_row_to_its_slot():
+    """Request groups whose latent pages fit a workspace of several model
+    lengths together (``kv_groups``) gather them in one all-gather, each rank
+    sending its pages of one group after the other's, and every history row
+    of every group lands at the slot the plan's slot map names: the slots
+    the sparse core reads."""
+    _spawn(_run_joined_kv_pages)
 
 
 def test_replicated_group_gathers_locally_without_a_collective():
