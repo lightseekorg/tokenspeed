@@ -244,6 +244,32 @@ def test_other_forward_inputs_rebuild(recorded, change):
     assert second.dcp_index is builds[1]
 
 
+@pytest.mark.parametrize("cdna5", [False, True])
+def test_cdna5_decode_compacts_owned_pages_up_to_the_causal_length(
+    recorded, monkeypatch, cdna5
+):
+    """A decode table spans the whole context (``--max-model-len``), so on
+    CDNA5 the forward's owned pages are compacted only up to each row's
+    causal length; the planned pages are the table-width ones either way."""
+    builds, _ = recorded
+    scans = []
+    build = glm5.build_dcp_index_metadata
+
+    def record_scan(*args, scan_causal, **kw):
+        scans.append(scan_causal)
+        return build(*args, **kw)
+
+    monkeypatch.setattr(glm5, "build_dcp_index_metadata", record_scan)
+    monkeypatch.setattr(
+        glm5, "current_platform", lambda: SimpleNamespace(is_cdna5=cdna5)
+    )
+    seq_lens, page_table, q_len = _batch()
+    _decode_layer(_layer(), _ctx(seq_lens, q_len), page_table, seq_lens, q_len)
+
+    assert scans == [cdna5]
+    assert len(builds) == 1
+
+
 def test_decode_scores_every_row_in_one_tile(recorded):
     _, selects = recorded
     seq_lens, page_table, q_len = _batch(requests=1, q_len=1)

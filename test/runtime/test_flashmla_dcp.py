@@ -1224,9 +1224,10 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         columns,
         index_k_format,
         logits_dtype,
+        scan_causal,
     ):
         # Decode's metadata plans the table's width.
-        assert columns is None
+        assert columns is None and not scan_causal
         plans.append(local_table)
         n = q.shape[0]
         return DSAIndexCandidatePages(

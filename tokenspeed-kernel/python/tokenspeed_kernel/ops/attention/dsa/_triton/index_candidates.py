@@ -244,6 +244,7 @@ def compact_index_pages(
     *,
     columns: int | None = None,
     overflow: torch.Tensor | None = None,
+    scan_causal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return compact physical pages, logical page positions and local lengths.
 
@@ -256,8 +257,14 @@ def compact_index_pages(
     only their tokens, and ``overflow`` (an optional ``[rows]`` int32 output)
     receives the number of pages it left out, zero when they all fit. One
     binary serves every table and output width. Without ``columns`` (decode's
-    static width) the full-width kernel runs.
+    static width) the full-width kernel runs, which reads every column of a
+    row in one block; ``scan_causal`` instead stores the same table-width
+    outputs from the bounded kernel, which reads a row only up to its causal
+    length, so a decode table sized for a long context costs the history
+    it holds.
     """
+    if scan_causal and columns is None:
+        columns = table.shape[1]
     if columns is not None:
         if columns <= 0:
             raise ValueError(f"compact index pages need columns > 0, got {columns}")
