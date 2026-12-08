@@ -1177,5 +1177,46 @@ def test_fused_routing_carries_the_shared_down_projection(monkeypatch, rows):
     )
 
 
+@pytest.mark.parametrize(
+    ("cdna5", "rows", "graph_phase", "joins"),
+    [
+        (True, 2, False, True),
+        (True, 64, False, True),
+        (True, 72, False, False),
+        (True, 72, True, True),
+        (True, 288, True, True),
+        (True, 289, True, False),
+        (False, 288, True, False),
+    ],
+)
+def test_cdna5_moe_join_lane_spans_the_captured_k3_decode_rows(
+    monkeypatch, cdna5, rows, graph_phase, joins
+):
+    """CDNA5 producers write the joined routed and shared rows into a lane
+    through 64 rows and, for the sizes CUDA graphs capture, through K3.1's
+    288 decode rows; other calls past 64 rows keep torch.cat."""
+    from tokenspeed.runtime.models import kimi_k3 as mod
+
+    monkeypatch.setattr(
+        mod, "current_platform", lambda: SimpleNamespace(is_cdna5=cdna5)
+    )
+    monkeypatch.setattr(mod, "allreduce_fusion_lane", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "_AMD_MOE_JOIN_LANES", {})
+    monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: graph_phase)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    like = torch.empty(rows, 7168, dtype=torch.bfloat16)
+
+    lane = mod._amd_moe_join_lane(like, 3584 + 7168)
+
+    if not joins:
+        assert lane is None
+        return
+    assert lane.shape == (rows, 3584 + 7168)
+    assert lane.dtype == like.dtype and lane.is_contiguous()
+    # Eager calls after the capture reuse the captured size's lane.
+    monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: False)
+    assert mod._amd_moe_join_lane(like, 3584 + 7168) is lane
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
