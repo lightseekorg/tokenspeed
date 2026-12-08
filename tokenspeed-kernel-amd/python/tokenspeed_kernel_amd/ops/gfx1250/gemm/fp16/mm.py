@@ -101,6 +101,14 @@ _DENSE_M16_MIN_K_256 = 1536
 # Deeper K keeps 32 columns, as a doubled per-program B stream loses (latent
 # up at 8 rows 5.51 -> 5.73, qkvfab 8.17 -> 8.59).
 _DENSE_M16_WIDE_MAX_K = 1536
+# The K3.1 TP8 o_proj, shared down, latent up and qkvfab give each XCD a
+# contiguous run of their 16-row tiles' columns (cold weights, MI455X, 8/16
+# rows: o_proj 3.75/4.22 -> 3.43/3.61 us, latent up 4.99/6.41 -> 4.97/5.13,
+# qkvfab 8.30/8.61 -> 7.89/7.93, shared down 2.97/3.55 -> 3.01/3.03); the
+# tiles, so every sum, stay.
+_DENSE_M16_XCD_WEIGHTS = frozenset(
+    {(7168, 1536), (7168, 768), (7168, 3584), (6288, 7168)}
+)
 # Mid-M (65-511 row) tiles as (block_m, block_n, block_k), in preference
 # order; the first whose grid fits one wave over the CUs with at least the
 # listed programs runs, on four warps and the deepest ring LDS allows. Through
@@ -1270,6 +1278,7 @@ def gluon_wmma_tdm_dense_gfx1250(
         warp_bases=warp_bases,
         split_k=m16_split if split_k is None else split_k,
         num_buffers=num_buffers,
+        num_xcds=_LARGEM_NUM_XCDS if (n, k) in _DENSE_M16_XCD_WEIGHTS else 1,
     )
     return out
 
@@ -2116,6 +2125,7 @@ def gluon_wmma_tdm_kda_qkvfab_gfx1250(
         warp_bases=warp_bases,
         split_k=split_k,
         num_buffers=_DENSE_BUFFERS,
+        num_xcds=_LARGEM_NUM_XCDS,
         sigmoid_columns=gate_sigmoid,
     )
     return out
