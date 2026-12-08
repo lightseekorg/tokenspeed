@@ -101,10 +101,11 @@ def _run(inputs, valid_blocks, write_block, live_rows=None):
 
 # Snapshot counts cover a power-of-two tile (prefix scored separately), tiles
 # with a spare row for the prefix, and the 16-row tile. Each token runs on its
-# own workgroup, so 4 tokens cover decode's eight warps and 300 the four-warp
+# own workgroup, so 4 tokens cover decode's eight warps, 48 the four or eight
+# warps of five to eight snapshots (sixteen past eight) and 300 the four-warp
 # prefill workgroups, staged through LDS from four to eight snapshots.
 @pytest.mark.parametrize("valid_blocks", [0, 1, 3, 4, 6, 8, 11])
-@pytest.mark.parametrize("tokens", [4, 300])
+@pytest.mark.parametrize("tokens", [4, 48, 300])
 @pytest.mark.parametrize(
     "delta,write_block", [(False, False), (True, False), (False, True)]
 )
