@@ -4118,6 +4118,7 @@ class KimiLinearMoE(nn.Module):
         if self.mapping.attn.dp_size > 1 and self.mapping.moe.tp_ep_size > 1:
             if ctx is None:
                 raise ValueError("Kimi-K3 attention DP requires a ForwardContext.")
+            # These two paths route every row; live_rows bounds only the paths below.
             return self._forward_attn_dp(hidden_states, prefix_sum, ctx)
 
         if self.execution_plan.use_native:

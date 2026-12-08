@@ -83,6 +83,7 @@ class PreparedMoE:
         """``live``: [1] INT32 count of ``x``'s leading rows that take experts."""
         state, b = self.state, x.shape[0]
         if self.small_batch is not None and b in self.small_batch.batches:
+            # The small-batch chain takes no live count, so it routes every row.
             return self.small_batch.run(out, consume)
         main = torch.cuda.current_stream(state.device)
         # The shared expert runs on the side stream beside the routed experts, or, when
