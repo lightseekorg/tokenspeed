@@ -1413,6 +1413,12 @@ def test_breakable_graph_storage_growth_survives_memory_release(case):
         )
 
 
+@break_point
+def _halve(x: torch.Tensor) -> torch.Tensor:
+    """Returns half of ``x`` across an eager break point."""
+    return x * 0.5
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_capture_survives_event_queries_on_another_thread():
     """Keep breakable capture valid while another thread queries CUDA events.
@@ -1423,12 +1429,8 @@ def test_capture_survives_event_queries_on_another_thread():
     x = torch.randn(64, 32, device="cuda")
     out = torch.empty_like(x)
 
-    @break_point
-    def halve(t):
-        return t * 0.5
-
     def forward():
-        out.copy_(halve(x + 1.0) - 2.0)
+        out.copy_(_halve(x + 1.0) - 2.0)
 
     forward()
     event = torch.cuda.Event()
