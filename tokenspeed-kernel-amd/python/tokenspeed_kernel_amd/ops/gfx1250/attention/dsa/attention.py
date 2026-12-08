@@ -548,6 +548,294 @@ def _dsa_selected_dense_wmma_kernel(
             )
 
 
+@gluon.jit
+def _dsa_prefill_wmma_tile(
+    q_lora_dot,
+    q_rope_dot,
+    lora_buffer,
+    rope_buffer,
+    valid,
+    m_i,
+    l_part,
+    acc,
+    qk_layout: gl.constexpr,
+    pv_layout: gl.constexpr,
+    k_dot_layout: gl.constexpr,
+    p_dot_layout: gl.constexpr,
+    v_dot_layout: gl.constexpr,
+    SOFTMAX_SCALE: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """One FP8 QK, softmax and PV WMMA tile with the softmax in the score
+    product's layout: each warp keeps its keys' scores, the row maxima reduce
+    across the warps, the row sums stay per warp (``l_part``) and only the
+    probabilities reach every warp for the value product. A tile that raises
+    no row's maximum leaves the accumulator unscaled."""
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    k_lora = lora_buffer.permute([1, 0]).load(k_dot_layout)
+    scores = gl.amd.cdna5.wmma(
+        q_lora_dot,
+        k_lora,
+        gl.zeros([BLOCK_H, BLOCK_K], gl.float32, layout=qk_layout),
+    )
+    k_rope = rope_buffer.permute([1, 0]).load(k_dot_layout)
+    scores = gl.amd.cdna5.wmma(q_rope_dot, k_rope, scores)
+    scores *= SOFTMAX_SCALE * _INV_LN2
+    valid_col = gl.convert_layout(valid, gl.SliceLayout(0, qk_layout))
+    scores = gl.where(valid_col[None, :], scores, -float("inf"))
+    m_new = gl.maximum(m_i, gl.max(scores, axis=1))
+    alpha = gl.where(m_new > -float("inf"), gl.exp2(m_i - m_new), 0.0)
+    probs = gl.exp2(scores - m_new[:, None])
+    probs = gl.where(valid_col[None, :], probs, 0.0)
+    wave_sums = gl.sum(
+        gl.reshape(probs, [BLOCK_H, NUM_WARPS, BLOCK_K // NUM_WARPS]), axis=2
+    )
+    l_part = l_part * gl.convert_layout(alpha, gl.SliceLayout(1, l_part.type.layout))[
+        :, None
+    ] + gl.convert_layout(wave_sums, l_part.type.layout)
+    if gl.max((m_new > m_i).to(gl.int32), axis=0) > 0:
+        acc = acc * gl.convert_layout(alpha[:, None], pv_layout)
+    probs = probs.to(lora_buffer.dtype, fp_downcast_rounding="rtne")
+    v_lora = lora_buffer.load(v_dot_layout)
+    p_dot = gl.convert_layout(probs, p_dot_layout)
+    acc = gl.amd.cdna5.wmma(p_dot, v_lora, acc)
+    return m_new, l_part, acc
+
+
+@gluon.jit
+def _dsa_prefill_wmma_kernel(
+    q,
+    kv_lora,
+    kv_rope,
+    topk_slots,
+    topk_lens,
+    out,
+    stride_q_t: tl.int64,
+    stride_q_h: tl.int64,
+    stride_lora_t: tl.int64,
+    stride_rope_t: tl.int64,
+    stride_o_t: tl.int64,
+    stride_o_h: tl.int64,
+    stride_topk_t: tl.int64,
+    total_slots: tl.int32,
+    num_heads: gl.constexpr,
+    TOPK: gl.constexpr,
+    KV_LORA_RANK: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+    SOFTMAX_SCALE: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """Unsplit FP8 sparse prefill attention of one token's 16-head block:
+    the dense decode kernel's two-stage TDM gathers of the selected rows over
+    ``_dsa_prefill_wmma_tile``'s products, storing the normalized output."""
+    WARP_SIZE: gl.constexpr = 32
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    K_WIDTH: gl.constexpr = 16
+    qk_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=_key_parallel_warp_bases(BLOCK_K, NUM_WARPS),
+        reg_bases=[],
+        instr_shape=[16, 16, 64],
+    )
+    pv_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=[[0, 1], [0, 2]],
+        reg_bases=[],
+        instr_shape=[16, 16, 64],
+    )
+    sums_layout: gl.constexpr = gl.SliceLayout(
+        2,
+        gl.BlockedLayout(
+            [1, 1, 1], [WARP_SIZE // 4, 1, 4], [1, NUM_WARPS, 1], [2, 1, 0]
+        ),
+    )
+    q_dot_layout: gl.constexpr = gl.DotOperandLayout(0, qk_layout, K_WIDTH)
+    k_dot_layout: gl.constexpr = gl.DotOperandLayout(1, qk_layout, K_WIDTH)
+    p_dot_layout: gl.constexpr = gl.DotOperandLayout(0, pv_layout, 8)
+    v_dot_layout: gl.constexpr = gl.DotOperandLayout(1, pv_layout, 8)
+    lora_threads: gl.constexpr = min(max(KV_LORA_RANK // K_WIDTH, 1), WARP_SIZE)
+    q_lora_load_layout: gl.constexpr = gl.BlockedLayout(
+        [1, K_WIDTH],
+        [WARP_SIZE // lora_threads, lora_threads],
+        [NUM_WARPS, 1],
+        [1, 0],
+    )
+    rope_threads: gl.constexpr = min(max(ROPE_DIM // K_WIDTH, 1), WARP_SIZE)
+    q_rope_load_layout: gl.constexpr = gl.BlockedLayout(
+        [1, K_WIDTH],
+        [WARP_SIZE // rope_threads, rope_threads],
+        [NUM_WARPS, 1],
+        [1, 0],
+    )
+    kv_lora_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[KV_LORA_RANK, K_WIDTH]], [BLOCK_K, KV_LORA_RANK], [1, 0]
+    )
+    k_rope_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[ROPE_DIM, K_WIDTH]], [BLOCK_K, ROPE_DIM], [1, 0]
+    )
+    slot_layout: gl.constexpr = _warp_split_slot_layout(BLOCK_K, NUM_WARPS, WARP_SIZE)
+    slot_shared_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=1, per_phase=1, max_phase=1, order=[1, 0]
+    )
+
+    token = gl.program_id(0)
+    head_base = gl.program_id(1) * BLOCK_H
+    valid_len = gl.maximum(0, gl.minimum(gl.load(topk_lens + token).to(tl.int32), TOPK))
+    q_base = token.to(tl.int64) * stride_q_t
+    h_lora = head_base + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(1, q_lora_load_layout)
+    )
+    d_lora = gl.arange(0, KV_LORA_RANK, layout=gl.SliceLayout(0, q_lora_load_layout))
+    q_lora_val = gl.amd.cdna5.buffer_load(
+        q,
+        (
+            q_base
+            + h_lora[:, None].to(tl.int64) * stride_q_h
+            + d_lora[None, :].to(tl.int64)
+        ).to(tl.int32),
+        mask=h_lora[:, None] < num_heads,
+        other=0.0,
+    )
+    q_lora_dot = gl.convert_layout(q_lora_val, q_dot_layout)
+    h_rope = head_base + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(1, q_rope_load_layout)
+    )
+    d_rope = gl.arange(0, ROPE_DIM, layout=gl.SliceLayout(0, q_rope_load_layout))
+    q_rope_val = gl.amd.cdna5.buffer_load(
+        q,
+        (
+            q_base
+            + h_rope[:, None].to(tl.int64) * stride_q_h
+            + (KV_LORA_RANK + d_rope[None, :]).to(tl.int64)
+        ).to(tl.int32),
+        mask=h_rope[:, None] < num_heads,
+        other=0.0,
+    )
+    q_rope_dot = gl.convert_layout(q_rope_val, q_dot_layout)
+
+    lora_buffers = gl.allocate_shared_memory(
+        kv_lora.dtype.element_ty, [2, BLOCK_K, KV_LORA_RANK], kv_lora_shared_layout
+    )
+    rope_buffers = gl.allocate_shared_memory(
+        kv_rope.dtype.element_ty, [2, BLOCK_K, ROPE_DIM], k_rope_shared_layout
+    )
+    slot_buffers = gl.allocate_shared_memory(
+        topk_slots.dtype.element_ty, [2, 1, BLOCK_K], slot_shared_layout
+    )
+    lora_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=kv_lora,
+        shape=[total_slots, KV_LORA_RANK],
+        strides=[stride_lora_t, 1],
+        block_shape=[BLOCK_K, KV_LORA_RANK],
+        layout=kv_lora_shared_layout,
+    )
+    rope_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=kv_rope,
+        shape=[total_slots, ROPE_DIM],
+        strides=[stride_rope_t, 1],
+        block_shape=[BLOCK_K, ROPE_DIM],
+        layout=k_rope_shared_layout,
+    )
+    slot_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+        base=topk_slots + token.to(tl.int64) * stride_topk_t,
+        shape=[1, TOPK],
+        strides=[stride_topk_t, 1],
+        block_shape=[1, BLOCK_K],
+        layout=slot_shared_layout,
+    )
+    slot_offsets = gl.arange(0, BLOCK_K, layout=slot_layout)
+    m_i = gl.full(
+        [BLOCK_H], -float("inf"), gl.float32, layout=gl.SliceLayout(1, qk_layout)
+    )
+    l_part = gl.zeros([BLOCK_H, NUM_WARPS], gl.float32, layout=sums_layout)
+    acc = gl.zeros([BLOCK_H, KV_LORA_RANK], gl.float32, layout=pv_layout)
+
+    num_tiles = (valid_len + BLOCK_K - 1) // BLOCK_K
+    if num_tiles > 0:
+        gl.amd.cdna5.tdm.async_load(slot_desc, [0, 0], slot_buffers.index(0))
+        gl.amd.cdna5.tdm.async_load(
+            slot_desc,
+            [0, gl.minimum(1, num_tiles - 1) * BLOCK_K],
+            slot_buffers.index(1),
+        )
+        gl.amd.cdna5.tdm.async_wait(1)
+        slots = slot_buffers.index(0).reshape([BLOCK_K]).load(slot_layout)
+        cur_valid = (slots >= 0) & (slot_offsets < valid_len)
+        safe_slots = gl.where(cur_valid, slots, total_slots)
+        gl.amd.cdna5.tdm.async_gather(lora_desc, safe_slots, lora_buffers.index(0))
+        gl.amd.cdna5.tdm.async_gather(rope_desc, safe_slots, rope_buffers.index(0))
+        buffer_index: tl.int32 = 0
+        # As the decode kernel: slot loads one tile ahead of the gathers, the
+        # latent and RoPE gathers and the next slot load outstanding.
+        for tile in tl.range(0, num_tiles):
+            next_buffer = 1 - buffer_index
+            gl.amd.cdna5.tdm.async_load(
+                slot_desc,
+                [0, gl.minimum(tile + 2, num_tiles - 1) * BLOCK_K],
+                slot_buffers.index(tile % 2),
+            )
+            gl.amd.cdna5.tdm.async_wait(3)
+            next_slots = (
+                slot_buffers.index((tile + 1) % 2).reshape([BLOCK_K]).load(slot_layout)
+            )
+            next_valid = (next_slots >= 0) & (
+                (tile + 1) * BLOCK_K + slot_offsets < valid_len
+            )
+            safe_next_slots = gl.where(next_valid, next_slots, total_slots)
+            gl.amd.cdna5.tdm.async_gather(
+                lora_desc, safe_next_slots, lora_buffers.index(next_buffer)
+            )
+            gl.amd.cdna5.tdm.async_gather(
+                rope_desc, safe_next_slots, rope_buffers.index(next_buffer)
+            )
+            gl.amd.cdna5.tdm.async_wait(3)
+            m_i, l_part, acc = _dsa_prefill_wmma_tile(
+                q_lora_dot,
+                q_rope_dot,
+                lora_buffers.index(buffer_index),
+                rope_buffers.index(buffer_index),
+                cur_valid,
+                m_i,
+                l_part,
+                acc,
+                qk_layout,
+                pv_layout,
+                k_dot_layout,
+                p_dot_layout,
+                v_dot_layout,
+                SOFTMAX_SCALE,
+                BLOCK_H,
+                BLOCK_K,
+            )
+            cur_valid = next_valid
+            buffer_index = next_buffer
+        gl.amd.cdna5.tdm.async_wait(0)
+
+    h_out = head_base + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(1, q_lora_load_layout)
+    )
+    d_out = gl.arange(0, KV_LORA_RANK, layout=gl.SliceLayout(0, q_lora_load_layout))
+    denom = gl.convert_layout(gl.sum(l_part, axis=1), gl.SliceLayout(1, pv_layout))
+    denom = gl.where(denom > 0.0, denom, 1.0)
+    result = gl.convert_layout(
+        (acc / denom[:, None]).to(out.dtype.element_ty), q_lora_load_layout
+    )
+    gl.amd.cdna5.buffer_store(
+        result,
+        out,
+        (
+            token.to(tl.int64) * stride_o_t
+            + h_out[:, None].to(tl.int64) * stride_o_h
+            + d_out[None, :].to(tl.int64)
+        ).to(tl.int32),
+        mask=h_out[:, None] < num_heads,
+    )
+
+
 @gluon.constexpr_function
 def _packed_layout(BLOCK_TOPK: gl.constexpr, BLOCK_V: gl.constexpr):
     return gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
@@ -1471,10 +1759,12 @@ def _run_dense(
     split_waves: int | None = None,
     max_splits: int = 16,
     heads_per_rank: int = 0,
+    num_kv_splits: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """The dense-cache decode; with ``value_projection`` (``weight``,
     ``gate``, ``out``) its latent projected as
     ``launch_gluon_mla_project_value_gfx1250`` would, returning that ``out``.
+    ``num_kv_splits`` is the split count ``split_kv`` selects, if known.
 
     With ``heads_per_rank`` the query is rank-major, ``[ranks, tokens,
     heads_per_rank, dim]`` (each rank's rows contiguous, the ranks any
@@ -1526,7 +1816,7 @@ def _run_dense(
     lse_arg = lse if lse is not None else out
     is_fp8 = q.dtype == dense.dtype and q.dtype in _FP8_DTYPES
     block_k = 64 if is_fp8 else 32
-    if split_kv:
+    if split_kv and num_kv_splits is None:
         num_kv_splits = _select_num_kv_splits(
             num_tokens=tokens,
             num_heads=heads,
@@ -1538,7 +1828,7 @@ def _run_dense(
             target_waves=split_waves,
             max_splits=max_splits,
         )
-    else:
+    elif not split_kv:
         num_kv_splits = 1
     needs_reduce = num_kv_splits > 1
     if needs_reduce:
@@ -2161,6 +2451,69 @@ def launch_gluon_dsa_decode_projected_value_gfx1250(
     )
 
 
+def _prefill_runs_fp8_tiles(
+    q: torch.Tensor, kv_cache: torch.Tensor, kv_lora_rank: int, qk_rope_head_dim: int
+) -> bool:
+    """Whether ``_dsa_prefill_wmma_kernel`` takes this dense prefill's
+    inputs: FP8 queries over an FP8 cache of 512 latent and 64 RoPE dims."""
+    dense = _flatten_dense_cache(kv_cache)
+    return (
+        q.dtype in _FP8_DTYPES
+        and dense.dtype == q.dtype
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+        and dense.shape[1] == kv_lora_rank + qk_rope_head_dim
+    )
+
+
+def _run_prefill(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    topk_slots: torch.Tensor,
+    topk_lens: torch.Tensor,
+    *,
+    softmax_scale: float,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    out: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """The unsplit FP8 dense prefill on ``_dsa_prefill_wmma_kernel``, or None
+    where its output would pass 2 GiB."""
+    q = q.contiguous()
+    tokens, heads = q.shape[0], q.shape[1]
+    if out is None:
+        out = _allocate_output(q, kv_lora_rank)
+    if not _output_within_2gb(out):
+        return None
+    dense = _flatten_dense_cache(kv_cache).contiguous()
+    _dsa_prefill_wmma_kernel[(tokens, triton.cdiv(heads, 16))](
+        q,
+        dense,
+        dense[:, kv_lora_rank:],
+        topk_slots,
+        topk_lens,
+        out,
+        q.stride(0),
+        q.stride(1),
+        dense.stride(0),
+        dense.stride(0),
+        out.stride(0),
+        out.stride(1),
+        topk_slots.stride(0),
+        dense.shape[0],
+        num_heads=heads,
+        TOPK=topk_slots.shape[1],
+        KV_LORA_RANK=kv_lora_rank,
+        ROPE_DIM=qk_rope_head_dim,
+        SOFTMAX_SCALE=float(softmax_scale),
+        BLOCK_H=16,
+        BLOCK_K=64,
+        num_warps=4,
+        waves_per_eu=4,
+    )
+    return out
+
+
 def launch_gluon_dsa_prefill_gfx1250(
     q: torch.Tensor,
     kv_cache: torch.Tensor | None,
@@ -2206,22 +2559,52 @@ def launch_gluon_dsa_prefill_gfx1250(
             qk_rope_head_dim=qk_rope_head_dim,
         )
     elif kv_cache is not None:
-        # A 16-head WMMA tile matches GLM-5-class local attention groups and
-        # avoids the inactive rows of a wider decode-independent tile.
-        result = _run_dense(
-            q,
-            kv_cache,
-            topk_slots,
-            topk_lens,
-            softmax_scale=scale,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            block_h=16,
-            max_seqlen_k=max_seqlen_k,
-            split_kv=True,
-            out=_dense_out_view(out, q, kv_cache, topk_slots, topk_lens, kv_lora_rank),
-            split_waves=_PREFILL_SPLIT_WAVES,
+        out_view = _dense_out_view(
+            out, q, kv_cache, topk_slots, topk_lens, kv_lora_rank
         )
+        result = num_kv_splits = None
+        if _prefill_runs_fp8_tiles(q, kv_cache, kv_lora_rank, qk_rope_head_dim):
+            num_kv_splits = _select_num_kv_splits(
+                num_tokens=q.shape[0],
+                num_heads=q.shape[1],
+                topk_width=topk_slots.shape[1],
+                max_seqlen_k=max_seqlen_k,
+                block_h=16,
+                block_k=64,
+                kv_lora_rank=kv_lora_rank,
+                target_waves=_PREFILL_SPLIT_WAVES,
+            )
+            # Unsplit (1024+ tokens of up to 16 heads), the tile's softmax
+            # stays in the score product's layout.
+            if num_kv_splits == 1:
+                result = _run_prefill(
+                    q,
+                    kv_cache,
+                    topk_slots,
+                    topk_lens,
+                    softmax_scale=scale,
+                    kv_lora_rank=kv_lora_rank,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    out=out_view,
+                )
+        if result is None:
+            # A 16-head WMMA tile matches GLM-5-class local attention groups
+            # and avoids the inactive rows of a wider decode-independent tile.
+            result = _run_dense(
+                q,
+                kv_cache,
+                topk_slots,
+                topk_lens,
+                softmax_scale=scale,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                block_h=16,
+                max_seqlen_k=max_seqlen_k,
+                split_kv=True,
+                out=out_view,
+                split_waves=_PREFILL_SPLIT_WAVES,
+                num_kv_splits=num_kv_splits,
+            )
     else:
         raise ValueError("Gluon DSA requires kv_cache or sparse_kv_cache")
     return _finish(result, out)
