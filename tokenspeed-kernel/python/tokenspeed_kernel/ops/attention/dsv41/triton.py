@@ -6288,6 +6288,21 @@ register_triton_warmup(
 
 
 def _finish_write_selection_variants(args):
+    """Build warmup specialization sets for ``_finish_write_selection``.
+
+    Args:
+        args: Mapping of bound launch argument names to values from an
+            ordinary ``_finish_write_selection`` call. Inspects ``SLOTS``,
+            ``POOL``, and ``S.dtype`` to select specializations compatible
+            with the bound tensor dtypes and pointer types.
+
+    Returns:
+        Tuple of specialization dictionaries mapping ``tl.constexpr``
+        parameter names (``BLOCK_SIZE``, ``HAS_CANDIDATES``,
+        ``SHORT_ROWS_UNSCORED``, ``POOL``, ``POOL_BLOCK``, ``SLOTS``, and
+        ``RATIO``) to tuples of candidate values whose Cartesian products
+        are precompiled during warmup.
+    """
     # Precompile every execution specialization reached after startup: Full
     # (row scoring, with/without pool across POOL_BLOCK), Dense Reindex, and
     # BF16 native Sparse Reindex (with/without SHORT_ROWS_UNSCORED). Guard SLOTS
