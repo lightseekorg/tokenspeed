@@ -1087,9 +1087,10 @@ symmetric memory instead of NCCL collectives:
    ranks by bias instead of tying all 896 experts.
 3. Persistent MXFP4 experts compute this rank's intermediate slice of the
    chosen experts and combine them into a weighted latent partial. They group
-   only the routes of the leading live rows, a device count the model passes
-   and the decode refresh rewrites before each replay, so a padded graph's
-   filler rows take no expert and publish a zero partial.
+   only the routes of the leading live rows. The model passes the live-row
+   count as a device tensor, and the decode refresh rewrites it before each
+   replay, so a padded graph's filler rows take no expert and publish a zero
+   partial.
 4. One tail kernel all-reduces the partials, applies the latent RMSNorm, runs
    this rank's up-projection rows, adds the shared expert (run on a side
    stream), and multicasts the output row.
