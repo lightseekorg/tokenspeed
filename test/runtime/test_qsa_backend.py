@@ -82,7 +82,8 @@ def test_qsa_sparse_attends_the_prewritten_cache(monkeypatch, forward_name):
 
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
 def test_qsa_dense_falls_through_to_mha(monkeypatch, forward_name):
-    backend = object.__new__(QSAAttnBackend)
+    config = _qsa_config(max_bs=1, is_draft=False, device="cpu")
+    backend = QSAAttnBackend(config, config.component(MHAConfig), kernel_page_size=64)
     dense = Mock(return_value=object())
     monkeypatch.setattr(MHAAttnBackend, forward_name, dense)
     args = tuple(object() for _ in range(6))
@@ -131,6 +132,7 @@ def _qsa_pool(*, device: str, layer_offset: int) -> MHATokenToKVPool:
         num_layers=4,
         num_lcm_blocks=3,
         kv_head_dim=2,
+        enable_memory_saver=False,
     )
 
 
@@ -167,9 +169,13 @@ def commit_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[tuple, dict]]:
 
 def test_qsa_preallocation_preserves_workspace_and_budget(state) -> None:
     workspace = state._verify_workspace
-    expected_bytes = 2 * 8 * 4 * 8 * 2 + 8 * 4 * 36 + 2 * 2 * 8
+    expected_bytes = 2 * 8 * 4 * 8 * 2 + 8 * 4 * 40 + 2 * 2 * 8
     assert state.preallocate_verify_workspace(8, 4) == expected_bytes
     assert state._verify_workspace is workspace
+    locations = state.verify_staging_buffers(1, 8)[3]
+    locations.fill_((1 << 31) + 67)
+    assert locations.dtype == torch.int64
+    assert locations.min().item() == (1 << 31) + 67
 
 
 def test_qsa_indexer_rebind_moves_its_verify_state_to_the_new_pool(state) -> None:
@@ -655,12 +661,12 @@ def test_qsa_draft_narrowing_preserves_layout_and_updates_the_frontier(
             assert args[0].tolist() == [8, 12]
             assert args[1].tolist() == [3, 4]
             logical = torch.tensor([5, 6, 7, 8, 9, 10, 11])
-            requests = torch.tensor([0, 0, 0, 1, 1, 1, 1])
+            requests = torch.tensor([0, 0, 0, 1, 1, 1, 1], dtype=torch.int32)
         else:
             assert args[0].tolist() == [8, 10]
             assert args[1] == 1
             logical = torch.tensor([7, 9])
-            requests = torch.tensor([0, 1])
+            requests = torch.tensor([0, 1], dtype=torch.int32)
         slots = torch.ones(logical.shape, dtype=torch.int32)
         return logical, requests, slots, slots, slots
 
@@ -732,13 +738,13 @@ def test_qsa_split_key_writes_in_padded_tiles_match_one_write() -> None:
     pool = _qsa_pool(device=device, layer_offset=0)
     # Two requests on pages 1 and 2, at positions 0..6 and 0..5.
     logical = torch.cat((torch.arange(7), torch.arange(6))).to(device)
-    requests = torch.tensor([0] * 7 + [1] * 6, device=device)
+    requests = torch.tensor([0] * 7 + [1] * 6, device=device, dtype=torch.int32)
     pages = requests + 1
     locations = (
         logical,
         requests,
-        (256 * pages + logical).to(torch.int32),
-        (64 * pages + logical).to(torch.int32),
+        (256 * pages + logical).to(torch.int64),
+        (64 * pages + logical).to(torch.int64),
     )
     hidden = torch.randn(logical.shape[0], 16, device=device, dtype=torch.bfloat16)
 

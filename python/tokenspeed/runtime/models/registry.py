@@ -20,14 +20,13 @@
 
 """Model registry helpers for resolving runtime model entry classes."""
 
-import importlib
-import pkgutil
 from collections.abc import Set
 from dataclasses import dataclass, field
-from functools import lru_cache
 
 import torch.nn as nn
+from tokenspeed_kernel.import_ref import ImportRef
 
+from tokenspeed.runtime.models.catalog import BUILTIN_MODELS
 from tokenspeed.runtime.plugins.registry import (
     registered_architectures,
     registered_model,
@@ -40,7 +39,9 @@ logger = get_colorful_logger(__name__)
 @dataclass
 class _ModelRegistry:
     # Keyed by model_arch
-    models: dict[str, type[nn.Module]] = field(default_factory=dict)
+    models: dict[str, type[nn.Module] | ImportRef[type[nn.Module]]] = field(
+        default_factory=dict
+    )
 
     def get_supported_archs(self) -> Set[str]:
         return self.models.keys() | registered_architectures()
@@ -57,11 +58,11 @@ class _ModelRegistry:
         registered = registered_model(model_arch)
         in_tree = self.models.get(model_arch)
         if registered is None:
-            return in_tree
+            return in_tree.resolve() if isinstance(in_tree, ImportRef) else in_tree
         if in_tree is not None and not registered.override:
             raise ValueError(
-                f"Plugin model {registered.cls.__name__} registers architecture "
-                f"{model_arch!r}, which the in-tree {in_tree.__name__} already "
+                f"Plugin model {registered.implementation} registers architecture "
+                f"{model_arch!r}, which the in-tree {in_tree} already "
                 "serves; register it with override=True to replace it"
             )
         return registered.cls
@@ -91,38 +92,4 @@ class _ModelRegistry:
         return self._raise_for_unsupported(architectures)
 
 
-@lru_cache
-def import_model_classes():
-    """Import model modules and collect their ``EntryClass`` exports."""
-    model_arch_name_to_cls = {}
-    package_name = "tokenspeed.runtime.models"
-    package = importlib.import_module(package_name)
-
-    for _, name, _ in pkgutil.iter_modules(package.__path__, package_name + "."):
-
-        try:
-            module = importlib.import_module(name)
-        except Exception as exc:
-            raise RuntimeError(f"Failed to import model module {name}.") from exc
-        if hasattr(module, "EntryClass"):
-            entry = module.EntryClass
-            if isinstance(
-                entry, list
-            ):  # To support multiple model classes in one module
-                for tmp in entry:
-                    if tmp.__name__ in model_arch_name_to_cls:
-                        raise ValueError(
-                            f"Duplicated model implementation for {tmp.__name__}"
-                        )
-                    model_arch_name_to_cls[tmp.__name__] = tmp
-            else:
-                if entry.__name__ in model_arch_name_to_cls:
-                    raise ValueError(
-                        f"Duplicated model implementation for {entry.__name__}"
-                    )
-                model_arch_name_to_cls[entry.__name__] = entry
-
-    return model_arch_name_to_cls
-
-
-ModelRegistry = _ModelRegistry(import_model_classes())
+ModelRegistry = _ModelRegistry(dict(BUILTIN_MODELS))

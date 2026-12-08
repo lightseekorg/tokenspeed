@@ -40,6 +40,7 @@ import msgspec
 import numpy as np
 import torch
 
+from tokenspeed.runtime.engine.request_timing import RequestTiming
 from tokenspeed.runtime.multimodal.inputs import MultimodalInputs
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
@@ -163,6 +164,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     peer_holder: str | None = None
     # Router estimate of additional usable peer tokens beyond the local prefix.
     peer_expected_tokens: int | None = None
+    return_full_vocab_topk: bool = False
     ready_generation: int | None = None
     ready_deadline_unix_ms: int | None = None
     ready_reply_route: str | None = None
@@ -390,6 +392,9 @@ class BatchTokenIDOutSlim(BaseBatchReq, kw_only=True):
     # Rank-wide token counts; None means an older producer did not report them.
     num_resident_tokens: int | None = None
     num_waiting_uncached_tokens: int | None = None
+    # Request timing metadata: only terminal rows carry a map. Older producers omit it.
+    request_timing: list[RequestTiming | None] = []
+    output_full_vocab_topk: list[bytes] = []
     ready_outputs: list[ReadyOutputIdentity | None] = []
     ready_load: ReadyLoadReport | None = None
 
@@ -618,6 +623,7 @@ class RebalanceExpertsReqOutput(BaseReq, kw_only=True):
 class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Memory regions to release. None ⇒ all ("weights" and "kv_cache").
     tags: list[str] | None = None
+    transition_id: str | None = None
 
 
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
@@ -628,6 +634,7 @@ class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
 class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Memory regions to resume. None ⇒ all previously released tags.
     tags: list[str] | None = None
+    transition_id: str | None = None
 
 
 class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):

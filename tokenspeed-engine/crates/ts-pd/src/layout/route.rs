@@ -31,8 +31,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
+    contract::{validate_peer, Contract, FieldLayout, Partition},
     LayoutError,
-    contract::{Contract, FieldLayout, Partition, validate_peer},
 };
 
 /// The widest attention TP a route plans for (`MAX_CACHE_TP_SIZE`).

@@ -23,6 +23,25 @@
 from dataclasses import dataclass, fields
 
 
+def metadata_element_size(name: str) -> int:
+    """Bytes per metadata entry; complete history/hot row addresses are int64."""
+    return (
+        8
+        if name
+        in {
+            "keys",
+            "miss_ids",
+            "miss_dst",
+            "entry_dest",
+            "hash_keys",
+            "current_full",
+            "current_hot",
+            "accepted_full",
+        }
+        else 4
+    )
+
+
 @dataclass(frozen=True)
 class KVOffloadPolicy:
     """Model declarations; no scheduler slots or physical page arithmetic."""
@@ -79,8 +98,22 @@ class KVOffloadConfig(KVOffloadPolicy):
             raise ValueError("reserved slots must hold the whole verify window")
         if self.hot_tokens < self.topk or self.hot_tokens & (self.hot_tokens - 1):
             raise ValueError("hot capacity must be a power of two covering top-k")
-        if self.device_rows >= 2**31:
-            raise ValueError("KV offload row IDs must fit int32")
+        # LRU entries, hash owners, and launch counts remain int32. These are
+        # counts of metadata work, independent of complete physical row IDs.
+        if (
+            max(
+                self.request_slots * (self.hot_tokens + self.cyclic_tokens),
+                self.request_slots * self.queries * self.topk,
+            )
+            >= 2**31
+        ):
+            raise ValueError("KV offload metadata counts must fit int32")
+        # Final Top-K mappings feed attention implementations with int32 reads.
+        # History rows and the separate projection/writeback addresses stay int64.
+        if self.hot_rows > 2**31:
+            raise ValueError("KV offload attention read row IDs must fit int32")
+        if self.device_rows > 2**63:
+            raise ValueError("KV offload row IDs must fit int64")
         if self.request_slots < 3 or self.device_rows < self.minimum_device_rows:
             raise ValueError("KV offload pool must hold all request slots")
         if len(set(self.selection_consumers)) != len(self.selection_consumers):
@@ -99,7 +132,7 @@ class KVOffloadConfig(KVOffloadPolicy):
         return self.hot_rows
 
     def metadata_counts(self) -> dict[str, int]:
-        """Named int32 allocations, shared by the allocator and byte planner."""
+        """Named allocation counts, shared by the allocator and byte planner."""
         currents = self.request_slots * self.queries
         from tokenspeed_kernel.ops.kvcache.offload import hash_geometry
 

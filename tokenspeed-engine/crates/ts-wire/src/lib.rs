@@ -44,13 +44,17 @@ pub mod msgpack;
 pub mod multimodal;
 pub mod output;
 pub mod ready;
-pub mod retirement;
 pub mod request;
+pub mod request_timing;
+pub mod retirement;
 pub mod sampling;
 pub mod tensor;
+pub mod topk;
 pub mod value;
 
-pub use admission_session::{AdmissionSealReply, AdmissionSealRequest, RequestAdmissionSession, RequestNotSubmitted};
+pub use admission_session::{
+    AdmissionSealReply, AdmissionSealRequest, RequestAdmissionSession, RequestNotSubmitted,
+};
 pub use codec::{decode_bytes, decode_frames, encode_frames, Dict, StrOrList, Wire};
 pub use control::{ControlOutput, ControlRequest};
 pub use error::{Error, Result};
@@ -62,14 +66,15 @@ pub use multimodal::{
     EncodeRequest, Modality, MultimodalDataItem, MultimodalInputs, ShmTensorHandle,
 };
 pub use output::{AdmissionReply, BatchTokenIDOutSlim, RequestOutput};
-pub use retirement::{
-    InternalResourceProof, PreparationDisposition, PreparationLeaseId, PreparationNoAllocation,
-    PreparationQuiescent, PreparationRetiredProof, RequestRetired, RetirementResources,
-};
 pub use ready::{
     ReadyCancel, ReadyClaim, ReadyMigration, ReadyMigrationStage, ReadyNotice, ReadyOutputIdentity,
 };
 pub use request::{SessionParams, TokenizedGenerateReqInput, TryAddReqInput};
+pub use request_timing::{RequestClock, RequestTimestamp, RequestTiming, RequestTimingEvents};
+pub use retirement::{
+    InternalResourceProof, PreparationDisposition, PreparationLeaseId, PreparationNoAllocation,
+    PreparationQuiescent, PreparationRetiredProof, RequestRetired, RetirementResources,
+};
 pub use sampling::SamplingParams;
 pub use tensor::Tensor;
 pub use value::Value;

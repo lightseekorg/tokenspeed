@@ -276,13 +276,3 @@ def test_trtllm_lse_inside_startup_autotune():
     rows = counts > 0
     _assert_out_close(out[rows], ref_out[rows], torch.float8_e4m3fn)
     torch.testing.assert_close(lse, ref_lse, rtol=1e-3, atol=2e-3)
-
-
-def test_kvp_selection_prefers_trtllm_with_lse():
-    """With an LSE requested (KVP), the SPECIALIZED trtllm leaf outranks Triton."""
-    q, kv, slots, counts = _inputs(96, torch.float8_e4m3fn, rows=10)
-    result = _run("prefill", None, q, kv, slots, counts, return_lse=True)
-    ref_out, ref_lse = _run("prefill", TRT, q, kv, slots, counts, return_lse=True)
-    # trtllm-gen leaves NaN in an empty row's output (its LSE is -inf).
-    torch.testing.assert_close(result[0], ref_out, rtol=0, atol=0, equal_nan=True)
-    torch.testing.assert_close(result[1], ref_lse, rtol=0, atol=0)

@@ -34,9 +34,10 @@ from tokenspeed_kernel.numerics.torch.attention.kda import (
 from tokenspeed_kernel.ops.attention.kda import kda_recurrent_layout
 from tokenspeed_kernel.platform import current_platform
 
-# The chunked-prefill KDA path resolves to the flash-linear-attention ("fla")
-# solution, an optional reference dependency not installed in CI. Tests that
-# exercise it skip when it is absent (mirrors the kernel-level KDA tests).
+# The chunked-prefill KDA path resolves to the "triton" solution, which runs
+# flash-linear-attention (fla), an optional reference dependency not installed
+# in CI. Tests that exercise it skip when it is absent (mirrors the
+# kernel-level KDA tests).
 requires_fla = pytest.mark.skipif(
     find_spec("fla") is None,
     reason="flash-linear-attention (fla) required for the KDA prefill kernel",
@@ -58,6 +59,7 @@ from test.runtime.conftest import requires_cuda
 from ci_system.ci_register import register_cuda_ci
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.layers.attention.backends.state import kda, mamba
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     compute_state_block_indices,
@@ -83,6 +85,9 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     backend.kda_recurrent_layout = "v_major"
     backend.kda_backend = "auto"
     backend._kda_gate = lambda g_raw, *_args: g_raw
+    backend._prefill_plan_rows = {7: 0, 9: 1}
+    # KDA keeps its own q/k handling; the convolution never normalizes for it.
+    assert not backend._prefill_scan_normalizes_qk()
     # Prepare boundaries once; repeated preparation must preserve their identity.
     boundaries = torch.tensor([0, *np.cumsum(lengths)], dtype=torch.int32)
     scan_boundaries = backend._prepare_prefill_scan_query_start_loc(boundaries)
@@ -96,10 +101,12 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     # ones, even when those have the same row count.
     full_boundaries = torch.tensor([0, 5, 8], dtype=torch.int32)
     full_scan_boundaries = full_boundaries.to(torch.int64)
+    plan = object()
     backend.forward_metadata = mamba.MambaForwardMetadata(
         query_start_loc=full_boundaries,
         scan_query_start_loc=full_scan_boundaries,
         query_start_loc_int64=full_scan_boundaries,
+        prefill_scan_plan=plan,
     )
     num_tokens = sum(lengths)
     stored = torch.arange(len(lengths) * 24, dtype=torch.float32).view(
@@ -121,6 +128,7 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
         value,
         stored,
         scan_boundaries,
+        layer_id=9,
         A_log=torch.empty(2),
         dt_bias=torch.empty(2, 3),
         D=None,
@@ -133,11 +141,16 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
         seq_len=num_tokens,
         num_real_tokens=num_tokens,
         lower_bound=-5.0,
+        qk_l2norm=True,
         cu_seqlens_cpu=boundaries.to(torch.int64),
     )
     assert captured["initial_state"] is stored
     assert captured["cu_seqlens"] is scan_boundaries
     assert captured["recurrent_layout"] == "v_major"
+    # Layers share the forward's plan, each through its own handoff-flag row:
+    # one row reused across layers would hand a layer stale handoff flags.
+    assert captured["plan"] is plan
+    assert captured["plan_layer"] == 1
     assert final_state is final
     assert "out" not in captured
 
@@ -169,14 +182,43 @@ def _backend_config(device: str, *, spec_tokens: int = 1):
 
 
 def _backend(device: str, *, contract_pool, spec_tokens: int = 1) -> KdaAttnBackend:
-    kda_backend = "auto" if current_platform().is_amd else "fla"
+    kda_backend = "auto" if current_platform().is_amd else "triton"
+    config, spec = _backend_config(device, spec_tokens=spec_tokens)
     backend = KdaAttnBackend(
-        *_backend_config(device, spec_tokens=spec_tokens),
-        enable_prefill_graph=False,
-        kda_backend=kda_backend,
+        config, spec, enable_prefill_graph=False, kda_backend=kda_backend
     )
     backend.set_kv_pool(contract_pool)
+    # InputBuffers.execution_slots_buf, as the executor binds it: every row
+    # reads the padding slot until a forward's rows are staged
+    # (_stage_execution_slots).
+    backend.bind_execution_slots(
+        torch.full(
+            (config.max_bs,),
+            RequestSlotLayout(config.max_bs).padding,
+            dtype=torch.int64,
+            device=device,
+        )
+    )
+    # RuntimeStates.stopped, as the executor binds it; no request ends here.
+    backend.bind_request_stop_flags(
+        torch.zeros(
+            RequestSlotLayout(config.max_resident_requests).capacity,
+            dtype=torch.bool,
+            device=device,
+        )
+    )
     return backend
+
+
+def _stage_execution_slots(backend: KdaAttnBackend, slots) -> None:
+    """Stage a forward's rows' execution slots into the bound vector, as the
+    executor's input fill does: the padding slot past the batch."""
+    bound = backend._execution_slots
+    staged = torch.full(
+        (bound.numel(),), RequestSlotLayout(backend.max_bs).padding, dtype=torch.int64
+    )
+    staged[: len(slots)] = torch.as_tensor(list(slots), dtype=torch.int64)
+    bound.copy_(staged)
 
 
 def _stub_contract(*, prefix_granularity: int, usable_pages: int):
@@ -216,7 +258,17 @@ class _StubContractPool:
     """Minimal contract pool: one KDA layer per state group, per-layer
     conv/recurrent component slabs indexed by page id (page 0 = null)."""
 
-    def __init__(self, contract, device, conv_dim, width, num_heads, head_dim):
+    def __init__(
+        self,
+        contract,
+        device,
+        conv_dim,
+        width,
+        num_heads,
+        head_dim,
+        *,
+        recurrent_dtype: torch.dtype = torch.float32,
+    ):
         # The arena publishes the contract; a view only names its arena.
         self.arena = SimpleNamespace(runtime_contract=contract)
         num_pages = contract.group_page_counts[_STATE_GROUPS[0]]
@@ -232,7 +284,7 @@ class _StubContractPool:
                     head_dim,
                     head_dim,
                     device=device,
-                    dtype=torch.float32,
+                    dtype=recurrent_dtype,
                 ),
             }
             for layer_id in self._groups
@@ -244,6 +296,26 @@ class _StubContractPool:
 
     def get_component(self, layer_id: int, name: str) -> torch.Tensor:
         return self._components[layer_id][name]
+
+
+def _logical_checkpoint(backend, layer, page, execution_slot):
+    """The page's dense state followed by its execution slot's accepted records."""
+    pool = backend.kv_pool
+    state = pool.get_component(layer, "recurrent_state")[page].float().clone()
+    if backend._retained_records is None:
+        # No decode has allocated the execution-slot workspace yet.
+        return state
+    # Every layer shares the slot's count.
+    length = int(backend._replay_length[execution_slot].item())
+    if length:
+        layer_row = backend._descriptor_row_by_layer[layer]
+        correction, key, decay = backend._retained_records[execution_slot, layer_row]
+        for token in range(length):
+            state = (
+                state * decay[:, token, None, :]
+                + correction[:, token, :, None] * key[:, token, None, :]
+            )
+    return state
 
 
 def _naive_kda_scan(q, k, v, g_raw, beta_raw, A_log, dt_bias, lower_bound, S0):
@@ -274,68 +346,54 @@ def _naive_kda_scan(q, k, v, g_raw, beta_raw, A_log, dt_bias, lower_bound, S0):
 # ---------------------------------------------------------------------------
 
 
-def test_set_kv_pool_binds_contract_state_groups(monkeypatch) -> None:
-    replay_probe = {}
-
-    def probe_replay(_dtype, **kwargs):
-        replay_probe.update(kwargs)
-        return False
-
-    monkeypatch.setattr(kda, "kda_replay_commit_supported", probe_replay)
+def test_set_kv_pool_binds_contract_state_groups() -> None:
     pool = _make_kimi_pool("cpu")
     backend = _backend("cpu", contract_pool=pool)
     assert backend.state_paging_active
     assert backend._state_group_ids == _STATE_GROUPS
-    _, state = backend._state_components(backend._state_layer_ids()[0])
-    assert replay_probe == {
-        "recurrent_layout": backend.kda_recurrent_layout,
-        "num_heads": state.shape[1],
-        "head_dim": state.shape[2],
-    }
+    assert backend.deferred_state_commit
+    # The default capacity, whatever the window.
+    assert backend._retained_capacity == 16
 
 
-def test_kda_verify_seed_omits_only_the_recurrent_state(monkeypatch) -> None:
-    """KDA reads committed recurrence directly while GDN keeps full seeding."""
-    contract = _stub_contract(prefix_granularity=4, usable_pages=8)
-    pool = _StubContractPool(
-        contract,
-        "cpu",
-        conv_dim=3 * 4 * 128,
-        width=4,
-        num_heads=4,
-        head_dim=128,
+def test_retained_state_groups_defer_their_decode_state() -> None:
+    """Every KDA State group keeps decode records in execution slots until a
+    request ends or is retracted, which the scheduler's peer fence relies on;
+    a composite reports its KDA child's groups and nothing else."""
+    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
+        HybridLinearAttnBackend,
     )
-    state_pages = {
-        group_id: torch.tensor([1, 2], dtype=torch.int32) for group_id in _STATE_GROUPS
-    }
-    calls = []
 
-    def record_copy(*_args, **kwargs):
-        calls.append(kwargs["row_bytes"])
-
-    monkeypatch.setattr(mamba, "copy_state_rows", record_copy)
-
-    kda = _backend("cpu", contract_pool=pool, spec_tokens=4)
-    kda._replay_active = False
-    kda.preallocate_verify_workspace(2, 4)
-    kda.forward_metadata = SimpleNamespace(state_in_blocks_by_group=state_pages)
-    kda._seed_verify_scratch_batched(2, 4)
-    conv_bytes = pool.get_component(0, "conv_state")[0].nbytes
-    state_bytes = pool.get_component(0, "recurrent_state")[0].nbytes
-    assert calls == [conv_bytes]
-
-    calls.clear()
-    gdn = mamba.MambaAttnBackend(*_backend_config("cpu", spec_tokens=4))
-    gdn.set_kv_pool(pool)
-    gdn.preallocate_verify_workspace(2, 4)
-    gdn.forward_metadata = SimpleNamespace(state_in_blocks_by_group=state_pages)
-    gdn._seed_verify_scratch_batched(2, 4)
-    assert calls == [conv_bytes, state_bytes]
+    pool = _make_kimi_pool("cpu")
+    backend = _backend("cpu", contract_pool=pool)
+    assert backend.deferred_decode_state_groups() == frozenset(_STATE_GROUPS)
+    config, spec = _backend_config("cpu")
+    full = AttentionBackend(config, spec)
+    assert full.deferred_decode_state_groups() == frozenset()
+    root = HybridLinearAttnBackend(full, backend, [])
+    assert root.deferred_decode_state_groups() == frozenset(_STATE_GROUPS)
 
 
-# ---------------------------------------------------------------------------
-# Per-group two-slot metadata
-# ---------------------------------------------------------------------------
+def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
+    """Retained kernels need the bound execution slots: an INT64 vector of at
+    least max_bs rows, which a pool rebind keeps."""
+    config, spec = _backend_config("cpu")
+    backend = KdaAttnBackend(
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend="auto" if current_platform().is_amd else "triton",
+    )
+    backend.set_kv_pool(_make_kimi_pool("cpu"))
+    with pytest.raises(ValueError, match="INT64"):
+        backend.bind_execution_slots(torch.ones(config.max_bs, dtype=torch.int32))
+    with pytest.raises(ValueError, match="INT64"):
+        backend.bind_execution_slots(torch.ones(config.max_bs - 1, dtype=torch.int64))
+    slots = torch.full((config.max_bs,), config.max_bs + 1, dtype=torch.int64)
+    backend.bind_execution_slots(slots)
+    backend.set_kv_pool(_make_kimi_pool("cpu", usable_pages=26))
+    assert backend._execution_slots is slots
 
 
 def _kimi_tables(bs: int, width: int, *, base: int = 1) -> dict[str, np.ndarray]:
@@ -360,27 +418,16 @@ def test_two_slot_resolve_runs_once_per_group_and_groups_are_independent(
 
     resolve_calls = 0
     resolved_tables = 0
-    real = (
-        mamba.verify_state_groups
-        if backend.deferred_state_commit
-        else mamba.compute_state_block_indices
-    )
+    # KDA always defers its decode state, so decode resolves through verify.
+    real = mamba.verify_state_groups
 
     def counting(*args, **kwargs):
         nonlocal resolve_calls, resolved_tables
         resolve_calls += 1
-        resolved_tables += len(args[0]) if backend.deferred_state_commit else 1
+        resolved_tables += len(args[0])
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(
-        mamba,
-        (
-            "verify_state_groups"
-            if backend.deferred_state_commit
-            else "compute_state_block_indices"
-        ),
-        counting,
-    )
+    monkeypatch.setattr(mamba, "verify_state_groups", counting)
 
     bs = 2
     tables = _kimi_tables(bs, width=2)
@@ -403,7 +450,7 @@ def test_two_slot_resolve_runs_once_per_group_and_groups_are_independent(
     # One resolve per state group over its own table, never per layer; a
     # verify resolves every group in one call.
     assert resolved_tables == len(_STATE_GROUPS)
-    assert resolve_calls == (1 if backend.deferred_state_commit else len(_STATE_GROUPS))
+    assert resolve_calls == 1
 
     md = backend.forward_metadata
     assert tuple(sorted(md.state_in_blocks_by_group)) == _STATE_GROUPS
@@ -486,8 +533,13 @@ class _KDAHarness:
     WIDTH = 4
     MAX_BS = 4
 
-    def __init__(self, pool, contract, layer_ids, device="cuda", seed=0):
+    def __init__(
+        self, pool, contract, layer_ids, device="cuda", seed=0, execution_slots=None
+    ):
         torch.manual_seed(seed)
+        # Request row -> execution slot; a row maps to itself by default, as
+        # on every role but a PD decode node.
+        self.execution_slots = dict(execution_slots or {})
         self.pool = pool
         self.contract = contract
         self.device = device
@@ -496,6 +548,10 @@ class _KDAHarness:
         self.value_dim = self.H * self.D
         self.conv_dim = 3 * self.key_dim
         self.backend = _backend(device, contract_pool=pool)
+        # RuntimeStates.stopped, as the executor binds it: a test marks the
+        # slot of a request whose round ends it, before that round's commit.
+        self.stopped = torch.zeros(16, dtype=torch.bool, device=device)
+        self.backend.bind_request_stop_flags(self.stopped)
         self.backend.init_cuda_graph_state(max_bs=self.MAX_BS)
         # Per-layer weights and full token streams (so each group is proven
         # independent, not accidentally identical).
@@ -552,17 +608,21 @@ class _KDAHarness:
         }
         return _tables_for(self.contract, np_tables, self.device)
 
-    def extend_metadata(self, tables, seq_lens, extend_prefix_lens, num_extends):
+    def extend_metadata(
+        self, tables, seq_lens, extend_prefix_lens, num_extends, request_slots=None
+    ):
         """An EXTEND batch, or a MIXED one whose rows past ``num_extends``
         decode one token each; the executor's host mirrors carry each row's
         new-token and prefix lengths."""
         bs = len(seq_lens)
         prefix_cpu = torch.tensor(extend_prefix_lens, dtype=torch.int32)
         new_cpu = torch.tensor(seq_lens, dtype=torch.int32) - prefix_cpu
+        rows = list(range(1, bs + 1) if request_slots is None else request_slots)
+        self.stage(rows)
         self.backend.init_forward_metadata(
             bs=bs,
             num_extends=num_extends,
-            req_pool_indices=torch.arange(bs, dtype=torch.int32, device=self.device),
+            req_pool_indices=torch.tensor(rows, dtype=torch.int32, device=self.device),
             seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=self.device),
             forward_mode=ForwardMode.from_num_extends(num_extends, bs),
             block_tables=self._delivered(tables),
@@ -579,14 +639,23 @@ class _KDAHarness:
     def decode_metadata(self, tables, seq_lens):
         """A decode step: the same unpadded refresh the runner issues."""
         bs = len(seq_lens)
+        self.stage(range(1, bs + 1))
         self.backend.refresh_decode_metadata(
             bs,
             bs,
-            torch.arange(bs, dtype=torch.int32, device=self.device),
+            torch.arange(1, bs + 1, dtype=torch.int32, device=self.device),
             torch.tensor(seq_lens, dtype=torch.int32, device=self.device),
             forward_mode=ForwardMode.DECODE,
             block_tables=self._delivered(tables),
         )
+
+    def slot(self, request_row):
+        """The execution slot request row ``request_row`` runs on."""
+        return self.execution_slots.get(request_row, request_row)
+
+    def stage(self, request_rows):
+        """Stage the rows' execution slots, as the executor's input fill does."""
+        _stage_execution_slots(self.backend, [self.slot(row) for row in request_rows])
 
     def extend(self, layer_id, mixed, g_raw, beta_raw, bs=1, *, forward_mode):
         seq_len = mixed.shape[0]
@@ -659,87 +728,24 @@ class _KDAHarness:
         ).reshape(-1, self.D)
 
     def oracle(self, layer_id, mixed, g_raw, beta_raw):
-        """(naive_out, naive_state, fla_out, fla_state) over one contiguous
-        sequence starting from the zero state."""
-        from tokenspeed_kernel.ops.attention.gdn.triton import (
-            CAUSAL_CONV1D_BLOCK_M,
-            build_causal_conv1d_prefill_metadata,
-        )
-        from tokenspeed_kernel.ops.attention.kda._triton.fla import (
-            kda_chunk_prefill,
-        )
-        from tokenspeed_kernel.ops.conv import (
-            causal_conv1d_fn,
-        )
+        from test.runtime.kda_torch_reference import kda_torch_reference
 
-        p = self.params[layer_id]
-        total = mixed.shape[0]
-        conv_state = torch.zeros(
-            1,
-            self.conv_dim,
-            self.WIDTH - 1,
-            device=self.device,
-            dtype=torch.bfloat16,
-        )
-        query_start_loc = torch.tensor(
-            [0, total], dtype=torch.int32, device=self.device
-        )
-        conv_out = causal_conv1d_fn(
-            mixed.transpose(0, 1),
-            p["conv_weights"],
-            p["bias"],
-            activation="silu",
-            conv_states=conv_state,
-            has_initial_state=torch.zeros(1, dtype=torch.bool, device=self.device),
-            cache_indices=torch.zeros(1, dtype=torch.int32, device=self.device),
-            query_start_loc=query_start_loc,
-            prefill_metadata=build_causal_conv1d_prefill_metadata(
-                query_start_loc,
-                torch.tensor([total], dtype=torch.int32),
-                CAUSAL_CONV1D_BLOCK_M,
-            ),
-        ).transpose(0, 1)[:total]
-        q, k, v = torch.split(
-            conv_out, [self.key_dim, self.key_dim, self.value_dim], dim=-1
-        )
-        q = q.view(total, self.H, self.D)
-        k = k.view(total, self.H, self.D)
-        v = v.view(total, self.H, self.D)
-        g = g_raw.view(total, self.H, self.D)
-        naive_out, naive_state = _naive_kda_scan(
-            q,
-            k,
-            v,
-            g,
-            beta_raw,
-            p["A_log"],
-            p["dt_bias"],
-            _LOWER_BOUND,
+        params = self.params[layer_id]
+        output, states, _ = kda_torch_reference(
+            mixed.unsqueeze(0),
             torch.zeros(
-                self.H, self.D, self.D, device=self.device, dtype=torch.float32
+                1, self.conv_dim, self.WIDTH - 1, device=self.device, dtype=mixed.dtype
             ),
-        )
-        fla_out, fla_state = kda_chunk_prefill(
-            q.view(1, total, self.H, self.D),
-            k.view(1, total, self.H, self.D),
-            v.view(1, total, self.H, self.D),
-            g.view(1, total, self.H, self.D),
-            beta_raw.view(1, total, self.H),
-            p["A_log"],
-            p["dt_bias"],
-            initial_state=torch.zeros(
-                1, self.H, self.D, self.D, device=self.device, dtype=torch.float32
-            ),
-            cu_seqlens=torch.tensor([0, total], dtype=torch.int32, device=self.device),
+            torch.zeros(1, self.H, self.D, self.D, device=self.device),
+            beta_raw,
+            conv_weights=params["conv_weights"],
+            bias=params["bias"],
+            gate=g_raw,
+            A_log=params["A_log"],
+            dt_bias=params["dt_bias"],
             lower_bound=_LOWER_BOUND,
-            beta_is_logit=True,
         )
-        return (
-            naive_out.flatten(0, 1),
-            _to_slab_layout(naive_state),
-            fla_out[0].flatten(0, 1),
-            _to_slab_layout(fla_state[0].float()),
-        )
+        return output.reshape(-1, self.D), states[0, -1]
 
 
 def _to_slab_layout(state: torch.Tensor) -> torch.Tensor:
@@ -846,17 +852,19 @@ def test_kda_three_groups_zero_state_same_page_and_crossing() -> None:
 
     for layer_id, gid in zip([0, 1, 2], _STATE_GROUPS):
         s = streams[layer_id]
-        naive_out, naive_state, fla_out, fla_state = h.oracle(
+        naive_out, naive_state = h.oracle(
             layer_id, s["mixed"], s["g_raw"], s["beta_raw"]
         )
         flat_out = torch.cat(outputs[layer_id], dim=0)
         _assert_close(flat_out, naive_out, f"layer {layer_id} out vs naive")
-        _assert_close(flat_out, fla_out, f"layer {layer_id} out vs FLA")
         ssm = pool.get_component(layer_id, "recurrent_state")
         conv = pool.get_component(layer_id, "conv_state")
         snap_page, final_page = blocks[gid]
-        _assert_close(ssm[final_page], naive_state, f"layer {layer_id} state vs naive")
-        _assert_close(ssm[final_page], fla_state, f"layer {layer_id} state vs FLA")
+        _assert_close(
+            _logical_checkpoint(h.backend, layer_id, final_page, 1),
+            naive_state,
+            f"layer {layer_id} state vs naive",
+        )
         # The published checkpoint is untouched by the decode that read it.
         assert torch.equal(conv[snap_page], snapshot[layer_id][0])
         assert torch.equal(ssm[snap_page], snapshot[layer_id][1])
@@ -879,27 +887,42 @@ def test_kda_three_groups_zero_state_same_page_and_crossing() -> None:
 
 @requires_cuda
 @requires_fla
-def test_kda_prefix_resume_copy_on_write_and_isolation() -> None:
+@pytest.mark.parametrize(
+    "execution_slots", [None, {1: 3, 2: 1}], ids=["request-rows", "permuted"]
+)
+def test_kda_prefix_resume_copy_on_write_and_isolation(execution_slots) -> None:
     """Prefix hit at a published prompt-end checkpoint: the shared block is
     read-only for both branches, and a MIXED forward and batched decode keep
-    requests isolated."""
+    requests isolated. Records follow each request's execution slot, which
+    on a decode node is not its request row; a MIXED forward's decode row
+    finds its slot after the extend rows'."""
     P, usable = 4, 16
     contract = _stub_contract(prefix_granularity=P, usable_pages=usable)
     pool = _StubContractPool(
         contract, "cuda", conv_dim=3 * 4 * 128, width=4, num_heads=4, head_dim=128
     )
-    h = _KDAHarness(pool, contract, layer_ids=[0, 1, 2], seed=1)
+    h = _KDAHarness(
+        pool, contract, layer_ids=[0, 1, 2], seed=1, execution_slots=execution_slots
+    )
     layer_id = 0
     gid = "linear_attention_0"
 
     def tables_for(rows0):
-        # Unused groups still need valid rows of the same width (init
-        # computes indices for every group once per batch).
+        # The other groups' layers run every forward too, on their own
+        # blocks: one count serves every layer of a request.
         return {
             "linear_attention_0": rows0,
             "linear_attention_1": [[p + 4 if p else 0 for p in row] for row in rows0],
             "linear_attention_2": [[p + 8 if p else 0 for p in row] for row in rows0],
         }
+
+    def extend_all(*args, **kwargs):
+        """Run every layer's extend; the checks follow layer 0's."""
+        return [h.extend(layer, *args, **kwargs) for layer in h.layer_ids][0]
+
+    def decode_all(*args, **kwargs):
+        """Run every layer's verify before a commit; the checks follow layer 0's."""
+        return [h.decode(layer, *args, **kwargs) for layer in h.layer_ids][0]
 
     # Shared prefix: 4 tokens (exactly one page). Branch A continues with 3
     # decodes; branch B resumes from the snapshot with a 3-token extend and
@@ -922,8 +945,7 @@ def test_kda_prefix_resume_copy_on_write_and_isolation() -> None:
         tables_for([[0, 1]]), seq_lens=[4], extend_prefix_lens=[0], num_extends=1
     )
     a_outs = [
-        h.extend(
-            layer_id,
+        extend_all(
             prefix["mixed"],
             prefix["g_raw"],
             prefix["beta_raw"],
@@ -943,8 +965,7 @@ def test_kda_prefix_resume_copy_on_write_and_isolation() -> None:
     assert md.state_in_blocks_by_group[gid].tolist() == [1]
     assert md.state_out_blocks_by_group[gid].tolist() == [2]
     a_outs.append(
-        h.decode(
-            layer_id,
+        decode_all(
             a_new["mixed"][:1],
             a_new["g_raw"][:1],
             a_new["beta_raw"][:1],
@@ -964,17 +985,22 @@ def test_kda_prefix_resume_copy_on_write_and_isolation() -> None:
         seq_lens=[7, 6],
         extend_prefix_lens=[4, 5],
         num_extends=1,
+        request_slots=[2, 1],
     )
     md = h.backend.forward_metadata
     assert md.state_in_blocks_by_group[gid].tolist() == [1, 2]
     assert md.state_out_blocks_by_group[gid].tolist() == [3, 2]
-    both = h.extend(
-        layer_id,
+    both = extend_all(
         torch.cat([b_new["mixed"][:3], a_new["mixed"][1:2]], dim=0),
         torch.cat([b_new["g_raw"][:3], a_new["g_raw"][1:2]], dim=0),
         torch.cat([b_new["beta_raw"][:3], a_new["beta_raw"][1:2]], dim=0),
         bs=2,
         forward_mode=ForwardMode.MIXED,
+    )
+    h.backend.commit_state_after_acceptance(
+        torch.ones(2, dtype=torch.int32, device=h.device),
+        num_extends=1,
+        accepted_path=None,
     )
     b_outs = [both[: 3 * h.H]]
     a_outs.append(both[3 * h.H :])
@@ -992,7 +1018,7 @@ def test_kda_prefix_resume_copy_on_write_and_isolation() -> None:
     mixed = torch.cat([a_new["mixed"][2:3], b_new["mixed"][3:4]], dim=0)
     g_raw = torch.cat([a_new["g_raw"][2:3], b_new["g_raw"][3:4]], dim=0)
     beta_raw = torch.cat([a_new["beta_raw"][2:3], b_new["beta_raw"][3:4]], dim=0)
-    both = h.decode(layer_id, mixed, g_raw, beta_raw, bs=2)
+    both = decode_all(mixed, g_raw, beta_raw, bs=2)
     h.commit_decode(2)
     a_outs.append(both[: h.H])
     b_outs.append(both[h.H :])
@@ -1004,22 +1030,26 @@ def test_kda_prefix_resume_copy_on_write_and_isolation() -> None:
     assert torch.equal(ssm[3], b_prompt_end[1])
     assert ssm[0].abs().max().item() == 0.0
 
-    naive_a, state_a, fla_a, fla_state_a = h.oracle(
+    naive_a, state_a = h.oracle(
         layer_id, a_full["mixed"], a_full["g_raw"], a_full["beta_raw"]
     )
-    naive_b, state_b, fla_b, fla_state_b = h.oracle(
+    naive_b, state_b = h.oracle(
         layer_id, b_full["mixed"], b_full["g_raw"], b_full["beta_raw"]
     )
     flat_a = torch.cat(a_outs, dim=0)  # tokens 1..7
     flat_b = torch.cat(b_outs, dim=0)  # tokens 5..8 (B computes only its new)
     _assert_close(flat_a, naive_a, "branch A out vs naive")
-    _assert_close(flat_a, fla_a, "branch A out vs FLA")
     _assert_close(flat_b, naive_b[4 * h.H :], "branch B out vs naive")
-    _assert_close(flat_b, fla_b[4 * h.H :], "branch B out vs FLA")
-    _assert_close(ssm[2], state_a, "branch A final state vs naive")
-    _assert_close(ssm[2], fla_state_a, "branch A final state vs FLA")
-    _assert_close(ssm[5], state_b, "branch B final state vs naive")
-    _assert_close(ssm[5], fla_state_b, "branch B final state vs FLA")
+    _assert_close(
+        _logical_checkpoint(h.backend, layer_id, 2, h.slot(1)),
+        state_a,
+        "branch A final state vs naive",
+    )
+    _assert_close(
+        _logical_checkpoint(h.backend, layer_id, 5, h.slot(2)),
+        state_b,
+        "branch B final state vs naive",
+    )
 
 
 @requires_cuda
@@ -1032,11 +1062,13 @@ def test_kda_cache_pool_component_views_end_to_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The real LCM pool's page-strided component views flow
-    through the conv + KDA kernels: prefill + decodes on one KDA layer of
-    each of the three groups, vs naive + FLA."""
+    through the conv + KDA kernels: prefill + decodes on every KDA layer,
+    one layer of each of the three groups checked vs naive + FLA. Every
+    layer of a request verifies each round, as its one count requires."""
     pool = _make_kimi_pool("cuda", usable_pages=4)
     contract = pool.arena.runtime_contract
-    layer_ids = [_kda_layer_for_group(pool, gid) for gid in _STATE_GROUPS]
+    checked = [_kda_layer_for_group(pool, gid) for gid in _STATE_GROUPS]
+    layer_ids = sorted(pool.state_group_by_layer)
 
     # Kimi TP8 geometry: 12 heads, D=128, conv_dim 4608.
     class _KimiHarness(_KDAHarness):
@@ -1063,29 +1095,6 @@ def test_kda_cache_pool_component_views_end_to_end(
             )
         )
 
-    from tokenspeed_kernel.ops.attention.kda._triton import recurrent
-
-    def _unexpected_megafuse(*args, **kwargs):
-        raise AssertionError("AMD cache-group decode must bypass the FLA KDA megafuse")
-
-    indexed_decode_calls = 0
-    indexed_decode = kda.kda_paged_decode
-
-    def _indexed_decode_spy(*args, **kwargs):
-        nonlocal indexed_decode_calls
-        indexed_decode_calls += 1
-        return indexed_decode(*args, **kwargs)
-
-    monkeypatch.setattr(
-        recurrent,
-        "fused_recurrent_kda_megafuse",
-        _unexpected_megafuse,
-    )
-    monkeypatch.setattr(
-        kda,
-        "kda_paged_decode",
-        _indexed_decode_spy,
-    )
     for pos in range(8, total):
         h.decode_metadata(tables, seq_lens=[pos + 1])
         for layer_id in layer_ids:
@@ -1101,16 +1110,13 @@ def test_kda_cache_pool_component_views_end_to_end(
             )
         h.commit_decode(1)
 
-    assert indexed_decode_calls == len(layer_ids) * (total - 8)
-
-    for layer_id, gid in zip(layer_ids, _STATE_GROUPS):
+    for layer_id, gid in zip(checked, _STATE_GROUPS):
         s = streams[layer_id]
-        naive_out, naive_state, fla_out, fla_state = h.oracle(
+        naive_out, naive_state = h.oracle(
             layer_id, s["mixed"], s["g_raw"], s["beta_raw"]
         )
         flat_out = torch.cat(outputs[layer_id], dim=0)
         _assert_close(flat_out, naive_out, f"group {gid} out vs naive")
-        _assert_close(flat_out, fla_out, f"group {gid} out vs FLA")
         ssm = pool.get_component(layer_id, "recurrent_state")
         page = tables[gid][0][0]
         # Each group's state landed at its OWN page id (pages differ per
@@ -1118,8 +1124,11 @@ def test_kda_cache_pool_component_views_end_to_end(
         # NOTE: same-index bindings of different groups may alias one raw
         # slab, so pages written by the other groups are allowed to appear
         # through this layer's view — only page 0 must stay zero.
-        _assert_close(ssm[page], naive_state, f"group {gid} state vs naive")
-        _assert_close(ssm[page], fla_state, f"group {gid} state vs FLA")
+        _assert_close(
+            _logical_checkpoint(h.backend, layer_id, page, 1),
+            naive_state,
+            f"group {gid} state vs naive",
+        )
         assert ssm[0].abs().max().item() == 0.0
 
 
@@ -1163,10 +1172,13 @@ def test_kda_prefill_fused_staging_matches_pytorch(
     prefix, backend_name, state_dtype, monkeypatch
 ):
     """Native KDA outputs and persistent state match the old staging ops."""
+    from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
     from tokenspeed_kernel.ops.attention.kda.cute_dsl import cutedsl_kda_supported
 
     if not cutedsl_kda_supported():
         pytest.skip("requires the native CuteDSL KDA prefill package")
+    if backend_name == "cudnn" and not cudnn_kda_supported():
+        pytest.skip("requires the cuDNN KDA prefill")
 
     contract = _stub_contract(prefix_granularity=1024, usable_pages=8)
     pools = [

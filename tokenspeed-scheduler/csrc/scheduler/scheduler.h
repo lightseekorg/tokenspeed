@@ -20,11 +20,14 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -38,6 +41,7 @@
 #include "cache/tier/disk_manager.h"
 #include "cache/tier/peer_exports.h"
 #include "cache/tier/peer_host_landings.h"
+#include "cache/tier/shared_l2_proxy.h"
 #include "cache/tier/storage_manager.h"
 #include "fsm/forward_events.h"
 #include "fsm/pd_events.h"
@@ -50,6 +54,7 @@
 #include "scheduler/kv_cache_events.h"
 #include "scheduler/lone_request_recovery.h"
 #include "scheduler/operations/cache.h"
+#include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
 #include "scheduler/admission_reservation.h"
 #include "scheduler/types.h"
@@ -67,6 +72,7 @@ class StagedCacheProgress;
 struct PrefixHitStats {
     std::uint64_t prompt_tokens{0};
     std::uint64_t device_hit_tokens{0};
+    std::uint64_t peer_hit_tokens{0};
     std::uint64_t host_hit_tokens{0};
     std::uint64_t host_gain_tokens{0};
     std::uint64_t unresumable_kv_tokens{0};
@@ -97,6 +103,7 @@ struct HostCacheStats {
     // back; counted under the eviction's cause.
     std::uint64_t demoted_entries_not_written_back{0};
     CacheEvictor::DeviceEvictionStats device_evictions;
+    GdsEvictionStats gds_evictions;
     // LoneRequestAdmission::Compactions and CompactionMoves: lone-request
     // compactions (docs/design/scheduler.md §1.4) and the blocks they moved,
     // copied or re-placed.
@@ -110,6 +117,7 @@ struct HostCacheStats {
 class Scheduler {
 public:
     explicit Scheduler(SchedulerConfig config);
+    Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
 
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans
     // built empty with nothing in flight before the first warning, which
@@ -192,12 +200,32 @@ public:
     // Resident chunks must be able to consume their own reservations.
     static constexpr float kPrefillWatermark = 0.9F;
 
+    // With a shared L2 pool (SchedulerConfig::shared_l2_config) a waiting
+    // prompt is admitted only once its lookup is answered. Before a plan the
+    // runtime starts the lookups, asks the pool's owner about all of them in
+    // one request, waits for its reply and applies the answers.
+    //
+    // The waiting prompts' lookups not handed out yet, each once. A prompt
+    // whose Device prefix already covers what it may reuse asks nothing.
+    std::vector<SharedL2Lookup> StartSharedL2Lookups();
+    // Mirrors the pool's answers into the proxy Host tier, each for the
+    // request it names; returns the proxy blocks created, each with the pool
+    // page a load-back from it reads. An answer the scheduler cannot take --
+    // one whose request has no lookup that waits for it, that lies outside
+    // its prompt, or that does not name, under a ticket, a bucket and a page
+    // for each key of the rank's cache groups and a tail inside a page --
+    // throws std::invalid_argument, and the runtime stops serving: nothing of
+    // that answer is kept, and the answers after it are not applied.
+    std::vector<SharedL2ProxyBlock> ApplySharedL2Answers(const std::vector<SharedL2Answer>& answers);
+
     void Advance(const ExecutionEvent& event);
     KvEventBatch DrainKvEventBatch();
     std::vector<KvCacheEvent> DrainKvEvents();
     // Testing/control-plane operation. A successful return means the complete
     // Device L1 prefix cache was removed; Host L2 is never touched.
     bool ClearL1Cache();
+    // Same Device L1 readiness checks as ClearL1Cache, with no mutation.
+    bool CanClearL1Cache() const;
     // Public flush operation. A successful return means both Device L1 and
     // Host L2 prefix indexes were removed.
     bool ClearCache();
@@ -268,11 +296,19 @@ public:
     // A holder's answers: reads of the cache as it stands, which the runtime
     // gives between rounds (PeerExports). What a message changes reaches
     // every member as its event at the next round's head.
-    PeerAnswer AnswerPeerLookup(const cache::PeerLookup& lookup) const {
-        return PeerExports::AnswerLookup(coordinator_, lookup);
+    PeerAnswer AnswerPeerLookup(const cache::PeerLookup& lookup, std::size_t pending_new_leases,
+                                bool include_disk) const {
+        if (peer_exports_ && !peer_exports_->CanAcceptLookup(lookup.lease, pending_new_leases)) {
+            return PeerAnswer{.lease = lookup.lease, .kind = PeerAnswerKind::kLookup, .pages = {}};
+        }
+        return PeerExports::AnswerLookup(coordinator_, lookup, include_disk);
     }
     bool PeerPagesMatch(const cache::PeerLookup& lookup, std::int32_t num_tokens,
                         std::span<const PeerPage> pages) const;
+    bool PeerLeaseCanPin(const PeerLeaseId& lease) const { return peer_exports_ && peer_exports_->CanPin(lease); }
+    std::shared_ptr<PeerPinRelease> PeerReleaseHandle(const PeerLeaseId& id) {
+        return peer_exports_ ? peer_exports_->ReleaseHandle(id) : nullptr;
+    }
     bool PeerLeaseHeld(const PeerLeaseId& lease) const { return peer_exports_ && peer_exports_->Held(lease); }
     // Plans built so far: no cache entry leaves between two plans.
     std::int64_t PlanCalls() const { return plan_calls_; }
@@ -281,10 +317,26 @@ public:
         std::size_t pinned_blocks{0};
         std::size_t looking_requests{0};
         std::size_t landing_requests{0};
+        std::size_t frozen_targets{0};
+        std::size_t frozen_blocks{0};
         std::uint64_t landed_tokens{0};
         std::uint64_t failed_landings{0};
+        std::uint64_t unused_host_landings{0};
+        std::uint64_t frozen_landings{0};
     };
     PeerStats GetPeerStats() const;
+    bool EnableAsyncHostPeer();
+    std::optional<PeerFetchOperation> ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens, bool& retry);
+    bool ApplyPeerExport(const cache::PeerLookup& event, std::int64_t now_us);
+    void ApplyPeerExport(const cache::PeerPin& event, std::int64_t now_us, const cache::PeerLookup* checkpoint);
+    void ApplyPeerExport(const cache::PeerRelease& event, std::int64_t now_us);
+    // v1 member tickets are independent of legacy messages and timers.
+    bool PinPeerOffer(const cache::PeerLookup& checkpoint, const cache::PeerPin& pin, std::int64_t now_us);
+    bool ClosePeerOffer(const PeerLeaseId& lease, std::int64_t now_us);
+    void RetirePeerTarget(const PeerLeaseId& lease) {
+        peer_target_holds_.erase(lease);
+        peer_frozen_targets_.erase(lease);
+    }
     std::vector<PeerExports::PinSample> TakePeerPinSamples() {
         return peer_exports_ ? peer_exports_->TakePinSamples() : std::vector<PeerExports::PinSample>{};
     }
@@ -354,6 +406,14 @@ public:
     // otherwise reclaimable device pool. The runtime must enforce this limit
     // before submitting requests.
     std::int32_t MaxSingleRequestTokens() const { return max_single_request_tokens_; }
+    // Whether a cache group defers its decode state to a request's end
+    // (CacheGroupConfig::deferred_decode_state). A finish only the host saw
+    // leaves that state incomplete, so the runtime ends such a request with
+    // forward::Abort, which publishes nothing.
+    bool DefersDecodeState() const {
+        return std::ranges::any_of(config_.cache_groups,
+                                   [](const CacheGroupConfig& group) { return group.deferred_decode_state; });
+    }
 
     std::int32_t CacheGroupTotalPages(const std::string& group_id) const;
     std::int32_t CacheGroupAvailablePages(const std::string& group_id) const;
@@ -366,6 +426,7 @@ public:
     std::int32_t HostPoolTotalBlocks() const { return host_pool_.NumLcmBlocks(); }
     std::int32_t HostPoolPinnedBlocks() const { return coordinator_.Host().NumPinnedHostCachedBlocks(); }
     HostCacheStats GetHostCacheStats() const;
+    std::vector<CacheReleaseStats> GetCacheReleaseStats() const { return coordinator_.ReleaseStats(); }
     std::size_t DemoteSession(const std::string& id, bool ended) { return coordinator_.DemoteSession(id, ended); }
     std::size_t DemoteCacheGroups(const std::vector<std::string>& ids, bool ended) {
         return coordinator_.DemoteCacheGroups(ids, ended);
@@ -472,8 +533,6 @@ private:
         // so the peer omits the state transfer (PrefillOperation::state_prefix_cached).
         bool state_prefix_cached{false};
         std::optional<fsm::SchedulePrefillFirstChunkEvent> event;
-        // A peer landing's destinations: every block it fills whole.
-        std::vector<PeerPage> peer_destinations;
     };
     // `yield_tokens`: what a chunk that cannot finish gives up for whole
     // prompts behind it (YieldingChunkBudget). `must_complete`: admit only a
@@ -481,16 +540,11 @@ private:
     // a chunk's forward; one that would not is skipped (no capacity failure),
     // and one whose in-forward checkpoint block does not fit fails for
     // capacity rather than ending at the checkpoint.
-    // peer_landing_tokens, when positive, is the end of a peer landing: the
-    // first chunk is [hit, end), filled from the holder instead of computed
-    // (fsm::PrefillSource::kPeer). Zero computes it, or on the D role lands
-    // the whole prompt from the PD peer.
     enum class FirstChunkPurpose { kSchedule, kReserve };
     FirstChunkOutcome schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request,
                                                 std::int32_t remaining, std::int32_t decode_input_tokens,
                                                 std::int64_t kv_token_limit, std::int32_t yield_tokens,
-                                                bool must_complete, std::int32_t peer_landing_tokens,
-                                                FirstChunkPurpose purpose);
+                                                bool must_complete, FirstChunkPurpose purpose);
     std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
@@ -526,11 +580,49 @@ private:
                                                             Request& request, std::span<const GroupDemand> demands,
                                                             const RequestProgress& progress,
                                                             std::optional<CopyInPoint> copy_in_point);
-    // A later chunk's or a decode's admission: admitWithKvEventTracking, and
-    // when that fails, lone_requests_.AdmitStep.
+    // A later chunk's or a decode's admission: admitWithKvEventTracking, then
+    // a scoped retry releasing peers' optional Device input-checkpoint holds,
+    // and when that fails, lone_requests_.AdmitStep.
     std::optional<AdmissionResult> admitStep(ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request,
                                              StagedCacheProgress& staged, std::span<const GroupDemand> demands,
                                              const RequestProgress& progress, std::optional<CopyInPoint> copy_in_point);
+    // An optional State rotation (chunk-end or fused prompt-end publication):
+    // tries ordinary admission and a scoped retry over peers' optional Device
+    // input-checkpoint holds before the caller degrades to in-place kRelease.
+    // Never invokes lone-request block-by-block eviction or compaction.
+    std::optional<AdmissionResult> admitOptionalRotation(ExecutionPlan& plan, Request& request,
+                                                         std::span<const GroupDemand> demands,
+                                                         const RequestProgress& progress,
+                                                         std::optional<CopyInPoint> copy_in_point);
+    // Rare recovery paths when a State group's optional publication or prefix
+    // hit does not fit a 1x-sized pool:
+    // - Lone first chunk whose prefix hit needs both slot 0 and slot 1 retries
+    //   as a cold start (evicting cached checkpoints so slot 1 fits).
+    struct ColdFirstChunkAdmission {
+        AdmissionResult admission;
+        std::int32_t tokens{0};
+    };
+    std::optional<ColdFirstChunkAdmission> tryAdmitLoneFirstChunkWithoutPrefixHit(
+        ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
+        std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
+        std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
+    // - Intermediate chunk whose junction/checkpoint rotation cannot fit
+    //   degrades to in-place evolution (kRelease, kChunk), skipping State
+    //   publication at that boundary.
+    struct InPlacePrefillAdmission {
+        AdmissionResult admission;
+        bool published_materialized_checkpoint{false};
+    };
+    std::optional<InPlacePrefillAdmission> tryAdmitPrefillWithoutStatePublication(
+        ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, std::int32_t prefill_tokens,
+        std::int32_t unscheduled, std::int32_t first_pos, std::int32_t reserve_num_tokens_in_next_schedule_event,
+        std::optional<CopyInPoint> copy_in_point);
+    // - Fused first decode whose prompt-end rotation cannot fit degrades to
+    //   in-place decode (kRelease, kChunk), skipping prompt-end publication and
+    //   releasing any unused prompt-end copy-in blocks.
+    bool tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, AdmissionFeedback& feedback,
+                                                        Request& request, std::int32_t num_computed_tokens,
+                                                        std::int32_t reserve_tokens);
     // Registers the descriptors of full pages [first_page, past_end_page).
     void registerKvEventPrefixPages(Request& request, std::span<const std::string> prefix_hashes,
                                     std::int32_t first_page, std::int32_t past_end_page);
@@ -560,6 +652,32 @@ private:
     // decode's result -- paused or not, plan or no plan.
     void settleFinishedRequests();
     std::optional<WriteBackOperation> publishCompletedPages(Request& request);
+    // (group, kernel page id) of State blocks whose deferred decode state
+    // (CacheGroupConfig::deferred_decode_state) the runtime has not committed.
+    using StateCommitPages = std::set<std::pair<std::uint32_t, std::int32_t>>;
+    // The live block (slot 1, which a decode step writes in place) of each of
+    // `request`'s deferred-decode-state groups once it has decoded: its
+    // accepted decode records stay in its execution slot's workspace
+    // (Request::ExecutionSlot) until the runtime folds them into that block.
+    // None before its first decode, nor before its first forward since its
+    // admission or restore (Request::ExecutionSlotForwarded): its slot then
+    // holds no record of its own.
+    StateCommitPages liveDeferredStatePages(const Request& request) const;
+    // Lists each of `live_state` that `victim` still holds after its
+    // retraction's publication in `plan`'s state_folds, with the victim's
+    // execution slot: called before the retraction releases it. A block the
+    // publication swapped for another request's equal entry is left out: that
+    // entry already holds the complete state.
+    void planStateFolds(const Request& victim, const StateCommitPages& live_state, ExecutionPlan& plan) const;
+    // Withholds from peers each of `candidates` that a publication put into
+    // the Device index as `request`'s own block, until the commit of the plan
+    // being built is acknowledged. A duplicate the index kept from another
+    // request holds committed state and stays readable.
+    void withholdUncommittedState(const Request& request, std::int32_t state_slot, const StateCommitPages& candidates);
+    // Whether `page` of `group` is a published endpoint whose deferred decode
+    // state the runtime has not acknowledged committing yet.
+    bool peerPagesReady(std::span<const PeerPage> pages) const;
+    bool awaitsStateCommit(std::uint32_t group, std::int32_t page) const;
     // The dead checkpoints SchedulerConfig::state_checkpoint_in_forward skips
     // (outside_event_handler.cpp): the pre-tail State checkpoint that makes a
     // request's prompt end dead, from the prompt and where the request
@@ -625,21 +743,17 @@ private:
     // The answered prompt's landing into Host blocks before its admission:
     // it waits in Prefetching, or is admitted from its local hit when the
     // Host cannot take the whole answered prefix.
+    bool async_host_peer_{false};
+    std::optional<PeerHostLandings::Started> reservePeerHost(Request& request, const fsm::PeerHit& hit,
+                                                             std::optional<TailPublication>& tail);
     void startPeerHostLanding(Request& request);
-    // The blocks a landing of [hit_tokens, end_tokens) fills whole in the
-    // request's tables: a token-spanned group's from the block holding
-    // hit_tokens through the one holding the end, a State group's live slot.
-    std::vector<PeerPage> peerLandingDestinations(std::span<const BlockTable> tables, std::int32_t hit_tokens,
-                                                  std::int32_t end_tokens) const;
-    // Takes a landing's destinations out of the admission's pages to zero;
-    // none may be a copy or load destination.
-    void excludeLandedPages(AdmissionResult& admission, std::span<const PeerPage> destinations) const;
     void handleEvent(const cache::PeerTick& event);
     void handleEvent(const cache::PeerLookup& event);
     void handleEvent(const cache::PeerPin& event);
     void handleEvent(const cache::PeerRelease& event);
     void handleEvent(const cache::PeerLookupAnswered& event);
     void handleEvent(const cache::PeerFetchDone& event);
+    void handleEvent(const cache::PeerTargetRetired& event);
     void handleEvent(const cache::StorageTick& event);
     void handleEvent(const cache::StorageDone& event);
     void handleEvent(const cache::DiskDone& event);
@@ -656,10 +770,12 @@ private:
     bool ownsStorageLease(const StorageLease& lease) const;
     bool peerHostLandingsPending() const { return peer_host_landings_ && peer_host_landings_->NumLandings() > 0; }
     std::int32_t cacheablePrefixTokens(const Request& request) const;
+    void handleEvent(const cache::SharedL2WriteDone& event);
     void handleEvent(const cache::WriteBackDone& event);
     void handleEvent(const cache::LoadBackDone& event);
     void handleEvent(const cache::SnapshotDone& event);
     void handleEvent(const cache::RestoreDone& event);
+    void handleEvent(const cache::StateCommitDone& event);
     void handleEvent(const pd::BootstrappedEvent& event);
     void handleEvent(const pd::DestinationReadyEvent& event);
     void handleEvent(const pd::FailedEvent& event);
@@ -722,7 +838,7 @@ private:
     // Work handed to the transfer peer takes neither budget nor a batch
     // slot, so it bypasses this (but still marks the request scheduled).
     template <typename Operation>
-    void pushOperation(PlanBuild& build, const Request& request, Operation operation) {
+    void pushOperation(PlanBuild& build, Request& request, Operation operation) {
         build.scheduled.insert(&request);
         // The D role budgets prompt tokens only: its prefills are the peer's
         // work (they ride plan.remote_prefill and never reach here), so its
@@ -757,61 +873,34 @@ private:
                                                              std::int32_t kv_page_budget, std::int32_t yield_tokens,
                                                              bool must_complete);
 
-    // A Submitted prompt a P-role chunk that cannot finish may carry in its
-    // forward (docs/design/scheduler.md §1.1) -- one it gives way to
-    // (SchedulerConfig::prefill_chunk_yield_tokens) or one filling the budget
-    // it leaves, whatever that option: its position in the round's
-    // candidates, and the tokens (replay included) and KV pages the whole
-    // prompt takes.
-    struct WholePrompt {
-        std::size_t index{0};
-        Request* request{nullptr};
-        std::int32_t tokens{0};
-        std::int32_t pages{0};
-    };
-    // The tokens a Submitted request's first chunk takes to complete its
-    // prompt, replay included; nullopt when that chunk could not complete it
-    // whatever the budget -- its prefix waits for an eviction store, a
-    // junction cuts it, or it spans its in-forward checkpoint from inside a
-    // page -- and, on a model with a State group (`has_state_group`), when it
-    // shares the first page its KV lacks with the pages `resident_holder`'s
-    // admission is about to publish. A probe only: no KV event is registered
-    // and nothing is admitted.
     std::optional<std::int32_t> wholePromptTokens(Request& request, Request* resident_holder, bool has_state_group);
-    // The round's whole prompts, probed once: the Submitted candidates from
-    // position `from` on that no phase scheduled yet and whose whole prompt
-    // takes at most prefill_chunk_yield_tokens or the budget left, whichever
-    // is more, in candidate order, after at most kMaxYieldProbesPerRound
-    // probes; `resident_holder` is the resident chunk they are probed for
-    // before its admission, null otherwise.
-    std::vector<WholePrompt> wholePromptsAfter(std::span<Request* const> candidates, std::size_t from,
-                                               const PlanBuild& build, Request* resident_holder);
-    // The whole prompts a holder gives way to: from the round's list, those
-    // from position `from` on still Submitted, unscheduled and taking at most
-    // prefill_chunk_yield_tokens, in order, while their tokens together fit
-    // it and they and the holder fit the batch, the free request slots (one
-    // more for a new holder, `holder_is_new`) and, with max_kv_page_num, the
-    // KV page budget beside the holder's most pages (`holder_max_pages`).
-    std::vector<WholePrompt> carriedPrompts(std::span<const WholePrompt> whole_prompts, std::size_t from,
-                                            const PlanBuild& build, bool holder_is_new,
-                                            std::int32_t holder_max_pages) const;
-    // Admits the carried prompts beside a holder that kept the head of line
-    // (its operation the last pushed) -- those it gave way to, or those
-    // filling the budget it leaves (with enable_short_prefill_first one at a
-    // time, in rank order) -- each only if its first chunk completes it on
-    // the budget left, and skips one whose `tokens` exceed that budget; stops
-    // at the first capacity failure, and admits none once the plan is a
-    // lone-request compaction's (the holder's own;
-    // LoneRequestRecovery::ActedInPlan). Of each prompt it reads only
-    // `request` and `tokens`. Nothing it admits holds the head of line, and
-    // the holder's operation then moves behind theirs: the completing
-    // prefills run first, the incomplete one last. candidates supplies the
-    // round's FIFO order. With enable_short_prefill_first, a successful
-    // carried first admission that overtakes the oldest waiting prompt
-    // increments that prompt's bypass count.
-    // Returns how many of `carried` it admitted.
-    std::int32_t carryWholePrompts(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
-                                   std::span<const WholePrompt> carried, std::int32_t decode_reserve);
+
+    class PrefillContext final : public PrefillSchedulingContext {
+    public:
+        PrefillContext(Scheduler& scheduler, AdmissionFeedback& feedback, PlanBuild& build,
+                       std::span<Request* const> candidates, bool new_prompts_sealed, std::int32_t decode_reserve);
+        std::span<Request* const> Candidates() const override;
+        const SchedulerConfig& Config() const override;
+        PrefillBudget Budget() const override;
+        bool Eligible(const Request& request) const override;
+        bool PrefillAllowed(const Request& request) const override;
+        std::int32_t EstimateRemaining(Request& request) override;
+        std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override;
+        PrefillAdmission Admit(const PrefillAllocation& allocation) override;
+
+    private:
+        bool containsCandidate(PrefillCandidate candidate) const;
+
+        Scheduler& scheduler_;
+        AdmissionFeedback& feedback_;
+        PlanBuild& build_;
+        const std::span<Request* const> candidates_;
+        const bool new_prompts_sealed_;
+        const std::int32_t decode_reserve_;
+        Request* serial_holder_{nullptr};
+        std::size_t serial_holder_row_{0};
+        Request* blocked_resident_{nullptr};
+    };
 
     // The readmissions this round may restore, in rank order: among the
     // retracted requests whose image has landed, victims with generated
@@ -851,8 +940,9 @@ private:
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
     VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption) const;
     // The first half of a retraction: publishes the pages the victim completed
-    // since its last admission (see forward.cpp).
-    void publishCompletedPrefix(Request& victim);
+    // since its last admission (see forward.cpp). `live_state` is the
+    // victim's liveDeferredStatePages, taken before the publication.
+    void publishCompletedPrefix(Request& victim, const StateCommitPages& live_state);
     // Why the host budgets cannot hold the request's image right now
     // (projected, nothing mutated), unset when they can (see forward.cpp).
     std::optional<ImageShortfall> imageShortfall(const Request& request) const;
@@ -902,15 +992,18 @@ private:
     // always without max_consecutive_prefill_rounds; with it, only until a
     // run of back-to-back prefill rounds reaches the cap.
     bool prefillSuspensionAllowed() const;
+    // Whether enough candidates are ready to decode (PrefillDone or
+    // Decoding) for the interval to be owed this round: always without
+    // prefill_interval_min_decoding; with it, at least that many.
+    bool intervalDecodingThresholdMet(std::span<Request* const> candidates) const;
+    // Below the threshold, whether the round owes a decode round anyway:
+    // once the run of back-to-back prefill rounds holding a decode back has
+    // reached max_consecutive_prefill_rounds.
+    bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
-    // Admits the waiting prompts whose holder answered with more than their
-    // local hit, each as a landing (fsm::PrefillSource::kPeer) that rides
-    // ExecutionPlan::peer_fetches beside the batch, taking no token budget
-    // and no batch row. One that did not fit keeps its hit, and no local
-    // admission takes it this round.
-    void schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
-                              bool new_prompts_sealed);
+    void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
+                             bool new_prompts_sealed);
     void scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                   bool new_prompts_sealed, std::int32_t decode_reserve);
     void scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
@@ -920,6 +1013,9 @@ private:
 
     SchedulerConfig config_;
     std::shared_ptr<AdmissionReservations> admission_reservations_{std::make_shared<AdmissionReservations>()};
+    const CheckpointConfig checkpoints_;
+    const std::shared_ptr<CheckpointProductionStats> checkpoint_stats_{std::make_shared<CheckpointProductionStats>()};
+    std::unique_ptr<PrefillPolicy> prefill_policy_;
     // Declared before the allocator, tickets and requests: they release their
     // slots before the sink's last reference can be destroyed.
     std::shared_ptr<CacheEventSink> cache_event_sink_;
@@ -946,18 +1042,29 @@ private:
     std::unique_ptr<StorageTransferManager> storage_transfers_;
     // The Disk tier's prefetches and cleaning writes; null without one.
     std::unique_ptr<DiskTransferManager> disk_transfers_;
+    // The rank's proxy of its shared L2 pool; null without one.
+    std::unique_ptr<SharedL2Proxy> shared_l2_proxy_;
+    // Pool writes started at a request's finish, for the next plan.
+    std::vector<SharedL2WriteOperation> finish_shared_l2_writes_;
     // Peer prefix sharing, when configured: the holder's leases, the peer
     // clock, the reader's lease counter and what goes out to other replicas.
     std::unique_ptr<PeerExports> peer_exports_;
+    std::unique_ptr<PeerExports> peer_offer_tickets_;
+    std::unordered_map<std::string, PeerLeaseId> peer_target_attempts_;
+    std::unordered_map<PeerLeaseId, std::vector<CacheBlockRef>, PeerLeaseIdHash> peer_target_holds_;
+    std::unordered_set<PeerLeaseId, PeerLeaseIdHash> peer_frozen_targets_;
     // A reader's landings into Host, with PeerLandingTier::kHost; null
     // otherwise. The fetches started since the last plan go out with it.
     std::unique_ptr<PeerHostLandings> peer_host_landings_;
     std::vector<PeerFetchOperation> peer_host_fetches_;
+    std::unordered_map<PeerLeaseId, std::weak_ptr<fsm::PeerHostGrant>, PeerLeaseIdHash> peer_host_grants_;
     std::int64_t peer_now_us_{0};
     std::uint64_t next_peer_lease_{0};
     std::vector<PeerLookupRequest> peer_lookups_;
     std::uint64_t peer_landed_tokens_{0};
     std::uint64_t peer_failed_landings_{0};
+    std::uint64_t peer_unused_host_landings_{0};
+    std::uint64_t peer_frozen_landings_{0};
     std::int64_t storage_now_us_{0};
     std::uint64_t storage_wait_timeouts_{0};
     std::uint64_t storage_ready_expirations_{0};
@@ -965,6 +1072,14 @@ private:
     std::uint64_t storage_pressure_bypasses_{0};
     bool forward_allowed_{true};
     std::vector<WriteBackOperation> pending_write_back_operations_;
+    // Decoded endpoints of deferred-decode-state groups that a retraction
+    // published while peers can pin: gathered while a plan is built, then
+    // held under that plan's state_commit_fence until the runtime
+    // acknowledges the commit (cache::StateCommitDone). No PIN exports any of
+    // them (PeerPagesMatch).
+    StateCommitPages uncommitted_state_pages_;
+    std::map<std::uint32_t, StateCommitPages> state_commit_fences_;
+    std::uint32_t next_state_commit_fence_{0};
     std::vector<std::string> cache_group_ids_;
     std::int32_t max_single_request_tokens_{0};
     // Accounting only (schedulePrefillFirstChunk); no decision reads it.

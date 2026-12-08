@@ -23,7 +23,8 @@
 The MLA layers and the KDA state layers live in one arena at P=128. MLA pages
 are dense and pin the smallest packing whose plane width covers one per-layer
 KDA state (12 at attn tp=8 with the default FP32 state, 6 with BF16); the state
-groups pack to match the MLA plane's byte width so no parent is wasted.
+groups pack to match the MLA plane's byte width so no parent is wasted. KDA
+decode history lives outside the arena, in request-slot workspace.
 
 Kimi-K3.1 (a DSA target config) adds one index-K plane per MLA target layer
 in the full-attention group, beside its latent plane: the index keys share
@@ -31,11 +32,11 @@ the latent rows' pages, prefix matches, transfers and lifetime. Index-K
 planes hold no KDA state, so they do not change the packing.
 
 A draft's layers join the full-attention group: MLA latent planes for an MLA
-draft, K and V planes for a GQA (MHA) block draft. A GQA block draft whose
-every layer slides owns a sliding-window group instead, which retains only its
+draft, K and V planes for a GQA (MHA) block draft. A block draft whose every
+layer slides owns a sliding-window group instead, which retains only its
 window and which KVP leaves unsharded. That group adds no planes: each layer's
-K and V pages ride in two of the target's MLA planes, padded to the page
-stride its own packing gives them there.
+latent pages ride in one of the target's MLA planes, or its K and V pages in
+two, padded to the page stride their own packing gives them there.
 """
 
 from __future__ import annotations
@@ -65,7 +66,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
     kda_recurrent_state_dtype,
-    kda_replay_supported,
+    kda_state_fields,
     kda_verify_workspace_bytes,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
@@ -75,7 +76,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     CacheLayout,
-    cache_dtype_name,
     scatter_stored_dtype_name,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
@@ -114,9 +114,9 @@ class KimiK3Recipe(CacheRecipe):
 
     Draft layers are continuation layers of the one big model and join the
     target's full-attention group, sharing its packing and page-id space:
-    an MLA draft as latent planes, a GQA block draft as K and V planes. A GQA
-    block draft that only reads a sliding window keeps its K and V pages in
-    a sliding-window group of its own (:attr:`draft_window_tokens`), inside
+    an MLA draft as latent planes, a GQA block draft as K and V planes. A
+    block draft that only reads a sliding window keeps its pages in a
+    sliding-window group of its own (:attr:`draft_window_tokens`), inside
     the target's MLA planes.
     """
 
@@ -197,39 +197,30 @@ class KimiK3Recipe(CacheRecipe):
 
     @cached_property
     def draft_window_tokens(self) -> int | None:
-        """The window a GQA block draft whose every layer slides retains, or
-        None when the draft joins the full-attention group.
+        """The window a block draft whose every layer slides retains, or None
+        when the draft joins the full-attention group.
 
         Such a draft owns a sliding-window group: its layers read nothing
         older than the window, so the group keeps that window rather than the
-        whole history. KVP leaves it unsharded, since PD cannot transfer K/V
-        head rows out of a page-sharded group.
+        whole history. KVP leaves it unsharded: PD cannot transfer a GQA
+        draft's K/V head rows out of a page-sharded group, and MLA DCP decode
+        reads no sliding window, so an MLA draft whose layers all slide is
+        configured without KVP (``MLAConfig.generate``), as every GQA draft is.
         """
         config = self.draft_attn_config
+        softmax = config.component(SoftmaxAttnConfig) if self.num_draft_layers else None
         if (
-            not self.num_draft_layers
+            not isinstance(softmax, (MHAConfig, MLAConfig))
+            or isinstance(softmax, DSAConfig)
             or not config.draft_block_decode
-            or not isinstance(config.component(SoftmaxAttnConfig), MHAConfig)
         ):
             return None
         hf_config = getattr(self.draft_model_config, "hf_config", None)
         if hf_config is None:
             return None
-        from tokenspeed.runtime.models.dflash import (
-            get_dflash_attention_sliding_window_size,
-            get_dflash_attention_window_sink,
-            get_dflash_layer_types,
-        )
+        from tokenspeed.runtime.models.dflash import get_dflash_window_tokens
 
-        layer_types = get_dflash_layer_types(hf_config)
-        if (
-            layer_types is None
-            or len(layer_types) != self.num_draft_layers
-            or any(layer_type != _SLIDING_ATTENTION for layer_type in layer_types)
-            or get_dflash_attention_window_sink(hf_config)
-        ):
-            return None
-        return get_dflash_attention_sliding_window_size(hf_config) + 1
+        return get_dflash_window_tokens(hf_config, self.num_draft_layers)
 
     @cached_property
     def group_ids(self) -> tuple[str, ...]:
@@ -337,6 +328,10 @@ class KimiK3Recipe(CacheRecipe):
     ) -> tuple[CacheFieldSpec, ...]:
         plane_id = f"slot.{occurrence}"
         if group_id == DRAFT_SLIDING_ATTENTION:
+            if self.draft_attn_config.component(MLAConfig) is not None:
+                # The latent takes one MLA plane. Its kernels walk pages by the
+                # payload, so the group's packing must give that exact stride.
+                return (self._latent_field(self.draft_attn_config, layer_id, plane_id),)
             fields = mha_layer_fields(
                 self.draft_attn_config, self.prefix_granularity, layer_id, occurrence
             )
@@ -366,15 +361,8 @@ class KimiK3Recipe(CacheRecipe):
                 return mha_layer_fields(
                     config, self.prefix_granularity, layer_id, occurrence
                 )
-            spec = config.component(MLAConfig)
-            latent_width = spec.kv_lora_rank + spec.qk_rope_head_dim
-            latent = CacheFieldSpec(
-                f"layer.{layer_id}.latent_kv",
-                plane_id,
-                (self.prefix_granularity, 1, latent_width),
-                scatter_stored_dtype_name(config.kv_cache_dtype),
-            )
-            if isinstance(spec, DSAConfig):
+            latent = self._latent_field(config, layer_id, plane_id)
+            if isinstance(config.component(MLAConfig), DSAConfig):
                 # Own plane (latent stride = payload), same group: moves with latent.
                 return (
                     latent,
@@ -382,21 +370,21 @@ class KimiK3Recipe(CacheRecipe):
                 )
             return (latent,)
         conv_shape, recurrent_shape = self._kda_shapes
-        return (
-            CacheFieldSpec(
-                f"layer.{layer_id}.conv_state",
-                plane_id,
-                conv_shape,
-                cache_dtype_name(torch.bfloat16),
-                exact_page_stride=False,
-            ),
-            CacheFieldSpec(
-                f"layer.{layer_id}.recurrent_state",
-                plane_id,
-                recurrent_shape,
-                cache_dtype_name(self._recurrent_dtype),
-                exact_page_stride=False,
-            ),
+        return kda_state_fields(
+            layer_id,
+            plane_id,
+            conv_shape=conv_shape,
+            recurrent_shape=recurrent_shape,
+            recurrent_state_dtype=self._recurrent_dtype,
+        )
+
+    def _latent_field(self, config, layer_id: int, plane_id: str) -> CacheFieldSpec:
+        spec = config.component(MLAConfig)
+        return CacheFieldSpec(
+            f"layer.{layer_id}.latent_kv",
+            plane_id,
+            (self.prefix_granularity, 1, spec.kv_lora_rank + spec.qk_rope_head_dim),
+            scatter_stored_dtype_name(config.kv_cache_dtype),
         )
 
     # ---- packing: state groups match the MLA plane's byte width ----
@@ -430,9 +418,9 @@ class KimiK3Recipe(CacheRecipe):
             for spec, _ in groups
         }
         if DRAFT_SLIDING_ATTENTION in fields_by_group:
-            # As many K (or V) pages as fit one MLA plane at an aligned stride.
-            # KVP does not shard the group, so a sharded arena holds fewer
-            # window tokens per parent than history tokens.
+            # As many K (or V, or latent) pages as fit one MLA plane at an
+            # aligned stride. KVP does not shard the group, so a sharded arena
+            # holds fewer window tokens per parent than history tokens.
             key = fields_by_group[DRAFT_SLIDING_ATTENTION][0]
             mla_plane_bytes = mla_packing * mla_page_bytes
             stride_unit = math.lcm(key.element_size, key.page_stride_alignment_bytes)
@@ -446,7 +434,7 @@ class KimiK3Recipe(CacheRecipe):
             )
             if draft_packing is None:
                 raise ValueError(
-                    f"a draft K page of {key.payload_bytes} bytes does not fit "
+                    f"a draft page of {key.payload_bytes} bytes does not fit "
                     f"the {mla_plane_bytes}-byte MLA plane"
                 )
             packing[DRAFT_SLIDING_ATTENTION] = draft_packing
@@ -465,9 +453,9 @@ class KimiK3Recipe(CacheRecipe):
         target's attention (an MTP depth: one latent) and two when it plans its
         own family (a DFlash GQA stack: K and V head rows), because the planes
         a layer occupies are the fields its config declares. A sliding draft
-        group costs none: its K and V ride in the target's MLA planes, which
-        must be enough for them and equally wide, since the attention kernels
-        read V at K's page stride.
+        group costs none: its latents, or its K and V, ride in the target's MLA
+        planes, which must be enough for them. K and V planes must also be
+        equally wide, since the attention kernels read V at K's page stride.
         """
         num_mla_layers = sum(
             group_id == FULL_ATTENTION for group_id in self.target_group_ids
@@ -490,7 +478,7 @@ class KimiK3Recipe(CacheRecipe):
                 f"{self.num_index_k_planes} index-K planes, got "
                 f"{len(layout.plane_bytes)}"
             )
-        if draft_slides:
+        if draft_slides and planes_per_draft_layer == 2:
             plane_bytes = dict(layout.plane_bytes)
             for occurrence in range(self.num_draft_layers):
                 key_plane, value_plane = (
@@ -504,16 +492,9 @@ class KimiK3Recipe(CacheRecipe):
 
     # ---- extras ----
 
-    @cached_property
-    def replay_kda(self) -> bool:
-        """Whether target decode uses replay, including the one-token window."""
-        return kda_replay_supported(self.attn_config)
-
     @override
     def workspace_bytes(self) -> int:
-        """KDA verify staging reserved outside the cache arena, plus the DSA
-        history gather workspace of a KVP prefill over gathered histories
-        (``dsa_kvp_history_prefill``)."""
+        """Execution-slot KDA history and verify staging, plus DSA prefill gathers."""
         history = 0
         if dsa_kvp_history_prefill(self.attn_config):
             history = dsa_history_gather_workspace_bytes(
@@ -522,13 +503,10 @@ class KimiK3Recipe(CacheRecipe):
         if self.server_args.disaggregation_mode == "prefill":
             return history
         width = max(int(self.attn_config.speculative_num_draft_tokens or 1), 1)
-        if width == 1 and not self.replay_kda:
-            return history
         return history + kda_verify_workspace_bytes(
             self.attn_config,
             self.groups(),
             draft_token_num=width,
-            replay_kda=self.replay_kda,
         )
 
     # ---- capacity: the scheduler's concurrency decides, then a search ----

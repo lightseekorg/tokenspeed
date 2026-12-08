@@ -5,10 +5,10 @@ Status: Proposed; development only.
 ## Summary
 
 Add a development-only control operation, `reload_forward`, that brings
-edited model, layer and kernel code into a running engine without a restart:
+edited model, layer, and kernel code into a running engine without a restart:
 the engine drains, flushes its prefix caches, re-executes the edited Python
-modules on every rank, warms their kernels and recaptures its CUDA graphs,
-then resumes. Weights, the KV cache, communicators and tuned tactics stay. The
+modules on every rank, warms their kernels, and recaptures its CUDA graphs,
+then resumes. Weights, the KV cache, communicators, and tuned tactics stay. The
 operation exists only with `--allow-reload-forward`; without the flag the
 control loop refuses it on arrival, before it drains anything.
 
@@ -16,7 +16,8 @@ control loop refuses it on arrival, before it drains anything.
 
 Kernel and model work iterates as: benchmark or profile, edit, measure again.
 Each edit costs a server restart today, and on large models the restart, not
-the measurement, dominates the loop:
+the measurement, dominates the loop. The following table compares the measured
+restart and reload times on GB200:
 
 | Model, GB200 | Restart (warm caches) | `reload_forward` |
 | --- | --- | --- |
@@ -24,7 +25,7 @@ the measurement, dominates the loop:
 | Qwen3-8B, TP1 | 183 s | 43 s |
 | Qwen3-8B, attention DP 2 | not measured warm | 52 s |
 
-A restart pays process start, weight loading, kernel warmup and graph
+A restart pays process start, weight loading, kernel warmup, and graph
 capture; a reload pays only the warmup and the capture. Restarting also loses
 the profiler session: with a reload, one Nsight Systems session spans every
 iteration, one report per profile window.
@@ -44,7 +45,7 @@ them:
 
 ## Goals and non-goals
 
-Goals: reload edited Python forward code (models, layers, Triton, Gluon and
+Goals: reload edited Python forward code (models, layers, Triton, Gluon, and
 CuTe DSL kernels) on every rank in lockstep; graphs recaptured as a fresh boot
 would capture them; a failed edit leaves the server serving the old code; no
 cost or risk when the flag is off.
@@ -79,9 +80,9 @@ or KV layouts, attention or MoE backends, or the parallel layout.
    unchanged; `ts serve` adds `--enable-rl` to the gateway when the engine
    enables the reload.
 4. **Patch in place, keep identity.** Re-importing a module creates new
-   objects, but kernel plans, registry entries, `from` imports and live layers
+   objects, but kernel plans, registry entries, `from` imports, and live layers
    hold the old ones. Each re-executed module's old functions, classes,
-   `functools` caches and Triton kernels are therefore updated in place from
+   `functools` caches, and Triton kernels are therefore updated in place from
    their new definitions (`tokenspeed_kernel.hot_reload`), and module globals
    point back at them. Only a definition pairs with a definition of the same
    name; an alias such as `backend = Fast` is rebound, never patched. A
@@ -91,7 +92,7 @@ or KV layouts, attention or MoE backends, or the parallel layout.
    before their users, so copied constants and their caches of compiled
    kernels follow. The kernel and warmup registries and Triton's named-kernel
    table are re-keyed onto the old objects, and so are the elements of the
-   tuples, lists, dicts and sets a module binds. Other module data is what
+   tuples, lists, dicts, and sets a module binds. Other module data is what
    re-execution makes it: caches start empty, and state set at run time
    returns to its import-time value unless the module keeps it with
    `globals().setdefault`; each reload names what it reset.
@@ -101,7 +102,7 @@ or KV layouts, attention or MoE backends, or the parallel layout.
    saved mid-reload.
 6. **Warm before release, undo on failure.** The new code is warmed with the
    startup dummy prefill while the old graphs still exist. A failure to
-   compile, import, patch, warm or capture undoes every in-place change from
+   compile, import, patch, warm, or capture undoes every in-place change from
    an undo log and, after a failed capture, recaptures the old code. The reply
    carries the error; only a failure to recapture the old code is fatal. This
    is a definition-level transaction, not process isolation: effects a failed
@@ -113,12 +114,15 @@ or KV layouts, attention or MoE backends, or the parallel layout.
    and the compile monitor forgets the reloaded kernels' history. The heap
    frozen at startup is unfrozen so the old graphs' pools free, then frozen
    again. A reloaded engine is not a fresh one: constructed modules, processed
-   weights, objects' own caches and the tuned tactics are kept, so a final
+   weights, objects' own caches, and the tuned tactics are kept, so a final
    change is benchmarked on a fresh start.
 
 ## Design
 
-```
+The following diagram traces a reload from the control request through the
+per-rank data-plane transaction and back to admission:
+
+```text
 ts reload-forward / curl ──▶ SMG /v1/rl/.../reload_forward ──▶ ControlCall("reload_forward")
  control loop (Rust, every rank, relayed)
    Controls::handle ─ refuse (flag off, frozen, busy) ─▶ reply
@@ -142,7 +146,7 @@ reported as needing a restart. A request may name modules explicitly.
 
 ## Validation
 
-All on GB200.
+All validation ran on GB200.
 
 - Unit: `tokenspeed-kernel/test/test_hot_reload.py` (functions, classes,
   `super()` redirect, closure changes, caches, registrations, exact revert,
@@ -154,8 +158,8 @@ All on GB200.
   greedy output; reverting it restores the exact original output; a syntax
   error is refused and a forward that raises is undone, both with the server
   still serving; GPU memory is flat over eight reloads.
-- Beam-1.0 NVFP4, TP4, one server for all four rounds, 1024/1024 random
-  prompts, median TPOT in ms:
+- The following table shows median TPOT in ms for Beam-1.0 NVFP4, TP4, with
+  one server for all four rounds and 1024/1024 random prompts:
 
   | Round | c=1 | c=16 | c=64 | Reload |
   | --- | --- | --- | --- | --- |
@@ -173,15 +177,15 @@ All on GB200.
   window.
 - Dogfooding on Beam-1.0 NVFP4, TP4, on its decode at 64 concurrent
   requests: 16 reloads over two servers, 80 to 100 s each, of kernel
-  registrations, Triton kernels, a fused model projection and a one-shot log
+  registrations, Triton kernels, a fused model projection, and a one-shot log
   line that showed which projection path decode takes. Median TPOT at c=64 went
   from 11.61 to 10.22 ms without a restart. On a fresh server,
   no-op reloads of three module sets and byte-identical edits, then their
   revert, kept the single-request greedy outputs exactly.
-- Speculative decoding, one server per row: a no-op reload, an edit
-  negating the draft's logits, a syntax error, a draft forward that raises,
-  the restore, and two forced reloads of the draft module. Acceptance length
-  at concurrency 16:
+- Speculative decoding used one server per row and the following sequence: a
+  no-op reload, an edit negating the draft's logits, a syntax error, a draft
+  forward that raises, the restore, and two forced reloads of the draft module.
+  The following table shows acceptance length at concurrency 16:
 
   | Target + draft | Parallelism | Before | Logits negated | Restored | Reload |
   | --- | --- | --- | --- | --- | --- |
@@ -204,7 +208,7 @@ All on GB200.
 ## Review
 
 Five rounds of adversarial review (Codex) and a day of dogfooding found the
-issues below; the fixes are in this change:
+following issues; the fixes are in this change:
 
 | Finding | Disposition |
 | --- | --- |
@@ -214,7 +218,7 @@ issues below; the fixes are in this change:
 | (round 2) A cancel followed by a retry could match a different reload | Reloads carry an id the gate compares; mismatches wait |
 | `backend = Fast` → `Slow` in one module patched `Fast` with `Slow` | Pairing by definition name; aliases are rebound |
 | An exception while patching escaped without undo | The patch phase is inside the transaction |
-| The warmup registry keyed by kernel objects kept old variants | Snapshot, restore and re-key it |
+| The warmup registry keyed by kernel objects kept old variants | Snapshot, restore, and re-key it |
 | A planner I/O error left peers waiting in the broadcast | Planning failures are broadcast as refusals |
 | Import order put a consumer before its provider; copied constants stayed old | Source-import dependencies, providers first |
 | Deleted methods and changed bases were kept silently | Removed and set, with undo; type changes reported |
@@ -222,7 +226,7 @@ issues below; the fixes are in this change:
 | PD roles would reload independently | Refused at startup |
 | (round 2) A `<locals>` wrapper paired any closure | Ownership through the closed-over definition |
 | (round 2) New `classmethod`/property overrides kept the temporary class in `super()` | Cells retargeted through descriptors |
-| (round 2) Deleted class data, lambda overrides and module-level definitions stayed | Removed, using the bindings the last reload saw |
+| (round 2) Deleted class data, lambda overrides, and module-level definitions stayed | Removed, using the bindings the last reload saw |
 | (round 2) Deferred imports created false cycles | Only imports module initialization runs count |
 | (round 2) Removed kernel and warmup registrations stayed; nested kernels lost identity | Dropped; inner kernels paired |
 | (round 3) A reload one DP engine never gets blocks the weight operations behind it | `timeout_s`, expired in the same round on every replica member |
@@ -235,13 +239,13 @@ issues below; the fixes are in this change:
 | (round 5) A tree lane forward that raised left the lane flag set, so the next draft forward took the lane cascade | The flag is scoped to the forward |
 | (dogfood) A tuple of classes (`WEIGHT_LOADER_V2_METHODS`) held the new class objects, so live instances failed its `isinstance` checks | Container elements point back at the old objects |
 | (dogfood) Registries other modules fill and flags set at startup silently returned to their import-time values | Each reload names the module data it reset |
-| Shallow namespace snapshots do not undo top-level side effects; asymmetric collective failures hang; the workspace is frozen during warmup | Documented limits (see below) |
+| Shallow namespace snapshots do not undo top-level side effects; asymmetric collective failures hang; the workspace is frozen during warmup | Documented in [Limits and follow-ups](#limits-and-follow-ups) |
 
 ## Alternatives considered
 
 - **Restart only the Python data plane, keeping weights in an owner process
   over CUDA IPC.** A real rollback boundary and no identity patching, but it
-  still pays process start, communicator setup, warmup and capture, and needs
+  still pays process start, communicator setup, warmup, and capture, and needs
   an owner for every device allocation that should survive.
 - **An explicit reloadable-forward interface** (modules declare what they
   cache and how to rebuild it). Narrower and reviewable, but every kernel
@@ -253,7 +257,7 @@ issues below; the fixes are in this change:
 
 - Recapture dominates a reload. Capturing fewer graphs for a development
   server helps today; faster capture helps startup as well.
-- CUDA C++ kernels, `__init__` and layout changes, attention or MoE backend
+- CUDA C++ kernels, `__init__`, and layout changes, attention or MoE backend
   changes, and the vision encoder's graphs need a restart. CUDA C++ could
   follow cheaply: every `thirdparty/cuda` kernel is a prebuilt library loaded
   by `tvm_ffi.load_module` in a cached loader, so loading a content-addressed

@@ -74,12 +74,14 @@ class PluginInfo:
         version: Distribution version.
         registrations: ``(registry kind, registered names)`` pairs, in the
             order the plugin registered them.
+        entry_point: Import target of the successful registration.
     """
 
     name: str
     package: str
     version: str
     registrations: tuple[tuple[str, tuple[str, ...]], ...]
+    entry_point: str | None = None
 
     def describe(self) -> str:
         """Render the registrations for the startup log."""
@@ -88,8 +90,9 @@ class PluginInfo:
         )
 
 
-_loaded_plugins: dict[str, PluginInfo] = {}
+_loaded_plugins: dict[tuple[str, str, str, str], PluginInfo] = {}
 _loaded = False
+
 # Reentrant: a plugin that builds a ModelConfig while registering re-enters
 # ensure_loaded on the same thread and must observe the _loaded flag instead
 # of deadlocking on the loader lock.
@@ -108,15 +111,49 @@ def _distribution(ep: importlib_metadata.EntryPoint) -> tuple[str, str]:
     return dist.metadata["Name"], dist.version
 
 
+def _discover_kernel_plugins() -> None:
+    """Load the kernel plugin registry before regular runtime activation."""
+    from tokenspeed_kernel.plugins import discover_plugins
+
+    discover_plugins()
+
+
+def _activate_plugin(ep: importlib_metadata.EntryPoint) -> bool:
+    """Activate one runtime entry point and record its successful registrations."""
+    from tokenspeed.runtime.plugins.registry import recording
+
+    try:
+        with recording() as record:
+            ep.load()()
+    except Exception as exc:
+        warnings.warn(f"Failed to load plugin {ep.name!r}: {exc!r}", stacklevel=2)
+        logger.warning(f"Plugin {ep.name!r} failed to load", exc_info=exc)
+        return False
+    package, version = _distribution(ep)
+    info = PluginInfo(
+        name=ep.name,
+        package=package,
+        version=version,
+        registrations=tuple(
+            (kind, tuple(names)) for kind, names in record.names.items()
+        ),
+        entry_point=ep.value,
+    )
+    _loaded_plugins[ep.name, package, version, ep.value] = info
+    logger.info(f"Loaded plugin {ep.name!r} ({package} {version}): {info.describe()}")
+    return True
+
+
 def ensure_loaded() -> list[PluginInfo]:
     """Load kernel and runtime plugins once per process.
 
-    Imports the kernel package (built-in kernels register on import), runs
-    its plugin discovery, then calls each ``tokenspeed.plugins`` entry point
+    Discovers kernel declarations, then calls each ``tokenspeed.plugins`` entry point
     in name order. A plugin whose loading or ``register()`` raises is
     reported with a ``UserWarning``, its partial registrations are undone,
     and startup continues. Each loaded plugin is logged once with what it
-    registered.
+    registered. Registration publishes profiles, policies and implementation
+    references; execution components resolve their implementations at construction
+    or planning. The same lifecycle serves every launcher.
 
     Returns:
         The runtime plugins loaded in this process.
@@ -132,48 +169,20 @@ def ensure_loaded() -> list[PluginInfo]:
         # re-enters through the reentrant lock and returns on the flag.
         _loaded = True
 
-        from tokenspeed_kernel.plugins import discover_plugins
-
-        from tokenspeed.runtime.plugins.registry import recording
-
-        discover_plugins()
         disabled = _disabled_from_env()
         entry_points = sorted(
             importlib_metadata.entry_points(group=ENTRY_POINT_GROUP),
             key=lambda ep: ep.name,
         )
+        _discover_kernel_plugins()
         for ep in entry_points:
             if ep.name in disabled:
                 logger.info(f"Skipping disabled plugin {ep.name!r}")
                 continue
-            try:
-                with recording() as record:
-                    ep.load()()
-            except Exception as exc:
-                warnings.warn(
-                    f"Failed to load plugin {ep.name!r}: {exc!r}",
-                    stacklevel=2,
-                )
-                # The warning is the contract; the traceback is how an
-                # operator finds the failing frame deep in the plugin.
-                logger.warning(f"Plugin {ep.name!r} failed to load", exc_info=exc)
-                continue
-            package, version = _distribution(ep)
-            info = PluginInfo(
-                name=ep.name,
-                package=package,
-                version=version,
-                registrations=tuple(
-                    (kind, tuple(names)) for kind, names in record.names.items()
-                ),
-            )
-            _loaded_plugins[ep.name] = info
-            logger.info(
-                f"Loaded plugin {ep.name!r} ({package} {version}): {info.describe()}"
-            )
+            _activate_plugin(ep)
     return list_plugins()
 
 
 def list_plugins() -> list[PluginInfo]:
     """Return the runtime plugins loaded in this process."""
-    return list(_loaded_plugins.values())
+    return sorted(_loaded_plugins.values(), key=lambda info: info.name)

@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "glm53_tp4",
+    "dtype": "bfloat16",
+    "kv_cache_dtype": "float8_e4m3fn",
+    "index_heads": 32,
+    "index_head_dim": 128,
+    "index_k_format": "fp8_scaled",
+    "local_attention_heads": 16,
+    "kv_lora_rank": 512,
+    "qk_nope_head_dim": 192,
+    "qk_rope_head_dim": 64,
+    "v_head_dim": 256,
+    "pool_size": 1,
+    "index_page_stride_bytes": 8448,
+    "kv_page_size": 64,
+    "topk_tokens": 2048,
+    "max_context": 1048576,
+    "max_logits_bytes": 536870912
+  },
+  "cases": [
+    {
+      "id": "glm53.attention.dsa_decode_topk/verify-t4-fp8-scaled",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode_topk",
+        "parameters": {
+          "batch": [1, 4, 16],
+          "q_len_per_req": 4,
+          "sequence_length": 217344
+        },
+        "cold_cache": true,
+        "seed": 6301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_decode/tp4-verify-t4-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode",
+        "parameters": {
+          "batch": [1, 4, 16],
+          "q_len_per_req": 4,
+          "sequence_length": 217344
+        },
+        "cold_cache": true,
+        "seed": 6311
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_decode/tp8-verify-t4-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode",
+        "parameters": {
+          "model_profile": "glm53_tp8",
+          "local_attention_heads": 8,
+          "batch": [1, 4, 16],
+          "q_len_per_req": 4,
+          "sequence_length": 217344
+        },
+        "cold_cache": true,
+        "seed": 6312
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_prefill/tp4-cold-prefill-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": 0,
+          "query_tokens_per_sequence": 8192
+        },
+        "cold_cache": true,
+        "seed": 6321
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 50.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_prefill/tp4-extend-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": 131072,
+          "query_tokens_per_sequence": [2048, 8192]
+        },
+        "cold_cache": true,
+        "seed": 6322
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_prefill/tp8-extend-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "model_profile": "glm53_tp8",
+          "local_attention_heads": 8,
+          "batch": 1,
+          "prefix_tokens": 131072,
+          "query_tokens_per_sequence": 8192
+        },
+        "cold_cache": true,
+        "seed": 6323
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    }
+  ]
+}

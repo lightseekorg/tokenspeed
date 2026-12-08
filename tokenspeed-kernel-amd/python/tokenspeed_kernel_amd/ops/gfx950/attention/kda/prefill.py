@@ -59,6 +59,7 @@ groups that are summarized, chained and walked in parallel.
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
@@ -67,6 +68,25 @@ _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
 _PREPARE_WARPS = 4
 cdna4 = gl.amd.cdna4
+
+
+class PrefillConv(NamedTuple):
+    """The causal conv (with SiLU) a prefill applies to its q, k and v inputs.
+
+    Attributes:
+        weight: ``[3*H*K, width]`` taps over the packed ``[q | k | v]``
+            channels.
+        states: Channel-major ``[blocks, 3*H*K, >= width - 1]`` windows, the
+            inputs just before each block's sequence, oldest first.
+        blocks: ``[N]`` window block of each sequence; below 0 for none.
+        has_history: ``[N]`` whether a sequence's block holds its window
+            (else the window is zeros).
+    """
+
+    weight: torch.Tensor
+    states: torch.Tensor
+    blocks: torch.Tensor
+    has_history: torch.Tensor
 
 
 def _prefill_launch_metadata(grid, kernel, args):
@@ -114,6 +134,147 @@ def _shift_bands(
     return shifted
 
 
+@gluon.jit
+def _reciprocal(x):
+    """Approximate 1 / x (1 ULP); 0 for infinite x."""
+    return gl.inline_asm_elementwise(
+        "v_rcp_f32 $0, $1", "=v,v", [x], dtype=gl.float32, is_pure=True, pack=1
+    )
+
+
+@gluon.jit
+def _conv_tile(
+    x,
+    window,
+    weight,
+    channel,
+    rows_left,
+    token0,
+    history,
+    x_stride,
+    weight_strides,
+    window_strides,
+    NB: gl.constexpr,
+    BC: gl.constexpr,
+    D: gl.constexpr,
+    WIDTH: gl.constexpr,
+    layout: gl.constexpr,
+):
+    """The chunk's [NB, BC, D] rows of ``x`` after the causal conv and SiLU.
+
+    ``x`` points at the chunk's first token in these channels, and the
+    ``WIDTH - 1`` tokens before it, if any, are in the same sequence. Inputs
+    before the sequence come from its ``window`` (zeros without ``history``).
+    The taps accumulate in FP32 and SiLU divides approximately; the output is
+    rounded once to the dtype of ``x``. Needs one warp per band.
+    """
+    LOG2E: gl.constexpr = 1.4426950408889634
+    # A thread holds a band's BC rows of two adjacent channels, so each input
+    # row is loaded once and every tap's shifted row is already a register.
+    rows: gl.constexpr = gl.BlockedLayout([1, BC, 2], [1, 1, 64], [NB, 1, 1], [2, 1, 0])
+    row_layout: gl.constexpr = gl.SliceLayout(1, rows)
+    band = gl.arange(0, NB, layout=gl.SliceLayout(1, row_layout))[:, None]
+    col = gl.arange(0, D, layout=gl.SliceLayout(0, row_layout))[None, :]
+    taps_layout: gl.constexpr = gl.BlockedLayout([2, WIDTH], [64, 1], [1, NB], [1, 0])
+    tap_index = gl.arange(0, WIDTH, layout=gl.SliceLayout(0, taps_layout))[None, :]
+    taps = gl.load(
+        weight
+        + (channel + gl.arange(0, D, layout=gl.SliceLayout(1, taps_layout)))[:, None]
+        * weight_strides[0]
+        + tap_index * weight_strides[1]
+    ).to(gl.float32)
+    tap = ()
+    for j in gl.static_range(WIDTH):
+        tap_j = gl.sum(gl.where(tap_index == j, taps, 0.0), axis=1)
+        tap = tap + (gl.convert_layout(tap_j, gl.SliceLayout(0, row_layout))[None, :],)
+
+    # Buffer offsets are unsigned, so they start at the earliest input read.
+    lead = gl.minimum(token0, WIDTH - 1)
+    x -= lead.to(gl.int64) * x_stride
+    inputs = ()
+    for i in gl.static_range(BC + WIDTH - 1):
+        source = band * BC + i - (WIDTH - 1)
+        value = cdna4.buffer_load(
+            x,
+            (source + lead) * x_stride + col,
+            mask=(source + token0 >= 0) & (source < rows_left),
+        )
+        if i < WIDTH - 1:
+            before = source + token0 < 0
+            old = gl.load(
+                window
+                + (channel + col) * window_strides[0]
+                + (WIDTH - 1 + token0 + source) * window_strides[1],
+                mask=before & history,
+                other=0.0,
+            )
+            value = gl.where(before, old, value)
+        inputs = inputs + (value,)
+
+    row = gl.arange(0, BC, layout=gl.SliceLayout(0, gl.SliceLayout(2, rows)))
+    row = row[None, :, None]
+    out = gl.zeros([NB, BC, D], x.dtype.element_ty, rows)
+    for i in gl.static_range(BC):
+        acc = gl.zeros([NB, D], gl.float32, row_layout)
+        for j in gl.static_range(WIDTH):
+            acc = gl.fma(inputs[i + j].to(gl.float32), tap[j], acc)
+        silu = acc * _reciprocal(1.0 + gl.exp2(-LOG2E * acc))
+        out = gl.where(row == i, silu.to(x.dtype.element_ty)[:, None, :], out)
+    return gl.convert_layout(out, layout)
+
+
+@gluon.jit
+def _store_conv_window(
+    x,
+    window,
+    head,
+    seqlen,
+    history,
+    valid,
+    x_stride,
+    window_strides,
+    H: gl.constexpr,
+    D: gl.constexpr,
+    WIDTH: gl.constexpr,
+    NW: gl.constexpr,
+):
+    """Replace a head's q/k/v windows with the sequence's last WIDTH - 1 inputs.
+
+    ``x`` points at the sequence's first token. A sequence shorter than the
+    window keeps the newest inputs of its old window. Nothing is written
+    unless ``valid``.
+    """
+    layout: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [NW, 1], [1, 0])
+    position = gl.arange(0, NW, layout=gl.SliceLayout(1, layout))[:, None]
+    col = gl.arange(0, D, layout=gl.SliceLayout(0, layout))[None, :]
+    live = position < WIDTH - 1
+    source = seqlen - (WIDTH - 1) + position
+    channels = (head * D + col, H * D + head * D + col, 2 * H * D + head * D + col)
+    news = ()
+    for part in gl.static_range(3):
+        from_x = gl.load(
+            x + source.to(gl.int64) * x_stride + channels[part],
+            mask=live & (source >= 0),
+            other=0.0,
+        )
+        from_window = gl.load(
+            window
+            + channels[part] * window_strides[0]
+            + (WIDTH - 1 + source) * window_strides[1],
+            mask=live & (source < 0) & history,
+            other=0.0,
+        )
+        news = news + (gl.where(source >= 0, from_x, from_window),)
+    # Every read of the old window precedes the first write of the new one.
+    gl.barrier()
+    for part in gl.static_range(3):
+        gl.store(
+            window + channels[part] * window_strides[0] + position * window_strides[1],
+            news[part],
+            mask=live & valid,
+        )
+
+
 @gluon.jit(launch_metadata=_prefill_launch_metadata)
 def gluon_kda_paged_prefill_prepare_gfx950(
     q,
@@ -131,6 +292,17 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     decay,
     cu_seqlens,
     chunk_indices,
+    beta_stride,
+    conv_weight,
+    conv_states,
+    conv_blocks,
+    conv_history,
+    qkv_stride,
+    conv_weight_stride0,
+    conv_weight_stride1,
+    conv_state_stride0,
+    conv_state_stride1,
+    conv_state_stride2,
     SCALE: gl.constexpr,
     H: gl.constexpr,
     D: gl.constexpr,
@@ -139,6 +311,8 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     NW: gl.constexpr,
     HAS_LOWER_BOUND: gl.constexpr,
     LOWER_BOUND: gl.constexpr,
+    CONV: gl.constexpr,
+    CONV_WIDTH: gl.constexpr,
 ):
     """Everything the walk reads for one (chunk, head), in one program.
 
@@ -148,6 +322,10 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     MFMA per column band J, each band's diagonal block is inverted by repeated
     squaring, and the off-diagonal inverse blocks are built a diagonal at a
     time from band-shifted copies read back from LDS.
+
+    With ``CONV``, ``q``, ``k`` and ``v`` are the packed ``[q | k | v]``
+    inputs of the causal conv, whose outputs the program forms itself; the
+    first chunk of each sequence also writes the sequence's new conv window.
     """
     NB: gl.constexpr = BT // BC
     LOG2E: gl.constexpr = 1.4426950408889634
@@ -183,9 +361,74 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     row = _band_index(NB, 0, mf) * BC + _band_index(BC, 1, mf)
     tile_offsets = row * (H * D) + _band_index(D, 2, mf)
     tile_mask = row < rows_left
-    q_tile = cdna4.buffer_load(q + tile_base, tile_offsets, mask=tile_mask, other=0.0)
-    k_tile = cdna4.buffer_load(k + tile_base, tile_offsets, mask=tile_mask, other=0.0)
-    v_tile = cdna4.buffer_load(v + tile_base, tile_offsets, mask=tile_mask, other=0.0)
+    if CONV:
+        conv_block = gl.load(conv_blocks + sequence).to(gl.int64)
+        history = gl.load(conv_history + sequence).to(gl.int1) & (conv_block >= 0)
+        window = conv_states + conv_block * conv_state_stride0
+        window_strides = (conv_state_stride1, conv_state_stride2)
+        weight_strides = (conv_weight_stride0, conv_weight_stride1)
+        conv_x = q + (begin + token0).to(gl.int64) * qkv_stride + head * D
+        q_tile = _conv_tile(
+            conv_x,
+            window,
+            conv_weight,
+            head * D,
+            rows_left,
+            token0,
+            history,
+            qkv_stride,
+            weight_strides,
+            window_strides,
+            NB,
+            BC,
+            D,
+            CONV_WIDTH,
+            mf,
+        )
+        k_tile = _conv_tile(
+            conv_x + H * D,
+            window,
+            conv_weight,
+            (H + head) * D,
+            rows_left,
+            token0,
+            history,
+            qkv_stride,
+            weight_strides,
+            window_strides,
+            NB,
+            BC,
+            D,
+            CONV_WIDTH,
+            mf,
+        )
+        v_tile = _conv_tile(
+            conv_x + 2 * H * D,
+            window,
+            conv_weight,
+            (2 * H + head) * D,
+            rows_left,
+            token0,
+            history,
+            qkv_stride,
+            weight_strides,
+            window_strides,
+            NB,
+            BC,
+            D,
+            CONV_WIDTH,
+            mf,
+        )
+    else:
+        q_tile = cdna4.buffer_load(
+            q + tile_base, tile_offsets, mask=tile_mask, other=0.0
+        )
+        k_tile = cdna4.buffer_load(
+            k + tile_base, tile_offsets, mask=tile_mask, other=0.0
+        )
+        v_tile = cdna4.buffer_load(
+            v + tile_base, tile_offsets, mask=tile_mask, other=0.0
+        )
     g_row = _band_index(NB, 0, bf) * BC + _band_index(BC, 1, bf)
     g_mask = g_row < rows_left
     gate = cdna4.buffer_load(
@@ -213,8 +456,8 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     )
     beta_mask = beta_row < rows_left
     beta = cdna4.buffer_load(
-        raw_beta + (begin + token0) * H + head,
-        beta_row * H,
+        raw_beta + (begin + token0).to(gl.int64) * beta_stride + head,
+        beta_row * beta_stride,
         mask=beta_mask,
         other=0.0,
     ).to(gl.float32)
@@ -396,6 +639,22 @@ def gluon_kda_paged_prefill_prepare_gfx950(
         flat_offsets,
         mask=flat_mask,
     )
+    if CONV:
+        if local_chunk == 0:
+            _store_conv_window(
+                q + begin.to(gl.int64) * qkv_stride,
+                window,
+                head,
+                rows_left,
+                history,
+                conv_block >= 0,
+                qkv_stride,
+                window_strides,
+                H,
+                D,
+                CONV_WIDTH,
+                NW,
+            )
 
 
 @gluon.jit
@@ -449,17 +708,20 @@ def _walk_issue(
     kg,
     qg,
     aqk,
+    decay,
     w_ring,
     u_ring,
     kg_ring,
     q_ring,
     a_ring,
+    d_ring,
     slot,
     begin,
     length,
     head,
     token0,
     value0,
+    decay_row,
     H: gl.constexpr,
     K: gl.constexpr,
     V: gl.constexpr,
@@ -515,6 +777,12 @@ def _walk_issue(
         (token0 + u_rows[:, None]) * (H * V) + value0 + u_cols[None, :],
         mask=u_mask,
         other=0.0,
+    )
+    # One wave's copy fills 256 contiguous floats: the decay row and the
+    # 128 after it, which stay inside the table.
+    d_copy: gl.constexpr = gl.BlockedLayout([4], [64], [NW], [0])
+    cdna4.async_copy.buffer_load_to_shared(
+        d_ring.index(slot), decay, decay_row + gl.arange(0, 256, layout=d_copy)
     )
     cdna4.async_copy.commit_group()
 
@@ -595,8 +863,10 @@ def _walk_chunks(
     else:
         q_ring = w_ring
         a_ring = w_ring
+    d_ring = gl.allocate_shared_memory(
+        gl.float32, [2, 256], gl.SwizzledSharedLayout(1, 1, 1, [0])
+    )
 
-    keys = gl.arange(0, K, layout=gl.SliceLayout(0, state_layout))
     out_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, out_layout))
     out_cols = gl.arange(0, BV, layout=gl.SliceLayout(0, out_layout))
     value_base = (begin * H + head) * V
@@ -609,17 +879,20 @@ def _walk_chunks(
             kg,
             qg,
             aqk,
+            decay + decay_base,
             w_ring,
             u_ring,
             kg_ring,
             q_ring,
             a_ring,
+            d_ring,
             0,
             begin,
             length,
             head,
             chunk_lo * BT,
             value0,
+            chunk_lo * (H * K),
             H,
             K,
             V,
@@ -628,7 +901,6 @@ def _walk_chunks(
             NW,
             WRITE_OUTPUT,
         )
-    chunk_decay = cdna4.buffer_load(decay + decay_base, chunk_lo * (H * K) + keys)
     for local_chunk in range(chunk_lo, chunk_hi):
         token0 = local_chunk * BT
         slot = (local_chunk - chunk_lo) % 2
@@ -641,17 +913,20 @@ def _walk_chunks(
                 kg,
                 qg,
                 aqk,
+                decay + decay_base,
                 w_ring,
                 u_ring,
                 kg_ring,
                 q_ring,
                 a_ring,
+                d_ring,
                 1 - slot,
                 begin,
                 length,
                 head,
                 token0 + BT,
                 value0,
+                (local_chunk + 1) * (H * K),
                 H,
                 K,
                 V,
@@ -660,10 +935,6 @@ def _walk_chunks(
                 NW,
                 WRITE_OUTPUT,
             )
-        # The row after a sequence's last chunk is still inside the table.
-        next_decay = cdna4.buffer_load(
-            decay + decay_base, (local_chunk + 1) * (H * K) + keys
-        )
 
         state_bf16 = state.to(gl.bfloat16)
         state_a = gl.convert_layout(state_bf16, a_op)
@@ -691,8 +962,10 @@ def _walk_chunks(
                 mask=out_rows[:, None] < length - token0,
             )
         kg_tile = kg_ring.index(slot).load(b_op)
+        chunk_decay = (
+            d_ring.index(slot).slice(0, K).load(gl.SliceLayout(0, state_layout))
+        )
         state = cdna4.mfma(v_a, kg_tile, state * chunk_decay[None, :])
-        chunk_decay = next_decay
     return state
 
 
@@ -897,8 +1170,10 @@ def gluon_kda_paged_prefill_chain_groups_gfx950(
 ):
     """Chain group summaries into entry states: ``entry[g + 1] = entry[g] M_g + B_g``.
 
-    M arrives through a two-slot LDS ring: its B-operand reads run down
-    columns, which global loads would split into 2-byte accesses.
+    A step's MFMAs are far shorter than a load, so M and B arrive two groups
+    ahead through a three-slot LDS ring (M's B-operand reads run down
+    columns, which global loads would split into 2-byte accesses).
+    Prefetches past the last summary reread the last slot.
     """
     NW: gl.constexpr = 4
     layout: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -910,8 +1185,15 @@ def gluon_kda_paged_prefill_chain_groups_gfx950(
     a_op: gl.constexpr = gl.DotOperandLayout(0, layout, k_width=8)
     b_op: gl.constexpr = gl.DotOperandLayout(1, layout, k_width=8)
     m_copy: gl.constexpr = _walk_copy_layout(K, K, NW)
+    # One wave's copy fills two contiguous 128-float rows of B.
+    b_copy: gl.constexpr = gl.BlockedLayout([1, 4], [2, 32], [NW, 1], [1, 0])
     m_ring = gl.allocate_shared_memory(
-        gl.bfloat16, [2, K, K], _walk_ring_layout(K, K, 16)
+        gl.bfloat16, [3, K, K], _walk_ring_layout(K, K, 16)
+    )
+    b_ring = gl.allocate_shared_memory(
+        gl.float32,
+        [3, BV, K],
+        gl.PaddedSharedLayout.with_identity_for([[256, 4]], [BV, K], [1, 0]),
     )
     value0 = gl.program_id(0) * BV
     sequence_head = gl.program_id(1)
@@ -922,35 +1204,117 @@ def gluon_kda_paged_prefill_chain_groups_gfx950(
     m_rows = gl.arange(0, K, layout=gl.SliceLayout(1, m_copy))
     m_cols = gl.arange(0, K, layout=gl.SliceLayout(0, m_copy))
     m_offsets = m_rows[:, None] * K + m_cols[None, :]
-    plane = (planes + sequence_head).to(gl.int64)
-    state = cdna4.buffer_load(group_entry + plane * (V * K), state_offsets)
-    cdna4.async_copy.buffer_load_to_shared(
-        m_ring.index(0), group_m + plane * (K * K), m_offsets
+    b_rows = value0 + gl.arange(0, BV, layout=gl.SliceLayout(1, b_copy))
+    b_cols = gl.arange(0, K, layout=gl.SliceLayout(0, b_copy))
+    b_offsets = b_rows[:, None] * K + b_cols[None, :]
+    last = num_groups - 1
+    state = cdna4.buffer_load(
+        group_entry + (planes + sequence_head).to(gl.int64) * (V * K), state_offsets
     )
-    cdna4.async_copy.commit_group()
-    offset = cdna4.buffer_load(group_b + plane * (V * K), state_offsets)
-    for group in range(1, num_groups - 1):
-        slot = (group - 1) % 2
-        plane = (group * planes + sequence_head).to(gl.int64)
-        cdna4.async_copy.wait_group(0)
-        # The next group's summary loads under this step; the last step's
-        # prefetch reads the unused summary slot of the last group.
-        cdna4.async_copy.buffer_load_to_shared(
-            m_ring.index(1 - slot), group_m + (plane + planes) * (K * K), m_offsets
+    for first in gl.static_range(2):
+        _chain_issue(
+            group_m,
+            group_b,
+            m_ring,
+            b_ring,
+            first,
+            gl.minimum(last, 1 + first) * planes + sequence_head,
+            m_offsets,
+            b_offsets,
+            K,
+            V,
         )
-        cdna4.async_copy.commit_group()
-        next_offset = cdna4.buffer_load(
-            group_b + (plane + planes) * (V * K), state_offsets
+    for group in range(1, num_groups - 1):
+        slot = (group - 1) % 3
+        cdna4.async_copy.wait_group(1)
+        _chain_issue(
+            group_m,
+            group_b,
+            m_ring,
+            b_ring,
+            (group + 1) % 3,
+            gl.minimum(last, group + 2) * planes + sequence_head,
+            m_offsets,
+            b_offsets,
+            K,
+            V,
         )
         state = cdna4.mfma(
             gl.convert_layout(state.to(gl.bfloat16), a_op),
             m_ring.index(slot).load(b_op),
-            offset,
+            b_ring.index(slot).load(layout),
         )
         cdna4.buffer_store(
-            state, group_entry + (plane + planes) * (V * K), state_offsets
+            state,
+            group_entry + ((group + 1) * planes + sequence_head).to(gl.int64) * (V * K),
+            state_offsets,
         )
-        offset = next_offset
+
+
+@gluon.jit
+def _chain_issue(
+    group_m,
+    group_b,
+    m_ring,
+    b_ring,
+    slot,
+    plane,
+    m_offsets,
+    b_offsets,
+    K: gl.constexpr,
+    V: gl.constexpr,
+):
+    """Copy one group's M and B into a chain ring slot, as one commit group."""
+    plane = plane.to(gl.int64)
+    cdna4.async_copy.buffer_load_to_shared(
+        m_ring.index(slot), group_m + plane * (K * K), m_offsets
+    )
+    cdna4.async_copy.buffer_load_to_shared(
+        b_ring.index(slot), group_b + plane * (V * K), b_offsets
+    )
+    cdna4.async_copy.commit_group()
+
+
+def _validate_conv(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, conv: PrefillConv, rows: int
+) -> None:
+    heads, key_dim = q.shape[2:]
+    channels = 3 * heads * key_dim
+    width = conv.weight.shape[-1]
+    step = heads * key_dim * q.element_size()
+    if (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+        or k.shape != q.shape
+        or v.shape != q.shape
+        or k.stride() != q.stride()
+        or v.stride() != q.stride()
+        or q.stride()[2:] != (key_dim, 1)
+        or k.data_ptr() != q.data_ptr() + step
+        or v.data_ptr() != q.data_ptr() + 2 * step
+    ):
+        raise ValueError(
+            "conv inputs must be q, k and v views of one packed [T, 3*H*K] "
+            "FP16 or BF16 row buffer"
+        )
+    if (
+        conv.weight.shape != (channels, width)
+        or not 2 <= width <= _PREPARE_WARPS + 1
+        or conv.states.ndim != 3
+        or conv.states.shape[1] != channels
+        or conv.states.shape[2] < width - 1
+        or conv.weight.dtype != q.dtype
+        or conv.states.dtype != q.dtype
+        or conv.blocks.shape != (rows,)
+        or conv.has_history.shape != (rows,)
+        or conv.blocks.dtype not in (torch.int32, torch.int64)
+        or conv.has_history.dtype != torch.bool
+    ):
+        raise ValueError(
+            "conv needs [3*H*K, width] taps and channel-major windows in the "
+            "inputs' dtype, and one block and history flag per sequence"
+        )
 
 
 def launch_gluon_kda_paged_prefill_gfx950(
@@ -967,6 +1331,7 @@ def launch_gluon_kda_paged_prefill_gfx950(
     lower_bound: float | None,
     cu_seqlens_cpu: torch.Tensor | None = None,
     warm_variants: bool = False,
+    conv: PrefillConv | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run chunk-parallel KDA prefill on packed GFX950 inputs.
 
@@ -975,7 +1340,8 @@ def launch_gluon_kda_paged_prefill_gfx950(
         k: Packed keys with shape ``[1,T,H,K]``.
         v: Packed values with shape ``[1,T,H,V]``.
         g_raw: Raw per-key-channel gates with shape ``[1,T,H,K]``.
-        beta_logits: Raw delta coefficients with shape ``[1,T,H]``.
+        beta_logits: Raw delta coefficients with shape ``[1,T,H]``; rows may
+            be strided.
         A_log: Per-head log decay with shape ``[H]``.
         dt_bias: Per-head, per-key-channel gate bias with shape ``[H,K]``.
         initial_state: Initial V-major state ``[N,H,V,K]`` (value-major,
@@ -987,6 +1353,11 @@ def launch_gluon_kda_paged_prefill_gfx950(
             is read back on every call.
         warm_variants: Also compile the state-walk configurations other
             batches pick, for startup warmup.
+        conv: The causal conv to apply first. ``q``, ``k`` and ``v`` are then
+            its inputs: views of one row-major ``[T, >= 3*H*K]`` buffer at
+            channels ``0``, ``H*K`` and ``2*H*K``. The windows are updated as
+            the rows convolution updates them; its outputs are the same up to
+            rounding, since the taps here accumulate unrounded in FP32.
 
     Returns:
         The packed output ``[1,T,H,V]`` and final state ``[N,H,V,K]``.
@@ -1005,12 +1376,28 @@ def launch_gluon_kda_paged_prefill_gfx950(
     if initial_state.ndim != 4:
         raise ValueError("initial_state must use the V-major [N,H,V,K] layout")
 
-    q = q[0].contiguous()
-    k = k[0].contiguous()
-    v = v[0].contiguous()
+    heads, key_dim = q.shape[2:]
+    if conv is None:
+        q = q[0].contiguous()
+        k = k[0].contiguous()
+        v = v[0].contiguous()
+        conv_args = (q, q, cu_seqlens, cu_seqlens, heads * key_dim, 0, 0, 0, 0, 0)
+    else:
+        _validate_conv(q, k, v, conv, initial_state.shape[0])
+        q, k, v = q[0], k[0], v[0]
+        conv_args = (
+            conv.weight,
+            conv.states,
+            conv.blocks,
+            conv.has_history,
+            q.stride(0),
+            *conv.weight.stride(),
+            *conv.states.stride(),
+        )
     g_raw = g_raw[0].contiguous()
-    beta_logits = beta_logits[0].contiguous()
-    heads, key_dim = q.shape[1:]
+    beta_logits = beta_logits[0]
+    if beta_logits.stride(-1) != 1:
+        beta_logits = beta_logits.contiguous()
     value_dim = v.shape[-1]
     if initial_state.shape[1:] != (heads, value_dim, key_dim):
         raise ValueError("initial_state must have shape [N,H,V,K]")
@@ -1030,10 +1417,10 @@ def launch_gluon_kda_paged_prefill_gfx950(
     num_chunks = chunk_indices.shape[0]
     num_sequences = cu_seqlens.numel() - 1
 
-    qg = torch.empty_like(q, dtype=torch.bfloat16)
-    w = torch.empty_like(k, dtype=torch.bfloat16)
-    kg = torch.empty_like(k, dtype=torch.bfloat16)
-    u = torch.empty_like(v, dtype=torch.bfloat16)
+    qg = torch.empty(q.shape, device=q.device, dtype=torch.bfloat16)
+    w = torch.empty(k.shape, device=q.device, dtype=torch.bfloat16)
+    kg = torch.empty(k.shape, device=q.device, dtype=torch.bfloat16)
+    u = torch.empty(v.shape, device=q.device, dtype=torch.bfloat16)
     aqk = torch.empty(
         total_tokens, heads, chunk_size, device=q.device, dtype=torch.bfloat16
     )
@@ -1061,6 +1448,8 @@ def launch_gluon_kda_paged_prefill_gfx950(
         decay,
         cu_seqlens,
         chunk_indices,
+        beta_logits.stride(0),
+        *conv_args,
         key_dim**-0.5,
         H=heads,
         D=key_dim,
@@ -1069,10 +1458,13 @@ def launch_gluon_kda_paged_prefill_gfx950(
         NW=_PREPARE_WARPS,
         HAS_LOWER_BOUND=lower_bound is not None,
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
+        CONV=conv is not None,
+        CONV_WIDTH=1 if conv is None else conv.weight.shape[1],
         num_warps=_PREPARE_WARPS,
-        llvm_fn_attrs="amdgpu-sched-strategy=max-ilp",
+        # Hoisting the conv's loads, max-ilp would need over 256 VGPRs.
+        llvm_fn_attrs="" if conv is not None else "amdgpu-sched-strategy=max-ilp",
     )
-    output = torch.empty_like(v)
+    output = torch.empty(v.shape, device=v.device, dtype=v.dtype)
     final_state = torch.empty_like(initial_state)
     _launch_state_walk(
         w=w,
@@ -1193,9 +1585,14 @@ def _launch_state_walk(
     """
     planes = num_sequences * heads
     cus = _num_cus(torch.cuda.current_device())
+    chunks_per_sequence = num_chunks // max(num_sequences, 1)
     # When the split runs out of chunks before CUs, its walk takes half-width
-    # row blocks, which walk a chunk faster.
-    chunk_limited = num_chunks // max(num_sequences, 1) // 4 < cus // planes
+    # row blocks, which walk a chunk faster. So does a split whose full-width
+    # chain would be long: half as many groups save more chain steps than
+    # their longer walks cost, up to about 13 chunks a group.
+    chunk_limited = chunks_per_sequence // 4 < cus // planes or (
+        cus // planes >= 16 and chunks_per_sequence <= 13 * (cus // (2 * planes))
+    )
     split_block = value_dim // 2 if chunk_limited else value_dim
     groups = _scan_groups(num_sequences, heads, num_chunks, split_block, value_dim)
     common = dict(

@@ -58,6 +58,11 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
     SchedulerConfig,
 )
 
+from tokenspeed.runtime.engine import zmq_wire  # noqa: E402
+from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
+    MsgpackEncoder,
+    TokenizedGenerateReqInput,
+)
 from tokenspeed.runtime.engine.profiler import Profiler  # noqa: E402
 from tokenspeed.runtime.engine.rank_setup import request_length_limits  # noqa: E402
 from tokenspeed.runtime.engine.rust_host import (  # noqa: E402
@@ -79,6 +84,11 @@ from tokenspeed.runtime.execution.types import (  # noqa: E402
     ModelExecutionResult,
     RequestHistorySeeds,
     StopCriteria,
+)
+from tokenspeed.runtime.multimodal.inputs import (  # noqa: E402
+    Modality,
+    MultimodalDataItem,
+    MultimodalInputs,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
 from tokenspeed.runtime.utils.process import receive_ready_messages  # noqa: E402
@@ -109,7 +119,17 @@ def test_bootstrap_preserves_gpu_spacing(monkeypatch):
     )
     host = HostBootstrap.__new__(HostBootstrap)
     with pytest.raises(FileNotFoundError, match="model weights unavailable"):
-        host.__init__(args, None, None, None, None, None, peer_outbox=None)
+        host.__init__(
+            args,
+            None,
+            None,
+            None,
+            None,
+            None,
+            peer_outbox=None,
+            shared_l2_handle=None,
+            replica_memory_transitions=False,
+        )
     assert host._gpu_id == 3
 
 
@@ -192,21 +212,33 @@ def _rank_args(rank: int) -> tuple[ServerArgs, PortArgs]:
     return server_args, PortArgs.init_new(server_args)
 
 
+@pytest.mark.parametrize("device", ["cuda", "npu"])
 @pytest.mark.parametrize("enable_async_logging", [False, True])
 def test_the_launcher_hands_a_host_its_rank_and_hears_it_ready(
-    tmp_path, enable_async_logging
+    tmp_path, enable_async_logging, device
 ):
     binary = _fake_host(
         tmp_path,
         """
+        import os
+        assert set(args) == {"--python", "--control-fd", "--enable-async-logging"}
         server_args, port_args, relay = connection.recv()
         connection.send({"status": "ready", "rank": server_args.mapping.rank,
                          "python": python, "relay": relay,
-                         "async_logging": args["--enable-async-logging"]})
+                         "async_logging": args["--enable-async-logging"],
+                         "device": os.environ["TS_HOST_DEVICE"]})
         time.sleep(600)
         """,
     )
-    server_args, port_args = _rank_args(3)
+    server_args = ServerArgs(
+        model="x",
+        device=device,
+        disable_prefill_graph=device == "npu",
+        disable_pdl=device == "npu",
+        enable_memory_saver=False,
+    )
+    server_args.mapping.rank = 3
+    port_args = PortArgs.init_new(server_args)
     server_args.enable_async_logging = enable_async_logging
     proc, reader = start_rust_host(
         binary, server_args, port_args, nullcontext(), "ipc:///tmp/relay", False
@@ -219,6 +251,7 @@ def test_the_launcher_hands_a_host_its_rank_and_hears_it_ready(
             "python": sys.executable,
             "relay": "ipc:///tmp/relay",
             "async_logging": str(enable_async_logging).lower(),
+            "device": device,
         }
         assert proc.is_alive() and proc.exitcode is None
     finally:
@@ -456,6 +489,8 @@ class _CpuExecutor:
         self.output_token_cumulative_probs: torch.Tensor | None = (
             output_token_cumulative_probs
         )
+        # Draft rounds settled by the data plane's non-forward tasks.
+        self.settles = 0
         self.runtime_states = RuntimeStates(
             req_pool_size=4,
             input_vocab_size=512,
@@ -531,8 +566,8 @@ class _CpuExecutor:
         self.idle_forwards.append(dp_metadata)
 
     def complete_pending_drafting(self) -> None:
-        # No drafter: no round is ever pending.
-        pass
+        # No drafter: no round is ever pending, only the call recorded.
+        self.settles += 1
 
     def zero_cache_pages(self, pages) -> None:
         pass
@@ -568,7 +603,9 @@ def _resolved(rid: str, **fields) -> SamplingParams:
     return params
 
 
-def _data_plane(handle: DeviceHandle) -> HostDataPlane:
+def _data_plane(
+    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+) -> HostDataPlane:
     """A text-only, aggregated rank's data plane over ``handle``."""
     server_args = ServerArgs(model="x")
     server_args.mapping.rank = 0
@@ -586,8 +623,10 @@ def _data_plane(handle: DeviceHandle) -> HostDataPlane:
         report_compiles=False,
         max_encoder_tokens=None,
         attn_tp_cpu_group=None,
-        epd_publisher=None,
+        epd_publisher=epd_publisher,
+        replica_memory_transitions=False,
         starting=False,
+        defer_recurrent_state=defer_recurrent_state,
     )
 
 
@@ -602,7 +641,7 @@ def executor():
 def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     executor, history_prefix, history_tokens
 ):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     params = _resolved("r1", temperature=0.0, max_new_tokens=8, stop_token_ids={9})
     plane.admit([("r1", 1, msgspec.msgpack.encode(params), [2, 9], 11, None)])
     scheduler = _scheduler(max_batch_size=4)
@@ -624,9 +663,11 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     assert pending is not None
     completed = plane.complete(pending)
     assert completed[2].tolist() == [-0.5]
+    # The stand-in executor reports no request ends.
     assert completed[:2] + completed[3:] == (
         [100],
         [1],
+        None,
         None,
         None,
         None,
@@ -647,6 +688,91 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     ]
 
 
+class _RecordingEpd:
+    """Records what the data plane hands the EPD publisher."""
+
+    def __init__(self) -> None:
+        self.published = []
+        self.admissions = []
+        self.rebuilt = []
+
+    def publish(self, landed, *, admissions) -> None:
+        self.published.extend(landed)
+        self.admissions.append(list(admissions))
+
+    def rebuild(self, requests) -> None:
+        self.rebuilt.extend(requests)
+
+
+def test_epd_publish_and_rebuild_forward_each_requests_items():
+    executor = _CpuExecutor(output_token_cumulative_probs=None)
+    epd = _RecordingEpd()
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        epd_publisher=epd,
+    )
+    items = [
+        MultimodalDataItem(modality=Modality.IMAGE, offsets=[(0, 1)]),
+        MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 3)]),
+    ]
+    params = _resolved("r1", temperature=0.0, max_new_tokens=4)
+    frames = [
+        zmq_wire.REQ_TYPE_ADD,
+        *MsgpackEncoder().encode(
+            TokenizedGenerateReqInput(
+                rid="r1",
+                input_ids=[1, 2, 3],
+                sampling_params=params,
+                stream=True,
+                multimodal_inputs=MultimodalInputs(mm_items=items),
+            )
+        ),
+    ]
+    plane.admit([("r1", 1, msgspec.msgpack.encode(params), [], 8, frames)])
+
+    landed = [(0, 3, 0, 2, 4), (1, None, 0, 0, 2)]
+    plane.epd_publish([("r1", landed)])
+    plane.epd_rebuild([("r1", [1, 0])])
+
+    # Admission, the copy and the rebuild each settle the pending draft round
+    # first, and forwards the request's own multimodal items in the order the
+    # host gave.
+    assert executor.settles == 3
+    [(forwarded, published)] = epd.published
+    assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
+    assert published == landed
+    assert epd.admissions == [[1]]
+    [(forwarded, indices)] = epd.rebuilt
+    assert [item.offsets for item in forwarded] == [[(0, 1)], [(2, 3)]]
+    assert indices == [1, 0]
+
+    # A round in which nothing landed still settles the pending draft round:
+    # skipping the empty call would leave a peer that did receive items in
+    # that round waiting on collectives this rank never launches.
+    plane.epd_publish([])
+    assert executor.settles == 4
+    assert len(epd.published) == 1
+    assert epd.admissions == [[1], []]
+
+
+def test_epd_batches_name_a_request_the_plane_holds():
+    # A publish or rebuild for a request the plane does not hold is a
+    # bookkeeping divergence; it names the request instead of raising a bare
+    # lookup error that hides which batch was wrong.
+    executor = _CpuExecutor(output_token_cumulative_probs=None)
+    epd = _RecordingEpd()
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        epd_publisher=epd,
+    )
+    with pytest.raises(RuntimeError, match="names request 'gone'"):
+        plane.epd_publish([("gone", [(0, 3, 0, 2, 4)])])
+    with pytest.raises(RuntimeError, match="names request 'gone'"):
+        plane.epd_rebuild([("gone", [0])])
+    assert not epd.published
+    assert not epd.rebuilt
+
+
 @pytest.mark.parametrize("cumulative_probs", [None, [0.875]])
 def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
     executor = _CpuExecutor(
@@ -654,14 +780,15 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
             torch.tensor(cumulative_probs) if cumulative_probs is not None else None
         )
     )
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
     pending = plane.execute(
         _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
     )
 
-    *_, logprobs, returned_cumulative_probs = plane.complete(pending)
+    *_, logprobs, returned_cumulative_probs, request_ends = plane.complete(pending)
+    assert request_ends is None
     if cumulative_probs is None:
         assert returned_cumulative_probs is None
     else:
@@ -671,7 +798,8 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         row_starts=(0,), counts=(2,), position_starts=(0,), top_k=2
     )
     assert sampled_top_k == 1
-    input_logprobs, input_top, output_top = logprobs
+    input_logprobs, input_top, output_top, full_vocab_topk = logprobs
+    assert full_vocab_topk is None
     assert input_logprobs.tolist() == pytest.approx([0.0, -0.1])
     assert input_top[1].tolist() == [[0, 1], [1, 2]]
     assert tuple(column.tolist() for column in output_top) == ([[-10.0]], [[100]])
@@ -688,7 +816,7 @@ def _plan_with_one_request(rid: str):
 
 
 def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
     pending = plane.execute(
@@ -712,7 +840,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
 
 def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
     # This rank's plan has a batch, but the control plane decided it idles.
@@ -736,7 +864,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
 
 
 def test_a_plan_without_a_batch_runs_no_forward(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     assert (
         plane.execute(
             _scheduler(max_batch_size=4).next_execution_plan(),
@@ -769,7 +897,13 @@ def test_the_data_plane_reports_cache_acknowledgments_in_landing_order(executor)
     write_back.op_id = 3
     landed = [snapshot, write_back, Cache.LoadBackDoneEvent(9)]
     host_cache = _HostCache(landed)
-    plane = _data_plane(DeviceHandle(executor, host_cache_executor=host_cache))
+    plane = _data_plane(
+        DeviceHandle(
+            executor,
+            host_cache_executor=host_cache,
+            fence_l2_transfers_before_forward=False,
+        )
+    )
     assert plane.poll_cache_events() == [
         ("SnapshotDoneEvent", 7),
         ("WriteBackDoneEvent", 3),
@@ -779,7 +913,7 @@ def test_the_data_plane_reports_cache_acknowledgments_in_landing_order(executor)
 
 
 def test_the_data_plane_leaves_a_plans_storage_operations_to_the_host(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     # The waiting request's probe: a storage operation, and no forward. The
     # host's L3 executor runs it; the data plane, without a Host cache
     # executor here, launches nothing.
@@ -789,7 +923,7 @@ def test_the_data_plane_leaves_a_plans_storage_operations_to_the_host(executor):
 
 
 def test_a_released_request_is_forgotten(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     params = _resolved("r1")
     plane.admit([("r1", 1, msgspec.msgpack.encode(params), [], 10, None)])
     plane.release(["r1"])
@@ -800,7 +934,9 @@ def test_a_released_request_is_forgotten(executor):
 def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
     """The commit waits on the copy event exactly once; the profiler counts
     the forward only when the forward thread runs its committed note."""
-    profiled = _data_plane(DeviceHandle(executor))
+    profiled = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    )
     profiled.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
     launched = profiled.execute(
         _plan_with_one_request("r1"), None, None, None, (None, 0), None
@@ -822,7 +958,9 @@ def test_a_result_without_a_copy_event_cannot_land():
 
 
 def test_the_forward_thread_is_named_for_its_role(executor):
-    data_plane = _data_plane(DeviceHandle(executor))
+    data_plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    )
     names = []
 
     def forward_thread():
@@ -836,7 +974,7 @@ def test_the_forward_thread_is_named_for_its_role(executor):
 
 
 def test_reused_external_id_binds_the_new_admissions_stops(executor):
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     scheduler = _scheduler(max_batch_size=1)
     for admission_id, prompt_length, limit, stops in [
         (41, 4, 6, [7]),

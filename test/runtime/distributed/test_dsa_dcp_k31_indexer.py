@@ -74,6 +74,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci
 
@@ -82,6 +84,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the DeepGEMM index-candidate scorer is NVIDIA-only",
+    exclusive_group="process-groups",
 )
 
 _HEADS, _DIM, _TOPK, _PAGE, _BLOCK, _Q_LEN = 32, 128, 2048, 64, 128, 8
@@ -266,9 +269,14 @@ def _assert_matches_native(selected, lens, q, weights, plane, table, seq_lens):
         q_len_per_req=_Q_LEN,
         index_k_cache=plane,
         seq_lens_2d=seq_lens_2d,
-        plan=dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d, solution="deep_gemm"),
+        plan=dsa_plan(
+            page_size=_PAGE,
+            seq_lens_2d=seq_lens_2d.view(-1, _Q_LEN),
+            solution="deep_gemm",
+        ),
         solution="deep_gemm",
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     offsets = selected[rows]
     requests = rows // _Q_LEN
@@ -365,6 +373,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
             assert metadata.pages is not None
             assert metadata.pages.kernel == "deep_gemm_dsa_index_candidates"
@@ -379,6 +388,7 @@ def _worker(rank, degree, columns, rendezvous):
                 max_logits_bytes=None,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             # The planned pages, row-sliced across a logits budget's tiles.
             planned_tiled = select_dsa_topk(
@@ -392,6 +402,7 @@ def _worker(rank, degree, columns, rendezvous):
                 max_logits_bytes=budget,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             tiled = select_dsa_topk(
                 q,
@@ -403,6 +414,7 @@ def _worker(rank, degree, columns, rendezvous):
                 placement=sharded,
                 max_logits_bytes=budget,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             reference = select_dsa_topk(
                 q,
@@ -414,6 +426,7 @@ def _worker(rank, degree, columns, rendezvous):
                 placement=unsharded,
                 max_logits_bytes=None,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             # ~5% of bs-64 draws tie at the k-th score; the kept tokens may differ.
             scorer = _index_scorer(q, weights, full, table, requests, causal, unsharded)
@@ -440,6 +453,7 @@ def _worker(rank, degree, columns, rendezvous):
                 causal,
                 placement=sharded,
                 page_size=_PAGE,
+                logits_dtype=torch.float32,
             )
             return [
                 select_dsa_topk(
@@ -453,6 +467,7 @@ def _worker(rank, degree, columns, rendezvous):
                     max_logits_bytes=layer_budget,
                     metadata=metadata,
                     **kwargs,
+                    logits_dtype=torch.float32,
                 )
                 for layer_budget in (None, budget)
             ]
@@ -590,6 +605,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 placement=sharded,
                 max_logits_bytes=budget,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             metadata = build_dcp_index_metadata(
                 q,
@@ -601,6 +617,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 placement=sharded,
                 page_size=_PAGE,
                 columns=columns,
+                logits_dtype=torch.float32,
             )
             assert metadata.columns == min(columns, width)
             if ownership == "one_owner":
@@ -621,6 +638,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 max_logits_bytes=budget,
                 metadata=metadata,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             per_tile = select_dsa_topk(
                 q,
@@ -633,6 +651,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                 max_logits_bytes=budget,
                 columns=columns,
                 **kwargs,
+                logits_dtype=torch.float32,
             )
             _assert_same_sets(planned, full, causal)
             _assert_same_sets(per_tile, full, causal)
@@ -650,6 +669,7 @@ def _owned_width_worker(rank, degree, rendezvous):
                     row_owner=True,
                     **owned,
                     **kwargs,
+                    logits_dtype=torch.float32,
                 )
                 _assert_same_sets(owner, full, causal)
             print(
@@ -801,6 +821,7 @@ def _row_owner_worker(rank, degree, rendezvous):
                     local_tokens=0,
                     max_logits_bytes=budget,
                     row_owner=row_owner,
+                    logits_dtype=torch.float32,
                 )
 
             reference = select(unsharded, full, None, False)
@@ -821,7 +842,9 @@ def _row_owner_worker(rank, degree, rendezvous):
         requests, causal = _prefill_rows(_PREFILL, device)
         rows = causal.numel()
         assert rows >= 1024
-        tile_rows = indexer._tile_rows(rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET)
+        tile_rows = indexer._tile_rows(
+            rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET, logits_dtype=torch.float32
+        )
         exchange_rows = indexer._exchange_rows(
             rows, tile_rows, degree, _TOPK, _PREFILL_BUDGET, row_owner=True
         )
@@ -1032,7 +1055,9 @@ def _k31_dsa_layer(records: list):
         def __init__(self):
             self.weights_softmax_scale = 0.1
 
-        def __call__(self, hidden_states, q_norm, positions):
+        def __call__(self, hidden_states, q_norm, positions, q_norm_fp8):
+            # No producer quantizes this layer's q latent.
+            assert q_norm_fp8 is None
             return GlmDsaIndexerOutput(
                 query=q_norm.view(-1, _HEADS, _DIM),
                 key=hidden_states[:, :_DIM].contiguous(),
@@ -1044,6 +1069,7 @@ def _k31_dsa_layer(records: list):
             self.attn_mqa = _AttentionLayer(layer_id=3)
             self.indexer = Indexer()
             self.index_topk = _TOPK
+            self.indexer_logits_dtype = torch.float32
             self.skip_indexer_topk = False
             self.is_nextn = False
             self.num_local_heads = 1
@@ -1063,7 +1089,10 @@ def _k31_dsa_layer(records: list):
             output,
             *,
             prefill_topk,
+            output_gate=None,
+            output_fp8=None,
         ):
+            assert output_gate is None and output_fp8 is None
             self.records.append(prefill_topk)
             output.copy_(q)
             return output
@@ -1202,7 +1231,11 @@ def _padded_replay_worker(rank, degree, rendezvous):
             # Capture as PrefillGraph._capture_bucket does, then replay once unpadded.
             backend.begin(capture_table, capture_prefill, device)
             dummy = extend_ctx(backend, pool, capture_prefill)
-            capture = BreakableCapture()
+            capture = BreakableCapture(
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    False, device="cuda"
+                )
+            )
             capture.stream.wait_stream(torch.cuda.current_stream())
             with torch.no_grad():
                 with torch.cuda.stream(capture.stream):

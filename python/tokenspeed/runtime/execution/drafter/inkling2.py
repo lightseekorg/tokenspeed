@@ -48,6 +48,12 @@ from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
 
 # The distributed argmax reads rows whose width is a multiple of this.
 _STEP_LOGITS_ALIGNMENT = 32
+_STEP_LOGITS_DTYPE = torch.bfloat16
+
+
+def _step_logits_width(shard: int) -> int:
+    """Columns of a step-logits row: the local vocabulary, padded to the alignment."""
+    return -(-shard // _STEP_LOGITS_ALIGNMENT) * _STEP_LOGITS_ALIGNMENT
 
 
 class Inkling2DSpark(DFlash):
@@ -64,6 +70,8 @@ class Inkling2DSpark(DFlash):
     spec_algorithm = "DSPARK"
     sample_from_anchor = False
     uses_shared_context_projection = False
+    # Its recurrent proposal is greedy: it does not sample from or record a q.
+    supports_speculative_sampling = False
 
     def _init_native_buffers(self) -> None:
         context_length = self.draft_model_runner.model_config.context_len
@@ -188,11 +196,13 @@ class Inkling2DSpark(DFlash):
         self,
         current_tokens: torch.Tensor,
         prepared: bool = False,
+        *,
+        base_ctx: ForwardContext | None = None,
     ) -> torch.Tensor:
         if self._context_written:
             torch.cuda.current_stream().wait_event(self._context_join_event)
             self._context_written = False
-        return super()._draft_native(current_tokens, prepared)
+        return super()._draft_native(current_tokens, prepared, base_ctx=base_ctx)
 
     def _accepted_target_rows(
         self, base_ctx: ForwardContext, accept_lengths: torch.Tensor
@@ -232,10 +242,10 @@ class Inkling2DSpark(DFlash):
         """The step-logits rows: the local vocabulary padded to the
         distributed argmax's column alignment."""
         if self._step_logits_buf is None:
-            width = -(-shard // _STEP_LOGITS_ALIGNMENT) * _STEP_LOGITS_ALIGNMENT
+            width = _step_logits_width(shard)
             max_bs = self.input_buffers.max_bs
             self._step_logits_buf = torch.empty(
-                (max_bs, width), dtype=torch.bfloat16, device=self.device
+                (max_bs, width), dtype=_STEP_LOGITS_DTYPE, device=self.device
             )
             blocks = capped_logit_sum_key_blocks(width)
             tp_size = int(self.logits_processor.tp_size)
@@ -247,13 +257,12 @@ class Inkling2DSpark(DFlash):
             )
         return self._step_logits_buf
 
-    def _probe_dist_argmax_state(
-        self, dtype: torch.dtype, device: torch.device
-    ) -> DistArgmaxState | None:
-        """Ask for a state over the step-logits rows, which ``_step_logits``
-        sizes first: one row per request, over the padded shards."""
+    def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
+        """Ask for a state over the step-logits rows: one row per request, over
+        the padded shards of the head's ``compute_base_logits`` projection."""
         tp_size = int(self.logits_processor.tp_size)
-        width = self._step_logits_buf.shape[1]
+        width = _step_logits_width(int(self.lm_head.weight.shape[0]))
+        dtype = _STEP_LOGITS_DTYPE
         if (
             _dist_argmax_vetoed()
             or not 2 <= tp_size <= 32
@@ -278,8 +287,7 @@ class Inkling2DSpark(DFlash):
         count = self.model.markov_head.vocab_count
         shard = base.shape[-1]
         logits_out = self._step_logits(shard)[: hidden.shape[0]]
-        # The probe reads the step-logits width; the gather fallback reuses its verdict.
-        state = self._ensure_dist_argmax_state(logits_out.dtype, logits_out.device)
+        state = self._dist_argmax_state
         rows = hidden.shape[0]
         keys = None
         if state is None and logits_out.is_cuda:

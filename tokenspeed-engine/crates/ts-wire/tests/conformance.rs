@@ -118,12 +118,18 @@ fn generate_minimal() {
 
 #[test]
 fn generate_prefill_session() {
-    let sampling = SamplingParams { top_k: 1 << 30, ..Default::default() };
+    let sampling = SamplingParams {
+        top_k: 1 << 30,
+        ..Default::default()
+    };
     let mut request = TokenizedGenerateReqInput::new("p-session", sampling);
     request.input_ids = Some(vec![1, 2]);
     request.retirement_nonce = Some("nonce:prefill".into());
     request.admission_session = Some(ts_wire::RequestAdmissionSession {
-        rid:"p-session".into(), request_generation:73, retirement_nonce:"nonce:prefill".into(), deadline_unix_ms:1000,
+        rid: "p-session".into(),
+        request_generation: 73,
+        retirement_nonce: "nonce:prefill".into(),
+        deadline_unix_ms: 1000,
     });
     check_add("generate_prefill_session", request);
 }
@@ -172,6 +178,7 @@ fn generate_text() {
     check_add(
         "generate_text",
         TokenizedGenerateReqInput {
+            return_full_vocab_topk: false,
             rid: Some(StrOrList::One(s("r-text"))),
             http_worker_ipc: Some(s("ipc:///tmp/worker")),
             input_text: Some(s("héllo wörld")),
@@ -601,6 +608,7 @@ fn output_from_an_older_producer_defaults_the_load_tail() {
 /// A batch whose required columns are empty and whose tail is the default.
 fn no_tail() -> BatchTokenIDOutSlim {
     BatchTokenIDOutSlim {
+        output_full_vocab_topk: Vec::new(),
         rids: None,
         output_ids: vec![],
         finished_reasons: vec![],
@@ -615,6 +623,7 @@ fn no_tail() -> BatchTokenIDOutSlim {
         num_waiting_uncached_tokens: None,
         ready_outputs: Vec::new(),
         ready_load: None,
+        request_timing: vec![],
         engine_index: 0,
         num_running: 0,
         num_waiting: 0,
@@ -846,6 +855,7 @@ fn handshake_ready_response() {
             retirement_instance_id: String::new(),
             retirement_version: 0,
             retirement_ranks: Vec::new(),
+            output_vocab_size: Some(248000),
         },
     );
 }
@@ -916,6 +926,7 @@ fn generate_from_an_older_client_preserves_session_and_tokens() {
     expected.ready_reply_route = None;
     expected.ready_deadline_unix_ms = None;
     expected.ready_generation = None;
+    assert_eq!(fields.pop(), Some(Value::from(false)));
     assert_eq!(fields.pop(), Some(Value::from(128)));
     expected.peer_expected_tokens = None;
     assert_eq!(fields.pop(), Some(Value::from("10.0.0.2:7100")));
@@ -976,7 +987,10 @@ fn atomic_admission_request_preserves_the_complete_request_payload() {
         panic!("Add type")
     };
     assert_eq!(request.request, *original);
-    assert_eq!(request.attempt_nonce, "4b6129b3-a674-4fd6-915b-9fa72861f601");
+    assert_eq!(
+        request.attempt_nonce,
+        "4b6129b3-a674-4fd6-915b-9fa72861f601"
+    );
     assert_eq!(EngineRequest::TryAdd(request).to_frames(), frames);
 }
 
@@ -1020,7 +1034,6 @@ fn atomic_admission_rejects_legacy_payloads_without_an_attempt_identity() {
     assert!(EngineOutput::from_frames(&old_reply).is_err());
 }
 
-
 #[test]
 fn native_retirement_and_preparation_proofs_match_the_python_wire() {
     let frames = fixture("request_retired");
@@ -1032,4 +1045,95 @@ fn native_retirement_and_preparation_proofs_match_the_python_wire() {
     assert_eq!(receipt.replica_ranks, [0, 1]);
     assert_eq!(receipt.retired_preparations.len(), 2);
     assert_eq!(EngineOutput::Retired(receipt).to_frames(), frames);
+}
+
+#[test]
+fn output_without_request_timing_preserves_the_existing_load_tail() {
+    let frames = fixture("output_slim");
+    let expected: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
+    let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
+        panic!("output messages must be arrays");
+    };
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
+    assert_eq!(fields.last(), Some(&Value::from(3_000_000_000_i64)));
+    let legacy_frames = encode_frames(&Value::Array(fields));
+    let decoded: BatchTokenIDOutSlim = decode_frames(&legacy_frames).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.num_resident_tokens, Some(5_000_000_000));
+    assert_eq!(decoded.num_waiting_uncached_tokens, Some(3_000_000_000));
+    assert!(decoded.request_timing.is_empty());
+    assert!(decoded.output_full_vocab_topk.is_empty());
+}
+
+#[test]
+fn request_timing_tail_roundtrips_and_rejects_ragged_columns() {
+    use ts_wire::{RequestClock, RequestTimestamp, RequestTiming, RequestTimingEvents};
+    let frames = fixture("output_slim_timing");
+    let mut batch: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
+    let timing = RequestTiming {
+        role: s("decode"),
+        dp_rank: Some(2),
+        tp_rank: Some(3),
+        clock: RequestClock {
+            host_id: s("worker-a"),
+            process_instance_id: s("process-a"),
+            clock_sync: s("unknown"),
+            clock_uncertainty_ns: Some(s("17")),
+        },
+        events: RequestTimingEvents {
+            accepted: Some(RequestTimestamp {
+                ts_unix_ns: s("1700000000000000001"),
+                ts_mono_ns: Some(s("9007199254740993")),
+            }),
+            kv_ready: Some(RequestTimestamp {
+                ts_unix_ns: s("1700000000200000002"),
+                ts_mono_ns: Some(s("9007199454740994")),
+            }),
+            finished: RequestTimestamp {
+                ts_unix_ns: s("1700000000500000003"),
+                ts_mono_ns: Some(s("9007199754740995")),
+            },
+        },
+        kv_output_tokens: Some(1),
+        e2e_latency_s: Some(0.75),
+    };
+    assert_eq!(batch.request_timing, [Some(timing.clone()), None]);
+    assert_eq!(encode_frames(&batch), frames);
+    let rows: Vec<_> = batch.requests().unwrap().collect();
+    assert_eq!(rows[0].request_timing, Some(&timing));
+    assert_eq!(rows[1].request_timing, None);
+    let mut missing = timing;
+    missing.events.accepted = None;
+    missing.events.kv_ready = None;
+    missing.events.finished.ts_mono_ns = None;
+    missing.kv_output_tokens = None;
+    missing.e2e_latency_s = None;
+    let decoded: RequestTiming = decode_frames(&encode_frames(&missing)).unwrap();
+    assert_eq!(decoded, missing);
+    batch.request_timing.pop();
+    assert!(batch
+        .requests()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("request_timing"));
+}
+
+#[test]
+fn request_timing_rejects_malformed_timestamps() {
+    let batch: BatchTokenIDOutSlim = decode_frames(&fixture("output_slim_timing")).unwrap();
+    let timing = batch.request_timing[0].as_ref().unwrap();
+    let Value::Map(mut fields) = decode_frames::<Value>(&encode_frames(timing)).unwrap() else {
+        unreachable!()
+    };
+    let (_, events) = fields
+        .iter_mut()
+        .find(|(name, _)| *name == Value::from("events"))
+        .unwrap();
+    *events = Value::Map(vec![(
+        Value::from("finished"),
+        Value::from("not a timestamp"),
+    )]);
+    assert!(decode_frames::<ts_wire::RequestTiming>(&encode_frames(&Value::Map(fields))).is_err());
 }

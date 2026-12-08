@@ -20,9 +20,12 @@
 
 //! Per-step outputs from the engine to a frontend (`engine/io_struct.py`).
 
+use bytes::Bytes;
+
 use crate::{
     codec::Dict,
     error::{Error, Result},
+    request_timing::RequestTiming,
     value::Value,
 };
 
@@ -155,6 +158,10 @@ wire_struct! {
         pub num_resident_tokens: Option<i64> = None,
         /// Waiting prompts less observed cache hits, plus unscheduled prefill tokens.
         pub num_waiting_uncached_tokens: Option<i64> = None,
+        /// Request timing metadata only on terminal rows; absent on older producers.
+        pub request_timing: Vec<Option<RequestTiming>> = Vec::new(),
+        /// Packed little-endian full-vocabulary rows for each request.
+        pub output_full_vocab_topk: Vec<Bytes> = Vec::new(),
         /// Attempt and executor for each Ready row. Empty on legacy-only batches.
         pub ready_outputs: Vec<Option<crate::ReadyOutputIdentity>> = Vec::new(),
         /// Required for load attribution on a Ready connection.
@@ -219,6 +226,10 @@ pub struct RequestOutput<'a> {
     /// This step's tokens' top-k alternatives, when the request asked for
     /// them.
     pub output_top_logprobs: Option<TopLogprobRows<'a>>,
+    /// The terminal request boundaries, when the producer reports them.
+    pub request_timing: Option<&'a RequestTiming>,
+    /// Packed rows for this chunk, empty unless requested.
+    pub output_full_vocab_topk: &'a [u8],
 }
 
 impl BatchTokenIDOutSlim {
@@ -275,6 +286,8 @@ impl BatchTokenIDOutSlim {
                 self.output_token_cumulative_probs_val.len(),
             ),
             ("reasoning_tokens", self.reasoning_tokens.len()),
+            ("request_timing", self.request_timing.len()),
+            ("output_full_vocab_topk", self.output_full_vocab_topk.len()),
             ("ready_outputs", self.ready_outputs.len()),
         ];
         if let Some((name, found)) = optional
@@ -307,7 +320,12 @@ impl BatchTokenIDOutSlim {
             Some((values.get(i)?.as_slice(), ids.get(i)?.as_slice())).filter(|(v, _)| !v.is_empty())
         }
         Ok((0..len).map(move |i| RequestOutput {
+            request_timing: self.request_timing.get(i).and_then(Option::as_ref),
             rid: &rids[i],
+            output_full_vocab_topk: self
+                .output_full_vocab_topk
+                .get(i)
+                .map_or(&[], Bytes::as_ref),
             ready_output: self.ready_outputs.get(i).and_then(Option::as_ref),
             output_ids: &self.output_ids[i],
             finish_reason: Some(self.finished_reasons[i].as_str()).filter(|r| !r.is_empty()),

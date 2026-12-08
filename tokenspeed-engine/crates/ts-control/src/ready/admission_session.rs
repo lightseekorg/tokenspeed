@@ -254,9 +254,9 @@ impl SessionBook {
 
 #[cfg(test)]
 mod tests {
-    use ts_wire::RequestAdmissionSession;
     use super::*;
     use ts_wire::AdmissionSealRequest;
+    use ts_wire::RequestAdmissionSession;
 
     fn session() -> RequestAdmissionSession {
         RequestAdmissionSession {
@@ -304,7 +304,12 @@ mod tests {
         // A rejected grammar preparation can be attempted again by a later query.
         // Every physical attempt is still retired by the ordinary native tracker.
         book.mark_admitted("r", 37, 8).unwrap();
-        assert_eq!(book.seal(&seal(session()), 200).unwrap().native_admission_id, Some(7));
+        assert_eq!(
+            book.seal(&seal(session()), 200)
+                .unwrap()
+                .native_admission_id,
+            Some(7)
+        );
         assert!(book.mark_admitted("r", 37, 9).is_err());
     }
 

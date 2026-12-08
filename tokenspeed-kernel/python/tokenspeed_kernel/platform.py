@@ -27,7 +27,7 @@ import math
 import os
 import site
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cache, lru_cache, wraps
 from inspect import signature
@@ -203,6 +203,10 @@ class PlatformInfo:
     @property
     def is_cdna5(self) -> bool:
         return self.is_amd and self.arch_version == ArchVersion(12, 5)
+
+    @property
+    def is_rdna4(self) -> bool:
+        return self.is_amd and self.arch_version == ArchVersion(12, 0)
 
     @property
     def is_ampere_plus(self) -> bool:
@@ -442,15 +446,36 @@ def max_active_ctas(kernel) -> int:
     return resident.value
 
 
-_pdl_enabled: bool | None = None
+# Whether PDL is requested: by default, or as last set through
+# ``pdl_enabled(overwrite)``.
+_pdl_requested = True
+# The request resolved on ``_pdl_platform``. It is resolved again whenever the
+# request changes or the current platform is another object, however the
+# platform was swapped (``Platform.override``/``reset`` or a test assigning
+# ``Platform._instance``), so a value never outlives its platform.
+_pdl_enabled = False
+_pdl_platform: PlatformInfo | None = None
 
 
 def pdl_enabled(overwrite: bool | None = None) -> bool:
-    global _pdl_enabled
+    """Whether kernels launch with PDL by default.
+
+    Args:
+        overwrite: When not None, requests (True) or declines (False) PDL from
+            now on, replacing the default request to use it.
+
+    Returns:
+        Whether PDL is requested and the current platform supports it (NVIDIA
+        Hopper or newer).
+    """
+    global _pdl_requested, _pdl_enabled, _pdl_platform
+    platform = current_platform()
     if overwrite is not None:
-        _pdl_enabled = bool(overwrite) and current_platform().is_hopper_plus
-    elif _pdl_enabled is None:
-        _pdl_enabled = current_platform().is_hopper_plus
+        _pdl_requested = bool(overwrite)
+        _pdl_platform = None
+    if platform is not _pdl_platform:
+        _pdl_enabled = _pdl_requested and platform.is_hopper_plus
+        _pdl_platform = platform
     return _pdl_enabled
 
 
@@ -859,6 +884,13 @@ def _check_nvlink_available() -> bool:
 def _get_hip_runtime():
     lib_name = "libamdhip64.so"
     candidates = []
+    # Prefer the copy the process already mapped (torch's), so the ctypes
+    # handle shares torch's HIP state instead of loading a second runtime.
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if lib_name in line:
+                candidates.append(line.split()[-1])
+                break
     torch_hip_path = Path(torch.__file__).resolve().parent / "lib" / lib_name
     if torch_hip_path.exists():
         candidates.append(str(torch_hip_path))
@@ -905,3 +937,18 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
             f"hipHostGetDevicePointer returned null for registered host pointer 0x{host_ptr:x}"
         )
     return device_ptr.value
+
+
+def prepare_npu_worker_cpu_affinity(
+    device_ids: tuple[int, ...], reserve_percent: int
+) -> Callable[[int], contextlib.AbstractContextManager[None]]:
+    """Plan CPU masks for the given visible NPU IDs and reserve percentage.
+
+    The returned callable takes a device ID and binds CPUs for one spawn.
+
+    Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their
+    existing worker affinity policy and require no Ascend package or driver.
+    """
+    from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_cpu_affinity
+
+    return prepare_worker_cpu_affinity(device_ids, reserve_percent)

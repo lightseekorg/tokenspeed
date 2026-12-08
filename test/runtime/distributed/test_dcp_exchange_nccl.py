@@ -34,7 +34,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=180, suite="runtime-2gpu")
+register_cuda_ci(est_time=180, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _candidate_inputs(rank, rows, width, phase):
@@ -288,6 +288,7 @@ def _row_owner_worker(rank, degree, rendezvous):
                 local_tokens=0,
                 max_logits_bytes=budget,
                 row_owner=row_owner,
+                logits_dtype=torch.float32,
             )
 
         def check(result, count, budget, active_ranks):
@@ -305,7 +306,9 @@ def _row_owner_worker(rank, degree, rendezvous):
             _check_candidates(*result, parts, _OWNER_TOPK)
 
         # Budgeted: exchanges of 6, 6, 5 rows; else 17 padded, 16 even, 1 (rank 1 pads).
-        tile_rows = indexer._tile_rows(rows, _OWNER_COLUMNS, 64, _OWNER_BUDGET)
+        tile_rows = indexer._tile_rows(
+            rows, _OWNER_COLUMNS, 64, _OWNER_BUDGET, logits_dtype=torch.float32
+        )
         exchange_rows = indexer._exchange_rows(
             rows, tile_rows, degree, _OWNER_TOPK, _OWNER_BUDGET, row_owner=True
         )
@@ -781,8 +784,6 @@ def _decode_records_leaf(dsa, group, rank, requests, records_core):
     # (test_dcp_decode_records_core_on_the_real_k31_selection), or its
     # verdict where another core decodes.
     leaf._dcp_decode_records_core = records_core
-    # The leaf's own decode selection, as where Prims-TS does not serve.
-    leaf._kvp_decode_solution = None
     leaf._owned_decode_topk = True
     leaf._dense_backend = SimpleNamespace(
         forward_decode_metadata=SimpleNamespace(
@@ -826,6 +827,9 @@ def _decode_records_worker(rank, degree, rendezvous):
     )
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
+        attention as gfx950_attention,
     )
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
@@ -884,13 +888,21 @@ def _decode_records_worker(rank, degree, rendezvous):
             logit_cap=0.0,
         )
         with context:
-            # Every launch reaches the records core. 4 requests' rows split
-            # by their live keys, which rounds the FP8 probabilities against
-            # other running maxima than the token-major decode, so they are
-            # held to FP32 attention; 128 requests' rows fill the gfx950
-            # core's grid in one split, as the token-major decode's do.
-            for requests, exact in ((4, False), (128, True)):
+            # Every launch reaches the records core. It rounds the FP8
+            # probabilities as the token-major decode does only where its dense
+            # core fills the grid in one split (128 requests' rows); rows split
+            # by their live keys (4 requests') or served by the row kernel (8
+            # ranks' 96 heads, from 64 rows) are held to FP32 attention.
+            for requests in (4, 128):
                 tokens = requests * 4
+                exact = requests == 128 and not gfx950_attention._use_row_records(
+                    tokens=tokens,
+                    heads=degree * _RECORDS_HEADS,
+                    q_dtype=torch.float8_e4m3fn,
+                    kv_dtype=torch.float8_e4m3fn,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                )
                 slots, lengths = _records_selection(degree, tokens, device)
                 generator = torch.Generator().manual_seed(900 + rank)
                 q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
@@ -1010,6 +1022,117 @@ def _decode_records_worker(rank, degree, rendezvous):
         dist.barrier(group=coordination)
     finally:
         dist.destroy_process_group()
+
+
+def _decode_rider_worker(rank, degree, rendezvous):
+    """Run one rank's check that the token-major decode takes the query rider.
+
+    All ``degree`` ranks call it together through ``rendezvous``; ``rank``
+    picks the device. Decoding from the rider that an owned top-k's score
+    gather lands matches decoding from the decode's own query gather, bit for
+    bit, and a query that holds every head offers no rider.
+    """
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged import dsa
+    from tokenspeed.runtime.layers.attention.dcp.placement import (
+        compact_owned_cache_slots,
+    )
+
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=degree,
+        device_id=device,
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        group = tuple(range(degree))
+        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
+        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+        process_group_manager.register_process_group("gloo", group, coordination)
+        backend = AutoBackend()
+        backend.configure(use_pynccl=False)
+        set_global_backend(backend)
+        cache = _records_cache(degree, rank, device)
+        pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=_RECORDS_HEADS,
+            head_dim=576,
+            v_head_dim=512,
+            scaling=192**-0.5,
+            logit_cap=0.0,
+        )
+        requests = 4
+        tokens = requests * 4
+        slots, lengths = _records_selection(degree, tokens, device)
+        generator = torch.Generator().manual_seed(1900 + rank)
+        q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
+        q = q.to(device=device, dtype=torch.bfloat16)
+        leaf = _decode_records_leaf(dsa, group, rank, requests, records_core=False)
+        rider = leaf.dcp_decode_query_rider(layer, q)
+        assert rider is not None
+        # Every rank's rider lands after its scores, as the score gather has it.
+        score_bytes = tokens * leaf.index_topk * 4
+        send = rider.new_zeros(score_bytes + rider.numel())
+        send[score_bytes:].view_as(rider).copy_(rider)
+        landed = send.new_empty((degree, send.numel()))
+        dist.all_gather_into_tensor(landed, send)
+        gathered = landed[:, score_bytes:].view(degree, tokens, -1)
+        owned_slots, owned_lens = compact_owned_cache_slots(
+            slots, lengths, leaf.cache_placement(layer)
+        )
+        # The token-major decode gathers its query, or reads it where an owned
+        # top-k's score gather landed its rider: bit for bit the same output.
+        gathering = leaf.forward_sparse_decode(
+            q=q,
+            layer=layer,
+            token_to_kv_pool=pool,
+            bs=requests,
+            topk_indices=slots,
+            topk_lens=lengths,
+        )
+        riding = leaf.forward_sparse_decode(
+            q=q,
+            layer=layer,
+            token_to_kv_pool=pool,
+            bs=requests,
+            topk_indices=owned_slots,
+            topk_lens=owned_lens,
+            topk_owned=True,
+            gathered_query=gathered,
+        )
+        assert torch.equal(gathering.view(torch.int16), riding.view(torch.int16))
+        # A query holding every head gathers nothing, so nothing rides.
+        every_head = SimpleNamespace(
+            **{**vars(layer), "tp_q_head_num": _RECORDS_HEADS * degree}
+        )
+        assert leaf.dcp_decode_query_rider(every_head, q.repeat(1, degree, 1)) is None
+        torch.cuda.synchronize()
+        dist.barrier(group=coordination)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_token_major_decode_takes_the_query_rider(tmp_path):
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    mp.spawn(
+        _decode_rider_worker,
+        args=(2, f"file://{tmp_path / 'rendezvous'}"),
+        nprocs=2,
+        join=True,
+    )
 
 
 @pytest.mark.parametrize("degree", [2, 8])

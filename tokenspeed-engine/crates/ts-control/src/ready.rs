@@ -24,8 +24,8 @@
 //! the claim, allocates the target blocks, and enables the first decode.
 
 mod migration;
-mod preparation;
 mod peer_retirement;
+mod preparation;
 
 /// Required control-envelope version for native peer retirement barriers.
 pub const CONTROL_VERSION: u16 = 3;
@@ -41,11 +41,15 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use ts_pd::ready::{ControlMessageIdentity, ControlMessageKind, ControlNodeIdentity,
-    ControlOperationIdentity, HandoffId, ReadyResume, ReadyShard, ReadyTransport, WriteReceipt};
+use ts_pd::ready::{
+    ControlMessageIdentity, ControlMessageKind, ControlNodeIdentity, ControlOperationIdentity,
+    HandoffId, ReadyResume, ReadyShard, ReadyTransport, WriteReceipt,
+};
 use ts_scheduler::{ForwardEvent, ForwardEventKind, ReadyKey, ReadySupply, Scheduler};
-use ts_wire::{EngineRequest, PreparationLeaseId, PreparationNoAllocation, PreparationQuiescent,
-    PreparationRetiredProof, ReadyClaim, ReadyNotice, StrOrList, TokenizedGenerateReqInput};
+use ts_wire::{
+    EngineRequest, PreparationLeaseId, PreparationNoAllocation, PreparationQuiescent,
+    PreparationRetiredProof, ReadyClaim, ReadyNotice, StrOrList, TokenizedGenerateReqInput,
+};
 
 use crate::{
     event_loop::{DataPlane, DataPlaneError, Frontend, LoopError, Ranks},
@@ -150,7 +154,12 @@ enum Message {
 }
 
 impl Message {
-    fn diagnostic_identity(&self, sender: &Node, recipient: Option<&str>, payload: &[u8]) -> ControlMessageIdentity {
+    fn diagnostic_identity(
+        &self,
+        sender: &Node,
+        recipient: Option<&str>,
+        payload: &[u8],
+    ) -> ControlMessageIdentity {
         let kind = match self {
             Self::Peer(control) => match control {
                 peer_retirement::Control::Draining => ControlMessageKind::PeerDraining,
@@ -176,29 +185,55 @@ impl Message {
             Self::PreparationConfirmed(_) => ControlMessageKind::PreparationConfirmed,
         };
         let operation = match self {
-            Self::Peer(control) => ControlOperationIdentity::PeerLifecycle { challenge: match control {
-                peer_retirement::Control::Challenge(value) | peer_retirement::Control::Present(value) => Some(*value),
-                _ => None,
-            } },
+            Self::Peer(control) => ControlOperationIdentity::PeerLifecycle {
+                challenge: match control {
+                    peer_retirement::Control::Challenge(value)
+                    | peer_retirement::Control::Present(value) => Some(*value),
+                    _ => None,
+                },
+            },
             Self::Probe { epoch } => ControlOperationIdentity::Query { epoch: *epoch },
-            Self::Available { epoch, offer } | Self::Describe { epoch, offer }
-                | Self::Description { epoch, offer, .. } => ControlOperationIdentity::Offer {
-                    epoch: *epoch, rid: offer.rid.clone(), request_generation: offer.generation,
-                    residency_id: offer.admission, ready_generation: offer.ready_generation,
-                },
-            Self::Claim { id, .. } | Self::Copied { id, .. } | Self::Accepted(id)
-                | Self::Released(id) | Self::Cancel(id) | Self::ClaimGranted(id) => ControlOperationIdentity::Handoff(id.clone()),
-            Self::PreparationRevoke(lease) | Self::PreparationConfirmed(lease)
-                | Self::PreparationReleased(PreparationRetiredProof { lease, .. }) => ControlOperationIdentity::Preparation {
-                    epoch: lease.query_epoch, rid: lease.rid.clone(), request_generation: lease.request_generation,
-                    residency_id: lease.residency_id, ready_generation: lease.ready_generation,
-                    landing_id: lease.landing_id.clone(), target_id: lease.target_id.clone(),
+            Self::Available { epoch, offer }
+            | Self::Describe { epoch, offer }
+            | Self::Description { epoch, offer, .. } => ControlOperationIdentity::Offer {
+                epoch: *epoch,
+                rid: offer.rid.clone(),
+                request_generation: offer.generation,
+                residency_id: offer.admission,
+                ready_generation: offer.ready_generation,
+            },
+            Self::Claim { id, .. }
+            | Self::Copied { id, .. }
+            | Self::Accepted(id)
+            | Self::Released(id)
+            | Self::Cancel(id)
+            | Self::ClaimGranted(id) => ControlOperationIdentity::Handoff(id.clone()),
+            Self::PreparationRevoke(lease)
+            | Self::PreparationConfirmed(lease)
+            | Self::PreparationReleased(PreparationRetiredProof { lease, .. }) => {
+                ControlOperationIdentity::Preparation {
+                    epoch: lease.query_epoch,
+                    rid: lease.rid.clone(),
+                    request_generation: lease.request_generation,
+                    residency_id: lease.residency_id,
+                    ready_generation: lease.ready_generation,
+                    landing_id: lease.landing_id.clone(),
+                    target_id: lease.target_id.clone(),
                     deadline_unix_ms: lease.deadline_unix_ms,
-                },
+                }
+            }
         };
-        ControlMessageIdentity::new(kind, ControlNodeIdentity {
-            instance: sender.instance.clone(), host: sender.address.0.clone(), port: sender.address.1,
-        }, recipient.map(str::to_owned), operation, payload)
+        ControlMessageIdentity::new(
+            kind,
+            ControlNodeIdentity {
+                instance: sender.instance.clone(),
+                host: sender.address.0.clone(),
+                port: sender.address.1,
+            },
+            recipient.map(str::to_owned),
+            operation,
+            payload,
+        )
     }
 }
 
@@ -394,8 +429,11 @@ struct PeerSend {
 }
 
 fn replica_ranks(ranks: &Ranks) -> Result<Vec<u32>, LoopError> {
-    let mut roster = ranks.replica.ranks().iter().map(|rank|
-        u32::try_from(*rank).map_err(|_| protocol("Ready rank exceeds u32")))
+    let mut roster = ranks
+        .replica
+        .ranks()
+        .iter()
+        .map(|rank| u32::try_from(*rank).map_err(|_| protocol("Ready rank exceeds u32")))
         .collect::<Result<Vec<_>, _>>()?;
     roster.sort_unstable();
     Ok(roster)
@@ -479,10 +517,23 @@ impl Coordinator {
                 .map_err(|_| "invalid Ready clock")?,
         );
         let replica_ranks = replica_ranks(ranks).map_err(|error| error.to_string())?;
-        let peer_lifecycle = peer_retirement::Peers::new(settings.peers.iter()
-            .filter(|address| *address != &leader).cloned().collect());
-        let preparations = PreparationBook::new(Node { instance: settings.instance_id.clone(),
-            address: leader, replica_ranks: replica_ranks.clone() }, replica_ranks).map_err(str::to_owned)?;
+        let peer_lifecycle = peer_retirement::Peers::new(
+            settings
+                .peers
+                .iter()
+                .filter(|address| *address != &leader)
+                .cloned()
+                .collect(),
+        );
+        let preparations = PreparationBook::new(
+            Node {
+                instance: settings.instance_id.clone(),
+                address: leader,
+                replica_ranks: replica_ranks.clone(),
+            },
+            replica_ranks,
+        )
+        .map_err(str::to_owned)?;
         Ok(Self {
             settings,
             start: Instant::now(),
@@ -508,8 +559,11 @@ impl Coordinator {
             request_bytes: 0,
             last_clock: startup_clock,
             fences: BTreeMap::new(),
-            preparations, preparation_actions: Vec::new(), preparation_error: None,
-            retirement_enrollments: Vec::new(), retirement_upgrades: Vec::new(),
+            preparations,
+            preparation_actions: Vec::new(),
+            preparation_error: None,
+            retirement_enrollments: Vec::new(),
+            retirement_upgrades: Vec::new(),
             peer_lifecycle,
             peer_sends: Vec::new(),
         })
@@ -562,31 +616,52 @@ impl Coordinator {
     /// A local pause waits for actual owners. Already-proven retirement
     /// certificates may continue awaiting peer confirmation on the CPU.
     pub(crate) fn physical_idle(&self) -> bool {
-        self.local.is_empty() && self.imports.is_empty() && self.accepted_replies.is_empty()
-            && self.preparations.physical_idle() && self.fences.is_empty()
+        self.local.is_empty()
+            && self.imports.is_empty()
+            && self.accepted_replies.is_empty()
+            && self.preparations.physical_idle()
+            && self.fences.is_empty()
     }
 
     fn resources_idle(&self) -> bool {
-        self.local.is_empty() && self.imports.is_empty() && self.accepted_replies.is_empty()
-            && self.preparations.is_idle() && self.preparation_actions.is_empty()
+        self.local.is_empty()
+            && self.imports.is_empty()
+            && self.accepted_replies.is_empty()
+            && self.preparations.is_idle()
+            && self.preparation_actions.is_empty()
             && self.fences.is_empty()
     }
 
     fn peer_resources_idle(&self, peer: &Node) -> bool {
         self.fences.is_empty()
-            && !self.local.values().any(|local| local.consumer.as_ref() == Some(peer))
+            && !self
+                .local
+                .values()
+                .any(|local| local.consumer.as_ref() == Some(peer))
             && !self.imports.values().any(|import| import.source == *peer)
-            && !self.accepted_replies.values().any(|reply| reply.source == *peer)
+            && !self
+                .accepted_replies
+                .values()
+                .any(|reply| reply.source == *peer)
             && !self.preparations.peer_pending(peer)
-            && !self.preparation_actions.iter().any(|action| action.to == *peer)
+            && !self
+                .preparation_actions
+                .iter()
+                .any(|action| action.to == *peer)
     }
 
-    fn send_peer_control<D: DataPlane, F: Frontend>(&mut self, round: &mut Round<D, F>, net: &Messenger,
-        action: peer_retirement::Action) -> Result<(), LoopError>
-    {
+    fn send_peer_control<D: DataPlane, F: Frontend>(
+        &mut self,
+        round: &mut Round<D, F>,
+        net: &Messenger,
+        action: peer_retirement::Action,
+    ) -> Result<(), LoopError> {
         let sent = net.send_peer(round, &action);
-        if !round.votes(sent.is_ok())? { self.peer_lifecycle.enqueue_failed(&action); }
-        else if let Ok(Some(ticket)) = sent { self.peer_sends.push(PeerSend { action, ticket }); }
+        if !round.votes(sent.is_ok())? {
+            self.peer_lifecycle.enqueue_failed(&action);
+        } else if let Ok(Some(ticket)) = sent {
+            self.peer_sends.push(PeerSend { action, ticket });
+        }
         Ok(())
     }
 
@@ -601,11 +676,16 @@ impl Coordinator {
         results
     }
 
-    fn progress_peer_retirement<D: DataPlane, F: Frontend>(&mut self, round: &mut Round<D, F>, net: &Messenger,
-        pending: BTreeSet<Address>) -> Result<(), LoopError>
-    {
+    fn progress_peer_retirement<D: DataPlane, F: Frontend>(
+        &mut self,
+        round: &mut Round<D, F>,
+        net: &Messenger,
+        pending: BTreeSet<Address>,
+    ) -> Result<(), LoopError> {
         if !self.peer_lifecycle.needs_progress() {
-            if !round.votes(!net.queued_any.get())? { self.peer_lifecycle.note_outgoing(); }
+            if !round.votes(!net.queued_any.get())? {
+                self.peer_lifecycle.note_outgoing();
+            }
             return Ok(());
         }
         // A cleanup receiver is rank-local. Every rank votes for every known
@@ -613,17 +693,27 @@ impl Coordinator {
         let peers: Vec<_> = self.peer_lifecycle.nodes().cloned().collect();
         let mut idle = BTreeSet::new();
         for peer in peers {
-            if round.votes(self.peer_resources_idle(&peer))? { idle.insert(peer.address); }
+            if round.votes(self.peer_resources_idle(&peer))? {
+                idle.insert(peer.address);
+            }
         }
         let own_idle = round.votes(self.resources_idle())?;
-        let actions = self.peer_lifecycle.poll(own_idle, &idle, pending).map_err(protocol)?;
-        for action in actions { self.send_peer_control(round, net, action)?; }
-        if !round.votes(!net.queued_any.get())? { self.peer_lifecycle.note_outgoing(); }
+        let actions = self
+            .peer_lifecycle
+            .poll(own_idle, &idle, pending)
+            .map_err(protocol)?;
+        for action in actions {
+            self.send_peer_control(round, net, action)?;
+        }
+        if !round.votes(!net.queued_any.get())? {
+            self.peer_lifecycle.note_outgoing();
+        }
         Ok(())
     }
 
     fn record_count(&self) -> usize {
-        self.preparations.record_count() + self.local.len()
+        self.preparations.record_count()
+            + self.local.len()
             + self.imports.len()
             + self
                 .accepted_replies
@@ -833,7 +923,8 @@ impl Coordinator {
     }
 
     pub(crate) fn session_has_resources(&self, rid: &str) -> bool {
-        self.local.contains_key(rid) || self.imports.contains_key(rid)
+        self.local.contains_key(rid)
+            || self.imports.contains_key(rid)
             || self.accepted_replies.contains_key(rid)
             || self.fences.keys().any(|(id, _)| id == rid)
             || self.preparations.has_request_resources(rid)
@@ -888,7 +979,8 @@ impl Coordinator {
             rid.to_owned(),
             Local {
                 input,
-                admission: None, retirement_nonce: request.retirement_nonce.clone(),
+                admission: None,
+                retirement_nonce: request.retirement_nonce.clone(),
                 generation,
                 deadline,
                 reply_route: reply_route.to_owned(),
@@ -913,9 +1005,16 @@ impl Coordinator {
 
     pub(crate) fn release(&mut self, rid: &str, transport: &mut dyn ReadyTransport) {
         if let Some(local) = self.local.remove(rid) {
-            let reason = if local.cancelled || local.failure.is_some() { CloseReason::Cancelled } else { CloseReason::Completed };
+            let reason = if local.cancelled || local.failure.is_some() {
+                CloseReason::Cancelled
+            } else {
+                CloseReason::Completed
+            };
             for admission in self.preparations.source_admissions(rid) {
-                match self.preparations.close(rid, admission, reason, self.last_clock) {
+                match self
+                    .preparations
+                    .close(rid, admission, reason, self.last_clock)
+                {
                     Ok(actions) => self.preparation_actions.extend(actions),
                     Err(error) => self.preparation_error = Some(error.to_owned()),
                 }
@@ -928,13 +1027,22 @@ impl Coordinator {
         transport.forget_ready(rid);
     }
 
-    pub(crate) fn instance_id(&self) -> &str { &self.settings.instance_id }
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.settings.instance_id
+    }
 
     pub(crate) fn retirement_claim(&self, rid: &str, admission: u64) -> Option<ReadyClaim> {
-        self.local.get(rid).and_then(|local| local.claim.as_ref())
+        self.local
+            .get(rid)
+            .and_then(|local| local.claim.as_ref())
             .filter(|id| id.residency_id == admission)
-            .or_else(|| self.imports.get(rid).filter(|import| import.id.reservation_id == admission)
-                .map(|import| &import.id)).map(wire)
+            .or_else(|| {
+                self.imports
+                    .get(rid)
+                    .filter(|import| import.id.reservation_id == admission)
+                    .map(|import| &import.id)
+            })
+            .map(wire)
     }
 
     pub(crate) fn take_retirement_enrollments(&mut self) -> Vec<crate::retirement::Enrollment> {
@@ -947,8 +1055,14 @@ impl Coordinator {
 
     pub(crate) fn request_retirement_pending(&self, rid: &str, admission: u64) -> bool {
         self.preparations.pending(rid, admission)
-            || self.local.get(rid).is_some_and(|local| local.admission == Some(admission))
-            || self.imports.get(rid).is_some_and(|import| import.id.reservation_id == admission)
+            || self
+                .local
+                .get(rid)
+                .is_some_and(|local| local.admission == Some(admission))
+            || self
+                .imports
+                .get(rid)
+                .is_some_and(|import| import.id.reservation_id == admission)
             || self.fences.contains_key(&(rid.to_owned(), admission))
     }
 
@@ -959,14 +1073,23 @@ impl Coordinator {
         }
     }
 
-    pub(crate) fn take_retired_preparations(&mut self, rid: &str, admission: u64)
-        -> Result<Vec<PreparationRetiredProof>, String>
-    {
-        self.preparations.take_source_proofs(rid, admission).map_err(str::to_owned)
+    pub(crate) fn take_retired_preparations(
+        &mut self,
+        rid: &str,
+        admission: u64,
+    ) -> Result<Vec<PreparationRetiredProof>, String> {
+        self.preparations
+            .take_source_proofs(rid, admission)
+            .map_err(str::to_owned)
     }
 
-    fn publish_preparations<D: DataPlane, F: Frontend>(&mut self, round: &Round<D, F>, net: &Messenger) {
-        self.preparation_actions.extend(self.preparations.poll(self.last_clock));
+    fn publish_preparations<D: DataPlane, F: Frontend>(
+        &mut self,
+        round: &Round<D, F>,
+        net: &Messenger,
+    ) {
+        self.preparation_actions
+            .extend(self.preparations.poll(self.last_clock));
         for action in std::mem::take(&mut self.preparation_actions) {
             let message = match action.kind {
                 ActionKind::Revoke(lease) => Message::PreparationRevoke(lease),
@@ -978,26 +1101,49 @@ impl Coordinator {
     }
 
     /// Agree the same closed identity before certifying an unallocated lease.
-    fn reject_preparation<D: DataPlane, F: Frontend>(&mut self, round: &mut Round<D, F>, peer: &Node,
-        lease: PreparationLeaseId, quiescent: bool, now: u64) -> Result<(), LoopError>
-    {
-        let (revocation, actions) = self.preparations.revoke(peer, lease.clone(), now).map_err(protocol)?;
+    fn reject_preparation<D: DataPlane, F: Frontend>(
+        &mut self,
+        round: &mut Round<D, F>,
+        peer: &Node,
+        lease: PreparationLeaseId,
+        quiescent: bool,
+        now: u64,
+    ) -> Result<(), LoopError> {
+        let (revocation, actions) = self
+            .preparations
+            .revoke(peer, lease.clone(), now)
+            .map_err(protocol)?;
         self.preparation_actions.extend(actions);
         // The leader's inbox is replicated, but the resulting lease plan is also
         // checked before any conditional collective or cancellation can diverge.
-        let plan = serde_json::to_vec(&(&lease, revocation.admission, revocation.released,
-            revocation.needs_no_allocation, revocation.needs_quiescent,
-            self.preparations.closed_query_epoch(peer))).map_err(protocol)?;
+        let plan = serde_json::to_vec(&(
+            &lease,
+            revocation.admission,
+            revocation.released,
+            revocation.needs_no_allocation,
+            revocation.needs_quiescent,
+            self.preparations.closed_query_epoch(peer),
+        ))
+        .map_err(protocol)?;
         let plans = round.ranks.mesh.all_gather(&round.ranks.replica, &plan)?;
         if plans.iter().any(|value| value != &plan) {
-            return Err(protocol("preparation revocation plans differ across replica ranks"));
+            return Err(protocol(
+                "preparation revocation plans differ across replica ranks",
+            ));
         }
-        if revocation.released { return Ok(()); }
+        if revocation.released {
+            return Ok(());
+        }
         if let Some(admission) = revocation.admission {
-            if let Some(import) = self.imports.get_mut(&lease.rid).filter(|import|
-                import.lease == lease && import.id.reservation_id == admission) {
+            if let Some(import) = self
+                .imports
+                .get_mut(&lease.rid)
+                .filter(|import| import.lease == lease && import.id.reservation_id == admission)
+            {
                 import.cancelled = true;
-                import.failure.get_or_insert(Failure::cancelled(import.stage.phase()));
+                import
+                    .failure
+                    .get_or_insert(Failure::cancelled(import.stage.phase()));
                 round.outputs.mark_abort(&lease.rid, false);
             }
             return Ok(());
@@ -1006,23 +1152,41 @@ impl Coordinator {
             return Err(protocol("preparation sealing differs across replica ranks"));
         }
         let action = if quiescent || revocation.needs_quiescent {
-            self.preparations.quiescent(peer, &lease, PreparationQuiescent {
-                observer_id: self.settings.instance_id.clone(), replica_ranks: replica_ranks(round.ranks)?,
-                closed_query_epoch: self.preparations.closed_query_epoch(peer), remaining: Default::default(),
-                observed_at_unix_ms: now,
-            }, now).map_err(protocol)?
+            self.preparations
+                .quiescent(
+                    peer,
+                    &lease,
+                    PreparationQuiescent {
+                        observer_id: self.settings.instance_id.clone(),
+                        replica_ranks: replica_ranks(round.ranks)?,
+                        closed_query_epoch: self.preparations.closed_query_epoch(peer),
+                        remaining: Default::default(),
+                        observed_at_unix_ms: now,
+                    },
+                    now,
+                )
+                .map_err(protocol)?
         } else {
-            self.preparations.no_allocation(peer, &lease, PreparationNoAllocation {
-                observer_id: self.settings.instance_id.clone(), replica_ranks: replica_ranks(round.ranks)?,
-                observed_at_unix_ms: now,
-            }, now).map_err(protocol)?
+            self.preparations
+                .no_allocation(
+                    peer,
+                    &lease,
+                    PreparationNoAllocation {
+                        observer_id: self.settings.instance_id.clone(),
+                        replica_ranks: replica_ranks(round.ranks)?,
+                        observed_at_unix_ms: now,
+                    },
+                    now,
+                )
+                .map_err(protocol)?
         };
         self.preparation_actions.push(action);
         Ok(())
     }
 
     fn pull_enabled(&self, elapsed: u64) -> bool {
-        !self.draining && self.accepts_new_transfers()
+        !self.draining
+            && self.accepts_new_transfers()
             && !self.service_paused
             && !self.manual_pause
             && self
@@ -1167,9 +1331,16 @@ impl<D: DataPlane, F: Frontend> Round<'_, D, F> {
         self.ranks.replica.index() == 0
     }
 
-    fn announce(&mut self, id: &HandoffId, kind: &str, route: &str, retirement_nonce: Option<&str>) {
+    fn announce(
+        &mut self,
+        id: &HandoffId,
+        kind: &str,
+        route: &str,
+        retirement_nonce: Option<&str>,
+    ) {
         if self.leader() {
-            self.frontend.ready(notice(id, kind, route, retirement_nonce));
+            self.frontend
+                .ready(notice(id, kind, route, retirement_nonce));
         }
     }
 
@@ -1183,7 +1354,8 @@ impl<D: DataPlane, F: Frontend> Round<'_, D, F> {
         retirement_nonce: Option<&str>,
     ) {
         if self.leader() {
-            self.frontend.ready(stage.notice(id, route, kind, observer, retirement_nonce));
+            self.frontend
+                .ready(stage.notice(id, route, kind, observer, retirement_nonce));
         }
     }
 
@@ -1282,11 +1454,17 @@ impl Messenger<'_> {
         match serde_json::to_vec(&envelope)
             .map_err(|e| e.to_string())
             .and_then(|bytes| {
-                let identity = envelope.message.diagnostic_identity(&envelope.sender, envelope.recipient.as_deref(), &bytes);
+                let identity = envelope.message.diagnostic_identity(
+                    &envelope.sender,
+                    envelope.recipient.as_deref(),
+                    &bytes,
+                );
                 round.transport.send_control(&to.0, to.1, bytes, identity)
-            })
-        {
-            Ok(()) => { self.queued_any.set(true); true },
+            }) {
+            Ok(()) => {
+                self.queued_any.set(true);
+                true
+            }
             Err(error) => {
                 tracing::warn!(%error,"Decode Ready control enqueue failed");
                 false
@@ -1294,19 +1472,42 @@ impl Messenger<'_> {
         }
     }
 
-    fn send_peer<D: DataPlane, F: Frontend>(&self, round: &Round<D, F>, action: &peer_retirement::Action)
-        -> Result<Option<ts_pd::ready::ControlSendTicket>, String>
-    {
-        if !round.leader() { return Ok(None); }
-        let envelope = Envelope { version: CONTROL_VERSION, compatibility: self.compatibility.into(),
-            sender: self.node.clone(), recipient: action.recipient.clone(),
-            message: Message::Peer(action.control.clone()), failure: None };
-        let result = serde_json::to_vec(&envelope).map_err(|error| error.to_string()).and_then(|bytes| {
-            let identity = envelope.message.diagnostic_identity(&envelope.sender, envelope.recipient.as_deref(), &bytes);
-            round.transport.send_control_tracked(&action.address.0, action.address.1, bytes, identity)
-        });
+    fn send_peer<D: DataPlane, F: Frontend>(
+        &self,
+        round: &Round<D, F>,
+        action: &peer_retirement::Action,
+    ) -> Result<Option<ts_pd::ready::ControlSendTicket>, String> {
+        if !round.leader() {
+            return Ok(None);
+        }
+        let envelope = Envelope {
+            version: CONTROL_VERSION,
+            compatibility: self.compatibility.into(),
+            sender: self.node.clone(),
+            recipient: action.recipient.clone(),
+            message: Message::Peer(action.control.clone()),
+            failure: None,
+        };
+        let result = serde_json::to_vec(&envelope)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                let identity = envelope.message.diagnostic_identity(
+                    &envelope.sender,
+                    envelope.recipient.as_deref(),
+                    &bytes,
+                );
+                round.transport.send_control_tracked(
+                    &action.address.0,
+                    action.address.1,
+                    bytes,
+                    identity,
+                )
+            });
         match result {
-            Ok(ticket) => { self.queued_any.set(true); Ok(Some(ticket)) },
+            Ok(ticket) => {
+                self.queued_any.set(true);
+                Ok(Some(ticket))
+            }
             Err(error) => {
                 tracing::warn!(%error, peer_host=%action.address.0, peer_port=action.address.1,
                     "Decode Ready peer retirement enqueue failed");
@@ -1341,7 +1542,9 @@ impl Coordinator {
         &mut self,
         round: &mut Round<D, F>,
     ) -> Result<(), LoopError> {
-        if let Some(error) = self.preparation_error.take() { return Err(protocol(error)); }
+        if let Some(error) = self.preparation_error.take() {
+            return Err(protocol(error));
+        }
         let mut writes = round.transport.poll_writes();
         writes.append(&mut self.failures);
         let mut fenced = Vec::new();
@@ -1366,9 +1569,19 @@ impl Coordinator {
         let candidates_digest = digest.finish();
         let peer_send_results = self.take_peer_send_results();
         let local = Report {
-            pending_control: self.settings.peers.iter().filter(|peer|
-                round.transport.control_pending(&peer.0, peer.1)
-                    || self.peer_sends.iter().any(|sent| sent.action.address == **peer)).cloned().collect(),
+            pending_control: self
+                .settings
+                .peers
+                .iter()
+                .filter(|peer| {
+                    round.transport.control_pending(&peer.0, peer.1)
+                        || self
+                            .peer_sends
+                            .iter()
+                            .any(|sent| sent.action.address == **peer)
+                })
+                .cloned()
+                .collect(),
             peer_send_results,
             supply: [
                 local_supply.free_execution,
@@ -1456,7 +1669,10 @@ impl Coordinator {
         let elapsed = reports[0].elapsed_ms;
         self.last_clock = self.last_clock.max(now);
         let now = self.last_clock;
-        round.admission_sessions.advance_clock(now).map_err(protocol)?;
+        round
+            .admission_sessions
+            .advance_clock(now)
+            .map_err(protocol)?;
         let fingerprint = self.settings.compatibility_id.clone();
         let messenger = Messenger {
             queued_any: std::cell::Cell::new(false),
@@ -1679,8 +1895,11 @@ impl Coordinator {
                 continue;
             }
             // A local exclusive winner also closes every published remote offer.
-            self.preparation_actions.extend(self.preparations.close(&offer.rid, offer.admission,
-                CloseReason::Completed, now).map_err(protocol)?);
+            self.preparation_actions.extend(
+                self.preparations
+                    .close(&offer.rid, offer.admission, CloseReason::Completed, now)
+                    .map_err(protocol)?,
+            );
             let local = self.local.get_mut(&offer.rid).expect("candidate record");
             local.claim = Some(id.clone());
             // This candidate just left offers. Its new local handshake must
@@ -1689,33 +1908,73 @@ impl Coordinator {
             if let Some(metrics) = &round.metrics {
                 metrics.record_ready_claim(ts_metrics::ClaimExecutor::Local);
             }
-            round.announce(&id, "ClaimConfirmed", &local.reply_route, local.retirement_nonce.as_deref());
-            round.announce(&id, "ExecutorHello", &local.reply_route, local.retirement_nonce.as_deref());
+            round.announce(
+                &id,
+                "ClaimConfirmed",
+                &local.reply_route,
+                local.retirement_nonce.as_deref(),
+            );
+            round.announce(
+                &id,
+                "ExecutorHello",
+                &local.reply_route,
+                local.retirement_nonce.as_deref(),
+            );
         }
         let imports_before = self.imports.len();
         for raw in inbox {
             let Ok(env) = serde_json::from_slice::<Envelope>(&raw) else {
                 if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::debug!(event="pd_control_receive_rejected", receiver_instance=messenger.node.instance,
-                        payload_sha256=ControlMessageIdentity::digest_payload(&raw), reason="malformed_envelope",
-                        "Ready control envelope rejected");
+                    tracing::debug!(
+                        event = "pd_control_receive_rejected",
+                        receiver_instance = messenger.node.instance,
+                        payload_sha256 = ControlMessageIdentity::digest_payload(&raw),
+                        reason = "malformed_envelope",
+                        "Ready control envelope rejected"
+                    );
                 }
                 continue;
             };
-            let ignored = if env.version != CONTROL_VERSION { Some("version_mismatch") }
-                else if env.compatibility != fingerprint { Some("compatibility_mismatch") }
-                else if env.sender.replica_ranks.is_empty() || !env.sender.replica_ranks.windows(2).all(|pair| pair[0] < pair[1]) { Some("invalid_peer_roster") }
-                else if env.sender.instance == messenger.node.instance { Some("self_sender") }
-                else if !self.settings.peers.contains(&env.sender.address) { Some("unconfigured_peer") }
-                else if env.recipient.as_ref().is_some_and(|r| r != &messenger.node.instance) { Some("recipient_incarnation_mismatch") }
-                else { None };
+            let ignored = if env.version != CONTROL_VERSION {
+                Some("version_mismatch")
+            } else if env.compatibility != fingerprint {
+                Some("compatibility_mismatch")
+            } else if env.sender.replica_ranks.is_empty()
+                || !env
+                    .sender
+                    .replica_ranks
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1])
+            {
+                Some("invalid_peer_roster")
+            } else if env.sender.instance == messenger.node.instance {
+                Some("self_sender")
+            } else if !self.settings.peers.contains(&env.sender.address) {
+                Some("unconfigured_peer")
+            } else if env
+                .recipient
+                .as_ref()
+                .is_some_and(|r| r != &messenger.node.instance)
+            {
+                Some("recipient_incarnation_mismatch")
+            } else {
+                None
+            };
             if tracing::enabled!(tracing::Level::DEBUG) {
-                env.message.diagnostic_identity(&env.sender, env.recipient.as_deref(), &raw)
-                    .record_received(&messenger.node.instance, ignored.unwrap_or("passed_envelope_checks"));
+                env.message
+                    .diagnostic_identity(&env.sender, env.recipient.as_deref(), &raw)
+                    .record_received(
+                        &messenger.node.instance,
+                        ignored.unwrap_or("passed_envelope_checks"),
+                    );
             }
-            if ignored.is_some() { continue; }
+            if ignored.is_some() {
+                continue;
+            }
             if let Message::Peer(peer_retirement::Control::Present(challenge)) = &env.message {
-                let local_idle = self.peer_lifecycle.current(&env.sender.address)
+                let local_idle = self
+                    .peer_lifecycle
+                    .current(&env.sender.address)
                     .is_some_and(|previous| self.peer_resources_idle(previous));
                 let idle = round.votes(local_idle)?;
                 if !self.peer_lifecycle.confirm(&env.sender, *challenge, idle) {
@@ -1724,17 +1983,28 @@ impl Coordinator {
                 }
                 continue;
             }
-            let remote_intent = matches!(&env.message, Message::Peer(peer_retirement::Control::Draining));
-            let (known, discovery) = self.peer_lifecycle.observe(&env.sender, remote_intent).map_err(protocol)?;
+            let remote_intent = matches!(
+                &env.message,
+                Message::Peer(peer_retirement::Control::Draining)
+            );
+            let (known, discovery) = self
+                .peer_lifecycle
+                .observe(&env.sender, remote_intent)
+                .map_err(protocol)?;
             if let Some(discovery) = discovery {
                 self.send_peer_control(round, &messenger, discovery)?;
             }
             if !known {
                 // Both endpoints may be discovering a new incarnation at the
                 // same time. Replying to its challenge cannot replace a member.
-                if let Message::Peer(control @ peer_retirement::Control::Challenge(_)) = env.message {
+                if let Message::Peer(control @ peer_retirement::Control::Challenge(_)) = env.message
+                {
                     let idle = round.votes(self.peer_resources_idle(&env.sender))?;
-                    if let Some(response) = self.peer_lifecycle.receive(&env.sender, control, idle).map_err(protocol)? {
+                    if let Some(response) = self
+                        .peer_lifecycle
+                        .receive(&env.sender, control, idle)
+                        .map_err(protocol)?
+                    {
                         self.send_peer_control(round, &messenger, response)?;
                     }
                 }
@@ -1742,17 +2012,37 @@ impl Coordinator {
             }
             if let Message::Peer(control) = env.message {
                 let idle = round.votes(self.peer_resources_idle(&env.sender))?;
-                let response = self.peer_lifecycle.receive(&env.sender, control, idle).map_err(protocol)?;
+                let response = self
+                    .peer_lifecycle
+                    .receive(&env.sender, control, idle)
+                    .map_err(protocol)?;
                 if !self.peer_lifecycle.available(&env.sender.address)
-                    && self.query.as_ref().is_some_and(|query| query.asked.contains(&env.sender.address)) {
+                    && self
+                        .query
+                        .as_ref()
+                        .is_some_and(|query| query.asked.contains(&env.sender.address))
+                {
                     self.query = None;
                 }
-                if let Some(response) = response { self.send_peer_control(round, &messenger, response)?; }
+                if let Some(response) = response {
+                    self.send_peer_control(round, &messenger, response)?;
+                }
                 continue;
             }
-            let cleanup = matches!(&env.message, Message::PreparationRevoke(_) | Message::PreparationReleased(_)
-                | Message::PreparationConfirmed(_) | Message::Cancel(_) | Message::Released(_));
-            if !self.peer_lifecycle.ordinary_messages_allowed(&env.sender, cleanup) { continue; }
+            let cleanup = matches!(
+                &env.message,
+                Message::PreparationRevoke(_)
+                    | Message::PreparationReleased(_)
+                    | Message::PreparationConfirmed(_)
+                    | Message::Cancel(_)
+                    | Message::Released(_)
+            );
+            if !self
+                .peer_lifecycle
+                .ordinary_messages_allowed(&env.sender, cleanup)
+            {
+                continue;
+            }
             self.receive(
                 round,
                 &messenger,
@@ -1843,8 +2133,11 @@ impl Coordinator {
             && self.pull_enabled(elapsed)
             && !self.settings.peers.is_empty()
             && self.deficit(&supply, offers.len()) > 0
-            && self.settings.peers.iter().any(|peer| peer != &messenger.node.address
-                && self.peer_lifecycle.available(peer))
+            && self
+                .settings
+                .peers
+                .iter()
+                .any(|peer| peer != &messenger.node.address && self.peer_lifecycle.available(peer))
         {
             self.epoch = self
                 .epoch
@@ -1854,7 +2147,10 @@ impl Coordinator {
             for _ in 0..self.settings.peers.len().min(2) {
                 let peer = self.settings.peers[self.cursor % self.settings.peers.len()].clone();
                 self.cursor = self.cursor.wrapping_add(1);
-                if peer != messenger.node.address && !asked.contains(&peer) && self.peer_lifecycle.available(&peer) {
+                if peer != messenger.node.address
+                    && !asked.contains(&peer)
+                    && self.peer_lifecycle.available(&peer)
+                {
                     messenger.send(round, &peer, None, Message::Probe { epoch: self.epoch });
                     asked.push(peer);
                 }
@@ -1871,14 +2167,34 @@ impl Coordinator {
         Ok(())
     }
 
-    fn record_import_grant<D: DataPlane, F: Frontend>(&mut self, round: &mut Round<D, F>, peer: &Node, id: &HandoffId) {
-        let Some(import) = self.imports.get_mut(&id.rid).filter(|import| import.id == *id
-            && import.source.instance == peer.instance && import.source.address == peer.address) else { return; };
+    fn record_import_grant<D: DataPlane, F: Frontend>(
+        &mut self,
+        round: &mut Round<D, F>,
+        peer: &Node,
+        id: &HandoffId,
+    ) {
+        let Some(import) = self.imports.get_mut(&id.rid).filter(|import| {
+            import.id == *id
+                && import.source.instance == peer.instance
+                && import.source.address == peer.address
+        }) else {
+            return;
+        };
         if !std::mem::replace(&mut import.granted, true) {
-            self.retirement_upgrades.push(crate::retirement::Enrollment { rid: id.rid.clone(),
-                admission: id.reservation_id, retirement_nonce: import.original_retirement_nonce.clone(), claim: Some(wire(id)) });
+            self.retirement_upgrades
+                .push(crate::retirement::Enrollment {
+                    rid: id.rid.clone(),
+                    admission: id.reservation_id,
+                    retirement_nonce: import.original_retirement_nonce.clone(),
+                    claim: Some(wire(id)),
+                });
             if import.original_retirement_nonce.is_some() {
-                round.announce(id, "RetirementEnrolled", &import.reply_route, import.original_retirement_nonce.as_deref());
+                round.announce(
+                    id,
+                    "RetirementEnrolled",
+                    &import.reply_route,
+                    import.original_retirement_nonce.as_deref(),
+                );
             }
         }
     }
@@ -1899,8 +2215,11 @@ impl Coordinator {
     ) -> Result<(), LoopError> {
         match message {
             Message::Probe { epoch }
-                if !self.draining && self.peer_lifecycle.available(&peer.address)
-                    && self.accepts_new_transfers() && !self.service_paused && !self.manual_pause =>
+                if !self.draining
+                    && self.peer_lifecycle.available(&peer.address)
+                    && self.accepts_new_transfers()
+                    && !self.service_paused
+                    && !self.manual_pause =>
             {
                 let sibling = self.settings.local_peers.contains(&peer.address);
                 if let Some(offer) = offers.iter().find(|o| {
@@ -1918,7 +2237,9 @@ impl Coordinator {
                     );
                 }
             }
-            Message::Available { epoch, offer } if self.pull_enabled(elapsed) && self.peer_lifecycle.available(&peer.address) => {
+            Message::Available { epoch, offer }
+                if self.pull_enabled(elapsed) && self.peer_lifecycle.available(&peer.address) =>
+            {
                 if let Some(query) = &mut self.query {
                     if query.epoch == epoch
                         && query.selected.is_none()
@@ -1933,7 +2254,9 @@ impl Coordinator {
                 }
             }
             Message::Describe { epoch, offer }
-                if !self.draining && self.peer_lifecycle.available(&peer.address) && self.accepts_new_transfers()
+                if !self.draining
+                    && self.peer_lifecycle.available(&peer.address)
+                    && self.accepts_new_transfers()
                     && !self.service_paused
                     && !self.manual_pause
                     && offers.contains(&offer) =>
@@ -1966,14 +2289,27 @@ impl Coordinator {
                     fingerprint: net.compatibility.into(),
                 };
                 if let Some(source) = round.shards(&offer.rid)? {
-                    let lease = PreparationLeaseId { rid: offer.rid.clone(), request_generation: offer.generation,
-                        landing_id: net.node.instance.clone(), residency_id: offer.admission,
-                        ready_generation: offer.ready_generation, target_id: peer.instance.clone(),
-                        query_epoch: epoch, deadline_unix_ms: local.deadline };
-                    if self.preparations.source_epoch_closed(peer, epoch) { return Ok(()); }
+                    let lease = PreparationLeaseId {
+                        rid: offer.rid.clone(),
+                        request_generation: offer.generation,
+                        landing_id: net.node.instance.clone(),
+                        residency_id: offer.admission,
+                        ready_generation: offer.ready_generation,
+                        target_id: peer.instance.clone(),
+                        query_epoch: epoch,
+                        deadline_unix_ms: local.deadline,
+                    };
+                    if self.preparations.source_epoch_closed(peer, epoch) {
+                        return Ok(());
+                    }
                     if self.record_count() >= self.settings.max_pending_requests
-                        && !self.preparations.has_source(&lease, peer) { return Ok(()); }
-                    self.preparations.register(lease.clone(), peer.clone(), peer.replica_ranks.clone()).map_err(protocol)?;
+                        && !self.preparations.has_source(&lease, peer)
+                    {
+                        return Ok(());
+                    }
+                    self.preparations
+                        .register(lease.clone(), peer.clone(), peer.replica_ranks.clone())
+                        .map_err(protocol)?;
                     net.reply(
                         round,
                         peer,
@@ -1994,18 +2330,34 @@ impl Coordinator {
                 resume,
                 source,
             } => {
-                if lease.rid != offer.rid || lease.request_generation != offer.generation
-                    || lease.residency_id != offer.admission || lease.ready_generation != offer.ready_generation
-                    || lease.query_epoch != epoch || lease.deadline_unix_ms != resume.deadline_unix_ms
-                { return Err(protocol("Description lease does not match its continuation")); }
-                let matches = !round.admission_sessions.is_closed(&offer.rid, offer.generation)
-                    && self.pull_enabled(elapsed) && self.query.as_ref().is_some_and(|query| {
-                    query.epoch == epoch
-                        && query.selected.as_ref().is_some_and(|(p, o)| {
-                            p.address == peer.address && p.instance == peer.instance && o == &offer
-                        })
-                });
-                match self.preparations.description(peer, lease.clone(), matches).map_err(protocol)? {
+                if lease.rid != offer.rid
+                    || lease.request_generation != offer.generation
+                    || lease.residency_id != offer.admission
+                    || lease.ready_generation != offer.ready_generation
+                    || lease.query_epoch != epoch
+                    || lease.deadline_unix_ms != resume.deadline_unix_ms
+                {
+                    return Err(protocol(
+                        "Description lease does not match its continuation",
+                    ));
+                }
+                let matches = !round
+                    .admission_sessions
+                    .is_closed(&offer.rid, offer.generation)
+                    && self.pull_enabled(elapsed)
+                    && self.query.as_ref().is_some_and(|query| {
+                        query.epoch == epoch
+                            && query.selected.as_ref().is_some_and(|(p, o)| {
+                                p.address == peer.address
+                                    && p.instance == peer.instance
+                                    && o == &offer
+                            })
+                    });
+                match self
+                    .preparations
+                    .description(peer, lease.clone(), matches)
+                    .map_err(protocol)?
+                {
                     DescriptionDecision::Existing { .. } => return Ok(()),
                     DescriptionDecision::ClosedNeedsQuiescent => {
                         self.reject_preparation(round, peer, lease, true, now)?;
@@ -2082,11 +2434,20 @@ impl Coordinator {
                 let reservation = admission.state.admission;
                 let id = claim(&offer, &peer.instance, &net.node.instance, reservation);
                 let original_retirement_nonce = admission.state.retirement_nonce.take();
-                round.admission_sessions.mark_request_admitted(&session_input, reservation).map_err(protocol)?;
-                self.preparations.assign_admission(&lease, reservation).map_err(protocol)?;
-                self.retirement_enrollments.push(crate::retirement::Enrollment {
-                    rid: offer.rid.clone(), admission: reservation, retirement_nonce: None, claim: Some(wire(&id)),
-                });
+                round
+                    .admission_sessions
+                    .mark_request_admitted(&session_input, reservation)
+                    .map_err(protocol)?;
+                self.preparations
+                    .assign_admission(&lease, reservation)
+                    .map_err(protocol)?;
+                self.retirement_enrollments
+                    .push(crate::retirement::Enrollment {
+                        rid: offer.rid.clone(),
+                        admission: reservation,
+                        retirement_nonce: None,
+                        claim: Some(wire(&id)),
+                    });
                 admission.spec.admission_id = reservation;
                 admission.spec.imported_ready = true;
                 admission.spec.max_cached_prefix_tokens = 0;
@@ -2109,7 +2470,10 @@ impl Coordinator {
                 self.imports.insert(
                     offer.rid.clone(),
                     Import {
-                        id: id.clone(), lease, original_retirement_nonce, granted: false,
+                        id: id.clone(),
+                        lease,
+                        original_retirement_nonce,
+                        granted: false,
                         source: peer.clone(),
                         stage: ImportStage::Preparing,
                         resume,
@@ -2131,11 +2495,20 @@ impl Coordinator {
                 round.admissions.push((*admission, capacity));
                 self.backoff_ms = 10;
             }
-            Message::Claim { lease, id, destination } => {
-                if lease.rid != id.rid || lease.request_generation != id.request_generation
-                    || lease.landing_id != id.landing_id || lease.residency_id != id.residency_id
-                    || lease.ready_generation != id.ready_generation || lease.target_id != id.executor_id
-                { return Err(protocol("Claim does not match its preparation lease")); }
+            Message::Claim {
+                lease,
+                id,
+                destination,
+            } => {
+                if lease.rid != id.rid
+                    || lease.request_generation != id.request_generation
+                    || lease.landing_id != id.landing_id
+                    || lease.residency_id != id.residency_id
+                    || lease.ready_generation != id.ready_generation
+                    || lease.target_id != id.executor_id
+                {
+                    return Err(protocol("Claim does not match its preparation lease"));
+                }
                 if id.executor_id != peer.instance || id.landing_id != net.node.instance {
                     return Ok(());
                 }
@@ -2223,9 +2596,14 @@ impl Coordinator {
                     self.decline(round, net, peer, id);
                     return Ok(());
                 }
-                self.preparations.mark_winner(&lease, peer, id.reservation_id).map_err(protocol)?;
-                self.preparation_actions.extend(self.preparations.close(&id.rid, id.residency_id,
-                    CloseReason::Completed, now).map_err(protocol)?);
+                self.preparations
+                    .mark_winner(&lease, peer, id.reservation_id)
+                    .map_err(protocol)?;
+                self.preparation_actions.extend(
+                    self.preparations
+                        .close(&id.rid, id.residency_id, CloseReason::Completed, now)
+                        .map_err(protocol)?,
+                );
                 net.reply(round, peer, Message::ClaimGranted(id.clone()));
                 let local = self.local.get_mut(rid).expect("source present");
                 local.claim = Some(id.clone());
@@ -2259,13 +2637,19 @@ impl Coordinator {
                     });
                 }
             }
-            Message::ClaimGranted(id) => { self.record_import_grant(round, peer, &id); }
+            Message::ClaimGranted(id) => {
+                self.record_import_grant(round, peer, &id);
+            }
             Message::PreparationRevoke(lease) => {
                 let quiescent = self.preparations.closed_query_epoch(peer) >= lease.query_epoch;
                 self.reject_preparation(round, peer, lease, quiescent, now)?;
             }
             Message::PreparationReleased(proof) => {
-                self.preparation_actions.push(self.preparations.receive_released(peer, proof).map_err(protocol)?);
+                self.preparation_actions.push(
+                    self.preparations
+                        .receive_released(peer, proof)
+                        .map_err(protocol)?,
+                );
             }
             Message::PreparationConfirmed(lease) => {
                 self.preparations.confirm(peer, &lease).map_err(protocol)?;
@@ -2273,7 +2657,9 @@ impl Coordinator {
             Message::Copied { id, success } => {
                 // Success is also positive exclusive-grant evidence if the
                 // earlier idempotent notification was lost at the PD socket.
-                if success { self.record_import_grant(round, peer, &id); }
+                if success {
+                    self.record_import_grant(round, peer, &id);
+                }
                 let Some(import) = self.imports.get_mut(&id.rid).filter(|i| {
                     i.id == id
                         && i.source.instance == peer.instance
@@ -2559,7 +2945,12 @@ impl Coordinator {
                         if local.accepted {
                             // The executor already owns the definitive output outcome.
                             if !std::mem::replace(&mut local.failure_reported, true) {
-                                round.announce(id, "Failed", &local.reply_route, local.retirement_nonce.as_deref());
+                                round.announce(
+                                    id,
+                                    "Failed",
+                                    &local.reply_route,
+                                    local.retirement_nonce.as_deref(),
+                                );
                             }
                         } else {
                             let failure = local

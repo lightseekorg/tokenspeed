@@ -33,7 +33,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=150, suite="runtime-2gpu")
+register_cuda_ci(est_time=150, suite="runtime-2gpu", exclusive_group="process-groups")
 
 _HIDDEN, _SHARD, _MAX_ROWS = 256, 64, 1024
 

@@ -21,8 +21,8 @@
 //! Admission-session wire roundtrips and strict native proof validation.
 
 use ts_wire::{
-    AdmissionSealReply, AdmissionSealRequest, EngineOutput, EngineRequest, RequestAdmissionSession,
-    RequestNotSubmitted, RetirementResources, decode_frames, encode_frames,
+    decode_frames, encode_frames, AdmissionSealReply, AdmissionSealRequest, EngineOutput,
+    EngineRequest, RequestAdmissionSession, RequestNotSubmitted, RetirementResources,
 };
 
 fn session() -> RequestAdmissionSession {
@@ -96,37 +96,29 @@ fn a_not_submitted_proof_requires_every_resource_class_and_a_complete_rank_roste
             ..Default::default()
         },
     ] {
-        assert!(
-            !RequestNotSubmitted {
-                remaining,
-                ..proof()
-            }
-            .is_valid()
-        );
+        assert!(!RequestNotSubmitted {
+            remaining,
+            ..proof()
+        }
+        .is_valid());
     }
     for replica_ranks in [vec![], vec![3, 1], vec![1, 1]] {
-        assert!(
-            !RequestNotSubmitted {
-                replica_ranks,
-                ..proof()
-            }
-            .is_valid()
-        );
+        assert!(!RequestNotSubmitted {
+            replica_ranks,
+            ..proof()
+        }
+        .is_valid());
     }
-    assert!(
-        !RequestNotSubmitted {
-            closed_at_unix_ms: 0,
-            ..proof()
-        }
-        .is_valid()
-    );
-    assert!(
-        !RequestNotSubmitted {
-            observer_id: String::new(),
-            ..proof()
-        }
-        .is_valid()
-    );
+    assert!(!RequestNotSubmitted {
+        closed_at_unix_ms: 0,
+        ..proof()
+    }
+    .is_valid());
+    assert!(!RequestNotSubmitted {
+        observer_id: String::new(),
+        ..proof()
+    }
+    .is_valid());
 }
 
 #[test]

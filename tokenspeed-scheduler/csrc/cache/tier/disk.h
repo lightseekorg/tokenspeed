@@ -44,8 +44,8 @@ struct DiskConfig {
     // Of those, at most this many for cleaning writes, so a slow drive leaves
     // prefetches room.
     std::int32_t max_write_host_blocks;
-    // Host entries waiting to be cleaned. The queue holds keys, not blocks;
-    // past the bound its oldest key is dropped.
+    // Retained for wire/config compatibility; cleaning discovers dirty Host
+    // entries from residency under both GDS and LRU.
     std::int32_t max_queued_cleanings;
     // A prefetch is worth starting only when Disk extends the local hit by
     // at least this many tokens.
@@ -54,6 +54,14 @@ struct DiskConfig {
     // local hit, and how long the prefetched Host entries are held for it.
     std::int64_t wait_timeout_us;
     std::int64_t ready_timeout_us;
+    // Cleaning admission gates (0 / false disables each gate):
+    // - `min_clean_tokens`: minimum logical token length of a branch tip
+    //   eligible for cleaning to Disk (ancestors of a qualifying branch are
+    //   still cleaned so no prefix gap opens).
+    // - `require_reuse_for_cleaning`: when true, skip cleaning branch tips
+    //   that have never been reused (`was_acquired == false`, 2-hit filter).
+    std::int32_t min_clean_tokens{0};
+    bool require_reuse_for_cleaning{false};
     void Validate() const;
 };
 

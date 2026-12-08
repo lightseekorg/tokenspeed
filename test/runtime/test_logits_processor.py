@@ -11,7 +11,7 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=90, suite="runtime-1gpu")
+register_cuda_ci(est_time=90, suite="runtime-1gpu", exclusive_group="process-groups")
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
@@ -1033,9 +1033,9 @@ def test_startup_prepares_shared_head_before_first_forward(monkeypatch, mode, ve
     draft = torch.nn.Module()
     draft.lm_head = language.lm_head
     draft.logits_processor = processor
-    prepare_logits_communication(model)
+    prepare_logits_communication(model, max_tokens=4)
     prepared = processor._dist_argmax_state
-    prepare_logits_communication(draft)
+    prepare_logits_communication(draft, max_tokens=4)
     assert processor._dist_argmax_state is prepared
 
     def gather(output, logits, group):
@@ -1130,7 +1130,7 @@ def test_inactive_argmax_preserves_weightless_quantized_head():
     model = torch.nn.Module()
     model.logits_processor = processor
     model.lm_head = Head()
-    prepare_logits_communication(model)
+    prepare_logits_communication(model, max_tokens=4)
     hidden = torch.tensor([[1.0, 2.0]])
     logits = processor._get_logits(
         hidden,
@@ -1398,7 +1398,7 @@ def test_input_logprobs_match_the_output_logprob_arithmetic(chunk_tokens):
     metadata = LogitsMetadata(
         forward_mode=ForwardMode.EXTEND,
         query_shard=None,
-        gather_ids=torch.tensor([2, 4], device=device),
+        gather_ids=torch.tensor([2, 4], dtype=torch.int32, device=device),
         input_logprob_rows=_input_logprob_rows(
             rows, targets, num_input_rows=5, chunk_tokens=chunk_tokens, device=device
         ),
@@ -1444,7 +1444,7 @@ def test_input_logprobs_are_gathered_from_prefill_rows_of_a_mixed_batch():
     metadata = LogitsMetadata(
         forward_mode=ForwardMode.MIXED,
         query_shard=None,
-        gather_ids=torch.tensor([3, 4, 5], device=device),
+        gather_ids=torch.tensor([3, 4, 5], dtype=torch.int32, device=device),
         input_logprob_rows=_input_logprob_rows(
             [0, 1, 2], [1, 2, 3], num_input_rows=6, chunk_tokens=2, device=device
         ),
@@ -1464,7 +1464,7 @@ def test_input_logprobs_are_gathered_from_prefill_rows_of_a_mixed_batch():
         torch.arange(3, device=device), torch.tensor([1, 2, 3], device=device)
     ]
     torch.testing.assert_close(out.input_token_logprobs, expected, rtol=0, atol=0)
-    assert out.next_token_logits.shape == (3, vocab)
+    torch.testing.assert_close(out.next_token_logits, logits[[3, 4, 5]])
 
 
 def test_input_logprobs_refuse_a_model_that_narrowed_its_logits_rows():

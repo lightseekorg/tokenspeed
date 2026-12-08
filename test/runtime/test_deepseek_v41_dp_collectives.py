@@ -61,7 +61,7 @@ from tokenspeed.runtime.layers.moe.utils import MoeBackend
 from tokenspeed.runtime.models import deepseek_v41 as v41
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class _GlooCommTransport:
@@ -140,7 +140,7 @@ def _cpu_model(rank, world_size, moe_ep_size, monkeypatch, transport):
     monkeypatch.setattr(comm_ops, "get_global_backend", lambda: transport)
     monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
     torch.manual_seed(17)
-    model = DeepseekV41Model(config, mapping, None, "model", False, "cpu", None)
+    model = DeepseekV41Model(config, mapping, None, "model", host_table=False)
     _initialize(model)
     for index, layer in enumerate(model.layers):
         layer.attn = _CpuAttention(mapping, index, model.ced_decoder_start)

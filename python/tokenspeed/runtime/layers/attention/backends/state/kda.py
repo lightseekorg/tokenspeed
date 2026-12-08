@@ -24,34 +24,47 @@ See ``KdaAttnBackend`` for what separates the family from GDN."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
 from tokenspeed_kernel.ops.attention.kda import (
+    KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
+    KdaFusesProducersMemo,
     KdaOutputNorm,
     KdaPrefillCapacity,
-    KdaReplayRecords,
-    kda_fused_paged_verify_fuses_producers,
+    KdaPrefillConv,
+    KdaPrefillPlan,
+    KdaQkvRing,
+    KdaRetainedHistory,
+    KdaRetainedRecords,
+    build_kda_prefill_plan,
+    kda_fused_paged_verify,
     kda_fused_paged_verify_uses_split_producers,
-    kda_paged_decode,
+    kda_materialize_retained_state,
     kda_paged_prefill,
+    kda_paged_prefill_fuses_conv,
+    kda_prefill_takes_plan,
 )
 from tokenspeed_kernel.ops.attention.kda import (
     kda_recurrent_layout as kda_recurrent_layout_default,
 )
 from tokenspeed_kernel.ops.attention.kda import (
-    kda_replay_commit_supported,
-    kda_replay_payload_specs,
+    kda_reset_retained_length,
+    kda_retained_supported,
     kda_verify_conv_update,
-    resolve_kda_batched_replay_commit,
-    try_kda_fused_paged_decode,
-    try_kda_fused_paged_verify,
+    refresh_kda_prefill_plan,
+    resolve_kda_batched_retained_commit,
+    resolve_kda_batched_retained_materialize,
+    resolve_kda_batched_retained_prepare,
 )
 from tokenspeed_kernel.platform import current_platform
 from typing_extensions import override
 
+from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+from tokenspeed.runtime.execution.slot_state import stream_scope
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     _reject_skip_term,
     logger,
@@ -61,9 +74,13 @@ from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import 
     CapacityPrefillMetadata,
 )
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
+    kda_history_capacity,
+)
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -71,7 +88,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
 
-KDA_PREFILL_BACKENDS = ("auto", "fla", "flashkda", "cutedsl_kda", "cudnn")
+KDA_PREFILL_BACKENDS = ("auto", "triton", "flashkda", "cutedsl_kda", "cudnn")
 
 
 def resolve_kda_backend(kda_backend: str) -> str:
@@ -80,7 +97,7 @@ def resolve_kda_backend(kda_backend: str) -> str:
     On AMD, the backend policy is ignored and compatible kernels are selected
     using registry priority. On NVIDIA, ``auto`` picks ``cutedsl_kda`` when its
     device-specific implementation is available, ``flashkda`` on SM90+, and
-    ``fla`` otherwise. Explicit CuteDSL selection is validated against device
+    ``triton`` otherwise. Explicit CuteDSL selection is validated against device
     support. Decode is unaffected.
 
     Args:
@@ -102,12 +119,12 @@ def resolve_kda_backend(kda_backend: str) -> str:
         elif platform.is_hopper_plus:
             resolved = "flashkda"
         else:
-            resolved = "fla"
+            resolved = "triton"
         logger.info(f"KDA prefill backend auto-resolved to {resolved!s}")
         return resolved
     if kda_backend == "cutedsl_kda" and not cutedsl_kda_supported():
         raise ValueError(
-            "--kda-backend cutedsl_kda requires an NVIDIA sm_100 or sm_103 device"
+            "--kda-backend cutedsl_kda requires an NVIDIA sm_100, sm_103 or sm_107 device"
         )
     if kda_backend == "cudnn":
         from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
@@ -117,6 +134,11 @@ def resolve_kda_backend(kda_backend: str) -> str:
                 "--kda-backend cudnn requires an NVIDIA sm_100 or sm_103 device"
             )
     return kda_backend
+
+
+@cache
+def _prefill_scan_fuses_conv(dtype: torch.dtype, solution: str | None) -> bool:
+    return kda_paged_prefill_fuses_conv(dtype, solution=solution)
 
 
 def _slice_kda_prefill_inputs(
@@ -147,22 +169,25 @@ def _pack_token_spans(
 
 
 class KdaAttnBackend(CapacityPrefillBackend):
-    """Attention backend for KDA linear attention layers (Kimi-K3).
-
-    Everything generic to linear attention -- state paging and cache groups --
-    is inherited. When replay commit is available, decode and speculative
-    verify capture the same recovery payload without a per-position state
-    tape. Commit recovers the accepted prefix from the committed page;
-    standard decode is a one-token window with one accepted token.
-    KDA also replaces the scan seams: its decay gate is
-    per-channel (a low-rank ``f_a``/``f_b`` projection plus raw beta logits)
-    where GDN's is scalar per head, and its decode/verify kernels can fuse
-    the conv, the gate GEMV and the recurrence into a single launch.
+    """KDA attention backend with pluggable prefill backends (``KDA_PREFILL_BACKENDS``)
+    and retained-history verify using per-execution-slot FP32 records and pre-convolution rings.
     """
 
+    # Execution-slot workspace (never imaged): between materializations a
+    # decoding request's accepted records and its last convolution inputs live
+    # in its execution slot, not in its page. Retraction (fold_deferred_state),
+    # a prefill continuation and the decode commit of an ended request write
+    # both into the dense page before another reader sees it; a fresh slot
+    # starts with count 0 and an unseeded ring.
+    workspace_slot_state = (
+        "_retained_records",
+        "_retained_slot_state",
+        "_replay_length",
+        "_qkv_ring",
+    )
     _verify_reads_committed_recurrent_state = True
     _verify_packed_qkv_views = True
-    # A second scan over each checkpointed row's prefix stores the checkpoint.
+    # A second scan stores each requested interior checkpoint.
     _stores_in_forward_state_checkpoints = True
     # Eager forwards keep the same metadata contract as replay.
     _capacity_layout_when_uncaptured = True
@@ -182,22 +207,43 @@ class KdaAttnBackend(CapacityPrefillBackend):
         spec: SoftmaxAttnConfig,
         *,
         enable_prefill_graph: bool,
-        kda_backend: str = "auto",
+        kda_backend: str,
     ) -> None:
+        if config.is_draft:
+            raise ValueError(
+                "KDA draft execution is unsupported; use a full-attention draft"
+            )
         super().__init__(config, spec)
         self._prefill_graph_enabled = enable_prefill_graph
         self.max_bs = config.max_bs
-        # The platform layout; the workspace planner probes the same one.
+        # Capability validation uses the platform layout when binding the pool.
         self.kda_recurrent_layout = kda_recurrent_layout_default()
         if self.kda_recurrent_layout not in ("k_major", "v_major"):
             raise ValueError(
                 f"unsupported KDA recurrent layout {self.kda_recurrent_layout!r}"
             )
-        self._replay_active = False
+        # Execution slots 1..max_bs plus null (0) and graph-padding (max_bs + 1).
+        self._record_slot_count = RequestSlotLayout(self.max_bs).capacity
+        self._retained_capacity = kda_history_capacity(
+            config, self.speculative_num_draft_tokens
+        )
         self._batched_replay_kernel = None
+        self._batched_prepare_kernel = None
+        self._batched_materialize_kernel = None
         self._verify_split_producers = False
+        self._verify_fused_producers = KdaFusesProducersMemo()
+        # RuntimeStates.stopped, bound by the executor (bind_request_stop_flags).
+        self._request_stopped: torch.Tensor | None = None
+        # INT64 [max_bs]: bound InputBuffers.execution_slots_buf (survives pool rebind).
+        self._execution_slots: torch.Tensor | None = None
+        # Whether the prefill kernel reads a forward's shared plan, each
+        # recurrent layer's row in it, and the local heads it schedules; set
+        # when a cache pool is bound.
+        self._prefill_takes_plan = False
+        self._prefill_plan_rows: dict[int, int] = {}
+        self._prefill_plan_heads = 0
         self._reset_replay_state()
-        self.kda_backend = (kda_backend or "auto").strip().lower()
+        self.kda_backend = kda_backend.strip().lower()
         if self.kda_backend not in KDA_PREFILL_BACKENDS:
             raise ValueError(
                 f"--kda-backend must be one of {', '.join(KDA_PREFILL_BACKENDS)}; "
@@ -216,6 +262,39 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def _prefill_supports_strided_qkv(self) -> bool:
         return self.kda_backend in ("cutedsl_kda", "cudnn")
 
+    @override
+    def _prefill_scan_normalizes_qk(self) -> bool:
+        return False
+
+    def _prefill_solution(self) -> str | None:
+        return None if self.kda_backend == "auto" else self.kda_backend
+
+    @override
+    def _fused_prefill_conv(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        bias: torch.Tensor | None,
+        activation: str | None,
+        *,
+        conv_states: torch.Tensor,
+        blocks: torch.Tensor,
+        has_history: torch.Tensor,
+    ) -> KdaPrefillConv | None:
+        metadata = self.forward_metadata
+        if (
+            bias is not None
+            or activation != "silu"
+            or isinstance(metadata, CapacityPrefillMetadata)
+            or metadata.scan_state_checkpoints is not None
+            or mixed_qkv.stride(-1) != 1
+            or conv_weights.dtype != mixed_qkv.dtype
+            or conv_states.dtype != mixed_qkv.dtype
+            or not _prefill_scan_fuses_conv(mixed_qkv.dtype, self._prefill_solution())
+        ):
+            return None
+        return KdaPrefillConv(conv_weights, conv_states, blocks, has_history)
+
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_graph_enabled and self.kda_backend in (
             "cutedsl_kda",
@@ -225,58 +304,57 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def _reset_replay_state(self) -> None:
         self._verify_producer_stream: torch.cuda.Stream | None = None
         self._verify_producer_forks: dict[int, StreamFork] = {}
-        self._replay_payloads: tuple[torch.Tensor, ...] | None = None
-        self._replay_weights: dict[
-            int,
-            tuple[
-                torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
-                int,
-                int,
-                float | None,
-            ],
-        ] = {}
+        self._replay_workspace_ready = False
+        # [execution slots, layers, window + 3, conv channels] in the
+        # convolution state's dtype: each executing request's last raw
+        # pre-convolution QKV rows per layer; row r holds the input at
+        # position p with p mod (window + 3) == r.
+        self._qkv_ring: torch.Tensor | None = None
+        self._retained_records: torch.Tensor | None = None
+        # INT32 [execution slots, 2]: per execution slot, the records accepted
+        # since the dense base of its request's live page (one count every
+        # layer shares) and the ring state (0: the ring holds no rows and the
+        # page's convolution state is current; else the ring row of the next
+        # candidate plus one). The decode commit writes both; prefill and
+        # retraction folds and slot resets clear both at once, after every
+        # layer has read them. A verify round applies the count only within
+        # [0, capacity - window]; past that its prepare folds the records.
+        self._retained_slot_state: torch.Tensor | None = None
+        # Non-owning view into column 0 of _retained_slot_state (_retained_slot_state[:, :1],
+        # stride=(2, 1)), not a separate allocation. Sharing one [slots, 2]
+        # buffer with qkv_ring_state (column 1) keeps both fields paired so commit,
+        # fold, and slot reset update or clear them together; this alias exposes
+        # the count column to KdaRetainedHistory readers.
+        self._replay_length: torch.Tensor | None = None
+        # INT32 [max_bs, 2]: the prepare's per-row snapshot of the applied
+        # count and the ring row of the first candidate, which the round's
+        # verify and commit read.
+        self._prepared_round_state: torch.Tensor | None = None
+        # INT64 [max_bs]: the verify round's decode execution slots, left-aligned
+        # so a captured graph reads them at fixed addresses.
+        self._decode_execution_slots: torch.Tensor | None = None
+        # Reference to this round's decode req_pool_indices for eager commit stop-flag lookup.
+        self._decode_request_slots: torch.Tensor | None = None
+        # The recurrent state dtype every layer shares (validate_cache_pool).
+        self._retained_state_dtype: torch.dtype | None = None
+        self._retained_histories: dict[tuple[int, int], KdaRetainedHistory] = {}
+        self._qkv_rings: dict[tuple[int, int], KdaQkvRing] = {}
         self._replay_descriptors: torch.Tensor | None = None
         self._replay_group_indices: torch.Tensor | None = None
-        self._batched_replay_launch: (
-            Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None
-        ) = None
-        self._batched_replay_ready = False
-        self._replay_descriptor_bound: set[int] = set()
         self._descriptor_row_by_layer: dict[int, int] = {}
+        # Group order of the descriptors' group indices. Group ids change
+        # only when a pool is published, which resets this workspace.
         self._replay_group_ids: tuple[str, ...] = ()
-        self._replay_group_rows: dict[str, int] = {}
-        # Host cache of each group's (table offset in elements, row stride,
-        # column count, source-page output pointer). Upload only when these
-        # change; a new packed table base alone does not invalidate the cache.
-        self._replay_commit_table_descriptors_host: tuple[
-            tuple[int, int, int, int], ...
-        ] = ()
-        # Device INT64 [groups, 4] copy of the host descriptors for the commit planner.
-        self._replay_commit_tables: torch.Tensor | None = None
-        # Fixed-capacity INT32 page buffers, viewed as [groups, batch] at use.
-        # Reads preserve source checkpoint IDs before page outputs are updated.
-        self._replay_commit_reads: torch.Tensor | None = None
-        # Destination state-page IDs selected for the accepted endpoints.
-        self._replay_commit_pages: torch.Tensor | None = None
-        # INT32 [max_bs] accepted counts, clamped by the shared commit planner.
-        self._replay_commit_steps: torch.Tensor | None = None
-        # Split-producer INT64 [max_bs, 3]: (slot, generation, checkpoint
-        # position). Refreshed before verify; PR1 uses the batch row as slot.
-        self._replay_record_metadata: torch.Tensor | None = None
-        # INT64 [layers, max_bs, draft_tokens, 2]: (absolute position,
-        # generation). Producers stamp records; recovery checks these stamps
-        # before reading payloads to reject stale or overwritten records.
-        self._replay_record_stamps: torch.Tensor | None = None
-        # Incremented for each metadata refresh to identify this round's
-        # workspace ownership, even when a batch slot is reused.
-        self._replay_record_generation = 0
+        # Refreshed [groups, padded_bs] (source, live) page bank owned by
+        # MambaStateAttentionBackend.state_{in,out}_tables, its rows in
+        # _replay_group_ids order, which commit_verified_state reads directly.
+        # The refresh sets it whenever it arms the verify commit.
+        self._verify_page_bank: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     @override
     def deferred_state_commit(self) -> bool:
-        return not self.is_draft and (self._replay_active or self.spec_num_tokens > 1)
+        return True
 
     @staticmethod
     def _replay_shape(kv_pool: CachePool) -> dict[str, int]:
@@ -286,96 +364,347 @@ class KdaAttnBackend(CapacityPrefillBackend):
         ).shape[1:3]
         return {"num_heads": num_heads, "head_dim": head_dim}
 
-    @staticmethod
-    def _layer_pools_are_uniform(kv_pool: CachePool) -> bool:
-        geometries = {
-            tuple(
-                (tuple(component.shape[1:]), component.stride(0))
-                for component in (
-                    kv_pool.get_component(layer_id, "conv_state"),
-                    kv_pool.get_component(layer_id, "recurrent_state"),
-                )
-            )
-            for layer_id in kv_pool.state_group_by_layer
-        }
-        return len(geometries) == 1
-
     @override
     def validate_cache_pool(self, cache_pool: CachePool) -> None:
         super().validate_cache_pool(cache_pool)
-        replay_active = kda_replay_commit_supported(
-            self.dtype,
-            recurrent_layout=self.kda_recurrent_layout,
-            **self._replay_shape(cache_pool),
-        )
-        if (
-            replay_active
-            and not self.is_draft
-            and not self._layer_pools_are_uniform(cache_pool)
-        ):
-            raise RuntimeError("batched KDA replay requires uniform layer pools")
+        geometries = set()
+        for layer in cache_pool.state_group_by_layer:
+            conv = cache_pool.get_component(layer, "conv_state")
+            recurrent = cache_pool.get_component(layer, "recurrent_state")
+            pages, heads, dim, value_dim = recurrent.shape
+            if (
+                dim <= 0
+                or value_dim != dim
+                or recurrent.dtype not in (torch.float32, torch.bfloat16)
+                or conv.shape != (pages, 3 * heads * dim, 3)
+                or conv.dtype not in (self.dtype, torch.bfloat16)
+                or conv.stride()[1:] != (3, 1)
+                or conv.device != recurrent.device
+                or any(
+                    stride <= 0
+                    for field in (conv, recurrent)
+                    for stride in field.stride()
+                )
+            ):
+                raise ValueError(
+                    "retained KDA cache has incompatible state geometry or strides"
+                )
+            if not kda_retained_supported(
+                self.dtype,
+                recurrent_layout=self.kda_recurrent_layout,
+                num_heads=heads,
+                head_dim=dim,
+                conv_kernel_size=conv.shape[-1] + 1,
+            ):
+                raise ValueError(
+                    "retained KDA cache requires supported target verify geometry"
+                )
+            # One commit and fold launch serves every layer, and the commit
+            # publishes a request's count against one page bound for all.
+            geometries.add(
+                (pages, heads, dim, conv.dtype, recurrent.dtype, recurrent.device)
+            )
+        if len(geometries) != 1:
+            raise ValueError("retained KDA layers require common state geometry")
 
     @override
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
+        # validate_cache_pool already checked every field before publication.
         super()._publish_cache_pool(cache_pool)
         self._reset_replay_state()
         shape = self._replay_shape(cache_pool)
-        self._replay_active = kda_replay_commit_supported(
+        self._prefill_plan_rows = {
+            layer_id: row
+            for row, layer_id in enumerate(sorted(cache_pool.state_group_by_layer))
+        }
+        self._prefill_plan_heads = shape["num_heads"]
+        self._prefill_takes_plan = kda_prefill_takes_plan(
+            self.dtype,
+            solution=None if self.kda_backend == "auto" else self.kda_backend,
+        )
+        self._batched_replay_kernel = resolve_kda_batched_retained_commit(
+            self.dtype, recurrent_layout=self.kda_recurrent_layout, **shape
+        )
+        self._batched_prepare_kernel = resolve_kda_batched_retained_prepare(
+            self.dtype, recurrent_layout=self.kda_recurrent_layout, **shape
+        )
+        self._batched_materialize_kernel = resolve_kda_batched_retained_materialize(
+            self.dtype, recurrent_layout=self.kda_recurrent_layout, **shape
+        )
+        self._verify_split_producers = kda_fused_paged_verify_uses_split_producers(
             self.dtype,
             recurrent_layout=self.kda_recurrent_layout,
             **shape,
         )
-        first_layer = min(cache_pool.state_group_by_layer)
-        self._batched_replay_kernel = (
-            resolve_kda_batched_replay_commit(
-                self.dtype,
-                **shape,
-                spec_query_len=self.speculative_num_draft_tokens,
-                state_dtype=cache_pool.get_component(
-                    first_layer, "recurrent_state"
-                ).dtype,
-            )
-            if self._replay_active
-            else None
+
+    def _reset_graph_state(self) -> None:
+        super()._reset_graph_state()
+        self._retained_histories: dict[tuple[int, int], KdaRetainedHistory] = {}
+        self._qkv_rings: dict[tuple[int, int], KdaQkvRing] = {}
+
+    def _history_for_rows(self, layer_id, live_indices, record_slots):
+        row = self._descriptor_row_by_layer[layer_id]
+        correction, key, decay = self._retained_records[:, row].unbind(1)
+        return KdaRetainedHistory(
+            correction,
+            key,
+            decay,
+            self._replay_length,
+            live_indices,
+            record_slots,
         )
-        self._verify_split_producers = self._replay_active and (
-            kda_fused_paged_verify_uses_split_producers(
-                self.dtype,
-                store_states=False,
+
+    def _retained_history(self, layer_id, live_indices):
+        key = (layer_id, live_indices.numel())
+        history = self._retained_histories.get(key)
+        if history is None or history.live_state_indices is not live_indices:
+            history = self._history_for_rows(
+                layer_id,
+                live_indices,
+                self._decode_execution_slots[: live_indices.numel()],
+            )
+            self._retained_histories[key] = history
+        return history
+
+    def _layer_qkv_ring(self, layer_id: int) -> torch.Tensor:
+        """The layer's [record slots, window + 3, channels] pre-convolution ring rows."""
+        return self._qkv_ring[:, self._descriptor_row_by_layer[layer_id]]
+
+    def _qkv_ring_rows(self, layer_id: int, batch_size: int) -> KdaQkvRing:
+        """The layer's pre-convolution ring with the first batch_size rows' heads."""
+        key = (layer_id, batch_size)
+        ring = self._qkv_rings.get(key)
+        if ring is None:
+            ring = KdaQkvRing(
+                self._layer_qkv_ring(layer_id),
+                self._prepared_round_state[:batch_size, 1],
+            )
+            self._qkv_rings[key] = ring
+        return ring
+
+    @override
+    def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
+        if (
+            execution_slots.ndim != 1
+            or execution_slots.dtype != torch.int64
+            or execution_slots.numel() < self.max_bs
+        ):
+            raise ValueError(
+                "execution slots must be an INT64 vector of at least max_bs rows"
+            )
+        self._execution_slots = execution_slots
+
+    @override
+    def reset_execution_workspace(
+        self, execution_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        """Zero accepted counts and ring states for fresh execution slots."""
+        super().reset_execution_workspace(execution_slots, stream=stream)
+        if self._retained_slot_state is not None:
+            with stream_scope(stream):
+                self._retained_slot_state.index_fill_(0, execution_slots, 0)
+
+    @override
+    def deferred_decode_state_groups(self) -> frozenset[str]:
+        # Accepted records stay in execution slots until a request ends or is
+        # retracted (fold_deferred_state).
+        return frozenset(self._state_groups())
+
+    @override
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        if stopped.ndim != 1 or stopped.dtype != torch.bool:
+            raise ValueError("request stop flags must be a bool vector")
+        self._request_stopped = stopped
+
+    @override
+    def fold_deferred_state(
+        self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
+    ) -> None:
+        """Fold listed victim slots' records and seeded ring taps into live pages, then reset replay state."""
+        if self._retained_records is None or not state_folds:
+            return
+        group_starts = [0]
+        page_parts = []
+        slot_parts = []
+        max_group_rows = 0
+        for group_id in self._replay_group_ids:
+            group_pairs = state_folds.get(group_id)
+            count = 0 if group_pairs is None else int(group_pairs.shape[0])
+            if count:
+                max_group_rows = max(max_group_rows, count)
+                page_parts.append(group_pairs[:, 0])
+                slot_parts.append(group_pairs[:, 1])
+            group_starts.append(group_starts[-1] + count)
+        total_rows = group_starts[-1]
+        if total_rows == 0:
+            return
+        num_starts = len(group_starts)
+        with stream_scope(stream):
+            # One pinned H2D copy of CSR group starts, pages and execution slots
+            # keeps retraction asynchronous at 3 ops.
+            packed = torch.cat(
+                (
+                    torch.tensor(group_starts, dtype=torch.int32),
+                    *page_parts,
+                    *slot_parts,
+                )
+            )
+            packed = packed.pin_memory().to(self.device, non_blocking=True)
+            pages = packed[num_starts : num_starts + total_rows]
+            slots = packed[num_starts + total_rows :]
+            self._materialize_retained_rows(
+                packed[:num_starts],
+                pages,
+                slots,
+                max_group_rows=max_group_rows,
+            )
+            kda_reset_retained_length(
+                self._retained_slot_state,
+                write_indices=pages,
+                record_slots=slots,
+                page_count=self._state_page_count(),
+            )
+
+    def _materialize_retained_rows(
+        self,
+        group_starts: torch.Tensor,
+        pages: torch.Tensor,
+        record_slots: torch.Tensor,
+        *,
+        max_group_rows: int,
+    ) -> None:
+        """Launch the cross-layer fold over CSR-grouped ``(page, slot)`` rows."""
+        correction, key, decay = self._retained_records.unbind(2)
+        _, _, heads, capacity, dim = correction.shape
+        conv, _ = self._state_components(self._state_layer_ids()[0])
+        self._batched_materialize_kernel(
+            descriptors=self._replay_descriptors,
+            group_indices=self._replay_group_indices,
+            group_starts=group_starts,
+            pages=pages,
+            record_slots=record_slots,
+            max_group_rows=max_group_rows,
+            record_slot_count=self._record_slot_count,
+            retained_correction=correction,
+            retained_key=key,
+            retained_decay=decay,
+            retained_slot_state=self._retained_slot_state,
+            history_capacity=capacity,
+            draft_token_num=self.speculative_num_draft_tokens,
+            num_heads=heads,
+            head_dim=dim,
+            conv_state_dtype=conv.dtype,
+            recurrent_state_dtype=self._retained_state_dtype,
+        )
+
+    def _prepare_prefill_state_inputs(
+        self,
+        layer_id,
+        conv_states,
+        recurrent_states,
+        source_indices,
+        live_indices,
+        *,
+        dtype: torch.dtype,
+    ):
+        recurrent, initial = super()._prepare_prefill_state_inputs(
+            layer_id,
+            conv_states,
+            recurrent_states,
+            source_indices,
+            live_indices,
+            dtype=dtype,
+        )
+        if self._retained_records is not None:
+            # Extend rows lead the forward; padding rows read the padding slot.
+            slots = self._execution_slots[: live_indices.numel()]
+            history = self._history_for_rows(layer_id, live_indices, slots)
+            # A continued request's slot may hold accepted records and, in a
+            # seeded ring, the convolution inputs its page lacks: the records
+            # go into the gathered state and the ring's last three inputs
+            # over the taps the gather copied into the live page, before the
+            # prefill convolution reads them.
+            kda_materialize_retained_state(
+                recurrent,
+                history=history,
+                source_indices=source_indices,
                 recurrent_layout=self.kda_recurrent_layout,
-                **shape,
+                conv_pool=conv_states,
+                qkv_ring=self._layer_qkv_ring(layer_id),
+                retained_slot_state=self._retained_slot_state,
             )
-        )
+            # The scan starts from the gathered logical state and stores a
+            # dense one into the live page, so these rows' execution slots
+            # hold no accepted records any more, and their rings no rows the
+            # page's convolution state lacks. Every layer's gather reads the
+            # count and ring state they share, so they clear once, after the
+            # last layer's gather, in a launch ordered behind it.
+            if layer_id == self._state_layer_ids()[-1]:
+                kda_reset_retained_length(
+                    self._retained_slot_state,
+                    write_indices=live_indices,
+                    record_slots=slots,
+                    page_count=recurrent_states.shape[0],
+                )
+        return recurrent, initial
+
+    def _state_page_count(self) -> int:
+        """The State pool's page count, which every KDA layer shares."""
+        return self._state_components(self._state_layer_ids()[0])[1].shape[0]
 
     def _allocate_replay_workspace(self) -> None:
-        """Allocate max_bs * T payload rows before eager or graph execution.
-
-        Batch refreshes reuse these buffers; binding a pool resets them.
-        """
-        if self._replay_payloads is not None:
+        """Allocate per-slot retained records, pre-convolution rings, replay state, and commit descriptors."""
+        if self._replay_workspace_ready:
             return
-        rows = self.max_bs * self.speculative_num_draft_tokens
         layer_ids = tuple(self._state_layer_ids())
         self._descriptor_row_by_layer = {
             layer_id: row for row, layer_id in enumerate(layer_ids)
         }
         self._replay_group_ids = tuple(self._state_groups())
-        self._replay_group_rows = {
+        group_rows = {
             group_id: row for row, group_id in enumerate(self._replay_group_ids)
         }
         with torch.inference_mode(False):
             addresses = torch.zeros(
-                (len(layer_ids), 10), dtype=torch.uint64, device=self.device
+                (
+                    len(layer_ids),
+                    KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS,
+                ),
+                dtype=torch.uint64,
+                device=self.device,
             )
             group_indices = torch.tensor(
-                [
-                    self._replay_group_rows[self._state_group_for(layer_id)]
-                    for layer_id in layer_ids
-                ],
+                [group_rows[self._state_group_for(layer_id)] for layer_id in layer_ids],
                 dtype=torch.int32,
                 device=self.device,
             )
-            first_conv, first_ssm = self._state_components(layer_ids[0])
+            first_conv, first_state = self._state_components(layer_ids[0])
+            heads, dim = first_state.shape[1:3]
+            self._retained_state_dtype = first_state.dtype
+            # A request keeps its record row, its execution slot, when the
+            # batch is reordered.
+            self._retained_records = torch.zeros(
+                (
+                    self._record_slot_count,
+                    len(layer_ids),
+                    3,
+                    heads,
+                    self._retained_capacity,
+                    dim,
+                ),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self._retained_slot_state = torch.zeros(
+                (self._record_slot_count, 2), dtype=torch.int32, device=self.device
+            )
+            self._replay_length = self._retained_slot_state[:, :1]
+            self._prepared_round_state = torch.zeros(
+                (self.max_bs, 2), dtype=torch.int32, device=self.device
+            )
+            self._decode_execution_slots = torch.zeros(
+                self.max_bs, dtype=torch.int64, device=self.device
+            )
             if self._verify_split_producers and first_conv.is_cuda:
                 self._verify_producer_stream = torch.cuda.Stream(
                     device=first_conv.device, priority=-1
@@ -384,354 +713,197 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     layer_id: StreamFork(self._verify_producer_stream)
                     for layer_id in layer_ids
                 }
-            hv, head_dim = first_ssm.shape[1:3]
-            payload_shape = (len(layer_ids), rows)
-            self._replay_payloads = tuple(
-                torch.empty(
-                    (*payload_shape, channels),
-                    dtype=payload_dtype,
-                    device=self.device,
+            # The convolution's 3 past inputs and one window per execution slot
+            # and layer, in the convolution state's dtype: verify reads the
+            # same values the page holds.
+            self._qkv_ring = torch.zeros(
+                (
+                    self._record_slot_count,
+                    len(layer_ids),
+                    self.speculative_num_draft_tokens + 3,
+                    first_conv.shape[1],
+                ),
+                dtype=first_conv.dtype,
+                device=self.device,
+            )
+            descriptors = []
+            for row, layer in enumerate(layer_ids):
+                conv, recurrent = self._state_components(layer)
+                ring = self._qkv_ring[:, row]
+                descriptors.append(
+                    [
+                        ring.data_ptr(),
+                        conv.data_ptr(),
+                        conv.shape[0],
+                        ring.stride(1),
+                        conv.stride(0),
+                        conv.stride(1),
+                        conv.stride(2),
+                        recurrent.data_ptr(),
+                        *recurrent.stride(),
+                        ring.stride(0),
+                    ]
                 )
-                for channels, payload_dtype in kda_replay_payload_specs(
-                    self.dtype,
-                    conv_channels=first_conv.shape[1],
-                    num_heads=hv,
-                    head_dim=head_dim,
-                )
+            addresses.copy_(
+                torch.tensor(descriptors, dtype=torch.uint64, device=self.device)
             )
             self._replay_descriptors = addresses
             self._replay_group_indices = group_indices
-            self._replay_commit_tables = torch.empty(
-                (len(self._replay_group_ids), 4),
-                dtype=torch.int64,
-                device=self.device,
-            )
-            self._replay_commit_pages = torch.empty(
-                len(self._replay_group_ids) * self.max_bs,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            self._replay_commit_reads = torch.empty_like(self._replay_commit_pages)
-            self._replay_commit_steps = torch.empty(
-                self.max_bs, dtype=torch.int32, device=self.device
-            )
-            self._replay_record_metadata = torch.full(
-                (self.max_bs, 3), -1, dtype=torch.int64, device=self.device
-            )
-            self._replay_record_stamps = torch.full(
-                (
-                    len(layer_ids),
-                    self.max_bs,
-                    self.speculative_num_draft_tokens,
-                    2,
-                ),
-                -1,
-                dtype=torch.int64,
-                device=self.device,
-            )
+            if first_state.is_cuda and not torch.cuda.is_current_stream_capturing():
+                # Compile the prepare launches before serving: one padding row
+                # over the null record row takes the serving signature and
+                # changes nothing.
+                padding = torch.full(
+                    (len(self._replay_group_ids), 1),
+                    self.pad_slot_id,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                self._prepare_retained_rows(
+                    padding,
+                    padding,
+                    torch.zeros(2, dtype=torch.int32, device=self.device),
+                    self._decode_execution_slots[:1],
+                )
+                # Compile the retraction fold and reset launches before serving.
+                pad_page = torch.full(
+                    (1,), self.pad_slot_id, dtype=torch.int32, device=self.device
+                )
+                pad_slot = torch.zeros(1, dtype=torch.int32, device=self.device)
+                self._materialize_retained_rows(
+                    torch.zeros(
+                        len(self._replay_group_ids) + 1,
+                        dtype=torch.int32,
+                        device=self.device,
+                    ),
+                    pad_page,
+                    pad_slot,
+                    max_group_rows=1,
+                )
+                kda_reset_retained_length(
+                    self._retained_slot_state,
+                    write_indices=pad_page,
+                    record_slots=pad_slot,
+                    page_count=self._state_page_count(),
+                )
+
+        self._replay_workspace_ready = True
 
     @override
-    def _verify_state_blocks(
+    def refresh_decode_metadata(
         self,
         bs: int,
-        padded_bs: int,
-        block_tables: Mapping[str, torch.Tensor],
+        actual_bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
         *,
-        pages_out: Mapping[str, torch.Tensor],
-        live_pages_out: Mapping[str, torch.Tensor] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        # The scheduler names input and live pages in fixed table slots.
-        tables = super()._verify_state_blocks(
-            bs,
-            padded_bs,
-            block_tables,
-            pages_out=pages_out,
-            live_pages_out=live_pages_out,
-        )
-        if (
-            self._replay_commit_tables is not None
-            and self._replay_commit_tables.is_cuda
-        ):
-            rows = [tables[group] for group in self._replay_group_ids]
-            if any(
-                table.dtype != torch.int32 or table.stride(1) != 1 for table in rows
-            ):
-                raise ValueError(
-                    "KDA commit requires INT32 tables with contiguous columns"
-                )
-            # Packed tables can move without changing their relative geometry.
-            # Masking stopped rows allocates each table separately, so those
-            # offsets can change even when the batch shape stays the same.
-            table_base = rows[0]
-            table_descriptors = tuple(
-                (
-                    (table.data_ptr() - table_base.data_ptr())
-                    // table_base.element_size(),
-                    table.stride(0),
-                    table.shape[1],
-                    pages_out[group].data_ptr(),
-                )
-                for group, table in zip(self._replay_group_ids, rows, strict=True)
-            )
-            if table_descriptors != self._replay_commit_table_descriptors_host:
-                # Keep the forward thread ahead of the GPU. The pinned allocator
-                # retains this staging allocation until the async copy completes.
-                self._replay_commit_tables.copy_(
-                    torch.tensor(
-                        table_descriptors,
-                        dtype=torch.int64,
-                        device="cpu",
-                        pin_memory=True,
-                    ),
-                    non_blocking=True,
-                )
-                self._replay_commit_table_descriptors_host = table_descriptors
-        return tables
-
-    @override
-    def _prepare_verify_records(
-        self, bs: int, seq_lens: torch.Tensor, draft_token_num: int
+        forward_mode: ForwardMode,
+        block_tables: Mapping[str, torch.Tensor],
+        num_extends: int = 0,
+        for_graph_replay: bool = False,
+        **kwargs,
     ) -> None:
-        if self._replay_record_metadata is not None and seq_lens.is_cuda:
-            from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
-                prepare_recoverssm_metadata,
-            )
-
-            # Refresh the live rows before verify writes candidate records.
-            # A new generation prevents recovery from consuming an older
-            # round's records when the same workspace slots are reused.
-            self._replay_record_generation += 1
-            prepare_recoverssm_metadata(
-                seq_lens,
-                self._replay_record_metadata,
-                batch=bs,
-                generation=self._replay_record_generation,
-                draft_token_num=draft_token_num,
-            )
-
-    @override
-    def _resolve_verify_commit_pages(
-        self, accepted_length: torch.Tensor, group_ids: Sequence[str]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Use the shared resolver when no GPU replay workspace is available.
-        # Otherwise, plan all state groups in one launch after acceptance.
-        if self._replay_commit_tables is None or not accepted_length.is_cuda:
-            return super()._resolve_verify_commit_pages(accepted_length, group_ids)
-        from tokenspeed_kernel.ops.attention.kda.triton import (
-            commit_state_groups,
+        super().refresh_decode_metadata(
+            bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            forward_mode=forward_mode,
+            block_tables=block_tables,
+            num_extends=num_extends,
+            for_graph_replay=for_graph_replay,
+            **kwargs,
         )
-
-        # Descriptor rows and output rows must refer to the same state groups.
-        if tuple(group_ids) != self._replay_group_ids:
-            raise ValueError(
-                "commit group order must match the prepared table descriptors"
+        # The refresh arms the commit exactly when it prepared a verify round
+        # over live rows: an eager or graph decode, or a mixed forward's
+        # decode rows. Each reaches its verify only after this point.
+        if self._verify_commit_ctx is not None:
+            # Left-align decode rows' execution slots so verify/commit index from 0.
+            self._decode_execution_slots[:bs].copy_(
+                self._execution_slots[num_extends : num_extends + bs]
             )
-        assert self._replay_commit_reads is not None
-        assert self._replay_commit_pages is not None
-        assert self._replay_commit_steps is not None
-        tables, width, _ = self._verify_commit_ctx
-        batch = accepted_length.shape[0]
-        # Reuse fixed-capacity storage, packed for the current batch size.
-        # Returned views remain valid until the next planner call overwrites them.
-        pages = self._replay_commit_pages[: len(group_ids) * batch].view(
-            len(group_ids), batch
-        )
-        steps = self._replay_commit_steps[:batch]
-        # Preserve source page IDs for recovery and select destination pages
-        # from each group's live slot. Counts include the target token and are
-        # clamped to [1, width]. This plans the commit; it does not write states.
-        commit_state_groups(
-            accepted_length,
-            tables[self._replay_group_ids[0]],
-            self._replay_commit_tables,
-            batch_size=batch,
-            draft_tokens=width,
-            pages_out=pages,
-            reads_out=self._replay_commit_reads[: len(group_ids) * batch].view(
-                len(group_ids), batch
-            ),
-            steps_out=steps,
-        )
-        return pages, steps
+            self._decode_request_slots = req_pool_indices[:bs]
+            self._verify_page_bank = (
+                self.state_in_tables[bs - 1],
+                self.state_out_tables[bs - 1],
+            )
+            self._prepare_retained_history(bs, actual_bs)
+        else:
+            self._decode_request_slots = None
+            self._verify_page_bank = None
 
-    def _replay_payload(self, layer_id: int) -> tuple[torch.Tensor, ...]:
-        """Return one layer's views in the shared descriptor order.
+    def _prepare_retained_history(self, bs: int, actual_bs: int) -> None:
+        """Ready every layer's retained history for verify in one cross-layer launch.
 
-        Records hold original QKV, FP32 U, activation-dtype K/raw gate and
-        an empty reserved buffer. All record consumers use this tuple order.
+        Reads shared count ``H`` only: copies dense base into distinct live
+        blocks when fitting (``0 <= H <= C - T``), folds ``[0, H)`` when
+        overflowing (``C - T < H <= C``), or copies the base when invalid.
         """
-        assert self._replay_payloads is not None
-        row = self._descriptor_row_by_layer[layer_id]
-        return tuple(payload[row] for payload in self._replay_payloads)
-
-    def _bind_replay_descriptor(self, layer_id: int, weights: tuple) -> None:
-        """Publish one layer's stable pointers after its weights are observed."""
-        if layer_id in self._replay_descriptor_bound:
+        if not self._replay_descriptors.is_cuda:
+            # CPU-only metadata tests run no kernels, as in the record refresh.
             return
-        assert self._replay_descriptors is not None
-        conv_w, A_log, dt_bias, _num_heads, _head_dim, lower_bound = weights
-        if dt_bias is None:
-            return
-        conv, state = self._state_components(layer_id)
-        qkv, f_a, beta, gate = self._replay_payload(layer_id)
-        row = self._descriptor_row_by_layer[layer_id]
-        addresses = self._replay_descriptors
-        addresses[row].copy_(
-            torch.tensor(
-                [
-                    qkv.data_ptr(),
-                    conv_w.data_ptr(),
-                    conv.data_ptr(),
-                    f_a.data_ptr(),
-                    0,
-                    beta.data_ptr(),
-                    A_log.data_ptr(),
-                    dt_bias.data_ptr(),
-                    state.data_ptr(),
-                    gate.data_ptr(),
-                ],
-                dtype=torch.uint64,
-                device=self.device,
-            )
+        self._prepare_retained_rows(
+            self.state_in_tables[bs - 1][:, :actual_bs],
+            self.state_out_tables[bs - 1][:, :actual_bs],
+            self.forward_metadata.query_start_loc[: actual_bs + 1],
+            self._decode_execution_slots[:actual_bs],
         )
-        self._replay_descriptor_bound.add(layer_id)
-        if len(self._replay_descriptor_bound) == len(self._descriptor_row_by_layer):
-            first = next(iter(self._replay_weights.values()))
-            first_conv_w, _, _, first_heads, first_dim, _ = first
-            geometry = (
-                first_heads,
-                first_dim,
-                first_conv_w.shape[1],
-            )
-            first_layer = next(iter(self._replay_weights))
-            first_conv, first_state = self._state_components(first_layer)
-            first_qkv, first_fa, first_beta, first_gate = self._replay_payload(
-                first_layer
-            )
-            strides = (
-                first_qkv.stride(0),
-                first_conv.stride(0),
-                first_fa.stride(0),
-                first_beta.stride(0),
-                first_state.stride(0),
-                first_gate.stride(0),
-            )
-            lower_bounds = set()
-            for current_layer, layer_weights in self._replay_weights.items():
-                layer_conv_w, _, _, layer_heads, layer_dim, _ = layer_weights
-                if (
-                    layer_heads,
-                    layer_dim,
-                    layer_conv_w.shape[1],
-                ) != geometry:
-                    raise RuntimeError("batched KDA replay requires uniform geometry")
-                layer_conv, layer_state = self._state_components(current_layer)
-                layer_qkv, layer_fa, layer_beta, layer_gate = self._replay_payload(
-                    current_layer
-                )
-                if (
-                    layer_qkv.stride(0),
-                    layer_conv.stride(0),
-                    layer_fa.stride(0),
-                    layer_beta.stride(0),
-                    layer_state.stride(0),
-                    layer_gate.stride(0),
-                ) != strides:
-                    raise RuntimeError("batched KDA replay requires uniform strides")
-                lower_bounds.add(layer_weights[-1])
-            if len(lower_bounds) != 1:
-                raise RuntimeError("batched KDA replay requires one lower bound")
-            conv_width = geometry[2]
-            if self._batched_replay_kernel is not None:
-                descriptors = self._replay_descriptors
-                group_indices = self._replay_group_indices
-                assert group_indices is not None
-                draft_tokens = self.speculative_num_draft_tokens
 
-                def launch(read_indices, write_indices, accepted_length):
-                    assert self._replay_record_metadata is not None
-                    assert self._replay_record_stamps is not None
-                    record_args = {
-                        "correction_stride": strides[2],
-                        "key_gate_stride": strides[3],
-                        "activation_dtype": first_beta.dtype,
-                        "conv_state_dtype": first_conv.dtype,
-                        "record_metadata": self._replay_record_metadata[
-                            : accepted_length.shape[0]
-                        ],
-                        "record_stamps": self._replay_record_stamps,
-                    }
-                    self._batched_replay_kernel(
-                        descriptors=descriptors,
-                        group_indices=group_indices,
-                        read_indices=read_indices,
-                        write_indices=write_indices,
-                        accepted_length=accepted_length,
-                        draft_token_num=draft_tokens,
-                        num_heads=geometry[0],
-                        head_dim=geometry[1],
-                        qkv_stride=strides[0],
-                        conv_stride=strides[1],
-                        state_stride=strides[4],
-                        conv_width=conv_width,
-                        lower_bound=next(iter(lower_bounds)),
-                        **record_args,
-                        state_dtype=first_state.dtype,
-                    )
-
-                self._batched_replay_launch = launch
-                self._batched_replay_ready = True
+    def _prepare_retained_rows(
+        self,
+        source_pages: torch.Tensor,
+        live_pages: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        record_slots: torch.Tensor,
+    ) -> None:
+        """Launch the batched prepare over [groups, rows] source and live pages."""
+        correction, key, decay = self._retained_records.unbind(2)
+        _, _, heads, capacity, dim = correction.shape
+        conv, _ = self._state_components(self._state_layer_ids()[0])
+        self._batched_prepare_kernel(
+            descriptors=self._replay_descriptors,
+            group_indices=self._replay_group_indices,
+            source_indices=source_pages,
+            live_indices=live_pages,
+            query_start_loc=query_start_loc,
+            record_slots=record_slots,
+            record_slot_count=self._record_slot_count,
+            retained_correction=correction,
+            retained_key=key,
+            retained_decay=decay,
+            retained_slot_state=self._retained_slot_state,
+            prepared_round_state=self._prepared_round_state[: record_slots.numel()],
+            history_capacity=capacity,
+            draft_token_num=self.speculative_num_draft_tokens,
+            num_heads=heads,
+            head_dim=dim,
+            conv_state_dtype=conv.dtype,
+            recurrent_state_dtype=self._retained_state_dtype,
+        )
 
     @override
     def _ensure_verify_scratch(self, bs: int, draft_token_num: int) -> None:
-        if not self._replay_active:
-            return super()._ensure_verify_scratch(bs, draft_token_num)
         self._allocate_replay_workspace()
-        rows = max(len(self.query_start_loc_list), bs)
-        scratch = self._verify_scratch
-        if scratch is not None:
-            # Allocated once at its maximum; graphs may hold its addresses, so
-            # an overrun is an invariant violation, never a resize.
-            capacity = next(iter(scratch.values()))[0].shape[0]
-            if capacity < rows:
-                raise RuntimeError(
-                    f"KDA verify needs {rows} transient conv rows but the "
-                    f"preallocated scratch holds {capacity}"
-                )
-            return
-        scratch = {}
-        for layer_id in self._state_layer_ids():
-            conv, _ = self._state_components(layer_id)
-            scratch[layer_id] = (
-                torch.empty(
-                    (rows, *conv.shape[1:]), dtype=conv.dtype, device=conv.device
-                ),
-                None,
-            )
-        self._verify_scratch = scratch
 
     @override
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
-        if not self._replay_active:
-            return super().preallocate_verify_workspace(max_bs, draft_token_num)
         self._ensure_verify_scratch(max_bs, draft_token_num)
-        conv_bytes = sum(pair[0].nbytes for pair in self._verify_scratch.values())
-        payload_bytes = sum(payload.nbytes for payload in (self._replay_payloads or ()))
+        payload_bytes = (
+            self._qkv_ring.nbytes
+            + self._retained_records.nbytes
+            + self._retained_slot_state.nbytes
+        )
         metadata_bytes = sum(
             tensor.nbytes
             for tensor in (
                 self._replay_descriptors,
                 self._replay_group_indices,
-                self._replay_commit_tables,
-                self._replay_commit_pages,
-                self._replay_commit_reads,
-                self._replay_commit_steps,
-                self._replay_record_metadata,
-                self._replay_record_stamps,
+                self._decode_execution_slots,
+                self._prepared_round_state,
             )
             if tensor is not None
         )
-        return conv_bytes + payload_bytes + metadata_bytes
+        return payload_bytes + metadata_bytes
 
     def _kda_gate(
         self,
@@ -758,102 +930,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             return g_raw
 
     @override
-    def _decode(
-        self,
-        mixed_qkv: torch.Tensor,
-        conv_weights: torch.Tensor,
-        conv_states: torch.Tensor,
-        ssm_states: torch.Tensor,
-        read_indices: torch.Tensor,
-        write_indices: torch.Tensor,
-        *,
-        f_a_out: torch.Tensor | None,
-        f_b_weight: torch.Tensor | None,
-        beta_raw: torch.Tensor | None,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        value_dim: int,
-        attn_tp_size: int,
-        head_v_dim: int,
-        lower_bound: float | None,
-    ) -> torch.Tensor | None:
-        if f_a_out is None:
-            return None
-
-        num_value_heads = value_dim // attn_tp_size // head_v_dim
-        return try_kda_fused_paged_decode(
-            mixed_qkv,
-            conv_weights,
-            conv_states,
-            f_a_out,
-            f_b_weight,
-            beta_raw,
-            A_log,
-            dt_bias,
-            state_pool=ssm_states,
-            read_indices=read_indices,
-            write_indices=write_indices,
-            num_heads=num_value_heads,
-            head_dim=head_v_dim,
-            cu_seqlens=self.forward_metadata.query_start_loc,
-            lower_bound=lower_bound,
-            recurrent_layout=self.kda_recurrent_layout,
-        )
-
-    @override
-    def _decode_scan(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        ssm_states: torch.Tensor,
-        read_indices: torch.Tensor,
-        write_indices: torch.Tensor,
-        *,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        D: torch.Tensor | None,
-        a: torch.Tensor | None,
-        b: torch.Tensor | None,
-        g_raw: torch.Tensor | None,
-        f_a_out: torch.Tensor | None,
-        f_b_weight: torch.Tensor | None,
-        beta_raw: torch.Tensor | None,
-        lower_bound: float | None,
-    ) -> torch.Tensor:
-        _reject_skip_term(D)
-        seq_len = query.shape[0]
-        num_heads = query.shape[2]
-        head_k_dim = query.shape[3]
-        num_value_heads = value.shape[2]
-        head_v_dim = value.shape[3]
-
-        query_start_loc = self.forward_metadata.query_start_loc
-        g_raw = self._kda_gate(g_raw, f_a_out, f_b_weight)
-        query = query.view(1, seq_len, num_heads, head_k_dim)
-        key = key.view(1, seq_len, num_heads, head_k_dim)
-        value = value.view(1, seq_len, num_value_heads, head_v_dim)
-        g_kda = g_raw.view(1, seq_len, num_value_heads, head_k_dim)
-        beta_kda = beta_raw.view(1, seq_len, num_value_heads)
-
-        core_attn_out = kda_paged_decode(
-            query,
-            key,
-            value,
-            g_kda,
-            beta_kda,
-            A_log,
-            dt_bias,
-            state_pool=ssm_states,
-            read_indices=read_indices,
-            write_indices=write_indices,
-            cu_seqlens=query_start_loc,
-            lower_bound=lower_bound,
-            recurrent_layout=self.kda_recurrent_layout,
-        )
-        return core_attn_out.squeeze(0)
-
-    @override
     def tree_support(self) -> TreeSupport:
         blocker = "the fused KDA verify kernel follows a chain; no draft trees yet"
         return TreeSupport(verify_blocker=blocker, draft_blocker=blocker)
@@ -864,11 +940,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
         mixed_qkv: torch.Tensor,
         conv_weights: torch.Tensor,
         conv_comp: torch.Tensor,
-        conv_scratch: torch.Tensor,
         ssm_comp: torch.Tensor,
-        ssm_scratch: torch.Tensor,
         state_in_blocks: torch.Tensor,
-        output_indices: torch.Tensor,
         *,
         layer_id: int,
         bias: torch.Tensor | None,
@@ -885,211 +958,102 @@ class KdaAttnBackend(CapacityPrefillBackend):
         head_v_dim: int,
         lower_bound: float | None,
         output_norm: KdaOutputNorm | None,
-    ) -> torch.Tensor | None:
-        """Keep live state read-only; acceptance commits the selected prefix."""
-        if self._replay_active:
-            qkv, f_a, beta, gate = self._replay_payload(layer_id)
-            rows = batch_size * draft_token_num
-            heads = value_dim // attn_tp_size // head_v_dim
-            # Small batches project the gate and convolve inside verify.
-            split = self._verify_split_producers and not (
-                g_raw is None
-                and bias is None
-                and kda_fused_paged_verify_fuses_producers(
-                    self.dtype,
-                    recurrent_layout=self.kda_recurrent_layout,
+    ) -> torch.Tensor:
+        """Run retained verify (fused or split producers) reading/writing the slot's pre-convolution ring."""
+        qkv_ring = self._qkv_ring_rows(layer_id, batch_size)
+        rows = batch_size * draft_token_num
+        heads = value_dim // attn_tp_size // head_v_dim
+        # Preserve main's small-batch fused producers within the retained path.
+        split = self._verify_split_producers and not (
+            g_raw is None
+            and bias is None
+            and self._verify_fused_producers(
+                self.dtype,
+                recurrent_layout=self.kda_recurrent_layout,
+                num_heads=heads,
+                head_dim=head_v_dim,
+                draft_token_num=draft_token_num,
+                batch_size=batch_size,
+            )
+        )
+        live_indices = self.forward_metadata.state_out_blocks_by_group[
+            self._state_group_for(layer_id)
+        ]
+        history = self._retained_history(layer_id, live_indices)
+        query_start_loc = self.forward_metadata.query_start_loc[: batch_size + 1]
+        read_indices = state_in_blocks[:batch_size]
+        split_producers = {}
+        if split:
+            verify_rows = mixed_qkv[:rows]
+            if live_indices.shape[0] == batch_size:
+                # The history's own vectors are these rows already: its
+                # record slots are self._decode_execution_slots[:batch_size].
+                live_rows, slot_rows = live_indices, history.record_slots
+            else:
+                live_rows = live_indices[:batch_size]
+                slot_rows = self._decode_execution_slots[:batch_size]
+            fork = self._verify_producer_forks[layer_id]
+            with fork.scope(enable=True) as producer_fork:
+                with producer_fork.branch():
+                    g_raw = self._kda_gate(g_raw, f_a_out, f_b_weight)[:rows]
+                conv_qkv = kda_verify_conv_update(
+                    verify_rows,
+                    conv_weights,
+                    read_indices,
+                    live_indices=live_rows,
+                    qkv_ring=qkv_ring,
+                    record_slots=slot_rows,
+                    page_count=ssm_comp.shape[0],
                     num_heads=heads,
                     head_dim=head_v_dim,
                     draft_token_num=draft_token_num,
-                    batch_size=batch_size,
+                    recurrent_layout=self.kda_recurrent_layout,
+                    bias=bias,
+                    query_start_loc=query_start_loc,
                 )
-            )
-            split_producers = {}
-            if split:
-                fork = self._verify_producer_forks[layer_id]
-                with fork.scope(enable=True) as producer_fork:
-                    with producer_fork.branch():
-                        g_raw = self._kda_gate(g_raw, f_a_out, f_b_weight)[:rows]
-                    conv_qkv = kda_verify_conv_update(
-                        mixed_qkv[:rows],
-                        conv_weights,
-                        conv_comp,
-                        state_in_blocks[:batch_size],
-                        num_heads=heads,
-                        head_dim=head_v_dim,
-                        draft_token_num=draft_token_num,
-                        recurrent_layout=self.kda_recurrent_layout,
-                        bias=bias,
-                        original_qkv=qkv[:rows, : mixed_qkv.shape[-1]],
-                    )
-                # Eager allocations on the producer stream stay live through
-                # the consumer's verify. Graph capture owns its allocations.
-                if not torch.cuda.is_current_stream_capturing():
-                    consumer_stream = torch.cuda.current_stream()
-                    g_raw.record_stream(consumer_stream)
-                split_producers = {"g_raw": g_raw, "conv_qkv": conv_qkv}
-            else:
-                if bias is not None:
-                    raise ValueError("fused KDA convolution does not support a bias")
-                # The registered kernel owns an absent gate's projection.
-                split_producers = {"g_raw": None if g_raw is None else g_raw[:rows]}
-            # Records hold FP32 corrections and activation-dtype K/raw gates.
-            # Request rows, not pool block IDs, size the per-round cache.
-            assert self._replay_record_metadata is not None
-            assert self._replay_record_stamps is not None
-            replay_records = KdaReplayRecords(
-                original_qkv=None if split else qkv[:rows, : mixed_qkv.shape[-1]],
-                metadata=self._replay_record_metadata[:batch_size],
-                stamps=self._replay_record_stamps[
-                    self._descriptor_row_by_layer[layer_id], :batch_size
-                ],
-                correction=f_a[:rows, : heads * head_v_dim]
-                .view(batch_size, draft_token_num, heads, head_v_dim)
-                .transpose(1, 2),
-                key_gate=beta[:rows, : 2 * heads * head_v_dim]
-                .view(batch_size, draft_token_num, heads, 2 * head_v_dim)
-                .transpose(1, 2),
-                query_start_loc=self.forward_metadata.query_start_loc[: batch_size + 1],
-            )
-            num_value_heads = value_dim // attn_tp_size // head_v_dim
-            if layer_id not in self._replay_weights:
-                # Parameters are stable objects; model weight updates copy into
-                # their storage, so binding their pointers once cannot stale.
-                self._replay_weights[layer_id] = (
-                    conv_weights,
-                    A_log,
-                    dt_bias,
-                    num_value_heads,
-                    head_v_dim,
-                    lower_bound,
-                )
-                self._bind_replay_descriptor(layer_id, self._replay_weights[layer_id])
-            fused_out = try_kda_fused_paged_verify(
-                mixed_qkv,
-                conv_weights,
-                conv_comp,
-                conv_scratch,
-                f_a_out,
-                f_b_weight,
-                beta_raw,
-                A_log,
-                dt_bias,
-                state_pool=ssm_comp,
-                state_scratch=ssm_scratch,
-                read_indices=state_in_blocks[:batch_size],
-                write_indices=output_indices[:batch_size],
-                num_heads=num_value_heads,
-                head_dim=head_v_dim,
-                draft_token_num=draft_token_num,
-                lower_bound=lower_bound,
-                store_states=False,
-                recurrent_layout=self.kda_recurrent_layout,
-                replay_records=replay_records,
-                output_norm=output_norm,
-                **split_producers,
-            )
-            if fused_out is None:
-                raise RuntimeError(
-                    "KDA fused paged verify kernel vanished after the replay "
-                    "capability probe reported it available"
-                )
-            return fused_out
-        if f_a_out is None or bias is not None:
-            return None
+            # Eager allocations on the producer stream stay live through
+            # the consumer's verify. Graph capture owns its allocations.
+            if not torch.cuda.is_current_stream_capturing():
+                consumer_stream = torch.cuda.current_stream()
+                g_raw.record_stream(consumer_stream)
+            split_producers = {
+                "g_raw": g_raw,
+                "conv_qkv": conv_qkv,
+            }
         else:
-            num_value_heads = value_dim // attn_tp_size // head_v_dim
-            return try_kda_fused_paged_verify(
-                mixed_qkv,
-                conv_weights,
-                conv_comp,
-                conv_scratch,
-                f_a_out,
-                f_b_weight,
-                beta_raw,
-                A_log,
-                dt_bias,
-                state_pool=ssm_comp,
-                state_scratch=ssm_scratch,
-                read_indices=state_in_blocks[:batch_size],
-                write_indices=output_indices[:batch_size],
-                num_heads=num_value_heads,
-                head_dim=head_v_dim,
-                draft_token_num=draft_token_num,
-                lower_bound=lower_bound,
-                recurrent_layout=self.kda_recurrent_layout,
-                replay_records=None,
-                output_norm=output_norm,
-            )
-
-    @override
-    def _verify_scan(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        ssm_comp: torch.Tensor,
-        ssm_scratch: torch.Tensor,
-        state_in_blocks: torch.Tensor,
-        output_indices: torch.Tensor,
-        *,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        D: torch.Tensor | None,
-        a: torch.Tensor | None,
-        b: torch.Tensor | None,
-        g_raw: torch.Tensor | None,
-        f_a_out: torch.Tensor | None,
-        f_b_weight: torch.Tensor | None,
-        beta_raw: torch.Tensor | None,
-        batch_size: int,
-        draft_token_num: int,
-        seq_len: int,
-        lower_bound: float | None,
-        replay_payload: torch.Tensor | None,
-    ) -> torch.Tensor:
-        _reject_skip_term(D)
-        if replay_payload is not None:
-            raise ValueError("the KDA verify scan fills no replay payload")
-        from tokenspeed_kernel.ops.attention.kda.triton import (
-            kda_recurrent_decode_mtp,
+            if bias is not None:
+                raise ValueError("fused KDA convolution does not support a bias")
+            # The registered kernel owns an absent gate's projection.
+            split_producers = {"g_raw": None if g_raw is None else g_raw[:rows]}
+        retained_records = KdaRetainedRecords(
+            history=history,
+            # The split convolution producer already read and wrote the ring.
+            qkv_ring=None if split else qkv_ring,
+            query_start_loc=query_start_loc,
         )
-
-        num_heads = query.shape[2]
-        head_k_dim = query.shape[3]
-        num_value_heads = value.shape[2]
-        head_v_dim = value.shape[3]
-
-        query_b = query.view(batch_size, draft_token_num, num_heads, head_k_dim)
-        key_b = key.view(batch_size, draft_token_num, num_heads, head_k_dim)
-        value_b = value.view(batch_size, draft_token_num, num_value_heads, head_v_dim)
-
-        g_b = self._kda_gate(g_raw, f_a_out, f_b_weight).view(
-            batch_size, draft_token_num, num_value_heads, head_k_dim
-        )
-
-        beta_b = beta_raw.view(batch_size, draft_token_num, num_value_heads)
-        # The recurrence has independent read and write pools: committed pages
-        # provide the initial state while every speculative checkpoint lands in scratch.
-        initial_pool = ssm_comp
-        initial_rows = state_in_blocks[:batch_size]
-        write_rows = output_indices[:batch_size]
-        state_out = ssm_scratch
-
-        return kda_recurrent_decode_mtp(
-            query_b,
-            key_b,
-            value_b,
-            g_b,
-            beta_b,
+        num_value_heads = value_dim // attn_tp_size // head_v_dim
+        fused_out = kda_fused_paged_verify(
+            mixed_qkv,
+            conv_weights,
+            f_a_out,
+            f_b_weight,
+            beta_raw,
             A_log,
             dt_bias,
-            initial_pool,
-            initial_rows,
-            write_rows,
-            h_pool_out=state_out,
+            state_pool=ssm_comp,
+            read_indices=read_indices,
+            num_heads=num_value_heads,
+            head_dim=head_v_dim,
+            draft_token_num=draft_token_num,
             lower_bound=lower_bound,
             recurrent_layout=self.kda_recurrent_layout,
-        ).reshape(1, seq_len, num_value_heads, head_v_dim)
+            retained_records=retained_records,
+            output_norm=output_norm,
+            override=None,
+            solution=None,
+            **split_producers,
+        )
+        return fused_out
 
     @override
     def commit_verified_state(
@@ -1097,71 +1061,59 @@ class KdaAttnBackend(CapacityPrefillBackend):
     ) -> None:
         """Replay and eagerly commit this round's accepted KDA prefix (a chain:
         KDA refuses draft trees)."""
-        if not self._replay_active:
-            return super().commit_verified_state(
-                accepted_length, accepted_path=accepted_path
-            )
         ctx = self._verify_commit_ctx
         if ctx is None:
             return
 
-        _, draft_token_num, read_pages_by_group = ctx
+        _, draft_token_num, _ = ctx
         bs = accepted_length.shape[0]
-        group_ids = list(self._replay_group_ids or self._state_groups())
-        write_stack, steps = self._resolve_verify_commit_pages(
-            accepted_length, group_ids
+        # The refresh that armed ctx set the page bank, over the groups of the
+        # prepared descriptors (a pool publication resets both).
+        source_pages, live_pages = self._verify_page_bank
+        metadata = (
+            self._mixed_forward_metadata.decode
+            if self._mixed_forward_metadata is not None
+            else self.forward_metadata
         )
-        if self._batched_replay_ready:
-            self._batched_replay_launch(
-                (
-                    self._replay_commit_reads[: len(group_ids) * bs].view(
-                        len(group_ids), bs
-                    )
-                    if accepted_length.is_cuda and self._replay_commit_reads is not None
-                    else torch.stack(
-                        [
-                            read_pages_by_group[group_id][:bs]
-                            for group_id in self._replay_group_ids
-                        ]
-                    ).to(torch.int32)
-                ),
-                write_stack,
-                steps,
+        first_layer = self._state_layer_ids()[0]
+        conv, state = self._state_components(first_layer)
+        if self._request_stopped is None:
+            raise RuntimeError(
+                "the KDA decode commit needs the request stop flags "
+                "(bind_request_stop_flags)"
             )
-            self._verify_commit_ctx = None
-            return
-        # A layer subset uses the same record recovery kernel. Full model
-        # forwards bind all layers and use the single batched launch above.
-        for layer_id, weights in self._replay_weights.items():
-            conv_w, _, _, heads, dim, lower_bound = weights
-            row = self._descriptor_row_by_layer[layer_id]
-            conv, state = self._state_components(layer_id)
-            qkv, correction, key_gate, _ = self._replay_payload(layer_id)
-            self._batched_replay_kernel(
-                descriptors=self._replay_descriptors[row : row + 1],
-                group_indices=self._replay_group_indices[row : row + 1],
-                read_indices=self._replay_commit_reads[: len(group_ids) * bs].view(
-                    len(group_ids), bs
-                ),
-                write_indices=write_stack,
-                accepted_length=steps,
-                draft_token_num=draft_token_num,
-                num_heads=heads,
-                head_dim=dim,
-                qkv_stride=qkv.stride(0),
-                conv_stride=conv.stride(0),
-                correction_stride=correction.stride(0),
-                key_gate_stride=key_gate.stride(0),
-                state_stride=state.stride(0),
-                conv_width=conv_w.shape[1],
-                lower_bound=lower_bound,
-                activation_dtype=key_gate.dtype,
-                conv_state_dtype=conv.dtype,
-                record_metadata=self._replay_record_metadata[:bs],
-                record_stamps=self._replay_record_stamps[row : row + 1],
-                state_dtype=state.dtype,
-            )
+        correction, key, decay = self._retained_records.unbind(2)
+        # Reuse the refreshed [groups, padded_bs] page bank; one launch
+        # publishes each continuing request's accepted count and next ring
+        # head without writing a block, and materializes both states for
+        # requests that ended in this forward.
+        self._batched_replay_kernel(
+            descriptors=self._replay_descriptors,
+            group_indices=self._replay_group_indices,
+            read_indices=source_pages[:, :bs],
+            write_indices=live_pages[:, :bs],
+            accepted_length=accepted_length,
+            query_start_loc=metadata.query_start_loc[: bs + 1],
+            record_slots=self._decode_execution_slots[:bs],
+            record_slot_count=self._record_slot_count,
+            retained_correction=correction,
+            retained_key=key,
+            retained_decay=decay,
+            retained_slot_state=self._retained_slot_state,
+            prepared_round_state=self._prepared_round_state[:bs],
+            request_slots=self._decode_request_slots[:bs],
+            request_stopped=self._request_stopped,
+            draft_token_num=draft_token_num,
+            history_capacity=self._retained_capacity,
+            num_heads=state.shape[1],
+            head_dim=state.shape[2],
+            conv_width=conv.shape[-1] + 1,
+            conv_state_dtype=conv.dtype,
+            recurrent_state_dtype=state.dtype,
+        )
         self._verify_commit_ctx = None
+        self._decode_request_slots = None
+        self._verify_page_bank = None
         return
 
     @override
@@ -1173,6 +1125,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         recurrent_state: torch.Tensor,
         query_start_loc: torch.Tensor,
         *,
+        layer_id: int,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         D: torch.Tensor | None,
@@ -1185,8 +1138,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         seq_len: int,
         num_real_tokens: int,
         lower_bound: float | None,
+        qk_l2norm: bool,
         cu_seqlens_cpu: torch.Tensor | None = None,
         state_checkpoints: GdnStateCheckpoints | None = None,
+        conv: KdaPrefillConv | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run an exact-length or fixed-capacity KDA scan with live boundaries.
 
@@ -1207,8 +1162,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
         kernels store no interior state, so ``_checkpoint_prefix_states``
         computes the plan rows the forward publishes; its other rows stay
         unwritten.
+
+        ``conv`` is the convolution ``_fused_prefill_conv`` left to the
+        kernel, which then reads q, k and v as the raw projection rows.
         """
         _reject_skip_term(D)
+        if not qk_l2norm:
+            raise ValueError("the KDA prefill scan always L2-normalizes q and k")
         head_k_dim = query.shape[3]
         num_value_heads = value.shape[2]
 
@@ -1261,8 +1221,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 else None
             ),
             lower_bound=lower_bound,
-            solution=None if self.kda_backend == "auto" else self.kda_backend,
+            solution=self._prefill_solution(),
             recurrent_layout=self.kda_recurrent_layout,
+            plan=self.forward_metadata.prefill_scan_plan,
+            plan_layer=self._prefill_plan_rows[layer_id],
+            conv=conv,
         )
 
         out = kda_result.out.squeeze(0)
@@ -1317,6 +1280,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
             cu_seqlens=prefix_cu_seqlens,
             cu_seqlens_cpu=prefix_cu_seqlens_cpu,
             capacity=None,
+            plan=None,
+            plan_layer=0,
             lower_bound=lower_bound,
             solution=None if self.kda_backend == "auto" else self.kda_backend,
             recurrent_layout=self.kda_recurrent_layout,
@@ -1329,3 +1294,23 @@ class KdaAttnBackend(CapacityPrefillBackend):
     ) -> torch.Tensor:
         """Prepare the reusable int64 boundaries of the prefill scan."""
         return query_start_loc.to(torch.int64)
+
+    @override
+    def _build_prefill_scan_plan(
+        self, scan_query_start_loc: torch.Tensor
+    ) -> KdaPrefillPlan | None:
+        """Schedule every layer's prefill scan once per forward."""
+        if not self._prefill_takes_plan:
+            return None
+        return build_kda_prefill_plan(
+            scan_query_start_loc,
+            heads=self._prefill_plan_heads,
+            layers=len(self._prefill_plan_rows),
+        )
+
+    @override
+    def _refresh_prefill_scan_plan(
+        self, scan_query_start_loc: torch.Tensor, plan: KdaPrefillPlan | None
+    ) -> None:
+        if self._prefill_takes_plan:
+            refresh_kda_prefill_plan(scan_query_start_loc, plan)

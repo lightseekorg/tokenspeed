@@ -31,6 +31,7 @@ register_cuda_ci(est_time=2, suite="runtime-1gpu")
 
 import pytest
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.moe import moe_apply, moe_plan
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
 from tokenspeed_kernel.selection import NoKernelFoundError, kernel_override
@@ -233,6 +234,23 @@ def _plan(solution):
         features=frozenset({"batch_invariant"}),
         solution=solution,
     )
+
+
+def test_provider_name_is_valid_before_its_sdk_is_loaded(registry):
+    registry.register(
+        KernelSpec(
+            name="optional_expert",
+            family="moe",
+            mode="apply",
+            solution="optional_provider",
+            format_signatures=format_signatures("x", "dense", {torch.float32}),
+            availability=ImportRef("missing_expert_sdk_for_test", "available"),
+        ),
+        ImportRef("missing_expert_sdk_for_test", "execute"),
+    )
+    assert MoeBackend("optional_provider").value == "optional_provider"
+    with pytest.raises(ModuleNotFoundError, match="missing_expert_sdk_for_test"):
+        registry.get_impl("optional_expert")
 
 
 def test_expert_plan_keeps_the_callable_after_registration_changes(registry):

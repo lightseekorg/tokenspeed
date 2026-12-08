@@ -28,7 +28,10 @@ use std::{
 
 use ts_pd::{
     layout::manifest::BlockTable,
-    ready::{ControlMessageIdentity, ControlMessageKind, ControlNodeIdentity, ControlOperationIdentity, HandoffId, ReadyTransport},
+    ready::{
+        ControlMessageIdentity, ControlMessageKind, ControlNodeIdentity, ControlOperationIdentity,
+        HandoffId, ReadyTransport,
+    },
     BootstrapInfo, DecodeConfig, DecodePeer, PdEvent, TransferPeer,
 };
 
@@ -76,7 +79,11 @@ fn exercise_handoff(scenario: Scenario) {
     exercise_handoff_layout(scenario, layout, &[(1, 2), (2, 3), (3, 1)]);
 }
 
-fn exercise_handoff_layout(scenario: Scenario, make_layout: fn(Option<u64>) -> String, moved: &[(usize, usize)]) {
+fn exercise_handoff_layout(
+    scenario: Scenario,
+    make_layout: fn(Option<u64>) -> String,
+    moved: &[(usize, usize)],
+) {
     let library = native::NativeLibrary::new();
     let prefill = pattern();
     let landing = vec![0; BYTES];
@@ -94,6 +101,7 @@ fn exercise_handoff_layout(scenario: Scenario, make_layout: fn(Option<u64>) -> S
         Duration::from_secs(60),
         Some(key()),
         make_layout,
+        false,
     );
     let base = execution.as_ptr() as u64;
     let (mut target, outbox) = DecodePeer::start(DecodeConfig {
@@ -106,6 +114,7 @@ fn exercise_handoff_layout(scenario: Scenario, make_layout: fn(Option<u64>) -> S
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout: Duration::from_secs(60),
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(5),
         heartbeat_max_failures: 2,
     })
@@ -158,9 +167,17 @@ fn exercise_handoff_layout(scenario: Scenario, make_layout: fn(Option<u64>) -> S
         ],
     );
     let (sender_host, sender_port) = pair.decode.control_address();
-    let identity = ControlMessageIdentity::new(ControlMessageKind::Unclassified,
-        ControlNodeIdentity { instance: "transport-authentication-fixture".into(), host: sender_host, port: sender_port },
-        None, ControlOperationIdentity::Unclassified, b"claim");
+    let identity = ControlMessageIdentity::new(
+        ControlMessageKind::Unclassified,
+        ControlNodeIdentity {
+            instance: "transport-authentication-fixture".into(),
+            host: sender_host,
+            port: sender_port,
+        },
+        None,
+        ControlOperationIdentity::Unclassified,
+        b"claim",
+    );
     pair.decode
         .send_control(&host, port, b"claim".to_vec(), identity)
         .unwrap();
@@ -195,7 +212,8 @@ fn exercise_handoff_layout(scenario: Scenario, make_layout: fn(Option<u64>) -> S
     let bytes = source.validate_peer(&destination).unwrap();
     // Refused descriptors must leave the same target usable by the real write.
     let mut incomplete = destination.clone();
-    let mut manifest = ts_pd::layout::manifest::Manifest::from_wire(incomplete.manifest.as_bytes()).unwrap();
+    let mut manifest =
+        ts_pd::layout::manifest::Manifest::from_wire(incomplete.manifest.as_bytes()).unwrap();
     manifest.groups[0].block_ids.pop();
     incomplete.manifest = String::from_utf8(manifest.to_wire().unwrap()).unwrap();
     assert!(source.validate_peer(&incomplete).is_err());
@@ -205,7 +223,8 @@ fn exercise_handoff_layout(scenario: Scenario, make_layout: fn(Option<u64>) -> S
     incompatible.layout = serde_json::to_string(&contract).unwrap();
     assert!(source.validate_peer(&incompatible).is_err());
     let mut huge = source.clone();
-    let mut manifest = ts_pd::layout::manifest::Manifest::from_wire(huge.manifest.as_bytes()).unwrap();
+    let mut manifest =
+        ts_pd::layout::manifest::Manifest::from_wire(huge.manifest.as_bytes()).unwrap();
     manifest.prompt_len = i64::from(i32::MAX);
     huge.manifest = String::from_utf8(manifest.to_wire().unwrap()).unwrap();
     assert!(huge.validate_peer(&destination).is_err());
@@ -389,6 +408,7 @@ fn production_evidence_native_writer_capacity_is_retryable_before_claim() {
         None,
         Duration::from_secs(60),
         Some(key()),
+        false,
     );
     let base = execution.as_ptr() as u64;
     let mut target_layout: serde_json::Value = serde_json::from_str(&layout(Some(base))).unwrap();
@@ -406,6 +426,7 @@ fn production_evidence_native_writer_capacity_is_retryable_before_claim() {
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout: Duration::from_secs(60),
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(5),
         heartbeat_max_failures: 2,
     })
@@ -533,36 +554,38 @@ fn production_evidence_native_writer_capacity_is_retryable_before_claim() {
 }
 
 fn sliding_layout(base: Option<u64>) -> String {
-    let mut value: serde_json::Value=serde_json::from_str(&layout(base)).unwrap();
-    let group=&mut value["group_specs"][0];
-    group["attn_kind"]="sliding_window".into();
-    group["sliding_window_tokens"]=18.into();
+    let mut value: serde_json::Value = serde_json::from_str(&layout(base)).unwrap();
+    let group = &mut value["group_specs"][0];
+    group["attn_kind"] = "sliding_window".into();
+    group["sliding_window_tokens"] = 18.into();
     serde_json::to_string(&value).unwrap()
 }
 fn sliding_sink_layout(base: Option<u64>) -> String {
-    let mut value: serde_json::Value=serde_json::from_str(&sliding_layout(base)).unwrap();
-    value["group_specs"][0]["sliding_window_tokens"]=16.into();
-    value["group_specs"][0]["sink_tokens"]=16.into();
+    let mut value: serde_json::Value = serde_json::from_str(&sliding_layout(base)).unwrap();
+    value["group_specs"][0]["sliding_window_tokens"] = 16.into();
+    value["group_specs"][0]["sink_tokens"] = 16.into();
     serde_json::to_string(&value).unwrap()
 }
 fn state_layout(base: Option<u64>) -> String {
-    let mut value: serde_json::Value=serde_json::from_str(&layout(base)).unwrap();
-    let group=&mut value["group_specs"][0];
-    group["attn_kind"]="state".into();group["rows_per_page"]=serde_json::Value::Null;
-    group["entry_stride_tokens"]=serde_json::Value::Null;group["transfer_policy"]="latest_snapshot".into();
+    let mut value: serde_json::Value = serde_json::from_str(&layout(base)).unwrap();
+    let group = &mut value["group_specs"][0];
+    group["attn_kind"] = "state".into();
+    group["rows_per_page"] = serde_json::Value::Null;
+    group["entry_stride_tokens"] = serde_json::Value::Null;
+    group["transfer_policy"] = "latest_snapshot".into();
     serde_json::to_string(&value).unwrap()
 }
 #[test]
 fn sliding_ready_retains_the_native_window_and_moves_only_its_pages() {
-    exercise_handoff_layout(Scenario::Transfer,sliding_layout,&[(2,3),(3,1)]);
+    exercise_handoff_layout(Scenario::Transfer, sliding_layout, &[(2, 3), (3, 1)]);
 }
 #[test]
 fn sliding_sink_ready_moves_disjoint_sink_and_tail_without_duplicate_pages() {
-    exercise_handoff_layout(Scenario::Transfer,sliding_sink_layout,&[(1,2),(3,1)]);
+    exercise_handoff_layout(Scenario::Transfer, sliding_sink_layout, &[(1, 2), (3, 1)]);
 }
 #[test]
 fn recurrent_ready_moves_the_native_live_snapshot_into_the_new_slot() {
-    exercise_handoff_layout(Scenario::Transfer,state_layout,&[(2,3)]);
+    exercise_handoff_layout(Scenario::Transfer, state_layout, &[(2, 3)]);
 }
 
 fn replayable_sliding_layout(base: Option<u64>) -> String {
@@ -572,5 +595,9 @@ fn replayable_sliding_layout(base: Option<u64>) -> String {
 }
 #[test]
 fn replayable_ready_moves_the_complete_retained_endpoint_without_prefix_replay() {
-    exercise_handoff_layout(Scenario::Transfer, replayable_sliding_layout, &[(2,3),(3,1)]);
+    exercise_handoff_layout(
+        Scenario::Transfer,
+        replayable_sliding_layout,
+        &[(2, 3), (3, 1)],
+    );
 }

@@ -41,6 +41,13 @@ from tokenspeed_kernel.thirdparty.flashinfer.gdn_buffers import (
 )
 
 
+def prefill_supports_state_pages() -> bool:
+    """Whether the native prefill API accepts separate read and write indices."""
+    return {"state_indices", "output_state", "output_state_indices"} <= set(
+        inspect.signature(_original_prefill).parameters
+    )
+
+
 def is_rubin_prefill_available() -> bool:
     """Whether FlashInfer includes the SM107 prefill implementation."""
     from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error

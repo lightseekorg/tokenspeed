@@ -31,6 +31,7 @@ Read these documents with this one:
 
 | Model directory | Model |
 |---|---|
+| [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: the FFN half of every decoder layer, TP2 or TP4 with MXFP4 routed experts. |
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
 | [`qwen4_exp/`](qwen4_exp/README.md) | Qwen3.8-Flash-Next: Gated DeltaNet and QSA attention layers. |
 
@@ -261,8 +262,8 @@ flight.
   starts share an LDS bank conflict (2.7 times slower at 4 rows).
 - **Quantization.** `quantize_mxfp4` follows TokenSpeed's activation
   quantizer (Quark's "even" scale rule) on values rounded to BF16.
-- **Puts.** `put_mxfp4_rows`, `put_mxfp4`, `put_bf16_rows`, and `put_bf16`
-  publish values. The row versions do not publish the padding rows past the
+- **Puts.** `put_mxfp4_rows`, `put_bf16_rows`, and `put_bf16` publish
+  values. The row versions do not publish the padding rows past the
   launch's rows. `pack_bf16_pairs` and `bf16_half` pack and unpack BF16
   pairs.
 

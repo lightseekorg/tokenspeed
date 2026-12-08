@@ -25,6 +25,7 @@ from __future__ import annotations
 import ctypes
 
 import pytest
+import tokenspeed_kernel.ops.attention.qsa.triton as qsa_ops
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsa.cuda import (
@@ -314,6 +315,58 @@ def test_qsa_selection_waits_for_query_cache_and_metadata(
         return selected, slots
 
     _check_replays(forward, sources, targets, enabled, unordered_outputs=True)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("rows_layout", [False, True])
+def test_qsa_selected_slots_wait_for_published_inputs(
+    enabled, rows_layout, restore_pdl
+):
+    """Both slot layouts must wait for an early-releasing producer of their inputs."""
+    torch.manual_seed(17)
+    block_topk, ratio, page_size = 512, 4, 64
+    # 512 rows take column programs; the first power of two past the switch takes rows.
+    rows = 512
+    if rows_layout:
+        rows = 1
+        while not qsa_ops._selected_slot_rows_win(
+            rows, block_topk * ratio, ratio, torch.device("cuda")
+        ):
+            rows *= 2
+    assert (
+        qsa_ops._selected_slot_rows_win(
+            rows, block_topk * ratio, ratio, torch.device("cuda")
+        )
+        == rows_layout
+    )
+    logical = torch.randint(0, 4096, (rows,), device="cuda")
+    complete = ((logical + 1) // ratio).to(torch.int32)
+    blocks = torch.randint(
+        0, 1024, (rows, block_topk), device="cuda", dtype=torch.int32
+    )
+    requests = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    pages = 4096 // page_size + 1
+    table = torch.arange(1, pages + 1, device="cuda", dtype=torch.int32)[None]
+    sources = (blocks, complete, logical, table)
+    targets = tuple(torch.empty_like(t) for t in sources)
+
+    def forward(enable_pdl):
+        _publish(sources, targets)
+        return (
+            qwen4_exp_qsa_selected_slots(
+                targets[0],
+                targets[1],
+                targets[2],
+                requests,
+                targets[3],
+                page_size,
+                ratio,
+                block_topk * ratio,
+                enable_pdl=enable_pdl,
+            ),
+        )
+
+    _check_replays(forward, sources, targets, enabled, unordered_outputs=False)
 
 
 @pytest.mark.skipif(
@@ -786,8 +839,8 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 
     if not has_ragged_decode_topk():
         pytest.skip("CUDA persistent top-k is unavailable")
-    # Exercise the supported TS_DSA_DECODE_TOPK_CUTEDSL=0 configuration.
-    monkeypatch.setattr(dsa, "_CUTE_DSL_DECODE_TOPK_ENABLED", False)
+    # Exercise the persistent top-k, which the decode leaf takes where GVR does not run.
+    monkeypatch.setattr(dsa, "has_gvr_topk", lambda: False)
     torch.manual_seed(397)
     page, heads, dim, topk = 64, 32, 128, 512
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -821,6 +874,7 @@ def test_dsa_persistent_decode_preserves_global_pdl(
             initial_tokens=0,
             local_tokens=0,
             batch_invariant=False,
+            logits_dtype=torch.float32,
         )
 
     pdl_enabled(enabled)
@@ -838,6 +892,81 @@ def test_dsa_persistent_decode_preserves_global_pdl(
         selected = actual.sort(dim=1).values
         assert (selected[:, 1:] > selected[:, :-1]).all()
         torch.testing.assert_close(actual_counts, torch.full_like(actual_counts, topk))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "prefill,dtype,columns",
+    [
+        (False, torch.bfloat16, 515),  # near-K complement
+        (False, torch.bfloat16, 4096),
+        # Exercise code-radix, PCW cluster and reg_clus on SM103.
+        (False, torch.bfloat16, 6144),
+        (False, torch.bfloat16, 8192),
+        (False, torch.bfloat16, 65536),
+        (False, torch.float32, 4096),
+        (True, torch.bfloat16, 8192),
+        (True, torch.float32, 8192),
+    ],
+)
+def test_gvr_topk_waits_for_scores_and_lengths(
+    enabled, prefill, dtype, columns, restore_pdl
+):
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from utils import assert_no_cute_compile
+
+    if not cute_dsl.has_gvr_topk():
+        pytest.skip("requires GVR top-k")
+    rows, k = 4, 512
+    starts = (
+        torch.arange(rows, device="cuda", dtype=torch.int32)
+        if prefill
+        else torch.zeros(rows, device="cuda", dtype=torch.int32)
+    )
+    ends = torch.full_like(starts, columns)
+    scores = torch.empty(
+        rows, (columns + 7) // 8 * 8, dtype=dtype, device="cuda"
+    ).normal_()
+    inputs = (scores, starts, ends)
+    logits, lo, hi = targets = tuple(torch.empty_like(t) for t in inputs)
+    out = torch.empty(rows, k, device="cuda", dtype=torch.int32)
+
+    def select():
+        _publish(inputs, targets)
+        if prefill:
+            cute_dsl.gvr_prefill_topk(logits, lo, hi, max_row_keys=columns, out=out)
+        else:
+            cute_dsl.gvr_decode_topk(
+                logits, hi, q_len_per_req=1, max_seq_len=columns, out=out
+            )
+
+    pdl_enabled(enabled)
+    select()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with assert_no_cute_compile(), torch.cuda.graph(graph):
+        select()
+    _check_graph_edges(graph, enabled)
+    pdl_enabled(not enabled)
+    for short in (0, k - 1):
+        ends[0] = short
+        scores.normal_()
+        logits.fill_(float("nan"))
+        lo.fill_(columns)
+        hi.zero_()
+        graph.replay()
+        assert torch.equal(out[0, :short], torch.arange(short, device="cuda"))
+        assert (out[0, short:] == -1).all()
+        for row in range(1, rows):
+            values = scores[row, int(starts[row]) : columns].float()
+            indices = out[row].long()
+            assert ((indices >= 0) & (indices < values.numel())).all()
+            assert indices.unique().numel() == k
+            torch.testing.assert_close(
+                values[indices].sort().values,
+                values.topk(k).values.flip(0),
+                rtol=0,
+                atol=0,
+            )
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -885,3 +1014,38 @@ def test_persistent_topk_pdl_register_budget(enabled, large_grid, columns, resto
     # Blackwell configuration used to select this policy.
     if torch.cuda.get_device_capability() == (10, 3):
         assert occupancy == expected_budget
+
+
+@pytest.mark.skipif(
+    not current_platform().is_blackwell, reason="CuTe QSA requires Blackwell"
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qsa_fp8_private_tail_waits_for_delayed_inputs(enabled, restore_pdl):
+    torch.manual_seed(1847)
+    query = torch.randn(96, 24, 256, device="cuda", dtype=torch.bfloat16)
+    keys, values = (
+        torch.randn(4096, 2, 256, device="cuda").to(torch.float8_e4m3fn)
+        for _ in range(2)
+    )
+    slots = torch.randint(1, 4096, (96, 2051), device="cuda", dtype=torch.int32)
+    slots[0] = -1
+    sources = (query, keys, values, slots)
+    targets = tuple(torch.empty_like(t) for t in sources)
+
+    def forward(enable_pdl):
+        pdl_enabled(enable_pdl)
+        _publish(sources, targets)
+        output = qsa_sparse_attention(
+            *targets,
+            scale=1 / 16,
+            max_seqlen_q=4,
+            metadata_capacity_rows=None,
+            k_scale=1.0,
+            v_scale=1.0,
+            override=None,
+            solution="cute_dsl",
+            sparse_metadata=None,
+        )
+        return (output,)
+
+    _check_replays(forward, sources, targets, enabled, unordered_outputs=False)

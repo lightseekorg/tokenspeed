@@ -203,6 +203,7 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     spatial_merge_size: int | None = None
     image_token_id: int | None = None
     video_token_id: int | None = None
+    output_vocab_size: int | None = None
     # The native host fills these after its replica-wide retirement identity agrees.
     retirement_instance_id: str = ""
     retirement_version: int = 0
@@ -379,8 +380,15 @@ def engine_ready_response(
             None for the other roles.
     """
     host, port = bootstrap if bootstrap is not None else (None, None)
+    # The frontend keeps at most request_window requests on this engine group.
+    # A decode engine's extra slots, per attention-DP rank, also hold requests
+    # whose KV is still landing, so its window includes them.
+    request_window = server_args.max_num_seqs
+    if server_args.disaggregation_mode == "decode":
+        request_window += server_args.disaggregation_decode_extra_slots * dp_size
     return WireEngineCoreReadyResponse(
         max_model_len=model_config.context_len,
+        output_vocab_size=model_config.vocab_size,
         num_gpu_blocks=geometry.num_device_pages,
         prefix_granularity=geometry.prefix_granularity,
         dtype=wire_dtype(model_config.dtype),
@@ -391,7 +399,7 @@ def engine_ready_response(
         tensor_parallel_size=attn_tp_size,
         decode_context_parallel_size=server_args.kv_parallel_size,
         data_parallel_rank=dp_rank,
-        max_num_seqs=server_args.max_num_seqs,
+        max_num_seqs=request_window,
         # chunked_prefill_size=-1 means "disabled"; the wire field is a
         # non-negative integer for the frontend, so clamp to 0 (= no cap).
         max_num_batched_tokens=max(0, server_args.chunked_prefill_size),

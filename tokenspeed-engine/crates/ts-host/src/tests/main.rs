@@ -486,24 +486,40 @@ trace_provider = resolve
     });
 }
 
-
 fn agree_session_books(settings: [Option<(usize, usize, u64)>; 2]) -> Vec<Result<bool, String>> {
     use ts_collective::{Group, Listener, Mesh};
     use ts_control::event_loop::Ranks;
-    let listeners: Vec<_> = (0..2).map(|_| Listener::bind("127.0.0.1").unwrap()).collect();
-    let addresses: Vec<_> = listeners.iter().map(|listener| format!("127.0.0.1:{}", listener.port().unwrap())).collect();
-    let workers: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
-        let addresses = addresses.clone();
-        thread::spawn(move || {
-            let mut ranks = Ranks {
-                mesh: Mesh::connect(rank, listener, &addresses, Duration::from_secs(3)).unwrap(),
-                replica: Group::new(1, vec![0, 1], rank).unwrap(), pp: None, dp: None, ep: None,
-            };
-            super::admission_session_book(settings[rank], &mut ranks)
-                .map(|book| book.is_some()).map_err(|error| error.to_string())
+    let listeners: Vec<_> = (0..2)
+        .map(|_| Listener::bind("127.0.0.1").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners
+        .iter()
+        .map(|listener| format!("127.0.0.1:{}", listener.port().unwrap()))
+        .collect();
+    let workers: Vec<_> = listeners
+        .into_iter()
+        .enumerate()
+        .map(|(rank, listener)| {
+            let addresses = addresses.clone();
+            thread::spawn(move || {
+                let mut ranks = Ranks {
+                    mesh: Mesh::connect(rank, listener, &addresses, Duration::from_secs(3))
+                        .unwrap(),
+                    replica: Group::new(1, vec![0, 1], rank).unwrap(),
+                    pp: None,
+                    dp: None,
+                    ep: None,
+                };
+                super::admission_session_book(settings[rank], &mut ranks)
+                    .map(|book| book.is_some())
+                    .map_err(|error| error.to_string())
+            })
         })
-    }).collect();
-    workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+        .collect();
+    workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect()
 }
 
 #[test]
@@ -516,12 +532,76 @@ fn admission_session_startup_agrees_enabled_and_disabled_on_real_replica_mesh() 
 
 #[test]
 fn admission_session_startup_rejects_every_disagreement_or_invalid_bound_on_all_ranks() {
-    for other in [None, Some((65, 1024, 20_000)), Some((64, 2048, 20_000)), Some((64, 1024, 21_000))] {
+    for other in [
+        None,
+        Some((65, 1024, 20_000)),
+        Some((64, 2048, 20_000)),
+        Some((64, 1024, 21_000)),
+    ] {
         let outcomes = agree_session_books([Some((64, 1024, 20_000)), other]);
-        assert!(outcomes.iter().all(|result| result.as_ref().is_err_and(|error| error.contains("policy differs"))));
+        assert!(outcomes.iter().all(|result| result
+            .as_ref()
+            .is_err_and(|error| error.contains("policy differs"))));
     }
-    for invalid in [Some((0, 1024, 20_000)), Some((64, 0, 20_000)), Some((64, 1024, 0))] {
+    for invalid in [
+        Some((0, 1024, 20_000)),
+        Some((64, 0, 20_000)),
+        Some((64, 1024, 0)),
+    ] {
         let outcomes = agree_session_books([invalid, invalid]);
-        assert!(outcomes.iter().all(|result| result.as_ref().is_err_and(|error| error.contains("positive bounds"))));
+        assert!(outcomes.iter().all(|result| result
+            .as_ref()
+            .is_err_and(|error| error.contains("positive bounds"))));
     }
+}
+
+#[test]
+fn bootstrap_selects_the_memory_protocol_for_the_rank() {
+    use pyo3::{
+        prelude::*,
+        types::{PyModule, PyString},
+    };
+
+    run_in_child(
+        "tests::bootstrap_selects_the_memory_protocol_for_the_rank",
+        || {
+            Python::initialize();
+            Python::attach(|py| {
+                let outbox = PyString::new(py, "outbox");
+                let spans = PyString::new(py, "host spans");
+                let peer = PyString::new(py, "peer");
+                let shared = PyString::new(py, "shared L2");
+                let source = c"def prepare_bootstrap(fd):\n    return capability, lambda outbox, protocol, spans, peer, shared: (fd, outbox, protocol, spans, peer, shared)";
+                let module =
+                    PyModule::from_code(py, source, c"bootstrap_test.py", c"bootstrap_test")
+                        .unwrap();
+                for capability in [false, true] {
+                    module.setattr("capability", capability).unwrap();
+                    let (worker, enabled) = super::bootstrap_worker(
+                        &module,
+                        7,
+                        outbox.as_any(),
+                        spans.as_any(),
+                        peer.as_any(),
+                        shared.as_any(),
+                    )
+                    .unwrap();
+                    assert_eq!(enabled, capability);
+                    assert_eq!(
+                        worker
+                            .extract::<(i32, String, u32, String, String, String)>()
+                            .unwrap(),
+                        (
+                            7,
+                            "outbox".to_owned(),
+                            if capability { 3 } else { 2 },
+                            "host spans".to_owned(),
+                            "peer".to_owned(),
+                            "shared L2".to_owned()
+                        )
+                    );
+                }
+            });
+        },
+    );
 }

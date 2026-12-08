@@ -42,8 +42,11 @@ wire_struct! {
 impl RetirementResources {
     /// All request-owned references and operation leases have retired.
     pub fn is_zero(&self) -> bool {
-        self.requests == 0 && self.slots == 0 && self.reservations == 0
-            && self.writes == 0 && self.transfers == 0
+        self.requests == 0
+            && self.slots == 0
+            && self.reservations == 0
+            && self.writes == 0
+            && self.transfers == 0
     }
 }
 
@@ -80,16 +83,31 @@ impl RequestRetired {
     /// Check the identity and zero-resource contract before accepting a native certificate.
     pub fn is_valid(&self) -> bool {
         let proof = InternalResourceProof {
-            rid: self.rid.clone(), admission_id: self.admission_id, observer_id: self.observer_id.clone(),
-            replica_ranks: self.replica_ranks.clone(), outcome: self.outcome.clone(), remaining: self.remaining,
-            claim: self.claim.clone(), observed_at_unix_ms: self.observed_at_unix_ms,
+            rid: self.rid.clone(),
+            admission_id: self.admission_id,
+            observer_id: self.observer_id.clone(),
+            replica_ranks: self.replica_ranks.clone(),
+            outcome: self.outcome.clone(),
+            remaining: self.remaining,
+            claim: self.claim.clone(),
+            observed_at_unix_ms: self.observed_at_unix_ms,
         };
-        !self.retirement_nonce.is_empty() && self.retirement_nonce.len() <= 128 && proof.is_valid()
-            && self.retired_preparations.iter().all(|entry| entry.is_valid()
-                && entry.lease.rid == self.rid && entry.lease.landing_id == self.observer_id
-                && entry.lease.residency_id == self.admission_id)
-            && self.retired_preparations.iter().map(|entry| &entry.lease)
-                .collect::<std::collections::BTreeSet<_>>().len() == self.retired_preparations.len()
+        !self.retirement_nonce.is_empty()
+            && self.retirement_nonce.len() <= 128
+            && proof.is_valid()
+            && self.retired_preparations.iter().all(|entry| {
+                entry.is_valid()
+                    && entry.lease.rid == self.rid
+                    && entry.lease.landing_id == self.observer_id
+                    && entry.lease.residency_id == self.admission_id
+            })
+            && self
+                .retired_preparations
+                .iter()
+                .map(|entry| &entry.lease)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.retired_preparations.len()
     }
 }
 
@@ -192,7 +210,9 @@ impl crate::Wire for PreparationDisposition {
             "PreparationNoAllocation" => Ok(Self::NoAllocation(crate::Wire::decode(decoder)?)),
             "InternalResourceProof" => Ok(Self::NativeRetired(crate::Wire::decode(decoder)?)),
             "PreparationQuiescent" => Ok(Self::Quiescent(crate::Wire::decode(decoder)?)),
-            _ => Err(crate::Error::Invalid("unknown preparation retirement proof".into())),
+            _ => Err(crate::Error::Invalid(
+                "unknown preparation retirement proof".into(),
+            )),
         }
     }
 }
@@ -215,14 +235,22 @@ fn valid_roster(ranks: &[u32]) -> bool {
 impl InternalResourceProof {
     /// The physical native identity and every resource fence must be explicit.
     pub fn is_valid(&self) -> bool {
-        !self.rid.is_empty() && self.admission_id != 0 && !self.observer_id.is_empty()
-            && valid_roster(&self.replica_ranks) && self.observed_at_unix_ms != 0
+        !self.rid.is_empty()
+            && self.admission_id != 0
+            && !self.observer_id.is_empty()
+            && valid_roster(&self.replica_ranks)
+            && self.observed_at_unix_ms != 0
             && matches!(self.outcome.as_str(), "completed" | "cancelled" | "failed")
             && self.remaining.is_zero()
             && self.claim.as_ref().is_none_or(|claim| {
-                claim.rid == self.rid && claim.request_generation != 0
-                    && claim.residency_id != 0 && claim.ready_generation != 0 && claim.reservation_id != 0
-                    && !claim.landing_id.is_empty() && !claim.executor_id.is_empty() && !claim.claim_id.is_empty()
+                claim.rid == self.rid
+                    && claim.request_generation != 0
+                    && claim.residency_id != 0
+                    && claim.ready_generation != 0
+                    && claim.reservation_id != 0
+                    && !claim.landing_id.is_empty()
+                    && !claim.executor_id.is_empty()
+                    && !claim.claim_id.is_empty()
                     && if self.observer_id == claim.landing_id {
                         self.admission_id == claim.residency_id
                             && (claim.landing_id != claim.executor_id
@@ -238,9 +266,14 @@ impl InternalResourceProof {
 impl PreparationLeaseId {
     /// An incarnation, native admission and query epoch cannot be replaced by a RID alone.
     pub fn is_valid(&self) -> bool {
-        !self.rid.is_empty() && self.request_generation != 0 && self.residency_id != 0
-            && self.ready_generation != 0 && self.query_epoch != 0 && self.deadline_unix_ms != 0
-            && !self.landing_id.is_empty() && !self.target_id.is_empty()
+        !self.rid.is_empty()
+            && self.request_generation != 0
+            && self.residency_id != 0
+            && self.ready_generation != 0
+            && self.query_epoch != 0
+            && self.deadline_unix_ms != 0
+            && !self.landing_id.is_empty()
+            && !self.target_id.is_empty()
             && self.landing_id != self.target_id
     }
 }
@@ -248,21 +281,32 @@ impl PreparationLeaseId {
 impl PreparationRetiredProof {
     /// Match the sealed lease to this exact target's non-allocation or native retirement.
     pub fn is_valid(&self) -> bool {
-        self.lease.is_valid() && match &self.disposition {
-            PreparationDisposition::NoAllocation(proof) => proof.observer_id == self.lease.target_id
-                && valid_roster(&proof.replica_ranks) && proof.observed_at_unix_ms != 0,
-            PreparationDisposition::Quiescent(proof) => proof.observer_id == self.lease.target_id
-                && valid_roster(&proof.replica_ranks) && proof.observed_at_unix_ms != 0
-                && proof.closed_query_epoch >= self.lease.query_epoch && proof.remaining.is_zero(),
-            PreparationDisposition::NativeRetired(proof) => proof.is_valid()
-                && proof.rid == self.lease.rid && proof.observer_id == self.lease.target_id
-                && proof.claim.as_ref().is_none_or(|claim| {
-                    claim.request_generation == self.lease.request_generation
-                        && claim.landing_id == self.lease.landing_id
-                        && claim.residency_id == self.lease.residency_id
-                        && claim.ready_generation == self.lease.ready_generation
-                        && claim.executor_id == self.lease.target_id
-                }),
-        }
+        self.lease.is_valid()
+            && match &self.disposition {
+                PreparationDisposition::NoAllocation(proof) => {
+                    proof.observer_id == self.lease.target_id
+                        && valid_roster(&proof.replica_ranks)
+                        && proof.observed_at_unix_ms != 0
+                }
+                PreparationDisposition::Quiescent(proof) => {
+                    proof.observer_id == self.lease.target_id
+                        && valid_roster(&proof.replica_ranks)
+                        && proof.observed_at_unix_ms != 0
+                        && proof.closed_query_epoch >= self.lease.query_epoch
+                        && proof.remaining.is_zero()
+                }
+                PreparationDisposition::NativeRetired(proof) => {
+                    proof.is_valid()
+                        && proof.rid == self.lease.rid
+                        && proof.observer_id == self.lease.target_id
+                        && proof.claim.as_ref().is_none_or(|claim| {
+                            claim.request_generation == self.lease.request_generation
+                                && claim.landing_id == self.lease.landing_id
+                                && claim.residency_id == self.lease.residency_id
+                                && claim.ready_generation == self.lease.ready_generation
+                                && claim.executor_id == self.lease.target_id
+                        })
+                }
+            }
     }
 }

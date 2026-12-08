@@ -43,7 +43,7 @@ from transformers import PretrainedConfig
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-4gpu")
+register_cuda_ci(est_time=60, suite="runtime-4gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.models.dflash import DFlashDraftModel  # noqa: E402
@@ -275,7 +275,7 @@ def _sink_drafter(model, device, max_bs: int, spec_num_tokens: int):
     )
     drafter.context_starts_buf = torch.zeros(max_bs, dtype=torch.int64, device=device)
     drafter.context_locs_buf = torch.zeros(
-        max_bs * spec_num_tokens, dtype=torch.int32, device=device
+        max_bs * spec_num_tokens, dtype=torch.int64, device=device
     )
     drafter._fused_kv_enabled = True
     drafter._init_context_taps()

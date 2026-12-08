@@ -70,8 +70,7 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
           load_pairs_{std::move(load_pairs)},
           awaits_result_{awaits_result} {}
 
-    std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling, PeerLanding> operator()(
-        Submitted&& state);
+    std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling> operator()(Submitted&& state);
     std::vector<BlockTransfer> TakeLoadPairs() { return std::exchange(load_pairs_, {}); }
     std::span<const BlockTable> BlockTables() const { return block_tables_; }
 

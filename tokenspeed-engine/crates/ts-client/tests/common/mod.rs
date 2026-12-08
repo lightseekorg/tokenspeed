@@ -24,7 +24,7 @@
 //! * a request with `max_new_tokens = n` gets `n` one-token outputs, the
 //!   last finished with `"length"`;
 //! * a request without `max_new_tokens` gets one token and then runs until
-//!   it is aborted, which finishes it with `"abort"`.
+//!   it is aborted; `SilentScheduler` retires it without a terminal output.
 //!
 //! Generated token `k` of a request is `1000 * engine_index + k`, so tests
 //! can tell which engine served a request.
@@ -34,24 +34,27 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
     },
 };
 
 use bytes::Bytes;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use ts_wire::{
-    BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineOutput,
-    EngineRequest, HandshakeInitMessage, ReadyMessage, StrOrList,
     control::{FlushCacheReqOutput, IsSchedulerPausedReqOutput},
     decode_frames, encode_frames,
     handshake::STATUS_HELLO,
     handshake::STATUS_READY,
+    BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineOutput,
+    EngineRequest, HandshakeInitMessage, ReadyMessage, StrOrList,
 };
 use zeromq::{
-    DealerSocket, PushSocket, Socket, SocketOptions, SocketRecv, SocketSend, ZmqMessage,
-    util::PeerIdentity,
+    util::PeerIdentity, DealerSocket, PushSocket, Socket, SocketOptions, SocketRecv, SocketSend,
+    ZmqMessage,
 };
 
 /// A unique `ipc://` address per call, so tests run in parallel without
@@ -74,7 +77,24 @@ pub struct FakeEngine {
     index: u16,
     admission_nonces: Arc<Mutex<HashMap<String, String>>>,
     kill: mpsc::UnboundedSender<Option<ts_wire::frames::ReadyOutputFailure>>,
+    commands: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
+    pub control_replies: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+enum Command {
+    Shutdown,
+    Output {
+        rid: String,
+        k: i64,
+        finish: Option<String>,
+        sent: oneshot::Sender<()>,
+    },
+    ReportLoad {
+        sent: oneshot::Sender<()>,
+    },
+    DisconnectInput(oneshot::Sender<()>),
+    PauseInput(bool, oneshot::Sender<()>),
 }
 
 impl FakeEngine {
@@ -224,6 +244,45 @@ impl FakeEngine {
             .unwrap();
     }
 
+    /// Send another step, including a delayed output for an aborted request.
+    pub async fn output(&self, rid: &str, k: i64, finish: Option<&str>) {
+        let (sent, wait) = oneshot::channel();
+        self.commands
+            .send(Command::Output {
+                rid: rid.to_owned(),
+                k,
+                finish: finish.map(str::to_owned),
+                sent,
+            })
+            .unwrap();
+        wait.await.unwrap();
+    }
+
+    /// Publish an idle load report: the heartbeat that keeps a live engine
+    /// fresh between requests, as the engine sends it: an empty batch with no
+    /// request rows, carrying only the load snapshot.
+    pub async fn report_load(&self) {
+        let (sent, wait) = oneshot::channel();
+        self.commands.send(Command::ReportLoad { sent }).unwrap();
+        wait.await.unwrap();
+    }
+
+    /// Break only ingress, retaining the output connection for failure tests.
+    pub async fn disconnect_input(&self) {
+        let (done, wait) = oneshot::channel();
+        self.commands.send(Command::DisconnectInput(done)).unwrap();
+        wait.await.unwrap();
+    }
+
+    /// Stop reading input so a large real ZMQ send waits on backpressure.
+    pub async fn pause_input(&self, paused: bool) {
+        let (done, wait) = oneshot::channel();
+        self.commands
+            .send(Command::PauseInput(paused, done))
+            .unwrap();
+        wait.await.unwrap();
+    }
+
     /// Announce shutdown with the sentinel and stop serving.
     pub fn shut_down(&self) {
         let _ = self.kill.send(None);
@@ -275,6 +334,10 @@ pub enum Role {
     UncorrelatedScheduler,
     /// A peer claiming v2 but declaring a nonce-free positional layout.
     AtomicWithoutNonce(&'static str),
+    /// A scheduler that sends no terminal output for a client abort.
+    SilentScheduler,
+    /// A scheduler whose control replies wait for explicit permits.
+    GatedScheduler,
     /// An EPD encode server, which takes encode requests only.
     Encoder,
     /// A Decode worker whose Ready stages and output are driven by the test.
@@ -289,6 +352,13 @@ pub enum Role {
     SessionPrefillOldLayout(&'static str),
 }
 
+struct EngineConfig {
+    index: u16,
+    dp_rank: i64,
+    dp_size: i64,
+    role: Role,
+}
+
 /// [`start`] as `role`.
 pub fn start_as(
     handshake_address: &str,
@@ -300,18 +370,25 @@ pub fn start_as(
     let (received_tx, received) = mpsc::unbounded_channel();
     let (kill, kill_rx) = mpsc::unbounded_channel();
     let (push, push_rx) = mpsc::unbounded_channel();
+    let (commands, commands_rx) = mpsc::unbounded_channel();
+    let control_replies = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let reply_gate = control_replies.clone();
     let handshake_address = handshake_address.to_owned();
     let admission_nonces = Arc::new(Mutex::new(HashMap::new()));
     let observed_nonces = admission_nonces.clone();
     let task = tokio::spawn(async move {
         run(
             handshake_address,
-            index,
-            dp_rank,
-            dp_size,
-            role,
-            observed_nonces,
+            EngineConfig {
+                index,
+                dp_rank,
+                dp_size,
+                role,
+            },
             received_tx,
+            commands_rx,
+            reply_gate,
+            observed_nonces,
             push_rx,
             kill_rx,
         )
@@ -323,21 +400,28 @@ pub fn start_as(
         index,
         admission_nonces,
         kill,
+        commands,
         task,
+        control_replies,
     }
 }
 
 async fn run(
     handshake_address: String,
-    index: u16,
-    dp_rank: i64,
-    dp_size: i64,
-    role: Role,
-    admission_nonces: Arc<Mutex<HashMap<String, String>>>,
+    config: EngineConfig,
     received: mpsc::UnboundedSender<EngineRequest>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    control_replies: std::sync::Arc<tokio::sync::Semaphore>,
+    admission_nonces: Arc<Mutex<HashMap<String, String>>>,
     mut push: mpsc::UnboundedReceiver<Vec<Bytes>>,
     mut kill: mpsc::UnboundedReceiver<Option<ts_wire::frames::ReadyOutputFailure>>,
 ) {
+    let EngineConfig {
+        index,
+        dp_rank,
+        dp_size,
+        role,
+    } = config;
     let mut handshake = DealerSocket::with_options(options(index));
     handshake.connect(&handshake_address).await.unwrap();
     let hello = ReadyMessage {
@@ -365,7 +449,7 @@ async fn run(
         ..Default::default()
     };
     match role {
-        Role::Scheduler => {
+        Role::Scheduler | Role::SilentScheduler | Role::GatedScheduler => {
             registration.declare_scheduler();
             registration
                 .request_types
@@ -396,7 +480,9 @@ async fn run(
                 .retain(|field| field != "attempt_nonce");
         }
         Role::Encoder => registration.declare_encoder(),
-        Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_) => registration.declare_scheduler(),
+        Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_) => {
+            registration.declare_scheduler()
+        }
         Role::Ready(instance)
         | Role::RetirementReady(instance)
         | Role::SealableRetirementReady(instance) => {
@@ -413,8 +499,11 @@ async fn run(
             );
         }
     }
-    if let Role::RetirementReady(instance) | Role::SealableRetirementReady(instance)
-        | Role::SessionPrefill(instance) | Role::SessionPrefillOldLayout(instance) = role {
+    if let Role::RetirementReady(instance)
+    | Role::SealableRetirementReady(instance)
+    | Role::SessionPrefill(instance)
+    | Role::SessionPrefillOldLayout(instance) = role
+    {
         registration
             .request_types
             .push("request_retirement_v1".into());
@@ -422,17 +511,32 @@ async fn run(
         registration.retirement_version = 1;
         registration.retirement_ranks = vec![u32::from(index)];
     }
-    if matches!(role, Role::SealableRetirementReady(_) | Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_)) {
+    if matches!(
+        role,
+        Role::SealableRetirementReady(_)
+            | Role::SessionPrefill(_)
+            | Role::SessionPrefillOldLayout(_)
+    ) {
         registration
             .request_types
             .push(ts_wire::frames::REQUEST_ADMISSION_SEAL.into());
     }
-    if matches!(role, Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_)) {
-        registration.request_types.push("request_admission_session_add_v1".into());
+    if matches!(
+        role,
+        Role::SessionPrefill(_) | Role::SessionPrefillOldLayout(_)
+    ) {
+        registration
+            .request_types
+            .push("request_admission_session_add_v1".into());
     }
     if matches!(role, Role::SessionPrefillOldLayout(_)) {
-        registration.positional_layouts.0.iter_mut()
-            .find(|(name, _)| name == "TokenizedGenerateReqInput").unwrap().1
+        registration
+            .positional_layouts
+            .0
+            .iter_mut()
+            .find(|(name, _)| name == "TokenizedGenerateReqInput")
+            .unwrap()
+            .1
             .retain(|field| field != "admission_session");
     }
     input
@@ -443,16 +547,54 @@ async fn run(
     output.connect(&init.addresses.outputs[0]).await.unwrap();
 
     let mut running: HashSet<String> = HashSet::new();
+    let mut input = Some(input);
+    let mut input_paused = false;
     loop {
         let frames = tokio::select! {
-            message = input.recv() => message.unwrap().into_vec(),
+            message = async {
+                match &mut input {
+                    Some(input) if !input_paused => input.recv().await,
+                    _ => std::future::pending().await,
+                }
+            } => message.unwrap().into_vec(),
+            Some(command) = commands.recv() => {
+                match command {
+                    Command::Shutdown => {
+                        output.send(single(EngineOutput::Dead.to_frames())).await.unwrap();
+                        return;
+                    }
+                    Command::Output { rid, k, finish, sent } => {
+                        if finish.is_some() {
+                            running.remove(&rid);
+                        }
+                        output.send(single(EngineOutput::Batch(Box::new(step(index, &rid, k, finish.as_deref(), 3, &running, false))).to_frames())).await.unwrap();
+                        let _ = sent.send(());
+                    }
+                    Command::ReportLoad { sent } => {
+                        output
+                            .send(single(load_batch(index, &running)))
+                            .await
+                            .unwrap();
+                        let _ = sent.send(());
+                    }
+                    Command::DisconnectInput(done) => {
+                        input.take();
+                        let _ = done.send(());
+                    }
+                    Command::PauseInput(paused, done) => {
+                        input_paused = paused;
+                        let _ = done.send(());
+                    }
+                }
+                continue;
+            }
             Some(frames) = push.recv() => {
                 output.send(single(frames)).await.unwrap();
                 continue;
             }
             reason = kill.recv() => {
                 if let Some(Some(cause)) = reason {
-                    input.send(ZmqMessage::from(Bytes::from_static(cause.frame()))).await.unwrap();
+                    input.as_mut().expect("input alive").send(ZmqMessage::from(Bytes::from_static(cause.frame()))).await.unwrap();
                     continue;
                 }
                 output.send(single(EngineOutput::Dead.to_frames())).await.unwrap();
@@ -505,7 +647,7 @@ async fn run(
             }
             EngineRequest::Abort(rids) => {
                 for rid in rids {
-                    if running.remove(&rid) {
+                    if running.remove(&rid) && role != Role::SilentScheduler {
                         let batch = step(index, &rid, 2, Some("abort"), 0, &running, false);
                         output
                             .send(single(EngineOutput::Batch(Box::new(batch)).to_frames()))
@@ -516,6 +658,9 @@ async fn run(
             }
             // A flush succeeds on engine 0 only; nothing else is paused.
             EngineRequest::Control(request) => {
+                if role == Role::GatedScheduler {
+                    control_replies.acquire().await.unwrap().forget();
+                }
                 let reply = match *request {
                     ControlRequest::Drain(_) => {
                         if matches!(
@@ -577,6 +722,7 @@ fn step(
 ) -> BatchTokenIDOutSlim {
     let token = 1000 * i32::from(index) + k as i32;
     BatchTokenIDOutSlim {
+        output_full_vocab_topk: Vec::new(),
         rids: Some(vec![rid.to_owned()]),
         output_ids: vec![if finish == Some("abort") {
             vec![]
@@ -586,7 +732,7 @@ fn step(
         finished_reasons: vec![finish.unwrap_or("").to_owned()],
         prompt_tokens: vec![prompt],
         completion_tokens: vec![k],
-        cached_tokens: vec![0],
+        cached_tokens: vec![prompt / 2],
         output_token_logprobs_val: vec![if return_logprob {
             vec![-(k as f64) / 10.0]
         } else {
@@ -609,7 +755,7 @@ fn step(
         ready_outputs: Vec::new(),
         ready_load: None,
         finish_reason_details: vec![None],
-        spec_verify_ct: vec![],
+        spec_verify_ct: vec![k - 1],
         accept_draft_tokens: vec![],
         input_token_logprobs_val: vec![],
         input_token_logprobs_idx: vec![],
@@ -618,5 +764,45 @@ fn step(
         output_top_logprobs_val: vec![],
         output_top_logprobs_idx: vec![],
         reasoning_tokens: vec![k * 10],
+        request_timing: vec![],
     }
+}
+
+/// One idle heartbeat: an empty batch carrying only the load snapshot, the
+/// shape `ts-control`'s `output_batch(Vec::new(), ..)` produces.
+fn load_batch(index: u16, running: &HashSet<String>) -> Vec<Bytes> {
+    EngineOutput::Batch(Box::new(BatchTokenIDOutSlim {
+        ready_outputs: Vec::new(),
+        ready_load: None,
+        rids: Some(Vec::new()),
+        output_ids: Vec::new(),
+        finished_reasons: Vec::new(),
+        prompt_tokens: Vec::new(),
+        completion_tokens: Vec::new(),
+        cached_tokens: Vec::new(),
+        output_token_logprobs_val: Vec::new(),
+        output_token_logprobs_idx: Vec::new(),
+        engine_index: i64::from(index),
+        num_running: running.len() as i64,
+        num_waiting: 0,
+        kv_active_pages: 0,
+        kv_total_pages: 100,
+        kv_used_pages: 7,
+        num_resident_tokens: Some(0),
+        num_waiting_uncached_tokens: Some(0),
+        finish_reason_details: Vec::new(),
+        spec_verify_ct: Vec::new(),
+        accept_draft_tokens: Vec::new(),
+        input_token_logprobs_val: Vec::new(),
+        input_token_logprobs_idx: Vec::new(),
+        input_top_logprobs_val: Vec::new(),
+        input_top_logprobs_idx: Vec::new(),
+        output_top_logprobs_val: Vec::new(),
+        output_top_logprobs_idx: Vec::new(),
+        output_token_cumulative_probs_val: Vec::new(),
+        reasoning_tokens: Vec::new(),
+        request_timing: Vec::new(),
+        output_full_vocab_topk: Vec::new(),
+    }))
+    .to_frames()
 }

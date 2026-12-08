@@ -54,6 +54,7 @@ from tokenspeed.runtime.layers.dense import (
     UnquantizedLinearMethod,
     W8A8Fp8LinearMethod,
 )
+from tokenspeed.runtime.layers.dense.w8a16_fp8_block import W8A16Fp8BlockLinearMethod
 from tokenspeed.runtime.layers.parameter import (
     BaseWeightParameter,
     BlockQuantScaleParameter,
@@ -91,7 +92,11 @@ if TYPE_CHECKING:
 
 # These methods create parameters implementing the V2 sharded-loading protocol.
 # Subclasses must preserve that contract; other methods retain the legacy loader.
-WEIGHT_LOADER_V2_METHODS = (Fp8LinearMethod, CompressedTensorsLinearMethod)
+WEIGHT_LOADER_V2_METHODS = (
+    Fp8LinearMethod,
+    CompressedTensorsLinearMethod,
+    W8A16Fp8BlockLinearMethod,
+)
 
 
 def adjust_marlin_shard(param, shard_size, shard_offset):
@@ -198,6 +203,10 @@ class LinearBase(torch.nn.Module):
             fp8_route = quant_config.fp8_override_route(prefix)
             if fp8_route == "w8a8":
                 self.quant_method = W8A8Fp8LinearMethod(quant_config.fp8_config)
+            elif fp8_route == "block":
+                # Block-FP8 module of an MXFP4 checkpoint: the block-FP8
+                # linear path, unchanged.
+                self.quant_method = Fp8LinearMethod(quant_config.fp8_block_config)
             elif fp8_route == "dequant":
                 # Raw-consumed weight, dequantized to BF16 during load.
                 self.quant_method = UnquantizedLinearMethod()
@@ -1486,6 +1495,12 @@ class DPColumnParallelLinear(ColumnParallelLinear):
     ) -> tuple[torch.Tensor, None]:
         output = self._forward_projection(inputs, ctx=ctx, borrow_output=False)
         return output, None
+
+    def forward_intermediate(
+        self, inputs: torch.Tensor, *, ctx: "ForwardContext"
+    ) -> torch.Tensor:
+        """Project local rows for consumption before the next same-stream call."""
+        return self._forward_projection(inputs, ctx=ctx, borrow_output=True)
 
     def _forward_projection(
         self,

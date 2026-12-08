@@ -105,6 +105,8 @@ class LogprobConfig:
     enable_output_logprobs: bool = False
     supports_prompt_logprobs: bool = False
     logprob_order: str = 'torch'
+    blockwise_logprob_order: bool = False
+    full_vocab_top_k: int = 0
     pipeline_parallel: bool = False
     disaggregated: bool = False
 
@@ -140,6 +142,7 @@ class CpuConfig:
     startup_requests: bool = False
     memory_saver: bool = False
     memory_regions: tuple = ()
+    backup_device_kv: bool = False
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None
@@ -147,6 +150,7 @@ class CpuConfig:
     grammar: object = None
     eplb: object = None
     epd_receive_enabled: bool = False
+    epd_admission_max_waiting = None
     eager_grammar: bool = False
     prefill_delay: object = None
     metrics_prometheus_dir: object = None
@@ -167,7 +171,6 @@ class CpuConfig:
     log_spec_accept_lengths: bool = False
     finish_log: bool = False
     log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     otlp_traces_endpoint: object = None
     kv_events: bool = False
     kv_events_publisher: object = None
@@ -187,9 +190,10 @@ class CpuDevice:
             time.sleep(0.02)
         return rows
     def complete(self, rows):
-        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None)
+        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None)
     def note_committed(self, result): pass
     def release(self, rids): pass
+    def replay_retirement_enabled(self): return False
     def poll_cache_events(self): return []
     def poll_cache_observations(self): return ([], 0)
 
@@ -221,7 +225,10 @@ class CpuBootstrap:
 
 retained_schedulers = []
 
-def bootstrap(*args):
+def prepare_bootstrap(fd):
+    return False, start
+
+def start(outbox, protocol, spans, peer, shared):
     result = CpuBootstrap()
     if retain_owner:
         # Keep an explicit native owner as well as the frozen Python cycle:

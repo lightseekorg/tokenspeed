@@ -5,7 +5,8 @@
 # flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py
 """FlashInfer 0.7.0.post1 ``SplitKDenseGemmKernel`` (``dense_bf16_gemm_sm100_splitk``)
 reduced to our use (PDL, no bias) with the weight (kernel-A) TMA issued through a
-device tensor map with an L2 evict_first policy, and its synchronization fixed: the
+device tensor map with an L2 evict_first policy (the decode chain) or a kernel-parameter
+descriptor (``projection.project``), and its synchronization fixed: the
 owner waits for the peers' ``st.async`` partials at ``.acquire.cluster``; the MMA warp
 waits for TMEM-pointer phase 0 before its release arrival (else its phase-1 wait can
 pass before the epilogue has read TMEM); ``tcgen05.fence::*_thread_sync`` around
@@ -20,10 +21,11 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Int32
+from cutlass import Float32, Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
+from cutlass.cute.nvgpu.tcgen05 import Ld16x256bOp
 from cutlass.cutlass_dsl import dsl_user_op
 from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     OWNER_RANK,
@@ -75,16 +77,30 @@ def _fence_tcgen05(*, before=False, loc=None, ip=None):
     _asm(f"tcgen05.fence::{side}_thread_sync;", "", [], loc, ip)
 
 
+@dsl_user_op
+def _store_bf16x2(address, lo, hi, *, loc=None, ip=None):
+    """``lo`` and ``hi`` rounded to BF16 and stored as one 32-bit word, ``lo`` first."""
+    code = "{ .reg .b32 w; cvt.rn.bf16x2.f32 w, $2, $1; st.global.b32 [$0], w; }"
+    _asm(code, "l,f,f", [address.ir_value(), lo.ir_value(), hi.ir_value()], loc, ip)
+
+
 def _smem(dtype, size, alignment, layout=None):
     layout = cute.make_layout(size) if layout is None else layout
     return cute_ext.allocate(dtype, cute.AddressSpace.smem, layout, alignment=alignment)
 
 
 class SplitKGemm:
-    """BF16 GEMM with a cluster-local split-K reduction; ``a_map`` is the device
-    address of A's tensor map (box {64, mma_m}, 128-byte swizzle)."""
+    """BF16 GEMM with a cluster-local split-K reduction. With ``device_weight_map``,
+    ``a_map`` is the device address of A's tensor map (box {64, mma_m}, 128-byte
+    swizzle); without it, A's TMA descriptor is a kernel parameter and ``a_map`` is
+    unused, so the kernel needs no device-resident state, and a BF16 output leaves in
+    whole 32-bit words that a 32-bit poller never sees half-written."""
 
-    def __init__(self, *, tactic: SplitKTactic):
+    def __init__(
+        self, *, tactic: SplitKTactic, device_weight_map: bool, enable_pdl: bool
+    ):
+        self.device_weight_map = device_weight_map
+        self.enable_pdl = enable_pdl
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
         self.num_ab_stage, self.split_k = tactic.ab_stages, tactic.split_k
@@ -112,7 +128,7 @@ class SplitKGemm:
             cluster=self.cluster_shape,
             smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.experimental.kernel
@@ -179,11 +195,19 @@ class SplitKGemm:
         # Warp 3 is idle; warps 4-7 run the epilogue.
         tiles = (k_tile_start, k_tile_count)
         if warp_idx == 0:
-            self.weight_warp(bar_full, bar_empty, sA, a_map, bidx * self.cta_m, *tiles)
+            if cutlass.const_expr(self.device_weight_map):
+                row0 = bidx * self.cta_m
+                self.weight_warp(bar_full, bar_empty, sA, a_map, row0, *tiles)
+            else:
+                a_tile = cute.local_tile(
+                    mA, (self.cta_m, self.cta_k), (bidx, None, l_idx)
+                )
+                a_view = cute_ext.get_cta_v_map_ab(mA, mnk_tiler, tiled_mma, "A")
+                self.operand_warp(bar_full, bar_empty, a_tile, sA, a_view, *tiles, True)
         elif warp_idx == 1:
             b_tile = cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx))
             b_map = cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B")
-            self.activation_warp(bar_full, bar_empty, b_tile, sB, b_map, *tiles)
+            self.operand_warp(bar_full, bar_empty, b_tile, sB, b_map, *tiles, False)
         elif warp_idx == 2:
             k_blocks = self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2])
             self.mma_warp(
@@ -191,11 +215,14 @@ class SplitKGemm:
                 tmem_base_ptr, acc_layout, k_blocks, k_tile_count,
             )  # fmt: skip
         elif warp_idx >= 4:
-            tile = cute.local_tile(mC, (self.cta_m, self.cta_n), (bidx, n_idx, l_idx))
+            cta_tile, cta_coord = (self.cta_m, self.cta_n), (bidx, n_idx, l_idx)
+            tile = cute.local_tile(mC, cta_tile, cta_coord)
+            coords = cute.make_identity_tensor(mC.layout.shape)
             self.epilog_warp(
                 bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout, tile,
                 cute.arch.thread_idx()[0] - 128, mC.element_type,
                 utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, split_rank,
+                mC, cute.local_tile(coords, cta_tile, cta_coord),
             )  # fmt: skip
 
     @cute.experimental.jit
@@ -226,13 +253,15 @@ class SplitKGemm:
         self.drain(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit
-    def activation_warp(self, bar_full, bar_empty, g_tile: cute.Tensor, s_tile: cute.Tensor, cta_v_map: cute.Layout, k_tile_start: cutlass.Int32, k_tile_count: cutlass.Int32,):  # fmt: skip
-        """B (the activations): after the PDL wait."""
+    def operand_warp(self, bar_full, bar_empty, g_tile: cute.Tensor, s_tile: cute.Tensor, cta_v_map: cute.Layout, k_tile_start: cutlass.Int32, k_tile_count: cutlass.Int32, is_weight: cutlass.Constexpr,):  # fmt: skip
+        """One operand through its parameter TMA descriptor: A (the weights) before
+        the PDL wait, B (the activations) after it."""
         stages = self.num_ab_stage
         stage_bytes = cute.size_in_bytes(
             s_tile.element_type, cute.slice_(s_tile.layout, (None, None, None, 0))
         )
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(not is_weight):
+            cute.arch.griddepcontrol_wait()
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
             stage = k_tile % stages
@@ -249,6 +278,8 @@ class SplitKGemm:
             )
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
+        if cutlass.const_expr(is_weight):
+            cute.arch.griddepcontrol_launch_dependents()
         self.drain(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit
@@ -299,7 +330,7 @@ class SplitKGemm:
         cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=False)
 
     @cute.experimental.jit
-    def epilog_warp(self, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout: cutlass.Constexpr, gD_tile: cute.Tensor, epi_tid: cutlass.Int32, c_dtype: cutlass.Constexpr, d_layout: cutlass.Constexpr, mailbox, bar_reduce, split_rank: cutlass.Int32,):  # fmt: skip
+    def epilog_warp(self, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout: cutlass.Constexpr, gD_tile: cute.Tensor, epi_tid: cutlass.Int32, c_dtype: cutlass.Constexpr, d_layout: cutlass.Constexpr, mailbox, bar_reduce, split_rank: cutlass.Int32, mD: cute.Tensor, cD_tile: cute.Tensor,):  # fmt: skip
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -352,6 +383,31 @@ class SplitKGemm:
                         rAcc[i] = rAcc[i] + mailbox[peer * vpp + epi_tid * vpt + i]
 
         if split_rank == OWNER_RANK:
-            rD.store(rAcc.load().to(c_dtype))
-            # Preserve TMEM coordinates; the copy predicates output tails.
-            cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+            if cutlass.const_expr(self.device_weight_map):
+                rD.store(rAcc.load().to(c_dtype))
+                # Preserve TMEM coordinates; the copy predicates output tails.
+                cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+            else:
+                assert c_dtype is cutlass.BFloat16
+                assert isinstance(load_op.op, Ld16x256bOp)
+                tTR_cD = thr_t2r.partition_D(cute.flat_divide(cD_tile, epi_tile))
+                self.store_words(rAcc, tTR_cD[(None, None, None, 0, 0)], mD)
+
+    @cute.experimental.jit
+    def store_words(self, rAcc: cute.Tensor, coords: cute.Tensor, mD: cute.Tensor):
+        """The BF16 tile in whole 32-bit words: a 16x256b TMEM load gives lanes t and
+        t ^ 4 rows m and m + 1 of the same columns, so the two swap one value of
+        every pair of registers and each stores one of the pair's two words."""
+        rows, cols = mD.layout.shape[0], mD.layout.shape[1]
+        upper = coords[0][0] % 2 == 1
+        for i in cutlass.range_constexpr(0, cute.size(coords), 2):
+            crd0, crd1 = coords[i], coords[i + 1]
+            sent = cutlass.select_(upper, rAcc[i], rAcc[i + 1])
+            got = cute.arch.shuffle_sync_bfly(Float32(sent), offset=4)
+            lo = Float32(cutlass.select_(upper, got, rAcc[i]))
+            hi = Float32(cutlass.select_(upper, rAcc[i + 1], got))
+            m = Int32(cutlass.select_(upper, crd1[0] - 1, crd0[0]))
+            n = Int32(cutlass.select_(upper, crd1[1], crd0[1]))
+            if m < rows and n < cols:
+                word = mD.iterator + cute.crd2idx((m, n, 0), mD.layout)
+                _store_bf16x2(word.toint(), lo, hi)

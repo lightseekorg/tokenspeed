@@ -205,62 +205,125 @@ impl SessionBook {
         Ok(())
     }
 
-    fn input_identity(input: &TokenizedGenerateReqInput) -> Result<Option<InputIdentity<'_>>, String> {
+    fn input_identity(
+        input: &TokenizedGenerateReqInput,
+    ) -> Result<Option<InputIdentity<'_>>, String> {
         if let Some(scope) = &input.admission_session {
-            if !scope.is_valid() || !matches!(input.rid.as_ref(), Some(StrOrList::One(rid)) if rid == &scope.rid)
+            if !scope.is_valid()
+                || !matches!(input.rid.as_ref(), Some(StrOrList::One(rid)) if rid == &scope.rid)
                 || input.retirement_nonce.as_deref() != Some(scope.retirement_nonce.as_str())
-                || input.ready_generation.is_some_and(|value| value != scope.request_generation)
-                || input.ready_deadline_unix_ms.is_some_and(|value| value != scope.deadline_unix_ms)
+                || input
+                    .ready_generation
+                    .is_some_and(|value| value != scope.request_generation)
+                || input
+                    .ready_deadline_unix_ms
+                    .is_some_and(|value| value != scope.deadline_unix_ms)
                 || input.ready_generation.is_some() != input.ready_deadline_unix_ms.is_some()
-            { return Err("ordinary admission session disagrees with its request identity".into()); }
-            return Ok(Some(InputIdentity { rid: &scope.rid, generation: scope.request_generation,
-                nonce: Some(&scope.retirement_nonce), deadline: scope.deadline_unix_ms }));
+            {
+                return Err(
+                    "ordinary admission session disagrees with its request identity".into(),
+                );
+            }
+            return Ok(Some(InputIdentity {
+                rid: &scope.rid,
+                generation: scope.request_generation,
+                nonce: Some(&scope.retirement_nonce),
+                deadline: scope.deadline_unix_ms,
+            }));
         }
-        match (&input.rid, input.ready_generation, input.ready_deadline_unix_ms) {
-            (Some(StrOrList::One(rid)), Some(generation), Some(deadline)) =>
-                Ok(Some(InputIdentity { rid, generation, nonce: input.retirement_nonce.as_deref(), deadline })),
+        match (
+            &input.rid,
+            input.ready_generation,
+            input.ready_deadline_unix_ms,
+        ) {
+            (Some(StrOrList::One(rid)), Some(generation), Some(deadline)) => {
+                Ok(Some(InputIdentity {
+                    rid,
+                    generation,
+                    nonce: input.retirement_nonce.as_deref(),
+                    deadline,
+                }))
+            }
             (_, None, None) => Ok(None),
             _ => Err("native admission session is missing its original identity".into()),
         }
     }
 
     /// Capture identity before ingress can refuse, register, or allocate the request.
-    pub(crate) fn observe_request(&mut self, input: &TokenizedGenerateReqInput) -> Result<Option<ObservedSession>, String> {
+    pub(crate) fn observe_request(
+        &mut self,
+        input: &TokenizedGenerateReqInput,
+    ) -> Result<Option<ObservedSession>, String> {
         let Some(identity) = Self::input_identity(input)? else {
             // Removing session fields must not bypass retained closure/history.
             // The book is ordered by RID then generation: an unscoped client
             // needs one bounded lookup, not a scan of every retained request.
-            let retained = |rid: &str| self.sessions.range((rid.to_owned(), 0)..).next()
-                .is_some_and(|((previous, _), _)| previous == rid);
+            let retained = |rid: &str| {
+                self.sessions
+                    .range((rid.to_owned(), 0)..)
+                    .next()
+                    .is_some_and(|((previous, _), _)| previous == rid)
+            };
             let conflict = match &input.rid {
                 Some(StrOrList::One(rid)) => retained(rid),
                 Some(StrOrList::Many(rids)) => rids.iter().any(|rid| retained(rid)),
                 None => false,
             };
-            if conflict { return Err("a retained admission session requires its complete identity".into()); }
+            if conflict {
+                return Err("a retained admission session requires its complete identity".into());
+            }
             return Ok(None);
         };
-        self.observe_input(identity.rid, identity.generation, identity.nonce, identity.deadline, self.clock_floor_ms)?;
-        Ok(Some(ObservedSession { rid: identity.rid.to_owned(), generation: identity.generation }))
+        self.observe_input(
+            identity.rid,
+            identity.generation,
+            identity.nonce,
+            identity.deadline,
+            self.clock_floor_ms,
+        )?;
+        Ok(Some(ObservedSession {
+            rid: identity.rid.to_owned(),
+            generation: identity.generation,
+        }))
     }
 
-    pub(crate) fn mark_request_admitted(&mut self, input: &TokenizedGenerateReqInput, admission: u64) -> Result<(), String> {
-        let identity = Self::input_identity(input)?.ok_or("native admission has no session identity")?;
+    pub(crate) fn mark_request_admitted(
+        &mut self,
+        input: &TokenizedGenerateReqInput,
+        admission: u64,
+    ) -> Result<(), String> {
+        let identity =
+            Self::input_identity(input)?.ok_or("native admission has no session identity")?;
         self.mark_admitted(identity.rid, identity.generation, admission)
     }
 
-    pub(crate) fn observe_ingress_clock(&mut self, ranks: &mut crate::event_loop::Ranks) -> Result<u64, crate::event_loop::LoopError> {
+    pub(crate) fn observe_ingress_clock(
+        &mut self,
+        ranks: &mut crate::event_loop::Ranks,
+    ) -> Result<u64, crate::event_loop::LoopError> {
         use crate::event_loop::LoopError;
-        let observed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| LoopError::Control(error.to_string()))?.as_millis();
-        let observed = u64::try_from(observed).map_err(|_| LoopError::Control("admission timestamp exceeds u64".into()))?;
-        let bytes = ranks.mesh.broadcast(&ranks.replica, 0, observed.to_le_bytes().to_vec())?;
-        let now = u64::from_le_bytes(bytes.try_into().map_err(|_| LoopError::Control("invalid admission clock".into()))?);
+        let observed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| LoopError::Control(error.to_string()))?
+            .as_millis();
+        let observed = u64::try_from(observed)
+            .map_err(|_| LoopError::Control("admission timestamp exceeds u64".into()))?;
+        let bytes = ranks
+            .mesh
+            .broadcast(&ranks.replica, 0, observed.to_le_bytes().to_vec())?;
+        let now = u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| LoopError::Control("invalid admission clock".into()))?,
+        );
         self.advance_clock(now).map_err(LoopError::Control)?;
         Ok(self.clock_floor_ms)
     }
 
-    pub(crate) fn seal_current(&mut self, request: &AdmissionSealRequest) -> Result<SealPlan, String> {
+    pub(crate) fn seal_current(
+        &mut self,
+        request: &AdmissionSealRequest,
+    ) -> Result<SealPlan, String> {
         self.seal(request, self.clock_floor_ms)
     }
 
@@ -327,8 +390,8 @@ impl SessionBook {
 
 #[cfg(test)]
 mod tests {
-    use ts_wire::RequestAdmissionSession;
     use super::*;
+    use ts_wire::RequestAdmissionSession;
     use ts_wire::{AdmissionSealRequest, StrOrList, TokenizedGenerateReqInput};
 
     fn session() -> RequestAdmissionSession {
@@ -361,7 +424,10 @@ mod tests {
 
     fn prefill_input() -> TokenizedGenerateReqInput {
         let mut input = TokenizedGenerateReqInput::new("r", Default::default());
-        let scope = RequestAdmissionSession { retirement_nonce: "nonce:prefill".into(), ..session() };
+        let scope = RequestAdmissionSession {
+            retirement_nonce: "nonce:prefill".into(),
+            ..session()
+        };
         input.retirement_nonce = Some(scope.retirement_nonce.clone());
         input.admission_session = Some(scope);
         input
@@ -375,7 +441,10 @@ mod tests {
         assert!(input.ready_generation.is_none());
         assert!(book.observe_request(&input).unwrap().is_some());
         let scope = input.admission_session.clone().unwrap();
-        assert_eq!(book.seal_current(&seal(scope)).unwrap().native_admission_id, None);
+        assert_eq!(
+            book.seal_current(&seal(scope)).unwrap().native_admission_id,
+            None
+        );
         assert!(book.observe_request(&input).is_err());
         let mut stripped = input.clone();
         stripped.admission_session = None;
@@ -396,8 +465,14 @@ mod tests {
             match case {
                 0 => input.rid = Some(StrOrList::One("wrong".into())),
                 1 => input.retirement_nonce = Some("wrong".into()),
-                2 => {input.ready_generation = Some(38); input.ready_deadline_unix_ms = Some(1000);},
-                3 => {input.ready_generation = Some(37); input.ready_deadline_unix_ms = Some(1001);},
+                2 => {
+                    input.ready_generation = Some(38);
+                    input.ready_deadline_unix_ms = Some(1000);
+                }
+                3 => {
+                    input.ready_generation = Some(37);
+                    input.ready_deadline_unix_ms = Some(1001);
+                }
                 4 => input.ready_generation = Some(37),
                 _ => unreachable!(),
             }
@@ -411,8 +486,11 @@ mod tests {
         book.advance_clock(100).unwrap();
         let input = prefill_input();
         let identity = book.observe_request(&input).unwrap().unwrap();
-        book.mark_admitted(&identity.rid, identity.generation, 17).unwrap();
-        let plan = book.seal_current(&seal(input.admission_session.unwrap())).unwrap();
+        book.mark_admitted(&identity.rid, identity.generation, 17)
+            .unwrap();
+        let plan = book
+            .seal_current(&seal(input.admission_session.unwrap()))
+            .unwrap();
         assert_eq!(plan.native_admission_id, Some(17));
     }
 
@@ -446,7 +524,12 @@ mod tests {
         // A rejected grammar preparation can be attempted again by a later query.
         // Every physical attempt is still retired by the ordinary native tracker.
         book.mark_admitted("r", 37, 8).unwrap();
-        assert_eq!(book.seal(&seal(session()), 200).unwrap().native_admission_id, Some(7));
+        assert_eq!(
+            book.seal(&seal(session()), 200)
+                .unwrap()
+                .native_admission_id,
+            Some(7)
+        );
         assert!(book.mark_admitted("r", 37, 9).is_err());
     }
 

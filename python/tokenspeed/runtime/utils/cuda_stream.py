@@ -23,6 +23,21 @@ from contextlib import contextmanager
 import torch
 
 
+def _hip_graph_capture() -> bool:
+    """Whether the current stream is capturing a HIP graph.
+
+    AMD GPUs have no hardware graph scheduler: the HIP runtime replays a graph
+    with concurrent branches by spreading its linear segments over several
+    in-order hardware queues, ordered by completion signals and barrier
+    packets. Every fork and join adds that cross-queue synchronization to each
+    launch, and the runtime folds a graph back onto one queue only when its
+    dependency depth is small, which a fork per layer exceeds. The
+    synchronization costs far more than the branch overlap recovers, so a
+    stream fork keeps its branches on the capturing stream.
+    """
+    return torch.version.hip is not None and torch.cuda.is_current_stream_capturing()
+
+
 class StreamFork:
     def __init__(self, aux_stream: torch.cuda.Stream | None):
         self.aux_stream = aux_stream
@@ -39,6 +54,9 @@ class StreamFork:
     def scope(self, *, enable: bool, overlap: bool = True):
         """Configure auxiliary-stream execution for work in this scope.
 
+        Under a HIP graph capture, branches stay on the current stream (see
+        ``_hip_graph_capture``).
+
         Args:
             enable: Whether calls to ``branch()`` use the auxiliary stream.
             overlap: Whether the main stream may overlap with auxiliary-stream
@@ -47,7 +65,9 @@ class StreamFork:
         Yields:
             This stream fork, ready to create branches with ``branch()``.
         """
-        self._active = enable and self.aux_stream is not None
+        self._active = (
+            enable and self.aux_stream is not None and not _hip_graph_capture()
+        )
         self._overlap = overlap
         if self._active:
             self._current = torch.cuda.current_stream()

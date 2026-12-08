@@ -25,6 +25,7 @@ import functools
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.ops.communication.triton import (
     TritonRSAGState,
     all_gather_inner,
@@ -65,6 +66,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_reduce,
     all_to_all_transpose,
+    prepare_shard_exchange,
     token_all_gather,
     token_all_gather_rows,
 )
@@ -164,8 +166,8 @@ def _dist_argmax_vetoed() -> bool:
     )
 
 
-def prepare_logits_communication(model: nn.Module) -> None:
-    """Prepare distributed argmax for registered head/processor pairs.
+def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
+    """Prepare head communication for up to ``max_tokens`` local logits rows.
 
     Traverse the loaded model after shared heads and sampling configuration
     are wired. Nested language models and draft models use the same boundary;
@@ -175,6 +177,20 @@ def prepare_logits_communication(model: nn.Module) -> None:
         processor = owner._modules.get("logits_processor")
         if isinstance(processor, LogitsProcessor):
             processor.prepare_communication(owner.lm_head)
+            if processor.dp_lm_head_tp and processor._row_replicas == 1:
+                from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+                    initialize_communication,
+                )
+
+                initialize_communication(
+                    functools.partial(
+                        prepare_shard_exchange,
+                        processor.tp_group,
+                        owner.lm_head.num_embeddings_per_partition * processor.tp_size,
+                        max_tokens,
+                        torch.bfloat16,
+                    )
+                )
 
 
 class VocabParallelArgmax:
@@ -1627,7 +1643,7 @@ class LogitsProcessor(nn.Module):
                 safe=False,
             ).view(logits.dtype)
         elif (
-            current_platform().is_cdna4
+            iris_kernels_supported(current_platform())
             and not require_full_vocab
             and (
                 iris := get_global_backend().get_prepared_all_gather(

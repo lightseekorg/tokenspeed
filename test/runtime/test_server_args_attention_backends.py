@@ -35,7 +35,7 @@ from tokenspeed.runtime.configs.model_config import AttentionArch, ModelConfig
 from tokenspeed.runtime.layers.attention import registry
 from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 from tokenspeed.runtime.layers.attention.backends.state import kda
-from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig, resolve_dtype
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
@@ -71,6 +71,14 @@ class TestAttentionBackendChoices:
     def test_qwen4_exp_flat_kv_default_and_overrides(self, flags, enabled):
         args = prepare_server_args(["--model", "x", *flags])
         assert args.qwen4_exp_flat_kv is enabled
+
+    def test_nvfp4_kv_cache_dtype_selects_packed_fp4(self):
+        args = prepare_server_args(["--model", "x", "--kv-cache-dtype", "nvfp4"])
+        assert resolve_dtype(args.kv_cache_dtype) is torch.float4_e2m1fn_x2
+
+    def test_legacy_fp4_kv_cache_dtype_is_rejected(self):
+        with pytest.raises(SystemExit):
+            prepare_server_args(["--model", "x", "--kv-cache-dtype", "fp4_e2m1"])
 
     def test_attention_backend_accepts_trtllm_mla(self):
         args = self._build_parser().parse_args(
@@ -131,7 +139,7 @@ class TestAttentionBackendChoices:
         import tokenspeed.runtime.layers.attention.backends  # noqa: F401
 
         for flag in ("--attention-backend", "--drafter-attention-backend"):
-            registry.validate_attention_backend_name("trtllm_mla", flag=flag)
+            registry.validate_attention_backend_name("mla", flag=flag)
             registry.validate_attention_backend_name(
                 registry.HYBRID_LINEAR_ATTN_BACKEND, flag=flag
             )
@@ -727,12 +735,12 @@ class TestKdaBackendPolicy:
             # AMD keeps kernel-registry selection, including explicit NVIDIA policies.
             (True, False, False, "auto", "auto"),
             (True, False, False, "cutedsl_kda", "auto"),
-            # NVIDIA auto prefers CuteDSL, then FlashKDA, then FLA.
+            # NVIDIA auto prefers CuteDSL, then FlashKDA, then Triton.
             (False, True, True, "auto", "cutedsl_kda"),
             (False, True, False, "auto", "flashkda"),
-            (False, False, False, "auto", "fla"),
+            (False, False, False, "auto", "triton"),
             # Explicit NVIDIA choices remain authoritative.
-            (False, True, True, "fla", "fla"),
+            (False, True, True, "triton", "triton"),
             (False, True, True, "flashkda", "flashkda"),
             (False, True, True, "cutedsl_kda", "cutedsl_kda"),
         )
@@ -766,7 +774,9 @@ class TestKdaBackendPolicy:
                 "tokenspeed_kernel.ops.attention.kda.cute_dsl.cutedsl_kda_supported",
                 return_value=False,
             ),
-            pytest.raises((ValueError), match=("requires an NVIDIA sm_100 or sm_103")),
+            pytest.raises(
+                (ValueError), match=("requires an NVIDIA sm_100, sm_103 or sm_107")
+            ),
         ):
             kda.resolve_kda_backend("cutedsl_kda")
 
@@ -824,7 +834,8 @@ class TestPagedRouterNameResolution:
 
 
 class TestDecodeHostL2:
-    def test_decode_enables_host_l2_without_prefix_matching(self):
+    @pytest.mark.parametrize("in_forward", [False, True])
+    def test_decode_enables_host_l2_without_prefix_matching(self, in_forward):
         args = object.__new__(ServerArgs)
         args.disaggregation_mode = "decode"
         args.kv_parallel_size = 1
@@ -832,11 +843,24 @@ class TestDecodeHostL2:
         args.enable_kvstore = False
         args.enable_prefix_caching = False
         args.kvstore_io_backend = "kernel"
+        args.enable_state_checkpoint_in_forward = in_forward
 
         args._handle_kvstore()
         args.validate_cache_options()
 
         assert args.enable_kvstore
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "encode"])
+def test_cache_validation_rejects_in_forward_checkpoints_without_prefix_caching(role):
+    args = object.__new__(ServerArgs)
+    args.disaggregation_mode = role
+    args.enable_kvstore = False
+    args.enable_prefix_caching = False
+    args.enable_state_checkpoint_in_forward = True
+
+    with pytest.raises(ValueError, match="requires prefix caching"):
+        args.validate_cache_options()
 
 
 class TestDisaggregationGraphFlags:

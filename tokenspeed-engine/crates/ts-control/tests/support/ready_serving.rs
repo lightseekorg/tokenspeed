@@ -82,10 +82,16 @@ impl Peer {
 }
 
 impl ReadyTransport for Peer {
-    fn control_pending(&self, _: &str, _: u16) -> bool { false }
-    fn send_control_tracked(&self, host: &str, port: u16, payload: Vec<u8>, identity: ControlMessageIdentity)
-        -> Result<ts_pd::ready::ControlSendTicket, String>
-    {
+    fn control_pending(&self, _: &str, _: u16) -> bool {
+        false
+    }
+    fn send_control_tracked(
+        &self,
+        host: &str,
+        port: u16,
+        payload: Vec<u8>,
+        identity: ControlMessageIdentity,
+    ) -> Result<ts_pd::ready::ControlSendTicket, String> {
         self.send_control(host, port, payload, identity)?;
         Ok(ts_pd::ready::ControlSendTicket::local_completed())
     }
@@ -128,7 +134,11 @@ impl ReadyTransport for Peer {
     fn request_retirement_pending(&self, rid: &str) -> bool {
         self.imports.contains_key(rid)
             || self.write_permits.keys().any(|id| id.rid == rid)
-            || self.receipts.iter().chain(&self.quarantined).any(|receipt| receipt.operation.rid == rid)
+            || self
+                .receipts
+                .iter()
+                .chain(&self.quarantined)
+                .any(|receipt| receipt.operation.rid == rid)
     }
     fn validate_shards(
         &self,
@@ -207,7 +217,13 @@ impl ReadyTransport for Peer {
     fn control_address(&self) -> (String, u16) {
         ("worker".into(), self.port)
     }
-    fn send_control(&self, _: &str, port: u16, payload: Vec<u8>, identity: ControlMessageIdentity) -> Result<(), String> {
+    fn send_control(
+        &self,
+        _: &str,
+        port: u16,
+        payload: Vec<u8>,
+        identity: ControlMessageIdentity,
+    ) -> Result<(), String> {
         let mut net = self.network.lock().unwrap();
         if net.drop_first_accept
             && serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["message"]
@@ -245,8 +261,12 @@ struct Adapter {
     retired: Vec<ts_wire::RequestRetired>,
 }
 impl Frontend for Adapter {
-    fn retired(&mut self, receipt: ts_wire::RequestRetired) { self.retired.push(receipt); }
-    fn admission_sealed(&mut self, reply: ts_wire::AdmissionSealReply) { self.admission_seals.push(reply); }
+    fn retired(&mut self, receipt: ts_wire::RequestRetired) {
+        self.retired.push(receipt);
+    }
+    fn admission_sealed(&mut self, reply: ts_wire::AdmissionSealReply) {
+        self.admission_seals.push(reply);
+    }
     fn admission(&mut self, reply: ts_wire::AdmissionReply) {
         self.admissions.push(reply);
     }
@@ -474,7 +494,10 @@ fn worker_on_mesh(
         ranks,
         Subsystems {
             ready: Some(ready),
-            admission_sessions: Some(ts_control::admission_session::SessionBook::new(128, 1 << 20, REQUEST_TIMEOUT_MS).unwrap()),
+            admission_sessions: Some(
+                ts_control::admission_session::SessionBook::new(128, 1 << 20, REQUEST_TIMEOUT_MS)
+                    .unwrap(),
+            ),
             grammars,
             transfer: Some(Box::new(transfer)),
             ..Subsystems::default()
@@ -2853,8 +2876,12 @@ fn source_cancel_retires_a_target_prepared_before_exclusive_claim() {
         net.inboxes.entry(1).or_default().retain(|raw| {
             let message: serde_json::Value = serde_json::from_slice(raw).unwrap();
             let is_claim = message["sender"]["instance"] == "2"
-                && message["message"].get("Claim").is_some_and(|claim| claim["id"]["rid"] == "r9");
-            if is_claim { held.push(raw.clone()); }
+                && message["message"]
+                    .get("Claim")
+                    .is_some_and(|claim| claim["id"]["rid"] == "r9");
+            if is_claim {
+                held.push(raw.clone());
+            }
             !is_claim
         });
     };
@@ -2866,33 +2893,68 @@ fn source_cancel_retires_a_target_prepared_before_exclusive_claim() {
         if !held_claims.is_empty() {
             break;
         }
-        assert!(std::time::Instant::now() < prepared_by,
-            "the real target never prepared its native landing before Claim");
+        assert!(
+            std::time::Instant::now() < prepared_by,
+            "the real target never prepared its native landing before Claim"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(target.frontend_mut().last_load.ready_counts.import_preparing, 1);
-    assert!(network.lock().unwrap().imports_started.iter().any(|id| id.rid == "r9"));
-    assert!(network.lock().unwrap().writes.is_empty(),
-        "a held Claim must not grant source WRITE ownership");
-    assert!(!source.frontend_mut().notices.iter().any(|notice|
-        notice.kind == "ClaimConfirmed" && notice.claim.rid == "r9" && notice.claim.executor_id == "2"));
+    assert_eq!(
+        target
+            .frontend_mut()
+            .last_load
+            .ready_counts
+            .import_preparing,
+        1
+    );
+    assert!(network
+        .lock()
+        .unwrap()
+        .imports_started
+        .iter()
+        .any(|id| id.rid == "r9"));
+    assert!(
+        network.lock().unwrap().writes.is_empty(),
+        "a held Claim must not grant source WRITE ownership"
+    );
+    assert!(!source
+        .frontend_mut()
+        .notices
+        .iter()
+        .any(|notice| notice.kind == "ClaimConfirmed"
+            && notice.claim.rid == "r9"
+            && notice.claim.executor_id == "2"));
     let released = network.lock().unwrap().releases[&2].clone();
     assert!(!released.lock().unwrap().iter().any(|(rid, _)| rid == "r9"));
-    assert!(std::time::SystemTime::now() + Duration::from_secs(3) < request_deadline,
-        "test setup did not preserve a cancellation window before the original deadline");
-    source.frontend_mut().messages.push(EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
-        rid: "r9".into(), request_generation: 1, claim: None,
-    })));
+    assert!(
+        std::time::SystemTime::now() + Duration::from_secs(3) < request_deadline,
+        "test setup did not preserve a cancellation window before the original deadline"
+    );
+    source
+        .frontend_mut()
+        .messages
+        .push(EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+            rid: "r9".into(),
+            request_generation: 1,
+            claim: None,
+        })));
     let retired_by = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         target.round(false).unwrap();
         hold_claims(&mut held_claims);
         source.round(false).unwrap();
-        if target.frontend_mut().last_load.ready_counts.import_preparing == 0
+        if target
+            .frontend_mut()
+            .last_load
+            .ready_counts
+            .import_preparing
+            == 0
             && released.lock().unwrap().iter().any(|(rid, _)| rid == "r9")
         {
-            assert!(std::time::SystemTime::now() < request_deadline,
-                "natural request expiry cannot prove source-driven preparation retirement");
+            assert!(
+                std::time::SystemTime::now() < request_deadline,
+                "natural request expiry cannot prove source-driven preparation retirement"
+            );
             break;
         }
         assert!(std::time::Instant::now() < retired_by,
@@ -2900,9 +2962,16 @@ fn source_cancel_retires_a_target_prepared_before_exclusive_claim() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(network.lock().unwrap().writes.is_empty());
-    assert!(!target.frontend_mut().notices.iter().any(|notice|
-        notice.kind == "ExecutorHello" && notice.claim.rid == "r9"));
-    assert!(!target.frontend_mut().output.iter().any(|row| row.rid == "r9"));
+    assert!(!target
+        .frontend_mut()
+        .notices
+        .iter()
+        .any(|notice| notice.kind == "ExecutorHello" && notice.claim.rid == "r9"));
+    assert!(!target
+        .frontend_mut()
+        .output
+        .iter()
+        .any(|row| row.rid == "r9"));
 }
 
 fn idle_peer_pair() -> (Worker, Worker, Arc<Mutex<Network>>) {
@@ -2914,20 +2983,39 @@ fn idle_peer_pair() -> (Worker, Worker, Arc<Mutex<Network>>) {
         second.round(false).unwrap();
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(network.lock().unwrap().sent_identities.iter().any(|identity|
-        matches!(identity.kind, ts_pd::ready::ControlMessageKind::Probe) && identity.sender.instance == "1"),
-        "the surviving peer must really be probing before the shutdown");
+    assert!(
+        network
+            .lock()
+            .unwrap()
+            .sent_identities
+            .iter()
+            .any(
+                |identity| matches!(identity.kind, ts_pd::ready::ControlMessageKind::Probe)
+                    && identity.sender.instance == "1"
+            ),
+        "the surviving peer must really be probing before the shutdown"
+    );
     (first, second, network)
 }
 
 fn request_service_drain(worker: &mut Worker) {
-    worker.frontend_mut().messages.push(EngineRequest::Control(Box::new(ControlRequest::Drain(
-        ts_wire::control::DrainReqInput { rid: None, http_worker_ipc: None },
-    ))));
+    worker
+        .frontend_mut()
+        .messages
+        .push(EngineRequest::Control(Box::new(ControlRequest::Drain(
+            ts_wire::control::DrainReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            },
+        ))));
 }
 
 fn service_drain_acknowledged(worker: &mut Worker) -> bool {
-    worker.frontend_mut().controls.iter().any(|output| matches!(output, ControlOutput::Drain(_)))
+    worker
+        .frontend_mut()
+        .controls
+        .iter()
+        .any(|output| matches!(output, ControlOutput::Drain(_)))
 }
 
 #[test]
@@ -2937,15 +3025,20 @@ fn native_drain_waits_until_a_live_peer_processes_the_retirement_fence() {
     for _ in 0..8 {
         retiring.round(false).unwrap();
     }
-    assert!(!service_drain_acknowledged(&mut retiring),
-        "local idle is not proof that a live peer stopped sending control messages");
+    assert!(
+        !service_drain_acknowledged(&mut retiring),
+        "local idle is not proof that a live peer stopped sending control messages"
+    );
     let until = std::time::Instant::now() + Duration::from_secs(2);
     while !service_drain_acknowledged(&mut retiring) && std::time::Instant::now() < until {
         survivor.round(false).unwrap();
         retiring.round(false).unwrap();
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(service_drain_acknowledged(&mut retiring), "positive peer retirement must complete without blocking the event loop");
+    assert!(
+        service_drain_acknowledged(&mut retiring),
+        "positive peer retirement must complete without blocking the event loop"
+    );
 }
 
 #[test]
@@ -2958,7 +3051,10 @@ fn a_peer_never_probes_an_endpoint_after_its_native_drain_acknowledgement() {
         retiring.round(false).unwrap();
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(service_drain_acknowledged(&mut retiring), "retiring endpoint did not complete Drain");
+    assert!(
+        service_drain_acknowledged(&mut retiring),
+        "retiring endpoint did not complete Drain"
+    );
     let sent_before_exit = network.lock().unwrap().sent_identities.len();
     // No more target rounds: its native control endpoint is now gone. The
     // survivor runs beyond the real query timeout and retry interval.
@@ -2968,9 +3064,17 @@ fn a_peer_never_probes_an_endpoint_after_its_native_drain_acknowledgement() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let network = network.lock().unwrap();
-    let late_probes = network.sent_identities[sent_before_exit..].iter().filter(|identity|
-        matches!(identity.kind, ts_pd::ready::ControlMessageKind::Probe) && identity.sender.instance == "1").count();
-    assert_eq!(late_probes, 0, "an acknowledged native exit must not leave stale peer probes queued for its endpoint");
+    let late_probes = network.sent_identities[sent_before_exit..]
+        .iter()
+        .filter(|identity| {
+            matches!(identity.kind, ts_pd::ready::ControlMessageKind::Probe)
+                && identity.sender.instance == "1"
+        })
+        .count();
+    assert_eq!(
+        late_probes, 0,
+        "an acknowledged native exit must not leave stale peer probes queued for its endpoint"
+    );
 }
 
 #[test]
@@ -2998,46 +3102,79 @@ fn source_revoke_before_target_admit_retires_native_preparation_without_python_r
     // Remove the entire original inbox so the target cannot admit it yet. Preserve
     // duplicated frames: the transport deliberately delivers every message twice.
     let description_inbox = network.lock().unwrap().inboxes.remove(&2).unwrap();
-    let lease: ts_wire::PreparationLeaseId = description_inbox.iter().find_map(|raw| {
-        let frame: serde_json::Value = serde_json::from_slice(raw).unwrap();
-        frame["message"].get("Description").map(|description| {
-            assert_eq!(frame["sender"]["instance"], "1");
-            serde_json::from_value(description["lease"].clone()).unwrap()
+    let lease: ts_wire::PreparationLeaseId = description_inbox
+        .iter()
+        .find_map(|raw| {
+            let frame: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            frame["message"].get("Description").map(|description| {
+                assert_eq!(frame["sender"]["instance"], "1");
+                serde_json::from_value(description["lease"].clone()).unwrap()
+            })
         })
-    }).expect("fixture must have produced a real source Description");
+        .expect("fixture must have produced a real source Description");
     assert_eq!(lease.target_id, "2");
     assert_eq!(lease.landing_id, "1");
-    assert_eq!(lease.rid, "r9", "fixture must still offer its ninth source request");
+    assert_eq!(
+        lease.rid, "r9",
+        "fixture must still offer its ninth source request"
+    );
 
     // The explicit capacity query runs while that Description is withheld.
     // It is only a global supporting census; the exact admission proof below
     // is the authoritative per-request slot/KV/owner retirement assertion.
     let before = unknown_dma_admission(&mut target);
     let releases = network.lock().unwrap().releases[&2].clone();
-    assert!(!releases.lock().unwrap().iter().any(|(rid, _)| rid == &lease.rid));
-    assert!(!network.lock().unwrap().imports_started.iter().any(|id| id.rid == lease.rid));
+    assert!(!releases
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(rid, _)| rid == &lease.rid));
+    assert!(!network
+        .lock()
+        .unwrap()
+        .imports_started
+        .iter()
+        .any(|id| id.rid == lease.rid));
 
     // Drive the ordinary source cancellation path. The source retains its exact
     // preparation lease and emits a genuine matching revocation; no JSON control
     // message, cancellation flag or Python KeyError is manufactured by this test.
-    source.frontend_mut().messages.push(EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
-        rid: lease.rid.clone(), request_generation: lease.request_generation, claim: None,
-    })));
+    source
+        .frontend_mut()
+        .messages
+        .push(EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+            rid: lease.rid.clone(),
+            request_generation: lease.request_generation,
+            claim: None,
+        })));
     let setup_deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         source.round(false).unwrap();
-        let has_revoke = network.lock().unwrap().inboxes.get(&2).is_some_and(|inbox| {
-            inbox.iter().any(|raw| {
-                let frame: serde_json::Value = serde_json::from_slice(raw).unwrap();
-                frame["sender"]["instance"] == "1"
-                    && frame["message"].get("PreparationRevoke").is_some_and(|value| {
-                        serde_json::from_value::<ts_wire::PreparationLeaseId>(value.clone()).unwrap() == lease
-                    })
-            })
-        });
-        if has_revoke { break; }
-        assert!(std::time::Instant::now() < setup_deadline,
-            "ordinary source cancellation did not emit the exact revocation");
+        let has_revoke = network
+            .lock()
+            .unwrap()
+            .inboxes
+            .get(&2)
+            .is_some_and(|inbox| {
+                inbox.iter().any(|raw| {
+                    let frame: serde_json::Value = serde_json::from_slice(raw).unwrap();
+                    frame["sender"]["instance"] == "1"
+                        && frame["message"]
+                            .get("PreparationRevoke")
+                            .is_some_and(|value| {
+                                serde_json::from_value::<ts_wire::PreparationLeaseId>(value.clone())
+                                    .unwrap()
+                                    == lease
+                            })
+                })
+            });
+        if has_revoke {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < setup_deadline,
+            "ordinary source cancellation did not emit the exact revocation"
+        );
         // No sleep: preserve the real target query's 300ms lifetime. If the query
         // expires under an overloaded test host, the NativeRetired assertion below
         // fails instead of accepting a NoAllocation/Quiescent false positive.
@@ -3054,12 +3191,32 @@ fn source_revoke_before_target_admit_retires_native_preparation_without_python_r
     // Both authentic messages are consumed in one real target event-loop round.
     // This must not release a Python/FakeDevice owner that was never admitted.
     target.round(false).unwrap();
-    assert!(!releases.lock().unwrap().iter().any(|(rid, _)| rid == &lease.rid),
-        "unregistered target preparation was sent to data-plane release");
-    assert!(!network.lock().unwrap().imports_started.iter().any(|id| id.rid == lease.rid),
-        "a revoked-before-admit preparation must not begin an ordinary import");
-    assert!(!network.lock().unwrap().writes.iter().any(|id| id.rid == lease.rid),
-        "source cancellation before target admission cannot start a KV write");
+    assert!(
+        !releases
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(rid, _)| rid == &lease.rid),
+        "unregistered target preparation was sent to data-plane release"
+    );
+    assert!(
+        !network
+            .lock()
+            .unwrap()
+            .imports_started
+            .iter()
+            .any(|id| id.rid == lease.rid),
+        "a revoked-before-admit preparation must not begin an ordinary import"
+    );
+    assert!(
+        !network
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .any(|id| id.rid == lease.rid),
+        "source cancellation before target admission cannot start a KV write"
+    );
 
     let retired_deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut retired: Option<ts_wire::PreparationRetiredProof> = None;
@@ -3084,10 +3241,14 @@ fn source_revoke_before_target_admit_retires_native_preparation_without_python_r
                                 assert_eq!(native.observer_id, "2");
                                 assert_eq!(native.replica_ranks, vec![0]);
                                 assert_eq!(native.outcome, "cancelled");
-                                assert!(native.remaining.is_zero(),
-                                    "native request/slot/reservation/write/transfer owners remain");
+                                assert!(
+                                    native.remaining.is_zero(),
+                                    "native request/slot/reservation/write/transfer owners remain"
+                                );
                             }
-                            other => panic!("test did not exercise actual native reservation: {other:?}"),
+                            other => {
+                                panic!("test did not exercise actual native reservation: {other:?}")
+                            }
                         }
                         retired = Some(proof);
                     }
@@ -3099,29 +3260,60 @@ fn source_revoke_before_target_admit_retires_native_preparation_without_python_r
             let net = network.lock().unwrap();
             confirmed |= net.inboxes.get(&2).into_iter().flatten().any(|raw| {
                 let frame: serde_json::Value = serde_json::from_slice(raw).unwrap();
-                frame["message"].get("PreparationConfirmed").is_some_and(|value| {
-                    serde_json::from_value::<ts_wire::PreparationLeaseId>(value.clone()).unwrap() == lease
-                })
+                frame["message"]
+                    .get("PreparationConfirmed")
+                    .is_some_and(|value| {
+                        serde_json::from_value::<ts_wire::PreparationLeaseId>(value.clone())
+                            .unwrap()
+                            == lease
+                    })
             });
         }
-        if retired.is_some() && confirmed { break; }
-        assert!(std::time::Instant::now() < retired_deadline,
-            "exact target native retirement proof and source confirmation did not complete");
+        if retired.is_some() && confirmed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < retired_deadline,
+            "exact target native retirement proof and source confirmation did not complete"
+        );
     }
     target.round(false).unwrap(); // Consume the source's exact confirmation.
     let after = unknown_dma_admission(&mut target);
-    assert!(after.free_slots >= before.free_slots,
-        "revoked preparation retained native request-pool capacity");
-    assert!(after.available_blocks >= before.available_blocks,
-        "revoked preparation retained non-reclaimable native KV capacity");
-    assert_eq!(target.frontend_mut().last_load.ready_counts.import_preparing, 0);
-    assert!(!releases.lock().unwrap().iter().any(|(rid, _)| rid == &lease.rid),
-        "no release of the never-admitted Python owner may appear in later rounds");
-    assert!(!target.frontend_mut().notices.iter().any(|notice|
-        notice.kind == "ExecutorHello" && notice.claim.rid == lease.rid));
-    assert!(!target.frontend_mut().output.iter().any(|row| row.rid == lease.rid));
+    assert!(
+        after.free_slots >= before.free_slots,
+        "revoked preparation retained native request-pool capacity"
+    );
+    assert!(
+        after.available_blocks >= before.available_blocks,
+        "revoked preparation retained non-reclaimable native KV capacity"
+    );
+    assert_eq!(
+        target
+            .frontend_mut()
+            .last_load
+            .ready_counts
+            .import_preparing,
+        0
+    );
+    assert!(
+        !releases
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(rid, _)| rid == &lease.rid),
+        "no release of the never-admitted Python owner may appear in later rounds"
+    );
+    assert!(!target
+        .frontend_mut()
+        .notices
+        .iter()
+        .any(|notice| notice.kind == "ExecutorHello" && notice.claim.rid == lease.rid));
+    assert!(!target
+        .frontend_mut()
+        .output
+        .iter()
+        .any(|row| row.rid == lease.rid));
 }
-
 
 #[test]
 fn admission_session_seal_blocks_late_native_submission() {
@@ -3131,18 +3323,35 @@ fn admission_session_seal_blocks_late_native_submission() {
     request.ready_generation = Some(37);
     request.retirement_nonce = Some("never-sent:decode".into());
     request.ready_reply_route = Some("route-never-sent".into());
-    request.ready_deadline_unix_ms = Some(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 20_000);
+    request.ready_deadline_unix_ms = Some(
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 20_000,
+    );
     let session = ts_wire::RequestAdmissionSession {
-        rid: "never-sent".into(), request_generation: 37, retirement_nonce: "never-sent:decode".into(),
+        rid: "never-sent".into(),
+        request_generation: 37,
+        retirement_nonce: "never-sent:decode".into(),
         deadline_unix_ms: request.ready_deadline_unix_ms.unwrap(),
     };
     source.frontend_mut().messages.extend([
-        EngineRequest::SealAdmission(Box::new(ts_wire::AdmissionSealRequest { seal_id: "seal-first".into(), session: session.clone() })),
+        EngineRequest::SealAdmission(Box::new(ts_wire::AdmissionSealRequest {
+            seal_id: "seal-first".into(),
+            session: session.clone(),
+        })),
         atomic_request(Box::new(request), "late-attempt"),
     ]);
     source.round(false).unwrap();
     let frontend = source.frontend_mut();
-    let proof = frontend.admission_seals[0].not_submitted.as_ref().expect("actual native absence proof");
+    let proof = frontend.admission_seals[0]
+        .not_submitted
+        .as_ref()
+        .expect("actual native absence proof");
     assert_eq!(proof.session, session);
     assert_eq!(proof.replica_ranks, vec![0]);
     assert!(proof.remaining.is_zero());
@@ -3157,14 +3366,28 @@ fn admission_session_seal_never_certifies_an_accepted_request_as_empty() {
     request.ready_generation = Some(38);
     request.retirement_nonce = Some("accepted-seal:decode".into());
     request.ready_reply_route = Some("route-accepted-seal".into());
-    request.ready_deadline_unix_ms = Some(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 20_000);
+    request.ready_deadline_unix_ms = Some(
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 20_000,
+    );
     let session = ts_wire::RequestAdmissionSession {
-        rid: "accepted-seal".into(), request_generation: 38, retirement_nonce: "accepted-seal:decode".into(),
+        rid: "accepted-seal".into(),
+        request_generation: 38,
+        retirement_nonce: "accepted-seal:decode".into(),
         deadline_unix_ms: request.ready_deadline_unix_ms.unwrap(),
     };
     source.frontend_mut().messages.extend([
         atomic_request(Box::new(request), "first-attempt"),
-        EngineRequest::SealAdmission(Box::new(ts_wire::AdmissionSealRequest { seal_id: "seal-after-accept".into(), session })),
+        EngineRequest::SealAdmission(Box::new(ts_wire::AdmissionSealRequest {
+            seal_id: "seal-after-accept".into(),
+            session,
+        })),
     ]);
     source.round(false).unwrap();
     let frontend = source.frontend_mut();
@@ -3177,28 +3400,63 @@ fn admission_session_seal_never_certifies_an_accepted_request_as_empty() {
 fn admission_session_seal_requires_the_complete_native_replica() {
     let network = Arc::new(Mutex::new(Network::default()));
     let (listeners, addresses) = mesh_listeners(2);
-    let workers: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
-        let network = network.clone(); let addresses = addresses.clone();
-        std::thread::spawn(move || {
-            let ranks = Ranks { mesh: Mesh::connect(rank, listener, &addresses, Duration::from_secs(5)).unwrap(),
-                replica: Group::new(1, vec![0, 1], rank).unwrap(), pp: None, dp: None, ep: None };
-            let (mut worker, _) = worker_on_mesh(1, 2, network, &[], 100, ranks, None);
-            if rank == 0 {
-                worker.frontend_mut().messages.push(EngineRequest::SealAdmission(Box::new(ts_wire::AdmissionSealRequest {
-                    seal_id: "all-rank-seal".into(), session: ts_wire::RequestAdmissionSession {
-                        rid: "unsubmitted-tp2".into(), request_generation: 91, retirement_nonce: "unsubmitted-tp2:decode".into(),
-                        deadline_unix_ms: u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 20_000,
-                    },
-                })));
-            }
-            worker.round(false).unwrap();
-            worker.frontend_mut().admission_seals.clone()
+    let workers: Vec<_> = listeners
+        .into_iter()
+        .enumerate()
+        .map(|(rank, listener)| {
+            let network = network.clone();
+            let addresses = addresses.clone();
+            std::thread::spawn(move || {
+                let ranks = Ranks {
+                    mesh: Mesh::connect(rank, listener, &addresses, Duration::from_secs(5))
+                        .unwrap(),
+                    replica: Group::new(1, vec![0, 1], rank).unwrap(),
+                    pp: None,
+                    dp: None,
+                    ep: None,
+                };
+                let (mut worker, _) = worker_on_mesh(1, 2, network, &[], 100, ranks, None);
+                if rank == 0 {
+                    worker
+                        .frontend_mut()
+                        .messages
+                        .push(EngineRequest::SealAdmission(Box::new(
+                            ts_wire::AdmissionSealRequest {
+                                seal_id: "all-rank-seal".into(),
+                                session: ts_wire::RequestAdmissionSession {
+                                    rid: "unsubmitted-tp2".into(),
+                                    request_generation: 91,
+                                    retirement_nonce: "unsubmitted-tp2:decode".into(),
+                                    deadline_unix_ms: u64::try_from(
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap()
+                                            .as_millis(),
+                                    )
+                                    .unwrap()
+                                        + 20_000,
+                                },
+                            },
+                        )));
+                }
+                worker.round(false).unwrap();
+                worker.frontend_mut().admission_seals.clone()
+            })
         })
-    }).collect();
-    let outcomes: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
-    assert!(outcomes[1].is_empty(), "only the replica leader publishes its agreed certificate");
+        .collect();
+    let outcomes: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    assert!(
+        outcomes[1].is_empty(),
+        "only the replica leader publishes its agreed certificate"
+    );
     assert_eq!(outcomes[0].len(), 1);
-    let proof = outcomes[0][0].not_submitted.as_ref().expect("complete all-rank native proof");
+    let proof = outcomes[0][0]
+        .not_submitted
+        .as_ref()
+        .expect("complete all-rank native proof");
     assert_eq!(proof.replica_ranks, vec![0, 1]);
     assert!(proof.remaining.is_zero());
 }
@@ -3208,70 +3466,123 @@ fn admission_session_seal_remains_available_during_native_drain() {
     let network = Arc::new(Mutex::new(Network::default()));
     let mut worker = worker(1, 2, network, &[], 100);
     request_service_drain(&mut worker);
-    worker.frontend_mut().messages.push(EngineRequest::SealAdmission(Box::new(ts_wire::AdmissionSealRequest {
-        seal_id: "seal-during-drain".into(), session: ts_wire::RequestAdmissionSession {
-            rid: "not-admitted-during-drain".into(), request_generation: 17, retirement_nonce: "drained:decode".into(),
-            deadline_unix_ms: u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 20_000,
-        },
-    })));
+    worker
+        .frontend_mut()
+        .messages
+        .push(EngineRequest::SealAdmission(Box::new(
+            ts_wire::AdmissionSealRequest {
+                seal_id: "seal-during-drain".into(),
+                session: ts_wire::RequestAdmissionSession {
+                    rid: "not-admitted-during-drain".into(),
+                    request_generation: 17,
+                    retirement_nonce: "drained:decode".into(),
+                    deadline_unix_ms: u64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis(),
+                    )
+                    .unwrap()
+                        + 20_000,
+                },
+            },
+        )));
     worker.round(false).unwrap();
-    assert!(worker.frontend_mut().admission_seals[0].not_submitted.is_some());
+    assert!(worker.frontend_mut().admission_seals[0]
+        .not_submitted
+        .is_some());
 }
 
 #[test]
 fn admission_session_seal_blocks_a_real_delayed_peer_description() {
     let (mut source, mut target, network, _) = last_slot_pull();
     let inbox = network.lock().unwrap().inboxes.remove(&2).unwrap();
-    let (lease, original): (ts_wire::PreparationLeaseId, TokenizedGenerateReqInput) = inbox.iter().find_map(|raw| {
-        let frame: serde_json::Value = serde_json::from_slice(raw).unwrap();
-        frame["message"].get("Description").map(|description| {
-            let lease = serde_json::from_value(description["lease"].clone()).unwrap();
-            let encoded: Vec<u8> = serde_json::from_value(description["resume"]["request"].clone()).unwrap();
-            let (_, messages) = ts_control::relay::decode(&encoded).unwrap();
-            let EngineRequest::Add(original) = messages.into_iter().next().unwrap() else { panic!("real original input") };
-            (lease, *original)
+    let (lease, original): (ts_wire::PreparationLeaseId, TokenizedGenerateReqInput) = inbox
+        .iter()
+        .find_map(|raw| {
+            let frame: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            frame["message"].get("Description").map(|description| {
+                let lease = serde_json::from_value(description["lease"].clone()).unwrap();
+                let encoded: Vec<u8> =
+                    serde_json::from_value(description["resume"]["request"].clone()).unwrap();
+                let (_, messages) = ts_control::relay::decode(&encoded).unwrap();
+                let EngineRequest::Add(original) = messages.into_iter().next().unwrap() else {
+                    panic!("real original input")
+                };
+                (lease, *original)
+            })
         })
-    }).expect("a real pending peer description");
-    target.frontend_mut().messages.push(EngineRequest::SealAdmission(Box::new(ts_wire::AdmissionSealRequest {
-        seal_id: "seal-before-description".into(), session: ts_wire::RequestAdmissionSession {
-            rid: lease.rid.clone(), request_generation: lease.request_generation, retirement_nonce: "never-imported:decode".into(),
-            deadline_unix_ms: original.ready_deadline_unix_ms.unwrap(),
-        },
-    })));
+        .expect("a real pending peer description");
+    target
+        .frontend_mut()
+        .messages
+        .push(EngineRequest::SealAdmission(Box::new(
+            ts_wire::AdmissionSealRequest {
+                seal_id: "seal-before-description".into(),
+                session: ts_wire::RequestAdmissionSession {
+                    rid: lease.rid.clone(),
+                    request_generation: lease.request_generation,
+                    retirement_nonce: "never-imported:decode".into(),
+                    deadline_unix_ms: original.ready_deadline_unix_ms.unwrap(),
+                },
+            },
+        )));
     target.round(false).unwrap();
-    assert!(target.frontend_mut().admission_seals[0].not_submitted.is_some());
-    network.lock().unwrap().inboxes.entry(2).or_default().extend(inbox);
-    for _ in 0..4 { target.round(false).unwrap(); source.round(false).unwrap(); }
+    assert!(target.frontend_mut().admission_seals[0]
+        .not_submitted
+        .is_some());
+    network
+        .lock()
+        .unwrap()
+        .inboxes
+        .entry(2)
+        .or_default()
+        .extend(inbox);
+    for _ in 0..4 {
+        target.round(false).unwrap();
+        source.round(false).unwrap();
+    }
     let net = network.lock().unwrap();
     assert!(!net.imports_started.iter().any(|id| id.rid == lease.rid));
     assert!(!net.writes.iter().any(|id| id.rid == lease.rid));
 }
 
-
 #[test]
 fn admission_session_seal_history_has_an_independent_capacity_bound() {
     let network = Arc::new(Mutex::new(Network::default()));
     let mut source = worker(1, 2, network, &[], 100);
-    let deadline = u64::try_from(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap() + 20_000;
+    let deadline = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 20_000;
     // The queue holds 64 concurrent control records. Closure history instead
     // holds 128 identities across completed requests until their deadline tail.
     for index in 0..=128 {
-        source.frontend_mut().messages.push(EngineRequest::SealAdmission(Box::new(
-            ts_wire::AdmissionSealRequest {
-                seal_id: format!("history-seal-{index}"),
-                session: ts_wire::RequestAdmissionSession {
-                    rid: format!("history-{index}"),
-                    request_generation: 1,
-                    retirement_nonce: format!("history-{index}:decode"),
-                    deadline_unix_ms: deadline,
+        source
+            .frontend_mut()
+            .messages
+            .push(EngineRequest::SealAdmission(Box::new(
+                ts_wire::AdmissionSealRequest {
+                    seal_id: format!("history-seal-{index}"),
+                    session: ts_wire::RequestAdmissionSession {
+                        rid: format!("history-{index}"),
+                        request_generation: 1,
+                        retirement_nonce: format!("history-{index}:decode"),
+                        deadline_unix_ms: deadline,
+                    },
                 },
-            },
-        )));
+            )));
         source.round(false).unwrap();
         let reply = source.frontend_mut().admission_seals.last().unwrap();
         if index < 128 {
-            let proof = reply.not_submitted.as_ref().expect("history must not consume concurrent queue capacity");
+            let proof = reply
+                .not_submitted
+                .as_ref()
+                .expect("history must not consume concurrent queue capacity");
             assert!(proof.remaining.is_zero());
         } else {
             assert!(reply.not_submitted.is_none());
@@ -3284,9 +3595,15 @@ fn admission_session_seal_history_has_an_independent_capacity_bound() {
     request.retirement_nonce = Some("history-0:decode".into());
     request.ready_reply_route = Some("route-history-0".into());
     request.ready_deadline_unix_ms = Some(deadline);
-    source.frontend_mut().messages.push(atomic_request(Box::new(request), "history-late"));
+    source
+        .frontend_mut()
+        .messages
+        .push(atomic_request(Box::new(request), "history-late"));
     source.round(false).unwrap();
-    assert_ne!(source.frontend_mut().admissions.last().unwrap().status, "accepted");
+    assert_ne!(
+        source.frontend_mut().admissions.last().unwrap().status,
+        "accepted"
+    );
 }
 
 #[path = "ready_native_bridge.rs"]

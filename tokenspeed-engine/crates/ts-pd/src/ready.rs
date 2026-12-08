@@ -34,12 +34,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{DecodePeer, Shared};
 use crate::{
-    BatchRows, Copy,
     layout::{
-        contract::{Contract, validate_peer},
+        contract::{validate_peer, Contract},
         copies::{Source, Transfer},
-        manifest::{Manifest, build_manifest, logical_slot_count, validate_manifest},
+        manifest::{build_manifest, logical_slot_count, validate_manifest, Manifest},
     },
+    BatchRows, Copy,
 };
 
 /// Same-version protocol. New required state needs a new version.
@@ -62,23 +62,32 @@ impl ControlSendTicket {
     }
 
     /// A synchronous transport has already completed its local write.
-    pub fn local_completed() -> Self { Self(Arc::new(Mutex::new(Some(Ok(()))))) }
+    pub fn local_completed() -> Self {
+        Self(Arc::new(Mutex::new(Some(Ok(())))))
+    }
 
     /// Observe the actual write result without waiting on the serving thread.
     pub fn try_result(&self) -> Option<Result<(), String>> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner()).clone()
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 }
 
 impl ControlSendCompletion {
     pub(crate) fn complete(&mut self, result: Result<(), String>) {
         let mut outcome = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if outcome.is_none() { *outcome = Some(result); }
+        if outcome.is_none() {
+            *outcome = Some(result);
+        }
     }
 }
 
 impl Drop for ControlSendCompletion {
-    fn drop(&mut self) { self.complete(Err("PD control write was abandoned".into())); }
+    fn drop(&mut self) {
+        self.complete(Err("PD control write was abandoned".into()));
+    }
 }
 
 /// Bounded native task slots, reserved before a source confirms a claim.
@@ -315,10 +324,27 @@ pub struct HandoffId {
 /// A diagnostic category, never a control-policy selector.
 #[derive(Clone, Copy, Debug)]
 pub enum ControlMessageKind {
-    Probe, Available, Describe, Description, Claim, Copied, Accepted, Released, Cancel,
-    ClaimGranted, PreparationRevoke, PreparationReleased, PreparationConfirmed,
+    Probe,
+    Available,
+    Describe,
+    Description,
+    Claim,
+    Copied,
+    Accepted,
+    Released,
+    Cancel,
+    ClaimGranted,
+    PreparationRevoke,
+    PreparationReleased,
+    PreparationConfirmed,
     /// Positive native peer endpoint retirement and fresh-incarnation discovery.
-    PeerDraining, PeerQuiescent, PeerClosing, PeerClosed, PeerNeedsCleanup, PeerChallenge, PeerPresent,
+    PeerDraining,
+    PeerQuiescent,
+    PeerClosing,
+    PeerClosed,
+    PeerNeedsCleanup,
+    PeerChallenge,
+    PeerPresent,
     /// Raw authenticated transport tests do not contain a coordinator envelope.
     Unclassified,
 }
@@ -326,15 +352,26 @@ pub enum ControlMessageKind {
 impl ControlMessageKind {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Probe => "Probe", Self::Available => "Available", Self::Describe => "Describe",
-            Self::Description => "Description", Self::Claim => "Claim", Self::Copied => "Copied",
-            Self::Accepted => "Accepted", Self::Released => "Released", Self::Cancel => "Cancel",
-            Self::ClaimGranted => "ClaimGranted", Self::PreparationRevoke => "PreparationRevoke",
-            Self::PreparationReleased => "PreparationReleased", Self::PreparationConfirmed => "PreparationConfirmed",
-            Self::PeerDraining => "PeerDraining", Self::PeerQuiescent => "PeerQuiescent",
-            Self::PeerClosing => "PeerClosing", Self::PeerClosed => "PeerClosed",
+            Self::Probe => "Probe",
+            Self::Available => "Available",
+            Self::Describe => "Describe",
+            Self::Description => "Description",
+            Self::Claim => "Claim",
+            Self::Copied => "Copied",
+            Self::Accepted => "Accepted",
+            Self::Released => "Released",
+            Self::Cancel => "Cancel",
+            Self::ClaimGranted => "ClaimGranted",
+            Self::PreparationRevoke => "PreparationRevoke",
+            Self::PreparationReleased => "PreparationReleased",
+            Self::PreparationConfirmed => "PreparationConfirmed",
+            Self::PeerDraining => "PeerDraining",
+            Self::PeerQuiescent => "PeerQuiescent",
+            Self::PeerClosing => "PeerClosing",
+            Self::PeerClosed => "PeerClosed",
             Self::PeerNeedsCleanup => "PeerNeedsCleanup",
-            Self::PeerChallenge => "PeerChallenge", Self::PeerPresent => "PeerPresent",
+            Self::PeerChallenge => "PeerChallenge",
+            Self::PeerPresent => "PeerPresent",
             Self::Unclassified => "Unclassified",
         }
     }
@@ -343,13 +380,31 @@ impl ControlMessageKind {
 /// The request identity already known to the control-message producer.
 #[derive(Clone, Debug)]
 pub enum ControlOperationIdentity {
-    Query { epoch: u64 },
-    Offer { epoch: u64, rid: String, request_generation: u64, residency_id: u64, ready_generation: u64 },
+    Query {
+        epoch: u64,
+    },
+    Offer {
+        epoch: u64,
+        rid: String,
+        request_generation: u64,
+        residency_id: u64,
+        ready_generation: u64,
+    },
     Handoff(HandoffId),
-    Preparation { epoch: u64, rid: String, request_generation: u64, residency_id: u64,
-        ready_generation: u64, landing_id: String, target_id: String, deadline_unix_ms: u64 },
+    Preparation {
+        epoch: u64,
+        rid: String,
+        request_generation: u64,
+        residency_id: u64,
+        ready_generation: u64,
+        landing_id: String,
+        target_id: String,
+        deadline_unix_ms: u64,
+    },
     /// Peer lifecycle messages are bound by exact sender and recipient incarnations.
-    PeerLifecycle { challenge: Option<u64> },
+    PeerLifecycle {
+        challenge: Option<u64>,
+    },
     /// This transport operation has no parsed coordinator payload.
     Unclassified,
 }
@@ -383,48 +438,73 @@ impl ControlMessageIdentity {
         payload: &[u8],
     ) -> Self {
         let payload_sha256 = Self::digest_payload(payload);
-        Self { kind, sender, recipient_instance, operation, payload_sha256 }
+        Self {
+            kind,
+            sender,
+            recipient_instance,
+            operation,
+            payload_sha256,
+        }
     }
 
     pub fn digest_payload(payload: &[u8]) -> String {
         ring::digest::digest(&ring::digest::SHA256, payload)
-            .as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     pub(crate) fn epoch(&self) -> Option<u64> {
         match &self.operation {
-            ControlOperationIdentity::Query { epoch } | ControlOperationIdentity::Offer { epoch, .. }
-                | ControlOperationIdentity::Preparation { epoch, .. } => Some(*epoch),
+            ControlOperationIdentity::Query { epoch }
+            | ControlOperationIdentity::Offer { epoch, .. }
+            | ControlOperationIdentity::Preparation { epoch, .. } => Some(*epoch),
             _ => None,
         }
     }
     pub(crate) fn handoff(&self) -> Option<&HandoffId> {
-        match &self.operation { ControlOperationIdentity::Handoff(id) => Some(id), _ => None }
+        match &self.operation {
+            ControlOperationIdentity::Handoff(id) => Some(id),
+            _ => None,
+        }
     }
     pub(crate) fn rid(&self) -> Option<&str> {
         match &self.operation {
-            ControlOperationIdentity::Offer { rid, .. } | ControlOperationIdentity::Preparation { rid, .. } => Some(rid),
+            ControlOperationIdentity::Offer { rid, .. }
+            | ControlOperationIdentity::Preparation { rid, .. } => Some(rid),
             ControlOperationIdentity::Handoff(id) => Some(&id.rid),
             _ => None,
         }
     }
     pub(crate) fn request_generation(&self) -> Option<u64> {
         match &self.operation {
-            ControlOperationIdentity::Offer { request_generation, .. } | ControlOperationIdentity::Preparation { request_generation, .. } => Some(*request_generation),
+            ControlOperationIdentity::Offer {
+                request_generation, ..
+            }
+            | ControlOperationIdentity::Preparation {
+                request_generation, ..
+            } => Some(*request_generation),
             ControlOperationIdentity::Handoff(id) => Some(id.request_generation),
             _ => None,
         }
     }
     pub(crate) fn ready_generation(&self) -> Option<u64> {
         match &self.operation {
-            ControlOperationIdentity::Offer { ready_generation, .. } | ControlOperationIdentity::Preparation { ready_generation, .. } => Some(*ready_generation),
+            ControlOperationIdentity::Offer {
+                ready_generation, ..
+            }
+            | ControlOperationIdentity::Preparation {
+                ready_generation, ..
+            } => Some(*ready_generation),
             ControlOperationIdentity::Handoff(id) => Some(id.ready_generation),
             _ => None,
         }
     }
     pub(crate) fn residency_id(&self) -> Option<u64> {
         match &self.operation {
-            ControlOperationIdentity::Offer { residency_id, .. } | ControlOperationIdentity::Preparation { residency_id, .. } => Some(*residency_id),
+            ControlOperationIdentity::Offer { residency_id, .. }
+            | ControlOperationIdentity::Preparation { residency_id, .. } => Some(*residency_id),
             ControlOperationIdentity::Handoff(id) => Some(id.residency_id),
             _ => None,
         }
@@ -432,8 +512,12 @@ impl ControlMessageIdentity {
 
     pub(crate) fn preparation(&self) -> Option<(&str, &str, u64)> {
         match &self.operation {
-            ControlOperationIdentity::Preparation { landing_id, target_id, deadline_unix_ms, .. } =>
-                Some((landing_id, target_id, *deadline_unix_ms)),
+            ControlOperationIdentity::Preparation {
+                landing_id,
+                target_id,
+                deadline_unix_ms,
+                ..
+            } => Some((landing_id, target_id, *deadline_unix_ms)),
             _ => None,
         }
     }
@@ -442,17 +526,32 @@ impl ControlMessageIdentity {
     pub fn record_received(&self, receiver_instance: &str, outcome: &str) {
         let claim = self.handoff();
         let preparation = self.preparation();
-        tracing::debug!(event="pd_control_receive", scope="envelope_gate_only", receiver_pid=std::process::id(),
-            receiver_instance, outcome, message_kind=self.kind.as_str(),
-            sender_instance=self.sender.instance, sender_host=self.sender.host, sender_port=self.sender.port,
-            recipient_instance=self.recipient_instance.as_deref(), payload_sha256=self.payload_sha256,
-            query_epoch=self.epoch(), rid=self.rid(), request_generation=self.request_generation(),
-            ready_generation=self.ready_generation(), residency_id=self.residency_id(),
-            claim_id=claim.map(|id| id.claim_id.as_str()), landing_id=claim.map(|id| id.landing_id.as_str()),
-            executor_id=claim.map(|id| id.executor_id.as_str()), reservation_id=claim.map(|id| id.reservation_id),
-            preparation_landing_id=preparation.map(|value| value.0), preparation_target_id=preparation.map(|value| value.1),
-            preparation_deadline_unix_ms=preparation.map(|value| value.2),
-            "Ready control envelope observed");
+        tracing::debug!(
+            event = "pd_control_receive",
+            scope = "envelope_gate_only",
+            receiver_pid = std::process::id(),
+            receiver_instance,
+            outcome,
+            message_kind = self.kind.as_str(),
+            sender_instance = self.sender.instance,
+            sender_host = self.sender.host,
+            sender_port = self.sender.port,
+            recipient_instance = self.recipient_instance.as_deref(),
+            payload_sha256 = self.payload_sha256,
+            query_epoch = self.epoch(),
+            rid = self.rid(),
+            request_generation = self.request_generation(),
+            ready_generation = self.ready_generation(),
+            residency_id = self.residency_id(),
+            claim_id = claim.map(|id| id.claim_id.as_str()),
+            landing_id = claim.map(|id| id.landing_id.as_str()),
+            executor_id = claim.map(|id| id.executor_id.as_str()),
+            reservation_id = claim.map(|id| id.reservation_id),
+            preparation_landing_id = preparation.map(|value| value.0),
+            preparation_target_id = preparation.map(|value| value.1),
+            preparation_deadline_unix_ms = preparation.map(|value| value.2),
+            "Ready control envelope observed"
+        );
     }
 }
 
@@ -596,7 +695,8 @@ impl ReadyShard {
             return Err("Decode Ready group count mismatch".into());
         }
         for (group, spec) in manifest.groups.iter().zip(&layout.group_specs) {
-            let blocks = logical_slot_count(spec, 0, manifest.prompt_len, false).map_err(|e| e.0)?;
+            let blocks =
+                logical_slot_count(spec, 0, manifest.prompt_len, false).map_err(|e| e.0)?;
             if group.block_ids.len() != blocks {
                 return Err("incomplete Decode Ready block coverage".into());
             }
@@ -684,15 +784,15 @@ fn authenticated_shards(
 pub(super) fn check_layout(layout: &Contract) -> Result<(), String> {
     if layout.group_specs.is_empty()
         || layout.group_specs.iter().any(|g| {
-            !matches!((g.attn_kind.as_str(), g.transfer_policy.as_deref()),
+            !matches!(
+                (g.attn_kind.as_str(), g.transfer_policy.as_deref()),
                 ("full_history" | "sliding_window", Some("full_suffix"))
-                | ("state", Some("latest_snapshot")))
-                || g.shard_count != 1
+                    | ("state", Some("latest_snapshot"))
+            ) || g.shard_count != 1
         })
     {
         return Err(
-            "Decode Ready requires unsharded retained history or live snapshot groups"
-                .into(),
+            "Decode Ready requires unsharded retained history or live snapshot groups".into(),
         );
     }
     Ok(())
@@ -721,8 +821,13 @@ pub trait ReadyTransport {
     /// A clear counter is not a remote delivery acknowledgement.
     fn control_pending(&self, host: &str, port: u16) -> bool;
     /// Track the actual local write result for a peer endpoint barrier.
-    fn send_control_tracked(&self, host: &str, port: u16, payload: Vec<u8>, identity: ControlMessageIdentity)
-        -> Result<ControlSendTicket, String>;
+    fn send_control_tracked(
+        &self,
+        host: &str,
+        port: u16,
+        payload: Vec<u8>,
+        identity: ControlMessageIdentity,
+    ) -> Result<ControlSendTicket, String>;
     /// Track full block mappings when a normal P→D request is admitted.
     fn track_landing(&mut self, rid: &str) -> Result<(), String>;
     /// Route this native receive reservation to D→D, with no P bootstrap.
@@ -773,7 +878,13 @@ pub trait ReadyTransport {
     /// Reachable Decode status/control socket.
     fn control_address(&self) -> (String, u16);
     /// Enqueue a bounded versioned coordinator message.
-    fn send_control(&self, host: &str, port: u16, payload: Vec<u8>, identity: ControlMessageIdentity) -> Result<(), String>;
+    fn send_control(
+        &self,
+        host: &str,
+        port: u16,
+        payload: Vec<u8>,
+        identity: ControlMessageIdentity,
+    ) -> Result<(), String>;
     /// Incoming coordinator messages, in receive order.
     fn poll_control(&mut self) -> Vec<Vec<u8>>;
 }
@@ -859,14 +970,21 @@ impl Inbox {
 
     pub(crate) fn receive(&self, frames: &[Bytes]) {
         let Some(payload) = self.key.open_control(frames) else {
-            tracing::debug!(event="pd_control_auth_rejected", receiver_pid=std::process::id(),
-                frame_count=frames.len(), "Ready control authentication rejected");
+            tracing::debug!(
+                event = "pd_control_auth_rejected",
+                receiver_pid = std::process::id(),
+                frame_count = frames.len(),
+                "Ready control authentication rejected"
+            );
             return;
         };
         if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(event="pd_control_authenticated", receiver_pid=std::process::id(),
-                payload_sha256=ControlMessageIdentity::digest_payload(&payload),
-                "Ready control authenticated before inbox admission");
+            tracing::debug!(
+                event = "pd_control_authenticated",
+                receiver_pid = std::process::id(),
+                payload_sha256 = ControlMessageIdentity::digest_payload(&payload),
+                "Ready control authenticated before inbox admission"
+            );
         }
         let mut messages = self.messages.lock().expect("Ready inbox lock");
         if messages.frames.len() >= MAX_RECORDS || messages.bytes + payload.len() > MAX_INBOX_BYTES
@@ -1037,14 +1155,29 @@ impl ReadyTransport for DecodePeer {
     fn control_pending(&self, host: &str, port: u16) -> bool {
         self.shared.transport.sockets.control_pending(host, port)
     }
-    fn send_control_tracked(&self, host: &str, port: u16, payload: Vec<u8>, identity: ControlMessageIdentity)
-        -> Result<ControlSendTicket, String>
-    {
+    fn send_control_tracked(
+        &self,
+        host: &str,
+        port: u16,
+        payload: Vec<u8>,
+        identity: ControlMessageIdentity,
+    ) -> Result<ControlSendTicket, String> {
         if payload.is_empty() || payload.len() > MAX_CONTROL_BYTES {
             return Err("invalid Decode Ready control frame size".into());
         }
-        self.shared.transport.sockets.send_control_tracked(host, port,
-            self.shared.ready_control_key.as_ref().ok_or("Decode Ready is disabled")?.seal_control(payload), identity)
+        self.shared
+            .transport
+            .sockets
+            .send_control_tracked(
+                host,
+                port,
+                self.shared
+                    .ready_control_key
+                    .as_ref()
+                    .ok_or("Decode Ready is disabled")?
+                    .seal_control(payload),
+                identity,
+            )
             .map_err(|error| error.to_string())
     }
     fn track_landing(&mut self, rid: &str) -> Result<(), String> {
@@ -1321,7 +1454,13 @@ impl ReadyTransport for DecodePeer {
     fn control_address(&self) -> (String, u16) {
         (self.shared.local_ip.clone(), self.port())
     }
-    fn send_control(&self, host: &str, port: u16, payload: Vec<u8>, identity: ControlMessageIdentity) -> Result<(), String> {
+    fn send_control(
+        &self,
+        host: &str,
+        port: u16,
+        payload: Vec<u8>,
+        identity: ControlMessageIdentity,
+    ) -> Result<(), String> {
         if payload.is_empty() || payload.len() > MAX_CONTROL_BYTES {
             return Err("invalid Decode Ready control frame size".into());
         }

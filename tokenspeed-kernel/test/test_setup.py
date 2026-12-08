@@ -4,6 +4,7 @@ import runpy
 import shutil
 import subprocess
 import tarfile
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -157,11 +158,18 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
         "nvtx",
         "torch",
         "tokenspeed-deepgemm",
+        "tokenspeed-mooncake",
     } <= requirements.keys()
-    assert {"tokenspeed-kernel-amd", "tokenspeed-iris"}.isdisjoint(requirements)
+    # The ROCm Mooncake build installs the same mooncake package.
+    assert {
+        "tokenspeed-kernel-amd",
+        "tokenspeed-iris",
+        "tokenspeed-mooncake-rocm",
+    }.isdisjoint(requirements)
+    assert "torch-npu-memory-saver" not in requirements
     assert "tokenspeed-triton-kernels" not in requirements
     assert requirements["nvidia-cutlass-dsl"].extras == {"cu13"}
-    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.32.0"
+    assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.33.0"
 
 
 def test_cuda_thirdparty_requirements_are_exactly_pinned() -> None:
@@ -189,6 +197,7 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "tokenspeed-triton",
         "tokenspeed-kernel-amd",
         "tokenspeed-iris",
+        "tokenspeed-mooncake-rocm",
         "torch",
     } <= requirements.keys()
     assert {
@@ -197,6 +206,9 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
     } == {">="}
     assert {
         "flashinfer-python",
+        # Mooncake's CUDA build, which would overwrite the ROCm build's files.
+        "tokenspeed-mooncake",
+        "torch-npu-memory-saver",
         "nvidia-cutlass-dsl",
         "nvidia-cutlass-dsl-libs-cu13",
         "nvidia-ml-py",
@@ -218,6 +230,9 @@ def test_npu_install_requires_use_ascend_provider(monkeypatch) -> None:
     requirements = _requirements_by_name(install_requires)
     assert {"torch", "triton-ascend", "apache-tvm-ffi"} <= requirements.keys()
     assert str(requirements["triton-ascend"].specifier) == "==3.2.1"
+    assert str(requirements["torch-npu-memory-saver"].specifier) == "==0.1.7"
+    # Ascend PD needs an Ascend build of Mooncake; neither GPU build loads there.
+    assert {"tokenspeed-mooncake", "tokenspeed-mooncake-rocm"}.isdisjoint(requirements)
     assert not any(
         name.startswith("nvidia-")
         or name
@@ -317,6 +332,37 @@ def test_sdist_includes_requirements_and_python_sources(
             "tokenspeed_kernel/thirdparty/gluon_petit/petit_kernel/__init__.py",
         }
     )
+    assert expected_files <= archived_files
+
+
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
+def test_wheel_includes_python_sources(tmp_path, monkeypatch, backend) -> None:
+    source = tmp_path / "python"
+    shutil.copytree(
+        SETUP_PY.parent,
+        source,
+        ignore=shutil.ignore_patterns(
+            "build", "dist", "*.egg-info", "__pycache__", "objs"
+        ),
+    )
+    monkeypatch.chdir(source)
+    kwargs = _capture_setup_kwargs(monkeypatch, backend)
+    # Exercise wheel assembly without compiling GPU binaries or installing deps.
+    monkeypatch.setattr(kwargs["cmdclass"]["build_native"], "run", lambda self: None)
+    distribution = setuptools.Distribution(kwargs)
+    distribution.script_name = str(source / "setup.py")
+    command = distribution.get_command_obj("bdist_wheel")
+    command.dist_dir = str(tmp_path / "dist")
+    command.ensure_finalized()
+    command.run()
+
+    [wheel] = (tmp_path / "dist").glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        archived_files = set(archive.namelist())
+    expected_files = {
+        path.relative_to(source).as_posix()
+        for path in (source / "tokenspeed_kernel").rglob("*.py")
+    }
     assert expected_files <= archived_files
 
 

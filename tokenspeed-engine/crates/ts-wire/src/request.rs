@@ -109,6 +109,8 @@ wire_struct! {
         pub peer_holder: Option<String> = None,
         /// Router estimate of additional usable peer tokens beyond the local prefix.
         pub peer_expected_tokens: Option<u64> = None,
+        /// Request binary full-vocabulary head/tail rows, with top_logprobs_num K.
+        pub return_full_vocab_topk: bool = false,
         /// Frontend identity of this attempt and the original deadline, before queuing.
         pub ready_generation: Option<u64> = None,
         pub ready_deadline_unix_ms: Option<u64> = None,
@@ -165,6 +167,7 @@ impl TokenizedGenerateReqInput {
             shared_prefix_tokens: Vec::new(),
             peer_holder: None,
             peer_expected_tokens: None,
+            return_full_vocab_topk: false,
             ready_generation: None,
             ready_deadline_unix_ms: None,
             ready_reply_route: None,

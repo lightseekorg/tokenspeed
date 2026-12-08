@@ -31,7 +31,11 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_blocks,
+    dequantize_fp8_groups,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.ops.activation.triton import fused_swiglu_fp8_ue8m0
 from tokenspeed_kernel.ops.moe._deep_ep.permute import (
     deepep_gather,
@@ -91,21 +95,9 @@ def _pack_weight_scales(scales: torch.Tensor, n: int, k: int) -> torch.Tensor:
     )
 
 
-def _dequantize(q: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    return q.float() * scales.repeat_interleave(_BLOCK, dim=-1)
-
-
-def _dequantize_weight(q: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    expanded = scales.repeat_interleave(_BLOCK, dim=1).repeat_interleave(_BLOCK, dim=2)
-    return q.float() * expanded
-
-
 def _dequantize_packed(q: torch.Tensor, packed: torch.Tensor) -> torch.Tensor:
-    num_groups = q.shape[1] // _BLOCK
-    bytes_ = torch.stack(
-        [(packed >> (8 * i)) & 0xFF for i in range(4)], dim=-1
-    ).flatten(-2)[:, :num_groups]
-    return dequantize_fp8_groups(q, bytes_.to(torch.uint8), _BLOCK)
+    scales = unpack_ue8m0_words(packed, q.shape[1] // _BLOCK)
+    return dequantize_fp8_groups(q, scales, _BLOCK)
 
 
 def test_fused_silu_block_quant_fills_mn_major_scales():
@@ -133,7 +125,7 @@ def test_fused_silu_block_quant_fills_mn_major_scales():
         torch.nn.functional.silu(gateup[:, :ispp].float()) * gateup[:, ispp:].float()
     )
     torch.testing.assert_close(
-        _dequantize(out, scales),
+        dequantize_fp8_groups(out, scales, _BLOCK),
         reference,
         rtol=6e-2,
         atol=6e-2 * reference.abs().max(),
@@ -202,9 +194,9 @@ def test_normal_mode_expert_compute_matches_dequantized_reference(enable_pdl):
     # Reference, stage by stage on the kernels' own operands so only the grouped
     # GEMM layout wiring is under test: a mis-tagged row or a mis-strided scale
     # block produces garbage, not quantization-level noise.
-    x_ref = _dequantize(recv_x, recv_scales)
-    w13_ref = _dequantize_weight(w13, w13_scales)
-    w2_ref = _dequantize_weight(w2, w2_scales)
+    x_ref = dequantize_fp8_groups(recv_x, recv_scales, _BLOCK)
+    w13_ref = dequantize_fp8_blocks(w13, w13_scales, _BLOCK, _BLOCK)
+    w2_ref = dequantize_fp8_blocks(w2, w2_scales, _BLOCK, _BLOCK)
     row_to_token = {}
     for token in range(num_recv):
         for slot in range(top_k):
@@ -346,7 +338,9 @@ def test_ue8m0_quantized_activations_round_trip_through_the_grouped_gemm():
     )
     assert torch.isfinite(out).all()
     expected = torch.einsum(
-        "rk,rnk->rn", dequantized, _dequantize_weight(w, w_scales)[m_indices.long()]
+        "rk,rnk->rn",
+        dequantized,
+        dequantize_fp8_blocks(w, w_scales, _BLOCK, _BLOCK)[m_indices.long()],
     )
     torch.testing.assert_close(
         out.float(), expected, rtol=5e-2, atol=5e-2 * expected.abs().max()

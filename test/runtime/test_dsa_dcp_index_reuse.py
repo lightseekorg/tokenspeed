@@ -78,6 +78,7 @@ def recorded(monkeypatch):
             causal.contiguous(),
             None,
             placement,
+            logits_dtype=torch.float32,
         )
         builds.append(metadata)
         return metadata
@@ -101,6 +102,7 @@ def recorded(monkeypatch):
 
 def _layer():
     layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.indexer_logits_dtype = torch.float32
     layer.attn_mqa = SimpleNamespace(layer_id=3)
     layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     layer._decode_topk_indices_buffer = None
@@ -137,6 +139,7 @@ def _decode_layer(layer, ctx, page_table, seq_lens, q_len):
         query_rows=lambda start, end: query[start:end],
         weights=torch.zeros(rows, 4),
         quantized_query=None,
+        scaled_query=None,
     )
     record = layer._compute_decode_topk_indices_portable(
         indexer_output=output,
@@ -179,6 +182,7 @@ def test_consecutive_indexer_layers_build_once(recorded):
     # Verify row j of a request sees its history up to its own position.
     requests = torch.arange(3 * q_len, dtype=torch.int32) // q_len
     causal = seq_lens[requests.long()] - (q_len - 1) + torch.arange(3 * q_len) % q_len
+    causal = causal.to(torch.int32)
     torch.testing.assert_close(builds[0].query_requests, requests)
     torch.testing.assert_close(builds[0].causal_lens, causal)
     assert builds[0].page_table is page_table
@@ -290,6 +294,31 @@ def test_an_owned_decode_topk_refuses_readers_of_another_placement():
 
 # --- KVP prefill: owned-width index metadata ----------------------------------
 
+
+def _workspace_slots_on_host(
+    *,
+    workspace_indices,
+    kv_workspace_slots,
+    page_table=None,
+    page_size=0,
+    row_starts=None,
+    row_requests=None,
+):
+    """``workspace_topk_to_global_slots``' contract for these host tensors (its
+    kernel needs a GPU): global slots of the selected workspace rows, ``-1``
+    where empty; int16 indices are unsigned, ``-1`` (0xFFFF) empty. The slot
+    map holds the same mapping as the page table the kernel may read instead."""
+    del page_table, page_size, row_starts, row_requests
+    indices = workspace_indices.to(torch.int32)
+    if workspace_indices.dtype == torch.int16:
+        indices = indices & 0xFFFF
+        empty = indices == 0xFFFF
+    else:
+        empty = indices < 0
+    slots = kv_workspace_slots[torch.where(empty, 0, indices).long()]
+    return torch.where(empty, -1, slots).to(torch.int32)
+
+
 _PREFIX = 100
 
 
@@ -319,6 +348,9 @@ def owned_prefill(monkeypatch):
     )
     monkeypatch.setattr(indexer, "plan_dsa_index_candidates", plan)
     monkeypatch.setattr(glm5, "select_dsa_topk", select)
+    monkeypatch.setattr(
+        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
+    )
     return plans, selects
 
 
@@ -370,6 +402,7 @@ def _first_prefill_layer(ctx, page_table, rows):
         num_prefill_tokens=rows,
         topk=_TOPK,
         dcp_index=None,
+        row_requests=None,
     )
     ctx.attn_backend.sparse_topk.prefill = record
     return layer, output, record
@@ -554,11 +587,15 @@ def test_owned_index_columns_need_kvp_and_the_host_table(case):
 # --- KVP prefill over gathered histories --------------------------------------
 
 
-def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
+def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatch):
     """Over gathered histories (AMD) the KVP prefill top-k selects
     as an unsharded cache does, per request group over the index-K pages
     gathered for it, with the forward's rows unchanged and no KVP candidate
-    merge or owned index."""
+    merge or owned index. The record carries the selection as global slots
+    through the plan's slot map."""
+    monkeypatch.setattr(
+        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
+    )
     # Requests of histories [6, 5, 5] continuing [2, 4, 0] cached rows with
     # chunks of [4, 1, 5]: the first two share a group.
     plan = SimpleNamespace(
@@ -567,6 +604,11 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
             SimpleNamespace(query=slice(5, 10)),
         ),
         slots=torch.tensor([*range(11), *range(5)]),
+        page_table=torch.tensor(
+            [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 0], [0, 1, 2, 3, 4, 0]],
+            dtype=torch.int32,
+        ),
+        page_size=1,
     )
     planes = []
 
@@ -600,6 +642,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
     layer._select_prefill_topk_rows = select_rows
     row_starts = torch.tensor([0, 0, 0, 0, 6] + [11] * 5, dtype=torch.int32)
     row_ends = torch.tensor([3, 4, 5, 6, 11, 12, 13, 14, 15, 16], dtype=torch.int32)
+    row_requests = torch.tensor([0, 0, 0, 0, 1] + [2] * 5, dtype=torch.int32)
     output = glm5.GlmDsaIndexerOutput(
         query=torch.zeros(10, 1, 8, dtype=torch.bfloat16),
         key=torch.zeros(10, 8, dtype=torch.bfloat16),
@@ -619,6 +662,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
         num_prefill_tokens=10,
         topk=_TOPK,
         dcp_index=None,
+        row_requests=row_requests,
     )
 
     assert planes == [(3, plan.groups[0]), (3, plan.groups[1])]
@@ -634,3 +678,8 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages():
     # The groups' selections in row order, over the plan's slot map.
     assert record.workspace_indices[:, 0].tolist() == row_starts.tolist()
     assert record.kv_workspace_slots is plan.slots and record.dcp_index is None
+    # The slot conversion reads the gathered pages' table, not the chunk's.
+    assert record.slot_page_table is plan.page_table and record.slot_page_size == 1
+    assert record.row_requests is row_requests
+    assert record.topk_slots[:, 0].tolist() == plan.slots[row_starts.long()].tolist()
+    assert (record.topk_slots[:, 1:] == -1).all()

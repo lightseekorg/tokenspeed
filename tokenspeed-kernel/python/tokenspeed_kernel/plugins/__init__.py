@@ -32,10 +32,14 @@ from __future__ import annotations
 import importlib.metadata as importlib_metadata
 import logging
 import os
+import sys
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from inspect import getmodulename
+from types import ModuleType
 
-from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +71,11 @@ class PluginInfo:
 
 _loaded_plugins: dict[str, PluginInfo] = {}
 _disabled_plugins: set[str] = set()
+# Modules stay imported after a failed activation. Replay their owned import-time
+# declarations inside the transaction if the same entry point is tried again.
+_pending_imports: dict[
+    tuple[str, str, str, str], list[tuple[ModuleType, KernelSpec, Callable]]
+] = {}
 
 
 def _disabled_from_env() -> set[str]:
@@ -88,6 +97,7 @@ def reset_plugins() -> None:
     """Clear all plugin tracking state (for testing)."""
     _loaded_plugins.clear()
     _disabled_plugins.clear()
+    _pending_imports.clear()
 
 
 def list_plugins() -> list[PluginInfo]:
@@ -128,26 +138,65 @@ def _resolve_package_and_version(ep) -> tuple[str, str]:
     return package, version
 
 
-def _new_kernel_names(before: set[str], after: set[str]) -> tuple[str, ...]:
-    return tuple(sorted(after - before))
+def _new_kernel_names(before: set[str], registry: KernelRegistry) -> tuple[str, ...]:
+    # Entry-point imports may lazily register host kernels. Keep them in the
+    # registry without attributing them to the plugin or changing import order.
+    return tuple(
+        sorted(
+            name
+            for name, spec in registry._by_name.items()
+            if name not in before
+            and spec.registration_module != "tokenspeed_kernel"
+            and not spec.registration_module.startswith("tokenspeed_kernel.")
+        )
+    )
 
 
-def _check_priority_collisions(
-    registry: KernelRegistry, new_names: tuple[str, ...]
-) -> None:
-    for name in new_names:
-        spec = registry.get_by_name(name)
-        if spec is None:
-            continue
-        peers = registry.get_for_operator(spec.family, spec.mode)
-        same = [s for s in peers if s.priority == spec.priority and s.name != name]
-        for other in same:
-            warnings.warn(
-                f"Plugin kernel '{name}' has equal priority ({spec.priority}) with "
-                f"existing kernel '{other.name}' for {spec.family}.{spec.mode}. "
-                "Set explicit priorities to make selection deterministic.",
-                stacklevel=3,
-            )
+def _owned_imports(ep: importlib_metadata.EntryPoint, names: set[str]) -> set[str]:
+    """Identify modules shipped by this entry point, including split packages."""
+    roots = {ep.value.split(":", 1)[0].partition(".")[0]}
+    recorded = set()
+    if ep.dist is not None:
+        roots.update((ep.dist.read_text("top_level.txt") or "").split())
+        for path in ep.dist.files or ():
+            stem = getmodulename(path.name)
+            if stem is None:
+                continue
+            parts = path.parts[:-1] if stem == "__init__" else (*path.parts[:-1], stem)
+            if parts and all(part.isidentifier() for part in parts):
+                recorded.add(".".join(parts))
+
+    # A wheel can share a namespace with a separately distributed dependency.
+    # Use whole roots only where the installation supplied no module records.
+    roots.difference_update(name.partition(".")[0] for name in recorded)
+    return {
+        name for name in names if name in recorded or name.partition(".")[0] in roots
+    }
+
+
+def _restore_dependency_imports(
+    ep: importlib_metadata.EntryPoint,
+    registry: KernelRegistry,
+    declarations: list[tuple[KernelSpec, Callable]],
+    modules_before: set[str],
+) -> list[tuple[ModuleType, KernelSpec, Callable]]:
+    """Restore cached dependencies and return owned declarations for a retry."""
+    imported = [
+        (spec, impl)
+        for spec, impl in declarations
+        if spec.registration_module not in modules_before
+        and spec.registration_module in sys.modules
+    ]
+    if not imported:
+        return []
+    pending = []
+    owned = _owned_imports(ep, {spec.registration_module for spec, _ in imported})
+    for spec, impl in imported:
+        if spec.registration_module in owned:
+            pending.append((sys.modules[spec.registration_module], spec, impl))
+        else:
+            registry.register(spec, impl)
+    return pending
 
 
 def discover_plugins(*, force: bool = False) -> list[PluginInfo]:
@@ -175,26 +224,41 @@ def discover_plugins(*, force: bool = False) -> list[PluginInfo]:
             continue
 
         before = set(registry._by_name.keys())
+        snapshot = registry.snapshot()
+        modules_before = set(sys.modules)
+        declarations = []
         try:
-            register_fn = ep.load()
-            register_fn()
+            package, version = _resolve_package_and_version(ep)
+            key = (package, version, ep.name, ep.value)
+            for module, spec, impl in _pending_imports.get(key, ()):
+                if sys.modules.get(spec.registration_module) is module:
+                    registry.register(spec, impl)
+            with registry.record_imported_kernels() as declarations:
+                register_fn = ep.load()
+                register_fn()
+            new_names = _new_kernel_names(before, registry)
+            info = PluginInfo(
+                name=ep.name,
+                package=package,
+                version=version,
+                num_kernels=len(new_names),
+                kernel_names=new_names,
+            )
         except Exception as exc:
+            registry.restore(snapshot)
+            if declarations:
+                pending = _restore_dependency_imports(
+                    ep, registry, declarations, modules_before
+                )
+                if pending:
+                    _pending_imports.setdefault(key, []).extend(pending)
             warnings.warn(
                 f"Failed to load kernel plugin {ep.name!r}: {exc}",
                 stacklevel=2,
             )
             continue
 
-        new_names = _new_kernel_names(before, set(registry._by_name.keys()))
-        _check_priority_collisions(registry, new_names)
-        package, version = _resolve_package_and_version(ep)
-        info = PluginInfo(
-            name=ep.name,
-            package=package,
-            version=version,
-            num_kernels=len(new_names),
-            kernel_names=new_names,
-        )
+        _pending_imports.pop(key, None)
         _loaded_plugins[ep.name] = info
         loaded.append(info)
         logger.info(

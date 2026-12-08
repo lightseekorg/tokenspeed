@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::Value;
 
 use super::{
+    contract::{load_wire_json, Contract, GroupSpec},
     LayoutError,
-    contract::{Contract, GroupSpec, load_wire_json},
 };
 
 /// The largest manifest the wire carries.
@@ -154,20 +154,32 @@ fn logical_slot_ranges(
 ) -> Result<[std::ops::Range<i64>; 2], LayoutError> {
     if spec.full_suffix() {
         let granularity = spec.block_granularity()?;
-        let mut begin = if spec.replayable { 0 } else { prefix_len.div_euclid(granularity) };
+        let mut begin = if spec.replayable {
+            0
+        } else {
+            prefix_len.div_euclid(granularity)
+        };
         if spec.attn_kind == "sliding_window" {
             let window = spec.sliding_window_tokens.unwrap_or(0);
             let retained_begin = (prompt_len - window + 1).max(0);
             begin = begin.max(retained_begin.div_euclid(granularity));
         }
-        let ceil = |tokens: i64| tokens.div_euclid(granularity)
-            + i64::from(tokens.rem_euclid(granularity) != 0);
+        let ceil = |tokens: i64| {
+            tokens.div_euclid(granularity) + i64::from(tokens.rem_euclid(granularity) != 0)
+        };
         let end = ceil(prompt_len);
         let sink_begin = prefix_len.div_euclid(granularity);
         let sink_end = ceil(spec.sink_tokens.min(prompt_len));
         return Ok([sink_begin..sink_end, begin.max(sink_end)..end]);
     }
-    Ok([STATE_LIVE_SLOT..if state_prefix_cached { STATE_LIVE_SLOT } else { STATE_LIVE_SLOT + 1 }, 0..0])
+    Ok([
+        STATE_LIVE_SLOT..if state_prefix_cached {
+            STATE_LIVE_SLOT
+        } else {
+            STATE_LIVE_SLOT + 1
+        },
+        0..0,
+    ])
 }
 
 /// Count exactly the ordinary PD slots without allocating from an untrusted
@@ -179,10 +191,13 @@ pub fn logical_slot_count(
     state_prefix_cached: bool,
 ) -> Result<usize, LayoutError> {
     logical_slot_ranges(spec, prefix_len, prompt_len, state_prefix_cached)?
-        .into_iter().try_fold(0usize, |count, range| {
+        .into_iter()
+        .try_fold(0usize, |count, range| {
             let width = usize::try_from(range.end.saturating_sub(range.start).max(0))
                 .map_err(|_| LayoutError::new("cache manifest slot count is out of range"))?;
-            count.checked_add(width).ok_or_else(|| LayoutError::new("cache manifest slot count overflow"))
+            count
+                .checked_add(width)
+                .ok_or_else(|| LayoutError::new("cache manifest slot count overflow"))
         })
 }
 
@@ -200,8 +215,12 @@ pub fn logical_slots(
     prompt_len: i64,
     state_prefix_cached: bool,
 ) -> Result<Vec<i64>, LayoutError> {
-    Ok(logical_slot_ranges(spec, prefix_len, prompt_len, state_prefix_cached)?
-        .into_iter().flatten().collect())
+    Ok(
+        logical_slot_ranges(spec, prefix_len, prompt_len, state_prefix_cached)?
+            .into_iter()
+            .flatten()
+            .collect(),
+    )
 }
 
 /// Check a manifest against the contract whose blocks it names

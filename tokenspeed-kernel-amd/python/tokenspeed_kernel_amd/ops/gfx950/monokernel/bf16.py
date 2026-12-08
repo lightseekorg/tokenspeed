@@ -21,7 +21,9 @@
 """BF16-weight x BF16-activation decode GEMV building blocks.
 
 The BF16 sibling of ``mx.py``, for checkpoints that keep a projection in
-BF16.
+BF16. A weight-only FP8 projection (E4M3 rows, one FP32 scale each) runs the
+same GEMV: its tiles hold E4M3 values in the same order, which widen to BF16
+exactly before the MFMA, and :func:`scale_rows` scales each FP32 sum once.
 
 One ``v_mfma_f32_16x16x32_bf16`` multiplies a 16x32 A tile (up to 16
 activation rows, MFMA row ``m`` holding row ``m % RP``) by a 32x16 B tile (16
@@ -63,8 +65,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule
 
 cdna4 = gl.amd.cdna4
 
-KITER = gl.constexpr(32)  # K values per MFMA
-
 
 @gluon.constexpr_function
 def mfma_layout(split_k, n_waves):
@@ -102,7 +102,8 @@ def load_weight_tiles(
     """Issue every weight load of one GEMV task. Nothing waits here.
 
     Args:
-        w: The BF16 weight ``[N, K]`` in ``weights.bf16_tiles`` order.
+        w: The BF16 (or FP8 E4M3, :func:`load_row_scales`) weight ``[N, K]``
+            in ``weights.bf16_tiles`` order.
         nb0: First 16-row block of the task. N wave ``v`` reads block
             ``nb0 + (v // GROUP) * GROUP_STRIDE + v % GROUP``.
         K: The weight's reduction width (a multiple of 32).
@@ -228,14 +229,58 @@ def gemv(x_smem, tiles, FIRST: gl.constexpr, ROWS: gl.constexpr):
     acc = gl.zeros([SPLIT, 16, 16 * NW], gl.float32, mfma_layout(SPLIT, NW))
     for i in gl.static_range(len(tiles)):
         a = _a_tile(x_smem, i * SPLIT, FIRST, RP, SPLIT, al)
-        acc = cdna4.mfma(a, tiles[i], acc)
+        # FP8 E4M3 weight tiles (a weight-only FP8 projection) widen to BF16
+        # exactly: every E4M3 value is a BF16 value.
+        acc = cdna4.mfma(a, tiles[i].to(gl.bfloat16), acc)
     return mx.gemv_result(acc, RP)
 
 
 @gluon.jit
+def load_row_scales(
+    scale,
+    nb0,
+    NW: gl.constexpr,
+    GROUP: gl.constexpr,
+    GROUP_STRIDE: gl.constexpr,
+):
+    """The FP32 scales of the weight rows that :func:`load_weight_tiles`
+    (same ``nb0``, ``NW``, ``GROUP``, ``GROUP_STRIDE``) gives a GEMV's result
+    columns, or ``None`` for a BF16 weight (``scale`` None).
+
+    A weight-only FP8 projection holds E4M3 rows with one FP32 scale each,
+    as TokenSpeed's per-channel FP8 linears do. Issue it with the weight
+    loads; :func:`scale_rows` applies it.
+    """
+    if scale is None:
+        scales = gl.constexpr(None)
+    else:
+        lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+        n = gl.arange(0, 16 * NW, lanes)
+        v = n // 16
+        row = (nb0 + (v // GROUP) * GROUP_STRIDE + v % GROUP) * 16 + n % 16
+        scales = gl.load(scale + row)
+    return scales
+
+
+@gluon.jit
+def scale_rows(out, scales):
+    """A GEMV result ``out [RP, 16 NW]`` times its columns' weight-row
+    scales (:func:`load_row_scales`): each FP32 sum scales once before the
+    output's rounding, as TokenSpeed's FP8-weight GEMV does. ``out`` itself
+    for a BF16 weight (``scales`` None)."""
+    if scales is None:
+        scaled = out
+    else:
+        scaled = (
+            out * gl.convert_layout(scales, gl.SliceLayout(0, out.type.layout))[None, :]
+        )
+    return scaled
+
+
+@gluon.jit
 def gemv_template(SPLIT: gl.constexpr, NW: gl.constexpr, RP: gl.constexpr):
-    """Zeros ``[RP, 16 * NW]`` in :func:`gemv`'s result layout (as
-    :func:`mx.gemv_template`)."""
+    """Zeros ``[RP, 16 * NW]`` in :func:`gemv`'s result layout, to build a
+    stage's per-row inputs in that layout before the GEMV runs."""
     acc = gl.zeros([SPLIT, 16, 16 * NW], gl.float32, mfma_layout(SPLIT, NW))
     return mx.gemv_result(acc, RP)
 

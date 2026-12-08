@@ -27,10 +27,11 @@ token/slot order for intermediates and outputs, so each expert's weights are
 read once however many tokens route to it. Matrix dimensions, top-k and expert
 counts are explicit kernel parameters. Up to a route capacity of 128 rows,
 each stage 1 program groups the routes itself from the top-k IDs, splitting
-each expert's routes in route order into tiles of at most 16, so no separate
-launch builds them; above that, one grouping launch
+each expert's routes in route order into tiles of at most `block_m` routes,
+so no separate launch builds them; above that, one grouping launch
 (`gluon_mxfp4_moe_route_groups_gfx950`) builds the groups and stage 1 reads
-them (`PREGROUPED`). Stage 1 writes the route map and the grouping as
+them (`PREGROUPED`). `block_m` is 16, except on EP4 from 96 rows, where it is
+32 because popular experts outgrow one 16-route tile. Stage 1 writes the route map and the grouping as
 `(start, count, expert)` descriptors, which stage 2 reads. The grouping is sized by a power-of-two route capacity no
 smaller than the row count (a token's top-k expert IDs are distinct, so an
 expert gets at most one route per row); all row counts sharing a capacity reuse
@@ -75,7 +76,7 @@ owns only a sparse subset of the routed experts.
 | `situ_decode.py` / `situ_grouped.py` | A16W4 in-situ expert-parallel paths: route-direct warp decode reads linear or gdot128 weights, while the contiguous-EP grouped GEMM reads linear weights. |
 | `latent_shared_decode.py` | Latent shared-expert decode entry. |
 | `n16_weights.py` | N16 expert bank shared by the N16 pipelines (`mxfp4_gemm.py`, `prefill_mxfp8.py` / `mxfp8_gemm.py`, N16 `situ_decode.py`): lane-ordered 1 KiB blocks of 64-byte K chunks per 16-row group, word-packed scales, checkpoint-update loaders. |
-| `mxfp4_gemm.py` | Dynamic-MXFP4-activation (A4W4) SiLU experts on N16 weights, the E2M1 counterpart of `mxfp8_gemm.py`: quantization with a fused decode route sort, gate/up GEMM with fused SiLU-and-mul and MXFP4 requantization, down GEMM, slot-order combine (all batch sizes). |
+| `mxfp4_gemm.py` | Dynamic-MXFP4-activation (A4W4) SiLU experts on N16 weights, the E2M1 counterpart of `mxfp8_gemm.py`: quantization with a fused route grouping, gate/up GEMM with fused SiLU-and-mul and MXFP4 requantization, down GEMM, slot-order combine or deferred per-route outputs; decode stages read each expert's weights once into registers, block stages serve prefill (all batch sizes); optionally runs the layer's shared expert as one more expert, read in place from the dense MXFP4 weights. |
 | `quantize_gluon.py` | Leaf Gluon helpers for MXFP4/MXFP8 tile quantization and CDNA4 scale stores shared by staged and fused kernels. |
 | `scale_layout.py` | Single source of truth for the CDNA4 MXFP4 scale swizzle (constants, swizzle/predicate/allocator helpers). Leaf module: torch only. |
 | `scale.py` | Activation-scale gather into sorted-route order for the package stages. |

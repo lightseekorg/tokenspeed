@@ -24,15 +24,15 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use ts_pd::{
-    BootstrapServer, Registry,
     layout::{contract::Contract, manifest::build_manifest, route::Planner},
     ready::{ReadyShard, VERSION},
+    BootstrapServer, Registry,
 };
 
 mod support;
-use support::{FIELDS, layout, tables};
+use support::{layout, tables, FIELDS};
 
 const FIXED: &str = "fa3_mha_decode_with_kvcache_single_split";
 const AUTO: &str = "fa3_mha_decode_with_kvcache";
@@ -67,12 +67,10 @@ fn invalid_override_values_are_rejected_while_parsing_the_contract() {
     for value in [json!(""), json!(1), json!(false), json!([]), json!({})] {
         let parsed = Contract::from_wire(wire(None, Some(value.clone())).as_bytes());
         assert!(parsed.is_err(), "invalid override was accepted: {value}");
-        assert!(
-            parsed
-                .unwrap_err()
-                .to_string()
-                .contains("mha_decode_kernel_override")
-        );
+        assert!(parsed
+            .unwrap_err()
+            .to_string()
+            .contains("mha_decode_kernel_override"));
     }
 }
 
@@ -91,13 +89,11 @@ fn ordinary_pd_planning_requires_the_same_effective_override() {
                     route.is_err(),
                     "incompatible P/D selections accepted: {source:?} -> {destination:?}"
                 );
-                assert!(
-                    route
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains("mha_decode_kernel_override")
-                );
+                assert!(route
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("mha_decode_kernel_override"));
             }
         }
     }
@@ -192,12 +188,10 @@ fn bootstrap_refuses_a_different_override_without_replacing_registered_routes() 
             panic!("expected an explicit HTTP refusal");
         };
         assert_eq!(status, 500);
-        assert!(
-            reply
-                .into_string()
-                .unwrap()
-                .contains("incompatible layouts")
-        );
+        assert!(reply
+            .into_string()
+            .unwrap()
+            .contains("incompatible layouts"));
         assert_eq!(lookup(&agent, &route), before);
         let rank_url = format!("{route}?engine_rank=1&target_dp_group=0");
         assert!(agent.get(&rank_url).call().is_err());
@@ -229,11 +223,9 @@ fn bootstrap_accepts_matching_overrides_and_legacy_missing_or_null() {
         let served =
             Contract::from_wire(info["cache_layout"].as_str().unwrap().as_bytes()).unwrap();
         assert_eq!(served, contract(first));
-        assert!(
-            agent
-                .get(&format!("{route}?engine_rank=1&target_dp_group=0"))
-                .call()
-                .is_ok()
-        );
+        assert!(agent
+            .get(&format!("{route}?engine_rank=1&target_dp_group=0"))
+            .call()
+            .is_ok());
     }
 }

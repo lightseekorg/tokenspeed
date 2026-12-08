@@ -25,6 +25,7 @@ import sys
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.mha import torch_paged_attention
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.mha import (
     mha_decode_with_kvcache,
@@ -508,6 +509,7 @@ def test_mha_decode_with_kvcache(
         max_seqlen_q=seqlen_q,
         solution=solution,
         block_draft=False,
+        batch_invariant=False,
     )
 
     assert out.shape == q.shape
@@ -598,6 +600,7 @@ def test_mha_decode_with_kvcache_gluon_peeled_split(
         max_seqlen_q=1,
         solution="gluon",
         block_draft=False,
+        batch_invariant=False,
     )
 
     assert out.shape == q.shape
@@ -673,6 +676,7 @@ def test_fa4_mha_fp8_kvcache_matches_bf16_on_dequant_inputs(
         run = mha_extend_with_kvcache
     else:
         kwargs["block_draft"] = False
+        kwargs["batch_invariant"] = False
         run = mha_decode_with_kvcache
 
     out_fp8 = run(q=q8, k_cache=k8, v_cache=v8, **kwargs)
@@ -776,42 +780,6 @@ def _paged_decode_problem(
     return q, k_cache, v_cache, page_table, cache_seqlens
 
 
-def _causal_decode_reference(
-    q, k_cache, v_cache, page_table, cache_seqlens, rows, window_left, sinks, scale
-):
-    """fp32 ``(out, natural-log lse)``: row ``t`` of ``rows`` sees the first
-    ``seq_len - (rows - 1 - t)`` keys (the last ``window_left + 1`` of them)."""
-    _, page_size, num_kv_heads, head_dim = k_cache.shape
-    group = q.shape[1] // num_kv_heads
-    outs, lses = [], []
-    for req, seq_len in enumerate(cache_seqlens.tolist()):
-        pages = page_table[req, : max(1, -(-seq_len // page_size))].long()
-        keys = k_cache[pages].reshape(-1, num_kv_heads, head_dim)[:seq_len]
-        values = v_cache[pages].reshape(-1, num_kv_heads, head_dim)[:seq_len]
-        keys = keys.float().repeat_interleave(group, dim=1)
-        values = values.float().repeat_interleave(group, dim=1)
-        scores = (
-            torch.einsum("rhd,khd->hrk", q[req * rows : (req + 1) * rows].float(), keys)
-            * scale
-        )
-        pos = torch.arange(seq_len, device=q.device)
-        end = seq_len - (rows - 1 - torch.arange(rows, device=q.device))
-        visible = pos[None, :] < end[:, None]
-        if window_left >= 0:
-            visible &= pos[None, :] >= end[:, None] - (window_left + 1)
-        scores = scores.masked_fill(~visible[None], float("-inf"))
-        lse = torch.logsumexp(scores, dim=-1)
-        if sinks is not None:
-            scores = torch.cat(
-                [scores, sinks.float()[:, None, None].expand(-1, rows, 1)], dim=-1
-            )
-            values = torch.cat([values, values.new_zeros(1, *values.shape[1:])])
-        probs = torch.softmax(scores, dim=-1).nan_to_num(0.0)
-        outs.append(torch.einsum("hrk,khd->rhd", probs, values))
-        lses.append(lse.transpose(0, 1))
-    return torch.cat(outs), torch.cat(lses)
-
-
 @pytest.mark.parametrize(
     "rows,num_q_heads,num_kv_heads,head_dim",
     [
@@ -843,8 +811,16 @@ def test_triton_mha_decode_folds_query_rows(
     )
     sinks = torch.randn(num_q_heads, device=device) if has_sink else None
     scale = head_dim**-0.5
-    expected_out, expected_lse = _causal_decode_reference(
-        q, k_cache, v_cache, page_table, cache_seqlens, rows, window_left, sinks, scale
+    expected_out, expected_lse = torch_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        seq_lens,
+        [rows] * len(seq_lens),
+        scale=scale,
+        window_left=window_left if window_left >= 0 else None,
+        sinks=sinks,
     )
     result = mha_decode_with_kvcache(
         q=q,
@@ -860,6 +836,7 @@ def test_triton_mha_decode_folds_query_rows(
         softmax_scale=scale,
         solution="triton",
         block_draft=False,
+        batch_invariant=False,
     )
     out, lse = result if not has_sink else (result, None)
     torch.testing.assert_close(out.float(), expected_out, rtol=2e-2, atol=2e-2)
@@ -887,8 +864,16 @@ def test_triton_mha_decode_grouped_heads_read_their_kv_head(
         seq_lens, 1, num_q_heads, num_kv_heads, 128, 64, device
     )
     scale = 128**-0.5
-    expected, _ = _causal_decode_reference(
-        q, k_cache, v_cache, page_table, cache_seqlens, 1, -1, None, scale
+    expected, _ = torch_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        seq_lens,
+        [1] * len(seq_lens),
+        scale=scale,
+        window_left=None,
+        sinks=None,
     )
     out = mha_decode_with_kvcache(
         q=q,
@@ -901,6 +886,7 @@ def test_triton_mha_decode_grouped_heads_read_their_kv_head(
         softmax_scale=scale,
         solution="triton",
         block_draft=False,
+        batch_invariant=False,
     )
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
 
@@ -937,6 +923,7 @@ def test_triton_mha_decode_folded_no_recompile_across_batches(
             return_lse=return_lse,
             solution="triton",
             block_draft=False,
+            batch_invariant=False,
         )
 
     shapes = ((8, True), (16, True), (1, False))
@@ -965,28 +952,6 @@ def _paged_cache(
     return k.to(device), v.to(device), table.to(device)
 
 
-def _decode_reference(q, k_cache, v_cache, table, lens, window_left, scale):
-    """FP32 decode of one query per request over its last keys, with the LSE."""
-    page_size, num_kv_heads, head_dim = k_cache.shape[1:]
-    group = q.shape[1] // num_kv_heads
-    outs, lses = [], []
-    for i, n in enumerate(lens):
-        start = max(0, n - window_left - 1) if window_left >= 0 else 0
-        rows = table[i].long()
-        k = k_cache[rows].reshape(-1, num_kv_heads, head_dim)[start:n].float()
-        v = v_cache[rows].reshape(-1, num_kv_heads, head_dim)[start:n].float()
-        k = k.repeat_interleave(group, dim=1)
-        v = v.repeat_interleave(group, dim=1)
-        logits = torch.einsum("hd,khd->hk", q[i].float(), k) * scale
-        if n == start:
-            outs.append(torch.zeros_like(q[i], dtype=torch.float32))
-            lses.append(torch.full((q.shape[1],), -math.inf, device=q.device))
-            continue
-        lses.append(torch.logsumexp(logits, dim=1))
-        outs.append(torch.einsum("hk,khd->hd", logits.softmax(dim=1), v))
-    return torch.stack(outs), torch.stack(lses)
-
-
 @pytest.mark.parametrize("num_q_heads", [4, 16], ids=["mha", "gqa"])
 @pytest.mark.parametrize("window_left", [-1, 300], ids=["full", "window"])
 def test_triton_mha_decode_returns_lse_at_every_batch_size(
@@ -1011,8 +976,16 @@ def test_triton_mha_decode_returns_lse_at_every_batch_size(
         q = torch.randn(
             len(lens), num_q_heads, head_dim, device=device, dtype=torch.bfloat16
         )
-        out_ref, lse_ref = _decode_reference(
-            q, k_cache, v_cache, table, lens, window_left, scale
+        out_ref, lse_ref = torch_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            table,
+            lens,
+            [1] * len(lens),
+            scale=scale,
+            window_left=window_left if window_left >= 0 else None,
+            sinks=None,
         )
         for return_lse in (False, True):
             result = mha_decode_with_kvcache(
@@ -1028,6 +1001,7 @@ def test_triton_mha_decode_returns_lse_at_every_batch_size(
                 softmax_scale=scale,
                 solution="triton",
                 block_draft=False,
+                batch_invariant=False,
             )
             out = result[0] if return_lse else result
             torch.testing.assert_close(out.float(), out_ref, rtol=2e-2, atol=2e-2)

@@ -129,7 +129,8 @@ impl GroupSpec {
     /// a state group has none.
     pub fn block_granularity(&self) -> Result<i64, LayoutError> {
         match (self.rows_per_page, self.entry_stride_tokens) {
-            (Some(rows), Some(stride)) => rows.checked_mul(stride)
+            (Some(rows), Some(stride)) => rows
+                .checked_mul(stride)
                 .ok_or_else(|| LayoutError::new("cache block token granularity overflow")),
             _ => Err(LayoutError::new(format!(
                 "group {:?}: block_granularity is undefined for a state group",
@@ -971,13 +972,11 @@ pub(crate) mod tests {
         );
         assert_eq!(contract.field("layer.0.kv").unwrap().payload_bytes(), 16);
         assert!(contract.group_spec("history").unwrap().full_suffix());
-        assert!(
-            contract
-                .group_spec("state")
-                .unwrap()
-                .block_granularity()
-                .is_err()
-        );
+        assert!(contract
+            .group_spec("state")
+            .unwrap()
+            .block_granularity()
+            .is_err());
     }
 
     #[test]

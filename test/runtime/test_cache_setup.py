@@ -556,6 +556,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         speculative_eagle_topk=topk,
         speculative_draft_tree=topk > 1,
         enable_replay_ssm=replay_enabled,
+        enable_deferred_gdn_state=False,
         mamba_ssm_dtype="float32",
     )
 
@@ -1813,6 +1814,9 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
     from test.runtime.conftest import kimi_recipe
 
     from tokenspeed.runtime.layers.attention import registry
+    from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
+        TRTLLMMLABackend,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 
     base = kimi_recipe(tp_size=8).attn_config
@@ -1874,7 +1878,8 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
     )
 
     # This test resolves NVIDIA backend capabilities without constructing them.
-    # Their modules are not registered on AMD hosts.
+    # Declare every NVIDIA choice explicitly: imports do not register backends,
+    # and the platform catalog omits NVIDIA-only choices on AMD hosts.
     class DCPBackend(AttentionBackend):
         supports_mla_dcp = True
 
@@ -1884,6 +1889,11 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
             name,
             ({registry.AttentionArch.MLA}, DCPBackend),
         )
+    monkeypatch.setitem(
+        registry._BACKEND_REGISTRY,
+        "trtllm_mla",
+        ({registry.AttentionArch.MLA}, TRTLLMMLABackend),
+    )
     monkeypatch.setattr(registry, "_create_attn_config", create_config)
     monkeypatch.setattr(registry, "profile_available_cache_memory_bytes", profile)
     expected = (
@@ -2027,6 +2037,8 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     server_args = SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=external,
+        # Read by communication.prepare: no quantized prefill all-reduce here.
+        allreduce_quantization="none",
         chunked_prefill_size=8192,
         attention_backend=None,
         drafter_attention_backend=None,
@@ -2055,6 +2067,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
             max_resident_requests=8,
             kv_transfer_builder=functools.partial(build_host_peer, outbox=None),
             peer_outbox=None,
+            shared_l2_handle=None,
         )
     budget, rows = sized.value.args
     assert (rows is not None) == probe
@@ -2139,6 +2152,7 @@ def test_the_receive_builds_the_pool_exactly_where_the_budget_left_it_out(
     server_args = SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=False,
+        epd_embedding_budget_mib=None,
         mapping=SimpleNamespace(is_first_pp_rank=True),
     )
     facts = SimpleNamespace(

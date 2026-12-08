@@ -29,8 +29,10 @@ from typing import Any
 import torch
 import torch.nn as nn
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 from tokenspeed_kernel.ops.quantization import try_output_fp8_quant_pack
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.qwen3_5_config import (
     Qwen3_5Config,
@@ -60,7 +62,6 @@ from tokenspeed.runtime.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     MoECheckpointLoader,
@@ -625,6 +626,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        # Each head normalized on its own, rows kept whole (z may be a strided view).
+        z = z.reshape(seq_len, -1)
+        packs_fp8_output = self.enable_fp8_attn_proj and _uses_packed_fp8_output(
+            self.out_proj
+        )
+        # A sigmoid-gated norm (both norms here normalize before gating) is the
+        # backend's output norm, which a verify kernel may apply itself; the
+        # packed FP8 path fuses it with the quantization instead.
+        output_norm = (
+            KdaOutputNorm(z, self.norm.weight, self.norm.eps)
+            if self.norm.sigmoid_gate and not packs_fp8_output
+            else None
+        )
         kwargs = {
             "mixed_qkv": mixed_qkv,
             "conv_weights": self.conv_weights,
@@ -642,6 +656,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             "layer_id": self.layer_id,
             "seq_len": seq_len,
             "z": z,
+            "output_norm": output_norm,
         }
 
         core_attn_out = ctx.attn_backend.forward(
@@ -655,10 +670,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             **kwargs,
         )
 
-        # Each head normalized on its own, rows kept whole (z may be a strided view).
         core_attn_out = core_attn_out.reshape(seq_len, -1)
-        z = z.reshape(seq_len, -1)
-        if self.enable_fp8_attn_proj and _uses_packed_fp8_output(self.out_proj):
+        if output_norm is not None:
+            output, _ = self.out_proj(core_attn_out)
+            return output
+        if packs_fp8_output:
             packed = try_output_fp8_quant_pack(
                 core_attn_out,
                 z,
@@ -1244,7 +1260,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             # allreduce+residual+norm will handle it
             if self.embed_tokens.tp_size > 1 and self.layers[
                 0
-            ].comm_manager.should_fuse(input_ids.shape[0]):
+            ].comm_manager.should_fuse_input(input_ids.shape[0]):
                 hidden_states = self.embed_tokens(input_ids, reduce_results=False)
                 residual = torch.zeros_like(hidden_states)
             else:
@@ -1511,49 +1527,31 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
             layer_idx: i for i, layer_idx in enumerate(sorted_capture_layers)
         }
 
-    @torch.no_grad()
-    def forward(
-        self,
-        ctx: ForwardContext,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        multimodal_context = kwargs.pop("multimodal_context", None)
+    @override
+    def prepare_model_kwargs(
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
+        multimodal_context = kwargs.get("multimodal_context")
         if (
             multimodal_context is None
             or not multimodal_context.has_extend_inputs()
             or ctx.forward_mode.is_decode_or_idle()
         ):
-            return super().forward(
-                ctx,
-                input_ids,
-                positions,
-                **kwargs,
+            return model_kwargs
+        if self.vision_embedder is None:
+            raise RuntimeError(
+                "Qwen3.5 received image or video input while its vision encoder "
+                "is disabled."
             )
-
-        input_embeds, model_kwargs = self.vision_embedder.apply(
+        input_embeds, embed_kwargs = self.vision_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.get_input_embeddings(),
             ctx=multimodal_context,
             encoders=self.get_multimodal_encoder_specs(),
             multimodal_model=self,
         )
-        hidden_states, aux_hidden_states = self.model(
-            input_ids,
-            positions,
-            ctx,
-            input_embeds=input_embeds,
-            **model_kwargs,
-        )
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            logits_metadata,
-            aux_hidden_states,
-        )
+        return {**model_kwargs, **embed_kwargs, "input_embeds": input_embeds}
 
     def resolve_model(
         self,

@@ -208,7 +208,7 @@ def head_stage(
     Args:
         seq_len: int32 ``[rows]``: ``L + 1`` for the row's token at position
             ``L``.
-        slot: int32 ``[rows]``: KV cache slot of the row's token.
+        slot: int32 or int64 ``[rows]``: KV cache slot of the row's token.
         k_cache, v_cache: BF16 or FP8 e4m3 (unit scale) ``[slots, 2, 64]``.
         cos_sin: FP32 ``[positions, 64]``: ``cos`` of the 32 pairs, then ``sin``
             (unused when ``ROPE`` is false).

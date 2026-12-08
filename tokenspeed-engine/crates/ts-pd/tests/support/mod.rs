@@ -30,12 +30,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use ts_collective::{Group, Listener, Mesh};
 use ts_pd::{
+    layout::{contract::Contract, manifest::BlockTable},
     BatchRows, BootstrapInfo, BootstrapServer, DecodeConfig, DecodePeer, Layerwise, PdEvent,
     PeerConfig, PrefillConfig, PrefillLayout, PrefillPeer, Registry, TransferPeer,
-    layout::{contract::Contract, manifest::BlockTable},
 };
 
 pub(crate) const BYTES: usize = 4096;
@@ -257,6 +257,7 @@ pub(crate) fn pair_on_port_with_metrics(
         metrics,
         Duration::from_secs(60),
         None,
+        false,
     )
 }
 
@@ -280,6 +281,7 @@ pub(crate) fn pair_with_waiting_timeout(
         None,
         waiting_timeout,
         None,
+        false,
     )
 }
 
@@ -295,10 +297,22 @@ pub(crate) fn pair_configured(
     metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
     waiting_timeout: Duration,
     ready_control_key: Option<ts_pd::ready::ControlKey>,
+    epd_admission: bool,
 ) -> Pair {
-    pair_configured_with_layout(library, source, destination, bootstrap_timeout,
-        step_address, port, decode_allocation_policy, metrics, waiting_timeout,
-        ready_control_key, layout)
+    pair_configured_with_layout(
+        library,
+        source,
+        destination,
+        bootstrap_timeout,
+        step_address,
+        port,
+        decode_allocation_policy,
+        metrics,
+        waiting_timeout,
+        ready_control_key,
+        layout,
+        epd_admission,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,6 +328,7 @@ pub(crate) fn pair_configured_with_layout(
     waiting_timeout: Duration,
     ready_control_key: Option<ts_pd::ready::ControlKey>,
     make_layout: fn(Option<u64>) -> String,
+    epd_admission: bool,
 ) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
@@ -321,7 +336,7 @@ pub(crate) fn pair_configured_with_layout(
     let parse = |wire: String| Contract::from_wire(wire.as_bytes()).unwrap();
     let (prefill, prefill_outbox) = PrefillPeer::start(PrefillConfig {
         peer: PeerConfig {
-            metrics,
+            metrics: metrics.clone(),
             ..peer_config(library.clone(), source)
         },
         layout: PrefillLayout {
@@ -345,6 +360,7 @@ pub(crate) fn pair_configured_with_layout(
             "cache_layout": make_layout(None),
             "cache_fields_by_stage": [FIELDS],
             "decode_allocation_policy": decode_allocation_policy,
+            "epd_admission": epd_admission,
         }),
         bootstrap_timeout,
         failed_session_ttl: Duration::from_secs(30),
@@ -361,12 +377,16 @@ pub(crate) fn pair_configured_with_layout(
         ready_control_port: ready_control_key.as_ref().map(|_| 0),
         ready_write_tasks: if ready_control_key.is_some() { 16 } else { 0 },
         ready_control_key,
-        peer: peer_config(library, destination),
+        peer: PeerConfig {
+            metrics,
+            ..peer_config(library, destination)
+        },
         arena_base: destination_base,
         layout: make_layout(Some(destination_base)).into_bytes(),
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,
     })
@@ -394,13 +414,16 @@ impl Pair {
         self.decode_outbox.hand_over_remote_prefill().unwrap();
     }
 
-    /// The forward thread hands over a Prefill plan's remote decode of
-    /// `rid`.
-    pub(crate) fn send(&self, rid: &str, token: i32, candidates: Vec<i32>) -> Result<(), String> {
-        self.prefill_outbox
-            .stage_remote_decode(remote_decode(rid, token, candidates))
-            .unwrap();
-        self.prefill_outbox.hand_over_remote_decode()
+    /// The control thread publishes a Prefill plan's remote decode of `rid`.
+    pub(crate) fn send(
+        &mut self,
+        rid: &str,
+        token: i32,
+        candidates: Vec<i32>,
+    ) -> Result<(), String> {
+        self.prefill
+            .send_remote_decode(remote_decode(rid, token, candidates))
+            .map_err(|error| error.to_string())
     }
 }
 

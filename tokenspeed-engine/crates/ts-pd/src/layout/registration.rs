@@ -30,10 +30,10 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::{
-    LayoutError,
     contract::Contract,
     manifest::Manifest,
-    route::{Fragment, MAX_TP_SIZE, OwnerFilters, Planner, pipeline_plan, validate_owner_filters},
+    route::{pipeline_plan, validate_owner_filters, Fragment, OwnerFilters, Planner, MAX_TP_SIZE},
+    LayoutError,
 };
 use crate::{net::parse_uint, wire};
 

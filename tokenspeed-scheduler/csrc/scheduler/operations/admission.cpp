@@ -96,10 +96,6 @@ bool OthersHoldPages(std::span<const std::unique_ptr<Request>> requests, const R
 }
 
 bool PdTransferInFlight(Role role, const Request& request) {
-    // A peer landing's reads write its pages on any role.
-    if (request.Is<fsm::PeerLanding>()) {
-        return true;
-    }
     switch (role) {
         case Role::kD:
             return request.IsAnyOf<fsm::RemotePrefilling, fsm::PdTransferring>() ||
@@ -110,7 +106,7 @@ bool PdTransferInFlight(Role role, const Request& request) {
             // peer has read its pages.
             return request.HoldsPages() && !request.Is<fsm::Finishing>();
         case Role::kFused:
-            return false;
+            return request.Is<fsm::PdTransferring>();
     }
     return false;
 }

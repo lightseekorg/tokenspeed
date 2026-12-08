@@ -87,9 +87,17 @@ pub(crate) fn compatible(ready: &EngineCoreReadyResponse) -> bool {
         })
 }
 pub(crate) fn add_compatible(ready: &EngineCoreReadyResponse) -> bool {
-    compatible(ready) && ready.takes("request_admission_session_add_v1")
-        && ready.positional_layouts.get("TokenizedGenerateReqInput").is_some_and(|layout|
-            layout.iter().map(String::as_str).eq(ts_wire::TokenizedGenerateReqInput::FIELDS.iter().copied()))
+    compatible(ready)
+        && ready.takes("request_admission_session_add_v1")
+        && ready
+            .positional_layouts
+            .get("TokenizedGenerateReqInput")
+            .is_some_and(|layout| {
+                layout
+                    .iter()
+                    .map(String::as_str)
+                    .eq(ts_wire::TokenizedGenerateReqInput::FIELDS.iter().copied())
+            })
 }
 
 impl Registry {

@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""KPool prefill plans: what a CUDA build produces, and that building one on
-the forward thread does not wait for the step in flight."""
+"""KPool prefill plans: what a CUDA build produces, that building one on the
+forward thread does not wait for the step in flight, and how a plan's rows
+and a decode round's pages are split over attention-TP ranks."""
 
 from __future__ import annotations
 
@@ -36,7 +37,12 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.layers.attention.kpool import (  # noqa: E402
+    _DECODE_SPLIT_MIN_ROWS,
+    _PREFILL_ROW_SPLIT_MIN_ROWS,
     build_kpool_prefill_plan,
+    build_kpool_row_share,
+    splits_decode_pages,
+    splits_prefill_rows,
 )
 
 _KPOOL = 4
@@ -94,3 +100,50 @@ def test_a_cuda_build_matches_the_host_build_without_waiting():
             assert torch.equal(got, want), field.name
         else:
             assert got == want, field.name
+
+
+@pytest.mark.parametrize("tp_size", [2, 3, 4])
+def test_row_shares_hand_each_live_row_to_one_rank(tp_size: int):
+    plan = build_kpool_prefill_plan(**_inputs("cpu"))
+    live = plan.num_prefill_tokens
+    owners = {}
+    for rank in range(tp_size):
+        share = build_kpool_row_share(plan, tp_size=tp_size, tp_rank=rank)
+        assert share.rows_per_rank == -(-live // tp_size)
+        for index in range(share.rows_per_rank):
+            row = index * tp_size + rank
+            if row >= live:
+                # A padding share row has nothing to select.
+                assert share.causal_lens[index] == 0
+                assert share.row_starts[index] == share.row_ends[index]
+                continue
+            owners[row] = rank
+            assert share.rows[index] == row
+            for name in ("req_ids", "causal_lens", "row_starts", "row_ends"):
+                assert getattr(share, name)[index] == getattr(plan, name)[row], name
+    assert sorted(owners) == list(range(live))
+
+
+def test_only_a_long_scored_prefill_splits_its_rows():
+    def splits(num_rows: int, max_num_pools: int, tp_size: int = 4) -> bool:
+        return splits_prefill_rows(
+            num_rows=num_rows,
+            max_num_pools=max_num_pools,
+            topk_pools=512,
+            tp_size=tp_size,
+        )
+
+    rows = _PREFILL_ROW_SPLIT_MIN_ROWS
+    assert splits(8192, 75_000)
+    assert splits(rows, 513)
+    # One rank, a short round, or rows that take every pool keep one selection.
+    assert not splits(8192, 75_000, tp_size=1)
+    assert not splits(rows - 1, 75_000)
+    assert not splits(8192, 512)
+
+
+def test_only_a_wide_enough_decode_round_splits_its_pages():
+    rows = _DECODE_SPLIT_MIN_ROWS
+    assert splits_decode_pages(num_rows=rows, tp_size=4)
+    assert not splits_decode_pages(num_rows=rows - 1, tp_size=4)
+    assert not splits_decode_pages(num_rows=96, tp_size=1)

@@ -3,21 +3,42 @@
 `apply_stop_conditions` validates tensors and dispatches the in-place update
 through `metadata / apply_stop_conditions`. NVIDIA, AMD and Ascend retain the
 portable Triton leaf; higher-priority Ascend plugins can override it. CPU retains
-the scalar reference. Device leaves accept the public function's nine tensors
+the scalar reference. Device leaves accept the public function's ten tensors
 followed by `num_extends`, `num_prefill_outputs`, `decode_width` and `padding_index`,
 all passed positionally. Device leaves must preserve EOS, token budgets,
 speculative width truncation, stopped requests, unfinished prefill and padding
-semantics, without host tensor reads during graph capture or replay.
+semantics, without host tensor reads during graph capture or replay. Every row
+also gets its `request_ends` entry: `REQUEST_ENDED` once the device ended its
+request (in this forward or an earlier one), else 0, padding included; the
+control plane publishes a deferred decode state only on `REQUEST_ENDED`.
+
+Masked gathers use an in-range input address for inactive lanes, including
+the short prompt-length slice and the packed output tokens. Predicated
+slot writes retain the original indices so gather substitutes never
+alias a live request's stopped state.
+
+# Accepted frontier
+
+The frontier advances each live slot by its extend input length or its
+accepted decode length. On Ascend, a device branch skips padding rows
+before computing a cache address, so they cannot access the cache or
+alias a live row's update. The update stays on the execution stream for
+graph capture and replay.
 
 # Block-table rows
 
 `expand_block_table_rows` rebuilds the scheduler's block-table rows on the
 device from the span each row uploads: null holes (0) before it, its entries,
 and -1 padding after. A sliding-window row at a long context is mostly holes,
-so the bridge uploads spans instead of whole rows. CUDA runs the Triton kernel,
-whose programs stride over a row's tiles; other devices run the same fill in
-tensor ops. The reference is `torch_expand_block_table_rows` in
-`numerics/torch/metadata.py`.
+so the bridge uploads spans instead of whole rows. CUDA runs the Triton
+kernel, whose programs stride over a row's tiles; other devices (including
+Ascend) run the same fill in tensor ops. The reference is
+`torch_expand_block_table_rows` in `numerics/torch/metadata.py`.
+
+The scheduler bridge on Ascend writes holes, windows and padding directly
+into the shared pinned host buffer before one upload. Short batches and
+ragged windows use slices of the destination, avoiding a table-sized
+temporary even when a long sliding-window prefix is mostly holes.
 
 # Last accepted rows
 
@@ -37,6 +58,11 @@ length repeated `k` times) and the sparse decode core's causal KV rows (row
 runs the Triton kernel; other devices run the same integer arithmetic as
 tensor ops.
 
+`expand_k_row_requests` writes the same verify's rows for a KV parallelism
+(KVP) indexer in one launch: every row's request and its causal end
+`length + t - (k - 1)`, not clamped, so a row past a short request keeps a
+non-positive end.
+
 # Block-end lengths
 
 `broadcast_block_lengths` serves a block drafter's draft decode, where every
@@ -45,3 +71,17 @@ block-end length to `[low, high]` and writes it to the per-request row and to
 each of the request's entries; a block-causal draft's entry `e` of `n` gets
 `n - 1 - e` fewer tokens. CUDA runs one Triton launch for both; other devices
 run a clamp and a copy or subtraction.
+
+# Decode tables and write locations
+
+`prepare_decode_tables` refreshes page tables and write locations once per batch.
+On Ascend, int32 page tables select a registered `metadata / prepare_decode_tables`
+implementation (`npu_prepare_decode_tables` via `tokenspeed_kernel_npu` when
+`flash_ops` provides `custom::npu_prepare_decode_tables`, falling back to the
+Torch reference otherwise). Other non-CUDA devices call the Torch reference
+directly.
+The Torch implementation gathers each request's pages along its own table row,
+keeping page holes and padded requests zero. Positions and physical-slot
+arithmetic use int64; destinations retain their existing integer dtypes and
+storage addresses. Query width changes the columns gathered for each row and
+does not introduce per-request Python work.

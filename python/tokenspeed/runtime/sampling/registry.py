@@ -22,21 +22,47 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.sampling.backends.base import (
-    DEFAULT_RANDOM_SEED,
-    SamplingBackend,
-    SamplingBackendConfig,
-)
+DEFAULT_RANDOM_SEED = 48
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
-_BACKEND_REGISTRY: dict[str, type[SamplingBackend]] = {}
+BUILTIN_SAMPLING_BACKENDS = frozenset(
+    {
+        "greedy",
+        "flashinfer",
+        "flashinfer_full",
+        "triton",
+        "triton_full",
+        "sonic",
+        "ascend_full",
+    }
+)
+_BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
+    name: ImportRef(f"tokenspeed.runtime.sampling.backends.{name}", cls)
+    for name, cls in (
+        ("greedy", "GreedySamplingBackend"),
+        ("flashinfer", "FlashInferSamplingBackend"),
+        ("flashinfer_full", "FlashInferFullSamplingBackend"),
+        ("triton", "TritonSamplingBackend"),
+        ("triton_full", "TritonFullSamplingBackend"),
+    )
+}
+if current_platform().is_nvidia:
+    _BACKEND_REGISTRY["sonic"] = ImportRef(
+        "tokenspeed.runtime.sampling.backends.sonic", "SonicSamplingBackend"
+    )
+if current_platform().is_npu:
+    _BACKEND_REGISTRY["ascend_full"] = ImportRef(
+        "tokenspeed.runtime.sampling.backends.ascend_full", "AscendFullSamplingBackend"
+    )
 
 
 def _get_default_backend_name() -> str:
@@ -49,8 +75,6 @@ def _get_default_backend_name() -> str:
 
 def _is_sampling_backend_available(backend_name: str) -> bool:
     """Check if a sampling backend is available."""
-    from tokenspeed_kernel.platform import current_platform
-
     platform = current_platform()
 
     if backend_name == "greedy":
@@ -97,36 +121,36 @@ def _resolve_backend_name(server_args: ServerArgs) -> str:
     return server_args.sampling_backend or _get_default_backend_name()
 
 
+def validate_sampling_backend_name(name: str | None) -> None:
+    """Reject unknown selections using declarations before ranks start."""
+    choices = BUILTIN_SAMPLING_BACKENDS | _BACKEND_REGISTRY.keys()
+    if name is not None and name not in choices:
+        raise ValueError(
+            f"Unknown sampling backend: {name!r}. Available: {sorted(choices)}"
+        )
+
+
 def register_backend(name: str, cls: type[SamplingBackend]) -> None:
     _BACKEND_REGISTRY[name] = cls
 
 
 def get_sampling_backend_class(server_args: ServerArgs) -> type[SamplingBackend]:
     """Resolve the selected implementation and its admission capabilities."""
-    # Trigger concrete-backend registration on first use.
-    from tokenspeed.runtime.sampling.backends import flashinfer as _fi  # noqa: F401
-    from tokenspeed.runtime.sampling.backends import (  # noqa: F401
-        flashinfer_full as _ff,
-    )
-    from tokenspeed.runtime.sampling.backends import greedy as _g  # noqa: F401
-    from tokenspeed.runtime.sampling.backends import triton as _t  # noqa: F401
-    from tokenspeed.runtime.sampling.backends import triton_full as _tf  # noqa: F401
-
-    # sonic's kernels use NVIDIA's libdevice; other platforms never import them.
-    if current_platform().is_nvidia:
-        from tokenspeed.runtime.sampling.backends import sonic as _so  # noqa: F401
-
     name = _resolve_backend_name(server_args)
-    if current_platform().is_npu and name == "ascend_full":
-        from tokenspeed.runtime.sampling.backends import (  # noqa: F401
-            ascend_full as _af,
-        )
-
     if name not in _BACKEND_REGISTRY:
         raise ValueError(
             f"Unknown sampling backend: {name!r}. Available: {list(_BACKEND_REGISTRY)}"
         )
-    return _BACKEND_REGISTRY[name]
+    cls = _BACKEND_REGISTRY[name]
+    if isinstance(cls, ImportRef):
+        resolved = cls.resolve()
+        if not isinstance(resolved, type):
+            raise TypeError(
+                f"Sampling backend {name!r} implementation {cls} is not a class"
+            )
+        _BACKEND_REGISTRY[name] = resolved
+        return resolved
+    return cls
 
 
 def create_sampling_backend(
@@ -141,6 +165,8 @@ def create_sampling_backend(
     vocab_size: int = 0,
     tp_group: tuple[int, ...] | None = None,
 ) -> SamplingBackend:
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+
     cls = get_sampling_backend_class(server_args)
 
     return cls(

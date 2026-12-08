@@ -30,7 +30,6 @@ import torch
 # rope_rows, rope_table and preprocessed_experts are re-exported for the stage
 # tests, which use them as ``ref.<name>``.
 from tokenspeed_kernel.benchmark.muse_spark_monokernel import (  # noqa: F401
-    raw_experts,
     rope_rows,
     rope_table,
 )
@@ -239,16 +238,11 @@ def attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
     )
 
 
-def expert_partials(rank: int, experts: int, pooled, gain, ids) -> torch.Tensor:
-    """Rank ``rank``'s BF16 route partials ``[rows, 8, 4096]`` of each row's
-    picks ``ids [rows, 8]`` (``pooled [rows, 4096]``), on ``pooled``'s device.
-    Each picked expert is dequantized once."""
-    return expert_partials_of(raw_experts(rank, experts), pooled, gain, ids)
-
-
 def expert_partials_of(raw, pooled, gain, ids) -> torch.Tensor:
-    """:func:`expert_partials` of the raw MXFP4 shards ``raw`` (``(w13, s13,
-    w2, s2)``, as :func:`raw_experts` makes them)."""
+    """A rank's BF16 route partials ``[rows, 8, 4096]`` of each row's picks
+    ``ids [rows, 8]`` (``pooled [rows, 4096]``), on ``pooled``'s device, from
+    its raw MXFP4 shards ``raw`` (``(w13, s13, w2, s2)``, as ``raw_experts``
+    makes them). Each picked expert is dequantized once."""
     x = pooled.float()
     x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * gain.to(x.device)
     xq = fake_quantize_mxfp4_even(x.to(torch.bfloat16).float())

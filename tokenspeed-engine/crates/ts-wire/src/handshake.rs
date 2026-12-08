@@ -173,6 +173,9 @@ wire_struct! {
         pub image_token_id: Option<i64> = None,
         /// The video placeholder token id.
         pub video_token_id: Option<i64> = None,
+        /// Effective target output vocabulary, after revision/config overrides.
+        /// Absent for encoders and older engine registrations.
+        pub output_vocab_size: Option<i64> = None,
         /// Fresh native replica identity for per-request retirement certificates.
         pub retirement_instance_id: String = String::new(),
         /// Zero means this optional receipt protocol is unsupported.
@@ -216,7 +219,10 @@ impl EngineCoreReadyResponse {
             ("ControlReplySlim", ControlReplySlim::FIELDS),
             ("DrainReqInput", crate::control::DrainReqInput::FIELDS),
             ("DrainReqOutput", crate::control::DrainReqOutput::FIELDS),
-            ("RequestAdmissionSession", crate::RequestAdmissionSession::FIELDS),
+            (
+                "RequestAdmissionSession",
+                crate::RequestAdmissionSession::FIELDS,
+            ),
             ("RequestNotSubmitted", crate::RequestNotSubmitted::FIELDS),
             ("AdmissionSealRequest", crate::AdmissionSealRequest::FIELDS),
             ("AdmissionSealReply", crate::AdmissionSealReply::FIELDS),
@@ -224,10 +230,19 @@ impl EngineCoreReadyResponse {
             ("TryAddReqInput", TryAddReqInput::FIELDS),
             ("RequestRetired", crate::RequestRetired::FIELDS),
             ("RetirementResources", crate::RetirementResources::FIELDS),
-            ("InternalResourceProof", crate::InternalResourceProof::FIELDS),
+            (
+                "InternalResourceProof",
+                crate::InternalResourceProof::FIELDS,
+            ),
             ("PreparationLeaseId", crate::PreparationLeaseId::FIELDS),
-            ("PreparationRetiredProof", crate::PreparationRetiredProof::FIELDS),
-            ("PreparationNoAllocation", crate::PreparationNoAllocation::FIELDS),
+            (
+                "PreparationRetiredProof",
+                crate::PreparationRetiredProof::FIELDS,
+            ),
+            (
+                "PreparationNoAllocation",
+                crate::PreparationNoAllocation::FIELDS,
+            ),
             ("PreparationQuiescent", crate::PreparationQuiescent::FIELDS),
         ]);
     }

@@ -209,6 +209,37 @@ def _estimate_series(
     return CudagraphSeriesEstimate(max(first, 0) + sum(observed), unsampled)
 
 
+def graph_samples(
+    samples: Mapping[str, Sequence[int]],
+    default_pool_samples: Mapping[str, Sequence[int]],
+) -> dict[str, list[int]]:
+    """Each ladder's readings, net of the allocator's default pool after its first.
+
+    Default-pool segments that eager blocks pin across captures are no
+    graph's memory; a ladder's first capture keeps them, since it creates the
+    graph pool (docs/design/unified_path.md).
+
+    Args:
+        samples: Driver-memory deltas per ladder, in capture order.
+        default_pool_samples: The default pool's growth over the same captures.
+
+    Returns:
+        The readings ``estimate_cudagraph_memory`` prices, per ladder.
+    """
+    return {
+        name: [
+            readings[0],
+            *(
+                taken - pooled
+                for taken, pooled in zip(
+                    readings[1:], default_pool_samples[name][1:], strict=True
+                )
+            ),
+        ]
+        for name, readings in samples.items()
+    }
+
+
 def estimate_cudagraph_memory(
     samples: Mapping[str, Sequence[int]],
     ladders: Mapping[str, CapturedLadder],
@@ -280,15 +311,18 @@ def reserve_and_rebind(
 ) -> AttentionBuild:
     """Measure a capture on the probe pool, then rebuild the real one under it.
 
-    Order: measure, release (``empty_cache`` cannot return a live graph pool),
-    rebuild on the probe build's memory profile less the reserve, publish. The
-    backends are handed back rather than rebuilt, so what serves is what was
-    measured.
+    Release the probe's graph and KV storage before allocating the serving
+    arena from the original profile less the reserve. Reuse the measured
+    backends and publish their new pool geometry to the executor.
     """
     graph_reserve_bytes = probe_cudagraph_memory(
         executor, server_args, gpu_id, startup_resident_bytes=startup_resident_bytes
     )
+    device = torch.get_device_module(server_args.device)
+    device.synchronize(gpu_id)
     executor.release_graphs()
+    executor.token_to_kv_pool.arena.release_probe_storage()
+    device.empty_cache()
     attention = build_components(
         graph_reserve_bytes=graph_reserve_bytes,
         probe_batch_rows=None,
@@ -327,7 +361,9 @@ def probe_cudagraph_memory(
     executor.capture_graphs(entries=PROBE_ENTRIES_PER_LADDER, observer=observer)
 
     ladders = _ladders(executor, PROBE_ENTRIES_PER_LADDER)
-    estimate = estimate_cudagraph_memory(observer.samples, ladders)
+    estimate = estimate_cudagraph_memory(
+        graph_samples(observer.samples, observer.default_pool_samples), ladders
+    )
     # A net release over startup never lowers the reserve below the graphs' projection.
     startup = max(startup_resident_bytes, 0)
     reserve = _hungriest_rank(

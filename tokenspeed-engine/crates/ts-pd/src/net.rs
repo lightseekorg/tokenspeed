@@ -27,18 +27,22 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Arc, Mutex, Weak,
     },
     time::Duration,
 };
 
 use bytes::Bytes;
-use tokio::runtime::Runtime;
-use zeromq::{PullSocket, PushSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
+use tokio::{net::TcpListener, runtime::Runtime};
 
-use crate::ready::{ControlMessageIdentity, ControlOperationIdentity, ControlSendCompletion, ControlSendTicket};
+use crate::net::zmtp::{Connection, ReceiveLimits};
+
+mod zmtp;
+
+use crate::ready::{
+    ControlMessageIdentity, ControlOperationIdentity, ControlSendCompletion, ControlSendTicket,
+};
 
 /// A socket failure at startup.
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +61,14 @@ pub enum NetError {
 const OUTGOING_CAPACITY: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+// PD/EPD sockets carry metadata, not KV/embedding payloads. Bound both the
+// advertised body and multipart retention before the codec buffers either.
+const CONTROL_RECEIVE_LIMITS: ReceiveLimits = ReceiveLimits {
+    max_frame_bytes: 64 * 1024 * 1024,
+    max_message_bytes: 64 * 1024 * 1024,
+    max_frames: 1024,
+};
 
 /// A control message that could not be queued. Callers must fail the
 /// associated request, or retry an idempotent notification on a later poll.
@@ -185,11 +197,23 @@ impl MessageTrace {
                 ready_generation = Some(*ready);
                 "Offer"
             }
-            Some(ControlOperationIdentity::Preparation { epoch, rid: request, request_generation: generation,
-                residency_id: residency, ready_generation: ready, landing_id: landing, target_id: target, .. }) => {
-                query_epoch = Some(*epoch); rid = Some(request.as_str()); request_generation = Some(*generation);
-                residency_id = Some(*residency); ready_generation = Some(*ready);
-                landing_id = Some(landing.as_str()); executor_id = Some(target.as_str());
+            Some(ControlOperationIdentity::Preparation {
+                epoch,
+                rid: request,
+                request_generation: generation,
+                residency_id: residency,
+                ready_generation: ready,
+                landing_id: landing,
+                target_id: target,
+                ..
+            }) => {
+                query_epoch = Some(*epoch);
+                rid = Some(request.as_str());
+                request_generation = Some(*generation);
+                residency_id = Some(*residency);
+                ready_generation = Some(*ready);
+                landing_id = Some(landing.as_str());
+                executor_id = Some(target.as_str());
                 "Preparation"
             }
             Some(ControlOperationIdentity::Handoff(id)) => {
@@ -261,7 +285,9 @@ struct Message {
 
 impl Message {
     fn complete_control(&mut self, result: Result<(), String>) {
-        if let Some(mut completion) = self.control_completion.take() { completion.complete(result); }
+        if let Some(mut completion) = self.control_completion.take() {
+            completion.complete(result);
+        }
     }
 }
 
@@ -270,14 +296,19 @@ struct ControlJob(Arc<AtomicUsize>);
 
 impl ControlJob {
     fn new(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_add(1))
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_add(1)
+            })
             .expect("bounded PD control job count overflowed");
         Self(counter.clone())
     }
 }
 
 impl Drop for ControlJob {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Drop for Message {
@@ -290,10 +321,12 @@ impl Drop for Message {
         }
         match self.state {
             MessageState::Queued => {
-                self.trace.record("pd_net_discarded", "queued", Some(0), None);
+                self.trace
+                    .record("pd_net_discarded", "queued", Some(0), None);
             }
             MessageState::Sending => {
-                self.trace.record("pd_net_current_abandoned", "in_flight", Some(1), None);
+                self.trace
+                    .record("pd_net_current_abandoned", "in_flight", Some(1), None);
             }
             MessageState::Completed | MessageState::Rejected => {}
         }
@@ -310,15 +343,26 @@ async fn send_messages(
     while let Some(mut message) = lease.next(&mut queue, idle_timeout).await {
         message.state = MessageState::Sending;
         if socket.is_none() {
-            let mut push = PushSocket::new();
-            match tokio::time::timeout(io_timeout, push.connect(&lease.address)).await {
-                Ok(Ok(())) => socket = Some(push),
-                result => {
+            let connected = tokio::time::timeout(
+                io_timeout,
+                Connection::connect(&lease.address, CONTROL_RECEIVE_LIMITS),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "PD connection timed out")
+            })
+            .and_then(|connected| connected);
+            match connected {
+                Ok(push) => socket = Some(push),
+                Err(error) => {
                     message.complete_control(Err("PD control connect failed".into()));
                     let queued_backlog_sample = queue.len();
                     message.state = MessageState::Completed;
                     message.trace.record(
-                        "pd_net_send_failed", "connect", Some(1), Some(queued_backlog_sample),
+                        "pd_net_send_failed",
+                        "connect",
+                        Some(1),
+                        Some(queued_backlog_sample),
                     );
                     let identity = message.trace.identity.as_ref();
                     let claim = identity.and_then(|identity| identity.handoff());
@@ -346,7 +390,7 @@ async fn send_messages(
                         preparation_deadline_unix_ms=identity.and_then(|identity| identity.preparation()).map(|value| value.2),
                         job_id = message.trace.job_id,
                         endpoint_generation = message.trace.endpoint_generation,
-                        ?result,
+                        %error,
                         discarded = queued_backlog_sample,
                         "cannot reach a PD peer; discarding its control backlog"
                     );
@@ -358,51 +402,76 @@ async fn send_messages(
                 }
             }
         }
-        let Ok(frames) = ZmqMessage::try_from(message.frames.clone()) else {
-            message.complete_control(Err("invalid PD control frames".into()));
-            message.state = MessageState::Completed;
-            message.trace.record("pd_net_invalid_message", "encode", Some(1), None);
-            continue;
-        };
         let push = socket.as_mut().expect("connected above");
-        match tokio::time::timeout(io_timeout, push.send(frames)).await {
+        match tokio::time::timeout(io_timeout, push.send(&message.frames)).await {
             Ok(Ok(())) => {
                 message.complete_control(Ok(()));
                 message.state = MessageState::Completed;
                 // This proves local socket send completion, not peer processing.
-                message.trace.record("pd_net_local_send_ok", "send", Some(0), None);
+                message
+                    .trace
+                    .record("pd_net_local_send_ok", "send", Some(0), None);
+            }
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                message.complete_control(Err("invalid PD control frames".into()));
+                message.state = MessageState::Completed;
+                message
+                    .trace
+                    .record("pd_net_invalid_message", "encode", Some(1), None);
+                // Validation precedes every write, so the stream and queued
+                // messages are still usable. Drop only the rejected message.
+                tracing::warn!(
+                    endpoint = lease.address,
+                    %error,
+                    "invalid local PD message; skipping it"
+                );
             }
             result => {
                 message.complete_control(Err("PD control send failed".into()));
                 let queued_backlog_sample = queue.len();
                 message.state = MessageState::Completed;
                 message.trace.record(
-                    "pd_net_send_failed", "send", Some(1), Some(queued_backlog_sample),
+                    "pd_net_send_failed",
+                    "send",
+                    Some(1),
+                    Some(queued_backlog_sample),
                 );
                 let identity = message.trace.identity.as_ref();
                 let claim = identity.and_then(|identity| identity.handoff());
                 tracing::warn!(
-                    event="pd_net_send_warning", phase="send", failed_current=1_u64,
+                    event = "pd_net_send_warning",
+                    phase = "send",
+                    failed_current = 1_u64,
                     queued_backlog_sample,
                     endpoint = lease.address,
-                    local_control_endpoint=message.trace.local_control_endpoint,
-                    wire_family=message.trace.wire_family,
-                    message_kind=identity.map(|identity| identity.kind.as_str()),
-                    sender_instance=identity.map(|identity| identity.sender.instance.as_str()),
-                    sender_host=identity.map(|identity| identity.sender.host.as_str()),
-                    sender_port=identity.map(|identity| identity.sender.port),
-                    recipient_instance=identity.and_then(|identity| identity.recipient_instance.as_deref()),
-                    payload_sha256=identity.map(|identity| identity.payload_sha256.as_str()),
-                    query_epoch=identity.and_then(|identity| identity.epoch()),
-                    rid=identity.and_then(|identity| identity.rid()),
-                    request_generation=identity.and_then(|identity| identity.request_generation()),
-                    ready_generation=identity.and_then(|identity| identity.ready_generation()),
-                    residency_id=identity.and_then(|identity| identity.residency_id()),
-                    claim_id=claim.map(|id| id.claim_id.as_str()), landing_id=claim.map(|id| id.landing_id.as_str()),
-                    executor_id=claim.map(|id| id.executor_id.as_str()), reservation_id=claim.map(|id| id.reservation_id),
-                    preparation_landing_id=identity.and_then(|identity| identity.preparation()).map(|value| value.0),
-                    preparation_target_id=identity.and_then(|identity| identity.preparation()).map(|value| value.1),
-                    preparation_deadline_unix_ms=identity.and_then(|identity| identity.preparation()).map(|value| value.2),
+                    local_control_endpoint = message.trace.local_control_endpoint,
+                    wire_family = message.trace.wire_family,
+                    message_kind = identity.map(|identity| identity.kind.as_str()),
+                    sender_instance = identity.map(|identity| identity.sender.instance.as_str()),
+                    sender_host = identity.map(|identity| identity.sender.host.as_str()),
+                    sender_port = identity.map(|identity| identity.sender.port),
+                    recipient_instance =
+                        identity.and_then(|identity| identity.recipient_instance.as_deref()),
+                    payload_sha256 = identity.map(|identity| identity.payload_sha256.as_str()),
+                    query_epoch = identity.and_then(|identity| identity.epoch()),
+                    rid = identity.and_then(|identity| identity.rid()),
+                    request_generation =
+                        identity.and_then(|identity| identity.request_generation()),
+                    ready_generation = identity.and_then(|identity| identity.ready_generation()),
+                    residency_id = identity.and_then(|identity| identity.residency_id()),
+                    claim_id = claim.map(|id| id.claim_id.as_str()),
+                    landing_id = claim.map(|id| id.landing_id.as_str()),
+                    executor_id = claim.map(|id| id.executor_id.as_str()),
+                    reservation_id = claim.map(|id| id.reservation_id),
+                    preparation_landing_id = identity
+                        .and_then(|identity| identity.preparation())
+                        .map(|value| value.0),
+                    preparation_target_id = identity
+                        .and_then(|identity| identity.preparation())
+                        .map(|value| value.1),
+                    preparation_deadline_unix_ms = identity
+                        .and_then(|identity| identity.preparation())
+                        .map(|value| value.2),
                     job_id = message.trace.job_id,
                     endpoint_generation = message.trace.endpoint_generation,
                     ?result,
@@ -463,7 +532,7 @@ impl Sockets {
     pub(crate) fn dispatch(
         host: &str,
         port: u16,
-        receive: impl Fn(Vec<Bytes>) -> bool + Send + 'static,
+        receive: impl Fn(Vec<Bytes>) -> bool + Send + Sync + 'static,
     ) -> Result<Self, NetError> {
         Self::with_dispatch(host, port, IO_TIMEOUT, IDLE_TIMEOUT, receive)
     }
@@ -473,44 +542,27 @@ impl Sockets {
         port: u16,
         io_timeout: Duration,
         idle_timeout: Duration,
-        receive: impl Fn(Vec<Bytes>) -> bool + Send + 'static,
+        receive: impl Fn(Vec<Bytes>) -> bool + Send + Sync + 'static,
     ) -> Result<Self, NetError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("ts-pd-net")
             .enable_all()
-            .build()?;
-        let address = if host.contains(':') {
-            format!("tcp://[{host}]:{port}")
-        } else {
-            format!("tcp://{host}:{port}")
-        };
-        let (pull, port) = runtime.block_on(async {
-            let mut pull = PullSocket::new();
-            let bound = pull.bind(&address).await?.to_string();
-            let port = bound
-                .rsplit(':')
-                .next()
-                .and_then(|port| port.parse().ok())
-                .ok_or(NetError::Port(bound.clone()))?;
-            Ok::<_, NetError>((pull, port))
-        })?;
-        runtime.spawn(async move {
-            let mut pull = pull;
-            loop {
-                match pull.recv().await {
-                    Ok(message) => {
-                        if !receive(message.into_vec()) {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "PD control socket closed");
-                        return;
-                    }
-                }
-            }
-        });
+            .build()
+            .map_err(NetError::Runtime)?;
+        let (listener, port) = runtime
+            .block_on(async {
+                let listener = TcpListener::bind((host, port)).await?;
+                let port = listener.local_addr()?.port();
+                Ok::<_, std::io::Error>((listener, port))
+            })
+            .map_err(zeromq::ZmqError::from)?;
+        runtime.spawn(zmtp::serve_dispatch(
+            listener,
+            std::sync::Arc::new(receive),
+            CONTROL_RECEIVE_LIMITS,
+            io_timeout,
+        ));
         Ok(Self {
             runtime,
             outgoing: Arc::new(Mutex::new(HashMap::new())),
@@ -538,9 +590,15 @@ impl Sockets {
     pub(crate) fn control_pending(&self, host: &str, port: u16) -> bool {
         let address = if host.contains(':') && !host.starts_with('[') {
             format!("tcp://[{host}]:{port}")
-        } else { format!("tcp://{host}:{port}") };
-        self.control_counters.lock().unwrap_or_else(|error| error.into_inner())
-            .get(&address).and_then(Weak::upgrade).is_some_and(|counter| counter.load(Ordering::Acquire) != 0)
+        } else {
+            format!("tcp://{host}:{port}")
+        };
+        self.control_counters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&address)
+            .and_then(Weak::upgrade)
+            .is_some_and(|counter| counter.load(Ordering::Acquire) != 0)
     }
 
     /// Queue a message without waiting for network I/O or queue capacity.
@@ -560,9 +618,13 @@ impl Sockets {
         self.enqueue(host, port, frames, false, Some(identity), None)
     }
 
-    pub(crate) fn send_control_tracked(&self, host: &str, port: u16, frames: Vec<Bytes>, identity: ControlMessageIdentity)
-        -> Result<ControlSendTicket, SendError>
-    {
+    pub(crate) fn send_control_tracked(
+        &self,
+        host: &str,
+        port: u16,
+        frames: Vec<Bytes>,
+        identity: ControlMessageIdentity,
+    ) -> Result<ControlSendTicket, SendError> {
         let (ticket, completion) = ControlSendTicket::pending();
         self.enqueue(host, port, frames, false, Some(identity), Some(completion))?;
         Ok(ticket)
@@ -597,10 +659,14 @@ impl Sockets {
         // Old endpoint generations may still be dropping jobs after their
         // channel closes. Share the real counter while any such owner lives.
         let control_jobs = {
-            let mut counters = self.control_counters.lock().unwrap_or_else(|error| error.into_inner());
+            let mut counters = self
+                .control_counters
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             counters.retain(|_, counter| counter.strong_count() != 0);
-            if let Some(counter) = counters.get(&address).and_then(Weak::upgrade) { counter }
-            else {
+            if let Some(counter) = counters.get(&address).and_then(Weak::upgrade) {
+                counter
+            } else {
                 let counter = Arc::new(AtomicUsize::new(0));
                 counters.insert(address.clone(), Arc::downgrade(&counter));
                 counter
@@ -663,7 +729,10 @@ impl Sockets {
             pending,
             trace: trace.clone(),
             state: MessageState::Queued,
-            control_job: trace.identity.as_ref().map(|_| ControlJob::new(&endpoint.control_jobs)),
+            control_job: trace
+                .identity
+                .as_ref()
+                .map(|_| ControlJob::new(&endpoint.control_jobs)),
             control_completion: completion,
         };
         match endpoint.outgoing.try_send(message) {
@@ -726,6 +795,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn official_zeromq_push_and_pull_interoperate_with_pd() {
+        use zeromq::{Socket, SocketRecv, SocketSend, ZmqMessage};
+
+        let (incoming, received) = mpsc::channel();
+        let pd = Sockets::start("127.0.0.1", incoming).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let frames = vec![
+            ascii("CancelAck"),
+            ascii(7),
+            Bytes::new(),
+            Bytes::from(vec![42u8; 65537]),
+        ];
+        runtime.block_on(async {
+            let mut push = zeromq::PushSocket::new();
+            push.connect(&format!("tcp://127.0.0.1:{}", pd.port()))
+                .await
+                .unwrap();
+            push.send(ZmqMessage::try_from(frames.clone()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                frames
+            );
+
+            let mut pull = zeromq::PullSocket::new();
+            let endpoint = pull.bind("tcp://127.0.0.1:0").await.unwrap();
+            let port = endpoint
+                .to_string()
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            pd.send("127.0.0.1", port, frames.clone()).unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), pull.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.into_vec(), frames);
+        });
+    }
+
+    #[test]
+    fn an_oversized_outbound_handshake_retires_its_connection() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (incoming, _) = mpsc::channel();
+        let sender = Sockets::start("127.0.0.1", incoming).unwrap();
+        sender
+            .send("127.0.0.1", port, vec![ascii("queued")])
+            .unwrap();
+        let mut stream = accept_with_deadline(&listener);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut greeting = [0u8; 64];
+        stream.read_exact(&mut greeting).unwrap();
+        stream.write_all(&greeting).unwrap();
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).unwrap();
+        let mut ready = vec![0u8; usize::from(header[1])];
+        stream.read_exact(&mut ready).unwrap();
+        stream.write_all(&[0x06]).unwrap();
+        stream.write_all(&65537u64.to_be_bytes()).unwrap();
+        assert_disconnected(&mut stream);
+        wait_until(|| sender.outgoing.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_pushed_message_reaches_the_pull_socket() {
         let (incoming, received) = mpsc::channel();
         let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
@@ -747,7 +891,12 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             match listener.accept() {
-                Ok((stream, _)) => return stream,
+                Ok((stream, _)) => {
+                    // Accepted sockets inherit O_NONBLOCK on some platforms.
+                    // These raw peers use blocking I/O with explicit deadlines.
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     assert!(
                         std::time::Instant::now() < deadline,
@@ -761,9 +910,17 @@ mod tests {
     }
 
     fn control_identity(sender: &Sockets, label: &str) -> ControlMessageIdentity {
-        ControlMessageIdentity::new(crate::ready::ControlMessageKind::PeerClosing,
-            crate::ready::ControlNodeIdentity { instance: "local".into(), host: "127.0.0.1".into(), port: sender.port() },
-            Some("peer".into()), ControlOperationIdentity::PeerLifecycle { challenge: None }, label.as_bytes())
+        ControlMessageIdentity::new(
+            crate::ready::ControlMessageKind::PeerClosing,
+            crate::ready::ControlNodeIdentity {
+                instance: "local".into(),
+                host: "127.0.0.1".into(),
+                port: sender.port(),
+            },
+            Some("peer".into()),
+            ControlOperationIdentity::PeerLifecycle { challenge: None },
+            label.as_bytes(),
+        )
     }
 
     #[test]
@@ -772,9 +929,18 @@ mod tests {
         let peer = Sockets::start("127.0.0.1", incoming).unwrap();
         let (unused, _) = mpsc::channel();
         let sender = Sockets::start("127.0.0.1", unused).unwrap();
-        let ticket = sender.send_control_tracked("127.0.0.1", peer.port(), vec![ascii("closing")],
-            control_identity(&sender, "closing")).unwrap();
-        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), [ascii("closing")]);
+        let ticket = sender
+            .send_control_tracked(
+                "127.0.0.1",
+                peer.port(),
+                vec![ascii("closing")],
+                control_identity(&sender, "closing"),
+            )
+            .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            [ascii("closing")]
+        );
         wait_until(|| ticket.try_result().is_some());
         assert_eq!(ticket.try_result(), Some(Ok(())));
         wait_until(|| !sender.control_pending("127.0.0.1", peer.port()));
@@ -785,14 +951,35 @@ mod tests {
         let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = stalled.local_addr().unwrap().port();
         let (unused, _) = mpsc::channel();
-        let sender = Sockets::with_timeouts("127.0.0.1", 0, unused,
-            Duration::from_millis(300), IDLE_TIMEOUT).unwrap();
-        let first = sender.send_control_tracked("127.0.0.1", port, vec![ascii("first")],
-            control_identity(&sender, "first")).unwrap();
+        let sender = Sockets::with_timeouts(
+            "127.0.0.1",
+            0,
+            unused,
+            Duration::from_millis(300),
+            IDLE_TIMEOUT,
+        )
+        .unwrap();
+        let first = sender
+            .send_control_tracked(
+                "127.0.0.1",
+                port,
+                vec![ascii("first")],
+                control_identity(&sender, "first"),
+            )
+            .unwrap();
         let _held = accept_with_deadline(&stalled);
-        let second = sender.send_control_tracked("127.0.0.1", port, vec![ascii("queued")],
-            control_identity(&sender, "queued")).unwrap();
-        assert!(sender.control_pending("127.0.0.1", port), "the current socket handshake is a real owner");
+        let second = sender
+            .send_control_tracked(
+                "127.0.0.1",
+                port,
+                vec![ascii("queued")],
+                control_identity(&sender, "queued"),
+            )
+            .unwrap();
+        assert!(
+            sender.control_pending("127.0.0.1", port),
+            "the current socket handshake is a real owner"
+        );
         assert!(first.try_result().is_none());
         wait_until(|| first.try_result().is_some() && second.try_result().is_some());
         assert!(matches!(first.try_result(), Some(Err(_))));
@@ -806,21 +993,43 @@ mod tests {
         let port = stalled.local_addr().unwrap().port();
         let address = format!("tcp://127.0.0.1:{port}");
         let (unused, _) = mpsc::channel();
-        let sender = Sockets::with_timeouts("127.0.0.1", 0, unused,
-            Duration::from_millis(300), IDLE_TIMEOUT).unwrap();
+        let sender = Sockets::with_timeouts(
+            "127.0.0.1",
+            0,
+            unused,
+            Duration::from_millis(300),
+            IDLE_TIMEOUT,
+        )
+        .unwrap();
         let (ticket, completion) = ControlSendTicket::pending();
-        sender.enqueue("127.0.0.1", port, vec![ascii("old")], true,
-            Some(control_identity(&sender, "old")), Some(completion)).unwrap();
+        sender
+            .enqueue(
+                "127.0.0.1",
+                port,
+                vec![ascii("old")],
+                true,
+                Some(control_identity(&sender, "old")),
+                Some(completion),
+            )
+            .unwrap();
         let _held = accept_with_deadline(&stalled);
         let old = sender.outgoing.lock().unwrap()[&address].pending.clone();
         // The existing coalescing guard holds the actual old Message's Drop,
         // creating the closed-channel/replacement window deterministically.
         let hold = old.lock().unwrap();
-        wait_until(|| sender.outgoing.lock().unwrap()[&address].outgoing.is_closed());
-        sender.send("127.0.0.1", port, vec![ascii("new non-control message")]).unwrap();
+        wait_until(|| {
+            sender.outgoing.lock().unwrap()[&address]
+                .outgoing
+                .is_closed()
+        });
+        sender
+            .send("127.0.0.1", port, vec![ascii("new non-control message")])
+            .unwrap();
         assert!(matches!(ticket.try_result(), Some(Err(_))));
-        assert!(sender.control_pending("127.0.0.1", port),
-            "a new generation cannot hide the old generation's still-owned message");
+        assert!(
+            sender.control_pending("127.0.0.1", port),
+            "a new generation cannot hide the old generation's still-owned message"
+        );
         drop(hold);
         drop(old);
         wait_until(|| !sender.control_pending("127.0.0.1", port));
@@ -1061,7 +1270,9 @@ mod tests {
         }
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(
-                self.span_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                self.span_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1,
             )
         }
         fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
@@ -1077,21 +1288,35 @@ mod tests {
 
     impl DiagnosticCapture {
         fn records(&self, event: &str, endpoint: &str) -> Vec<HashMap<String, String>> {
-            self.events.lock().unwrap().iter()
-                .filter(|row| row.get("event").is_some_and(|value| value == event)
-                    && row.get("endpoint").is_some_and(|value| value == endpoint))
-                .cloned().collect()
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row.get("event").is_some_and(|value| value == event)
+                        && row.get("endpoint").is_some_and(|value| value == endpoint)
+                })
+                .cloned()
+                .collect()
         }
     }
 
     fn with_diagnostics(test_name: &str, run: impl FnOnce(DiagnosticCapture)) {
         const CHILD: &str = "TS_PD_NET_DIAGNOSTIC_CHILD";
         if std::env::var(CHILD).ok().as_deref() != Some(test_name) {
-            let exact = format!("{}::{test_name}", module_path!().split_once("::").unwrap().1);
+            let exact = format!(
+                "{}::{test_name}",
+                module_path!().split_once("::").unwrap().1
+            );
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &exact, "--nocapture"])
-                .env(CHILD, test_name).status().unwrap();
-            assert!(status.success(), "isolated native PD diagnostic behavior failed: {test_name}");
+                .env(CHILD, test_name)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated native PD diagnostic behavior failed: {test_name}"
+            );
             return;
         }
         let capture = DiagnosticCapture::default();
@@ -1103,176 +1328,282 @@ mod tests {
 
     fn one_failure(capture: &DiagnosticCapture, address: &str) -> HashMap<String, String> {
         let failures = capture.records("pd_net_send_failed", address);
-        assert_eq!(failures.len(), 1,
-            "one failed I/O must identify its current message separately from the FIFO backlog");
+        assert_eq!(
+            failures.len(),
+            1,
+            "one failed I/O must identify its current message separately from the FIFO backlog"
+        );
         failures.into_iter().next().unwrap()
     }
 
     #[test]
     fn connection_failure_reports_current_message_when_backlog_is_zero() {
-        with_diagnostics("connection_failure_reports_current_message_when_backlog_is_zero", |capture| {
-            let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = stalled.local_addr().unwrap().port();
-            let address = format!("tcp://127.0.0.1:{port}");
-            let (incoming, _) = mpsc::channel();
-            let sender = Sockets::with_timeouts("127.0.0.1", 0, incoming,
-                Duration::from_millis(200), IDLE_TIMEOUT).unwrap();
-            sender.send("127.0.0.1", port, vec![ascii("private-current-payload")]).unwrap();
-            let _held = accept_with_deadline(&stalled);
-            wait_until(|| !sender.outgoing.lock().unwrap().contains_key(&address));
-            let failure = one_failure(&capture, &address);
-            assert_eq!(failure["phase"], "connect");
-            assert_eq!(failure["failed_current"], "1");
-            assert_eq!(failure["queued_backlog_sample"], "0");
-            let queued = capture.records("pd_net_enqueue", &address);
-            assert_eq!(queued.len(), 1);
-            assert_eq!(failure["job_id"], queued[0]["job_id"]);
-            assert_eq!(failure["endpoint_generation"], queued[0]["endpoint_generation"]);
-            assert!(capture.records("pd_net_discarded", &address).is_empty());
-            assert!(!format!("{:?}", capture.events.lock().unwrap()).contains("private-current-payload"));
-        });
+        with_diagnostics(
+            "connection_failure_reports_current_message_when_backlog_is_zero",
+            |capture| {
+                let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = stalled.local_addr().unwrap().port();
+                let address = format!("tcp://127.0.0.1:{port}");
+                let (incoming, _) = mpsc::channel();
+                let sender = Sockets::with_timeouts(
+                    "127.0.0.1",
+                    0,
+                    incoming,
+                    Duration::from_millis(200),
+                    IDLE_TIMEOUT,
+                )
+                .unwrap();
+                sender
+                    .send("127.0.0.1", port, vec![ascii("private-current-payload")])
+                    .unwrap();
+                let _held = accept_with_deadline(&stalled);
+                wait_until(|| !sender.outgoing.lock().unwrap().contains_key(&address));
+                let failure = one_failure(&capture, &address);
+                assert_eq!(failure["phase"], "connect");
+                assert_eq!(failure["failed_current"], "1");
+                assert_eq!(failure["queued_backlog_sample"], "0");
+                let queued = capture.records("pd_net_enqueue", &address);
+                assert_eq!(queued.len(), 1);
+                assert_eq!(failure["job_id"], queued[0]["job_id"]);
+                assert_eq!(
+                    failure["endpoint_generation"],
+                    queued[0]["endpoint_generation"]
+                );
+                assert!(capture.records("pd_net_discarded", &address).is_empty());
+                assert!(!format!("{:?}", capture.events.lock().unwrap())
+                    .contains("private-current-payload"));
+            },
+        );
     }
 
     #[test]
     fn failure_accounts_for_current_and_each_discarded_queued_message() {
-        with_diagnostics("failure_accounts_for_current_and_each_discarded_queued_message", |capture| {
-            let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = stalled.local_addr().unwrap().port();
-            let address = format!("tcp://127.0.0.1:{port}");
-            let (incoming, _) = mpsc::channel();
-            let sender = Sockets::with_timeouts("127.0.0.1", 0, incoming,
-                Duration::from_secs(1), IDLE_TIMEOUT).unwrap();
-            sender.send_coalesced("127.0.0.1", port, vec![ascii("current")]).unwrap();
-            let _held = accept_with_deadline(&stalled);
-            let retired = Arc::downgrade(&sender.outgoing.lock().unwrap()[&address].pending);
-            for value in 0..3 {
-                sender.send_coalesced("127.0.0.1", port, vec![ascii("backlog"), ascii(value)]).unwrap();
-            }
-            wait_until(|| !sender.outgoing.lock().unwrap().contains_key(&address)
-                && retired.upgrade().is_none());
-            let failure = one_failure(&capture, &address);
-            assert_eq!(failure["failed_current"], "1");
-            assert_eq!(failure["queued_backlog_sample"], "3");
-            let queued = capture.records("pd_net_enqueue", &address);
-            assert_eq!(queued.len(), 4);
-            assert_eq!(failure["job_id"], queued[0]["job_id"]);
-            let discarded = capture.records("pd_net_discarded", &address);
-            assert_eq!(discarded.len(), 3);
-            let expected: HashSet<_> = queued.iter().skip(1).map(|row| row["job_id"].clone()).collect();
-            let actual: HashSet<_> = discarded.iter().map(|row| row["job_id"].clone()).collect();
-            assert_eq!(actual, expected);
-            assert!(!actual.contains(&failure["job_id"]));
-            assert!(discarded.iter().all(|row| row["endpoint_generation"] == failure["endpoint_generation"]));
-        });
+        with_diagnostics(
+            "failure_accounts_for_current_and_each_discarded_queued_message",
+            |capture| {
+                let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = stalled.local_addr().unwrap().port();
+                let address = format!("tcp://127.0.0.1:{port}");
+                let (incoming, _) = mpsc::channel();
+                let sender = Sockets::with_timeouts(
+                    "127.0.0.1",
+                    0,
+                    incoming,
+                    Duration::from_secs(1),
+                    IDLE_TIMEOUT,
+                )
+                .unwrap();
+                sender
+                    .send_coalesced("127.0.0.1", port, vec![ascii("current")])
+                    .unwrap();
+                let _held = accept_with_deadline(&stalled);
+                let retired = Arc::downgrade(&sender.outgoing.lock().unwrap()[&address].pending);
+                for value in 0..3 {
+                    sender
+                        .send_coalesced("127.0.0.1", port, vec![ascii("backlog"), ascii(value)])
+                        .unwrap();
+                }
+                wait_until(|| {
+                    !sender.outgoing.lock().unwrap().contains_key(&address)
+                        && retired.upgrade().is_none()
+                });
+                let failure = one_failure(&capture, &address);
+                assert_eq!(failure["failed_current"], "1");
+                assert_eq!(failure["queued_backlog_sample"], "3");
+                let queued = capture.records("pd_net_enqueue", &address);
+                assert_eq!(queued.len(), 4);
+                assert_eq!(failure["job_id"], queued[0]["job_id"]);
+                let discarded = capture.records("pd_net_discarded", &address);
+                assert_eq!(discarded.len(), 3);
+                let expected: HashSet<_> = queued
+                    .iter()
+                    .skip(1)
+                    .map(|row| row["job_id"].clone())
+                    .collect();
+                let actual: HashSet<_> =
+                    discarded.iter().map(|row| row["job_id"].clone()).collect();
+                assert_eq!(actual, expected);
+                assert!(!actual.contains(&failure["job_id"]));
+                assert!(discarded
+                    .iter()
+                    .all(|row| row["endpoint_generation"] == failure["endpoint_generation"]));
+            },
+        );
     }
 
     #[test]
     fn sending_after_peer_exit_reports_current_job_and_keeps_other_peer_live() {
-        with_diagnostics("sending_after_peer_exit_reports_current_job_and_keeps_other_peer_live", |capture| {
-            let (incoming, received) = mpsc::channel();
-            let peer = Sockets::start("127.0.0.1", incoming).unwrap();
-            let port = peer.port();
-            let address = format!("tcp://127.0.0.1:{port}");
-            let (incoming, _) = mpsc::channel();
-            let sender = Sockets::with_timeouts("127.0.0.1", 0, incoming,
-                Duration::from_millis(100), IDLE_TIMEOUT).unwrap();
-            sender.send("127.0.0.1", port, vec![ascii("warmup")]).unwrap();
-            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), vec![ascii("warmup")]);
-            let (incoming, delivered) = mpsc::channel();
-            let healthy = Sockets::start("127.0.0.1", incoming).unwrap();
-            // The peer really completed ZMQ's handshake and received a message
-            // before its runtime/listener are closed.
-            drop(peer);
-            let mut failed = false;
-            for attempt in 0..6 {
-                sender.send("127.0.0.1", port, vec![ascii("after-exit"), ascii(attempt)]).unwrap();
+        with_diagnostics(
+            "sending_after_peer_exit_reports_current_job_and_keeps_other_peer_live",
+            |capture| {
+                let (incoming, received) = mpsc::channel();
+                let peer = Sockets::start("127.0.0.1", incoming).unwrap();
+                let port = peer.port();
+                let address = format!("tcp://127.0.0.1:{port}");
+                let (incoming, _) = mpsc::channel();
+                let sender = Sockets::with_timeouts(
+                    "127.0.0.1",
+                    0,
+                    incoming,
+                    Duration::from_millis(100),
+                    IDLE_TIMEOUT,
+                )
+                .unwrap();
+                sender
+                    .send("127.0.0.1", port, vec![ascii("warmup")])
+                    .unwrap();
+                assert_eq!(
+                    received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    vec![ascii("warmup")]
+                );
+                let (incoming, delivered) = mpsc::channel();
+                let healthy = Sockets::start("127.0.0.1", incoming).unwrap();
+                // The peer really completed ZMQ's handshake and received a message
+                // before its runtime/listener are closed.
+                drop(peer);
+                let mut failed = false;
+                for attempt in 0..6 {
+                    sender
+                        .send("127.0.0.1", port, vec![ascii("after-exit"), ascii(attempt)])
+                        .unwrap();
+                    let queued = capture.records("pd_net_enqueue", &address);
+                    let job = queued.last().expect(
+                        "diagnostics missing: an accepted PD message has no enqueue identity",
+                    )["job_id"]
+                        .clone();
+                    // Only one post-exit job may be outstanding. A scheduler delay
+                    // must not create a backlog or silently replace this endpoint.
+                    let outcome_deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while !["pd_net_local_send_ok", "pd_net_send_failed"]
+                        .iter()
+                        .any(|event| {
+                            capture
+                                .records(event, &address)
+                                .iter()
+                                .any(|row| row["job_id"] == job)
+                        })
+                    {
+                        assert!(
+                            std::time::Instant::now() < outcome_deadline,
+                            "diagnostics missing: accepted PD job {job} has no local send outcome"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if capture
+                        .records("pd_net_send_failed", &address)
+                        .iter()
+                        .any(|row| row["job_id"] == job)
+                    {
+                        failed = true;
+                        break;
+                    }
+                }
+                assert!(
+                    failed,
+                    "closed peer did not produce a bounded actual send failure"
+                );
+                wait_until(|| !sender.outgoing.lock().unwrap().contains_key(&address));
+                sender
+                    .send("127.0.0.1", healthy.port(), vec![ascii("healthy")])
+                    .unwrap();
+                assert_eq!(
+                    delivered.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    vec![ascii("healthy")]
+                );
+                let failure = one_failure(&capture, &address);
+                assert_eq!(failure["phase"], "send");
+                assert_eq!(failure["failed_current"], "1");
+                assert_eq!(failure["queued_backlog_sample"], "0");
                 let queued = capture.records("pd_net_enqueue", &address);
-                let job = queued.last().expect("diagnostics missing: an accepted PD message has no enqueue identity")["job_id"].clone();
-                // Only one post-exit job may be outstanding. A scheduler delay
-                // must not create a backlog or silently replace this endpoint.
-                let outcome_deadline = std::time::Instant::now() + Duration::from_secs(3);
-                while !["pd_net_local_send_ok", "pd_net_send_failed"].iter().any(|event|
-                    capture.records(event, &address).iter().any(|row| row["job_id"] == job))
-                {
-                    assert!(std::time::Instant::now() < outcome_deadline,
-                        "diagnostics missing: accepted PD job {job} has no local send outcome");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                if capture.records("pd_net_send_failed", &address).iter().any(|row| row["job_id"] == job) {
-                    failed = true;
-                    break;
-                }
-            }
-            assert!(failed, "closed peer did not produce a bounded actual send failure");
-            wait_until(|| !sender.outgoing.lock().unwrap().contains_key(&address));
-            sender.send("127.0.0.1", healthy.port(), vec![ascii("healthy")]).unwrap();
-            assert_eq!(delivered.recv_timeout(Duration::from_secs(1)).unwrap(), vec![ascii("healthy")]);
-            let failure = one_failure(&capture, &address);
-            assert_eq!(failure["phase"], "send");
-            assert_eq!(failure["failed_current"], "1");
-            assert_eq!(failure["queued_backlog_sample"], "0");
-            let queued = capture.records("pd_net_enqueue", &address);
-            assert!(queued.len() >= 2);
-            assert!(queued.iter().any(|row| row["job_id"] == failure["job_id"]));
-            let sent = capture.records("pd_net_local_send_ok", &address);
-            assert!(sent.iter().any(|row| row["job_id"] == queued[0]["job_id"]));
-            assert!(!sent.iter().any(|row| row["job_id"] == failure["job_id"]));
-            assert!(capture.records("pd_net_discarded", &address).is_empty());
-        });
+                assert!(queued.len() >= 2);
+                assert!(queued.iter().any(|row| row["job_id"] == failure["job_id"]));
+                let sent = capture.records("pd_net_local_send_ok", &address);
+                assert!(sent.iter().any(|row| row["job_id"] == queued[0]["job_id"]));
+                assert!(!sent.iter().any(|row| row["job_id"] == failure["job_id"]));
+                assert!(capture.records("pd_net_discarded", &address).is_empty());
+            },
+        );
     }
-
 
     #[test]
     fn preparation_identity_is_preserved_in_enqueue_and_local_send_diagnostics() {
-        with_diagnostics("preparation_identity_is_preserved_in_enqueue_and_local_send_diagnostics", |capture| {
-            let (incoming, received) = mpsc::channel();
-            let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
-            let (unused, _) = mpsc::channel();
-            let sender = Sockets::start("127.0.0.1", unused).unwrap();
-            let address = format!("tcp://127.0.0.1:{}", receiver.port());
-            let payload = b"private-preparation-payload";
-            let frames = vec![ascii("DecodeReady/1"), ascii("private-test-tag"),
-                Bytes::copy_from_slice(payload)];
-            let identity = ControlMessageIdentity::new(
-                crate::ready::ControlMessageKind::PreparationRevoke,
-                crate::ready::ControlNodeIdentity { instance: "wire-sender".into(),
-                    host: "127.0.0.1".into(), port: sender.port() },
-                Some("wire-recipient".into()),
-                ControlOperationIdentity::Preparation { epoch: 41,
-                    rid: "preparation-request".into(), request_generation: 43,
-                    residency_id: 47, ready_generation: 53,
-                    landing_id: "landing-resource-incarnation".into(),
-                    target_id: "target-resource-incarnation".into(),
-                    deadline_unix_ms: 123456789 }, payload);
-            sender.send_control("127.0.0.1", receiver.port(), frames.clone(), identity).unwrap();
-            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), frames);
-            // Receipt can precede either diagnostic; both must become observable.
-            wait_until(|| ["pd_net_enqueue", "pd_net_local_send_ok"].iter()
-                .all(|event| capture.records(event, &address).len() == 1));
-            let queued = capture.records("pd_net_enqueue", &address);
-            for event in ["pd_net_enqueue", "pd_net_local_send_ok"] {
-                let records = capture.records(event, &address);
-                assert_eq!(records.len(), 1);
-                let row = &records[0];
-                assert_eq!(row["job_id"], queued[0]["job_id"]);
-                assert_eq!(row["endpoint_generation"], queued[0]["endpoint_generation"]);
-                for (key, expected) in [
-                    ("message_kind", "PreparationRevoke"), ("operation_kind", "Preparation"),
-                    ("sender_instance", "wire-sender"), ("recipient_instance", "wire-recipient"),
-                    ("query_epoch", "41"), ("rid", "preparation-request"),
-                    ("request_generation", "43"), ("residency_id", "47"), ("ready_generation", "53"),
-                    ("preparation_landing_id", "landing-resource-incarnation"),
-                    ("preparation_target_id", "target-resource-incarnation"),
-                    ("preparation_deadline_unix_ms", "123456789"),
-                ] {
-                    assert_eq!(row.get(key).map(String::as_str), Some(expected),
+        with_diagnostics(
+            "preparation_identity_is_preserved_in_enqueue_and_local_send_diagnostics",
+            |capture| {
+                let (incoming, received) = mpsc::channel();
+                let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+                let (unused, _) = mpsc::channel();
+                let sender = Sockets::start("127.0.0.1", unused).unwrap();
+                let address = format!("tcp://127.0.0.1:{}", receiver.port());
+                let payload = b"private-preparation-payload";
+                let frames = vec![
+                    ascii("DecodeReady/1"),
+                    ascii("private-test-tag"),
+                    Bytes::copy_from_slice(payload),
+                ];
+                let identity = ControlMessageIdentity::new(
+                    crate::ready::ControlMessageKind::PreparationRevoke,
+                    crate::ready::ControlNodeIdentity {
+                        instance: "wire-sender".into(),
+                        host: "127.0.0.1".into(),
+                        port: sender.port(),
+                    },
+                    Some("wire-recipient".into()),
+                    ControlOperationIdentity::Preparation {
+                        epoch: 41,
+                        rid: "preparation-request".into(),
+                        request_generation: 43,
+                        residency_id: 47,
+                        ready_generation: 53,
+                        landing_id: "landing-resource-incarnation".into(),
+                        target_id: "target-resource-incarnation".into(),
+                        deadline_unix_ms: 123456789,
+                    },
+                    payload,
+                );
+                sender
+                    .send_control("127.0.0.1", receiver.port(), frames.clone(), identity)
+                    .unwrap();
+                assert_eq!(
+                    received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    frames
+                );
+                // Receipt can precede either diagnostic; both must become observable.
+                wait_until(|| {
+                    ["pd_net_enqueue", "pd_net_local_send_ok"]
+                        .iter()
+                        .all(|event| capture.records(event, &address).len() == 1)
+                });
+                let queued = capture.records("pd_net_enqueue", &address);
+                for event in ["pd_net_enqueue", "pd_net_local_send_ok"] {
+                    let records = capture.records(event, &address);
+                    assert_eq!(records.len(), 1);
+                    let row = &records[0];
+                    assert_eq!(row["job_id"], queued[0]["job_id"]);
+                    assert_eq!(row["endpoint_generation"], queued[0]["endpoint_generation"]);
+                    for (key, expected) in [
+                        ("message_kind", "PreparationRevoke"),
+                        ("operation_kind", "Preparation"),
+                        ("sender_instance", "wire-sender"),
+                        ("recipient_instance", "wire-recipient"),
+                        ("query_epoch", "41"),
+                        ("rid", "preparation-request"),
+                        ("request_generation", "43"),
+                        ("residency_id", "47"),
+                        ("ready_generation", "53"),
+                        ("preparation_landing_id", "landing-resource-incarnation"),
+                        ("preparation_target_id", "target-resource-incarnation"),
+                        ("preparation_deadline_unix_ms", "123456789"),
+                    ] {
+                        assert_eq!(row.get(key).map(String::as_str), Some(expected),
                         "actual {event} lost independently supplied preparation identity field {key}");
+                    }
                 }
-            }
-            let logged = format!("{:?}", capture.events.lock().unwrap());
-            assert!(!logged.contains("private-preparation-payload"));
-            assert!(!logged.contains("private-test-tag"));
-        });
+                let logged = format!("{:?}", capture.events.lock().unwrap());
+                assert!(!logged.contains("private-preparation-payload"));
+                assert!(!logged.contains("private-test-tag"));
+            },
+        );
     }
 
     #[test]
@@ -1282,5 +1613,256 @@ mod tests {
         assert_eq!(parse_uint(b"101", 100), None);
         assert_eq!(parse_uint(b"", 100), None);
         assert_eq!(parse_uint(b"4a", 100), None);
+    }
+
+    fn raw_push(port: u16) -> std::net::TcpStream {
+        let ready_body = b"\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH";
+        let mut ready = vec![0x04, ready_body.len() as u8];
+        ready.extend_from_slice(ready_body);
+        raw_peer(port, &ready)
+    }
+
+    fn raw_peer(port: u16, ready: &[u8]) -> std::net::TcpStream {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        raw_handshake(stream, ready)
+    }
+
+    fn raw_handshake(mut stream: std::net::TcpStream, ready: &[u8]) -> std::net::TcpStream {
+        use std::io::{Read, Write};
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut greeting = [0u8; 64];
+        greeting[0] = 0xff;
+        greeting[9] = 0x7f;
+        greeting[10] = 3;
+        greeting[12..16].copy_from_slice(b"NULL");
+        stream.write_all(&greeting).unwrap();
+        let mut server_greeting = [0u8; 64];
+        stream.read_exact(&mut server_greeting).unwrap();
+
+        stream.write_all(ready).unwrap();
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x04);
+        let mut body = vec![0u8; usize::from(header[1])];
+        stream.read_exact(&mut body).unwrap();
+        stream
+    }
+
+    fn assert_disconnected(stream: &mut std::net::TcpStream) {
+        use std::io::{ErrorKind, Read};
+
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) => {}
+            result => panic!("malformed peer was not disconnected: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_local_messages_preserve_the_connection_and_backlog() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = format!("tcp://127.0.0.1:{port}");
+        let (incoming, _) = mpsc::channel();
+        let sender = Sockets::start("127.0.0.1", incoming).unwrap();
+        sender
+            .send("127.0.0.1", port, vec![ascii("warmup")])
+            .unwrap();
+        let stream = accept_with_deadline(&listener);
+        // Hold the handshake so every message is queued before sending starts.
+        // Shared bodies exceed the byte budgets without allocating 64 MiB.
+        let chunk = Bytes::from(vec![0u8; 1 << 20]);
+        for frames in [
+            vec![],
+            vec![Bytes::new(); CONTROL_RECEIVE_LIMITS.max_frames + 1],
+            vec![chunk; CONTROL_RECEIVE_LIMITS.max_message_bytes / (1 << 20) + 1],
+        ] {
+            sender.send_coalesced("127.0.0.1", port, frames).unwrap();
+        }
+        for message in ["Cancel", "CancelAck"] {
+            sender
+                .send_coalesced("127.0.0.1", port, vec![ascii(message)])
+                .unwrap();
+        }
+        let pending = sender.outgoing.lock().unwrap()[&address].pending.clone();
+        assert_eq!(pending.lock().unwrap().len(), 5);
+
+        let ready = b"\x04\x1a\x05READY\x0bSocket-Type\x00\x00\x00\x04PULL";
+        let mut stream = raw_handshake(stream, ready);
+        let expected = b"\x00\x06warmup\x00\x06Cancel\x00\x09CancelAck";
+        let mut received = vec![0u8; expected.len()];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+        wait_until(|| pending.lock().unwrap().is_empty());
+
+        // A later retry also uses this stream after all reservations are freed.
+        sender
+            .send_coalesced("127.0.0.1", port, vec![ascii("CancelAck")])
+            .unwrap();
+        let mut retried = [0u8; 11];
+        stream.read_exact(&mut retried).unwrap();
+        assert_eq!(&retried, b"\x00\x09CancelAck");
+    }
+
+    #[test]
+    fn a_send_timeout_retires_the_partial_connection_before_retry() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (incoming, _) = mpsc::channel();
+        let sender = Sockets::with_timeouts(
+            "127.0.0.1",
+            0,
+            incoming,
+            Duration::from_secs(1),
+            IDLE_TIMEOUT,
+        )
+        .unwrap();
+        // Stop reading after the handshake to back up the TCP send buffer.
+        sender
+            .send("127.0.0.1", port, vec![Bytes::from(vec![0u8; 8 << 20])])
+            .unwrap();
+        let ready = b"\x04\x1a\x05READY\x0bSocket-Type\x00\x00\x00\x04PULL";
+        let mut stalled = raw_handshake(accept_with_deadline(&listener), ready);
+        let mut header = [0u8; 9];
+        stalled.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x02);
+        assert_eq!(u64::from_be_bytes(header[1..].try_into().unwrap()), 8 << 20);
+        wait_until(|| sender.outgoing.lock().unwrap().is_empty());
+
+        // The next control message must arrive on a new, fully handshaken stream.
+        sender
+            .send("127.0.0.1", port, vec![ascii("CancelAck")])
+            .unwrap();
+        let mut retried = raw_handshake(accept_with_deadline(&listener), ready);
+        let mut bytes = [0u8; 11];
+        retried.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"\x00\x09CancelAck");
+    }
+
+    #[test]
+    fn ready_at_the_handshake_limit_allows_larger_data_frames() {
+        use std::io::Write;
+
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let mut body = b"\x05READY\x0bSocket-Type\x00\x00\x00\x04PUSH\x01x".to_vec();
+        let metadata_len = 65536 - body.len() - 4;
+        body.extend_from_slice(&(metadata_len as u32).to_be_bytes());
+        body.resize(65536, b'x');
+        let mut ready = vec![0x06];
+        ready.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        ready.extend_from_slice(&body);
+        let mut stream = raw_peer(receiver.port(), &ready);
+
+        let payload = vec![42u8; 65537];
+        stream.write_all(&[0x02]).unwrap();
+        stream
+            .write_all(&(payload.len() as u64).to_be_bytes())
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![Bytes::from(payload)]
+        );
+    }
+
+    #[test]
+    fn receive_limits_apply_before_the_ready_handshake() {
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let mut header = vec![0x06];
+        header.extend_from_slice(&65537u64.to_be_bytes());
+        let mut stream = raw_peer(receiver.port(), &header);
+        assert_disconnected(&mut stream);
+        let (unused, _) = mpsc::channel();
+        let healthy = Sockets::start("127.0.0.1", unused).unwrap();
+        healthy
+            .send(
+                "127.0.0.1",
+                receiver.port(),
+                vec![ascii("after bad handshake")],
+            )
+            .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![ascii("after bad handshake")]
+        );
+    }
+
+    #[test]
+    fn invalid_frames_disconnect_only_the_offending_peer() {
+        use std::io::Write;
+
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let (unused, _) = mpsc::channel();
+        let healthy = Sockets::start("127.0.0.1", unused).unwrap();
+        let mut attacks = vec![b"CancelAck".to_vec()];
+        for length in [
+            CONTROL_RECEIVE_LIMITS.max_frame_bytes as u64 + 1,
+            u64::from_be_bytes(*b"ancelAck"),
+            u64::MAX,
+        ] {
+            let mut bytes = vec![0x02];
+            bytes.extend_from_slice(&length.to_be_bytes());
+            attacks.push(bytes);
+        }
+        attacks.push([0x01, 0x00].repeat(CONTROL_RECEIVE_LIMITS.max_frames + 1));
+        for (attempt, bytes) in attacks.into_iter().enumerate() {
+            let mut stream = raw_push(receiver.port());
+            stream.write_all(&bytes).unwrap();
+            // EOF/reset, not a timeout: the header is rejected without waiting
+            // for its claimed body and the malformed message is never delivered.
+            assert_disconnected(&mut stream);
+            let ack = crate::wire::cancellation_ack_frames(attempt as u64, "test-cache", 0);
+            healthy
+                .send("127.0.0.1", receiver.port(), ack.clone())
+                .unwrap();
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), ack);
+        }
+    }
+
+    #[test]
+    fn a_truncated_peer_stream_does_not_close_the_pull_socket() {
+        use std::io::Write;
+
+        let (incoming, received) = mpsc::channel();
+        let receiver = Sockets::start("127.0.0.1", incoming).unwrap();
+        let (unused, _) = mpsc::channel();
+        let healthy = Sockets::start("127.0.0.1", unused).unwrap();
+
+        // Complete a ZMTP 3.0 NULL + PUSH READY handshake over raw TCP, then
+        // send a truncated message frame and drop the stream so `PullSocket`
+        // observes a truncated frame error.
+        {
+            let mut stream = raw_push(receiver.port());
+
+            // Claim a 10-byte message frame but only transmit 2 bytes before EOF.
+            stream.write_all(&[0x00, 10, b'h', b'i']).unwrap();
+            stream.flush().unwrap();
+        }
+
+        for label in ["after-trunc-1", "after-trunc-2"] {
+            healthy
+                .send("127.0.0.1", receiver.port(), vec![ascii(label)])
+                .unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                vec![ascii(label)]
+            );
+        }
     }
 }

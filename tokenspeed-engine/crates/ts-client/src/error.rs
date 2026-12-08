@@ -68,7 +68,12 @@ pub enum Error {
     },
     /// The native owner did not retire within the explicit wait budget.
     #[error("request `{rid}` on engine {engine_index} is still retiring after {timeout:?} (nonce {retirement_nonce})")]
-    RetirementTimeout { rid: String, engine_index: u16, retirement_nonce: String, timeout: Duration },
+    RetirementTimeout {
+        rid: String,
+        engine_index: u16,
+        retirement_nonce: String,
+        timeout: Duration,
+    },
     /// The engines are gone; see [`StreamError`] for why.
     #[error("engines unavailable: {0}")]
     Unavailable(StreamError),
@@ -76,6 +81,7 @@ pub enum Error {
 
 /// Why a request's output stream ended without a finished output.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum StreamError {
     /// The consumer failed to drain a bounded Decode Ready stream.
     #[error("Decode Ready result consumer exceeded the pending token limit")]
@@ -94,6 +100,10 @@ pub enum StreamError {
     /// A matching executor skipped or overlapped the frontend token boundary.
     #[error("Decode Ready output sequence does not follow the acknowledged prefix")]
     ReadyOutputSequence,
+    /// This client explicitly cancelled the stream. Engine resource
+    /// retirement may still be in progress.
+    #[error("the request was cancelled by this client")]
+    Cancelled,
     /// An engine announced its shutdown. On this wire the announcement does
     /// not say which engine, and an engine group cannot serve with a rank
     /// missing, so every stream ends.

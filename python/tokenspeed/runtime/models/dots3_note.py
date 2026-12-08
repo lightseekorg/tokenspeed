@@ -372,6 +372,7 @@ class Dots3NoteAttention(nn.Module, ModelDecodeNumerics):
             * 1024,
             candidate_lens_cpu=candidates,
             slot_order=global_server_args_dict["dsa_slot_order"],
+            logits_dtype=leaf.indexer_logits_dtype,
         )
         return leaf.forward_sparse_prefill(
             q=query,
@@ -405,6 +406,7 @@ class Dots3NoteAttention(nn.Module, ModelDecodeNumerics):
             seq_lens_2d=meta._dsa_seq_lens_2d[num_extends * q_len :],
             plan=meta._dsa_plan,
             slot_order=global_server_args_dict["dsa_slot_order"],
+            logits_dtype=leaf.indexer_logits_dtype,
         )
 
     @break_point
@@ -554,6 +556,9 @@ class Dots3NoteDecoderLayer(DeepseekV3DecoderLayer):
         mlp = super().resolve_mlp(prefix)
         if self.is_moe_layer:
             mlp.gate = Dots3NoteRouter(mlp.gate)
+            # The fused router kernel rounds logits to the weight dtype;
+            # this router keeps them in FP32.
+            mlp.router_topk_fused = False
         return mlp
 
 

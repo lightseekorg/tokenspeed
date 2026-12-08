@@ -72,7 +72,7 @@ from tokenspeed.runtime.layers.attention.page_table import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 WORLD = 4
@@ -407,7 +407,7 @@ def _dsa_leaf(rank: int, index_k_format: str, *, max_model_len: int):
     backend.kernel_page_size = PAGE
     backend.device = "cpu"
     backend.data_type = torch.bfloat16
-    backend.kv_cache_dim = DIM
+    backend.kv_row_elements = DIM
     backend.index_head_dim = INDEX_HEAD_DIM
     backend.index_k_format = index_k_format
     backend.kvp_group = tuple(range(WORLD))

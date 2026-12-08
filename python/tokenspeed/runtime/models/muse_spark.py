@@ -124,6 +124,7 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
 from tokenspeed.runtime.layers.paged_attention import (
     PagedAttention,
+    RMSNormOutputGate,
     hf_sliding_window_to_window_left,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -133,7 +134,11 @@ from tokenspeed.runtime.layers.quantization.utils import (
 )
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    BaseCausalLM,
+    BaseTransformerModel,
+    RoutedExpertShape,
+)
 from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.muse_spark_audio import MuseSparkAudioTower
 from tokenspeed.runtime.models.muse_spark_monokernel import (
@@ -1243,25 +1248,33 @@ class MuseSparkAttention(nn.Module):
         normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
         ctx: ForwardContext,
         owned_global_rows: int | None,
-        project: bool,
+        heads_to_owners_rows: int | None,
     ) -> tuple[torch.Tensor, int | None, int]:
         """Attend over rows already passed through ``normalize``.
 
-        Without ``project`` the gated heads [rows, heads * head_dim] come back
-        unprojected, for the owner-side output projection
-        (``project_owned_heads``).
+        ``heads_to_owners_rows``: the global row count when the attention
+        heads go to the token owners, which project them
+        (``_heads_to_owners_applies``, ``_project_owned_heads``); returns this
+        rank's owned rows then. None projects here.
         ``normalized_fp8`` is the rows' per-row FP8 copy from their producer,
         or None.
         """
         # NVIDIA gathers owned rows into the projection; Iris projects them in place.
-        # Without ``project`` the forward runs on Iris owned rows
-        # (_heads_to_owners_applies needs an Iris state, which only gfx950
-        # prepares), never on the NVIDIA gathered rows.
+        # heads_to_owners runs on Iris owned rows (_heads_to_owners_applies
+        # needs an Iris state, which only gfx950 prepares), never on the
+        # NVIDIA gathered rows.
         gathered = owned_global_rows is not None and self.owned_projections is not None
+        heads_to_owners = heads_to_owners_rows is not None
+        owner_gate = None
         if owned_global_rows is not None and not gathered:
             projected = self.qkv_proj.project_owned_rows(normalized, owned_global_rows)
             iris = self.iris_state
             assert iris is not None
+            if heads_to_owners:
+                # The owner gates its own rows after the heads come back, so
+                # the exchange moves Q/K/V only (10240 of the 18432 columns).
+                # Copied now: the exchange frees the projection's buffer.
+                owner_gate = iris.owned_gate_columns(projected, owned_global_rows)
         if (
             owned_global_rows is not None
             and not gathered
@@ -1285,9 +1298,12 @@ class MuseSparkAttention(nn.Module):
                 self.rms_norm_eps,
                 self.q_scale,
                 payload=_collective_payload(ctx.forward_mode),
+                gate=not heads_to_owners,
             )
             prepared = self.attn.store_prepared(q, k, v, ctx)
             output = self.attn.attend(prepared.q, prepared.k, prepared.v, ctx)
+            if heads_to_owners:
+                return self._project_owned_heads(output, owner_gate, owned_global_rows)
             gated = False
         else:
             if gathered:
@@ -1300,7 +1316,17 @@ class MuseSparkAttention(nn.Module):
                     projected,
                     owned_global_rows,
                     payload=_collective_payload(ctx.forward_mode),
+                    gate=not heads_to_owners,
                 )
+                if heads_to_owners:
+                    q, k, v = qkv_gate.split(
+                        (self.q_size, self.kv_size, self.kv_size), dim=-1
+                    )
+                    return self._project_owned_heads(
+                        self.attn(q, k, v, positions, ctx),
+                        owner_gate,
+                        owned_global_rows,
+                    )
             elif normalized.shape[0] == 0:
                 return normalized.new_empty((0, self.hidden_size)), None, 1
             else:
@@ -1322,7 +1348,7 @@ class MuseSparkAttention(nn.Module):
                 positions,
                 ctx,
                 rmsnorm_output_gate=(
-                    (output_gate, self.rms_norm_eps) if gated else None
+                    RMSNormOutputGate(output_gate, self.rms_norm_eps) if gated else None
                 ),
             )
         if not gated:
@@ -1330,7 +1356,7 @@ class MuseSparkAttention(nn.Module):
             # One row normalizes and gates inside the output projection's GEMV.
             projection_out = (
                 self._acquire_projection_output(output)
-                if project
+                if not heads_to_owners
                 and output.shape[0] == 1
                 and mv_weightless_rmsnorm_gated_sigmoid_supported(
                     output,
@@ -1368,27 +1394,50 @@ class MuseSparkAttention(nn.Module):
                 None,
                 1,
             )
-        return self._project(output) if project else (output, None, 1)
+        if heads_to_owners:
+            # No QKVG exchange ran (all rows projected here): gated already.
+            return self._project_owned_heads(output, None, heads_to_owners_rows)
+        return self._project(output)
 
-    def project_owned_heads(self, heads: torch.Tensor, rows: int) -> torch.Tensor:
-        """Project this rank's gated heads of all rows on the token owners.
+    def _project_owned_heads(
+        self, heads: torch.Tensor, gate: torch.Tensor | None, rows: int
+    ) -> tuple[torch.Tensor, None, int]:
+        """Project this rank's heads of all rows on the token owners.
 
         The heads [rows, heads * head_dim] go to the token owners (an
-        all-to-all), and each owner projects its rows through the whole output
-        projection. Replaces the per-rank partial projection plus owned-row
-        reduce-scatter (``--owned-attention-output all-to-all``); a
+        all-to-all). With ``gate``, the owner's rows of every rank's gate
+        (``owned_gate_columns``), the heads come ungated and each owner
+        normalizes and gates its rows, writing the gated rows over ``gate``
+        in place (its values are gone afterwards); None means they are gated
+        already. Each owner then projects its rows through the whole output
+        projection. Replaces the per-rank partial projection plus
+        owned-row reduce-scatter (``--owned-attention-output all-to-all``); a
         summation-order change. Returns this rank's owned rows [ceil(rows /
         tp_size), hidden_size].
         """
-        # The decoder calls this only where _heads_to_owners_applies found the
-        # gathered weight and the layer's Iris state, which is this module's.
         gathered = self.iris_state.all_to_all_heads_to_owners(
             heads.reshape(rows, -1), rows
         )
-        return self.owned_output_proj(gathered)[0]
+        if gate is None:
+            return self.owned_output_proj(gathered)[0], None, 1
+        # One row per rank's heads: the same per-head tiles, so the same bits,
+        # as gating on the head ranks (BF16 payload; under int8-block16 the
+        # gate here was never encoded). The gated rows overwrite the gate's
+        # borrowed buffer (acquire_owned_gate) instead of new storage.
+        local_width = self.num_heads * self.head_dim
+        gated = weightless_rmsnorm_gated_sigmoid(
+            gathered.view(-1, local_width),
+            gate.view(-1, local_width),
+            self.num_heads,
+            self.head_dim,
+            self.rms_norm_eps,
+            pdl_enabled(),
+            out=gate.view(-1, local_width),
+        )
+        return self.owned_output_proj(gated.view_as(gathered))[0], None, 1
 
     def prepare_owned_output_weight(self) -> None:
-        """Gather the whole output projection for ``project_owned_heads``.
+        """Gather the whole output projection for ``_project_owned_heads``.
 
         Runs once the shards are loaded; a no-op unless
         ``--owned-attention-output all-to-all``.
@@ -1498,8 +1547,8 @@ OUTPUT_GAIN_OFFSET = 0.0
 RESIDUAL_GATE_EPS = 1e-3
 MUSE_OWNED_ROWS_MIN_TOKENS = 192
 MUSE_OWNED_QKVG_MIN_TOKENS = 2048
-# NVIDIA owns rows over NCCL from here; below it the split collectives cost more than they save.
-MUSE_NCCL_OWNED_ROWS_MIN_TOKENS = 4096
+# NVIDIA owns rows from here; below it the split collectives cost more than they save.
+MUSE_OWNED_PROJECTIONS_MIN_TOKENS = 2048
 # The owned-row layout serves forwards up to the prefill chunk the server is
 # configured for (--chunked-prefill-size), and at least 8192 rows. Startup
 # sizes three per-rank buffers from min(max forward tokens, that) full
@@ -3000,17 +3049,15 @@ class MuseSparkDecoderLayer(nn.Module):
                 attention_input_fp8,
                 ctx,
                 owned_global_rows if owned_qkvg else None,
-                not heads_to_owners,
+                owned_global_rows if heads_to_owners else None,
             )
-            if heads_to_owners:
-                attention_output = self.self_attn.project_owned_heads(
-                    attention_output, owned_global_rows
-                )
-            elif owned_global_rows is not None and iris is not None:
-                attention_output = iris.reduce_scatter_owned_rows(
-                    attention_output,
-                    payload=_collective_payload(ctx.forward_mode),
-                )
+            if owned_global_rows is not None and iris is not None:
+                # Heads sent to their owners come back as owned rows already.
+                if not heads_to_owners:
+                    attention_output = iris.reduce_scatter_owned_rows(
+                        attention_output,
+                        payload=_collective_payload(ctx.forward_mode),
+                    )
             elif (
                 self.self_attn.o_proj.tp_size > 1
                 and not self.self_attn.o_proj.reduce_results
@@ -3021,6 +3068,10 @@ class MuseSparkDecoderLayer(nn.Module):
                 pre_norm = self.pre_feedforward_layernorm
                 post_norm = self.post_attention_layernorm
                 alpha, beta = self.post_attention_residual_gate._gate_coefficients()
+                # Not a registry dispatch: the fused all-reduce + boundary
+                # kernels exchange through mailboxes on the Iris symmetric
+                # heap, which only the prepared state sizes and owns, so the
+                # state picks the kernel.
                 if iris is not None and iris.can_all_reduce_symmetric_boundary(
                     attention_output,
                     hidden_states,
@@ -3320,7 +3371,7 @@ class MuseSparkModel(BaseTransformerModel):
         mapping = self.mapping
         if self.owned_projections is not None:
             return (
-                rows >= MUSE_NCCL_OWNED_ROWS_MIN_TOKENS
+                rows >= MUSE_OWNED_PROJECTIONS_MIN_TOKENS
                 and not ctx.forward_mode.is_idle()
                 and not ctx.forward_mode.is_mixed()
                 and mapping.pp_size == 1
@@ -3817,7 +3868,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         backend = get_global_backend()
         group = mapping.attn.tp_group
         owned = self.model.owned_projections
-        if owned is not None and max_num_tokens >= MUSE_NCCL_OWNED_ROWS_MIN_TOKENS:
+        if owned is not None and max_num_tokens >= MUSE_OWNED_PROJECTIONS_MIN_TOKENS:
             rows = owned.local_rows(max_num_tokens)
             if owned.qkv is None:
                 _prepare_owned_projections(owned, self.model.layers[0], group, rows)
@@ -3940,6 +3991,14 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 _heads_refusal(
                     f"no owned-row layout for forwards of up to {max_num_tokens} tokens"
                 )
+            )
+        if heads_to_owners:
+            # Before the KV cache is sized: the owners' gate rows reuse it.
+            state.prepare_owned_gate()
+            gate = state.owned_gate
+            logger.info(
+                f"Muse owners' gate buffer for --owned-attention-output "
+                f"all-to-all: {gate.numel() * gate.element_size()} bytes a rank"
             )
         self.model.iris_state = state
         # Startup might not reduce any payload in the two-shot pull's window.
@@ -4200,21 +4259,41 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             num_groups=None,
         )
 
+    @classmethod
+    def get_routed_expert_shape(cls, config: MuseSparkConfig) -> RoutedExpertShape:
+        """Muse Spark's routed-expert shape, at its MoE-specific hidden and
+        intermediate widths (``moe_hidden_size``, ``moe_intermediate_size``)."""
+        return RoutedExpertShape(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.moe_hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+        )
+
     def get_input_embeddings(self) -> nn.Module:
         """The raw token embedding a block drafter borrows, before Muse's input norm."""
         return self.model.embed_tokens
 
     def resolve_logits_processor(self, config: MuseSparkConfig) -> LogitsProcessor:
+        """The processor over the head's group.
+
+        Under attention DP the head is replicated and read over the attention
+        TP group, where DP sampling splits its rows, unless
+        ``--lm-head-tp-size`` vocab-shards it over the LM-head group.
+        """
+        mapping = self.mapping
+        dp_lm_head_tp = mapping.attn.has_dp and mapping.lm_head.has_tp
+        head = mapping.lm_head if dp_lm_head_tp else mapping.attn
         return LogitsProcessor(
             config,
-            skip_all_gather=self.mapping.attn.has_dp,
+            skip_all_gather=mapping.attn.has_dp,
             do_argmax=False,
             logit_scale=config.output_multiplier,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
-            attn_tp_size=self.mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=dp_lm_head_tp,
         )
 
     def _log_dense_fp8_memory(self) -> None:
