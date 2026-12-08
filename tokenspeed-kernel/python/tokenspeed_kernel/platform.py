@@ -286,6 +286,10 @@ class PlatformInfo:
         2 GiB short of the device keeps that much free: past the cap it
         releases cached blocks and retries instead. Measured on gfx950, where
         2 GiB is 0.7% of the memory; a no-op elsewhere.
+
+        Args:
+            device_index: Index of the CDNA4 device whose per-process caching
+                allocator memory fraction is capped.
         """
         if not self.is_cdna4:
             return

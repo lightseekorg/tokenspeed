@@ -1164,10 +1164,11 @@ def reserve_v41_all_reduce_heap(
     These are the states that prepare_v41_all_reduce_buffers creates with the
     same arguments. Under attention DP the MoE token exchange also reserves
     its scratch: the most rows one forward gathers over the MoE group times
-    the hidden width plus 8, capped at IrisTokenExchange.MAX_ELEMENTS. The heap does not grow once created, and its creator
-    sizes it for one state only, so every group's staged buffers are reserved
-    up front, before anything (the decode monokernel) creates it. Groups with
-    a state already, as at the DSpark draft's call, reserve nothing.
+    the hidden width plus 8, capped at IrisTokenExchange.MAX_ELEMENTS. The
+    heap does not grow once created, and its creator sizes it for one state
+    only, so every group's staged buffers are reserved up front, before
+    anything (the decode monokernel) creates it. Groups with a state already,
+    as at the DSpark draft's call, reserve nothing.
 
     Args:
         mapping: The model's parallel mapping.

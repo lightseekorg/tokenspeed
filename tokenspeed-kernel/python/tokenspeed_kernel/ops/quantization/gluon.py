@@ -132,7 +132,18 @@ if current_platform().is_amd:
     def gluon_silu_and_mul_fp8_group32_ue8m0_gfx950(
         x: torch.Tensor, limit: float | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """SwiGLU and group-32 E4M3 quantization with UE8M0 scales in one launch."""
+        """SwiGLU and group-32 E4M3 quantization with UE8M0 scales in one launch.
+
+        Args:
+            x: BF16 ``[M, 2 * I]`` rows, gate columns then up columns, with a
+                contiguous last axis and ``I`` divisible by 32.
+            limit: Positive SwiGLU clamp (``min(gate, limit)``,
+                ``clamp(up, -limit, limit)``), or None for no clamp.
+
+        Returns:
+            E4M3 codes ``[M, I]`` of silu(gate) * up, and uint8 UE8M0 scales
+            ``[M, I / 32]``: one biased exponent per 32 consecutive codes.
+        """
         return launch_gluon_silu_and_mul_fp8_group32_ue8m0_gfx950(x, limit)
 
     @register_kernel(
@@ -159,6 +170,19 @@ if current_platform().is_amd:
 
         The swizzled and packed scale layouts, which gfx950 GEMMs do not read,
         keep the Triton kernel.
+
+        Args:
+            x: BF16 ``[M, K]`` rows with a contiguous last axis, K divisible
+                by 32.
+            weight: Contiguous BF16 ``[K]`` RMSNorm weight.
+            eps: Positive epsilon added to the row mean square.
+            scale_layout: ``"canonical"`` runs the Gluon kernel;
+                ``"swizzled"`` and ``"packed"`` go to the Triton kernel.
+
+        Returns:
+            BF16 normalized rows ``[M, K]``, their E4M3 codes ``[M, K]``, and
+            the UE8M0 scales of each 32 codes in ``scale_layout``: uint8
+            ``[M, K / 32]`` when canonical.
         """
         if scale_layout != "canonical":
             return triton_rmsnorm_fp8_group32_ue8m0(

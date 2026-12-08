@@ -146,7 +146,14 @@ def iris_symmetric_heap(group: dist.ProcessGroup, rank: int, device: torch.devic
 
 
 def iris_token_exchange_heap_bytes(max_elements: int, world_size: int) -> int:
-    """Heap bytes of a token exchange holding ``max_elements`` BF16 elements."""
+    """Heap bytes of a token exchange holding ``max_elements`` BF16 elements.
+
+    Args:
+        max_elements: BF16 element capacity of the exchange: the most
+            gathered rows times their width.
+        world_size: Number of ranks in the token-exchange group; it must match
+            the group passed to ``create_iris_token_exchange``.
+    """
     from tokenspeed_kernel.ops.communication._iris.token_exchange import (
         IrisTokenExchange,
     )
@@ -161,6 +168,13 @@ def create_iris_token_exchange(
 
     The heap must exist, with ``iris_token_exchange_heap_bytes`` reserved.
     Every rank of the group calls it.
+
+    Args:
+        group: Process group of the ranks that exchange rows.
+        rank: The calling process's rank within ``group``.
+        device: The calling rank's GPU.
+        max_elements: BF16 element capacity, the same value passed to
+            ``iris_token_exchange_heap_bytes`` for the reservation.
 
     Returns:
         The ``IrisTokenExchange``: ``all_gather(tensor, counts)`` and
@@ -182,6 +196,11 @@ def create_iris_row_shards(
 ) -> tuple[object, list[torch.Tensor], torch.Tensor, list[int]]:
     """Allocate uint8 row shards that every world rank can read, in a
     dedicated Iris heap; every world rank calls it with the same shapes.
+
+    Args:
+        shapes: One ``(rows, width)`` per shard: the rows each rank holds and
+            the row width in bytes (uint8 elements).
+        device: The calling rank's GPU, where it allocates its shards.
 
     Returns:
         ``(context, shards, bases, offsets)``; see ``iris_mxfp8_row_gather``.
