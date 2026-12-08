@@ -2,8 +2,9 @@ api_version: ci.tokenspeed.io/v1
 name: eval-minimax-m3.1-mxfp8-nvfp4-gsm8k-amd
 type: eval
 workflow_stage: model-test
-# Calibrate the EvalScope score before enabling post-submit gating.
+# Keep the full TP4/TP8 evaluation off pull-request CI.
 triggers:
+  - post-submit
   - manual
 model_sources:
   - python/tokenspeed/runtime/models/llama.py
@@ -68,3 +69,5 @@ eval:
     --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":16384}'
 report:
   github_step_summary: true
+# Full four-shot EvalScope GSM8K: TP4 1275/1319, TP8 1280/1319.
+score_threshold: 0.95

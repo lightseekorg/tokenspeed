@@ -45,13 +45,15 @@ Every task declares one `workflow_stage`:
 - `model-test` for model evaluation and performance tests
 
 MiniMax M3.1 AMD uses `ut-minimax-m3.1-amd` for the model, indexer, expert
-conversion and optional AITER provider tests. The manual
+conversion and optional AITER provider tests. The post-submit and manual
 `eval-minimax-m3.1-mxfp8-nvfp4-gsm8k-amd` task serves the target at TP4 or TP8
 on the corresponding MI35x runner and evaluates the complete GSM8K test
 split with EvalScope 1.11.1, four-shot prompts and greedy decoding. The task
 installs the optional pinned AITER/FlyDSL requirements after the shared ROCm
-setup. EvalScope score calibration is required before enabling an accuracy
-gate; scores from a different evaluator are not its calibration evidence.
+setup. The accuracy floor is 0.95, calibrated against full MI350X evaluations:
+TP4 scored 1275/1319 (96.664%) and TP8 scored 1280/1319 (97.043%). These
+same-evaluator results leave at least 1.66 percentage points of margin;
+scores from a different evaluator are not calibration evidence for this task.
 
 Only AMD workflows run the `import-check` stage, so its tasks must use AMD
 runner labels. Validation rejects other runner labels for that stage.
