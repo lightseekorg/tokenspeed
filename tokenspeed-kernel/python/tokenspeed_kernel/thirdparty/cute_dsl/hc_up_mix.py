@@ -117,8 +117,9 @@ def mix_epilogue(
 
 
 class HcUpMixKernel:
-    """SM100/SM103/SM107 HC4 (H2048/R256, H2560/R320): 2-CTA M256/N256/K64 Up GEMM and Mix.
+    """2-CTA M256/N256/K64 Up GEMM and Mix for SM100/SM103/SM107.
 
+    Supports HC4 with H2048/R256 and H2560/R320.
     Adapted from CUTLASS dense_gemm_persistent.py (CuTe DSL 4.8).
     Two independent X slots (~128 KiB) plus ``num_ab_stage`` A/B stages
     (32 KiB each) use ~288 KiB per CTA at 5 stages (SM107) and ~224 KiB at

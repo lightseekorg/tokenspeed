@@ -18,7 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""SM100/SM103/SM107 prefill Up GEMM plus four-branch Mix, with load-time weight packing."""
+"""Blackwell prefill Up GEMM plus four-branch Mix.
+
+Supports SM100, SM103 and SM107, with load-time weight packing.
+"""
 
 import threading
 from functools import cache
@@ -175,7 +178,8 @@ if _AVAILABLE:
         ):
             raise ValueError(
                 "prefill Up+Mix requires SM100/SM103/SM107, "
-                f"T>={min_rows}, HC4/H2048/R256 or HC4/H2560/R320 and aligned packed weights"
+                f"T>={min_rows}, HC4/H2048/R256 or HC4/H2560/R320 "
+                "and aligned packed weights"
             )
         with torch.cuda.device(normalized.device):
             projected = F.linear(normalized, projection_weight)[:, :projection_rows]
@@ -186,10 +190,11 @@ if _AVAILABLE:
             stream = int(torch.cuda.current_stream(normalized.device).cuda_stream)
             capacity = _cluster_capacity(normalized.device.index, stream)
             enable_pdl = pdl_enabled()
-            cap = torch.cuda.get_device_capability(normalized.device)
-            # SM100/SM103 cap dynamic SMEM at 228 KiB (3 stages ~224 KiB; 5 needs ~288 KiB).
-            num_ab_stage = 5 if cap == (10, 7) else 3
-            gpu_arch = f"sm_{cap[0]}{cap[1]}a"
+            capability = torch.cuda.get_device_capability(normalized.device)
+            # SM100/SM103 limit dynamic SMEM to 228 KiB: 3 stages use ~224 KiB,
+            # while 5 stages need ~288 KiB.
+            num_ab_stage = 5 if capability == (10, 7) else 3
+            gpu_arch = f"sm_{capability[0]}{capability[1]}a"
             key = (
                 normalized.device.index,
                 normalized.dtype,
