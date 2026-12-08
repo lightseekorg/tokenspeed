@@ -2189,9 +2189,12 @@ def build_device_side(
                 if server_args.distributed_timeout_seconds is not None
                 else DistributedConfig.distributed_timeout_seconds
             )
+            pack_bytes = 4 * words
+            # The capacity is a whole number of 16-byte LL units.
+            cap_bytes = -(-pack_bytes // 16) * 16
             one_hop = prepare_broadcast(
                 server_args.mapping.attn.tp_group,
-                -(-4 * words // 16) * 16,
+                cap_bytes,
                 # In-kernel waits end before the process groups' timeout.
                 int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9),
                 backend=None,
