@@ -356,6 +356,129 @@ async fn cancel_closes_a_silent_abort_stream_and_preserves_survivors_and_control
     assert_eq!(client.in_flight(), [0, 0]);
 }
 
+#[test]
+fn native_output_trace_records_only_verified_cpu_rows_with_their_request_identity() {
+    use std::collections::BTreeMap;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    };
+    use tracing::{
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+        Event, Metadata, Subscriber,
+    };
+
+    struct Fields<'a>(&'a mut BTreeMap<String, String>);
+    impl Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+    }
+    struct OutputEvents {
+        rows: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        next_span: AtomicU64,
+    }
+    impl Subscriber for OutputEvents {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "ts_client::native_output"
+        }
+        fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+            Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed))
+        }
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = BTreeMap::new();
+            event.record(&mut Fields(&mut fields));
+            if fields
+                .get("event")
+                .is_some_and(|value| value == "native_output_verified")
+            {
+                self.rows.lock().unwrap().push(fields);
+            }
+        }
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+    }
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(OutputEvents {
+        rows: rows.clone(),
+        next_span: AtomicU64::new(1),
+    });
+    let chunks = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+            engines[0].output("not-owned", 9, Some("length")).await;
+            collect(
+                client
+                    .generate(request("trace-owned", Some(2)))
+                    .await
+                    .unwrap(),
+            )
+            .await
+        });
+    assert_eq!(tokens(&chunks), [1, 2]);
+    let rows = rows.lock().unwrap();
+    assert_eq!(rows.len(), chunks.len());
+    for (row, chunk) in rows.iter().zip(&chunks) {
+        assert_eq!(row["rid"], "trace-owned");
+        assert_eq!(row["engine_index"], "0");
+        assert_eq!(row["output_ids"], format!("{:?}", chunk.output_ids));
+        assert_eq!(
+            row["completion_tokens"],
+            chunk.completion_tokens.to_string()
+        );
+    }
+}
+
+#[tokio::test]
+async fn abort_for_drain_keeps_native_owner_and_delivers_later_terminal() {
+    let (client, mut engines) = connect_silent(1).await;
+    let mut stream = client.generate(request("draining", None)).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    let first = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first.output_ids, [1]);
+    assert!(client.abort_for_drain("draining").await.unwrap());
+    assert_eq!(
+        engines[0].next_received().await,
+        EngineRequest::Abort(vec!["draining".into()])
+    );
+    assert_eq!(client.in_flight(), [1]);
+    assert!(
+        matches!(client.generate(request("draining", Some(1))).await,
+        Err(Error::DuplicateRequestId(rid)) if rid == "draining")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), stream.next())
+            .await
+            .is_err()
+    );
+    engines[0].output("draining", 2, Some("length")).await;
+    let terminal = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(terminal.output_ids, [2]);
+    assert_eq!(terminal.finish_reason.as_deref(), Some("length"));
+    assert_eq!(next(&mut stream).await, None);
+    assert_eq!(client.in_flight(), [0]);
+    assert!(!client.abort_for_drain("draining").await.unwrap());
+    assert_eq!(
+        tokens(&collect(client.generate(request("fresh", Some(1))).await.unwrap()).await),
+        [1]
+    );
+}
+
 #[tokio::test]
 async fn abort_closes_a_silent_stream_after_queued_outputs() {
     let (client, mut engines) = connect_silent(1).await;

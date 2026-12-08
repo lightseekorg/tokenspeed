@@ -104,6 +104,12 @@ Hooks must not retain GPU allocations after startup except in the memory
 saver's CPU-backed named regions, preserving zero occupancy on weights release
 and restoration on resume.
 
+Grammar masks are persistent executor buffers too: the grammar factory takes
+the executor's memory-saver adapter and allocates both eager and host-node
+masks in its runtime-state region. Captured readers keep the same address
+and contents across weights release/resume; no ordinary CUDA allocator
+segment may remain pinned by the mask.
+
 The node's shutdown handler records child failure with a plain flag and guards
 signal forwarding against reentry. A second failure signal can interrupt the
 first handler on the same Python thread: a threading event or logging lock there
@@ -201,7 +207,25 @@ request's asynchronous data-plane cleanup, native transfer or request-owned
 cache operation still owns the old admission. It does not reclaim an ID ahead
 of those fences. Reuse becomes possible only after all of them have retired.
 
+Ingress assigns each accepted admission its native identity before staging EPD
+readiness. Promotion preserves that identity while wrapping the existing room
+lease into the ordinary submission resources. Waiting and cancellation must not
+reach native retirement with an unassigned identity.
+
+The output processor owns latency collection at response boundaries, including
+terminal Ready errors. Admission must not take a second TTFT sample. An imported
+landing records its local KV-ready boundary through the same remote-prefill
+completion entry; wall-clock/monotonic timestamp pairs are sampled on that host,
+not reconstructed from another host's monotonic clock. Unsupported bootstrap
+logprob/top-k outputs remain rejected by the portable-request contract.
+
 ### Native retirement receipts
+
+Enrollment and removal of native owners are mirrored across a replica. An empty
+retirement registry contributes no extra collective to an ordinary round; this
+preserves the existing reply boundary for independent memory operations when a
+peer fails. An active registry still agrees every rank's release errors and
+resource votes before publishing any retirement certificate.
 
 A caller can request the optional request_retirement_v1 receipt with a bounded
 retirement_nonce. Omission requests no frontend receipt. The scheduler, forward

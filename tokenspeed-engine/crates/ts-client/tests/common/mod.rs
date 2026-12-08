@@ -386,11 +386,13 @@ pub fn start_as(
                 role,
             },
             received_tx,
-            commands_rx,
+            FakeEngineInbox {
+                commands: commands_rx,
+                push: push_rx,
+                kill: kill_rx,
+            },
             reply_gate,
             observed_nonces,
-            push_rx,
-            kill_rx,
         )
         .await;
     });
@@ -406,16 +408,25 @@ pub fn start_as(
     }
 }
 
+struct FakeEngineInbox {
+    commands: mpsc::UnboundedReceiver<Command>,
+    push: mpsc::UnboundedReceiver<Vec<Bytes>>,
+    kill: mpsc::UnboundedReceiver<Option<ts_wire::frames::ReadyOutputFailure>>,
+}
+
 async fn run(
     handshake_address: String,
     config: EngineConfig,
     received: mpsc::UnboundedSender<EngineRequest>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    inbox: FakeEngineInbox,
     control_replies: std::sync::Arc<tokio::sync::Semaphore>,
     admission_nonces: Arc<Mutex<HashMap<String, String>>>,
-    mut push: mpsc::UnboundedReceiver<Vec<Bytes>>,
-    mut kill: mpsc::UnboundedReceiver<Option<ts_wire::frames::ReadyOutputFailure>>,
 ) {
+    let FakeEngineInbox {
+        mut commands,
+        mut push,
+        mut kill,
+    } = inbox;
     let EngineConfig {
         index,
         dp_rank,

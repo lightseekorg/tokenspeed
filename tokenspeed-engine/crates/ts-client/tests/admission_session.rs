@@ -88,7 +88,7 @@ async fn a_seal_waits_for_the_exact_registered_native_proof() {
     let scope = session("cancelled");
     let result = client.seal_request_admission(0, scope.clone());
     tokio::pin!(result);
-    let sent = (tokio::select! { _=&mut result=>panic!("no native proof yet"),message=engines[0].next_received()=>message });
+    let sent = tokio::select! { _=&mut result=>panic!("no native proof yet"),message=engines[0].next_received()=>message };
     let EngineRequest::SealAdmission(request) = sent else {
         panic!("a separate seal, never a replay")
     };

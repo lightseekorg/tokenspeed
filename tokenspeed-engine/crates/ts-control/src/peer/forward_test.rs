@@ -248,6 +248,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
                 tokens: (1..=133).collect(),
                 max_new_tokens: 1,
                 max_cached_prefix_tokens: i32::MAX,
+                imported_ready: false,
             }])
             .unwrap();
         scheduler
@@ -407,6 +408,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         tokens: (1..=133).collect(),
         max_new_tokens: 4,
         max_cached_prefix_tokens: i32::MAX,
+        imported_ready: false,
     };
     let event = |kind, id: &str, tokens| ForwardEvent {
         kind,

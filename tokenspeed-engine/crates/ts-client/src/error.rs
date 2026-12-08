@@ -69,9 +69,13 @@ pub enum Error {
     /// The native owner did not retire within the explicit wait budget.
     #[error("request `{rid}` on engine {engine_index} is still retiring after {timeout:?} (nonce {retirement_nonce})")]
     RetirementTimeout {
+        /// External request ID whose native retirement remains unconfirmed.
         rid: String,
+        /// Native engine selected for this request attempt.
         engine_index: u16,
+        /// Immutable nonce of the pending request attempt.
         retirement_nonce: String,
+        /// Explicit caller budget used while waiting for the receipt.
         timeout: Duration,
     },
     /// The engines are gone; see [`StreamError`] for why.

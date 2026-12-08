@@ -43,6 +43,7 @@ from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
 from tokenspeed.runtime.execution.device import DeviceHandle, DeviceRole
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.types import PlannedForward
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def _execute(handle, plan, planned):
@@ -290,7 +291,10 @@ def test_an_unrecognized_transfer_peer_is_refused():
         _handle([], SimpleNamespace())
 
 
-def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_round():
+@pytest.mark.parametrize("capture_next_input_ids", [False, True])
+def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_round(
+    capture_next_input_ids,
+):
     """Prefill bootstrap completes the drafter round before copying
     ``future_input_map`` and recording the result fence, so KV and bootstrap
     candidates (such as EAGLE-Harness's verify tree) are both covered by
@@ -372,6 +376,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         spec_algo="eagle_harness",
         spec_num_tokens=3,
         grammar_backend="none",
+        requires_forward_coordination=False,
     )
     executor.forward_step = _ForwardStep()
     executor.drafter = _Drafter()
@@ -380,8 +385,8 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     executor.nan_guard = SimpleNamespace(reset=lambda _bs: None, flags_cpu=None)
     executor.request_ends = torch.zeros(4, dtype=torch.bool)
     executor.token_to_kv_pool = None
-    executor.memory_saver_adapter = SimpleNamespace(
-        named_region=lambda _name: nullcontext()
+    executor.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
     )
     executor._cache_runtime_contract = SimpleNamespace(
         group_specs=(SimpleNamespace(group_id="kv", attn_kind="full"),),
@@ -441,7 +446,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     result = executor.execute_forward_op(
         forward_op,
         sampling_params_list=[SimpleNamespace()],
-        capture_next_input_ids=True,
+        capture_next_input_ids=capture_next_input_ids,
         ngram_inputs=None,
         request_history_seeds=None,
         input_logprob_plan=None,
@@ -450,8 +455,13 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         admission_ids=[1],
     )
 
-    assert result.next_input_ids is not None
-    assert result.next_input_ids.tolist() == [[11, 22, 33]]
-    assert trace.index("finish_round") < trace.index("complete_round")
-    assert trace[-1] == "record_event"
-    assert trace.index("complete_round") < len(trace) - 1
+    if capture_next_input_ids:
+        assert result.next_input_ids is not None
+        assert result.next_input_ids.tolist() == [[11, 22, 33]]
+        assert trace.index("finish_round") < trace.index("complete_round")
+        assert trace[-1] == "record_event"
+        assert trace.index("complete_round") < len(trace) - 1
+    else:
+        assert result.next_input_ids is None
+        assert "finish_round" in trace
+        assert "complete_round" not in trace

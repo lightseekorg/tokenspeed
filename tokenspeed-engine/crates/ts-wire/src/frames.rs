@@ -48,6 +48,7 @@ use crate::{ReadyCancel, ReadyClaim, ReadyNotice};
 
 /// Permit the executor named in an independently confirmed Ready claim.
 pub const REQ_TYPE_EXECUTOR_ACCEPTED: u8 = 0x04;
+/// Handshake capability for sending executor acceptance.
 pub const REQUEST_EXECUTOR_ACCEPTED: &str = "executor_accepted";
 /// Pause new peer pulls while local generation and cleanup continue.
 pub const REQ_TYPE_READY_PAUSE: u8 = 0x05;

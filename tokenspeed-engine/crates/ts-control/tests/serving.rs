@@ -31,7 +31,7 @@ use std::{
     ffi::CString,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, Once, PoisonError,
     },
     thread,
@@ -327,6 +327,44 @@ type ExecutedPlan = (usize, Vec<String>, Vec<CacheOpView>);
 /// prefix it started behind.
 type PrefillRow = (usize, String, i32);
 
+/// Only the missing GPU completion query is controlled; the scheduler, wire,
+/// request owners and replica agreement remain the normal serving fixture.
+#[derive(Default)]
+struct ControlledReplay {
+    armed: AtomicBool,
+    issued: AtomicU64,
+    completed: AtomicU64,
+    releases: Mutex<Vec<(String, u64)>>,
+    fail_on_release: Option<String>,
+    failed: AtomicBool,
+}
+
+impl ControlledReplay {
+    fn arm(&self) {
+        self.completed
+            .store(self.issued.load(Ordering::Acquire), Ordering::Release);
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn release_id(&self, rid: &str) -> Option<u64> {
+        self.releases
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id == rid)
+            .map(|(_, fence)| *fence)
+    }
+}
+
+struct ReleaseReplayOnDrop(Vec<Arc<ControlledReplay>>);
+impl Drop for ReleaseReplayOnDrop {
+    fn drop(&mut self) {
+        for progress in &self.0 {
+            progress.armed.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Stands in for the device: results are ready when the forward returns,
 /// and a cache op is acknowledged once, on the first poll after it ran or
 /// `ack_polls` polls later, and never while `ack_gate` is closed.
@@ -345,9 +383,6 @@ struct FakeDevice {
     release_gate: Option<Arc<Gate>>,
     release_waiting: Option<Arc<AtomicUsize>>,
     release_witness: Option<Arc<AtomicUsize>>,
-    /// This rank; PD names it as a sender of a request's KV.
-    rank: usize,
-    last_admission: u64,
     /// Tokens generated per request so far.
     generated: HashMap<String, i32>,
     /// Each released request with the tokens it was given.
@@ -364,6 +399,7 @@ struct FakeDevice {
     ack_polls: usize,
     /// The replay polls a retirement waits after the first, or disabled.
     replay_ack_polls: Option<usize>,
+    controlled_replay: Option<Arc<ControlledReplay>>,
     replay_pending: VecDeque<(u64, usize)>,
     replay_completed: u64,
     /// Cache-event polls so far.
@@ -1020,8 +1056,12 @@ impl DataPlane for FakeDevice {
             );
         }
         if let Some(id) = dispatch.retirement_id {
-            self.replay_pending
-                .push_back((id, self.replay_ack_polls.unwrap()));
+            if let Some(progress) = &self.controlled_replay {
+                progress.issued.store(id, Ordering::Release);
+            } else {
+                self.replay_pending
+                    .push_back((id, self.replay_ack_polls.unwrap()));
+            }
         }
         let forward = dispatch.forward;
         if let Some(directory) = &self.metrics_dir {
@@ -1193,10 +1233,20 @@ impl DataPlane for FakeDevice {
     }
 
     fn replay_retirement_enabled(&self) -> bool {
-        self.replay_ack_polls.is_some()
+        self.replay_ack_polls.is_some() || self.controlled_replay.is_some()
     }
 
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        if let Some(progress) = &self.controlled_replay {
+            if progress.failed.load(Ordering::Acquire) {
+                return Err(DataPlaneError("injected replay completion failure".into()));
+            }
+            return Ok(if progress.armed.load(Ordering::Acquire) {
+                progress.completed.load(Ordering::Acquire)
+            } else {
+                progress.issued.load(Ordering::Acquire)
+            });
+        }
         for (_, polls_left) in &mut self.replay_pending {
             *polls_left = polls_left.saturating_sub(1);
         }
@@ -1216,8 +1266,24 @@ impl DataPlane for FakeDevice {
         retirement_id: Option<u64>,
     ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError> {
         if let Some(id) = retirement_id {
-            self.replay_pending
-                .push_back((id, self.replay_ack_polls.unwrap()));
+            if let Some(progress) = &self.controlled_replay {
+                progress.issued.store(id, Ordering::Release);
+                progress
+                    .releases
+                    .lock()
+                    .unwrap()
+                    .extend(rids.iter().cloned().map(|rid| (rid, id)));
+                if progress
+                    .fail_on_release
+                    .as_ref()
+                    .is_some_and(|failed| rids.contains(failed))
+                {
+                    progress.failed.store(true, Ordering::Release);
+                }
+            } else {
+                self.replay_pending
+                    .push_back((id, self.replay_ack_polls.unwrap()));
+            }
         }
         let (done, completion) = std::sync::mpsc::channel();
         if self.release_disconnect {
@@ -2175,6 +2241,7 @@ struct Setup {
     host_l2_rank: Option<usize>,
     /// Polls each rank waits to complete recurrent State retirement.
     replay_ack_polls: Option<fn(usize) -> usize>,
+    controlled_replays: Vec<Arc<ControlledReplay>>,
     /// A rank whose device refuses a weight load.
     weight_update_failure_rank: Option<usize>,
     /// A test-only callback for real host failures after the device load.
@@ -2519,10 +2586,9 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .flatten(),
         release_waiting: setup.release_waiting.clone(),
         release_witness: setup.release_witness.clone(),
-        rank,
-        last_admission: 0,
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
+        controlled_replay: setup.controlled_replays.get(rank).cloned(),
         ack_gate: if setup.held_cache_acks {
             Gate::closed()
         } else {
@@ -2941,11 +3007,13 @@ fn run_scripted_live(
             )
         })
         .collect();
+    drive(&observed, &stop);
+    // As in the ordinary live runner, the shutdown budget starts after the
+    // driver requests stop; its own real operation deadlines remain separate.
     let deadline = std::time::Instant::now()
         + setup
             .scripted_rank_timeout
             .unwrap_or(Duration::from_secs(60));
-    drive(&observed, &stop);
     for _ in 0..world {
         if outcomes
             .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
@@ -11160,6 +11228,7 @@ async fn service_drain_refuses_a_frozen_scheduler_and_can_be_retried_after_resum
 #[test]
 fn service_drain_refuses_mutating_controls_until_accepted_work_finishes() {
     let release = ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+        transition_id: None,
         rid: None,
         http_worker_ipc: None,
         tags: Some(vec!["weights".to_owned()]),
@@ -11240,6 +11309,7 @@ fn service_drain_waits_for_dp_intent_then_allows_memory_release_without_readmiss
     let release = || {
         EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
             ReleaseMemoryOccupationReqInput {
+                transition_id: None,
                 rid: None,
                 http_worker_ipc: None,
                 tags: Some(vec!["weights".to_owned()]),
@@ -11249,6 +11319,7 @@ fn service_drain_waits_for_dp_intent_then_allows_memory_release_without_readmiss
     let wake = || {
         EngineRequest::Control(Box::new(ControlRequest::ResumeMemoryOccupation(
             ResumeMemoryOccupationReqInput {
+                transition_id: None,
                 rid: None,
                 http_worker_ipc: None,
                 tags: Some(vec!["weights".to_owned()]),
@@ -12233,6 +12304,8 @@ fn metadata_demotion_ack_precedes_the_next_forward() {
             replies: replies.clone(),
             finished: Arc::new(Mutex::new(Vec::new())),
             outputs: Arc::new(Mutex::new(Vec::new())),
+            retired: Arc::new(Mutex::new(Vec::new())),
+            release_witness: None,
         };
         let spec = RankSpec {
             rank: 0,
@@ -12244,7 +12317,7 @@ fn metadata_demotion_ack_precedes_the_next_forward() {
             addresses,
             scheduler_observer: None,
         };
-        run_rank(spec, device, None, || frontend, &AtomicBool::new(false)).unwrap();
+        run_rank(spec, device, None, |_| frontend, &AtomicBool::new(false)).unwrap();
         assert!(!plans.lock().unwrap().is_empty());
         assert_eq!(replies.lock().unwrap().len(), 2);
     }
@@ -12668,5 +12741,164 @@ fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
             }
         }
         assert_eq!(owners, engines);
+    }
+}
+
+async fn wait_for_python_release_and_replay_marker(
+    engine: &Engine,
+    progress: &[Arc<ControlledReplay>],
+    rid: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if progress.iter().enumerate().all(|(rank, replay)| {
+                replay.release_id(rid).is_some()
+                    && engine
+                        .released_on(rank)
+                        .iter()
+                        .any(|(released, _)| released == rid)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the real data-plane release must return before the GPU marker is opened");
+}
+
+async fn round_trip_replay_observation(engine: &Engine) {
+    // Two real control replies bracket a complete serving-loop round. This
+    // makes premature publication visible without a negative timing sleep.
+    for _ in 0..2 {
+        let _ = control(
+            engine,
+            ControlRequest::IsSleeping(IsSleepingReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_receipts_wait_for_each_replay_marker_but_not_later_requests() {
+    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+        let progress = (0..2)
+            .map(|_| Arc::new(ControlledReplay::default()))
+            .collect::<Vec<_>>();
+        let engine = start_ranks_with(
+            layout,
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                controlled_replays: progress.clone(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let _release_on_drop = ReleaseReplayOnDrop(progress.clone());
+        engine.client.enable_request_retirement(8).unwrap();
+        for replay in &progress {
+            replay.arm();
+        }
+        let mut old = request("replay-old", 16, budget(2));
+        old.retirement_nonce = Some("replay-old-attempt".into());
+        let (stream, old_ticket) = engine
+            .client
+            .generate_with_retirement(old.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokens(&collect(stream).await), [1000, 1001]);
+        wait_for_python_release_and_replay_marker(&engine, &progress, "replay-old").await;
+        let mut newer = request("replay-newer", 16, budget(2));
+        newer.retirement_nonce = Some("replay-newer-attempt".into());
+        let (stream, newer_ticket) = engine.client.generate_with_retirement(newer).await.unwrap();
+        assert_eq!(tokens(&collect(stream).await), [1000, 1001]);
+        wait_for_python_release_and_replay_marker(&engine, &progress, "replay-newer").await;
+        round_trip_replay_observation(&engine).await;
+        assert!(matches!(
+            old_ticket.wait(Duration::ZERO).await,
+            Err(ts_client::Error::RetirementTimeout { .. })
+        ));
+        assert!(matches!(
+            engine.client.generate_with_retirement(old).await,
+            Err(ts_client::Error::DuplicateRequestId(_))
+        ));
+        let first = progress[0].release_id("replay-old").unwrap();
+        progress[0].completed.store(first, Ordering::Release);
+        round_trip_replay_observation(&engine).await;
+        assert!(matches!(
+            old_ticket.wait(Duration::ZERO).await,
+            Err(ts_client::Error::RetirementTimeout { .. })
+        ));
+        for replay in &progress {
+            let old_id = replay.release_id("replay-old").unwrap();
+            assert!(replay.release_id("replay-newer").unwrap() > old_id);
+            replay.completed.store(old_id, Ordering::Release);
+        }
+        let proof = old_ticket.wait(Duration::from_secs(2)).await.unwrap();
+        assert!(proof.is_valid());
+        assert_eq!(proof.replica_ranks, [0, 1]);
+        assert_eq!(proof.retirement_nonce, "replay-old-attempt");
+        assert!(matches!(
+            newer_ticket.wait(Duration::ZERO).await,
+            Err(ts_client::Error::RetirementTimeout { .. })
+        ));
+        for replay in &progress {
+            replay.completed.store(
+                replay.release_id("replay-newer").unwrap(),
+                Ordering::Release,
+            );
+        }
+        let newer_proof = newer_ticket.wait(Duration::from_secs(2)).await.unwrap();
+        assert!(newer_proof.is_valid());
+        assert_eq!(engine.client.next_retired_notice().await.unwrap(), proof);
+        assert_eq!(
+            engine.client.next_retired_notice().await.unwrap(),
+            newer_proof
+        );
+    }
+}
+
+#[test]
+fn native_replay_query_failure_never_becomes_a_retirement_receipt() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let (world, _, _) = layout.sizes();
+        let failed_rank = world - 1;
+        let progress = (0..world)
+            .map(|rank| {
+                Arc::new(ControlledReplay {
+                    fail_on_release: (rank == failed_rank).then(|| "replay-error".to_owned()),
+                    ..ControlledReplay::default()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut input = request("replay-error", 16, budget(2));
+        input.retirement_nonce = Some("replay-error-attempt".into());
+        let mut script = vec![Vec::new(); 100];
+        script[0].push(EngineRequest::Add(Box::new(input)));
+        let ranks = run_scripted(
+            layout,
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                controlled_replays: progress,
+                scripted_rank_timeout: Some(Duration::from_secs(10)),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        assert!(ranks[failed_rank]
+            .outcome
+            .as_ref()
+            .is_err_and(|error| error.contains("injected replay completion failure")));
+        assert!(ranks[failed_rank]
+            .released
+            .iter()
+            .any(|(rid, _)| rid == "replay-error"));
+        assert!(ranks.iter().all(|rank| rank.retired.is_empty()));
     }
 }

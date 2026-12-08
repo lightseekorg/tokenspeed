@@ -717,6 +717,7 @@ impl Shared {
     }
 
     fn dispatch(self: &Arc<Self>, batch: BatchTokenIDOutSlim) {
+        let output_engine_index = batch.engine_index;
         let slot = batch
             .engine_index
             .checked_sub(i64::from(self.first_engine_index))
@@ -815,6 +816,23 @@ impl Shared {
             pending.cached_tokens = chunk.cached_tokens;
             pending.reasoning_tokens = chunk.reasoning_tokens;
             pending.spec_verify_ct = chunk.spec_verify_ct;
+            // Observe the verified CPU row, before the consumer can close its stream.
+            // This opt-in trace establishes no delivery or resource-retirement proof.
+            tracing::trace!(
+                target: "ts_client::native_output",
+                event = "native_output_verified",
+                rid = rid.as_str(),
+                engine_index = output_engine_index,
+                registered_engine_index = self.engines[pending.engine].info.index,
+                observer_id = slot.map(|slot| self.engines[slot].info.ready.retirement_instance_id.as_str()),
+                request_generation = pending.generation,
+                claim = ?pending.claim,
+                output_ids = ?chunk.output_ids,
+                prompt_tokens = chunk.prompt_tokens,
+                completion_tokens = chunk.completion_tokens,
+                cached_tokens = chunk.cached_tokens,
+                finish_reason = chunk.finish_reason.as_deref(),
+            );
             if let Err(error) = pending.tx.send(Ok(chunk)) {
                 discarded.push(error.0);
             }
@@ -1832,6 +1850,13 @@ impl EngineClient {
     /// `"abort"` chunk. Returns `false` if the request is not in flight.
     pub async fn abort(&self, rid: &str) -> Result<bool> {
         self.end_local(rid, false).await
+    }
+
+    /// Send native cancellation while retaining the registered output to drain.
+    /// This does not synthesize a terminal result. The caller retains the stream
+    /// until a native terminal or an independently verified retirement proof.
+    pub async fn abort_for_drain(&self, rid: &str) -> Result<bool> {
+        self.abort_matching(rid, None).await
     }
 
     /// Cancel a request and finish its local stream with a cancellation error.

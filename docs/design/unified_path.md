@@ -78,6 +78,10 @@ batch runs next. A stable batch reuses its cached route and padding.
 
 ### One decode metadata path
 
+Live forwards and prefill-graph capture pass the executor's memory-saver adapter
+to the same managed cache-metadata builder. Its packed tables belong to the
+CPU-backed attention-state region and retain their storage across weights sleep.
+
 `AttentionBackend.refresh_decode_metadata(bs, actual_bs, req_pool_indices,
 seq_lens, *, forward_mode, block_tables, num_extends, for_graph_replay,
 **cache_kwargs)` is the ONLY way decode metadata is prepared:

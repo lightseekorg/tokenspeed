@@ -129,6 +129,7 @@ def validate(backend):
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
             enable_speculative_sampling=False,
+            enable_packed_verify=False,
             sampling_stream="per-request",
             logprob_order="torch",
             max_req_pool_size=4,

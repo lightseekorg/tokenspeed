@@ -54,6 +54,21 @@ local stream with a terminal chunk whose `finish_reason` is `"abort"`.
 `(rid, RequestCancelled)` in Python's `next_outputs()`. Both deliver the
 terminal result after queued chunks and preserve a concurrent result that
 closed the stream first. Use fresh request ids for subsequent submissions.
+Rust adapters that own native retirement observation can use
+abort_for_drain(rid) to send the same engine cancellation while retaining the
+registered output and in-flight ownership. This entry does not fabricate a
+terminal result; drain a native terminal or independently verify retirement
+before dropping the stream. Ready attempts retain their generation-scoped
+abort_ready_attempt entry. The abort and cancel contracts above are unchanged.
+For a bounded diagnostic run, enable the ts_client::native_output target at
+trace level in the embedding frontend's tracing filter. Each accepted CPU output
+row records its request ID, native engine identity, Ready claim, token IDs and
+sequence counters after identity and ordering checks. This trace is off at the
+usual info level and does not read GPU state. A record proves validation at the
+client boundary, not downstream delivery or resource retirement; those require
+the consumer result and native receipts. Token IDs can contain request content,
+so retain these logs only within the diagnostic run's evidence scope.
+
 See the
 [request lifecycle contract](../docs/design/event-loop.md#request-identity-and-submission-failures).
 

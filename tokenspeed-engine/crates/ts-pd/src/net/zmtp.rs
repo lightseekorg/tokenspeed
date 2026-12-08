@@ -24,7 +24,7 @@
 //! Cancelled or failed I/O must retire its connection: a partial TCP
 //! frame cannot be retried on the same stream. `net` owns that lifetime.
 
-use std::{io, sync::mpsc, time::Duration};
+use std::{io, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use tokio::{
@@ -348,21 +348,6 @@ async fn wait_after_accept_error(error: io::Error) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-}
-
-pub(super) async fn serve(
-    listener: TcpListener,
-    incoming: mpsc::Sender<Vec<Bytes>>,
-    limits: ReceiveLimits,
-    handshake_timeout: Duration,
-) {
-    serve_dispatch(
-        listener,
-        std::sync::Arc::new(move |frames| incoming.send(frames).is_ok()),
-        limits,
-        handshake_timeout,
-    )
-    .await;
 }
 
 pub(super) async fn serve_dispatch(

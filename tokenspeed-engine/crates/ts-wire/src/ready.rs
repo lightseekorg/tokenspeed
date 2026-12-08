@@ -24,13 +24,21 @@ wire_struct! {
     /// The immutable source-to-destination binding confirmed by the landing engine.
     #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
     pub struct ReadyClaim: array("ReadyClaim") {
+        /// External request ID, bound to the frontend attempt below.
         pub rid: String,
+        /// Immutable frontend attempt identity, including across request ID reuse.
         pub request_generation: u64,
+        /// Incarnation of the replica holding the landed request.
         pub landing_id: String,
+        /// Native admission of the request on the landing replica.
         pub residency_id: u64,
+        /// Landing replica's Ready revision for this residency.
         pub ready_generation: u64,
+        /// Unique token of the exclusive execution claim.
         pub claim_id: String,
+        /// Incarnation of the replica selected to execute the request.
         pub executor_id: String,
+        /// Native capacity reservation on the executor replica.
         pub reservation_id: u64,
     }
 }
@@ -40,8 +48,11 @@ wire_struct! {
     /// which claim owns it, the message also carries that exact binding.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ReadyCancel: array("ReadyCancel") {
+        /// External request ID of the attempt being cancelled.
         pub rid: String,
+        /// Exact frontend attempt; a reused request ID is a different attempt.
         pub request_generation: u64,
+        /// Exact execution binding, when the frontend has accepted a claim.
         pub claim: Option<ReadyClaim> = None,
     }
 }
@@ -51,7 +62,9 @@ wire_struct! {
     /// the landing may end that attempt without acquiring an executor.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ReadyOutputIdentity: array("ReadyOutputIdentity") {
+        /// Exact frontend attempt receiving this output.
         pub request_generation: u64,
+        /// Execution binding, absent before the landing accepts an executor.
         pub claim: Option<ReadyClaim> = None,
     }
 }
@@ -122,9 +135,13 @@ wire_struct! {
     /// A stage notification. Only an explicit ExecutorAccepted permits the first decode.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ReadyNotice: array("ReadyNotice") {
+        /// Native stage reported by this notification.
         pub kind: String,
+        /// Immutable request, landing and executor binding for this stage.
         pub claim: ReadyClaim,
+        /// Opaque, single-use route to the original frontend output stream.
         pub reply_route: String,
+        /// Exclusive sequence bound of the prefix published before handoff.
         pub prefix_end_seq: u64,
         /// Per-claim observations, present for a remote handoff.
         pub migration: Option<ReadyMigration> = None,

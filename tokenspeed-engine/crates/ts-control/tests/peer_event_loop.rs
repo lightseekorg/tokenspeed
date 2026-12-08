@@ -629,6 +629,8 @@ fn spawn_rank(
                 ep: None,
             },
             Subsystems {
+                ready: None,
+                admission_sessions: None,
                 transfer,
                 embeddings: None,
                 metrics: None,
@@ -733,6 +735,11 @@ fn blocked_peer_read_case(remappable: bool) {
             !self.pending.is_empty()
         }
         fn has_room(&self, _: u64) -> bool {
+            false
+        }
+        fn request_retirement_pending(&self, _: &str) -> bool {
+            // This fixture supplies PD events without owning DMA or rooms.
+            // The real peer READ worker owns the blocked transfer and its fence.
             false
         }
     }

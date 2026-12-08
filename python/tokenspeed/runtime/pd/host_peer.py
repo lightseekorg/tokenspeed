@@ -462,7 +462,13 @@ def build_host_peer(
             producer_options = {
                 key: value
                 for key, value in _kv_producer_options(
-                    server_args, draft_dtype=""
+                    server_args,
+                    draft_dtype="",
+                    plugin_runtime_config=(
+                        model_config.runtime_config is not None
+                        or draft_model_config is not None
+                        and draft_model_config.runtime_config is not None
+                    ),
                 ).items()
                 if key != "mha_decode_kernel_override"
             }

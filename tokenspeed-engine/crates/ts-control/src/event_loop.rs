@@ -1306,11 +1306,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             replay_completed,
         )?;
         let mut busy = self.agree_replay_retirements(replay_completed) || !messages.is_empty();
-        if stop && self.ready.is_some() {
+        if let Some(ready) = self.ready.as_mut().filter(|_| stop) {
             self.stop_after_drain = true;
             self.service_draining = true;
             self.service_drain_complete = false;
-            self.ready.as_mut().expect("Ready pool").begin_drain();
+            ready.begin_drain();
         }
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
@@ -1707,10 +1707,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if busy {
             held_spans.keep();
         }
-        if self.ready.is_some() && stop {
+        if let Some(ready) = self.ready.as_mut().filter(|_| stop) {
             self.stop_after_drain = true;
             self.service_draining = true;
-            self.ready.as_mut().expect("Ready pool").begin_drain();
+            ready.begin_drain();
         }
         if self.stop_after_drain {
             // A control-only drain must keep the native host alive until its
@@ -5236,6 +5236,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             };
                             admission.state.pd_timings =
                                 PdTimings::new(self.outputs.role(), Instant::now());
+                            // EPD may wait before register(), but its promoted admission
+                            // joins the same native owner and release fences as text.
+                            self.outputs.assign_admission(&mut admission.state);
+                            admission.spec.admission_id = admission.state.admission;
                             if let Some(metadata_bytes) =
                                 staged_bytes.filter(|_| admission.bootstrap.is_some())
                             {
@@ -5269,8 +5273,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                                 ));
                                 continue;
                             }
-                            self.outputs.assign_admission(&mut admission.state);
-                            admission.spec.admission_id = admission.state.admission;
                             let capacity = if self.ready.is_some() {
                                 // Reserve real landing resources before tracking the bootstrap
                                 // or acknowledging. All TP members must make the same promise.
@@ -5314,7 +5316,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                                 let result = if self.controls.admit_blocked() {
                                     Err((503, "Decode Ready admissions paused".into()))
                                 } else {
-                                    ready.track_input(&input)
+                                    ready.track_input(input)
                                 };
                                 if let Err((code, reason)) = result {
                                     self.refuse_admission(
@@ -5337,12 +5339,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                                         admission.state.admission,
                                     )
                                     .map_err(LoopError::Control)?;
-                            }
-                            if self.owns_frontend() {
-                                self.outputs.sample_ttft(
-                                    &mut admission.state,
-                                    admission.bootstrap.as_ref(),
-                                );
                             }
                             admissions.push(*admission);
                             room_leases.push(SubmissionResources {
@@ -5454,7 +5450,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         for _ in 0..crate::epd_admission::PER_ROUND {
             let Some(p) = gate.pop_ready() else { break };
             admissions.push(*p.admission);
-            leases.push(p.lease);
+            leases.push(SubmissionResources {
+                room: p.lease,
+                ..SubmissionResources::default()
+            });
         }
         self.register(admissions, leases, outputs, released)
     }
@@ -5738,6 +5737,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.retirements
                 .ended(enrollment, outcome)
                 .map_err(LoopError::Control)?;
+        }
+        // Enrollment and removal are replica-mirrored operations. With no
+        // owners there is nothing to vote on: an extra empty collective would
+        // lose a legacy memory-operation reply when its peer exits on failure.
+        if self.retirements.is_empty() {
+            return Ok(true);
         }
         let mut local = Vec::with_capacity(self.retirements.entries().len());
         for ((rid, admission), pending) in self.retirements.entries() {

@@ -2774,7 +2774,10 @@ claim even when both peers share a connection.
 Rank startup checks the Ready mode, fingerprint and shared secret across
 attention DP and the mirrored scheduler settings within each TP group.
 The fingerprint includes attention, dense, MoE, and LM-head partition sizes
-and the MoE communication backend. A deployment derives the same B for its
+and the MoE communication backend. It uses the same plugin execution-policy
+snapshot as L3, including the target or draft runtime-config marker even when
+there are no explicit plugin options. Checkpoint-owned and plugin-owned policies
+must not share a Ready identity. A deployment derives the same B for its
 DP replicas from common service arguments. Independently launched services
 may use different B values. Ranks sharing forward collectives also share
 the graph capture configuration, whose batch sizes depend on B.

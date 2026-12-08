@@ -146,7 +146,10 @@ impl Manifest {
     }
 }
 
-fn logical_slot_ranges(
+/// The ordinary PD block-table slot intervals, without allocating a slot vector.
+/// Empty intervals are permitted; sink and retained-window intervals never overlap.
+/// Callers validating an untrusted manifest must bound each interval before iteration.
+pub fn logical_slot_ranges(
     spec: &GroupSpec,
     prefix_len: i64,
     prompt_len: i64,

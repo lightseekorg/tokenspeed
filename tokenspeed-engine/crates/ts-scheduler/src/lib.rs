@@ -193,33 +193,51 @@ mod ffi {
     /// An unclaimed local landing, in publication order.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ReadyCandidate {
+        /// External request ID bound to this native admission.
         request_id: String,
+        /// Exact native admission on this scheduler.
         admission_id: u64,
+        /// Resident request-pool slot containing the landing.
         request_pool_index: i32,
+        /// Monotonic order of the Ready publication.
         ready_sequence: u64,
     }
 
     /// One native snapshot of the capacity available to the claim controller.
     #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
     struct ReadySupply {
+        /// Landed local requests eligible to be claimed.
         unclaimed: usize,
+        /// Resident imported requests that have not finished.
         imports: usize,
+        /// Bootstrap/submitted requests and pending native admission reservations.
         pending_admission: usize,
+        /// Currently available decode execution slots.
         free_execution: usize,
+        /// Imports and local claims not yet accepted for decode execution.
         preparing_local: usize,
+        /// Resident imports or local claims waiting for transfer retirement.
         preparing_cancelled: usize,
+        /// Whether cache pressure currently prevents new imports.
         imports_paused: bool,
+        /// Accepted claims waiting to start decode execution.
         accepted_waiting: usize,
+        /// Currently available request-pool slots.
         free_resident: usize,
     }
 
     /// The full native claim key. The source and destination have distinct admissions.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ReadyKey {
+        /// External request ID bound to this native admission.
         request_id: String,
+        /// Exact native admission on this scheduler.
         admission_id: u64,
+        /// Unique token of the exclusive execution claim.
         claim_id: String,
+        /// Incarnation of the replica selected for execution.
         executor_id: String,
+        /// Opaque capacity reservation identity on the target.
         reservation_id: String,
     }
 

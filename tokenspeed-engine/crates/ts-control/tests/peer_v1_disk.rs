@@ -398,6 +398,7 @@ fn req_spec(request_id: &str, tokens: Vec<i32>, peer_holder: &str) -> RequestSpe
         tokens,
         max_new_tokens: 1,
         max_cached_prefix_tokens: i32::MAX,
+        imported_ready: false,
     }
 }
 

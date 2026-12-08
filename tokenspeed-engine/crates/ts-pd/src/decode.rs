@@ -1263,7 +1263,7 @@ impl PendingRemotePrefill {
         for (index, rid) in rows.request_ids.iter().enumerate() {
             if self
                 .shared
-                .capture_ready_row(rid, &rows, index)
+                .capture_ready_row(rid, rows, index)
                 .map_err(RemotePrefillHandoverError::Staging)?
             {
                 continue;

@@ -26,6 +26,8 @@ use ts_control::ready::{Coordinator, Settings};
 use ts_pd::ready::{ControlMessageIdentity, HandoffId, ReadyShard, ReadyTransport, WriteReceipt};
 use ts_wire::{ReadyClaim, ReadyNotice};
 
+type ReleaseLog = Arc<Mutex<Vec<(String, i32)>>>;
+
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Default)]
@@ -37,7 +39,7 @@ struct Network {
     local_preference_ms: u64,
     writes: Vec<HandoffId>,
     landings: HashMap<u16, Arc<Mutex<Vec<Landing>>>>,
-    releases: HashMap<u16, Arc<Mutex<Vec<(String, i32)>>>>,
+    releases: HashMap<u16, ReleaseLog>,
     wires: HashMap<u16, Arc<Mutex<Wire>>>,
     hold_writes: bool,
     uncertain_write: bool,
@@ -482,10 +484,10 @@ fn worker_on_mesh(
             1,
             None,
             Role::Decode,
+            false,
             FinishLog {
                 enabled: false,
                 request_stats: false,
-                ttft_percentage: 0,
             },
             false,
             None,
@@ -1748,6 +1750,7 @@ fn production_gate_pending_dma_drain_allows_profile_stop_only() {
         EngineRequest::Control(Box::new(pause("abort"))),
         EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
             ReleaseMemoryOccupationReqInput {
+                transition_id: None,
                 rid: None,
                 http_worker_ipc: None,
                 tags: Some(vec!["kv_cache".into()]),
@@ -1886,6 +1889,7 @@ fn unknown_dma_without_service_drain(operation: UnknownDmaControl) {
                     .messages
                     .push(EngineRequest::Control(Box::new(
                         ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+                            transition_id: None,
                             rid: None,
                             http_worker_ipc: None,
                             tags: Some(vec!["kv_cache".into(), "weights".into()]),
@@ -2185,7 +2189,7 @@ fn ready_grammar_remote_import_replays_the_bootstrap_once() {
             .frontend_mut()
             .output
             .iter()
-            .any(|o| o.rid == "r9" && o.finish_reason.as_deref() == Some("stop")));
+            .any(|o| o.rid == "r9" && o.finish_reason == Some("stop")));
     }
 }
 

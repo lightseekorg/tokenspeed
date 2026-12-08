@@ -2694,3 +2694,82 @@ def test_dspark_adaptive_budget_buffers_survive_sleep_with_zero_ordinary_bytes()
             check=True,
             timeout=90,
         )
+
+
+def _check_grammar_masks_on_cuda(disable_capturable):
+    """Retained grammar masks survive growth, sleep and captured reads."""
+    from tokenspeed.runtime.grammar.capturable_grammar import create_grammar_runtime
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    retained = []
+    graphs = []
+    runtimes = []
+    for batch_size in (1, 4, 2):
+        runtime = create_grammar_runtime(
+            grammar_backend="xgrammar",
+            disable_capturable=disable_capturable,
+            is_nvidia=True,
+            max_bs=batch_size,
+            vocab_size=151936,
+            max_tokens_per_req=1,
+            device="cuda",
+            memory_saver_adapter=saver,
+        )
+        runtimes.append(runtime)
+        runtime.bitmask.fill_(42 + batch_size)
+        with saver.named_region("executor_inputs"):
+            output = torch.empty_like(runtime.bitmask)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), saver.cuda_graph(
+            graph, pool=None, stream=stream, tag="cuda_graph"
+        ):
+            output.copy_(runtime.bitmask)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph.replay()
+        torch.cuda.synchronize()
+        graphs.append((graph, output, runtime.bitmask))
+        retained.extend(
+            (tensor, tensor.data_ptr(), tensor.cpu())
+            for tensor in (runtime.bitmask, output)
+        )
+        for _ in range(3):
+            torch.cuda.synchronize()
+            saver.pause(tag="weights")
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0, _ordinary_cuda_bytes()
+            saver.resume(tag="weights")
+            for tensor, pointer, reference in retained:
+                assert tensor.data_ptr() == pointer
+                torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+            for previous_graph, previous_output, mask in graphs:
+                previous_output.zero_()
+                previous_graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(previous_output, mask, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+@pytest.mark.parametrize("disable_capturable", [False, True], ids=["host", "eager"])
+def test_grammar_masks_survive_sleep_and_growth_without_ordinary_bytes(
+    disable_capturable,
+):
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_torch_memory_saver_adapter import "
+                "_check_grammar_masks_on_cuda; "
+                f"_check_grammar_masks_on_cuda({disable_capturable!r})",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=90,
+        )

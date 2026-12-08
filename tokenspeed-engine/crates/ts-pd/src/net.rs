@@ -143,11 +143,17 @@ impl Drop for EndpointLease {
 }
 
 fn next_diagnostic_id(counter: &AtomicU64) -> u64 {
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            value.checked_add(1)
-        })
-        .expect("PD diagnostic identity exhausted")
+    // Preserve the checked update and the crate's Rust 1.85 compatibility.
+    let mut value = counter.load(Ordering::Relaxed);
+    loop {
+        let next = value
+            .checked_add(1)
+            .expect("PD diagnostic identity exhausted");
+        match counter.compare_exchange_weak(value, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(previous) => return previous,
+            Err(current) => value = current,
+        }
+    }
 }
 
 /// This identity outlives enqueue and moves with the message through socket I/O.
@@ -279,7 +285,8 @@ struct Message {
     pending: Option<Arc<Mutex<HashSet<Vec<Bytes>>>>>,
     trace: Arc<MessageTrace>,
     state: MessageState,
-    control_job: Option<ControlJob>,
+    // Own this queued/in-flight control reservation until the message drops.
+    _control_job: Option<ControlJob>,
     control_completion: Option<ControlSendCompletion>,
 }
 
@@ -296,11 +303,16 @@ struct ControlJob(Arc<AtomicUsize>);
 
 impl ControlJob {
     fn new(counter: &Arc<AtomicUsize>) -> Self {
-        counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_add(1)
-            })
-            .expect("bounded PD control job count overflowed");
+        let mut count = counter.load(Ordering::Acquire);
+        loop {
+            let next = count
+                .checked_add(1)
+                .expect("bounded PD control job count overflowed");
+            match counter.compare_exchange_weak(count, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(current) => count = current,
+            }
+        }
         Self(counter.clone())
     }
 }
@@ -729,7 +741,7 @@ impl Sockets {
             pending,
             trace: trace.clone(),
             state: MessageState::Queued,
-            control_job: trace
+            _control_job: trace
                 .identity
                 .as_ref()
                 .map(|_| ControlJob::new(&endpoint.control_jobs)),
@@ -793,6 +805,51 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn diagnostic_and_job_counters_reject_overflow_without_reuse() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_diagnostic_id(&counter), u64::MAX - 1);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        assert!(std::panic::catch_unwind(|| next_diagnostic_id(&counter)).is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+
+        let pending = Arc::new(AtomicUsize::new(0));
+        let job = ControlJob::new(&pending);
+        assert_eq!(pending.load(Ordering::Acquire), 1);
+        drop(job);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        pending.store(usize::MAX, Ordering::Release);
+        assert!(std::panic::catch_unwind(|| ControlJob::new(&pending)).is_err());
+        assert_eq!(pending.load(Ordering::Acquire), usize::MAX);
+    }
+
+    #[test]
+    fn control_job_counter_tracks_concurrent_guard_lifetimes() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let boundary = Arc::new(std::sync::Barrier::new(5));
+        let threads = (0..4)
+            .map(|_| {
+                let counter = counter.clone();
+                let boundary = boundary.clone();
+                std::thread::spawn(move || {
+                    let jobs = (0..16)
+                        .map(|_| ControlJob::new(&counter))
+                        .collect::<Vec<_>>();
+                    boundary.wait();
+                    boundary.wait();
+                    drop(jobs);
+                })
+            })
+            .collect::<Vec<_>>();
+        boundary.wait();
+        assert_eq!(counter.load(Ordering::Acquire), 64);
+        boundary.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn official_zeromq_push_and_pull_interoperate_with_pd() {

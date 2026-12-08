@@ -22,6 +22,7 @@
 
 import json
 import sys
+from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from test.runtime.distributed.test_pd_host_peer import _kv_args
@@ -147,6 +148,7 @@ class CPUReadyPeer:
     model: ModelConfig
     executor: CPUExecutor
     backend_type: type[MHAAttnBackend]
+    draft_model: ModelConfig | None = None
 
     def __call__(self, selection):
         selected = replace(self.args, logits_gemm_override=selection)
@@ -161,7 +163,7 @@ class CPUReadyPeer:
             producer_fields_by_step=(),
             logical_plan=None,
             model_config=self.model,
-            draft_model_config=None,
+            draft_model_config=self.draft_model,
             gpu_id=0,
             global_rank=0,
             outbox=None,
@@ -219,6 +221,7 @@ def build_peer(tmp_path, monkeypatch):
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
                 enable_speculative_sampling=False,
+                enable_packed_verify=False,
                 sampling_stream="per-request",
                 logprob_order="torch",
                 max_req_pool_size=2,
@@ -264,6 +267,25 @@ def test_same_effective_selection_can_join(build_peer):
         first.role_settings.ready_fingerprint == second.role_settings.ready_fingerprint
     )
     assert _replica_identity(policies(first, second), 0) == "replica"
+
+
+@pytest.mark.parametrize("plugin_stage", ["target", "draft"])
+def test_plugin_runtime_policy_cannot_join_checkpoint_owned_policy(
+    build_peer, plugin_stage
+):
+    @dataclass(frozen=True)
+    class RuntimePolicy:
+        precision: str = "native"
+
+    checkpoint_owned = build_peer(None)
+    if plugin_stage == "target":
+        build_peer.model.runtime_config = RuntimePolicy()
+    else:
+        build_peer.draft_model = copy(build_peer.model)
+        build_peer.draft_model.runtime_config = RuntimePolicy()
+    plugin_owned = build_peer(None)
+    with pytest.raises(ValueError, match="capabilities differ"):
+        _replica_identity(policies(checkpoint_owned, plugin_owned), 0)
 
 
 def test_different_scoped_selection_cannot_join(build_peer):
@@ -470,7 +492,12 @@ def test_gdn_reports_its_single_token_recurrent_core():
     config, spec = _mamba_config_pair(
         torch, heads=2, head_dim=128, max_bs=2, device="cpu"
     )
-    backend = GdnAttnBackend(config, spec, writes_state_checkpoints_in_forward=True)
+    backend = GdnAttnBackend(
+        config,
+        spec,
+        writes_state_checkpoints_in_forward=True,
+        defer_recurrent_state=False,
+    )
     original = backend.ready_decode_kernel_choices()
     with kernel_override("attention", "gdn_decode_step", "triton"):
         assert backend.ready_decode_kernel_choices() != original

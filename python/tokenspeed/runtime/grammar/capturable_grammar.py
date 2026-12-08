@@ -54,6 +54,7 @@ import torch
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.grammar.grammar_host import load_grammar_host_ext
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
 
@@ -117,6 +118,7 @@ def create_grammar_runtime(
     vocab_size: int,
     max_tokens_per_req: int,
     device: str,
+    memory_saver_adapter: TorchMemorySaverAdapter,
 ) -> "CapturableGrammarExecutor | EagerGrammarBuffers | None":
     """Build the per-executor grammar runtime, or ``None`` when disabled.
 
@@ -135,6 +137,7 @@ def create_grammar_runtime(
         vocab_size: Vocabulary width of the bitmask rows.
         max_tokens_per_req: Rows per request (spec-verify width, 1 otherwise).
         device: Torch device for the buffers.
+        memory_saver_adapter: Owner of the persistent mask read by each forward.
 
     Returns:
         The grammar runtime instance, or ``None`` when disabled.
@@ -146,12 +149,14 @@ def create_grammar_runtime(
         if is_nvidia and not disable_capturable
         else EagerGrammarBuffers
     )
-    return runtime_cls(
-        max_bs=max_bs,
-        vocab_size=vocab_size,
-        max_tokens_per_req=max_tokens_per_req,
-        device=device,
-    )
+    # Captured samplers retain this address. Eager fills share the same lifetime.
+    with memory_saver_adapter.named_region("runtime_states"):
+        return runtime_cls(
+            max_bs=max_bs,
+            vocab_size=vocab_size,
+            max_tokens_per_req=max_tokens_per_req,
+            device=device,
+        )
 
 
 class CapturableGrammarExecutor:

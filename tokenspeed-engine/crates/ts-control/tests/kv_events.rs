@@ -499,6 +499,7 @@ result = ts.Scheduler(cfg)
             tokens,
             max_new_tokens: max_new,
             max_cached_prefix_tokens: i32::MAX,
+            imported_ready: false,
         });
     }
 

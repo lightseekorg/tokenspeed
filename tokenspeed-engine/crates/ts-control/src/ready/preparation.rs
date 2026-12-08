@@ -42,7 +42,7 @@ pub(super) struct Action {
 #[derive(Debug)]
 pub(super) enum ActionKind {
     Revoke(PreparationLeaseId),
-    Released(PreparationRetiredProof),
+    Released(Box<PreparationRetiredProof>),
     Confirmed(PreparationLeaseId),
 }
 
@@ -50,7 +50,6 @@ pub(super) enum ActionKind {
 pub(super) enum CloseReason {
     Completed,
     Cancelled,
-    Failed,
 }
 
 impl CloseReason {
@@ -584,7 +583,7 @@ impl PreparationBook {
             state.retry_after_ms = now_ms.saturating_add(RETRY_MS);
             vec![Action {
                 to: source.clone(),
-                kind: ActionKind::Released(proof.clone()),
+                kind: ActionKind::Released(Box::new(proof.clone())),
             }]
         } else {
             Vec::new()
@@ -637,7 +636,7 @@ impl PreparationBook {
         state.retry_after_ms = now_ms.saturating_add(RETRY_MS);
         Ok(Action {
             to: source.clone(),
-            kind: ActionKind::Released(proof),
+            kind: ActionKind::Released(Box::new(proof)),
         })
     }
 
@@ -688,7 +687,7 @@ impl PreparationBook {
         );
         Ok(Action {
             to: source.clone(),
-            kind: ActionKind::Released(proof),
+            kind: ActionKind::Released(Box::new(proof)),
         })
     }
 
@@ -730,7 +729,7 @@ impl PreparationBook {
             seals.push((state.source.clone(), lease.clone()));
             actions.push(Action {
                 to: state.source.clone(),
-                kind: ActionKind::Released(proof),
+                kind: ActionKind::Released(Box::new(proof)),
             });
         }
         for (source, lease) in seals {
@@ -778,28 +777,12 @@ impl PreparationBook {
                     state.retry_after_ms = now_ms.saturating_add(RETRY_MS);
                     actions.push(Action {
                         to: state.source.clone(),
-                        kind: ActionKind::Released(proof.clone()),
+                        kind: ActionKind::Released(Box::new(proof.clone())),
                     });
                 }
             }
         }
         actions
-    }
-
-    pub(super) fn overdue(&self, now_unix_ms: u64) -> Vec<PreparationLeaseId> {
-        self.sources
-            .iter()
-            .filter(|(lease, state)| state.proof.is_none() && now_unix_ms >= lease.deadline_unix_ms)
-            .map(|(lease, _)| lease.clone())
-            .chain(
-                self.targets
-                    .iter()
-                    .filter(|(lease, state)| {
-                        state.proof.is_none() && now_unix_ms >= lease.deadline_unix_ms
-                    })
-                    .map(|(lease, _)| lease.clone()),
-            )
-            .collect()
     }
 
     /// Include current records and fixed-peer watermark entries in admission bounds.
@@ -929,7 +912,7 @@ mod tests {
 
     fn released(action: Action) -> PreparationRetiredProof {
         match action.kind {
-            ActionKind::Released(proof) => proof,
+            ActionKind::Released(proof) => *proof,
             _ => panic!("expected Released action"),
         }
     }
@@ -965,7 +948,7 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert!(matches!(
             &actions[0].kind,
-            ActionKind::Released(PreparationRetiredProof {
+            ActionKind::Released(proof) if matches!(proof.as_ref(), PreparationRetiredProof {
                 disposition: PreparationDisposition::NativeRetired(_),
                 ..
             })
@@ -1053,7 +1036,7 @@ mod tests {
         let action = book.quiescent(&source, &earlier, proof, 103).unwrap();
         assert!(matches!(
             action.kind,
-            ActionKind::Released(PreparationRetiredProof {
+            ActionKind::Released(proof) if matches!(proof.as_ref(), PreparationRetiredProof {
                 disposition: PreparationDisposition::Quiescent(_),
                 ..
             })

@@ -111,10 +111,10 @@ fn prefill_worker_with_native_preparation(
             1,
             None,
             Role::Prefill,
+            false,
             FinishLog {
                 enabled: false,
                 request_stats: false,
-                ttft_percentage: 0,
             },
             false,
             None,
@@ -287,7 +287,7 @@ fn serve(role: Role) {
         for reply in std::mem::take(&mut front.controls) {
             transport.reply(reply);
         }
-        transport.send(std::mem::take(&mut front.output), front.last_load.clone());
+        transport.send(std::mem::take(&mut front.output), front.last_load);
     }
     assert!(
         stop.exists(),

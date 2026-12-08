@@ -324,26 +324,45 @@ pub struct HandoffId {
 /// A diagnostic category, never a control-policy selector.
 #[derive(Clone, Copy, Debug)]
 pub enum ControlMessageKind {
+    /// Query whether a peer offers Ready work.
     Probe,
+    /// Notify a peer that Ready requests are available.
     Available,
+    /// Request an offered residency and its manifest.
     Describe,
+    /// Return the source manifest and recovery metadata.
     Description,
+    /// Request an exclusive claim using a target reservation.
     Claim,
+    /// Report that the claimed payload copy completed.
     Copied,
+    /// Report acceptance of the imported handoff.
     Accepted,
+    /// Report release of the handoff resources.
     Released,
+    /// Cancel the exact handoff attempt.
     Cancel,
+    /// Confirm the exclusive source claim.
     ClaimGranted,
+    /// Ask a described target to retire its preparation.
     PreparationRevoke,
+    /// Return the target preparation retirement proof.
     PreparationReleased,
+    /// Confirm that the source observed the preparation proof.
     PreparationConfirmed,
     /// Positive native peer endpoint retirement and fresh-incarnation discovery.
     PeerDraining,
+    /// Confirm the peer endpoint is quiescent.
     PeerQuiescent,
+    /// Declare endpoint closure after the resource fence.
     PeerClosing,
+    /// Acknowledge the remote endpoint closure.
     PeerClosed,
+    /// Report that peer endpoint cleanup remains necessary.
     PeerNeedsCleanup,
+    /// Challenge a newly observed peer incarnation.
     PeerChallenge,
+    /// Answer a peer incarnation challenge.
     PeerPresent,
     /// Raw authenticated transport tests do not contain a coordinator envelope.
     Unclassified,
@@ -380,29 +399,48 @@ impl ControlMessageKind {
 /// The request identity already known to the control-message producer.
 #[derive(Clone, Debug)]
 pub enum ControlOperationIdentity {
+    /// An availability query without a selected request.
     Query {
+        /// Query or preparation generation carried by the control message.
         epoch: u64,
     },
+    /// A candidate residency returned for an availability query.
     Offer {
+        /// Query or preparation generation carried by the control message.
         epoch: u64,
+        /// External request ID of the described residency.
         rid: String,
+        /// Immutable frontend attempt identity.
         request_generation: u64,
+        /// Native admission on the landing replica.
         residency_id: u64,
+        /// Ready publication revision of this residency.
         ready_generation: u64,
     },
+    /// The complete immutable execution claim.
     Handoff(HandoffId),
+    /// A described target whose preparation must retire.
     Preparation {
+        /// Query or preparation generation carried by the control message.
         epoch: u64,
+        /// External request ID of the described residency.
         rid: String,
+        /// Immutable frontend attempt identity.
         request_generation: u64,
+        /// Native admission on the landing replica.
         residency_id: u64,
+        /// Ready publication revision of this residency.
         ready_generation: u64,
+        /// Incarnation of the landing replica.
         landing_id: String,
+        /// Incarnation of the described target replica.
         target_id: String,
+        /// Original request deadline, in Unix milliseconds.
         deadline_unix_ms: u64,
     },
     /// Peer lifecycle messages are bound by exact sender and recipient incarnations.
     PeerLifecycle {
+        /// Fresh challenge echoed by an incarnation discovery response.
         challenge: Option<u64>,
     },
     /// This transport operation has no parsed coordinator payload.
@@ -412,8 +450,11 @@ pub enum ControlOperationIdentity {
 /// The authenticated sender incarnation and its advertised control socket.
 #[derive(Clone, Debug)]
 pub struct ControlNodeIdentity {
+    /// Fresh incarnation of the control replica.
     pub instance: String,
+    /// Advertised host of the control socket.
     pub host: String,
+    /// Advertised port of the control socket.
     pub port: u16,
 }
 
@@ -421,10 +462,15 @@ pub struct ControlNodeIdentity {
 /// It contains no key, authentication tag, payload or native resource owner.
 #[derive(Clone, Debug)]
 pub struct ControlMessageIdentity {
+    /// Diagnostic category of the queued control message.
     pub kind: ControlMessageKind,
+    /// Immutable identity of the producing control endpoint.
     pub sender: ControlNodeIdentity,
+    /// Exact intended recipient incarnation, when known.
     pub recipient_instance: Option<String>,
+    /// Query, residency or handoff identity carried by the message.
     pub operation: ControlOperationIdentity,
+    /// SHA256 of the serialized payload before its authentication wrapper.
     pub payload_sha256: String,
 }
 
@@ -447,6 +493,7 @@ impl ControlMessageIdentity {
         }
     }
 
+    /// Return the lowercase SHA256 fingerprint of the coordinator payload.
     pub fn digest_payload(payload: &[u8]) -> String {
         ring::digest::digest(&ring::digest::SHA256, payload)
             .as_ref()

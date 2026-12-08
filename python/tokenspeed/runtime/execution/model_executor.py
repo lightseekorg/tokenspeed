@@ -912,6 +912,7 @@ class ModelExecutor:
             vocab_size=config.vocab_size,
             max_tokens_per_req=spec_num_tokens,
             device=self.device,
+            memory_saver_adapter=self.memory_saver_adapter,
         )
 
         # A backend that defers dense state writes completes them in the
@@ -3011,6 +3012,7 @@ class ModelExecutor:
                 # this batch; the page IDs only under the diagnostic.
                 cache_metadata = build_managed_cache_metadata(
                     forward_op,
+                    memory_saver_adapter=self.memory_saver_adapter,
                     device=self.device,
                     contract=self._cache_runtime_contract,
                     num_requests=bs,

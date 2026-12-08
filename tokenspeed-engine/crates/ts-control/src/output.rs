@@ -1317,7 +1317,12 @@ impl OutputProcessor {
             self.stream_interval,
             self.spec_num_tokens,
             self.metrics_enabled,
-            Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            Self::tpot_observation(
+                self.metrics_enabled,
+                self.role,
+                &mut self.tpot_seconds,
+                &mut self.classified_samples,
+            ),
         )
     }
 
@@ -3500,6 +3505,47 @@ mod tests {
             assert!(samples.tpot_seconds.is_empty());
             assert!(samples.e2e_tpot_seconds.is_empty());
         }
+    }
+
+    #[test]
+    fn quarantined_ready_error_streams_once_without_releasing_native_owner() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut p, "quarantine", 4, 8, &[]);
+        p.states.get_mut("quarantine").unwrap().metric_media = Some(ts_metrics::RequestMedia::Text);
+        p.remote_prefill_done(
+            "quarantine",
+            7,
+            0,
+            None,
+            None,
+            (SystemTime::now(), Instant::now()),
+        );
+        let sent = p.fail_quarantined_ready("quarantine").unwrap();
+        assert_eq!(sent.rid, "quarantine");
+        assert_eq!(sent.finish_reason, Some("abort"));
+        assert_eq!(
+            p.state("quarantine")
+                .unwrap()
+                .finished_reason
+                .as_ref()
+                .unwrap()
+                .abort_message(),
+            Some("Decode Ready source landing fence failed")
+        );
+        assert!(p.state("quarantine").is_some());
+        assert!(p.fail_quarantined_ready("quarantine").is_none());
+        assert!(p.take_request_metrics().request_seconds.is_empty());
+        p.release_landing("quarantine");
+        assert!(p.state("quarantine").is_none());
     }
 
     #[test]

@@ -113,6 +113,7 @@ wire_struct! {
         pub return_full_vocab_topk: bool = false,
         /// Frontend identity of this attempt and the original deadline, before queuing.
         pub ready_generation: Option<u64> = None,
+        /// Original Ready attempt deadline, in Unix milliseconds.
         pub ready_deadline_unix_ms: Option<u64> = None,
         /// Opaque, single-use registration for the final output stream.
         pub ready_reply_route: Option<String> = None,

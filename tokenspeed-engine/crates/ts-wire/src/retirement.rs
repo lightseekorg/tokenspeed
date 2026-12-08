@@ -152,6 +152,7 @@ wire_struct! {
         pub remaining: RetirementResources,
         /// Full Ready source/executor identity when this admission participates in a claim.
         pub claim: Option<ReadyClaim>,
+        /// Wall clock of this replica's observation, in Unix milliseconds.
         pub observed_at_unix_ms: u64,
     }
 }
@@ -164,6 +165,7 @@ wire_struct! {
         pub observer_id: String,
         /// Complete sorted global-rank roster joined by the native proof.
         pub replica_ranks: Vec<u32>,
+        /// Wall clock of this replica's observation, in Unix milliseconds.
         pub observed_at_unix_ms: u64,
     }
 }

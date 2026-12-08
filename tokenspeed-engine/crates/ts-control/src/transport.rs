@@ -226,10 +226,7 @@ impl OutgoingSender {
                     Ok(()) => (),
                     // An empty load heartbeat can be refreshed by a later round.
                     Err(async_mpsc::error::TrySendError::Full(Outgoing::Batch(rows, _, _)))
-                        if rows.is_empty() =>
-                    {
-                        ()
-                    }
+                        if rows.is_empty() => {}
                     Err(async_mpsc::error::TrySendError::Full(_)) => {
                         fail_route(failure, ReadyOutputFailure::Overloaded)
                     }
@@ -456,7 +453,9 @@ impl EngineTransport {
         });
         let outputs = spawn_output(&runtime, output, engine_index, ready_queue);
         Ok(Self {
-            ready_load_source: ready.takes_ready_requests().then(|| (ready.instance_id, 0)),
+            ready_load_source: ready
+                .takes_ready_requests()
+                .then_some((ready.instance_id, 0)),
             engine_index,
             requests,
             closed: false,

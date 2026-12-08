@@ -61,6 +61,8 @@ use crate::{
 /// Peer network addresses are the existing PD rank-zero endpoints.
 pub type Address = (String, u16);
 
+type ImportFence = Result<mpsc::Receiver<Result<(), String>>, DataPlaneError>;
+
 /// Bounds and deployment identity agreed at startup by every shard.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
@@ -413,7 +415,7 @@ pub struct Coordinator {
     write_shards: usize,
     request_bytes: usize,
     last_clock: u64,
-    fences: BTreeMap<(String, u64), Result<mpsc::Receiver<Result<(), String>>, DataPlaneError>>,
+    fences: BTreeMap<(String, u64), ImportFence>,
     preparations: PreparationBook,
     preparation_actions: Vec<Action>,
     preparation_error: Option<String>,
@@ -1093,7 +1095,7 @@ impl Coordinator {
         for action in std::mem::take(&mut self.preparation_actions) {
             let message = match action.kind {
                 ActionKind::Revoke(lease) => Message::PreparationRevoke(lease),
-                ActionKind::Released(proof) => Message::PreparationReleased(proof),
+                ActionKind::Released(proof) => Message::PreparationReleased(*proof),
                 ActionKind::Confirmed(lease) => Message::PreparationConfirmed(lease),
             };
             net.reply(round, &action.to, message);
@@ -2730,6 +2732,8 @@ impl Coordinator {
                     token,
                     i64::from(import.resume.cached_tokens),
                     None,
+                    None,
+                    (SystemTime::now(), Instant::now()),
                 );
                 round.outputs.acknowledge_prefill_output(&id.rid);
                 let fence = round.device.land_ready(import.slot_index);
@@ -2987,9 +2991,10 @@ impl Coordinator {
                     round.outputs.release_landing(rid);
                     outgoing.push(rid.clone());
                 }
-            } else if aborted && local.claim.is_some() && !local.accepted {
-                round.finish(rid);
-            } else if aborted && local.claim.is_none() && unclaimed.contains(rid.as_str()) {
+            } else if aborted
+                && ((local.claim.is_some() && !local.accepted)
+                    || (local.claim.is_none() && unclaimed.contains(rid.as_str())))
+            {
                 round.finish(rid);
             }
         }

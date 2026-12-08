@@ -294,6 +294,7 @@ class BlockingForwardPlane(Base):
             tokens: (0..16).collect(),
             max_new_tokens: 4,
             max_cached_prefix_tokens: i32::MAX,
+            imported_ready: false,
         }])
         .unwrap();
     scheduler

@@ -47,6 +47,7 @@ def _backend(kind, stream, device):
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
             enable_speculative_sampling=False,
+            enable_packed_verify=False,
             sampling_stream=stream,
             logprob_order="torch",
             max_bs=4,
@@ -151,9 +152,10 @@ def test_ready_unprepared_slot_rebuilds_original_seed_after_wire_round_trip(seed
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("captured", [False, True])
+@pytest.mark.parametrize("prompt_length", [19, 398, 836])
 @pytest.mark.parametrize("seed", [None, 918273])
 def test_ready_first_decode_continues_position_stream_across_slot_and_batch(
-    seed, captured
+    seed, captured, prompt_length
 ):
     device = "cuda"
     params = _params(seed)
@@ -165,7 +167,6 @@ def test_ready_first_decode_continues_position_stream_across_slot_and_batch(
     )
     frontier_a = torch.zeros(POOL + 1, dtype=torch.int32, device=device)
     frontier_b = torch.zeros_like(frontier_a)
-    prompt_length = 19
     # P predicts the first output at prompt_length; D predicts the next at +1.
     info_a = SamplingBatchInfo(
         req_pool_indices=torch.tensor([2], dtype=torch.int64, device=device),
