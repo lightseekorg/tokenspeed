@@ -155,6 +155,26 @@
       }
     },
     {
+      "id": "glm53_flash.attention.kpool_prefill_topk/long-prefix-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "kpool_prefill_topk",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": [102400, 307200],
+          "query_tokens_per_sequence": [512, 2048, 8192]
+        },
+        "cold_cache": true,
+        "seed": 2206
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20
+      }
+    },
+    {
       "id": "glm53_flash.attention.dsa_prefill/cold-prefill-kv-cache",
       "comparison_epoch": 1,
       "measurement_blocks": 10,

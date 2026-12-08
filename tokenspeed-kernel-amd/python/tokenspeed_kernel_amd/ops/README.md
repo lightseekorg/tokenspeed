@@ -1468,6 +1468,65 @@ Block size, tile, and chunk are compile-time constants; row counts, spans,
 and `q_len_per_req` are runtime arguments (the decode row bucket takes at
 most four values).
 
+### gfx950 KPool prefill scoring
+
+`gluon_dsa_kpool_prefill_plan_logits_gfx950` launches
+`gluon_kpool_prefill_topk_fp8_plan_gfx950` to score one window of GLM KPool
+prefill logits through the physical-slot plan; `kpool/gluon.py` then selects
+each row's pools.
+
+#### Contract
+
+- Queries are BF16 `[tokens, 32, 128]` and weights BF16 or FP32, each with a
+  contiguous last axis. Keys are scaled-FP8 index pages: 16 rows of 128 FP8
+  bytes, then their FP32 scales, pages any 4-byte-aligned stride apart.
+- Row `t` sees workspace rows `[row_starts[t], row_ends[t])` of
+  `pool_workspace_slots` (int64 physical slots, request-major logical order).
+  Its window is its own pools `[pool_offset, pool_offset + window_cols)`,
+  stored at `logits[t, 0:count]` with `row_ends_out[t] = count`; columns past
+  `count` are not written. `logits` rows take any stride of contiguous
+  columns.
+- A score is `(sum_h w[t, h] * relu(q[t, h] . k) * key_scale) *
+  softmax_scale` in FP32. The head sum follows the MFMA layout's tree, or
+  with `ordered_head_fold` adds heads 0 through 31 in order; both are bitwise
+  equal to the one-row scorer this kernel replaced.
+
+#### Algorithm
+
+The same GEMM-with-epilogue as the bf16-plane scorer above: a program owns 8
+query rows (256 MFMA rows, `32x32x16` BF16 with the FP8 keys widened in
+registers) and shares every gathered 64-key tile across them, the chunk's
+key-row offsets and scales resolved once and staged in LDS, the key tiles on
+a three-stage async-copy pipeline. Rows of different requests in one block
+are scored in one pass per request, ascending, each over its own pools.
+Scores stay in the head reduction's layout through the store, so the
+epilogue needs no LDS layout change.
+
+The second grid axis splits each row block's window over programs by
+1024-column chunks, program `j` taking chunks `j, j + splits, ...`: all
+resident programs sweep neighboring chunks together and find their keys in
+L2, while a long prefix's keys (10 MB at 300K tokens) exceed it. Two
+programs fit a CU, so a launch runs in rounds of twice the CU count; the
+split count minimizes rounds times the chunks each program scans plus a
+quarter chunk of start-up cost. A memory-capped row tile of a long prefix
+(about 1600 rows at 300K under a 512 MB cap) then fills the GPU in whole
+rounds instead of leaving a mostly idle last one. The ordered fold
+converts each tile's contributions to one thread per (row, key) and takes the
+last prefix of an in-thread inclusive scan, which adds the heads in order.
+
+The loop issues about as many vector instructions (widening, ReLU, head
+weights and sum, masks) as MFMA cycles and runs near a third of BF16 peak on
+gfx950; E4M3 queries on the FP8 MFMA measured no faster, so the queries stay
+BF16 and the scores exact.
+
+#### Compile keys and offsets
+
+The row count, window offset and width, logits stride and the alignment of
+the row-metadata slices are runtime values, so serving batches compile one
+variant per head fold. Buffer loads and stores take 32-bit byte offsets from
+the first page of the cache view and of the logits; a view or logits extent
+of 2**31 bytes or more takes global loads and stores with 64-bit offsets.
+
 ### gfx950 selected-slot sparse attention
 
 For dense BF16, E4M3, and E5M2 query and KV rows with 512 latent values,
