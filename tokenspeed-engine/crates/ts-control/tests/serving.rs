@@ -10220,7 +10220,11 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
 }
 
 /// Read the real Prometheus files without involving a server or GPU.
-fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+fn exported_metric_values(
+    directory: &Path,
+    kind: &str,
+    suffix: Option<&str>,
+) -> HashMap<String, f64> {
     Python::attach(|py| {
         let globals = PyDict::new(py);
         globals
@@ -10232,7 +10236,9 @@ fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/prometheus.py"),
             )
             .unwrap();
-        py.run(c"import importlib.util\nspec = importlib.util.spec_from_file_location('ts_test_metrics', helper_path)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nvalues = {sample['name']: sample['value'] for sample in module.collect_samples(directory) if sample['kind'] == 'gauge'}", Some(&globals), None).unwrap();
+        globals.set_item("kind", kind).unwrap();
+        globals.set_item("suffix", suffix).unwrap();
+        py.run(c"import importlib.util\nspec = importlib.util.spec_from_file_location('ts_test_metrics', helper_path)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nvalues = {sample['name']: sample['value'] for sample in module.collect_samples(directory) if sample['kind'] == kind and (suffix is None or sample['name'].endswith(suffix))}", Some(&globals), None).unwrap();
         globals
             .get_item("values")
             .unwrap()
@@ -10242,21 +10248,12 @@ fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
     })
 }
 
-/// Histogram sample counts after the metrics adapter's real multiprocess export.
+fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+    exported_metric_values(directory, "gauge", None)
+}
+
 fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        globals
-            .set_item("directory", directory.to_str().unwrap())
-            .unwrap();
-        py.run(c"from prometheus_client import CollectorRegistry, multiprocess\nregistry = CollectorRegistry()\nmultiprocess.MultiProcessCollector(registry, path=directory)\nvalues = {sample.name: sample.value for metric in registry.collect() for sample in metric.samples if sample.name.endswith('_count')}", Some(&globals), None).unwrap();
-        globals
-            .get_item("values")
-            .unwrap()
-            .unwrap()
-            .extract()
-            .unwrap()
-    })
+    exported_metric_values(directory, "histogram", Some("_count"))
 }
 
 #[test]

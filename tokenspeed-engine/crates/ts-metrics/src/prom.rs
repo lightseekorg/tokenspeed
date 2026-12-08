@@ -159,11 +159,7 @@ impl PromFiles {
             let root = self.directory.join("rust");
             fs::create_dir_all(&root)?;
             loop {
-                let sequence = NEXT_WRITER
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                        value.checked_add(1)
-                    })
-                    .map_err(|_| io::Error::other("metrics writer identity exhausted"))?;
+                let sequence = NEXT_WRITER.fetch_add(1, Ordering::Relaxed);
                 let directory = root.join(format!("{}-{sequence}", self.pid));
                 match fs::create_dir(&directory) {
                     Ok(()) => {
