@@ -565,15 +565,15 @@ class DeepseekV4MoE(nn.Module):
         Rows gathered from every attention-DP rank can reach the DP size times
         a prefill chunk; the expert workspaces grow with the rows (the routed
         partials alone are rows x top-k x hidden), and the cache budget leaves
-        headroom for one chunk's. Such rows run a chunk at a time.
+        headroom for one chunk of workspaces. Such rows run a chunk at a time.
         """
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return hidden_states if out is None else out.copy_(hidden_states)
-        chunk = global_server_args_dict["chunked_prefill_size"]
+        chunk = global_server_args_dict.get("chunked_prefill_size") or 0
         if (
-            self.mapping.attn.has_dp
+            0 < chunk < hidden_states.shape[0]
+            and self.mapping.attn.has_dp
             and not self.use_gluon_petit
-            and 0 < chunk < hidden_states.shape[0]
         ):
             if out is None:
                 out = torch.empty_like(hidden_states)
