@@ -178,9 +178,17 @@ def _dspark_markov_stage1_kernel(
     base_step_stride,
     probs_row_stride,
     partial_stride,
-    block_v: tl.constexpr,
+    BLOCK_V: tl.constexpr,
 ):
-    """Add base logits to bigram bias and compute block softmax statistics."""
+    """Add base logits to bigram bias and compute block softmax statistics.
+
+    Reads the precomputed bigram bias from ``probs_ptr``, adds
+    ``base_ptr[:, step]``, and overwrites ``probs_ptr`` in place with the
+    unnormalized FP32 logits. Overwrites ``partial_max_ptr``,
+    ``partial_sum_ptr``, and ``partial_idx_ptr`` in place with the per-block
+    reduction outputs: maximum logit, temperature-scaled ``exp2`` sum, and
+    lowest-index argmax.
+    """
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     if row >= rows:
@@ -190,7 +198,7 @@ def _dspark_markov_stage1_kernel(
     temp = tl.maximum(tl.load(temps_ptr + row).to(tl.float32), 1.0e-20)
     inv_temp_log2e = _LOG2E / temp
 
-    offs = block_id * block_v + tl.arange(0, block_v)
+    offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = offs < vocab_size
     base_row_ptr = (
         base_ptr
@@ -721,7 +729,7 @@ def triton_dspark_markov_softmax(
             base_logits.stride(1),
             workspace.probs.stride(0),
             workspace.partial_max.stride(0),
-            block_v=workspace.block_size_v,
+            BLOCK_V=workspace.block_size_v,
             num_warps=4,
         )
     else:
