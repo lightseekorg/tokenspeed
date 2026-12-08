@@ -23,7 +23,10 @@ server:
     ts serve
     --model deepseek-ai/DeepSeek-V4.1-Flash-1017
     --speculative-algorithm DSPARK
-    --tensor-parallel-size 4
+    --tensor-parallel-size 1
+    --data-parallel-size 4
+    --ep-size 4
+    --dist-init-addr 127.0.0.1:4000
     --dtype bfloat16
     --max-model-len 1048576
     --max-total-tokens 1048576

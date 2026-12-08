@@ -302,7 +302,7 @@ def test_deepseek_v4_flash_and_pro_are_not_in_ci_catalog():
         assert "DeepSeek-V4-Pro" not in config, path
 
 
-def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
+def test_deepseek_v41_flash_runs_gsm8k_on_b200_tp4_and_mi35x_dp4ep4():
     filenames = (
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml",
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml",
@@ -323,7 +323,6 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert task["name"] == name
         assert task["runner"]["labels"] == [label]
         assert flag_value(server_tokens, "--model") == model
-        assert flag_value(server_tokens, "--tensor-parallel-size") == "4"
         assert flag_value(server_tokens, "--dtype") == "bfloat16"
         assert flag_value(server_tokens, "--max-model-len") == "1048576"
         assert flag_value(server_tokens, "--max-total-tokens") == "1048576"
@@ -340,12 +339,17 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert "--download-dir" not in server_tokens
 
         if label == "b200-4gpu":
+            assert flag_value(server_tokens, "--tensor-parallel-size") == "4"
             assert "--enable-expert-parallel" in server_tokens
             assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
             # The NVIDIA gate exercises the split prefill graph (encoder and
             # decoder graphs around the eager narrowing layer).
             assert "--disable-prefill-graph" not in server_tokens
         else:
+            # Attention DP4 with EP4 on the four MI35x GPUs.
+            assert flag_value(server_tokens, "--tensor-parallel-size") == "1"
+            assert flag_value(server_tokens, "--data-parallel-size") == "4"
+            assert flag_value(server_tokens, "--ep-size") == "4"
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
             # Not yet exercised on AMD; keep that gate on eager prefill.
