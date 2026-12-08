@@ -228,7 +228,7 @@ def compute_state_block_indices(
             means the request starts from the zero state and reads no block.
         validate: Run the host-synchronizing write-side checks.
         group_id: State group the table belongs to; only used to attribute
-            validation errors (multi-group KDA runs this once per group).
+            validation errors.
 
     Returns:
         ``(state_in, state_out)`` int32 block ids per request; ``state_in``
@@ -278,12 +278,11 @@ def compute_group_state_block_indices(
     lives = stacked[..., STATE_LIVE_SLOT]
     has_history = seq_lens_before > 0
     # Each group's row starts 16-byte aligned, as a block vector of its own did.
-    blocks = torch.empty(
+    states_in, states_out = torch.empty(
         (2, len(rows_by_group), -(-bs // 4) * 4),
         dtype=torch.int32,
         device=stacked.device,
     )[..., :bs]
-    states_in, states_out = blocks
     states_in.copy_(
         torch.where(has_history, torch.where(checkpoints > 0, checkpoints, lives), 0)
     )
@@ -293,9 +292,9 @@ def compute_group_state_block_indices(
     states_out.copy_(lives)
 
     if validate:
-        for i, group_id in enumerate(rows_by_group):
-            checkpoint, live = checkpoints[i], lives[i]
-            state_in, state_out = states_in[i], states_out[i]
+        for group_id, checkpoint, live, state_in, state_out in zip(
+            rows_by_group, checkpoints, lives, states_in, states_out
+        ):
             real = (checkpoint != -1) | (live != -1)
             if bool((state_in[has_history & real] <= 0).any()):
                 raise ValueError(
@@ -321,7 +320,4 @@ def compute_group_state_block_indices(
                     "table): two requests writing one working state page would "
                     "silently clobber each other"
                 )
-    return (
-        {group_id: states_in[i] for i, group_id in enumerate(rows_by_group)},
-        {group_id: states_out[i] for i, group_id in enumerate(rows_by_group)},
-    )
+    return dict(zip(rows_by_group, states_in)), dict(zip(rows_by_group, states_out))
