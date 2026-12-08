@@ -108,6 +108,7 @@ def _config(device):
         index_sources=sources,
         candidate_source=20,
         index_topk=4,
+        index_n_heads=32,
         candidate_topk=2,
         candidate_block_size=8,
         max_query_tokens=514,
@@ -159,6 +160,7 @@ def _recipe(device):
                 candidate_source_layer=20,
                 head_dim=512,
                 index_head_dim=128,
+                index_n_heads=32,
                 sliding_window=128,
             ),
         ),
@@ -6613,3 +6615,26 @@ def test_select_global_and_prepare_decode_cap_indexer_query_chunk_at_8192(
     backend.begin_indexer_forward()
     backend._prepare_decode_index(2, ForwardMode.DECODE, None, 32)
     assert decode_chunks == [V41_INDEXER_MAX_QUERY_CHUNK]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_prefill_kernel_warmup_writes_no_cache_bytes():
+    """Prefill warmup leaves all cache arena bytes untouched.
+
+    The warmup gathers invalid slots and scores zeroed scratch pages, including
+    for a spec without global KV owners.
+    """
+    backend = _backend("cuda", 2)
+    arena = backend.cache_pool.arena.buffer
+    arena.fill_(0x5A)
+    backend.warmup_prefill_kernels()
+    recipe = _recipe("cuda")
+    swa_only = DeepseekV41AttentionBackend(
+        recipe.attn_config,
+        replace(backend.spec, kv_owners=(-1,) * len(backend.spec.kv_owners)),
+    )
+    swa_only.set_cache_pool(backend.cache_pool)
+    swa_only.warmup_prefill_kernels()
+    torch.cuda.synchronize()
+    assert not arena.ne(0x5A).any()

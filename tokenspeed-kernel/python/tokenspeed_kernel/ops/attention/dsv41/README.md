@@ -96,6 +96,15 @@ Reindex scores only candidate blocks and maps its picks back to logical IDs.
 Hopper and portable scorers retain per-request windows. Cache planning uses
 the same capability check as window merging.
 
+Dense prefill scoring packs each request history's pages and row starts once
+per `IndexMetadata`, keyed by table width, so layers sharing the metadata reuse
+them. Dispatchers build their dense signatures through the cached
+`dense_format_signature`. A warmup launch of `finish_write_selection` compiles
+the specializations serving reaches from that launch's score dtype: Full with
+and without a candidate pool at each pool block width, Dense Reindex, and BF16
+native sparse Reindex with and without unscored short rows. A launch with slots
+also compiles the slot-free variants and both compression ratios.
+
 ## Device verification budget selector (`select_verify_budget`)
 
 `dsv41.select_verify_budget` evaluates `VerifyBudgetPolicy` directly on GPU for a

@@ -238,6 +238,23 @@ class DSparkVerifyProvider:
         )
 
 
+class _ScratchWindows:
+    """One scratch page standing in for every stage's window during warmup.
+
+    The real windows live in the target's SWA pool, which the drafter does
+    not hold. Warmup writes only negative slots, which store nothing; the
+    page supplies the BF16 [pages, 64, 512] geometry the row kernel compiles
+    for.
+    """
+
+    def __init__(self, window: torch.Tensor) -> None:
+        self.window = window
+
+    def dspark_kv(self, stage: int) -> torch.Tensor:
+        del stage
+        return self.window
+
+
 class DeepseekV41DSpark(BaseDrafter):
     """V4.1 DSpark block drafter whose windows live in the SWA cache group."""
 
@@ -1731,6 +1748,54 @@ class DeepseekV41DSpark(BaseDrafter):
         next_tokens[:num_prefill_outputs].clamp_(0, int(self.vocab_size) - 1)
         next_tokens[num_extends:].clamp_(0, int(self.vocab_size) - 1)
         return next_tokens
+
+    @torch.inference_mode()
+    def warmup_extend(self, num_tokens: int) -> None:
+        """Compile the anchor and context-window kernels ``run`` launches.
+
+        A prefill-only role skips the decode warmup that reaches ``run``, so
+        its first served prefill would compile them. Warms both anchor layouts
+        (dense rows, and packed verify rows with the int64 boundaries
+        ``prepare_verify_layout`` writes) and the window write at the target's
+        int64 SWA slots, together with the projections ahead of it.
+        """
+        del num_tokens
+        device, width = self.device, self.spec_num_tokens
+        accept_lengths = torch.ones((1,), dtype=torch.int32, device=device)
+        next_tokens = torch.empty((1, width), dtype=torch.int32, device=device)
+        dsv41.dspark_anchors(
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            accept_lengths,
+            torch.zeros((0,), dtype=torch.int64, device=device),
+            1,
+            width,
+            next_tokens,
+            torch.zeros((0,), dtype=torch.int64, device=device),
+            num_prefill_outputs=1,
+            decode_query_indptr=None,
+        )
+        dsv41.dspark_anchors(
+            torch.zeros((width,), dtype=torch.int32, device=device),
+            accept_lengths,
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            0,
+            width,
+            next_tokens,
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            num_prefill_outputs=0,
+            decode_query_indptr=torch.tensor([0, 1], dtype=torch.int64, device=device),
+        )
+        window = torch.zeros(
+            (1, 64, int(self.model.attention_params["head_dim"])),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self.model.write_context_kv(
+            torch.zeros((1, self.hidden_width), dtype=torch.bfloat16, device=device),
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            torch.full((1,), -1, dtype=torch.int64, device=device),
+            _ScratchWindows(window),
+        )
 
     def draft(self, *args, **kwargs) -> torch.Tensor | None:
         raise RuntimeError("DSPARK drafts through run() with target captures.")
