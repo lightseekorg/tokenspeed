@@ -22,7 +22,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from functools import cache, partial
 from threading import Lock
 from typing import NamedTuple
@@ -98,6 +101,8 @@ _PERSISTENT_NUM_WARPS = 16
 _PERSISTENT_NUM_BUCKETS = gl.constexpr(1 << 11)
 _PERSISTENT_NUM_PASSES = gl.constexpr(3)
 _PERSISTENT_COUNTER_STRIDE = gl.constexpr(32)
+# Top-k workspaces kept per stream and row bucket besides those captured
+# graphs replay, which stay (_persistent_topk_workspace).
 _PERSISTENT_WORKSPACE_CACHE_MAXSIZE = 16
 # Decode batches up to this many rows may split each row over CTAs (histogram + select).
 _MULTI_CTA_MAX_ROWS = 32
@@ -227,8 +232,13 @@ _persistent_topk_workspace_cache: OrderedDict[
 ] = OrderedDict()
 _persistent_topk_graph_workspace_keys: set[tuple[str, int, int, int]] = set()
 _persistent_topk_workspace_lock = Lock()
+# Allocation scope of the cached top-k workspaces (set_topk_workspace_region).
+_topk_workspace_region: Callable[[], AbstractContextManager[object]] = (
+    contextlib.nullcontext
+)
 
 __all__ = [
+    "set_topk_workspace_region",
     "launch_gluon_dsa_decode_topk_bf16_gfx950",
     "launch_gluon_dsa_decode_topk_fp8_gfx950",
     "launch_gluon_dsa_decode_topk_fp8_rows_gfx950",
@@ -5002,12 +5012,39 @@ def _allocate_multi_cta_topk_workspace(
     )
 
 
+def set_topk_workspace_region(
+    region: Callable[[], AbstractContextManager[object]],
+) -> None:
+    """Allocate later cached top-k workspaces inside ``region()``.
+
+    The workspaces outlive the launches that use them, and graphs captured
+    with them replay their addresses, so a runtime that releases memory
+    passes a scope that keeps their storage, addresses and zeros across a
+    release (``tokenspeed_kernel.workspace`` forwards its zeroed-state
+    region). Workspaces allocated earlier keep their placement.
+
+    Args:
+        region: Factory of the allocation scope entered around each new
+            cached workspace.
+    """
+    global _topk_workspace_region
+    _topk_workspace_region = region
+
+
 def _persistent_topk_workspace(
     rows: int,
     device: torch.device,
     allocate=_allocate_persistent_topk_workspace,
 ) -> tuple[torch.Tensor, ...]:
-    """Return zero-once scratch owned by the current stream and size bucket."""
+    """Return zero-once scratch owned by the current stream and size bucket.
+
+    The kernels leave what they use zeroed again. Eager launches allocate it
+    on first use, inside the registered region, and share it; a graph
+    captured on the stream replays its addresses, so it then stays cached.
+    A capture that finds none (no eager launch on its stream first) gets
+    one from the graph's pool, zeroed inside the graph, and does not cache
+    it: the stream's eager launches must not use storage the graph owns.
+    """
     device_index = device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -5021,39 +5058,26 @@ def _persistent_topk_workspace(
             _persistent_topk_workspace_cache.move_to_end(key)
             if capturing:
                 _persistent_topk_graph_workspace_keys.add(key)
-    if workspace is not None:
-        return workspace
+            return workspace
+    if capturing:
+        return allocate(row_bucket, device)
 
-    # Per-stream caching keeps graph pointers alive; the kernel re-zeroes what it uses.
-    workspace = allocate(row_bucket, device)
+    with _topk_workspace_region():
+        workspace = allocate(row_bucket, device)
     with _persistent_topk_workspace_lock:
         existing = _persistent_topk_workspace_cache.get(key)
         if existing is not None:
             _persistent_topk_workspace_cache.move_to_end(key)
-            if capturing:
-                _persistent_topk_graph_workspace_keys.add(key)
             return existing
-
-        if len(_persistent_topk_workspace_cache) >= (
-            _PERSISTENT_WORKSPACE_CACHE_MAXSIZE
-        ):
-            evict_key = next(
-                (
-                    cached_key
-                    for cached_key in _persistent_topk_workspace_cache
-                    if cached_key not in _persistent_topk_graph_workspace_keys
-                ),
-                None,
-            )
-            if evict_key is None:
-                # Allocations made during capture belong to the graph's memory
-                # pool, so an uncached workspace remains valid for replay.
-                return workspace
-            del _persistent_topk_workspace_cache[evict_key]
-
+        # Graphs replay the workspaces they captured; the rest go oldest first.
+        evictable = [
+            cached_key
+            for cached_key in _persistent_topk_workspace_cache
+            if cached_key not in _persistent_topk_graph_workspace_keys
+        ]
+        if len(evictable) >= _PERSISTENT_WORKSPACE_CACHE_MAXSIZE:
+            del _persistent_topk_workspace_cache[evictable[0]]
         _persistent_topk_workspace_cache[key] = workspace
-        if capturing:
-            _persistent_topk_graph_workspace_keys.add(key)
         return workspace
 
 
