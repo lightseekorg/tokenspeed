@@ -656,12 +656,12 @@ def quantize_bf16_to_mxfp4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     scaled = groups.abs() / torch.exp2(biased.float() - 127.0)
     grid = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=weight.device)
     midpoints = (grid[1:] + grid[:-1]) / 2
-    # Index of the nearest grid value; at a midpoint between codes i and i + 1
-    # the even one, which is i + 1 exactly when i is odd.
-    odd = torch.arange(7, device=weight.device) % 2 == 1
-    above = scaled.unsqueeze(-1) > midpoints
-    tie_up = (scaled.unsqueeze(-1) == midpoints) & odd
-    codes = (above | tie_up).sum(dim=-1, dtype=torch.uint8)
+    # Bucketize without materializing seven comparisons per weight. At the
+    # three ties that round up, the preceding FP32 value is the last lower code.
+    ties_up = midpoints[1::2]
+    ties_up.copy_(torch.nextafter(ties_up, torch.full_like(ties_up, -torch.inf)))
+    codes = torch.bucketize(scaled, midpoints, out_int32=True).to(torch.uint8)
+    codes.masked_fill_(scaled.isnan(), 0)
     # Quark keeps the sign bit of negatives that round to zero.
     codes |= groups.signbit().to(torch.uint8) << 3
     codes = codes.view(rows, k // 2, 2)

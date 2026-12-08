@@ -83,18 +83,23 @@ def test_mxfp4_quantization_matches_the_quark_reference():
 def test_mxfp4_quantization_rounds_scales_and_ties_like_quark():
     group = torch.zeros(32)
     # amax 6 = 1.5 * 2**2: scale 2**0, so these values keep their size.
-    group[:8] = torch.tensor([6.0, -6.0, 2.5, 3.5, 5.0, 0.25, 0.75, -0.1])
+    group[:10] = torch.tensor([6.0, -6.0, 2.5, 3.5, 5.0, 0.25, 0.75, -0.1, 1.25, 1.75])
     # amax 7 = 1.75 * 2**2 rounds up to 2**3: scale 2**1, and 7 / 2 = 3.5
     # ties to the even code (4), so 7 quantizes to 8.
     second = torch.zeros(32)
     second[0], second[1] = 7.0, 1.0
-    packed, scales = quantize_bf16_to_mxfp4(torch.stack((group, second)).bfloat16())
-    assert scales[:, 0].tolist() == [127, 128]
+    # Preserve both NaN signs: casting FP32 NaNs to BF16 can canonicalize them.
+    nonfinite = torch.tensor([0x7FC0, -64] * 16, dtype=torch.int16).view(torch.bfloat16)
+    packed, scales = quantize_bf16_to_mxfp4(
+        torch.stack((group.bfloat16(), second.bfloat16(), nonfinite))
+    )
+    assert scales[:2, 0].tolist() == [127, 128]
+    assert packed[2].tolist() == [0x80] * 16
     codes = _codes(packed)
     # 6 -> code 7, -6 -> sign | 7, 2.5 -> 2 (code 4, even), 3.5 -> 4 (code 6,
     # even), 5 -> 4 (code 6, even), 0.25 -> 0 (code 0, even), 0.75 -> 1
     # (code 2, even), -0.1 -> -0 (the sign bit kept).
-    assert codes[0, :8].tolist() == [7, 15, 4, 6, 6, 0, 2, 8]
+    assert codes[0, :10].tolist() == [7, 15, 4, 6, 6, 0, 2, 8, 2, 4]
     assert codes[1, :2].tolist() == [6, 1]
     values = dequantize_mxfp4_to_bf16(packed, scales).float()
     assert values[1, 0].item() == 8.0 and values[1, 1].item() == 1.0
