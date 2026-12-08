@@ -46,6 +46,7 @@ __all__ = [
     "current_platform",
     "max_active_ctas",
     "prepare_cuda_toolkit_env",
+    "stage_host_tensor_for_copy",
 ]
 
 
@@ -395,6 +396,26 @@ class Platform:
 def current_platform() -> PlatformInfo:
     """Get current platform."""
     return Platform.get()
+
+
+def stage_host_tensor_for_copy(
+    tensor: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    if (
+        tensor.device.type != "cpu"
+        or device.type == "cpu"
+        or tensor.is_pinned()
+        or not current_platform().is_amd
+    ):
+        return tensor
+    # HIP pins a pageable source for each copy above 64 KiB (1 MiB in ROCm
+    # 7.2), about 2 ms per copy. Copy it into pinned memory, which PyTorch's
+    # caching host allocator reuses.
+    staged = torch.empty(
+        tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True
+    )
+    staged.copy_(tensor)
+    return staged
 
 
 @cache
