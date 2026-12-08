@@ -398,22 +398,31 @@ def _local_index_k_planes(
     return planes
 
 
-def _dsa_leaf(rank: int, index_k_format: str, *, max_model_len: int):
+def _dsa_leaf(
+    rank: int,
+    index_k_format: str,
+    *,
+    max_model_len: int,
+    history_prefill: bool = False,
+    kv_row_elements: int = DIM,
+):
     """A GPU DSA leaf over the sharded cache, with the fields the index-K
-    history gather reads (no device, no kernels)."""
+    history gather reads (no device, no kernels); ``history_prefill`` gives
+    it the KVP history prefill's shared workspace buffer."""
     from tokenspeed.runtime.layers.attention.backends.paged import dsa
 
     backend = object.__new__(dsa.DSABackend)
     backend.kernel_page_size = PAGE
     backend.device = "cpu"
     backend.data_type = torch.bfloat16
-    backend.kv_row_elements = DIM
+    backend.kv_row_elements = kv_row_elements
     backend.index_head_dim = INDEX_HEAD_DIM
     backend.index_k_format = index_k_format
     backend.kvp_group = tuple(range(WORLD))
     backend.kvp_rank = rank
     backend.kvp_block_granularity = GRANULARITY
     backend.kvp_virtual_block_count = VIRTUAL_BLOCKS
+    backend._history_prefill = history_prefill
     backend._history_workspace = None
     backend.preallocate_history_gather_workspace(max_model_len)
     return backend
@@ -568,6 +577,79 @@ def test_the_history_prefill_gathers_every_row_to_its_planned_slot():
     planes = _local_index_k_planes("fp8_scaled", page_size=PAGE)
     expected = expected_index_k_rows("fp8_scaled", _index_k_keys())
     _spawn(_run_history_pages, planes, expected)
+
+
+def _run_joined_index_pages(
+    rank: int,
+    port: int,
+    index_k_format: str,
+    planes: list[torch.Tensor],
+    expected: tuple[torch.Tensor, torch.Tensor | None],
+) -> None:
+    _join_kvp_group(rank, port)
+    # 512-byte latent rows: the 32-row buffer they share with the index-K
+    # rows (132 or 256 bytes) holds both request groups' index-K pages (24
+    # gathered).
+    leaf = _dsa_leaf(
+        rank,
+        index_k_format,
+        max_model_len=32,
+        history_prefill=True,
+        kv_row_elements=256,
+    )
+    leaf._history_index_blocks = True
+    table = _page_table()
+    plan = leaf._plan_history_prefill(
+        num_extends=3,
+        page_table_cpu=table,
+        extend_seq_lens_cpu=EXTEND,
+        extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+    )
+    assert [group_.requests for group_ in plan.groups] == [slice(0, 2), slice(2, 3)]
+    [joined] = plan.index_groups
+    assert joined.requests == slice(0, 3)
+    assert joined.send_pages == sum(group_.send_pages for group_ in plan.groups)
+    index_pool = index_k_pool(planes[rank], head_dim=INDEX_HEAD_DIM, page_size=PAGE)
+    pool = SimpleNamespace(
+        get_index_k_buffer=index_pool.get_index_k_buffer, index_k_page_size=PAGE
+    )
+    plane = leaf.gather_history_index_k_pages(0, pool, joined)
+    assert plane.data_ptr() == leaf.history_gather_workspace().kv.data_ptr()
+    keys, scale = split_index_k_rows(
+        index_k_pool(
+            plane, head_dim=INDEX_HEAD_DIM, page_size=PAGE
+        ).gather_index_k_rows(0, plan.index_slots, index_k_format=index_k_format),
+        index_head_dim=INDEX_HEAD_DIM,
+        index_k_format=index_k_format,
+    )
+    virtual_slots = build_prefill_kv_workspace_slots(
+        page_table=table,
+        seq_lens=SEQ_LENS,
+        max_seq_len=int(SEQ_LENS.max()),
+        page_size=PAGE,
+        device=torch.device("cpu"),
+        num_tokens=int(SEQ_LENS.sum()),
+    )
+    expected_keys, expected_scale = expected
+    assert torch.equal(keys, expected_keys[virtual_slots])
+    if index_k_format == "fp8_scaled":
+        assert torch.equal(scale, expected_scale[virtual_slots])
+    else:
+        assert scale is None
+
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "bf16"])
+def test_a_joined_index_group_gathers_every_row_to_its_index_slot(index_k_format):
+    """Request groups whose index-K pages fit the history buffer together
+    (``_history_index_blocks``) gather them in one all-gather, each rank
+    sending its pages of one group after the other's, and every history row
+    of every group lands at the slot the plan's index slot map names."""
+    planes = _local_index_k_planes(index_k_format, page_size=PAGE)
+    expected = expected_index_k_rows(index_k_format, _index_k_keys())
+    _spawn(_run_joined_index_pages, index_k_format, planes, expected)
 
 
 def test_replicated_group_gathers_locally_without_a_collective():

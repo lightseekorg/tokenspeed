@@ -587,28 +587,42 @@ def test_owned_index_columns_need_kvp_and_the_host_table(case):
 # --- KVP prefill over gathered histories --------------------------------------
 
 
-def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatch):
+@pytest.mark.parametrize("joined", [False, True])
+def test_a_history_prefill_selects_each_group_over_its_gathered_pages(
+    monkeypatch, joined
+):
     """Over gathered histories (AMD) the KVP prefill top-k selects
-    as an unsharded cache does, per request group over the index-K pages
-    gathered for it, with the forward's rows unchanged and no KVP candidate
-    merge or owned index. The record carries the selection as global slots
-    through the plan's slot map."""
+    as an unsharded cache does, per index group over the index-K pages
+    gathered for it -- each request group's own, or (``joined``) one gather
+    of both groups' pages, selected in one call that takes each request
+    group's rows as a row group -- through the plan's index slot map, with
+    the forward's rows unchanged and no KVP candidate merge or owned index.
+    The record carries the selection as global slots through the plan's
+    (latent) slot map."""
     monkeypatch.setattr(
         glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
     )
     # Requests of histories [6, 5, 5] continuing [2, 4, 0] cached rows with
     # chunks of [4, 1, 5]: the first two share a group.
+    groups = (
+        SimpleNamespace(requests=slice(0, 2), query=slice(0, 5)),
+        SimpleNamespace(requests=slice(2, 3), query=slice(5, 10)),
+    )
+    slots = torch.tensor([*range(11), *range(5)])
     plan = SimpleNamespace(
-        groups=(
-            SimpleNamespace(query=slice(0, 5)),
-            SimpleNamespace(query=slice(5, 10)),
-        ),
-        slots=torch.tensor([*range(11), *range(5)]),
+        groups=groups,
+        slots=slots,
         page_table=torch.tensor(
             [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 0], [0, 1, 2, 3, 4, 0]],
             dtype=torch.int32,
         ),
         page_size=1,
+        index_groups=(
+            (SimpleNamespace(requests=slice(0, 3), query=slice(0, 10)),)
+            if joined
+            else groups
+        ),
+        index_slots=torch.arange(16) if joined else slots,
     )
     planes = []
 
@@ -631,6 +645,8 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     calls = []
     layer = _layer()
     layer.index_topk = _TOPK
+    layer.prefill_topk_tp_split = True
+    layer.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=4, tp_rank=1))
 
     def select_rows(**kw):
         calls.append(kw)
@@ -648,7 +664,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
         key=torch.zeros(10, 8, dtype=torch.bfloat16),
         weights=torch.zeros(10, 1),
     )
-    record = layer._compute_prefill_topk_indices_portable(
+    args = dict(
         indexer_output=output,
         ctx=ctx,
         seq_lens=torch.tensor([6, 5, 5], dtype=torch.int32),
@@ -664,17 +680,44 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
         dcp_index=None,
         row_requests=row_requests,
     )
+    record = layer._compute_prefill_topk_indices_portable(**args)
 
-    assert planes == [(3, plan.groups[0]), (3, plan.groups[1])]
-    assert [call["q"].shape[0] for call in calls] == [5, 5]
-    for call, group, plane_id in zip(calls, plan.groups, (1, 2)):
+    assert planes == [(3, group) for group in plan.index_groups]
+    assert [call["q"].shape[0] for call in calls] == ([10] if joined else [5, 5])
+    for call, group, plane_id in zip(calls, plan.index_groups, (1, 2)):
         rows = group.query
+        assert call["kv_workspace_slots"] is plan.index_slots
         assert torch.equal(call["row_starts"], row_starts[rows])
         assert torch.equal(call["row_ends"], row_ends[rows])
         assert torch.equal(
             call["candidate_lens_cpu"], (row_ends - row_starts).long()[rows]
         )
         assert int(call["index_k_cache"][0, 0]) == plane_id
+    # A joined call selects each request group's rows as the group's own
+    # call would: here every candidate, the ten rows in one run.
+    if joined:
+        [call] = calls
+        assert call["row_groups"].runs == (("every", slice(0, 10)),)
+        assert call["row_groups"].mine is None
+    else:
+        assert [call["row_groups"] for call in calls] == [None, None]
+    assert record.history_row_groups == (
+        plan,
+        tuple(call["row_groups"] for call in calls),
+    )
+    # A later layer of the forward reuses them; another forward's plan replans.
+    first = [call["row_groups"] for call in calls]
+    calls.clear()
+    layer._compute_prefill_topk_indices_portable(
+        **args, history_row_groups=record.history_row_groups
+    )
+    assert all(a is b for a, b in zip(first, (c["row_groups"] for c in calls)))
+    if joined:
+        calls.clear()
+        layer._compute_prefill_topk_indices_portable(
+            **args, history_row_groups=(SimpleNamespace(), record.history_row_groups[1])
+        )
+        assert calls[0]["row_groups"] is not first[0]
     # The groups' selections in row order, over the plan's slot map.
     assert record.workspace_indices[:, 0].tolist() == row_starts.tolist()
     assert record.kv_workspace_slots is plan.slots and record.dcp_index is None
@@ -683,3 +726,105 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     assert record.row_requests is row_requests
     assert record.topk_slots[:, 0].tolist() == plan.slots[row_starts.long()].tolist()
     assert (record.topk_slots[:, 1:] == -1).all()
+
+
+def test_row_groups_select_each_group_as_its_own_call(monkeypatch):
+    """``_select_prefill_topk_rows`` with ``row_groups`` selects every row as
+    one call per group would, in fewer launches: a group with more than
+    ``topk`` candidates and at least 384 rows is shared out over TP (rank k
+    its 16-row-aligned share), a smaller one is selected whole by every
+    rank, and one without more than ``topk`` candidates takes every
+    candidate; every rank selects its shares of all shared groups at once
+    and all-gathers them once. Four TP ranks in one process: a first pass
+    records each rank's local rows, which the second pass's all-gather
+    returns."""
+    topk, tp = 8, 4
+    # Shared (400 rows), whole (100), every candidate (50), shared (384).
+    bounds = [0, 400, 500, 550, 934]
+    row_groups = [slice(a, b) for a, b in zip(bounds, bounds[1:])]
+    rows = bounds[-1]
+    lens = 20 + torch.arange(rows, dtype=torch.int64) % 7
+    lens[500:550] = 5
+    row_starts = torch.arange(rows, dtype=torch.int32) * 100
+    row_ends = row_starts + lens.to(torch.int32)
+    calls = []
+
+    def prefill_topk(query, weights, slots, starts, ends, *, topk, **kw):
+        calls.append(starts.numel())
+        out, lens_out = kw["out"], kw["lens_out"]
+        if out is None:
+            out = torch.empty((starts.numel(), topk), dtype=torch.int32)
+            lens_out = torch.empty((starts.numel(),), dtype=torch.int32)
+        out.fill_(-1)
+        out[:, 0] = starts
+        out[:, 1] = kw["candidate_lens_cpu"].to(torch.int32)
+        lens_out.copy_(ends - starts)
+        return out, lens_out
+
+    monkeypatch.setattr(glm5, "dsa_prefill_topk", prefill_topk)
+
+    def select(rank, gathered=None):
+        layer = _layer()
+        layer.prefill_topk_tp_split = True
+        layer.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=tp, tp_rank=rank))
+        groups = layer._plan_prefill_topk_row_groups(
+            row_groups, lens, topk, torch.device("cpu")
+        )
+        assert groups.runs == (
+            ("shared", slice(0, 400)),
+            ("whole", slice(400, 500)),
+            ("every", slice(500, 550)),
+            ("shared", slice(550, 934)),
+        )
+        assert groups.per_rank == 112 + 96
+        layer._scorer_index_query = lambda q, cache: (q, None)
+        sent = []
+
+        def gather(local, local_lens, gather_dtype):
+            sent.append((local.to(gather_dtype), local_lens))
+            if gathered is not None:
+                return gathered
+            return (
+                torch.zeros((tp * local.shape[0], topk), dtype=gather_dtype),
+                torch.zeros((tp * local.shape[0],), dtype=torch.int32),
+            )
+
+        layer._gather_prefill_topk_rows = gather
+        selected = layer._select_prefill_topk_rows(
+            q=torch.zeros(rows, 2, 4),
+            weights=torch.zeros(rows, 2),
+            kv_workspace_slots=torch.arange(0x10000),
+            row_starts=row_starts,
+            row_ends=row_ends,
+            candidate_lens_cpu=lens,
+            index_k_cache=torch.zeros(1),
+            page_size=64,
+            max_logits_bytes=1 << 20,
+            topk=topk,
+            row_groups=groups,
+        )
+        return selected, sent
+
+    locals_ = []
+    for rank in range(tp):
+        _, sent = select(rank)
+        [local] = sent
+        locals_.append(local)
+    gathered = (
+        torch.cat([local for local, _ in locals_]),
+        torch.cat([local_lens for _, local_lens in locals_]),
+    )
+    calls.clear()
+    expected = torch.full((rows, topk), -1, dtype=torch.int32)
+    expected[:, 0] = row_starts
+    expected[:, 1] = lens.to(torch.int32)
+    expected[500:550] = torch.where(
+        torch.arange(topk) < 5, row_starts[500:550, None] + torch.arange(topk), -1
+    )
+    for rank in range(tp):
+        (indices, selected_lens), _ = select(rank, gathered)
+        assert torch.equal(indices.to(torch.int32), expected)
+        assert torch.equal(selected_lens, row_ends - row_starts)
+    # Per rank: its shares of both shared groups (112 + 96 rows, the last
+    # rank's 64 + 96) in one call, then the whole group.
+    assert calls == [208, 100, 208, 100, 208, 100, 160, 100]

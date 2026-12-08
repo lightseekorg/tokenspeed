@@ -861,6 +861,49 @@ def test_the_history_index_k_pages_read_like_the_pools_plane(
         backend.gather_history_index_k_pages(0, wide_pool, plan.groups[0])
 
 
+def test_index_groups_join_request_groups_that_fit_the_buffer(monkeypatch):
+    """Under ``_history_index_blocks`` (CDNA5 with an mxfp4 plane) request
+    groups whose index-K pages fit the history buffer together join one
+    index group: one gather lands both groups' pages in the buffer the
+    latent rows share, each history row at its index slot, while the
+    request groups, their slots and their page table stay as they are.
+    Without the gate, or where the pages do not fit, each request group is
+    its own index group."""
+    _gather_one_owner(monkeypatch)
+    pool = _paged_index_k_pool("mxfp4", PAGE, 10)
+    backend = _backend(0, workspace_rows=0, qcp=False, index_k_format="mxfp4")
+    backend._history_prefill = True
+    # Latent rows wider than the 68-byte index-K rows, as K3.1's are.
+    backend.kv_row_elements = 64
+    backend.preallocate_history_gather_workspace(11)
+    _init_history(backend)
+    apart = backend.history_prefill_plan()
+    assert apart.index_groups is apart.groups and apart.index_slots is apart.slots
+    backend._history_index_blocks = True
+    _init_history(backend)
+    plan = backend.history_prefill_plan()
+    assert [g.requests for g in plan.groups] == [slice(0, 2), slice(2, 3)]
+    assert torch.equal(plan.slots, apart.slots)
+    assert torch.equal(plan.page_table, apart.page_table)
+    [joined] = plan.index_groups
+    assert joined.requests == slice(0, 3) and joined.query == slice(0, 10)
+    plane = backend.gather_history_index_k_pages(0, pool, joined)
+    assert plane.data_ptr() == backend._history_workspace.kv.data_ptr()
+    as_pool = index_k_pool(plane, head_dim=INDEX_HEAD_DIM, page_size=PAGE)
+    got = as_pool.gather_index_k_rows(0, plan.index_slots, index_k_format="mxfp4")
+    want = pool.gather_index_k_rows(
+        0, _history_rows(slice(0, 3)), index_k_format="mxfp4"
+    )
+    assert torch.equal(got, want)
+    # A buffer only as wide as the index-K rows holds one group's pages.
+    narrow = _backend(0, workspace_rows=0, qcp=False, index_k_format="mxfp4")
+    narrow._history_prefill = narrow._history_index_blocks = True
+    narrow.preallocate_history_gather_workspace(11)
+    _init_history(narrow)
+    plan = narrow.history_prefill_plan()
+    assert plan.index_groups is plan.groups and plan.index_slots is plan.slots
+
+
 def _decode_arm_backend(*, num_attention_heads: int, attn_tp_size: int):
     backend = _backend(1, workspace_rows=0, index_k_format="fp8_scaled")
     backend.kernel_page_size = 64
