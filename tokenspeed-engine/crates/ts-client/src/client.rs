@@ -908,6 +908,23 @@ impl EngineClient {
         Ok(true)
     }
 
+    /// Send the wire abort and keep this client's stream attached to drain
+    /// output already in transit.
+    ///
+    /// Unlike [`abort`](Self::abort), this does not synthesize a local
+    /// `"abort"` chunk or forget the request. The native engine normally retires
+    /// a client abort silently: a terminal frame and final usage may never
+    /// arrive. The caller must enforce a drain deadline and drop the stream
+    /// at that deadline to release this client's in-flight count. A terminal
+    /// frame already in transit or a connection failure can end it earlier.
+    ///
+    /// Returns `true` if the abort was sent and `false` if no request was in
+    /// flight. A failed or interrupted send leaves the stream attached for
+    /// retry. Use a fresh id for each submission.
+    pub async fn abort_engine(&self, rid: &str) -> Result<bool> {
+        Ok(self.shared.send_abort(rid).await?.is_some())
+    }
+
     /// Send an ordinary abort and end this client's stream with
     /// [`StreamError::Cancelled`], after any outputs already queued.
     /// Returns `true` only if this call closed the stream; `false` if no
