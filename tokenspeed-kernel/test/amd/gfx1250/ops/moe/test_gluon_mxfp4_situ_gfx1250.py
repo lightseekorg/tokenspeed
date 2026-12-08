@@ -534,6 +534,99 @@ def test_kimi_k3_tp_situ_kplane_gate_up_matches_nmajor_gfx1250(
     torch.testing.assert_close(kplane, nmajor, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("num_tokens", [4, 12])
+def test_kimi_k3_tp_situ_streamed_decode_down_output_matches_gfx1250(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    assert fused._decode_y_cache_modifier(896, 384, 3584, 223 * 16) == ""
+    assert fused._decode_y_cache_modifier(896, 384, 3584, 224 * 16) == ".cs"
+    assert fused._decode_y_cache_modifier(896, 3584, 768, 288 * 16) == ""
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
+        num_tokens
+    )
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    # Programs of four N tiles store from registers, where the hint applies.
+    monkeypatch.setitem(fused._DECODE_DOWN_N_TILES, (16, 3584, 384, 16), ((1, 64, 4),))
+    kernels: list = []
+    original_matmul = fused.matmul
+
+    def recording_matmul(*args, **kwargs):
+        out, kernel = original_matmul(*args, **kwargs)
+        kernels.append(kernel)
+        return out, kernel
+
+    monkeypatch.setattr(fused, "matmul", recording_matmul)
+
+    def apply() -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        ).clone()
+
+    cached = apply()
+    monkeypatch.setattr(fused, "_DECODE_STREAMED_OUTPUTS", {(16, 384, 3584): 1})
+    streamed = apply()
+    torch.cuda.synchronize()
+    # K-plane gate/up weights take the warp-pipelined gate/up: one matmul each.
+    assert len(kernels) == 2
+    assert "TH_STORE_NT" not in kernels[0].asm["amdgcn"]
+    assert "TH_STORE_NT" in kernels[1].asm["amdgcn"]
+    assert torch.count_nonzero(cached).item() > 0
+    torch.testing.assert_close(streamed, cached, atol=0, rtol=0)
+
+
+# The decode gate/up's tile order only moves tiles between programs.
+@pytest.mark.parametrize("num_tokens", [12, 16])
+def test_kimi_k3_tp_situ_xcd_contiguous_decode_gate_up_matches_gfx1250(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import warp_pipelined
+
+    assert warp_pipelined._DECODE_GATE_UP_XCD_SWIZZLE[(896, 3584, 768)] == 8
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
+        num_tokens
+    )
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    swizzles = []
+    launch = warp_pipelined.launch_gluon_moe_decode_warp_pipelined_gfx1250
+
+    def recording_launch(*args, tiles, **kwargs):
+        swizzles.append(tiles.xcd_swizzle)
+        return launch(*args, tiles=tiles, **kwargs)
+
+    monkeypatch.setattr(
+        warp_pipelined,
+        "launch_gluon_moe_decode_warp_pipelined_gfx1250",
+        recording_launch,
+    )
+
+    def apply() -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            hidden_states,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        ).clone()
+
+    round_robin = apply()
+    monkeypatch.setitem(
+        warp_pipelined._DECODE_GATE_UP_XCD_SWIZZLE, (16, 3584, 768), 8
+    )
+    contiguous = apply()
+    torch.cuda.synchronize()
+    assert swizzles == [1, 8]
+    assert torch.count_nonzero(round_robin).item() > 0
+    torch.testing.assert_close(contiguous, round_robin, atol=0, rtol=0)
+
+
 def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

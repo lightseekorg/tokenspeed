@@ -1647,6 +1647,9 @@ def matmul(
                 "W_CACHE_MODIFIER": _decode_w_cache_modifier(
                     int(b_torch.shape[0]) if b_torch.ndim == 3 else 1, K, N, M
                 ),
+                "Y_CACHE_MODIFIER": _decode_y_cache_modifier(
+                    int(b_torch.shape[0]) if b_torch.ndim == 3 else 1, K, N, M
+                ),
             }
             if decode
             else {}
@@ -3323,6 +3326,22 @@ _DECODE_STREAMED_WEIGHTS: dict[tuple[int, int, int], int] = {
 
 def _decode_w_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str:
     min_rows = _DECODE_STREAMED_WEIGHTS.get((num_experts, k, n))
+    return ".cs" if min_rows is not None and rows >= min_rows else ""
+
+
+# Decode GEMMs, as (experts, K, N) of their weights, that store their output
+# rows non-temporally (".cs") from the given number of rows on. The Kimi K3
+# TP8 down writes 15 MB or more of route rows there, read once by the weighted
+# sum. Whole layer, median of three rounds on MI455X: 224 tokens 110.6 ->
+# 110.3 us, 256 113.2 -> 111.9, 288 116.6 -> 115.0, 384 126.6 -> 122.7, 768
+# 163.1 -> 156.0; from 32 to 160 tokens it measured 0.1-0.7 us slower.
+_DECODE_STREAMED_OUTPUTS: dict[tuple[int, int, int], int] = {
+    (896, 384, 3584): 224 * 16,
+}
+
+
+def _decode_y_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str:
+    min_rows = _DECODE_STREAMED_OUTPUTS.get((num_experts, k, n))
     return ".cs" if min_rows is not None and rows >= min_rows else ""
 
 

@@ -109,6 +109,8 @@ class DecodeTiles:
         w_partition: Spread W over the LDS partitions (0, 1 or 2).
         x_partition: Spread X over the LDS partitions (0, 1 or 2; down only).
         w_cache_modifier: TDM cache modifier of the W and W-scale loads.
+        xcd_swizzle: Give each of this many XCDs a contiguous run of tiles;
+            1 deals them round-robin with the programs.
     """
 
     block_k: int
@@ -120,6 +122,7 @@ class DecodeTiles:
     w_partition: int
     x_partition: int
     w_cache_modifier: str
+    xcd_swizzle: int = 1
 
 
 # 128-row clusters of one workgroup, three-slot rings and one program per
@@ -214,6 +217,18 @@ def select_warp_pipelined_gemms(
         any(lo <= num_tokens <= hi for lo, hi in gains[gemm])
         for gemm in ("gate_up", "down")
     )
+
+
+# Gate/up weights, as (experts, K, N), whose persistent decode GEMM gives each
+# XCD a contiguous run of tiles. Dealt round-robin, an M block's N tiles land
+# on different XCDs: each gathers the block's rows through its own L2, and
+# each 128-byte output line is written in halves by two L2s. Kimi K3 TP8 on
+# MI455X, median of three rounds: the gate/up's step in the layer at 128 /
+# 288 tokens 60.6 / 70.9 -> 57.3 / 65.6 us; the whole layer at 17 tokens
+# 39.3 -> 38.6, 128 100.2 -> 96.8, 288 120.1 -> 116.6, 896 189.9 -> 171.6.
+_DECODE_GATE_UP_XCD_SWIZZLE: dict[tuple[int, int, int], int] = {
+    (896, 3584, 768): 8,
+}
 
 
 def select_decode_tiles(k: int) -> DecodeTiles:
@@ -686,7 +701,7 @@ def launch_gluon_moe_decode_warp_pipelined_gfx1250(
         block_n,
         tiles.block_k,
         1,
-        1,
+        tiles.xcd_swizzle,
         tiles.num_buffers,
         k_subtiles,
         tiles.warp_pipeline,
@@ -814,6 +829,10 @@ def launch_warp_pipelined_gate_up(
     ``exact_activation`` (decode only) as for
     ``launch_gluon_moe_decode_warp_pipelined_gfx1250``."""
     if decode:
+        k = int(x.shape[-1])
+        xcd_swizzle = _DECODE_GATE_UP_XCD_SWIZZLE.get(
+            (int(w.shape[0]), k, int(w.shape[-1])), 1
+        )
         return launch_gluon_moe_decode_warp_pipelined_gfx1250(
             x,
             w,
@@ -826,7 +845,7 @@ def launch_warp_pipelined_gate_up(
             y_global_scale=y_global_scale,
             activation=activation,
             out_dtype=torch.float8_e4m3fn,
-            tiles=select_decode_tiles(int(x.shape[-1])),
+            tiles=replace(select_decode_tiles(k), xcd_swizzle=xcd_swizzle),
             exact_activation=exact_activation,
         )
     if exact_activation:
