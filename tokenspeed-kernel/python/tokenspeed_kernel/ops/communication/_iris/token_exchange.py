@@ -248,6 +248,7 @@ class IrisTokenExchange:
         return allocation_bytes((max_elements,), torch.bfloat16) + 2 * (
             allocation_bytes((_MAX_PROGRAMS, world_size), torch.uint32)
             + allocation_bytes((world_size,), torch.uint32)
+            + allocation_bytes((2,), torch.int32)
         )
 
     def __init__(self, peers: IrisGroup, max_elements: int):
@@ -266,7 +267,7 @@ class IrisTokenExchange:
             op: (
                 peers.ctx.zeros((_MAX_PROGRAMS, world_size), dtype=torch.uint32),
                 peers.ctx.zeros((world_size,), dtype=torch.uint32),
-                torch.zeros((2,), dtype=torch.int32, device=peers.device),
+                peers.ctx.zeros((2,), dtype=torch.int32),
             )
             for op in ("all_gather", "reduce_scatter")
         }
@@ -308,7 +309,11 @@ class IrisTokenExchange:
     def all_gather(self, tensor: torch.Tensor, counts: list[int]) -> torch.Tensor:
         """Gather every rank's ``[counts[r], width]`` rows in rank order."""
         rank = self.peers.rank
-        assert tensor.shape[0] == counts[rank] and tensor.is_contiguous()
+        if tensor.shape[0] != counts[rank] or not tensor.is_contiguous():
+            raise ValueError(
+                f"all_gather needs {counts[rank]} contiguous rows on rank {rank}, "
+                f"got shape {tuple(tensor.shape)}"
+            )
         width = tensor.shape[1]
         output = torch.empty(
             (sum(counts), width), dtype=tensor.dtype, device=tensor.device
@@ -321,7 +326,11 @@ class IrisTokenExchange:
     def reduce_scatter(self, tensor: torch.Tensor, counts: list[int]) -> torch.Tensor:
         """Sum every rank's ``[sum(counts), width]`` rows; return this rank's."""
         rank = self.peers.rank
-        assert tensor.shape[0] == sum(counts) and tensor.is_contiguous()
+        if tensor.shape[0] != sum(counts) or not tensor.is_contiguous():
+            raise ValueError(
+                f"reduce_scatter needs {sum(counts)} contiguous rows, "
+                f"got shape {tuple(tensor.shape)}"
+            )
         width = tensor.shape[1]
         output = torch.empty(
             (counts[rank], width), dtype=tensor.dtype, device=tensor.device

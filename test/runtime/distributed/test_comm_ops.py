@@ -40,8 +40,9 @@ class TestAutoBackendTopology:
         backend._trtllm_ar = Mock()
         backend._trtllm_ar.has_trtllm_ar.return_value = False
         backend._trtllm_ar.lamport_all_gather.return_value = None
-        # No group prepared a one-hop exchange.
+        # No group prepared a one-hop exchange or an Iris token exchange.
         backend._small_exchanges = {}
+        backend._iris.token_exchange.return_value = None
         # A host-spread group's rsag routing keys on the fabric probe, so pin
         # both the probe and the local device count the tests assume.
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
@@ -389,7 +390,6 @@ def test_distributed_initializer_gathers_fabric_after_groups(monkeypatch, amd):
 
     import tokenspeed_kernel.ops.communication.fabric as fabric
     import tokenspeed_kernel.ops.communication.iris as kernel_iris
-    import tokenspeed_kernel.platform as kernel_platform
 
     import tokenspeed.runtime.execution.distributed_initializer as initializer
 
@@ -431,9 +431,8 @@ def test_distributed_initializer_gathers_fabric_after_groups(monkeypatch, amd):
         initializer.pg_manager, "get_process_group", lambda backend, group: "pg"
     )
     monkeypatch.setattr(fabric, "gather_fabric_map", lambda: events.append("fabric"))
-    monkeypatch.setattr(
-        kernel_platform, "current_platform", lambda: SimpleNamespace(is_amd=amd)
-    )
+    platform = SimpleNamespace(is_amd=amd, reserve_kernel_scratch=lambda gpu: None)
+    monkeypatch.setattr(initializer, "current_platform", lambda: platform)
     monkeypatch.setattr(
         kernel_iris, "discover_iris_world", lambda: events.append("iris")
     )
