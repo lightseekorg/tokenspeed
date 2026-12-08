@@ -3,6 +3,7 @@
 </p>
 
 [![Publish nightly](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml/badge.svg)](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml)
+[![Documentation](https://img.shields.io/badge/Documentation-blue?logo=readthedocs&logoColor=white)](https://lightseek.org/tokenspeed)
 
 TokenSpeed is a speed-of-light LLM inference engine designed for **agentic workloads**, with TensorRT-LLM-level performance and vLLM-level usability. The goal is to be the most performant inference engine for production agentic workloads.
 
@@ -68,27 +69,6 @@ LightSeek's work is advanced by the support of [sponsors and partners](https://l
 
 For hardware prerequisites, nightly wheels, source installation, and runtime
 verification, follow the [getting started guide](https://lightseek.org/tokenspeed/guides/getting-started).
-
-## Documentation
-
-The [TokenSpeed documentation](https://lightseek.org/tokenspeed/) is organized
-around common deployment tasks:
-
-- [Install and launch](https://lightseek.org/tokenspeed/guides/getting-started):
-  Install the runtime, verify the environment, and launch your first server.
-- [Choose a model recipe](https://lightseek.org/tokenspeed/recipes/models):
-  Find a launch configuration for your model family and hardware.
-- [Configure and scale](https://lightseek.org/tokenspeed/configuration/server):
-  Look up server parameters and plan distributed serving with the
-  [parallelism guide](https://lightseek.org/tokenspeed/serving/parallelism).
-- [Operate and validate](https://lightseek.org/tokenspeed/serving/parallelism/validation):
-  Validate parallel deployments before benchmarking and follow the
-  [release guidance](https://lightseek.org/tokenspeed/guides/weekly-release).
-- [Understand the architecture](https://lightseek.org/tokenspeed/design/event-loop):
-  Read current design notes for subsystem invariants and rationale. For proposals
-  and historical decisions, browse the
-  [RFC archive](https://github.com/lightseekorg/tokenspeed/tree/main/docs/rfcs)
-  and check each RFC's status.
 
 ## Citation
 
