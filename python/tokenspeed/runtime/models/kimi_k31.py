@@ -117,10 +117,11 @@ _DECODE_FRONT_MAX_ROWS = 32
 # and its reduction cost 4.3 us a layer more (MI455X, 8 rows).
 _PACKED_DECODE_MAX_ROWS = 16
 # K3.1 TP8 decode rounds of these rows pack too: there the packed GEMM and the
-# separate qkv/gate and indexer GEMMs all run 64x32 tiles over 256-wide K
-# without a split, so every column is bit-identical, and the one GEMM saves
-# 7.5 us a layer (MI455X, 72-128 rows).
-_PACKED_DECODE_BITWISE_ROWS = range(65, 129)
+# separate qkv/gate and indexer GEMMs sum K alike (64x32 tiles over 256-wide K
+# at 65-128 rows, 128-wide K tiles from 193; no split), so every column is
+# bit-identical, and the one GEMM saves 7.5 us a layer at 72-128 rows and 31
+# at 288 (MI455X), where the indexer's 160 columns ran on 15 programs.
+_PACKED_DECODE_BITWISE_ROWS = (range(65, 129), range(193, 512))
 _PACKED_DECODE_BITWISE_SHAPE = (3808, 7168)
 
 
@@ -636,7 +637,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             or (
                 rows > _PACKED_DECODE_MAX_ROWS
                 and not (
-                    rows in _PACKED_DECODE_BITWISE_ROWS
+                    any(rows in band for band in _PACKED_DECODE_BITWISE_ROWS)
                     and tuple(self.decode_projection.shape)
                     == _PACKED_DECODE_BITWISE_SHAPE
                 )
