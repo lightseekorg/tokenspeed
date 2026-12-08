@@ -27,6 +27,7 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     torch_gdn_recurrence,
 )
 from tokenspeed_kernel.ops.attention.gdn import (
+    GDN_CHAIN_VERIFY_MAX_TOKENS,
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
     GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
     GdnCheckpointLayout,
@@ -37,6 +38,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_chunk_prefill,
     gdn_decode_mtp,
     gdn_decode_step,
+    gdn_retained_replay_supported,
     gdn_tree_verify_needs_node_states,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import set_total_chunks_hint
@@ -2049,6 +2051,19 @@ def test_gdn_decode_mtp_replay_tree_sizes_match_step_form(
     assert torch.equal(replay_pool, pool)
     torch.testing.assert_close(replay.double(), want, rtol=2**-7, atol=1e-4)
     torch.testing.assert_close(replay, step, rtol=2**-7, atol=1e-4)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_retained_replay_keeps_its_chain_widths(state_dtype):
+    """Retained chains verify 2 to 16 tokens; the wider chunked trees do not widen them."""
+    widths = {
+        w
+        for w in range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 2)
+        if gdn_retained_replay_supported(
+            torch.bfloat16, state_dtype=state_dtype, verify_width=w
+        )
+    }
+    assert widths == set(range(2, GDN_CHAIN_VERIFY_MAX_TOKENS + 1))
 
 
 @pytest.mark.parametrize(

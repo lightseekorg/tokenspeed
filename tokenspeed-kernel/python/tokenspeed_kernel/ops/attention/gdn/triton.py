@@ -41,6 +41,7 @@ import torch
 from tokenspeed_kernel._triton import gl, gluon, libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES,
+    GDN_CHAIN_VERIFY_MAX_TOKENS,
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
     GdnChainVerifyForm,
     GdnCheckpointLayout,
@@ -1210,7 +1211,8 @@ def triton_gdn_decode_mtp(
     priority=Priority.PORTABLE,
     traits={
         "state_dtype": frozenset({torch.bfloat16, torch.float16, torch.float32}),
-        "verify_tokens": frozenset(range(2, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1)),
+        # Retained chains stay at the widths measured before the 32-node tree verify.
+        "verify_tokens": frozenset(range(2, GDN_CHAIN_VERIFY_MAX_TOKENS + 1)),
     },
 )
 def triton_gdn_decode_mtp_retained(
