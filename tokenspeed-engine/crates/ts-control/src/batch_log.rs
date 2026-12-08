@@ -175,17 +175,32 @@ impl BatchLogger {
         context_length: impl Fn(&str) -> i64,
         group_pages: impl Fn(&str) -> (i32, i32),
     ) {
+        // The line is written when a round is planned, so under overlap the
+        // first decode round after a prefill round finds no decode result
+        // committed since the previous line. Such a line leaves out the
+        // throughput and accept length instead of printing them as 0, and
+        // keeps the counters and the interval start for the next line.
+        let measured = self.num_decode_steps > 0;
         let now = Instant::now();
-        let gap = now.duration_since(self.last_decode_line).as_secs_f64();
-        let throughput = if gap > 0.0 {
-            self.num_generated_tokens as f64 / gap
+        let rates = if measured {
+            let gap = now.duration_since(self.last_decode_line).as_secs_f64();
+            let throughput = if gap > 0.0 {
+                self.num_generated_tokens as f64 / gap
+            } else {
+                0.0
+            };
+            let avg_accept = self.num_generated_tokens as f64 / self.num_decode_steps as f64;
+            let spec = if self.config.spec_num_steps > 0 {
+                format!(
+                    ", avg_accept_len: {avg_accept:.2}, accept_rate: {:.2}",
+                    (avg_accept - 1.0) / self.config.spec_num_steps as f64
+                )
+            } else {
+                String::new()
+            };
+            format!(", gen throughput (token/s): {throughput:.2}{spec}")
         } else {
-            0.0
-        };
-        let avg_accept = if self.num_decode_steps > 0 {
-            self.num_generated_tokens as f64 / self.num_decode_steps as f64
-        } else {
-            0.0
+            String::new()
         };
         let avg_seq_len = if bs > 0 {
             batch
@@ -203,18 +218,9 @@ impl BatchLogger {
         } else {
             0.0
         };
-        let spec = if self.config.spec_num_steps > 0 {
-            format!(
-                ", avg_accept_len: {avg_accept:.2}, accept_rate: {:.2}",
-                (avg_accept - 1.0) / self.config.spec_num_steps as f64
-            )
-        } else {
-            String::new()
-        };
         tracing::info!(
             "Decode batch. #dp-rank: {}, #running-req: {bs}, avg_seq_len: {avg_seq_len:.1}, \
-             #pages(active/cached/total): {}/{}/{total}, page ratio: {page_ratio:.2}, gen \
-             throughput (token/s): {throughput:.2}{spec}{}",
+             #pages(active/cached/total): {}/{}/{total}, page ratio: {page_ratio:.2}{rates}{}",
             self.config.dp_rank,
             stats.active_pages,
             stats.cached_pages,
@@ -242,9 +248,11 @@ impl BatchLogger {
                 parts.join("; ")
             );
         }
-        self.num_generated_tokens = 0;
-        self.num_decode_steps = 0;
-        self.last_decode_line = now;
+        if measured {
+            self.num_generated_tokens = 0;
+            self.num_decode_steps = 0;
+            self.last_decode_line = now;
+        }
     }
 
     /// Fold a committed decode round's kept tokens into the throughput.
@@ -267,6 +275,8 @@ impl BatchLogger {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     fn batch(rids: &[&str], num_extends: usize, prefixes: &[i32]) -> ForwardBatchView {
@@ -348,5 +358,79 @@ mod tests {
         }
         // A decode line goes out every third round.
         assert_eq!(reads, 2);
+    }
+
+    /// The text the logger writes while `f` runs.
+    fn captured_logs(f: impl FnOnce()) -> String {
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer(Arc::new(Mutex::new(Vec::new())));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buffer.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_decode_line_before_any_committed_decode_omits_the_rates() {
+        let mut logger = BatchLogger::new(BatchLogConfig {
+            enabled: true,
+            decode_log_interval: 1,
+            num_total_pages: 100,
+            spec_num_steps: 3,
+            dp_rank: 0,
+            disaggregated: false,
+            cache_state_group_ids: Vec::new(),
+            log_spec_accept_lengths: false,
+        });
+        let stats = RoundStats {
+            queued: 0,
+            allocated_request_slots: 0,
+            active_decode_slots: 0,
+            ready_waiting: 0,
+            active_pages: 1,
+            cached_pages: 0,
+            pd: [0; 5],
+        };
+        let decode = batch(&["a", "b"], 0, &[]);
+        let logs = captured_logs(|| {
+            logger.log_dispatch(&batch(&["a", "b"], 2, &[0, 0]), || stats, |_| 0, |_| (0, 0));
+            // Under overlap the first decode round is planned before any
+            // decode result commits.
+            logger.log_dispatch(&decode, || stats, |_| 0, |_| (0, 0));
+            logger.record_decode(&[3, 1]);
+            logger.log_dispatch(&decode, || stats, |_| 0, |_| (0, 0));
+        });
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("Decode batch"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{logs}");
+        assert!(!lines[0].contains("gen throughput"), "{}", lines[0]);
+        assert!(!lines[0].contains("avg_accept_len"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("gen throughput (token/s): "),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[1].contains("avg_accept_len: 2.00, accept_rate: 0.33"),
+            "{}",
+            lines[1]
+        );
     }
 }
