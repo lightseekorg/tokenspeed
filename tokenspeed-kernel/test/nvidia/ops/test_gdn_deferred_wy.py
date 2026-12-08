@@ -22,6 +22,7 @@
 
 import pytest
 import torch
+from cuda.bindings import driver as cu
 from test_gdn_wy_cute_dsl import make_case, recurrence, reference
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnConvolutionPendingReplay,
@@ -30,7 +31,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
 )
 from tokenspeed_kernel.ops.conv import causal_conv1d_update
 from tokenspeed_kernel.platform import pdl_enabled
-from utils import assert_no_cute_compile, move_pages_past_int32
+from utils import assert_no_cute_compile, cuda_graph_edges, move_pages_past_int32
 
 
 def accepted_state(case, counts):
@@ -320,27 +321,24 @@ def test_deferred_wy_graph_replays_both_payload_banks(batch, heads, vheads, pack
 
 
 def _graph_kernel_edges(graph):
-    from cuda.bindings import driver as cu
+    """Return (source name, target name, dependency type) for each graph edge."""
 
     def checked(result):
         assert result[0] == cu.CUresult.CUDA_SUCCESS, result
         return result[1:]
 
-    raw = cu.CUgraph(graph.raw_cuda_graph())
-    _, count = checked(cu.cuGraphGetNodes(raw, 0))
-    nodes, _ = checked(cu.cuGraphGetNodes(raw, count))
+    sources, targets, edge_types = cuda_graph_edges(graph)
     names = {}
-    for node in nodes:
+    for handle in dict.fromkeys(sources + targets):
+        node = cu.CUgraphNode(handle)
         (kind,) = checked(cu.cuGraphNodeGetType(node))
         if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
             (params,) = checked(cu.cuGraphKernelNodeGetParams(node))
             (name,) = checked(cu.cuFuncGetName(params.func))
-            names[int(node)] = name.decode()
-    _, _, _, count = checked(cu.cuGraphGetEdges(raw, 0))
-    sources, targets, edges, _ = checked(cu.cuGraphGetEdges(raw, count))
-    return names, [
-        (names.get(int(source), ""), names.get(int(target), ""), int(edge.type))
-        for source, target, edge in zip(sources, targets, edges)
+            names[handle] = name.decode()
+    return [
+        (names.get(source, ""), names.get(target, ""), edge_type)
+        for source, target, edge_type in zip(sources, targets, edge_types)
     ]
 
 
@@ -405,7 +403,7 @@ def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with assert_no_cute_compile(), torch.cuda.graph(graph):
         actual = step()
-    _, edges = _graph_kernel_edges(graph)
+    edges = _graph_kernel_edges(graph)
     convolution_dependencies = [
         edge_type
         for source, target, edge_type in edges

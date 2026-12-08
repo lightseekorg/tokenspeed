@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 import re
 from collections.abc import Callable, Iterable, Iterator
@@ -88,6 +89,46 @@ def kernel_supported(name: str) -> bool:
         platform is not None
         and spec is not None
         and spec.capability.satisfied_by(platform)
+    )
+
+
+def cuda_graph_edges(graph) -> tuple[list[int], list[int], list[int]]:
+    """Return each CUDA graph edge's source, target and dependency type.
+
+    Source and target are raw node handles, convertible to ``CUgraphNode``.
+    """
+
+    class EdgeData(ctypes.Structure):
+        _fields_ = [
+            ("from_port", ctypes.c_ubyte),
+            ("to_port", ctypes.c_ubyte),
+            ("type", ctypes.c_ubyte),
+            ("reserved", ctypes.c_ubyte * 5),
+        ]
+
+    # cuda-python's returned edge structs can reference released array storage.
+    # Keep the CUDA driver's output arrays alive until their values are copied.
+    driver = ctypes.CDLL("libcuda.so.1")
+    get_edges = driver.cuGraphGetEdges_v2
+    get_edges.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(EdgeData),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    get_edges.restype = ctypes.c_int
+    raw = ctypes.c_void_p(graph.raw_cuda_graph())
+    count = ctypes.c_size_t()
+    assert get_edges(raw, None, None, None, ctypes.byref(count)) == 0
+    sources = (ctypes.c_void_p * count.value)()
+    targets = (ctypes.c_void_p * count.value)()
+    edges = (EdgeData * count.value)()
+    assert get_edges(raw, sources, targets, edges, ctypes.byref(count)) == 0
+    return (
+        sources[: count.value],
+        targets[: count.value],
+        [int(edge.type) for edge in edges[: count.value]],
     )
 
 
