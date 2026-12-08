@@ -406,6 +406,45 @@ async fn abort_closes_a_silent_stream_after_queued_outputs() {
 }
 
 #[tokio::test]
+async fn abort_engine_keeps_the_stream_attached_for_the_engine_finish() {
+    let (client, mut engines) = connect_silent(1).await;
+    assert!(!client.abort_engine("missing").await.unwrap());
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    let first = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first.output_ids, [1]);
+    assert_eq!(first.finish_reason, None);
+    assert!(client.abort_engine("r").await.unwrap());
+    assert_eq!(
+        engines[0].next_received().await,
+        EngineRequest::Abort(vec!["r".into()])
+    );
+    // A successful send does not fabricate a terminal or release admission.
+    assert_eq!(client.in_flight(), [1]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err()
+    );
+    // Already-generated tail output remains deliverable after the wire abort.
+    engines[0].output("r", 2, None).await;
+    let tail = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(tail.output_ids, [2]);
+    assert_eq!(tail.finish_reason, None);
+    engines[0].output("r", 3, Some("abort")).await;
+    let terminal = next(&mut stream).await.unwrap().unwrap();
+    assert!(terminal.output_ids.is_empty());
+    assert_eq!(terminal.finish_reason.as_deref(), Some("abort"));
+    assert_eq!(terminal.completion_tokens, 3);
+    assert_eq!(next(&mut stream).await, None);
+    assert_eq!(client.in_flight(), [0]);
+    assert!(!client.abort_engine("r").await.unwrap());
+}
+
+#[tokio::test]
 async fn abort_before_the_first_output_reports_the_submitted_prompt_length() {
     let (client, _engines) = connect_silent(1).await;
     let stream = client.generate(request("r", Some(0))).await.unwrap();
