@@ -825,6 +825,7 @@ def _matmul(
     PARTIAL_TDM: gl.constexpr = False,
     W_KPLANE_ROWS: gl.constexpr = 0,
     W_CACHE_MODIFIER: gl.constexpr = "",
+    GATHER_SHIFT: gl.constexpr = 0,
 ):
     gl.static_assert(RAGGED_DIMENSION is None or RAGGED_DIMENSION == "M")
     gl.static_assert(
@@ -995,6 +996,7 @@ def _matmul(
         stride_w_mx_k,
         GatherIndx,
         start_m,
+        GATHER_SHIFT,
     )
 
     Y_ptr = Y + start_z_out.to(address_index_type) * stride_y_z
@@ -1826,6 +1828,13 @@ _PREFILL_STREAMED_WEIGHTS: dict[tuple[int, int, int], int] = {
     (896, 384, 3584): 1792 * 16,
 }
 
+# From this many routed rows the cached prefill gate/up gathers its X rows
+# through the route rows >> log2(top_k) and the staged route skips writing
+# the gather rows. Kimi K3 TP8 MoE layer in graphs, median of five rounds on
+# MI455X, gather rows vs skipped: 2048 tokens 208.3 vs 209.3 us, 3072 245.7
+# vs 245.1, 4096 289.2 vs 288.2, 8192 464.3 vs 462.2.
+_PREFILL_GATHER_SHIFT_MIN_ROWS = 4096 * 16
+
 
 def _prefill_w_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str:
     min_rows = _PREFILL_STREAMED_WEIGHTS.get((num_experts, k, n))
@@ -1851,12 +1860,15 @@ def _launch_prefill_matmul(
     num_buffers: int,
     xcd_swizzle: int,
     group_m: int = 8,
+    gather_shift: int = 0,
 ) -> torch.Tensor:
     """The launch ``matmul`` makes for a ragged prefill GEMM of a 2-D ``x``
     with an FP4 ``w`` (see :func:`_has_prefill_weight_launch`), a preshuffled
     ``w_scale``, no bias and the baseline schedule. Only the arguments that
     change per call are built here, so the host spends a few microseconds
-    where ``matmul`` and its wrappers spend tens."""
+    where ``matmul`` and its wrappers spend tens. With ``gather_shift``,
+    output row ``i`` gathers X row ``gather_indx[i] >> gather_shift``, which
+    ``matmul`` does not offer."""
     weight = _prefill_weight_launch(w, w_scale)
     (
         do_swiglu,
@@ -1964,6 +1976,7 @@ def _launch_prefill_matmul(
         W_KPLANE_ROWS=weight.kplane_rows,
         num_warps=num_warps,
         **({"W_CACHE_MODIFIER": w_cache_modifier} if w_cache_modifier else {}),
+        **({"GATHER_SHIFT": gather_shift} if gather_shift else {}),
     )
     return out_base[0]
 
@@ -2757,9 +2770,10 @@ def _precomputed_topk_route_large_place_gfx1250_kernel(
     earlier in its chunk), so rows of an expert keep gate order. Invalid ids
     count in column E and fill the rows after every expert; tail row ``r``
     gets gather 0, scatter ``r`` and weight 0. Without ``gate_scale_ptr`` no
-    weights are written. The ``NB * SCHEDULE_PROGRAMS`` trailing programs
-    write the slice and block metadata, each a contiguous share of one block
-    size's schedule.
+    weights are written, and without ``gather_indices_ptr`` no gather rows (a
+    valid row's gather is its scatter // TOPK). The ``NB * SCHEDULE_PROGRAMS``
+    trailing programs write the slice and block metadata, each a contiguous
+    share of one block size's schedule.
     """
     SEG: gl.constexpr = STEPS * PCH
     gl.static_assert(CH % SEG == 0)
@@ -2849,11 +2863,12 @@ def _precomputed_topk_route_large_place_gfx1250_kernel(
             row_key = key_smem.index(step).load(row_layout)
             position = position_smem.index(step).load(row_layout)
             valid = row_key < E
-            gl.store(
-                gather_indices_ptr + position,
-                gl.where(valid, row // TOPK, 0),
-                mask=row_mask,
-            )
+            if gather_indices_ptr is not None:
+                gl.store(
+                    gather_indices_ptr + position,
+                    gl.where(valid, row // TOPK, 0),
+                    mask=row_mask,
+                )
             gl.store(
                 scatter_indices_ptr + position,
                 gl.where(valid, row, position),
@@ -2925,9 +2940,10 @@ def _precomputed_topk_route_large_m_gfx1250(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None
     ) = None,
     gate_scale: bool = True,
+    gather: bool = True,
 ) -> tuple[
     RaggedTensorMetadata,
-    torch.Tensor,
+    torch.Tensor | None,
     torch.Tensor,
     torch.Tensor | None,
 ]:
@@ -2938,7 +2954,9 @@ def _precomputed_topk_route_large_m_gfx1250(
     ``quantize_fp8_into`` is ``(x, out, act_scale)`` for FP8 activations
     divided by the scalar ``act_scale`` tensor (or not scaled when ``None``).
     Without ``gate_scale`` the route weights are not gathered and ``None``
-    takes their place; each scattered output costs microseconds.
+    takes their place; without ``gather`` neither are the gather rows (a
+    valid row's is its scatter row // top-k). Each scattered output costs
+    microseconds.
     """
     if quantize_into is not None and quantize_fp8_into is not None:
         raise ValueError("choose one of quantize_into and quantize_fp8_into")
@@ -2976,7 +2994,9 @@ def _precomputed_topk_route_large_m_gfx1250(
         dtype=torch.int32,
         device=device,
     )
-    gather_indices = torch.empty(gates, dtype=torch.int32, device=device)
+    gather_indices = (
+        torch.empty(gates, dtype=torch.int32, device=device) if gather else None
+    )
     scatter_indices = torch.empty(gates, dtype=torch.int32, device=device)
     gate_scale = (
         torch.empty(gates, dtype=topk_weights.dtype, device=device)
@@ -3350,6 +3370,7 @@ def _precomputed_topk_route_fp8(
     hidden_states: torch.Tensor,
     act_scale: torch.Tensor | None,
     gate_scale: bool = True,
+    gather: bool = True,
 ):
     """Route and cast the MoE input to FP8 E4M3 divided by ``act_scale``.
 
@@ -3359,7 +3380,7 @@ def _precomputed_topk_route_fp8(
     lower limits of ``_FP8_GRAPH_SMALL_ROUTE_MAX_GATES``), then the staged
     route's count launch. Other batches launch the standalone cast. Without
     ``gate_scale`` the staged route skips the route weights and returns
-    ``None`` for them.
+    ``None`` for them, and without ``gather`` likewise the gather rows.
     """
     if (
         hidden_states.shape[0] > 1
@@ -3380,7 +3401,7 @@ def _precomputed_topk_route_fp8(
             route_fn = _precomputed_topk_route_small_m_gfx1250
         elif _uses_staged_route(topk_ids, num_experts):
             route_fn = _precomputed_topk_route_large_m_gfx1250
-            route_kwargs = dict(gate_scale=gate_scale)
+            route_kwargs = dict(gate_scale=gate_scale, gather=gather)
         else:
             route_fn = None
         if route_fn is not None:
@@ -3887,29 +3908,6 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         if route_free is not None:
             return route_free
 
-    if activation_dtype == "mxfp4":
-        (
-            ragged_metadata,
-            gather_indx,
-            scatter_indx,
-            _gate_scal,
-            x_mxfp4,
-            x_mx_scale,
-        ) = _precomputed_topk_route_mxfp4(
-            topk_weights, topk_ids, num_experts, hidden_states, gate_scale=False
-        )
-    else:
-        ragged_metadata, gather_indx, scatter_indx, _gate_scal, x_fp8 = (
-            _precomputed_topk_route_fp8(
-                topk_weights,
-                topk_ids,
-                num_experts,
-                hidden_states,
-                getattr(w13_weight, "act_scale", None),
-                gate_scale=False,
-            )
-        )
-
     if activation == "situ":
         fused_activation = FusedActivation(
             FnSpecs("situ", None, ("beta", "linear_beta"), reduction_n=2),
@@ -4020,6 +4018,38 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         # warp-pipelined kernel loads a K tile's planes together and, with
         # the exact activation, writes the A8W4 kernel's bits.
         exact_wp_gate_up = decode and bool(w13_plane_bytes) and not use_wp_gate_up
+    # A route row is token * top_k + slot, so >> log2(top_k) is its token.
+    gather_shift = (
+        top_k.bit_length() - 1
+        if cached_weight_launch
+        and not (use_wp_gate_up or exact_wp_gate_up)
+        and top_k & (top_k - 1) == 0
+        and topk_ids.numel() >= _PREFILL_GATHER_SHIFT_MIN_ROWS
+        else 0
+    )
+    if activation_dtype == "mxfp4":
+        (
+            ragged_metadata,
+            gather_indx,
+            scatter_indx,
+            _gate_scal,
+            x_mxfp4,
+            x_mx_scale,
+        ) = _precomputed_topk_route_mxfp4(
+            topk_weights, topk_ids, num_experts, hidden_states, gate_scale=False
+        )
+    else:
+        ragged_metadata, gather_indx, scatter_indx, _gate_scal, x_fp8 = (
+            _precomputed_topk_route_fp8(
+                topk_weights,
+                topk_ids,
+                num_experts,
+                hidden_states,
+                getattr(w13_weight, "act_scale", None),
+                gate_scale=False,
+                gather=not gather_shift,
+            )
+        )
     if activation_dtype == "mxfp4":
         intermediate, intermediate_mx_scale = gluon_mxfp_ragged_matmul(
             x_mxfp4,
@@ -4071,7 +4101,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 w13_weight,
                 w13_mx_scale,
                 ragged_metadata,
-                gather_indx=gather_indx,
+                gather_indx=scatter_indx if gather_indx is None else gather_indx,
+                gather_shift=gather_shift if gather_indx is None else 0,
                 fused_activation=fused_activation,
                 x_global_scale=w13_weight.act_scale,
                 y_global_scale=w2_weight.act_scale,

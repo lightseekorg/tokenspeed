@@ -797,6 +797,62 @@ def test_kimi_k3_tp_situ_streamed_prefill_weights_match_gfx1250(
     torch.testing.assert_close(streamed, cached, atol=0, rtol=0)
 
 
+# Where the staged route runs from _PREFILL_GATHER_SHIFT_MIN_ROWS routed rows,
+# the cached prefill gate/up gathers its X rows through the route rows >>
+# log2(top_k), and the route skips the gather rows; one row short, it writes
+# them.
+def test_kimi_k3_tp_situ_cached_prefill_gathers_through_route_rows_gfx1250(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2048 tokens of top-16 take the staged route.
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(2048)
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    staged_route = fused._precomputed_topk_route_large_m_gfx1250
+    rows = topk_ids.numel()
+
+    def apply(shape_tiles: dict, min_rows: int) -> tuple[torch.Tensor, list, list]:
+        routes: list = []
+
+        def recording_route(*args, **kwargs):
+            route = staged_route(*args, **kwargs)
+            routes.append(route)
+            return route
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fused, "_PREFILL_FP8_SHAPE_TILES", shape_tiles)
+            patch.setattr(fused, "_PREFILL_GATHER_SHIFT_MIN_ROWS", min_rows)
+            patch.setattr(
+                fused, "_precomputed_topk_route_large_m_gfx1250", recording_route
+            )
+            launches = _record_matmul_launches(patch)
+            out = kernel_moe_apply(
+                plan,
+                hidden_states,
+                module,
+                router_logits,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+            ).clone()
+        return out, routes, launches
+
+    key = {(16, 3584, 384, 16, True): ({}, {}, 0, 0)}
+    generic, generic_routes, _ = apply({}, rows)
+    cached, cached_routes, cached_launches = apply(key, rows)
+    short, short_routes, short_launches = apply(key, rows + 1)
+    torch.cuda.synchronize()
+    assert len(generic_routes) == len(cached_routes) == len(short_routes) == 1
+    assert generic_routes[0][1] is not None and cached_routes[0][1] is None
+    gate_up_args, gate_up_kwargs = cached_launches[0][1:3]
+    assert any(arg is cached_routes[0][2] for arg in gate_up_args)
+    assert gate_up_kwargs["GATHER_SHIFT"] == 4
+    assert short_routes[0][1] is not None
+    assert "GATHER_SHIFT" not in short_launches[0][2]
+    assert torch.count_nonzero(generic).item() > 0
+    torch.testing.assert_close(cached, generic, atol=0, rtol=0)
+    torch.testing.assert_close(short, generic, atol=0, rtol=0)
+
+
 # Up to 20 routed rows per expert the SiTU apply runs the decode GEMMs, which
 # write the bits of the prefill GEMMs.
 def test_kimi_k3_tp_situ_decode_cut_matches_prefill_gfx1250(

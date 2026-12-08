@@ -960,6 +960,26 @@ def test_gfx1250_staged_route_can_skip_gate_scale() -> None:
     assert torch.equal(lean[2], full[2])
 
 
+def test_gfx1250_staged_route_can_skip_gather() -> None:
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 fused route")
+
+    tokens, topk, experts = 3072, 16, 896
+    weights, ids = make_round_robin_topk(tokens, experts, topk)
+    full = gfx1250_fused._precomputed_topk_route_large_m_gfx1250(weights, ids, experts)
+    lean = gfx1250_fused._precomputed_topk_route_large_m_gfx1250(
+        weights, ids, experts, gate_scale=False, gather=False
+    )
+    torch.cuda.synchronize()
+
+    assert lean[1] is None and lean[3] is None
+    for name in ("slice_sizes", "slice_offs", "block_offs_data", "block_schedule_data"):
+        assert torch.equal(getattr(lean[0], name), getattr(full[0], name)), name
+    assert torch.equal(lean[2], full[2])
+    # What a GEMM gathering through the scatter rows reads instead.
+    assert torch.equal(full[1], full[2] >> 4)
+
+
 def test_gfx1250_weighted_topk_reduce_masks_invalid_rows() -> None:
     if not is_cdna5():
         pytest.skip("gfx1250 is required for the CDNA5 weighted reduction")
