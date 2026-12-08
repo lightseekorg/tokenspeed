@@ -34,6 +34,7 @@
 #include <memory_resource>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -2476,6 +2477,288 @@ TEST(DiskTierTest, BatchPrefillBoundaryRoutesScaleLinearlyWithPublishedPages) {
         EXPECT_EQ(ext_changed.size(), static_cast<std::size_t>(kExtension));
         EXPECT_EQ(ext_stats.visited_nodes, static_cast<std::size_t>(kExtension + 1));
         EXPECT_LE(ext_stats.ancestor_steps, static_cast<std::size_t>(kExtension));
+    }
+}
+
+using BoundaryRouteSnapshot = std::vector<std::pair<ContentHash, std::array<std::size_t, 12>>>;
+
+BoundaryRouteSnapshot CaptureForestRoutes(const CacheCoordinator& coordinator) {
+    BoundaryRouteSnapshot out;
+    const auto& tree = coordinator.Store().Boundaries();
+    std::vector<const BoundaryTree::Node*> stack;
+    for (const auto* root = tree.FirstRoot(); root; root = root->next_sibling) stack.push_back(root);
+    while (!stack.empty()) {
+        const auto* node = stack.back();
+        stack.pop_back();
+        const auto& r = node->routes;
+        const auto s = coordinator.BoundaryEventStatusFor(CacheKey{.content_hash = node->hash}, node->tail_tokens);
+        out.emplace_back(node->hash,
+                         std::array<std::size_t, 12>{r.ram_route, r.disk_route, r.endpoint_ram, r.endpoint_disk,
+                                                     r.full_chain, r.history_on_host_or_disk, r.ram_children,
+                                                     r.disk_children, s.device_publishable, s.host_publishable,
+                                                     s.disk_publishable, s.retains_descriptor});
+        for (const auto* child = node->first_child; child; child = child->next_sibling) stack.push_back(child);
+    }
+    return out;
+}
+
+std::vector<CacheGroupSpec> BoundaryRouteSpecs(bool hybrid, std::int32_t grain, std::int32_t full_blocks,
+                                               std::int32_t swa_window, std::int32_t sink) {
+    std::vector<CacheGroupSpec> specs{{.attn_kind = AttnKind::kFull,
+                                       .cache_blocks_per_lcm_block = full_blocks,
+                                       .block_granularity = grain / full_blocks}};
+    if (hybrid) {
+        specs.push_back({.attn_kind = AttnKind::kSlidingWindow,
+                         .sliding_window = swa_window,
+                         .sink_tokens = sink,
+                         .cache_blocks_per_lcm_block = 2,
+                         .block_granularity = grain / 2});
+        specs.push_back({.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0});
+    }
+    return specs;
+}
+
+struct BoundaryRouteEnv {
+    std::vector<CacheGroupSpec> specs;
+    BlockPool device;
+    BlockPool host;
+    BlockPool disk;
+    CacheCoordinator coordinator;
+
+    BoundaryRouteEnv(std::vector<CacheGroupSpec> group_specs, std::int32_t grain, std::int32_t dev_pages,
+                     std::int32_t host_disk_pages)
+        : specs(std::move(group_specs)),
+          device(dev_pages, Packing(specs)),
+          host(host_disk_pages, Packing(specs)),
+          disk(host_disk_pages, Packing(specs)),
+          coordinator(MakeCoordinator(specs, grain, device, /*enable_l3_storage=*/false, &host, &disk,
+                                      /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                      /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0)) {}
+
+    CacheStore& Store() { return CacheCoordinatorTestAccess::Store(coordinator); }
+    BoundaryTree& Tree() { return Store().Boundaries(); }
+
+    void CacheDevice(const CacheKey& key, std::int32_t block_idx, CacheBoundaryKind kind) {
+        const std::array<std::int32_t, 1> bucket{0};
+        auto blks = device.AcquireBlocksInBuckets(key.group_id, bucket);
+        ASSERT_EQ(blks.size(), 1u);
+        coordinator.CacheDeviceBlock(blks.front(), key, block_idx, kind,
+                                     CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
+    }
+    void CacheHost(const CacheKey& key) {
+        auto blk = coordinator.Host().AcquireHostBlock(key.group_id, 0);
+        ASSERT_TRUE(blk);
+        coordinator.Host().CacheHostBlock(blk, key, std::nullopt);
+    }
+    void CacheDisk(const CacheKey& key) {
+        const std::array group{key.group_id};
+        const std::array<std::int32_t, 1> bucket{0};
+        auto batch = coordinator.Disk().AcquireDiskBlocks(group, bucket);
+        ASSERT_EQ(batch.allocated, 1u);
+        coordinator.Disk().CacheDiskBlock(batch.blocks[0], key, PrefixCacheIndex::CachedBlockMetadata{});
+    }
+    void CacheBoundaryHost(const std::string& hash) {
+        Store().ForEachBoundaryKey(CacheKey{.content_hash = ContentHash{hash}}, /*tail_tokens=*/0,
+                                   [&](std::size_t, const CacheKey& key) { CacheHost(key); });
+    }
+    void CacheBoundaryDisk(const std::string& hash) {
+        Store().ForEachBoundaryKey(CacheKey{.content_hash = ContentHash{hash}}, /*tail_tokens=*/0,
+                                   [&](std::size_t, const CacheKey& key) { CacheDisk(key); });
+    }
+    auto RefreshWithStats(CacheCoordinatorTestAccess::BoundaryRouteRefreshStats& stats) {
+        return CacheCoordinatorTestAccess::RefreshBoundaryRoutesWithStats(coordinator, /*disk_enabled=*/true, stats);
+    }
+    void ExpectMatchesRebuild() {
+        const auto incremental = CaptureForestRoutes(coordinator);
+        coordinator.RefreshBoundaryRoutes(/*disk_enabled=*/false);
+        coordinator.RefreshBoundaryRoutes(/*disk_enabled=*/true);
+        EXPECT_EQ(incremental, CaptureForestRoutes(coordinator));
+    }
+};
+
+TEST(DiskTierTest, BatchedHostToDiskCleaningPrunesUnchangedDescendantChain) {
+    constexpr std::int32_t kPages = 2048;
+    constexpr std::int32_t kBatchPages = 64;
+    constexpr std::int32_t kPageTokens = 64;
+    for (const bool hybrid : {false, true}) {
+        SCOPED_TRACE(hybrid);
+        BoundaryRouteEnv env(BoundaryRouteSpecs(hybrid, kPageTokens, 1, 3 * kPageTokens, kPageTokens), kPageTokens, 8,
+                             kPages * 4 + 8);
+        std::vector<std::int32_t> tokens(kPages * kPageTokens);
+        std::iota(tokens.begin(), tokens.end(), 17);
+        std::vector<std::span<const std::int32_t>> page_spans;
+        page_spans.reserve(kPages);
+        for (std::int32_t i = 0; i < kPages; ++i)
+            page_spans.push_back(std::span{tokens}.subspan(i * kPageTokens, kPageTokens));
+        const auto hashes = ComputePrefixHashes(page_spans, "");
+        {
+            auto pub = env.Tree().LinkPublication(CompletedPages{.tokens = tokens, .prefix_hashes = hashes});
+            for (const auto& h : hashes) env.CacheBoundaryHost(h);
+        }
+        env.coordinator.RefreshBoundaryRoutes(/*disk_enabled=*/true);
+
+        // Clean 2,048 Host-resident pages to Disk in 32 parent-first 64-page batches.
+        // Because Host already satisfies CoversTier(..., kDisk), each batch must prune
+        // untouched descendants and visit O(batch_size) nodes instead of O(remaining_chain).
+        for (std::int32_t start = 0; start < kPages; start += kBatchPages) {
+            for (std::int32_t page = start; page < start + kBatchPages; ++page) env.CacheBoundaryDisk(hashes[page]);
+            CacheCoordinatorTestAccess::BoundaryRouteRefreshStats stats;
+            const auto changed = env.RefreshWithStats(stats);
+            EXPECT_EQ(stats.visited_nodes, static_cast<std::size_t>(kBatchPages)) << "batch start=" << start;
+            EXPECT_EQ(stats.ancestor_steps, 0u) << "batch start=" << start;
+            EXPECT_EQ(stats.examined_child_links, 0u) << "batch start=" << start;
+            EXPECT_EQ(changed.size(), static_cast<std::size_t>(kBatchPages)) << "batch start=" << start;
+        }
+        env.ExpectMatchesRebuild();
+        for (int idle = 0; idle < 2; ++idle) {
+            CacheCoordinatorTestAccess::BoundaryRouteRefreshStats idle_stats;
+            EXPECT_TRUE(env.RefreshWithStats(idle_stats).empty());
+            EXPECT_EQ(idle_stats.visited_nodes, 0u);
+            EXPECT_EQ(idle_stats.ancestor_steps, 0u);
+        }
+    }
+}
+
+TEST(DiskTierTest, HighFanoutSharedPrefixPrunesUntouchedLeafBranches) {
+    constexpr std::int32_t kSharedPages = 4;
+    constexpr std::int32_t kBranches = 1024;
+    for (const bool hybrid : {false, true}) {
+        SCOPED_TRACE(hybrid);
+        BoundaryRouteEnv env(BoundaryRouteSpecs(hybrid, kGrain, 2, 2 * kGrain, kGrain / 2), kGrain, 64,
+                             (kSharedPages + kBranches) * 4 + 32);
+        Prompt shared(kSharedPages, 1);
+        {
+            auto pub =
+                env.Tree().LinkPublication(CompletedPages{.tokens = shared.tokens, .prefix_hashes = shared.hashes});
+            for (const auto& h : shared.hashes) env.CacheBoundaryHost(h);
+        }
+        for (std::int32_t b = 0; b < kBranches; ++b) {
+            auto tokens = shared.tokens;
+            for (std::int32_t t = 0; t < kGrain; ++t) tokens.push_back(100000 + b * kGrain + t);
+            auto hashes = shared.hashes;
+            hashes.push_back(
+                HashPrefixPage(std::span{tokens}.last(kGrain), ContentHash{shared.hashes.back()}).ToString());
+            auto pub = env.Tree().LinkPublication(
+                CompletedPages{.tokens = tokens, .prefix_hashes = hashes, .first_new_prefix_page = kSharedPages});
+            env.CacheBoundaryHost(hashes.back());
+        }
+        env.coordinator.RefreshBoundaryRoutes(/*disk_enabled=*/true);
+
+        // 1. Host -> Disk cleaning of the 4 shared root pages visits only those 4 pages, pruning all 1,024 leaves
+        //    without walking their immediate child links.
+        for (const auto& h : shared.hashes) env.CacheBoundaryDisk(h);
+        {
+            CacheCoordinatorTestAccess::BoundaryRouteRefreshStats stats;
+            const auto changed = env.RefreshWithStats(stats);
+            EXPECT_EQ(stats.visited_nodes, static_cast<std::size_t>(kSharedPages));
+            EXPECT_EQ(stats.examined_child_links, 0u);
+            EXPECT_EQ(changed.size(), static_cast<std::size_t>(kSharedPages));
+            env.ExpectMatchesRebuild();
+        }
+
+        // 2. Device load & eviction at shared page 1 while page 0 is Host-only: page 2 absorbs last_missing[kDevice]
+        //    and SWA's 2-page lookback stops before page 5 leaves, so none of the 1,024 leaf branches are visited.
+        for (const std::uint32_t group : (hybrid ? std::vector<std::uint32_t>{0, 1} : std::vector<std::uint32_t>{0})) {
+            for (std::int32_t off = 0; off < 2; ++off) {
+                env.CacheDevice(
+                    CacheKey{.group_id = group, .content_hash = ContentHash{shared.hashes[1]}, .page_offset = off},
+                    2 + off, CacheBoundaryKind::kChunk);
+            }
+        }
+        for (const bool clear : {false, true}) {
+            if (clear) ASSERT_TRUE(env.coordinator.ClearDeviceCache());
+            CacheCoordinatorTestAccess::BoundaryRouteRefreshStats stats;
+            env.RefreshWithStats(stats);
+            EXPECT_LE(stats.visited_nodes, 3u);
+            EXPECT_LE(stats.examined_child_links, 3u);
+            env.ExpectMatchesRebuild();
+        }
+
+        // 3. Partial Device load on shared page 3: Full-only prunes immediately (1 node, 0 child links), while hybrid
+        //    SWA refreshes the 1,024 leaves whose sliding window overlaps page 3.
+        env.CacheDevice(
+            CacheKey{.group_id = hybrid ? 1u : 0u, .content_hash = ContentHash{shared.hashes[3]}, .page_offset = 0}, 6,
+            CacheBoundaryKind::kChunk);
+        CacheCoordinatorTestAccess::BoundaryRouteRefreshStats stats;
+        env.RefreshWithStats(stats);
+        EXPECT_EQ(stats.visited_nodes, hybrid ? static_cast<std::size_t>(1 + kBranches) : 1u);
+        EXPECT_EQ(stats.examined_child_links, hybrid ? static_cast<std::size_t>(kBranches) : 0u);
+        env.ExpectMatchesRebuild();
+    }
+}
+
+TEST(DiskTierTest, RandomHybridTreeMutationsMatchFullBoundaryRouteRebuild) {
+    BoundaryRouteEnv env(BoundaryRouteSpecs(/*hybrid=*/true, kGrain, 2, 10, 2), kGrain, 256, 256);
+    auto& store = env.Store();
+    env.coordinator.RefreshBoundaryRoutes(/*disk_enabled=*/true);
+
+    std::vector<BoundaryTree::Hold> anchors;
+    std::vector<CacheKey> all_keys;
+    Prompt trunk(6, 42);
+    for (std::int32_t b = 0; b < 6; ++b) {
+        const std::int32_t prefix_pages = 1 + (b % 5);
+        std::vector<std::int32_t> tokens(trunk.tokens.begin(), trunk.tokens.begin() + prefix_pages * kGrain);
+        for (std::int32_t extra = 0; extra < 2 * kGrain; ++extra) tokens.push_back(50000 + b * 100 + extra);
+        std::vector<std::span<const std::int32_t>> spans;
+        for (std::int32_t p = 0; p < static_cast<std::int32_t>(tokens.size()) / kGrain; ++p) {
+            spans.emplace_back(tokens.data() + p * kGrain, kGrain);
+        }
+        auto hashes = ComputePrefixHashes(spans, "");
+        std::optional<TailPublication> tail;
+        if (b % 2 == 1) {
+            const std::int32_t tail_toks = 1 + (b % (kGrain - 1));
+            for (std::int32_t t = 0; t < tail_toks; ++t) tokens.push_back(90000 + b * 10 + t);
+            tail =
+                TailPublication{.tail_tokens = tail_toks,
+                                .hash = HashPrefixPage(std::span{tokens}.last(tail_toks), ContentHash{hashes.back()})};
+        }
+        anchors.push_back(env.Tree().LinkPublication(
+            CompletedPages{.tokens = tokens, .prefix_hashes = hashes, .tail = tail, .publish_state = true}));
+        for (const auto& h : hashes) {
+            store.ForEachBoundaryKey(CacheKey{.content_hash = ContentHash{h}}, 0,
+                                     [&](std::size_t, const CacheKey& key) { all_keys.push_back(key); });
+        }
+        if (tail) {
+            store.ForEachBoundaryKey(CacheKey{.content_hash = tail->hash}, tail->tail_tokens,
+                                     [&](std::size_t, const CacheKey& key) { all_keys.push_back(key); });
+        }
+    }
+    std::sort(all_keys.begin(), all_keys.end(), [](const CacheKey& a, const CacheKey& b) {
+        return std::forward_as_tuple(a.content_hash.ToString(), a.group_id, a.page_offset) <
+               std::forward_as_tuple(b.content_hash.ToString(), b.group_id, b.page_offset);
+    });
+    all_keys.erase(std::unique(all_keys.begin(), all_keys.end()), all_keys.end());
+
+    std::mt19937 rng(0x5EED2026u);
+    for (int round = 0; round < 250; ++round) {
+        const int mutations = 1 + static_cast<int>(rng() % 6);
+        for (int m = 0; m < mutations; ++m) {
+            const auto& key = all_keys[rng() % all_keys.size()];
+            const int tier_pick = static_cast<int>(rng() % 3);
+            if (tier_pick == 0) {
+                if (const auto loc = store.LocationOf(env.device, key.group_id, key)) {
+                    (void)env.coordinator.Evictor().EvictCachedBlockAlone(
+                        key.group_id, *loc, &CacheEvictor::DeviceEvictionStats::admission, nullptr);
+                } else {
+                    env.CacheDevice(key, 0, CacheBoundaryKind::kEndpoint);
+                }
+            } else if (tier_pick == 1) {
+                if (const auto loc = store.LocationOf(env.host, key.group_id, key)) {
+                    env.coordinator.Evictor().FlushHostEntry(key.group_id, *loc);
+                } else {
+                    env.CacheHost(key);
+                }
+            } else {
+                if (env.coordinator.Disk().ContainsDiskCachedBlock(key)) {
+                    ASSERT_TRUE(env.coordinator.Disk().DropUnreadableEntry(key));
+                } else {
+                    env.CacheDisk(key);
+                }
+            }
+        }
+        SCOPED_TRACE(round);
+        env.coordinator.RefreshBoundaryRoutes(/*disk_enabled=*/true);
+        env.ExpectMatchesRebuild();
     }
 }
 
