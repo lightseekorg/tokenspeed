@@ -1036,6 +1036,11 @@ same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
+An Engram layer's MXFP8 table rows read only its hash IDs, so the layer before
+it in the same stage gathers them on the HC stream while its FFN runs, in every
+phase including prefill graph capture. The fork opens after the attention break
+and joins before that layer returns complete rows, so it relies on the FFN
+holding no graph break; a decode monokernel launch gathers nothing beside it.
 On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.

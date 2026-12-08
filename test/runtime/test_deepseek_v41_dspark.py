@@ -112,8 +112,12 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
             self.layer_id = layer_id
             self.layer_hash_index = layer_id - 37
 
-        def forward(self, hidden, hashes, mask, *, query_shard=None):
-            assert query_shard is None
+        def serves_mxfp8_rows(self, hash_ids):
+            # CPU hashes take the BF16 lookup: no layer gathers rows ahead.
+            return False
+
+        def forward(self, hidden, hashes, mask, *, query_shard=None, prefetched=None):
+            assert query_shard is None and prefetched is None
             events.append(("engram", self.layer_id))
             assert hashes.tolist() == [[self.layer_hash_index] * 3] * 2
             assert mask.tolist() == [True, True]
@@ -136,8 +140,10 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
             pending_post,
             allow_ffn_reduce_fusion,
             capture_input,
+            engram_prefetch,
         ):
             events.append(("layer", self.layer_id))
+            assert engram_prefetch is None
             assert allow_ffn_reduce_fusion == (
                 self.layer_id not in (19, 20) and self.layer_id < 36
             )
@@ -149,6 +155,7 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
                 pre_mix,
                 SimpleNamespace(finish=lambda residual: residual),
                 hidden.mean(dim=1) if capture_input else None,
+                None,
             )
 
     target = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
