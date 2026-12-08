@@ -1914,7 +1914,7 @@ def triton_qsa_block_scores(
     use_pdl = _is_nvidia and enable_pdl
     logits = torch.empty((rows, num_blocks), dtype=torch.float32, device=query.device)
     if rows == 0 or num_blocks == 0:
-        return logits
+        return logits, None
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     block_h = triton.next_power_of_2(query.shape[1])
     # Long uniform runs reuse K across 32 queries. With four index heads this

@@ -1872,6 +1872,33 @@ def test_qwen4_exp_qsa_registered_selection_ignores_uninitialized_tails(
         assert (selected[row] < 0).sum().item() == max(0, topk - count)
 
 
+@pytest.mark.parametrize(("rows", "pages"), [(0, 2), (3, 0)])
+def test_qwen4_exp_qsa_registered_scores_of_an_empty_batch_come_as_a_pair(
+    device: str, rows: int, pages: int
+) -> None:
+    heads, dim, page_size = 4, 32, 64
+    query = torch.randn(rows, heads, dim, device=device, dtype=torch.bfloat16)
+    keys = torch.randn(3 * page_size, 1, dim, device=device, dtype=query.dtype)
+    table = torch.ones(1, pages, device=device, dtype=torch.int32)
+    scores, group_max = qsa_api.qsa_block_scores(
+        query,
+        keys,
+        table,
+        torch.zeros(rows, device=device, dtype=torch.int64),
+        torch.zeros(rows, device=device, dtype=torch.int32),
+        page_size=page_size,
+        queries_per_request=None,
+        block_topk=None,
+        enable_pdl=False,
+        override=None,
+        solution="triton",
+    )
+    # Nothing to score still returns the scores with their absent group maxima.
+    assert group_max is None
+    assert scores.shape == (rows, pages * page_size)
+    assert scores.dtype == torch.float32
+
+
 @pytest.mark.parametrize("columns", [1, 2, 8])
 def test_qwen4_exp_qsa_compact_logits_shorter_than_topk(
     device: str, columns: int

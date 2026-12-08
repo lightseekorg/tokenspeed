@@ -130,7 +130,7 @@ def test_score_launch_bounds_waves_and_refreshes_groups(
     complete = torch.full((rows,), 129, device="cuda", dtype=torch.int32)
 
     def forward(query_view):
-        return qsa.triton_qsa_block_scores(
+        scores, group_max = qsa.triton_qsa_block_scores(
             query_view,
             keys,
             table,
@@ -141,6 +141,9 @@ def test_score_launch_bounds_waves_and_refreshes_groups(
             block_topk=None,
             enable_pdl=enabled,
         )
+        # The portable scores come without group maxima.
+        assert group_max is None
+        return scores
 
     forward(query)
     with assert_no_triton_compile(qsa._qwen4_exp_qsa_score_blocks_kernel):
