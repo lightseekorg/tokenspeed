@@ -561,9 +561,32 @@ class DeepseekV4MoE(nn.Module):
         """Write the routed + shared sum into out when supplied.
 
         The following all-reduce can read this memory in place.
+
+        Rows gathered from every attention-DP rank can reach the DP size times
+        a prefill chunk; the expert workspaces grow with the rows (the routed
+        partials alone are rows x top-k x hidden), and the cache budget leaves
+        headroom for one chunk's. Such rows run a chunk at a time.
         """
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return hidden_states if out is None else out.copy_(hidden_states)
+        chunk = global_server_args_dict["chunked_prefill_size"]
+        if (
+            self.mapping.attn.has_dp
+            and not self.use_gluon_petit
+            and 0 < chunk < hidden_states.shape[0]
+        ):
+            if out is None:
+                out = torch.empty_like(hidden_states)
+            for start in range(0, hidden_states.shape[0], chunk):
+                end = min(start + chunk, hidden_states.shape[0])
+                self.forward_normal(
+                    hidden_states[start:end],
+                    None if input_ids is None else input_ids[start:end],
+                    end - start,
+                    end - start,
+                    out[start:end],
+                )
+            return out
         with nvtx_range("moe_select_experts"):
             topk_output = self._compute_topk_output(hidden_states, input_ids)
         deferred_finalize = (
