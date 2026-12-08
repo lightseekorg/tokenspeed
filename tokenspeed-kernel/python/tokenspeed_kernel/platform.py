@@ -401,6 +401,20 @@ def current_platform() -> PlatformInfo:
 def stage_host_tensor_for_copy(
     tensor: torch.Tensor, device: torch.device
 ) -> torch.Tensor:
+    """Stage a pageable host tensor in pinned memory before a copy to a GPU.
+
+    HIP pins a pageable source for each copy above 64 KiB (1 MiB in ROCm 7.2),
+    about 2 ms per copy. On AMD this copies the tensor into a pinned buffer
+    that PyTorch's caching host allocator reuses.
+
+    Args:
+        tensor: Source of the upcoming copy.
+        device: Destination device of the upcoming copy.
+
+    Returns:
+        A pinned CPU copy of `tensor` on AMD when `tensor` is a pageable CPU
+        tensor and `device` is not the CPU; otherwise `tensor` unchanged.
+    """
     if (
         tensor.device.type != "cpu"
         or device.type == "cpu"
@@ -408,9 +422,6 @@ def stage_host_tensor_for_copy(
         or not current_platform().is_amd
     ):
         return tensor
-    # HIP pins a pageable source for each copy above 64 KiB (1 MiB in ROCm
-    # 7.2), about 2 ms per copy. Copy it into pinned memory, which PyTorch's
-    # caching host allocator reuses.
     staged = torch.empty(
         tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True
     )
