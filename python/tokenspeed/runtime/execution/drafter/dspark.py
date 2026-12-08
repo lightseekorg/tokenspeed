@@ -26,6 +26,7 @@ No confidence head / SPS-STS / ragged verify.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -56,6 +57,9 @@ from tokenspeed.runtime.models.dspark import VanillaMarkov
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
+if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+
 
 class DSpark(DFlash):
     """DFlash block drafter + a Markov head (semi-autoregressive proposal)."""
@@ -79,6 +83,12 @@ class DSpark(DFlash):
         self._markov_argmax_workspace: MarkovArgmaxWorkspace | None = None
         # Set by keep_draft_logits_vocab_sharded: sampled steps stay on this rank's shard.
         self._samples_vocab_shard = False
+
+    @override
+    def set_cache_pool(self, token_to_kv_pool: CachePool | None) -> None:
+        """Drop cached MLA draft plane pointers before rebinding the pool."""
+        self.model.clear_latent_planes()
+        super().set_cache_pool(token_to_kv_pool)
 
     @override
     def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
