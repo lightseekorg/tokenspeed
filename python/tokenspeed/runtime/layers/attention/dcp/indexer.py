@@ -755,18 +755,84 @@ def owned_dsa_topk_fits(
     """Whether :func:`select_owned_dsa_topk`, gathering ``rider_bytes`` per
     rank with the scores, serves ``metadata``'s rows in one tile. Host values
     only, the same on every rank."""
-    columns = metadata.columns or metadata.local_page_table.shape[1]
-    if (
-        _tile_rows(rows, columns, page_size, None, logits_dtype=metadata.logits_dtype)
-        < rows
-    ):
+    return _owned_topk_fits(
+        rows,
+        metadata.columns or metadata.local_page_table.shape[1],
+        len(metadata.placement.group),
+        page_size=page_size,
+        topk=topk,
+        rider_bytes=rider_bytes,
+        logits_dtype=metadata.logits_dtype,
+    )
+
+
+def _owned_topk_fits(
+    rows: int,
+    columns: int,
+    ranks: int,
+    *,
+    page_size: int,
+    topk: int,
+    rider_bytes: int,
+    logits_dtype: torch.dtype,
+) -> bool:
+    """:func:`owned_dsa_topk_fits` of rows tiled by ``columns`` table
+    columns over ``ranks`` ranks."""
+    if _tile_rows(rows, columns, page_size, None, logits_dtype=logits_dtype) < rows:
         return False
     return dsa_select_owned_candidates_supported(
-        ranks=len(metadata.placement.group),
+        ranks=ranks,
         rows=rows,
         topk=topk,
         rank_stride=rows * topk + rider_bytes // 4,
     )
+
+
+def acquire_owned_dsa_topk_input(
+    rows: int,
+    page_table: torch.Tensor,
+    placement: CachePlacement,
+    *,
+    page_size: int,
+    topk: int,
+    rider_width: int,
+    logits_dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """The score gather's input that a decode's :func:`select_owned_dsa_topk`
+    over ``rows`` rows of ``page_table`` sends with ``rider_width`` bytes of
+    rider per row, acquired before the rider is produced: written in its
+    rider rows (:func:`owned_dsa_topk_rider_rows`), the rider needs no copy
+    there (``send``). None where that call sends no such input: one rank, a
+    backend that merges the candidates itself, or rows that do not fit
+    (:func:`owned_dsa_topk_fits` at the decode table's width). Host values
+    only, the same on every rank.
+
+    A backend that pulls inputs in place lends this storage to the next
+    exchange input acquired over the group: acquire none before the call.
+    """
+    group = placement.group
+    if (
+        len(group) < 2
+        or supports_gather_owned_topk(rows, topk, group, rider_width)
+        or not _owned_topk_fits(
+            rows,
+            page_table.shape[1],
+            len(group),
+            page_size=page_size,
+            topk=topk,
+            rider_bytes=rows * rider_width,
+            logits_dtype=logits_dtype,
+        )
+    ):
+        return None
+    return acquire_exchange_input(rows * (topk * 4 + rider_width), page_table, group)
+
+
+def owned_dsa_topk_rider_rows(send: torch.Tensor, rows: int, topk: int) -> torch.Tensor:
+    """The rider rows, uint8 ``[rows, width]``, of an
+    :func:`acquire_owned_dsa_topk_input` input for ``rows`` rows: where
+    every rank's rider follows its scores."""
+    return send[rows * topk * 4 :].view(rows, -1)
 
 
 def select_owned_dsa_topk(
@@ -786,6 +852,7 @@ def select_owned_dsa_topk(
     query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    send: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
@@ -824,6 +891,9 @@ def select_owned_dsa_topk(
             as in :func:`select_dsa_topk`.
         out: Preallocated int32 ``[rows, topk]`` local slots.
         lens_out: Preallocated int32 ``[rows]`` counts.
+        send: The score gather's input :func:`acquire_owned_dsa_topk_input`
+            acquired for these rows and ``rider``, or None to acquire it
+            here; a ``rider`` already in its rider rows is not copied.
 
     Returns:
         ``out``: int32 ``[rows, topk]`` local slots, this rank's selected
@@ -849,7 +919,19 @@ def select_owned_dsa_topk(
         )
     group = metadata.placement.group
     rider_bytes = 0 if rider is None else rider.shape[1]
+    score_bytes = rows * topk * 4
+    if send is not None and (
+        len(group) < 2
+        or send.dtype != torch.uint8
+        or send.shape != (score_bytes + rows * rider_bytes,)
+    ):
+        raise ValueError(
+            "a score-gather input holds a multi-rank group's scores and "
+            "rider rows, uint8 [rows * (topk * 4 + rider width)]"
+        )
     if len(group) > 1 and supports_gather_owned_topk(rows, topk, group, rider_bytes):
+        if send is not None:
+            raise ValueError("a backend that merges the candidates sends no input")
         return _merge_owned_dsa_topk(
             q,
             weights,
@@ -867,13 +949,11 @@ def select_owned_dsa_topk(
             out=out,
             lens_out=lens_out,
         )
-    score_bytes = rows * topk * 4
     if len(group) > 1:
         # Every rank's chunk is its scores, then its rider rows, written
         # where an exchange that pulls in place reads them.
-        send = acquire_exchange_input(
-            score_bytes + (0 if rider is None else rider.numel()), q, group
-        )
+        if send is None:
+            send = acquire_exchange_input(score_bytes + rows * rider_bytes, q, group)
         local = send[:score_bytes].view(torch.float32).view(rows, topk)
     else:
         local = torch.empty((rows, topk), device=q.device, dtype=torch.float32)
@@ -894,7 +974,11 @@ def select_owned_dsa_topk(
     # The rider's producer may run beside the scoring until here.
     if rider_ready is not None:
         rider_ready()
-    if len(group) > 1 and rider is not None:
+    if (
+        len(group) > 1
+        and rider is not None
+        and rider.data_ptr() != send.data_ptr() + score_bytes
+    ):
         send[score_bytes:].view(rows, -1).copy_(rider)
     gathered_rider = None
     if len(group) > 1:

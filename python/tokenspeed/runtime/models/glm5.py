@@ -79,8 +79,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.dsa import HistoryPrefil
 from tokenspeed.runtime.layers.attention.dcp.comm import ValueProjection
 from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
+    acquire_owned_dsa_topk_input,
     build_dcp_index_metadata,
     owned_dsa_topk_fits,
+    owned_dsa_topk_rider_rows,
     select_dsa_topk,
     select_owned_dsa_topk,
 )
@@ -795,6 +797,7 @@ class GlmDsaSparseAttentionMixin:
         logical_num_tokens: int | None = None,
         query_rider: torch.Tensor | None = None,
         rider_ready: Callable[[], None] | None = None,
+        score_gather_input: torch.Tensor | None = None,
     ) -> GlmDsaDecodeTopK | None:
         """The decode rows' top-k. ``query_rider`` (the backend's
         ``dcp_decode_query_rider``) rides an owned top-k's score gather,
@@ -802,7 +805,9 @@ class GlmDsaSparseAttentionMixin:
         selected otherwise leaves the query to its core's own gather.
         ``rider_ready`` orders the current stream after the rider's producer
         once the scores are enqueued, or is None when the rider is ordered or
-        absent."""
+        absent. ``score_gather_input`` is the owned top-k's
+        ``acquire_owned_dsa_topk_input``, acquired before the rider was
+        written, or None."""
         metadata = getattr(ctx.attn_backend, "forward_decode_metadata", None)
         if metadata is None or metadata.page_table is None:
             return None
@@ -844,6 +849,12 @@ class GlmDsaSparseAttentionMixin:
             topk=topk,
             query_rider=query_rider,
             rider_ready=rider_ready,
+            # Top-k overrides that select no owned top-k keep their signature.
+            **(
+                {}
+                if score_gather_input is None
+                else {"score_gather_input": score_gather_input}
+            ),
         )
 
     def _compute_decode_topk_indices_portable(
@@ -860,6 +871,7 @@ class GlmDsaSparseAttentionMixin:
         topk: int,
         query_rider: torch.Tensor | None = None,
         rider_ready: Callable[[], None] | None = None,
+        score_gather_input: torch.Tensor | None = None,
     ) -> GlmDsaDecodeTopK:
         quantized = indexer_output.quantized_query
         if quantized is None:
@@ -989,9 +1001,15 @@ class GlmDsaSparseAttentionMixin:
                     query_group_size=q_len_per_req,
                     out=topk_slice,
                     lens_out=topk_lens_slice,
+                    send=score_gather_input,
                 )
                 owned_placement = placement
             else:
+                if score_gather_input is not None:
+                    raise RuntimeError(
+                        "an owned decode top-k's score-gather input serves "
+                        "that top-k only"
+                    )
                 offsets, _ = select_dsa_topk(
                     q,
                     weights,
@@ -1757,9 +1775,11 @@ class GlmDsaSparseAttentionMixin:
         latent_cache: torch.Tensor,
         ctx: ForwardContext,
         out_cache_loc: torch.Tensor,
+        query_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict, bool] | None:
         """``forward_absorb_qkv_proj``'s prologue as a write the index-K
-        launch makes: the attention query it fills, the launch's
+        launch makes: the attention query it fills (in ``query_rows``, uint8
+        ``[tokens, bytes]``, where they hold exactly its bytes), the launch's
         ``mla_rope`` / ``mla_absorb`` arguments, and whether the query is
         absorbed by the time the launch has run; None where the prologue runs
         on its own (an exchange, a query shard, RoPE, or another prologue
@@ -1812,9 +1832,14 @@ class GlmDsaSparseAttentionMixin:
             if projection is not None:
                 projected = projection(q, weight, self.qk_rope_head_dim)
         if projected is None:
-            query = torch.empty(
-                shape, dtype=torch.float8_e4m3fn if fp8 else q.dtype, device=q.device
-            )
+            dtype = torch.float8_e4m3fn if fp8 else q.dtype
+            if query_rows is not None and query_rows.shape == (
+                num_tokens,
+                shape[1] * shape[2] * dtype.itemsize,
+            ):
+                query = query_rows.view(dtype).view(shape)
+            else:
+                query = torch.empty(shape, dtype=dtype, device=q.device)
         else:
             query, q_pe = projected
         mla_absorb = None
@@ -1880,6 +1905,40 @@ class GlmDsaSparseAttentionMixin:
             and decode_end == num_attn_tokens
             and self.decode_topk_fork.aux_stream is None
             and ctx.token_to_kv_pool.index_k_format == "mxfp4"
+        )
+
+    def _owned_score_gather_input(
+        self, q: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor | None:
+        """The input of the score gather that the owned decode top-k of
+        ``q``'s rows sends (``acquire_owned_dsa_topk_input``), its rider rows
+        sized for the attention query of those rows as the backend's
+        ``dcp_decode_query_rider`` sends it; None where no such input is sent
+        or no query rides it."""
+        backend = ctx.attn_backend
+        metadata = getattr(backend, "forward_decode_metadata", None)
+        rider = backend.dcp_decode_query_rider(
+            self.attn_mqa,
+            torch.empty(
+                (
+                    q.shape[0],
+                    self.num_local_heads,
+                    self.kv_lora_rank + self.qk_rope_head_dim,
+                ),
+                dtype=q.dtype,
+                device="meta",
+            ),
+        )
+        if rider is None or metadata is None or metadata.page_table is None:
+            return None
+        return acquire_owned_dsa_topk_input(
+            q.shape[0],
+            metadata.page_table,
+            backend.cache_placement(self.attn_mqa),
+            page_size=ctx.token_to_kv_pool.index_k_page_size,
+            topk=self.index_topk,
+            rider_width=rider.shape[1],
+            logits_dtype=self.indexer_logits_dtype,
         )
 
     def _absorbing_prologue(
@@ -2161,6 +2220,7 @@ class GlmDsaSparseAttentionMixin:
         # An owned decode top-k's score gather can carry the absorbed query
         # to the sparse decode, which then skips its own gather.
         q = decode_query = query_rider = gathered_query = folded_prologue = None
+        score_gather_input = None
         if (
             should_compute_indexer
             and num_prefill_tokens == 0
@@ -2194,10 +2254,24 @@ class GlmDsaSparseAttentionMixin:
                         num_attn_tokens,
                         written_index_query,
                     ):
-                        # The mxfp4 index-K write's launch makes the prologue below.
+                        # The mxfp4 index-K write's launch makes the prologue
+                        # below, its query where the score gather sends it.
+                        score_gather_input = self._owned_score_gather_input(q, ctx)
                         folded_prologue = self._index_launch_prologue(
-                            q, latent_cache, decode_ctx, decode_locs
+                            q,
+                            latent_cache,
+                            decode_ctx,
+                            decode_locs,
+                            query_rows=(
+                                None
+                                if score_gather_input is None
+                                else owned_dsa_topk_rider_rows(
+                                    score_gather_input, q.shape[0], self.index_topk
+                                )
+                            ),
                         )
+                        if folded_prologue is None:
+                            score_gather_input = None
                     if folded_prologue is None:
                         decode_query = self.forward_absorb_qkv_proj(
                             q[decode_start:decode_end],
@@ -2401,6 +2475,7 @@ class GlmDsaSparseAttentionMixin:
                         rider_ready=(
                             None if query_rider is None else self.decode_topk_fork.join
                         ),
+                        score_gather_input=score_gather_input,
                     )
                 if decode_topk is not None and decode_topk.gathered_query is not None:
                     gathered_query = decode_topk.gathered_query
