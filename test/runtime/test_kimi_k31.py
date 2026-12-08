@@ -54,6 +54,7 @@ from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
     ModelConfig,
 )
+from tokenspeed.runtime.distributed.comm_backend import CommBackend
 from tokenspeed.runtime.layers.attention.configs.dsa import dsa_index_k_row_bytes
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.attention.registry import (
@@ -2532,10 +2533,14 @@ def _k31_attention_stack(
     context_len: int = 4096,
     q_lora_rank: int = 128,
     alt_stream: torch.cuda.Stream | None = None,
+    index_k_format: str = "fp8_scaled",
+    max_bs: int = 4,
 ):
     """A real K3.1 sparse MLA layer (id 3) over the K3.1 pool and the DSA
     router, at TP8's 12 local heads and K3's latent geometry (a narrow q
-    latent unless ``q_lora_rank`` asks for the checkpoint's 1536).
+    latent unless ``q_lora_rank`` asks for the checkpoint's 1536), its
+    index keys in ``index_k_format`` planes (the layer reads the format from
+    the server arguments at construction, as the runtime sets them).
 
     With ``kvp_size > 1`` the layer is one rank of a KVP group that is also
     its attention-TP group: the pool holds the rank's share of the
@@ -2567,7 +2572,7 @@ def _k31_attention_stack(
     from tokenspeed.runtime.models.deepseek_v3 import _prepare_mla_kv_b_proj_weights
     from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
 
-    recipe = kimi_recipe(dsa_index_k_format="fp8_scaled", kv_cache_dtype=kv_cache_dtype)
+    recipe = kimi_recipe(dsa_index_k_format=index_k_format, kv_cache_dtype=kv_cache_dtype)
     kvp_group = tuple(range(kvp_size))
     dsa = dataclasses.replace(
         recipe.attn_config.component(DSAConfig),
@@ -2669,8 +2674,8 @@ def _k31_attention_stack(
         dtype=torch.bfloat16,
         kv_cache_dtype=kv_cache_dtype,
         kv_cache_quant_method=None,
-        max_bs=4,
-        max_resident_requests=4,
+        max_bs=max_bs,
+        max_resident_requests=max_bs,
         context_len=context_len,
         speculative_num_draft_tokens=spec_width,
         kvp_size=kvp_size,
@@ -2690,7 +2695,7 @@ def _k31_attention_stack(
     router.configure_runtime()
     if dsa_kvp_history_prefill(config):
         router.preallocate_history_gather_workspace(context_len)
-    router.init_cuda_graph_state(4, max_extend_tokens=256)
+    router.init_cuda_graph_state(max_bs, max_extend_tokens=256)
     return attention, comm, router, pool
 
 
@@ -3312,6 +3317,147 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
     assert not torch.equal(separate[3], history)
     for name, expected, got in zip(
         ("output", "slots", "lens", "plane"), separate, fused
+    ):
+        assert torch.equal(got, expected), name
+
+
+class _ReplicatingCommBackend(CommBackend):
+    """One process standing in for every rank of a group: each collective
+    returns what the group would if every rank held this rank's data."""
+
+    def all_gather(self, tensor, group, dim=0):
+        return torch.cat([tensor] * len(group), dim=dim)
+
+    def all_gather_single(self, output, input, group):
+        output.view(len(group), -1).copy_(input.reshape(1, -1))
+
+    def all_to_all_single(self, output, input, group, *args, **kwargs):
+        output.copy_(input)
+
+    def all_reduce(self, tensor, group, op=None):
+        return tensor
+
+    def reduce_scatter(self, tensor, group):
+        return tensor.narrow(0, 0, tensor.shape[0] // len(group)).clone()
+
+    def token_all_gather(self, tensor, group, scattered_num_tokens):
+        raise NotImplementedError
+
+    def token_reduce_scatter(self, tensor, group, scattered_num_tokens):
+        raise NotImplementedError
+
+
+@requires_gpu
+@pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
+def test_an_owned_decode_round_folds_its_prologue_into_the_index_k_write(
+    monkeypatch, spec_width, requests
+) -> None:
+    """An owned (KVP) decode round over mxfp4 index planes makes its query
+    prologue in the index-K write's launch on CDNA5, bit for bit.
+
+    Rank 0 of a KVP2 group, the collectives answered as if both ranks held
+    its data: the folded round leaves the attention output, the selection
+    and both cache planes bit-identical to the round that absorbs and
+    writes the latent in separate launches and quantizes the index query in
+    the top-k. Nine requests of 8 rows put 72 rows past the folded
+    absorption's 64, where the round absorbs separately first.
+    """
+    from tokenspeed.runtime.distributed.comm_backend import registry
+    from tokenspeed.runtime.execution import context, forward_batch_info, output_layout
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+        FULL_ATTENTION,
+    )
+    from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
+    from tokenspeed.runtime.utils import env
+
+    if not current_platform().is_cdna5:
+        pytest.skip("the owned round folds its prologue on CDNA5")
+    monkeypatch.setattr(registry, "_global_backend", _ReplicatingCommBackend())
+    monkeypatch.setitem(env.global_server_args_dict, "chunked_prefill_size", 8192)
+    monkeypatch.setitem(env.global_server_args_dict, "dsa_index_k_format", "mxfp4")
+    torch.manual_seed(5)
+    total = 6000
+    per_request = -(-total // 128)
+    attention, comm, router, pool = _k31_attention_stack(
+        kv_cache_dtype=torch.float8_e4m3fn,
+        spec_width=spec_width,
+        heads=12,
+        index_topk=2048,
+        kvp_size=2,
+        kvp_rank=0,
+        full_blocks=requests * per_request,
+        context_len=2 * total,
+        q_lora_rank=1536,
+        index_k_format="mxfp4",
+        max_bs=requests,
+    )
+    attention.fuse_query_projections()
+    assert attention.index_query_mxfp4
+    assert router.takes_owned_decode_topk(attention.attn_mqa)
+    planes = (pool.get_key_buffer(3), pool.get_index_k_buffer(3))
+    for plane in planes:
+        view = plane.view(torch.uint8)
+        view.copy_(torch.randint(0, 120, view.shape, dtype=torch.uint8, device="cuda"))
+    history = [plane.clone() for plane in planes]
+    # Block v lives on rank (v - 1) % 2: request 0's newest block is rank 0's.
+    blocks = 1 + torch.arange(requests * per_request, dtype=torch.int32)
+    tables = {FULL_ATTENTION: blocks.view(requests, per_request).cuda()}
+    rows = requests * spec_width
+    hidden = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(total - spec_width, total, device="cuda").repeat(requests)
+    ctx = context.ForwardContext(
+        attn_backend=router,
+        token_to_kv_pool=pool,
+        bs=requests,
+        num_extends=0,
+        input_num_tokens=rows,
+        forward_mode=forward_batch_info.ForwardMode.DECODE,
+        output_layout=output_layout.ForwardOutputLayout(0, 0, requests, spec_width),
+    )
+    absorbed = []
+    separate_absorb = KimiK31SparseMLAAttention.forward_absorb_qkv_proj
+
+    def counted(self, *args, **kwargs):
+        absorbed.append(True)
+        return separate_absorb(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        KimiK31SparseMLAAttention, "forward_absorb_qkv_proj", counted
+    )
+
+    def decode():
+        for plane, before in zip(planes, history):
+            plane.copy_(before)
+        router.refresh_decode_metadata(
+            requests,
+            requests,
+            torch.arange(requests, dtype=torch.int32, device="cuda"),
+            torch.full((requests,), total, dtype=torch.int32, device="cuda"),
+            forward_mode=forward_batch_info.ForwardMode.DECODE,
+            block_tables=tables,
+        )
+        with torch.no_grad():
+            out = attention(positions, hidden, ctx, comm, projection_out=None).clone()
+        selection = router.sparse_topk.decode
+        return (
+            out,
+            selection.topk_indices.clone(),
+            selection.topk_lens.clone(),
+            *(plane.clone() for plane in planes),
+        )
+
+    folded = decode()
+    assert not absorbed
+    monkeypatch.setattr(
+        KimiK31SparseMLAAttention,
+        "_owned_index_launch_folds",
+        lambda self, *args: False,
+    )
+    separate = decode()
+    assert absorbed
+    assert not torch.equal(separate[3], history[0])
+    for name, expected, got in zip(
+        ("output", "slots", "lens", "latent", "index_k"), separate, folded
     ):
         assert torch.equal(got, expected), name
 

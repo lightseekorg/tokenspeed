@@ -57,6 +57,7 @@ from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
 from tokenspeed_kernel.ops.metadata import expand_k_row_requests
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from torch import nn
@@ -1651,6 +1652,31 @@ class GlmDsaSparseAttentionMixin:
         write = {"mla_rope": launch, "mla_absorb": mla_absorb}
         return query, write, fp8 or mla_absorb is not None
 
+    def _owned_index_launch_folds(
+        self,
+        ctx: ForwardContext,
+        decode_start: int,
+        decode_end: int,
+        num_attn_tokens: int,
+        written_index_query: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> bool:
+        """Whether an owned decode top-k's round makes its query prologue in
+        the mxfp4 index-K write's launch on CDNA5, as a round without KV
+        placement does: the write packs the round's index queries, every row
+        decodes, and no fork runs the absorption beside the indexer. Host
+        values only.
+        """
+        return (
+            current_platform().is_cdna5
+            and self.index_query_mxfp4
+            and written_index_query is None
+            and not self.index_k_write_quantizes_query
+            and decode_start == 0
+            and decode_end == num_attn_tokens
+            and self.decode_topk_fork.aux_stream is None
+            and ctx.token_to_kv_pool.index_k_format == "mxfp4"
+        )
+
     def _absorbing_prologue(
         self,
         q: torch.Tensor,
@@ -1956,16 +1982,28 @@ class GlmDsaSparseAttentionMixin:
                 else:
                     if q is None:
                         q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
-                    decode_query = self.forward_absorb_qkv_proj(
-                        q[decode_start:decode_end],
-                        latent_cache[decode_start:decode_end],
-                        positions[decode_start:decode_end],
-                        decode_ctx,
-                        decode_locs,
-                    )
-                    query_rider = backend.dcp_decode_query_rider(
-                        self.attn_mqa, decode_query
-                    )
+                    if self._owned_index_launch_folds(
+                        ctx,
+                        decode_start,
+                        decode_end,
+                        num_attn_tokens,
+                        written_index_query,
+                    ):
+                        # The mxfp4 index-K write's launch makes the prologue below.
+                        folded_prologue = self._index_launch_prologue(
+                            q, latent_cache, decode_ctx, decode_locs
+                        )
+                    if folded_prologue is None:
+                        decode_query = self.forward_absorb_qkv_proj(
+                            q[decode_start:decode_end],
+                            latent_cache[decode_start:decode_end],
+                            positions[decode_start:decode_end],
+                            decode_ctx,
+                            decode_locs,
+                        )
+                        query_rider = backend.dcp_decode_query_rider(
+                            self.attn_mqa, decode_query
+                        )
         if should_compute_indexer:
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
@@ -2027,18 +2065,20 @@ class GlmDsaSparseAttentionMixin:
             elif (
                 self.index_query_mxfp4
                 and num_prefill_tokens == 0
-                and placement is None
+                and (placement is None or folded_prologue is not None)
                 and indexer_output.key_norm is not None
                 and ctx.token_to_kv_pool.index_k_format == "mxfp4"
             ):
                 # A decode round packs its mxfp4 index queries in the write's
                 # launch, which also makes the MLA prologue's absorption and
-                # write when the query was projected ahead.
+                # write when the query was projected ahead (an owned top-k's
+                # round: its query's prologue, the keys written owner-masked).
                 index_slots, index_mask = resolve_write_slots(
                     out_cache_loc, placement, shared_topk
                 )
                 if (
-                    projected_q is not None
+                    folded_prologue is None
+                    and projected_q is not None
                     and decode_query is None
                     and decode_ctx is not None
                     and decode_start == 0
@@ -2057,6 +2097,18 @@ class GlmDsaSparseAttentionMixin:
                     **({} if folded_prologue is None else folded_prologue[1]),
                 )
                 indexer_output = replace(indexer_output, scaled_query=packed)
+                if placement is not None:
+                    decode_query, _, absorbed = folded_prologue
+                    if not absorbed:
+                        self.absorb_query(
+                            q.view(-1, self.num_local_heads, self.qk_head_dim)[
+                                ..., : self.qk_nope_head_dim
+                            ],
+                            decode_query,
+                        )
+                    query_rider = backend.dcp_decode_query_rider(
+                        self.attn_mqa, decode_query
+                    )
             elif indexer_output.key_rope is not None:
                 # The key LayerNorm and the key and query RoPE ride the write.
                 index_slots, index_mask = resolve_write_slots(
@@ -2112,6 +2164,15 @@ class GlmDsaSparseAttentionMixin:
                     indexer_output.key,
                     write_mask=index_mask,
                     key_norm=indexer_output.key_norm,
+                )
+            if (
+                placement is not None
+                and folded_prologue is not None
+                and decode_query is None
+            ):
+                raise RuntimeError(
+                    "an owned decode top-k's folded prologue needs the mxfp4 "
+                    "index-K write's launch"
                 )
             if ctx.num_extends > 0:
                 shared_topk.prefill = self._compute_prefill_topk_indices(
