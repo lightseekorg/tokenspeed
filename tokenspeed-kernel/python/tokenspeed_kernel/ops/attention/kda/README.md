@@ -164,10 +164,16 @@ Requests without records skip all of it.
 ## Output norm and prefill
 
 `kda_fused_paged_verify` accepts explicit `output_norm: KdaOutputNorm | None`.
-The CuTe fused producers apply gated RMSNorm in their epilogue using the BF16
-core output and return `[tokens, heads * head_dim]`; other retained kernels
-apply the same norm after attention. A missing norm returns ordinary attention
-output. The norm's FP32 math and rounding order follow `rmsnorm_gated_sigmoid`.
+The CuTe fused producers and supported gfx950 retained producers apply gated
+RMSNorm in their epilogue using the BF16 core output and return
+`[tokens, heads * head_dim]`; other retained kernels apply the same norm after
+attention. A missing norm returns ordinary attention output. The norm's FP32
+math and rounding order follow `rmsnorm_gated_sigmoid`.
+
+GLM-5.3-Flash's KDA layer supplies its output gate, RMSNorm weight and epsilon
+through this descriptor. Its output projection consumes the backend's
+normalized result, including when the selected kernel applies the norm after
+attention.
 
 Prefill keeps the capacity-aware scan, native state layout, prepared CuTe plans,
 and cuDNN graph paths. Each layer's retained source is gathered and
