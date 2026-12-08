@@ -38,7 +38,11 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
-from tokenspeed_kernel.ops.residual import mhc_post, mhc_pre
+from tokenspeed_kernel.ops.residual import (
+    mhc_post,
+    mhc_pre,
+    try_mhc_pre_quantize_fp8,
+)
 from tokenspeed_kernel.ops.transform import hadamard_transform
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
@@ -49,7 +53,13 @@ from tokenspeed.runtime.configs.glm53_flash_config import (
     Glm53FlashVisionConfig,
 )
 from tokenspeed.runtime.distributed.comm_manager import CommManager
-from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_all_reduce_outputs,
+    all_reduce,
+    all_reduce_mhc_post,
+    can_acquire_all_reduce_outputs,
+)
+from tokenspeed.runtime.distributed.mapping import Group, Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
     current_valid_rows,
@@ -60,6 +70,11 @@ from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
+from tokenspeed.runtime.layers.dense.fp8 import (
+    GroupFp8Rows,
+    apply_on_rows,
+    takes_group_fp8_rows,
+)
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -662,8 +677,10 @@ class Glm53FlashKDA(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
         comm_manager: CommManager,
-        block_scale: torch.Tensor | None = None,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
+        """``out``: optional ``[tokens, hidden]`` destination of the output
+        projection, such as producer-direct all-reduce memory."""
         if hidden_states.shape[0] == 0:
             return hidden_states
 
@@ -724,7 +741,7 @@ class Glm53FlashKDA(nn.Module):
             self.head_dim,
             enable_pdl=pdl_enabled(),
         )
-        return self.o_proj(core_output)[0]
+        return self.o_proj(core_output, out=out)[0]
 
 
 class Glm53FlashIndexer(GlmDsaIndexer):
@@ -918,7 +935,8 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
         comm_manager: CommManager,
-        block_scale: torch.Tensor | None = None,
+        hidden_fp8: GroupFp8Rows | None,
+        out: torch.Tensor | None,
     ) -> torch.Tensor:
         """Sparse MLA attention with a narrow prefill-graph break.
 
@@ -929,14 +947,22 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         live batch -- the KPool plan and writes, the data-dependent top-k and
         the sparse cores -- runs in the eager break
         :meth:`_sparse_attention`; outside a capture it is a direct call.
+
+        ``hidden_fp8``: ``hidden_states`` as the mHC pre-mapping quantized
+        them for ``fused_qkv_a_proj_with_mqa`` (``takes_group_fp8_rows``), or
+        None; the indexer reads the BF16 rows. ``out``: optional ``[tokens,
+        hidden]`` destination of the output projection, such as
+        producer-direct all-reduce memory.
         """
         if hidden_states.shape[0] == 0:
             return hidden_states
-        qkv = self.fused_qkv_a_proj_with_mqa(
-            hidden_states,
-            block_scale,
-            torch.bfloat16,
-        )
+        # This projection returns its output tensor, not an (output, bias) pair.
+        if hidden_fp8 is not None:
+            qkv = self.fused_qkv_a_proj_with_mqa(
+                hidden_fp8.codes, hidden_fp8.scales, torch.bfloat16
+            )
+        else:
+            qkv = self.fused_qkv_a_proj_with_mqa(hidden_states, None, torch.bfloat16)
         qkv_width = self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
         if qkv.shape[-1] != qkv_width:
             qkv = qkv[..., :qkv_width]
@@ -947,11 +973,23 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         )
         kv_a = latent_cache[..., : self.kv_lora_rank]
         q_norm = torch.empty_like(q_a)
+        # The q latent's norm also quantizes it for q_b_proj; the indexer
+        # reads the BF16 rows.
+        q_norm_fp8 = (
+            GroupFp8Rows.empty(q_a.shape[0], self.q_lora_rank, q_a.device)
+            if takes_group_fp8_rows(self.q_b_proj, q_a.shape[0])
+            else None
+        )
         if q_a.size(0) > 0:
             self.fused_qk_layernorm(
                 input_q_a=q_a,
                 input_kv_a=kv_a,
                 output_q_a=q_norm,
+                group_fp8_out_q_a=(
+                    None
+                    if q_norm_fp8 is None
+                    else (q_norm_fp8.codes, q_norm_fp8.scales)
+                ),
             )
         # An indexer layer projects every forward. A layer sharing another's
         # selection (an MTP head) projects in the break, only when that
@@ -963,7 +1001,7 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
                 comm_manager.pre_attn_comm(hidden_states, ctx), q_norm, positions
             )
         )
-        q = self.q_b_proj(q_norm)[0]
+        q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
         attn_output = self._sparse_attention(
             positions,
             hidden_states,
@@ -976,7 +1014,7 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         )
         if ctx.draft_narrowing is not None:
             attn_output = attn_output.index_select(0, ctx.gather_ids)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(attn_output, out=out)
         return output
 
     @break_point
@@ -1249,6 +1287,32 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         )
 
 
+def _reduce_mhc_post(
+    hidden_states: torch.Tensor,
+    residual_streams: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    group: Group,
+) -> torch.Tensor:
+    """The new residual streams: the mHC post-mapping of the sublayer output
+    all-reduced over ``group``.
+
+    A sublayer output in producer-direct memory (``_all_reduce_output``)
+    reduces and post-maps in one kernel where the backend has it; any other
+    output takes the all-reduce, then the post-mapping.
+    """
+    fused = all_reduce_mhc_post(
+        hidden_states,
+        residual_streams,
+        post.view(post.shape[0], post.shape[1]),
+        comb,
+        group,
+    )
+    if fused is not None:
+        return fused
+    return mhc_post(all_reduce(hidden_states, group), residual_streams, post, comb)
+
+
 class Glm53FlashDecoderLayer(nn.Module):
     """One mixed KDA/DSA decoder layer with native GLM-5.3-Flash mHC."""
 
@@ -1371,6 +1435,77 @@ class Glm53FlashDecoderLayer(nn.Module):
                 requires_grad=False,
             )
 
+    def _attn_fp8_consumer(self) -> nn.Module | None:
+        """The block-FP8 projection the attention input feeds first, which the
+        mHC pre-mapping may quantize for (``_mhc_input``); KDA projects in
+        BF16."""
+        if self.is_kda_layer:
+            return None
+        return self.self_attn.fused_qkv_a_proj_with_mqa
+
+    def _ffn_fp8_consumer(self) -> nn.Module:
+        """The block-FP8 projection the MLP input feeds besides the router:
+        the shared expert's or the dense MLP's gate/up projection."""
+        if self.is_moe_layer:
+            return self.mlp.shared_experts.gate_up_proj
+        return self.mlp.gate_up_proj
+
+    def _mhc_input(
+        self,
+        residual_streams: torch.Tensor,
+        fn: torch.Tensor,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+        norm: RMSNorm,
+        fp8_consumer: nn.Module | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, GroupFp8Rows | None]:
+        """A sublayer's normalized input from the residual streams (mHC
+        pre-mapping and RMSNorm), with its post and combination mixes.
+
+        Also returns the input quantized for ``fp8_consumer`` when that block-
+        FP8 projection takes producer rows (``takes_group_fp8_rows``) and the
+        pre-mapping kernel writes them; otherwise None, and the projection
+        quantizes the BF16 rows itself.
+        """
+        mhc_args = (
+            residual_streams,
+            fn,
+            scale,
+            base,
+            self.config.rms_norm_eps,
+            self.config.hc_eps,
+            self.config.hc_sinkhorn_iters,
+        )
+        if fp8_consumer is not None and takes_group_fp8_rows(
+            fp8_consumer, residual_streams.shape[0]
+        ):
+            quantized = try_mhc_pre_quantize_fp8(
+                *mhc_args, norm.weight, norm.variance_epsilon
+            )
+            if quantized is not None:
+                hidden_states, post, comb, codes, scales = quantized
+                return hidden_states, post, comb, GroupFp8Rows(codes, scales)
+        hidden_states, post, comb = mhc_pre(
+            *mhc_args, norm_weight=norm.weight, norm_eps=norm.variance_epsilon
+        )
+        return hidden_states, post, comb, None
+
+    def _all_reduce_output(
+        self, hidden_states: torch.Tensor, group: Group | None, ctx: ForwardContext
+    ) -> torch.Tensor | None:
+        """Producer-direct memory for the sublayer output that the all-reduce
+        over ``group`` then reads in place (``_reduce_mhc_post``), or None.
+
+        The output keeps the input's rows: draft narrowing, which selects
+        output rows, keeps an ordinary output.
+        """
+        if group is None or ctx.draft_narrowing is not None:
+            return None
+        shapes = ((hidden_states.shape[0], self.config.hidden_size),)
+        if not can_acquire_all_reduce_outputs(shapes, hidden_states, group):
+            return None
+        return acquire_all_reduce_outputs(shapes, hidden_states, group)[0]
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1384,20 +1519,25 @@ class Glm53FlashDecoderLayer(nn.Module):
 
         if self.mhc:
             residual_streams = hidden_states
-            hidden_states, post, comb = mhc_pre(
+            hidden_states, post, comb, hidden_fp8 = self._mhc_input(
                 residual_streams,
                 self.hc_attn_fn,
                 self.hc_attn_scale,
                 self.hc_attn_base,
-                self.config.rms_norm_eps,
-                self.config.hc_eps,
-                self.config.hc_sinkhorn_iters,
-                norm_weight=None,
-                norm_eps=None,
+                self.input_layernorm,
+                self._attn_fp8_consumer(),
             )
-            hidden_states = self.input_layernorm(hidden_states)
+            attn_group = self.comm_manager.post_attn_all_reduce_group(ctx)
+            attn_out = self._all_reduce_output(hidden_states, attn_group, ctx)
             if self.is_kda_layer:
                 hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    ctx=ctx,
+                    comm_manager=self.comm_manager,
+                    out=attn_out,
+                )
             else:
                 if (
                     self.self_attn.w_kc is None
@@ -1405,42 +1545,59 @@ class Glm53FlashDecoderLayer(nn.Module):
                     != self.self_attn.kv_b_proj.weight._version
                 ):
                     self.self_attn._prepare_absorbed_mla_weights()
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                ctx=ctx,
-                comm_manager=self.comm_manager,
-            )
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    ctx=ctx,
+                    comm_manager=self.comm_manager,
+                    hidden_fp8=hidden_fp8,
+                    out=attn_out,
+                )
             if ctx.draft_narrowing is not None:
                 residual_streams = residual_streams.index_select(0, ctx.gather_ids)
-            hidden_states, residual_streams = self.comm_manager.post_attn_comm(
-                hidden_states,
-                residual_streams,
-                ctx,
-            )
-            hidden_states = mhc_post(hidden_states, residual_streams, post, comb)
-            residual_streams = hidden_states
-            hidden_states, post, comb = mhc_pre(
+            if attn_group is not None:
+                residual_streams = _reduce_mhc_post(
+                    hidden_states, residual_streams, post, comb, attn_group
+                )
+            else:
+                hidden_states, residual_streams = self.comm_manager.post_attn_comm(
+                    hidden_states,
+                    residual_streams,
+                    ctx,
+                )
+                residual_streams = mhc_post(hidden_states, residual_streams, post, comb)
+            # FP8 rows only serve an MLP input that stays this rank's rows.
+            hidden_states, post, comb, hidden_fp8 = self._mhc_input(
                 residual_streams,
                 self.hc_ffn_fn,
                 self.hc_ffn_scale,
                 self.hc_ffn_base,
-                self.config.rms_norm_eps,
-                self.config.hc_eps,
-                self.config.hc_sinkhorn_iters,
-                norm_weight=None,
-                norm_eps=None,
+                self.post_attention_layernorm,
+                (
+                    self._ffn_fp8_consumer()
+                    if self.comm_manager.pre_mlp_comm_keeps_rows(ctx)
+                    else None
+                ),
             )
-            hidden_states = self.post_attention_layernorm(hidden_states)
             hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
+            mlp_group = self.comm_manager.post_mlp_all_reduce_group(ctx)
             if self.is_moe_layer:
                 hidden_states = self.mlp(
                     hidden_states,
                     num_global_tokens,
                     max_num_tokens_per_gpu,
+                    shared_input_fp8=hidden_fp8,
+                    out=self._all_reduce_output(hidden_states, mlp_group, ctx),
                 )
             else:
-                hidden_states = self.mlp(hidden_states)
+                hidden_states = self.mlp(hidden_states, x_fp8=hidden_fp8)
+            if mlp_group is not None:
+                return (
+                    _reduce_mhc_post(
+                        hidden_states, residual_streams, post, comb, mlp_group
+                    ),
+                    None,
+                )
             hidden_states, _ = self.comm_manager.post_mlp_comm(
                 hidden_states,
                 residual_streams,
@@ -1455,6 +1612,13 @@ class Glm53FlashDecoderLayer(nn.Module):
         )
         if self.is_kda_layer:
             hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                ctx=ctx,
+                comm_manager=self.comm_manager,
+                out=None,
+            )
         else:
             if (
                 self.self_attn.w_kc is None
@@ -1462,12 +1626,14 @@ class Glm53FlashDecoderLayer(nn.Module):
                 != self.self_attn.kv_b_proj.weight._version
             ):
                 self.self_attn._prepare_absorbed_mla_weights()
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-            ctx=ctx,
-            comm_manager=self.comm_manager,
-        )
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                ctx=ctx,
+                comm_manager=self.comm_manager,
+                hidden_fp8=None,
+                out=None,
+            )
         if ctx.draft_narrowing is not None:
             residual = residual.index_select(0, ctx.gather_ids)
         hidden_states, residual = self.comm_manager.post_attn_reduce_norm(

@@ -4385,6 +4385,35 @@ four residual streams into the layer input, rounded to BF16 before optional
 output RMS normalization. The kernel reuses staged projection weights across
 token rows, and masks the final projection tile for arbitrary token counts.
 
+#### Decode batches (GLM-5.3-Flash)
+
+`gluon_mhc_pre_decode_gfx950` serves up to 256 tokens (`H` a multiple of 128,
+at most 8192) in two launches. The first is the split-K mixes projection of
+the next section (`gluon_mhc_mixes_project_gfx950`, exact FP32 products from
+three BF16 MFMA terms) with at most 128 K splits up to 128 tokens: fewer
+partials to sum per token beat a wider projection grid. The second,
+`gluon_mhc_pre_decode_gfx950`, runs one CTA per token: it loads the token's
+four streams and the norm weight while it sums the projection partials in
+split order, forms the coefficients, mixes the streams, rounds to BF16,
+applies the RMSNorm and stores the layer input, and only then runs the
+Sinkhorn chain (hardware reciprocal, about 1 ulp per step) so that it overlaps
+the stores. It replaces a projection, a reduction and a separate RMSNorm
+launch. A grid barrier that joined both phases in one launch measured slower
+on MI355X than the kernel boundary.
+
+`gluon_mhc_pre_decode_fp8_group128_gfx950` (`mhc_pre_fp8_group128`, called
+through `try_mhc_pre_quantize_fp8`) also writes the normalized layer input's
+E4M3 codes `[T, H]` and FP32 scales `[T, H / 128]` for a block-FP8
+projection. They are bit-identical to the token-group quantizer's reciprocal
+form (`max(amax, 1e-10) / 448`, codes `clamp(x * (1 / scale))`), which the
+block-scale GEMMs' own BF16 prologue also computes.
+
+Against the FP32 reference the layer input differs by at most two BF16 ulps
+(the projection's summation order can move the collapse and the normalized
+value each across a rounding boundary; about 1 in 10^4 values differ) and the
+coefficients by FP32 rounding. Token counts and split counts are runtime
+arguments. All offsets are 32-bit: the streams hold fewer than 2^31 elements.
+
 ### gfx950 mHC mixes, post-mapping and stream collapse
 
 DeepSeek V4.1 splits the hc=4 mHC into three registered operations:
@@ -4634,6 +4663,30 @@ Four lanes share a group, each loading one 16-byte vector, and a CTA covers
 so any K and ragged M fill whole CTAs. A power-of-two scale has an exact
 reciprocal, so one multiply per value rounds exactly like the reference
 division; infinite inputs keep the `x / inf` behavior through `1 / inf`.
+
+### gfx950 SwiGLU with group-128 FP8 activations
+
+`gluon_silu_and_mul_fp8_group128_gfx950` serves
+`silu_and_mul_quantize_fp8_group128`: the input of a [128, 128] block-FP8
+down projection in one launch instead of a SwiGLU and a quantization launch.
+
+#### Contract
+
+The kernel takes BF16 `[M, 2 * I]` gate/up rows (contiguous columns, any row
+stride, `I` a multiple of 128) and an optional positive clamp. It computes
+`silu(min(gate, limit)) * clamp(up, -limit, limit)` rounded to BF16 exactly as
+the Triton `silu_and_mul` kernel does, then quantizes each row's 128-column
+groups in the token-group quantizer's reciprocal form: FP32 scale
+`max(amax, 1e-10) / 448` and E4M3 codes `clamp(x * (1 / scale))`. Codes
+`[M, I]` and scales `[M, I / 128]` are bit-identical to the two separate
+kernels, and are the rows the block-scale GEMMs read (`GroupFp8Rows`). Row
+bases are 64-bit; the row count and stride are runtime arguments.
+
+#### Algorithm
+
+One wave per CTA covers 512 output columns of one row, eight contiguous
+values (16-byte loads) per lane, so each 128-column group reduces its maximum
+over 16 lanes.
 
 ### gfx1250 group-32 FP8 activation quantization
 
