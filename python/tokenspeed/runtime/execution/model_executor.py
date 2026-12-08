@@ -480,9 +480,8 @@ class ModelExecutorConfig:
     # ``[rows, vocab]`` logits; log-softmax is row-local so the value never
     # changes a result.
     input_logprob_chunk_tokens: int
-    # --full-vocab-top-k width and the explicitly selected normalizer solution.
+    # --full-vocab-top-k width; the registry selects the normalizer.
     full_vocab_top_k: int
-    full_vocab_top_k_solution: str | None
     # Draft-prob rejection sampling: the drafter records its per-step
     # proposal distributions in RuntimeStates.draft_probs and verify accepts
     # with coin * q(x) < p(x) (see --enable-speculative-sampling). Selects
@@ -622,7 +621,6 @@ class ModelExecutorConfig:
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",
             full_vocab_top_k=server_args.full_vocab_top_k,
-            full_vocab_top_k_solution=server_args.full_vocab_top_k_solution,
             input_logprob_chunk_tokens=server_args.input_logprob_chunk_tokens,
             decode_only_attention=server_args.disaggregation_mode == "decode",
             query_shard_size=server_args.mapping.attn.qcp_size,
@@ -709,7 +707,7 @@ class ModelExecutor:
                 k=config.full_vocab_top_k,
                 vocab_block=vocab_block,
                 form=form,
-                solution=config.full_vocab_top_k_solution,
+                solution=None,
             )
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
@@ -1520,12 +1518,16 @@ class ModelExecutor:
             else ib.positions_buf[rows]
         )
         with active_forward(ctx):
-            self.model_runner.forward(
+            logits_output = self.model_runner.forward(
                 ctx=ctx,
                 input_ids=ib.input_ids_buf[rows],
                 positions=positions,
                 **self._model_input_kwargs(num_tokens, ctx.bs, rows),
             )
+            # Extend warmup never samples, including on prefill-only workers.
+            if self.full_vocab_topk is not None:
+                self.full_vocab_topk.prepare(logits_output.next_token_logits)
+            del logits_output
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
 
@@ -2228,7 +2230,7 @@ class ModelExecutor:
             allow_defer=(
                 ctx.forward_mode.is_decode()
                 and ctx.num_extends == 0
-                and ctx.output_layout.decode_width == 4
+                and ctx.output_layout.decode_width == self.config.spec_num_tokens
             ),
         )
 

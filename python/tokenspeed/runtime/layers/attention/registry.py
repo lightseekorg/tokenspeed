@@ -917,6 +917,7 @@ def _kda_linear_attn_backend(
         config.component(SoftmaxAttnConfig),
         enable_prefill_graph=not server_args.disable_kda_prefill_graph,
         kda_backend=resolve_kda_backend(server_args.kda_backend.strip().lower()),
+        writes_state_checkpoints_in_forward=server_args.writes_state_checkpoints_in_forward,
     )
 
 

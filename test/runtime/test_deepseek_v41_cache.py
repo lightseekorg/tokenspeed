@@ -2079,7 +2079,6 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
-        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=bucket,
         enable_speculative_sampling=False,
         query_shard_size=1,
@@ -5522,6 +5521,62 @@ def test_model_qcp_prefill_config(kvp_size):
     args.disaggregation_mode = "decode"
     with pytest.raises(ValueError, match="PD prefill role"):
         DeepseekV41Config.generate(args, model, False)
+
+
+def test_model_qcp_workspace_shards_per_query_buffers():
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    recipe = _recipe("cpu")
+    recipe.server_args.disaggregation_mode = "prefill"
+    spec = recipe.attn_config.component(DeepseekV41Config)
+    # Full 64-head V4.1 QCP8 prefill shape (context=270k, chunk=32768).
+    base_spec = replace(
+        spec,
+        num_attention_heads=64,
+        attn_tp_size=1,
+        max_query_tokens=32768,
+        candidate_topk=2048,
+        candidate_block_size=8,
+    )
+    base_config = replace(
+        recipe.attn_config,
+        device="cuda",
+        context_len=270_000,
+        max_bs=128,
+        max_resident_requests=128,
+        components=(base_spec,),
+    )
+    recipe.attn_config = replace(base_config, qcp_size=1)
+    qcp1_bytes = recipe.workspace_bytes()
+    recipe.attn_config = replace(base_config, qcp_size=8)
+    qcp8_bytes = recipe.workspace_bytes()
+    # Sharding per-local-query buffers over QCP8 reclaims > 5 GiB/rank.
+    assert qcp1_bytes - qcp8_bytes > 5 << 30
+
+    # Multi-request zigzag remainder skew: 127 x 257 = 32,639 <= 32,768 gives
+    # rank 0 4,191 rows (> ceil(32768 / 8) = 4,096). Both 64- and 128-head
+    # configs are unpadded, so only real_output + native_attention scale with
+    # num_attention_heads; dividing the delta recovers recipe's local_queries.
+    lengths = [257] * 127
+    plan = QueryShardPlan.from_forward(
+        total_tokens=sum(lengths),
+        input_lengths=lengths,
+        size=8,
+        rank=0,
+        device="cpu",
+    )
+    max_local_rows = max(plan.row_counts)
+    assert max_local_rows == 4191
+    recipe.attn_config = replace(
+        base_config,
+        qcp_size=8,
+        components=(replace(base_spec, num_attention_heads=128),),
+    )
+    qcp8_128h_bytes = recipe.workspace_bytes()
+    per_row_delta = 2 * 64 * 512 * 2
+    assert (qcp8_128h_bytes - qcp8_bytes) % per_row_delta == 0
+    reserved_local_rows = (qcp8_128h_bytes - qcp8_bytes) // per_row_delta
+    assert reserved_local_rows >= max_local_rows
 
 
 def test_v41_rejects_attention_head_tp():

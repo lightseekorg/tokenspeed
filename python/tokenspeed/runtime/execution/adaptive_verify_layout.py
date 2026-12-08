@@ -18,28 +18,36 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Optional CUDA artifacts must not make ordinary startup depend on a valid build."""
+"""CSR target rows retain their original fixed-width candidate coordinates."""
 
-import importlib.util
-import shutil
-from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pytest
-from tokenspeed_kernel.thirdparty.cuda import full_vocab_scoring as scoring
+if TYPE_CHECKING:
+    from torch import Tensor
 
 
-@pytest.mark.parametrize("manifest", ["{", "null", "[]", "{}", "\udcff"])
-def test_invalid_optional_manifest_is_unavailable(tmp_path, manifest):
-    source = Path(scoring.__file__)
-    copied = tmp_path / source.name
-    shutil.copyfile(source, copied)
-    spec = importlib.util.spec_from_file_location("optional_scoring_artifact", copied)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    library = module._library()
-    library.parent.mkdir(parents=True)
-    library.touch()
-    library.with_suffix(".json").write_bytes(
-        manifest.encode("utf-8", errors="surrogateescape")
-    )
-    assert not module.available()
+def mark_verify_live_rows(
+    mask: "Tensor", query_start_loc: "Tensor", *, actual_bs: int
+) -> None:
+    import torch
+
+    rows = torch.arange(mask.numel(), device=mask.device)
+    torch.lt(rows, query_start_loc[actual_bs], out=mask)
+
+
+def verify_layout_indices(
+    counts: tuple[int, ...], *, candidate_width: int, query_capacity: int
+) -> tuple[list[int], list[int]]:
+    if (
+        not counts
+        or candidate_width < 1
+        or any(not 1 <= n <= candidate_width for n in counts)
+    ):
+        raise ValueError("counts must include an anchor and fit the draft")
+    if not sum(counts) <= query_capacity <= len(counts) * candidate_width:
+        raise ValueError("query capacity must cover assigned rows")
+    rows = [r * candidate_width + c for r, n in enumerate(counts) for c in range(n)]
+    starts = [0]
+    for n in counts:
+        starts.append(starts[-1] + n)
+    return rows, starts

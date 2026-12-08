@@ -561,7 +561,14 @@ impl Control {
                     self.send(Message::Grant(k.clone(), o.clone(), false));
                     return;
                 }
-                let (reply, v) = self.offers.pin(k, o, s, self.pusher.as_ref(), now);
+                let (reply, v) = self.offers.pin(
+                    k,
+                    o,
+                    s,
+                    self.pusher.as_ref(),
+                    self.replica_can_serve_disk,
+                    now,
+                );
                 if let Some(v) = v {
                     self.votes.push(v);
                 }
@@ -642,7 +649,7 @@ impl Control {
         {
             tracing::error!(
                 holder = %self.gen.name,
-                "holder member quarantined Disk push serving; truncating future peer offers to Device/Host"
+                "holder member disabled Disk push serving; truncating future peer offers to Device/Host"
             );
         }
         self.replica_can_serve_disk = all_can_serve_disk;
@@ -683,7 +690,7 @@ impl Control {
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
                 let reply = match v.stage {
-                    PINNED | CLOSED => self.offers.vote(i, v, s, now),
+                    PINNED | CLOSED => self.offers.vote(i, v, s, self.replica_can_serve_disk, now),
                     READY | DONE | FREEZE => self
                         .attempts
                         .get_mut(&v.key.lease)
