@@ -217,3 +217,24 @@ def test_rows_past_the_non_padded_count_take_no_expert(tokens, live, map_dtype):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(ids, got_i) and torch.equal(weights, got_w)
+
+
+def test_bounded_rows_select_only_a_kernel_that_applies_the_bound():
+    """Unbounded, K3.1's routing at 2,560 rows (scale 1, FP32 weights) may take
+    a top-k kernel without the row bound; a bounded call takes the minimax
+    kernel, which applies it."""
+    torch.manual_seed(2560)
+    logits = torch.randn(2560, 896, dtype=torch.float32, device="cuda")
+    bias = torch.randn(896, dtype=torch.float32, device="cuda") * 0.01
+    count = torch.tensor([2304], dtype=torch.int32, device="cuda")
+    got_w, got_i = _sigmoid_topk(logits, bias, 16, num_token_non_padded=count)
+    ref_w, ref_i = triton_minimax_sigmoid_bias_topk(
+        router_logits=logits,
+        correction_bias=bias,
+        topk=16,
+        routed_scaling_factor=1.0,
+        normalize_topk_weights=True,
+    )
+    assert torch.equal(got_i[:2304], ref_i[:2304])
+    assert torch.equal(got_w[:2304], ref_w[:2304])
+    assert (got_i[2304:] == -1).all() and (got_w[2304:] == 0).all()

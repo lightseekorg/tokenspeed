@@ -140,10 +140,8 @@ register_kernel(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
     priority=Priority.PERFORMANT,
-    traits={
-        "supports_output_buffers": frozenset({True}),
-        "supports_non_padded_rows": frozenset({True}),
-    },
+    features=frozenset({"num_token_non_padded"}),
+    traits={"supports_output_buffers": frozenset({True})},
 )
 def triton_minimax_sigmoid_bias_topk(
     *,
@@ -259,11 +257,11 @@ _PACKED_SIGNATURES = format_signatures("router_logits", "dense", {torch.float32}
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_PACKED_SIGNATURES,
     priority=Priority.SPECIALIZED,
+    features=frozenset({"num_token_non_padded"}),
     traits={
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
         "supports_output_buffers": frozenset({True}),
-        "supports_non_padded_rows": frozenset({True}),
     },
 )
 def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
@@ -304,11 +302,11 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_PACKED_SIGNATURES,
     priority=Priority.SPECIALIZED,
+    features=frozenset({"num_token_non_padded"}),
     traits={
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
         "supports_output_buffers": frozenset({True}),
-        "supports_non_padded_rows": frozenset({True}),
     },
 )
 def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
