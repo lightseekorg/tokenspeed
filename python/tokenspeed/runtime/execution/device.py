@@ -2202,7 +2202,7 @@ def build_device_side(
             if global_rank == server_args.mapping.attn.tp_group[0]:
                 logger.info(
                     f"Attention TP group {server_args.mapping.attn.tp_group} "
-                    f"broadcasts {4 * words} B of sampler outputs "
+                    f"broadcasts {pack_bytes} B of sampler outputs "
                     f"{'in one hop' if one_hop else 'through its collective'}"
                 )
     if communication_first:
