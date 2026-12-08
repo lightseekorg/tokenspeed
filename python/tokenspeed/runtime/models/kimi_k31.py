@@ -116,13 +116,16 @@ _DECODE_FRONT_MAX_ROWS = 32
 # head weights in one GEMM: 16-row tiles, where the indexer's own split-K GEMV
 # and its reduction cost 4.3 us a layer more (MI455X, 8 rows).
 _PACKED_DECODE_MAX_ROWS = 16
-# K3.1 TP8 decode rounds of these rows pack too: there the packed GEMM and the
-# separate qkv/gate and indexer GEMMs sum K alike (64x32 tiles over 256-wide K
-# at 65-128 rows, 128-wide K tiles from 193; no split), so every column is
-# bit-identical, and the one GEMM saves 7.5 us a layer at 72-128 rows and 31
-# at 288 (MI455X), where the indexer's 160 columns ran on 15 programs.
-_PACKED_DECODE_BITWISE_ROWS = (range(65, 129), range(193, 512))
-_PACKED_DECODE_BITWISE_SHAPE = (3808, 7168)
+# K3.1 TP8 decode rounds of up to _PACKED_DECODE_K31_MAX_ROWS rows pack too:
+# the one GEMM saves 5-9 us a layer at 24-192 rows and 31 at 288 (MI455X),
+# where the indexer's 160 columns ran on 15 programs. The a-rows sum K as the
+# separate qkv/gate GEMM does at every size, the index keys and head weights
+# as the indexer's own GEMM does at 65-128 and 193-511 rows; at 17-64 and
+# 129-192 rows they sum K in another order (four K splits for its eight,
+# 128-wide K tiles for 256-wide), which moves a few of them by a BF16 ulp and
+# keeps them as close to the FP64 product.
+_PACKED_DECODE_K31_MAX_ROWS = 511
+_PACKED_DECODE_K31_SHAPE = (3808, 7168)
 
 
 class KimiK31Indexer(nn.Module):
@@ -602,7 +605,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
     def pack_decode_round_projection(self) -> None:
         """Pack ``pack_decode_projection`` on CDNA5 for ``forward``'s decode
         rounds of up to ``_PACKED_DECODE_MAX_ROWS`` rows (and, at K3.1 TP8
-        shapes, of ``_PACKED_DECODE_BITWISE_ROWS`` rows) to project the
+        shapes, of up to ``_PACKED_DECODE_K31_MAX_ROWS`` rows) to project the
         a-rows and the indexer's keys and head weights in one GEMM, as the
         decode chain does: the indexer's own skinny GEMM splits K deep and
         reduces in a second launch. Bitwise numerics (which keep [wk;
@@ -637,9 +640,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             or (
                 rows > _PACKED_DECODE_MAX_ROWS
                 and not (
-                    any(rows in band for band in _PACKED_DECODE_BITWISE_ROWS)
-                    and tuple(self.decode_projection.shape)
-                    == _PACKED_DECODE_BITWISE_SHAPE
+                    rows <= _PACKED_DECODE_K31_MAX_ROWS
+                    and tuple(self.decode_projection.shape) == _PACKED_DECODE_K31_SHAPE
                 )
             )
         ):

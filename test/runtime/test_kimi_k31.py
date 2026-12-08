@@ -1339,12 +1339,13 @@ def test_cdna5_decode_rounds_project_the_index_keys_with_the_a_rows(
 
 
 @requires_gpu
-def test_cdna5_k31_tp8_decode_rounds_pack_where_the_gemms_agree(monkeypatch) -> None:
-    """At K3.1's TP8 shapes a decode round of 65-128 or 193-511 rows also
-    projects in one GEMM over the packed projection: it sums K as the
-    separate qkv/gate and indexer GEMMs do there, so the a-rows and the index
-    keys and head weights are theirs bit for bit. Rounds of 17-64 and 129-192
-    rows keep the separate projections."""
+def test_cdna5_k31_tp8_decode_rounds_pack_the_index_projection(monkeypatch) -> None:
+    """At K3.1's TP8 shapes every decode round of up to 511 rows projects in
+    one GEMM over the packed projection: the a-rows are the separate qkv/gate
+    projection's bit for bit, and the index keys and head weights the
+    indexer's GEMM's, bit for bit at 65-128 and 193-511 rows, where both sum
+    K alike, and within a BF16 ulp at 17-64 and 129-192 rows. Wider rounds
+    keep the separate projections."""
     from tokenspeed_kernel.ops import gemm
 
     torch.manual_seed(0)
@@ -1382,7 +1383,7 @@ def test_cdna5_k31_tp8_decode_rounds_pack_where_the_gemms_agree(monkeypatch) -> 
     )
     comm = SimpleNamespace(pre_attn_comm=lambda x, ctx: x)
     ctx = SimpleNamespace(num_extends=0)
-    for rows in (64, 65, 72, 96, 128, 129, 192, 193, 288, 511):
+    for rows in (17, 24, 48, 64, 65, 72, 96, 128, 129, 160, 192, 193, 288, 511, 512):
         hidden = torch.randn(rows, 7168, device="cuda", dtype=torch.bfloat16)
         with torch.no_grad():
             attention.forward(
@@ -1399,6 +1400,10 @@ def test_cdna5_k31_tp8_decode_rounds_pack_where_the_gemms_agree(monkeypatch) -> 
             assert torch.equal(got, want)
         if 65 <= rows <= 128 or 193 <= rows <= 511:
             assert torch.equal(keys, want_keys)
+        elif rows <= 511:
+            torch.testing.assert_close(
+                keys.float(), want_keys.float(), rtol=2**-7, atol=1e-5
+            )
         else:
             assert keys is None
 
