@@ -326,7 +326,7 @@ def test_kimi3_gfx1250_large_m_mla_qkv_gate_matches(
 
 
 # Auto runs one GEMM over the packed weight, returned as views of it, at
-# 512-3072, 4096-4352 and 6144-7168 rows, with the two GEMMs' bits at
+# 512-3072, 4096-4352 and 5889-7168 rows, with the two GEMMs' bits at
 # 641-1024 (the dense kernel's 128 x 128 tiles) and 2689-3072 (the large-M
 # kernel's tiles) and elsewhere their accuracy against fp32 (only the order
 # of the K sums differs); the rows between the ranges keep the two GEMMs.
@@ -349,7 +349,8 @@ def test_kimi3_gfx1250_large_m_mla_qkv_gate_matches(
         (4096, "sum_order"),
         (4352, "sum_order"),
         (4353, "two"),
-        (6143, "two"),
+        (5888, "two"),
+        (5889, "sum_order"),
         (6144, "sum_order"),
         (7168, "sum_order"),
         (7169, "two"),

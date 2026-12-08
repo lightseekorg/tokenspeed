@@ -209,14 +209,16 @@ _LARGEM_DENSE_MIN_K = 1024
 # 128 x 128 tiles, up to _MLA_QKV_GATE_PACKED_DENSE_MAX_M rows, then the
 # large-M kernel's own tiles (256 x 256 from 4096 rows). Between the ranges
 # two GEMMs are as fast (3073-4095 rows) or faster (hipBLASLt past 4352 rows,
-# where the 256 x 256 tiles take a second wave, except at 6144-7168). It stores
-# the two GEMMs' bits at 641-1024 (the gate half splits K through 640 rows)
-# and 2689-3072; elsewhere only the order of the K sums differs.
-# Two GEMMs -> one, us (x8pfd15): 512 45.4 -> 26.6, 704 49.9 -> 33.0, 1536
-# 75.9 -> 57.7, 2048 96.3 -> 62.5, 2688 108.0 -> 99.2, 4096 131.5 -> 109.5,
-# 4352 242.0 -> 111.3, 6144 257.6 -> 202.3, 6912 352.5 -> 209.9.
+# where the 256 x 256 tiles take a second wave, except at 5889-7168: hipBLASLt
+# takes 152 us at 5888 rows and 260-264 us from 5889). It stores the two
+# GEMMs' bits at 641-1024 (the gate half splits K through 640 rows) and
+# 2689-3072; elsewhere only the order of the K sums differs.
+# Two GEMMs -> one, us (x8pfd15, x8pfe1): 512 45.4 -> 26.6, 704 49.9 -> 33.0,
+# 1536 75.9 -> 57.7, 2048 96.3 -> 62.5, 2688 108.0 -> 99.2, 4096 131.5 ->
+# 109.5, 4352 242.0 -> 111.3, 5889 264.1 -> 203.8, 6144 257.6 -> 202.3, 6912
+# 352.5 -> 209.9.
 _MLA_QKV_GATE_PACKED_SHAPE = (7168, 3648)
-_MLA_QKV_GATE_PACKED_ROWS = ((512, 3072), (4096, 4352), (6144, 7168))
+_MLA_QKV_GATE_PACKED_ROWS = ((512, 3072), (4096, 4352), (5889, 7168))
 _MLA_QKV_GATE_PACKED_DENSE_MAX_M = 1024
 
 
