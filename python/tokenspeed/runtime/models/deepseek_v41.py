@@ -4220,8 +4220,11 @@ def _prepare_iris_greedy_exchange(
     of ``exchange_bytes`` for the DSpark greedy walk's candidate gather
     (``sample_dspark_block_greedy``). Both move int64 words exactly, so the
     tokens are those of the RCCL MAX all-reduce and all-gather they replace;
-    larger calls keep RCCL. Collective over ``group``: every rank calls it at
-    the same point, before cache planning and graph capture.
+    larger calls keep RCCL. On TP4/TP8 it also installs an Iris broadcast
+    for the sampler's rank-zero sync of its int32 outputs (the packed verify
+    triple), which took RCCL once a decode step. Collective over ``group``:
+    every rank calls it at the same point, before cache planning and graph
+    capture.
 
     Returns:
         Whether the group's exchanges are prepared.
@@ -4246,6 +4249,7 @@ def _prepare_iris_greedy_exchange(
         ):
             raise RuntimeError("Cannot grow a prepared DSv4.1 Iris greedy exchange")
         return True
+    from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
     )
@@ -4263,6 +4267,14 @@ def _prepare_iris_greedy_exchange(
         )
         backend.iris.install_word_max(group, word_max)
     exchange = IrisPullExchange(all_reduce.peers, max(exchange_bytes, 16))
+    if len(group) in (4, 8):
+        backend.iris.install_broadcast(
+            group,
+            IrisBroadcast(
+                all_reduce.peers,
+                IrisBroadcast.MAX_TILES * IrisBroadcast.WORDS_PER_TILE,
+            ),
+        )
     all_reduce.peers.finish_prepare()
     backend.iris.install_pull_exchange(group, exchange)
     prepared_groups[group] = (word_max, exchange)
