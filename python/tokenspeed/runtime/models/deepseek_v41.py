@@ -47,9 +47,10 @@ keeps -- each prompt's last window (one row for a chunk that leaves its prompt
 open) plus every decode row -- after the candidate source has written the
 decoder's global KV for all rows. DSpark captures the kept rows and the model
 reports them as ``ctx.captured_rows``. PP and CP are not implemented.
-Attention and MoE TPxEP widths match, or attention/dense/MoE use TP1.
-Fused EP keeps rows local and exchanges actual counts after CED narrowing.
-Ordinary attention DP/EP requires attention/dense/MoE TP1 and eager prefill.
+Two layouts: full TP (attention TP and the MoE TPxEP group span every GPU) or
+per-GPU attention DP (attention/dense TP1, MoE split by experts or over an MoE
+TPxEP group of every GPU). Fused EP keeps rows local and exchanges actual
+counts after CED narrowing; the other MoE backends need eager prefill under DP.
 
 The staged FP8 encoder writes the candidate source KV on all input rows.
 Narrowing selects the decoder rows before that source computes its queries.
@@ -3578,22 +3579,31 @@ class DeepseekV41Model(nn.Module):
         super().__init__()
         if mapping.pp_size != 1:
             raise NotImplementedError("V4.1 full-prompt baseline requires PP=1")
-        local_ep = (
-            mapping.attn.tp_size == mapping.dense.tp_size == mapping.moe.tp_size == 1
+        # Every GPU serves the same requests: attention TP and the MoE TPxEP
+        # group both span every GPU.
+        full_tp = (
+            not mapping.attn.has_dp and mapping.attn.tp_size == mapping.moe.tp_ep_size
         )
-        if mapping.attn.tp_size != mapping.moe.tp_ep_size and not local_ep:
+        # One GPU per attention-DP rank: attention and dense run TP1, so each
+        # GPU owns its token rows. Each MoE gathers every GPU's rows over the
+        # MoE TPxEP group and reduce-scatters the partial sums back
+        # (CommManager.pre_moe_comm/post_moe_comm), the same exchange whether
+        # the group splits the experts (EP) or their intermediate dimension
+        # (TP); MoE TP is admitted when the group spans every GPU.
+        per_gpu_dp = mapping.attn.tp_size == mapping.dense.tp_size == 1 and (
+            mapping.moe.tp_size == 1 or mapping.moe.tp_ep_size == mapping.world_size
+        )
+        if not (full_tp or per_gpu_dp):
             raise NotImplementedError(
-                "V4.1 requires attention TP == MoE TPxEP or EP with attention/dense/MoE TP1"
+                "V4.1 supports full TP (attention TP and the MoE TPxEP group over "
+                "every GPU) or per-GPU attention DP (attention/dense TP1, MoE split "
+                "by experts or over an MoE TPxEP group of every GPU)"
             )
         if mapping.attn.has_dp and not (
             get_moe_backend().is_gluon_petit() or get_moe_backend().is_mega_moe()
         ):
-            if not local_ep:
-                raise NotImplementedError(
-                    "V4.1 ordinary attention DP/EP requires attention/dense/MoE TP1"
-                )
             if not global_server_args_dict["disable_prefill_graph"]:
-                raise ValueError("V4.1 ordinary DP/EP requires --disable-prefill-graph")
+                raise ValueError("V4.1 per-GPU DP requires --disable-prefill-graph")
             # Forward and scheduler threads must not interleave collectives
             # on the scheduler's shared CPU communicator.
             pg_manager.init_process_group(
