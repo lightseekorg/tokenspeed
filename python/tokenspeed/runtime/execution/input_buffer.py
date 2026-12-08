@@ -597,7 +597,7 @@ class InputBuffers:
             # step's writable pinned storage; no intermediate token copy.
             np.copyto(input_ids_cpu.numpy(), input_ids, casting="no")
             np.copyto(shifted_ids_cpu.numpy(), shifted_ids, casting="no")
-            if self.mm_pad_substitute_ids and is_mm_pad_value(shifted_ids).any():
+            if self.mm_pad_substitute_ids and is_mm_pad_value(shifted_ids_cpu).any():
                 # Media positions carry content-hash ids (prefix-cache keying);
                 # the draft embedding needs the modality's in-vocab token.
                 substitute_mm_pad_(shifted_ids_cpu, self.mm_pad_substitute_ids)
