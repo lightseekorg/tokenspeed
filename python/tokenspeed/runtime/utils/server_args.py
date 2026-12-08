@@ -79,6 +79,8 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
+
 # Sampling backends whose verify runs a draft-prob chain kernel
 # (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
 # DSpark's Markov steps): the FlashInfer and triton backends over whole rows,
@@ -565,6 +567,7 @@ class ServerArgs:
     # None preserves the legacy short-prefill flag and its default FIFO order.
     prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
+    short_prefill_aging: str = "bypass"
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -3956,6 +3959,18 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
+            raise ValueError(
+                f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
+            )
+        if (
+            self.short_prefill_aging != "bypass"
+            and not self.enable_short_prefill_first
+            and self.prefill_scheduling_policy != "short-prefill-first"
+        ):
+            raise ValueError(
+                f"--short-prefill-aging {self.short_prefill_aging} requires short-prefill-first scheduling"
+            )
         if self.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative")
         if self.prefill_decode_interval and self.disaggregation_mode != "null":
@@ -4419,7 +4434,7 @@ class ServerArgs:
             default=ServerArgs.prefill_scheduling_policy,
             help="Local prefill scheduling policy: fifo preserves submission "
             "order; short-prefill-first ranks remaining work after Device/Host "
-            "prefix reuse, including replay, with stable ties. The oldest "
+            "prefix reuse, including replay, with stable ties. By default, the oldest "
             "waiting request gains priority after eight successful bypasses; "
             "resident chunks retain priority. Applies to fused and prefill "
             "roles. Omitted by default to preserve the legacy selector. "
@@ -4435,6 +4450,16 @@ class ServerArgs:
             "oldest-request starvation protection. Off by default; resident "
             "chunks retain priority. Applies to fused and prefill roles. "
             "Cannot be combined with --prefill-scheduling-policy.",
+        )
+        parser.add_argument(
+            "--short-prefill-aging",
+            choices=_SHORT_PREFILL_AGING_MODES,
+            default=ServerArgs.short_prefill_aging,
+            help="With short-prefill-first scheduling, bypass promotes the oldest "
+            "prompt after eight later admissions. From its fourth eligible "
+            "prefill round, wait-rounds ranks each waiting prompt at no more "
+            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
             "--enable-mixed-batch",
