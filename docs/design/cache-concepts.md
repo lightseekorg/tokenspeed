@@ -2162,7 +2162,17 @@ Its responsibilities:
   Each new page extends its parent's coverage without walking the prefix.
   A Device gap inside a sliding window can require scanning the overlapping
   window pages. The coordinator refreshes affected subtrees and maintains
-  the count of children with RAM and Disk routes.
+  the count of children with RAM and Disk routes. During subtree traversal,
+  each refreshed full-page boundary compares its propagated downward summary
+  (`full_chain`, `boundary_tokens`, `dev_prefix`, `last_missing`, and
+  `sink_last_missing_{host,disk}`) and effective three-tier
+  `CoverageBits(local_mask)` in place against its previous summary; traversal
+  prunes untouched children and descends only while the downward summary
+  changed (or on a full rebuild, tail, or first refresh) or an SWA group's
+  effective tier coverage changed such that its lookback bound
+  (`boundary_tokens + max(0, sliding_window - 1)`) reaches past the node
+  (descending only into children with `boundary_tokens` below that bound).
+  Per-coordinator refresh scratch buffers are reused across rounds.
   A State-only residency change refreshes its endpoint with the
   cached history coverage. Aggregate route changes propagate to parents
   only while the aggregate changes. With fixed group geometry and window
