@@ -41,6 +41,10 @@ _HISTOGRAM_REPLICAS = _WARP_SIZE
 _NUM_WARPS = 16
 # A row's candidates from every rank stay in registers: 32 per lane.
 _MAX_COLUMNS = 32 * _WARP_SIZE * _NUM_WARPS
+# Up to a row per CU, twice the warps per row where every lane still keeps one
+# of a rank's candidates: 48-192 rows of 8 x 2048 13.4-15.8 -> 10.3-12.3 us on
+# MI455X; past a row per CU they lose (288 rows 21.2 -> 22.3 us).
+_ROW_PER_CU_NUM_WARPS = 32
 # Past a row per CU, capping VGPRs at 128 (8 waves per SIMD) lets two rows
 # share a CU: 288 rows 28.8 -> 23.2 us, 4096 rows 252 -> 202 us on MI455X.
 # Up to a row per CU the few spills that costs measured up to 0.6 us slower.
@@ -280,6 +284,12 @@ def gluon_dsa_select_owned_from_gathered_gfx1250(
     if lens_out.shape != (rows,) or not lens_out.is_contiguous():
         raise ValueError("owned counts need a contiguous [rows] output")
     if rows:
+        shared_cu = rows > _num_cus(scores.device.index)
+        num_warps = (
+            _ROW_PER_CU_NUM_WARPS
+            if not shared_cu and width >= _WARP_SIZE * _ROW_PER_CU_NUM_WARPS
+            else _NUM_WARPS
+        )
         _select_owned_from_gathered_kernel[(rows,)](
             scores,
             positions,
@@ -296,9 +306,7 @@ def gluon_dsa_select_owned_from_gathered_gfx1250(
             PAGE=page_size,
             RADIX_BITS=_RADIX_BITS,
             REPLICAS=_HISTOGRAM_REPLICAS,
-            num_warps=_NUM_WARPS,
-            waves_per_eu=(
-                _SHARED_CU_WAVES_PER_EU if rows > _num_cus(scores.device.index) else 0
-            ),
+            num_warps=num_warps,
+            waves_per_eu=_SHARED_CU_WAVES_PER_EU if shared_cu else 0,
         )
     return out, lens_out
