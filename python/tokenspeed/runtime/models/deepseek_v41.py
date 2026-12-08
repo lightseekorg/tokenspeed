@@ -2810,7 +2810,9 @@ class DeepseekV41MoE(DeepseekV4MoE):
         )
         return logits, bias, None, None
 
-    def _fused_router_kwargs(self, image_mask: torch.Tensor | None) -> dict | None:
+    def _fused_router_kwargs(
+        self, image_mask: torch.Tensor | None
+    ) -> dict[str, object] | None:
         """``moe_topk``'s inputs for one fused router GEMM and top-k, or None.
 
         None when no fused router can route this layer: non-fused top-k

@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -799,7 +800,7 @@ if _HAS_DEEP_GEMM:
         return output
 
     def _prepare_deep_gemm_mega_moe_staging_buffers(
-        plan: dict, w: torch.nn.Module, num_tokens: int
+        plan: dict[str, Any], w: torch.nn.Module, num_tokens: int
     ) -> MegaMoEStagingBuffers | None:
         """The symmetric-buffer views of a ``num_tokens`` launch, or None.
 

@@ -240,7 +240,16 @@ def _eplb_args(
     routing_prepared: tuple[EplbDispatch, torch.Tensor] | None,
     num_tokens: int,
     device: torch.device,
-) -> tuple:
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    int,
+    int,
+    int,
+]:
     if routing_prepared is None:
         return (None, None, None, None, None, 0, 0, 0)
     dispatch, record_rows = routing_prepared

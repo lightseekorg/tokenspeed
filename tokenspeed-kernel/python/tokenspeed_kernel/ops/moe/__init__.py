@@ -2788,7 +2788,7 @@ class MegaMoEStagingBuffers:
 
 
 def moe_prepare_mega_moe_staging_buffers(
-    plan: dict, w: torch.nn.Module, num_tokens: int
+    plan: dict[str, Any], w: torch.nn.Module, num_tokens: int
 ) -> MegaMoEStagingBuffers | None:
     """The input views a MegaMoE launch of ``num_tokens`` rows reads, or None.
 
