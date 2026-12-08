@@ -204,6 +204,10 @@ CacheBlockRef DiskCache::AcquireDiskCachedBlock(const CacheKey& key) const {
     return store_.Groups()[key.group_id].Index().Find(*store_.DiskPool(), key);
 }
 
+void DiskCache::InvalidateAll() {
+    evictor_.InvalidateDiskEntries();
+}
+
 bool DiskCache::DropUnreadableEntry(const CacheKey& key) {
     if (store_.DiskPool() == nullptr) {
         return false;

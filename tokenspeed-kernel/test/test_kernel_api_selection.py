@@ -336,6 +336,7 @@ def test_residual_family_exports_and_modes():
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
+        "try_mhc_pre_quantize_fp8",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
     }
@@ -356,6 +357,7 @@ def test_residual_family_exports_and_modes():
         "mhc_mixes",
         "mhc_post",
         "mhc_pre",
+        *({"mhc_pre_fp8_group128"} if Platform.get().is_amd else set()),
         "mhc_shifted_post_pre_norm",
         "mhc_shifted_post_pre_norm_quantize_fp8",
         "normalized_dot_gate",
@@ -2581,6 +2583,77 @@ def _attention_dsa_prefill_topk_bf16_weights() -> object:
     return _attention_dsa_prefill_topk(weights_dtype=torch.bfloat16)
 
 
+def _attention_kpool_prefill_select_pools() -> object:
+    tokens = 2
+    return _attention_kpool_pkg.kpool_prefill_select_pools(
+        torch.empty((tokens, 32, 128), dtype=torch.bfloat16),
+        torch.zeros((2, 16 * 132), dtype=torch.uint8),
+        torch.empty((tokens, 32), dtype=torch.bfloat16),
+        torch.zeros((tokens, 32), dtype=torch.int32),
+        req_ids=torch.arange(tokens, dtype=torch.int32),
+        causal_lens=torch.full((tokens,), 2048, dtype=torch.int32),
+        pool_workspace_slots=torch.arange(1024, dtype=torch.int64),
+        row_starts=torch.tensor((0, 512), dtype=torch.int32),
+        row_ends=torch.tensor((512, 1024), dtype=torch.int32),
+        max_num_pools=512,
+        pool_size=4,
+        page_size=16,
+        topk_pools=512,
+        softmax_scale=128**-0.5,
+        apply_relu=True,
+        max_logits_bytes=None,
+    )
+
+
+def _attention_kpool_decode_select_candidates() -> object:
+    tokens = 4
+    return _attention_kpool_pkg.kpool_decode_select_candidates(
+        torch.empty((tokens, 32, 128), dtype=torch.bfloat16),
+        torch.zeros((2, 16 * 132), dtype=torch.uint8),
+        torch.empty((tokens, 32), dtype=torch.bfloat16),
+        torch.full((1,), 4096, dtype=torch.int32),
+        torch.zeros((1, 64), dtype=torch.int32),
+        part=1,
+        num_parts=4,
+        pool_size=4,
+        page_size=16,
+        topk_pools=512,
+        softmax_scale=128**-0.5,
+        q_len_per_req=4,
+        apply_relu=True,
+        max_seq_len=4096,
+    )
+
+
+def _attention_kpool_expand_pools() -> object:
+    tokens = 2
+    return _attention_kpool_pkg.kpool_expand_pools(
+        torch.zeros((tokens, 512), dtype=torch.int32),
+        torch.full((tokens,), 2051, dtype=torch.int32),
+        torch.zeros((tokens,), dtype=torch.int32),
+        torch.zeros((1, 64), dtype=torch.int32),
+        pool_size=4,
+        kv_page_size=64,
+        append_tail=True,
+        out=None,
+        lens_out=None,
+    )
+
+
+def _attention_kpool_decode_expand_pools() -> object:
+    return _attention_kpool_pkg.kpool_decode_expand_pools(
+        torch.zeros((4, 512), dtype=torch.int32),
+        torch.full((1,), 4096, dtype=torch.int32),
+        torch.zeros((1, 64), dtype=torch.int32),
+        q_len_per_req=4,
+        pool_size=4,
+        kv_page_size=64,
+        append_tail=True,
+        out=None,
+        lens_out=None,
+    )
+
+
 def _attention_kpool_prefill_topk(prefill_plan: bool) -> object:
     tokens = 2
     q = torch.empty((tokens, 32, 128), dtype=torch.bfloat16)
@@ -3185,9 +3258,10 @@ def test_mhc_pre_preserves_positional_kernel_selection(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("num_tokens", "expected"),
     [
-        (64, "gluon_mhc_pre_gfx950"),
-        (65, "triton_mhc_pre"),
-        (256, "triton_mhc_pre"),
+        (1, "gluon_mhc_pre_decode_gfx950"),
+        (64, "gluon_mhc_pre_decode_gfx950"),
+        (65, "gluon_mhc_pre_decode_gfx950"),
+        (256, "gluon_mhc_pre_decode_gfx950"),
         (257, "gluon_mhc_prefill_gfx950"),
         (1025, "gluon_mhc_prefill_gfx950"),
         (8193, "gluon_mhc_prefill_gfx950"),
@@ -7154,6 +7228,70 @@ _CASES = [
         id_suffix="bf16-weights",
     ),
     _case(
+        _is_cdna4,
+        "cdna4",
+        "attention",
+        "kpool_prefill_select_pools",
+        "gluon_kpool_prefill_select_pools_fp8_gfx950",
+        _attention_kpool_prefill_select_pools,
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "kpool_prefill_select_pools",
+        "gluon_kpool_prefill_select_pools_fp8_gfx1250",
+        _attention_kpool_prefill_select_pools,
+    ),
+    _case(
+        _is_hopper,
+        "hopper",
+        "attention",
+        "kpool_prefill_select_pools",
+        "deep_gemm_kpool_prefill_select_pools",
+        _attention_kpool_prefill_select_pools,
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "attention",
+        "kpool_decode_select_candidates",
+        "gluon_kpool_decode_select_candidates_gfx950",
+        _attention_kpool_decode_select_candidates,
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "kpool_decode_select_candidates",
+        "gluon_kpool_decode_select_candidates_gfx1250",
+        _attention_kpool_decode_select_candidates,
+    ),
+    _case(
+        _is_hopper,
+        "hopper",
+        "attention",
+        "kpool_decode_select_candidates",
+        "triton_dense_kpool_decode_select_candidates",
+        _attention_kpool_decode_select_candidates,
+    ),
+    _case(
+        _is_supported_gpu,
+        "supported-gpu",
+        "attention",
+        "kpool_expand_pools",
+        "triton_kpool_expand_pools",
+        _attention_kpool_expand_pools,
+    ),
+    _case(
+        _is_supported_gpu,
+        "supported-gpu",
+        "attention",
+        "kpool_decode_expand_pools",
+        "triton_kpool_decode_expand_pools",
+        _attention_kpool_decode_expand_pools,
+    ),
+    _case(
         _is_cdna5,
         "cdna5",
         "attention",
@@ -7775,6 +7913,16 @@ def selected_kernel_spy(monkeypatch):
                 )
             if case.mode == "dsa_plan":
                 return torch.empty((1, 4), dtype=torch.int32)
+            if case.mode in {
+                "kpool_decode_select_candidates",
+                "kpool_expand_pools",
+                "kpool_decode_expand_pools",
+            }:
+                rows = (args[0] if args else kwargs["pool_indices"]).shape[0]
+                return (
+                    torch.empty((rows, 512), dtype=torch.int32),
+                    torch.empty((rows,), dtype=torch.int32),
+                )
             if case.mode == "dsv41_select_verify_budget":
                 return None
             if case.mode == "dsv41_index_topk":

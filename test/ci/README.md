@@ -65,7 +65,8 @@ NVIDIA kernel unit tests are split by path to keep individual jobs around
 | `part-v` | Remaining NVIDIA `ops/` tests |
 
 Parts ii–v run their test files in four pytest-xdist workers that share the
-GPU (`-n 4 --dist loadfile`), which keeps each file's tests in one worker.
+GPU (`-n 4`). The `--dist loadfile` option keeps each file's tests in one
+worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
@@ -87,7 +88,14 @@ once on the task's GPUs. A file that reads device-wide free memory, starts an
 engine (which sizes its cache from that memory and binds default ports), or
 asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
 the shared files. A pre-commit check requires it for runtime tests that call
-`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`. Files
+registering the same `exclusive_group` run one at a time, each next to other
+files; tests that start multi-process groups use `"process-groups"`, since two
+of them sharing the GPUs can cross rendezvous ports or time out a collective,
+and a pre-commit check requires it of them. Such files run their cases on
+ranks kept for the whole file (`RankWorkers` in
+`test/runtime/rank_workers_test_utils.py`): a new rank process spends seconds
+on imports and on compiling every kernel a case launches.
 `--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
 `CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
 that host packed tasks, whose CPUs and host memory carry them, and

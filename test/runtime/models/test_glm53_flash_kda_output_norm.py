@@ -175,11 +175,11 @@ def test_glm_kda_matches_separate_output_norm(batch, width, graph):
                 decode_width=width,
             ),
         )
-        actual = attention(positions, hidden, context, None)
+        actual = attention(positions, hidden, context, None, out=None)
         if graph:
             capture = torch.cuda.CUDAGraph()
             with torch.cuda.graph(capture):
-                actual = attention(positions, hidden, context, None)
+                actual = attention(positions, hidden, context, None, out=None)
             capture.replay()
         torch.cuda.synchronize()
     torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=1e-2)

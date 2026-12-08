@@ -203,7 +203,6 @@ def prefill_config():
         prefill_graph_capture_batch_sizes=[1],
         input_logprob_chunk_tokens=32,
         full_vocab_top_k=0,
-        full_vocab_top_k_solution=None,
         enable_speculative_sampling=False,
         query_shard_size=2,
         query_shard_rank=0,

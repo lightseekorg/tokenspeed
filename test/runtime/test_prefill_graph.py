@@ -170,7 +170,6 @@ class TestPrefillCaptureArgsTest:
             autotune_cache_key=None,
             prefill_only=False,
             full_vocab_top_k=0,
-            full_vocab_top_k_solution=None,
             input_logprob_chunk_tokens=1024,
             enable_speculative_sampling=False,
             decode_only_attention=False,
@@ -1069,6 +1068,7 @@ class TestDummyGroupTablesTest:
         config = SimpleNamespace(
             enforce_eager=False,
             disable_prefill_graph=False,
+            enable_eager_prefill_padding=False,
             data_parallel_size=1,
         )
         pool = _fake_pool(runtime_contract=object())
@@ -1300,6 +1300,7 @@ class TestNarrowingPrefillGraphTest:
             config = SimpleNamespace(
                 enforce_eager=False,
                 disable_prefill_graph=False,
+                enable_eager_prefill_padding=False,
                 data_parallel_size=1,
                 max_num_seqs=3,
                 context_len=512,
@@ -1347,6 +1348,7 @@ class TestNarrowingPrefillGraphTest:
             config = SimpleNamespace(
                 enforce_eager=False,
                 disable_prefill_graph=False,
+                enable_eager_prefill_padding=False,
                 data_parallel_size=2,
                 max_num_seqs=8,
             )
@@ -1734,7 +1736,6 @@ class TestPrefillRoleGraphsTest:
             autotune_cache_key=None,
             prefill_only=prefill_only,
             full_vocab_top_k=0,
-            full_vocab_top_k_solution=None,
             input_logprob_chunk_tokens=1024,
             decode_only_attention=False,
             prefill_graph_capture_batch_sizes=None,

@@ -565,6 +565,32 @@ def prepare_small_exchange(
     return backend.prepare_small_exchange(group, cap_bytes, float_cap_bytes, timeout_ns)
 
 
+def prepare_broadcast(
+    group: Group,
+    cap_bytes: int,
+    timeout_ns: int,
+    backend: CommBackend | None,
+) -> bool:
+    """Prepare a one-hop ``broadcast_from_first_rank`` before graph capture.
+
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments. Larger calls and calls of partial 32-bit words keep the generic
+    broadcast.
+
+    Args:
+        group: Global ranks of the broadcast; ``group[0]`` sends.
+        cap_bytes: Largest payload the broadcast serves, a multiple of 16.
+        timeout_ns: Bound of every in-kernel wait for a peer.
+        backend: Backend to prepare, or ``None`` for the global backend.
+
+    Returns:
+        Whether the backend prepared a dedicated broadcast.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_broadcast(group, cap_bytes, timeout_ns)
+
+
 def prepare_all_reduce_buffers(
     group: Group,
     *,

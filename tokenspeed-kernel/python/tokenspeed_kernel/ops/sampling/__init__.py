@@ -37,15 +37,26 @@ from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
 )
+from tokenspeed_kernel.ops.sampling.draft import (
+    DraftSampleWorkspace,
+    draft_sample_and_record,
+    draft_sample_workspace,
+)
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
-from tokenspeed_kernel.ops.sampling.synthetic import write_synthetic_verify_outputs
+from tokenspeed_kernel.ops.sampling.synthetic import (
+    sample_synthetic_targets,
+    write_synthetic_verify_outputs,
+)
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "DraftSampleWorkspace",
+    "draft_sample_and_record",
+    "draft_sample_workspace",
     "DsparkMarkovSampleWorkspace",
     "SELECTED_LOGPROBS_BLOCK",
     "apply_vocab_mask",
@@ -60,6 +71,7 @@ __all__ = [
     "chain_verify_coins",
     "FullVocabTopK",
     "prepare_sampling_offsets",
+    "sample_synthetic_targets",
     "VOCAB_SHARD_DRAFT_BLOCK",
     "VOCAB_SHARD_DRAFT_FIELDS",
     "vocab_shard_draft_record",
@@ -869,8 +881,10 @@ import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.torch  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.dspark_markov  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.full_vocab  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.synthetic  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_shard_draft  # noqa: E402,F401

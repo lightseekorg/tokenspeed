@@ -72,11 +72,12 @@ from test.runtime.dsa_index_k_test_utils import (
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from test.runtime.rank_workers_test_utils import RankWorkers
+
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
@@ -84,6 +85,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the DeepGEMM index-candidate scorer is NVIDIA-only",
+    exclusive_group="process-groups",
 )
 
 _HEADS, _DIM, _TOPK, _PAGE, _BLOCK, _Q_LEN = 32, 128, 2048, 64, 128, 8
@@ -297,12 +299,42 @@ def _assert_matches_native(selected, lens, q, weights, plane, table, seq_lens):
     assert worst >= 0.99, f"Jaccard {worst:.4f} against the native decode top-k"
 
 
-def _worker(rank, degree, columns, rendezvous):
+def _setup(rank, world_size, rendezvous):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     # Runtime imports may initialize CUDA, so select the rank's device first.
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world_size,
+        device_id=torch.device("cuda", rank),
+        timeout=timedelta(seconds=300),
+    )
+    group = tuple(range(world_size))
+    coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
+    process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+    process_group_manager.register_process_group("gloo", group, coordination)
+    backend = AutoBackend()
+    # PyNccl has no all-to-all, so the row-owner exchange uses torch.distributed.
+    backend.configure(use_pynccl=False)
+    set_global_backend(backend)
+
+
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
+    workers = RankWorkers(_setup, tmp_path_factory.mktemp("ranks"), timeout_s=900)
+    yield workers
+    workers.close()
+
+
+def _decode_topk_case(rank, columns):
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -312,24 +344,12 @@ def _worker(rank, degree, columns, rendezvous):
     )
     from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=300),
-    )
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
     graph = None
     try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
-        backend = AutoBackend()
-        backend.configure(use_pynccl=False)
-        set_global_backend(backend)
         kwargs = dict(
             page_size=_PAGE,
             topk=_TOPK,
@@ -504,15 +524,9 @@ def _worker(rank, degree, columns, rendezvous):
         # NCCL shutdown waits for communicators retained by captured graphs.
         if graph is not None:
             graph.reset()
-        dist.destroy_process_group()
 
 
-def _owned_width_worker(rank, degree, rendezvous):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
-    # Runtime imports may initialize CUDA, so select the rank's device first.
-    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
-    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+def _owned_width_case(rank):
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -525,108 +539,121 @@ def _owned_width_worker(rank, degree, rendezvous):
         max_owned_index_pages,
     )
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=300),
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
+    kwargs = dict(
+        page_size=_PAGE,
+        topk=_TOPK,
+        softmax_scale=0.1,
+        initial_tokens=0,
+        local_tokens=0,
     )
-    try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
-        backend = AutoBackend()
-        backend.configure(use_pynccl=False)
-        set_global_backend(backend)
-        kwargs = dict(
+    # Prefixed and cold chunks; a small budget forces several tiles and exchanges.
+    prefix_lens, extend_lens = [20000, 0], [1500, 700]
+    seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+    budget = 64 << 20
+    # Seeded, so a failure reproduces; rank 0's draws are broadcast.
+    torch.manual_seed(5300 + degree)
+    for ownership in ("skewed", "one_owner"):
+        # Every rank derives the same batch from the seed.
+        generator = torch.Generator().manual_seed(5200 + degree)
+        placed, virtual_blocks = _place_blocks(seq_lens, degree, generator)
+        if ownership == "one_owner":
+            # Rank 0 owns all pages, as at capture; distinct blocks avoid ties.
+            first = 0
+            for request, blocks in enumerate(placed):
+                placed[request] = [1 + degree * (first + i) for i in range(len(blocks))]
+                first += len(blocks)
+        # The prefill reads the table up to the longest history.
+        width = -(-max(seq_lens) // _PAGE)
+        table = _page_table(placed, 2 * max(map(len, placed)))[:, :width]
+        sharded = CachePlacement(_BLOCK, virtual_blocks, group, rank)
+        bound = max_owned_index_pages(
+            table,
+            torch.tensor(seq_lens),
             page_size=_PAGE,
-            topk=_TOPK,
-            softmax_scale=0.1,
-            initial_tokens=0,
-            local_tokens=0,
+            placement=sharded,
         )
-        # Prefixed and cold chunks; a small budget forces several tiles and exchanges.
-        prefix_lens, extend_lens = [20000, 0], [1500, 700]
-        seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
-        budget = 64 << 20
-        # Seeded, so a failure reproduces; rank 0's draws are broadcast.
-        torch.manual_seed(5300 + degree)
-        for ownership in ("skewed", "one_owner"):
-            # Every rank derives the same batch from the seed.
-            generator = torch.Generator().manual_seed(5200 + degree)
-            placed, virtual_blocks = _place_blocks(seq_lens, degree, generator)
-            if ownership == "one_owner":
-                # Rank 0 owns all pages, as at capture; distinct blocks avoid ties.
-                first = 0
-                for request, blocks in enumerate(placed):
-                    placed[request] = [
-                        1 + degree * (first + i) for i in range(len(blocks))
-                    ]
-                    first += len(blocks)
-            # The prefill reads the table up to the longest history.
-            width = -(-max(seq_lens) // _PAGE)
-            table = _page_table(placed, 2 * max(map(len, placed)))[:, :width]
-            sharded = CachePlacement(_BLOCK, virtual_blocks, group, rank)
-            bound = max_owned_index_pages(
-                table,
-                torch.tensor(seq_lens),
-                page_size=_PAGE,
-                placement=sharded,
-            )
-            # The DSA leaf's width: at least topk positions, 16-page groups.
-            columns = -(-max(bound, _TOPK // _PAGE) // 16) * 16
-            table = table.to(device)
-            rows = sum(extend_lens)
-            keys = torch.randn(
-                virtual_blocks * _BLOCK, _DIM, device=device, dtype=torch.bfloat16
-            )
-            q = torch.randn(rows, _HEADS, _DIM, device=device, dtype=torch.bfloat16)
-            weights = torch.randn(rows, _HEADS, device=device, dtype=torch.bfloat16)
-            for tensor in (keys, q, weights):
-                dist.broadcast(tensor, 0)
-            local = _plane(keys, virtual_blocks, sharded, device)
-            del keys
-            requests, causal = _prefill_rows(
-                tuple(zip(prefix_lens, extend_lens)), device
-            )
+        # The DSA leaf's width: at least topk positions, 16-page groups.
+        columns = -(-max(bound, _TOPK // _PAGE) // 16) * 16
+        table = table.to(device)
+        rows = sum(extend_lens)
+        keys = torch.randn(
+            virtual_blocks * _BLOCK, _DIM, device=device, dtype=torch.bfloat16
+        )
+        q = torch.randn(rows, _HEADS, _DIM, device=device, dtype=torch.bfloat16)
+        weights = torch.randn(rows, _HEADS, device=device, dtype=torch.bfloat16)
+        for tensor in (keys, q, weights):
+            dist.broadcast(tensor, 0)
+        local = _plane(keys, virtual_blocks, sharded, device)
+        del keys
+        requests, causal = _prefill_rows(tuple(zip(prefix_lens, extend_lens)), device)
 
-            full = select_dsa_topk(
-                q,
-                weights,
-                local,
-                table,
-                requests,
-                causal,
-                placement=sharded,
-                max_logits_bytes=budget,
-                **kwargs,
-                logits_dtype=torch.float32,
-            )
-            metadata = build_dcp_index_metadata(
-                q,
-                weights,
-                local,
-                table,
-                requests,
-                causal,
-                placement=sharded,
-                page_size=_PAGE,
-                columns=columns,
-                logits_dtype=torch.float32,
-            )
-            assert metadata.columns == min(columns, width)
-            if ownership == "one_owner":
-                assert metadata.columns == width
-            else:
-                assert metadata.columns < width
-            # Within the memory cap: planned once, every row's pages fit.
-            assert metadata.pages is not None
-            assert not metadata.pages.overflow.any()
-            planned = select_dsa_topk(
+        full = select_dsa_topk(
+            q,
+            weights,
+            local,
+            table,
+            requests,
+            causal,
+            placement=sharded,
+            max_logits_bytes=budget,
+            **kwargs,
+            logits_dtype=torch.float32,
+        )
+        metadata = build_dcp_index_metadata(
+            q,
+            weights,
+            local,
+            table,
+            requests,
+            causal,
+            placement=sharded,
+            page_size=_PAGE,
+            columns=columns,
+            logits_dtype=torch.float32,
+        )
+        assert metadata.columns == min(columns, width)
+        if ownership == "one_owner":
+            assert metadata.columns == width
+        else:
+            assert metadata.columns < width
+        # Within the memory cap: planned once, every row's pages fit.
+        assert metadata.pages is not None
+        assert not metadata.pages.overflow.any()
+        planned = select_dsa_topk(
+            q,
+            weights,
+            local,
+            table,
+            metadata.query_requests,
+            metadata.causal_lens,
+            placement=sharded,
+            max_logits_bytes=budget,
+            metadata=metadata,
+            **kwargs,
+            logits_dtype=torch.float32,
+        )
+        per_tile = select_dsa_topk(
+            q,
+            weights,
+            local,
+            table,
+            requests,
+            causal,
+            placement=sharded,
+            max_logits_bytes=budget,
+            columns=columns,
+            **kwargs,
+            logits_dtype=torch.float32,
+        )
+        _assert_same_sets(planned, full, causal)
+        _assert_same_sets(per_tile, full, causal)
+        # Owned-width tiles join row-owner exchanges, whose budget sizes them too.
+        for owned in (dict(metadata=metadata), dict(columns=columns)):
+            owner = select_dsa_topk(
                 q,
                 weights,
                 local,
@@ -635,55 +662,23 @@ def _owned_width_worker(rank, degree, rendezvous):
                 metadata.causal_lens,
                 placement=sharded,
                 max_logits_bytes=budget,
-                metadata=metadata,
+                row_owner=True,
+                **owned,
                 **kwargs,
                 logits_dtype=torch.float32,
             )
-            per_tile = select_dsa_topk(
-                q,
-                weights,
-                local,
-                table,
-                requests,
-                causal,
-                placement=sharded,
-                max_logits_bytes=budget,
-                columns=columns,
-                **kwargs,
-                logits_dtype=torch.float32,
-            )
-            _assert_same_sets(planned, full, causal)
-            _assert_same_sets(per_tile, full, causal)
-            # Owned-width tiles join row-owner exchanges, whose budget sizes them too.
-            for owned in (dict(metadata=metadata), dict(columns=columns)):
-                owner = select_dsa_topk(
-                    q,
-                    weights,
-                    local,
-                    table,
-                    metadata.query_requests,
-                    metadata.causal_lens,
-                    placement=sharded,
-                    max_logits_bytes=budget,
-                    row_owner=True,
-                    **owned,
-                    **kwargs,
-                    logits_dtype=torch.float32,
-                )
-                _assert_same_sets(owner, full, causal)
-            print(
-                f"rank {rank}/{degree}: {ownership} owned width {metadata.columns} "
-                f"of {width} pages matched the table's width",
-                flush=True,
-            )
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
-    finally:
-        dist.destroy_process_group()
+            _assert_same_sets(owner, full, causal)
+        print(
+            f"rank {rank}/{degree}: {ownership} owned width {metadata.columns} "
+            f"of {width} pages matched the table's width",
+            flush=True,
+        )
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
 
 
 @pytest.mark.parametrize("degree", [2, 4, 8])
-def test_k31_dcp_prefill_topk_owned_width_matches_full_width(tmp_path, degree):
+def test_k31_dcp_prefill_topk_owned_width_matches_full_width(ranks, degree):
     """KVP prefill top-k at the owned width the host table bounds (pages
     planned once per forward, or per tile; merged on every rank, or on the
     row owner) selects what the table's width selects, with skewed ownership
@@ -698,17 +693,12 @@ def test_k31_dcp_prefill_topk_owned_width_matches_full_width(tmp_path, degree):
 
     if not current_platform().is_hopper_plus:
         pytest.skip("the DeepGEMM index scorer requires NVIDIA Hopper or newer")
-    mp.spawn(
-        _owned_width_worker,
-        args=(degree, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=degree,
-        join=True,
-    )
+    ranks.run(degree, _owned_width_case)
 
 
 @pytest.mark.parametrize("columns", [_SHORT_COLUMNS, _WIDE_COLUMNS])
 @pytest.mark.parametrize("degree", [2, 4, 8])
-def test_k31_dcp_decode_topk_matches_unsharded(tmp_path, degree, columns):
+def test_k31_dcp_decode_topk_matches_unsharded(ranks, degree, columns):
     if (
         torch.version.cuda is None
         or not torch.cuda.is_available()
@@ -725,12 +715,7 @@ def test_k31_dcp_decode_topk_matches_unsharded(tmp_path, degree, columns):
         and torch.cuda.get_device_properties(0).total_memory < 32 << 30
     ):
         pytest.skip("the 1M-wide decode table needs 32 GiB per GPU")
-    mp.spawn(
-        _worker,
-        args=(degree, columns, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=degree,
-        join=True,
-    )
+    ranks.run(degree, _decode_topk_case, columns)
 
 
 # Skewed long prefix, cold sub-topk request, short one; 1153 rows top the 1024 gate.
@@ -756,134 +741,113 @@ def _prefill_rows(
     )
 
 
-def _row_owner_worker(rank, degree, rendezvous):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
-    # Runtime imports may initialize CUDA, so select the rank's device first.
-    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
-    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+def _row_owner_case(rank):
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
     from tokenspeed.runtime.layers.attention.dcp import indexer
     from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=300),
-    )
-    try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
-        backend = AutoBackend()
-        # PyNccl has no all-to-all, so the row-owner exchange uses torch.distributed.
-        backend.configure(use_pynccl=False)
-        set_global_backend(backend)
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
 
-        def selections(table, virtual_blocks, requests, causal, seed):
-            """Row-owner, every-rank and unsharded selections of these rows,
-            with the budget and without."""
-            torch.manual_seed(seed)
-            rows = causal.numel()
-            keys = torch.randn(
-                virtual_blocks * _BLOCK, _DIM, device=device, dtype=torch.bfloat16
-            )
-            q = torch.randn(rows, _HEADS, _DIM, device=device, dtype=torch.bfloat16)
-            weights = torch.randn(rows, _HEADS, device=device, dtype=torch.bfloat16)
-            for tensor in (keys, q, weights):
-                dist.broadcast(tensor, 0)
-            sharded = CachePlacement(_BLOCK, virtual_blocks, group, rank)
-            unsharded = CachePlacement(_BLOCK, virtual_blocks, (rank,), 0)
-            local = _plane(keys, virtual_blocks, sharded, device)
-            full = _plane(keys, virtual_blocks, unsharded, device)
-
-            def select(placement, plane, budget, row_owner):
-                return indexer.select_dsa_topk(
-                    q,
-                    weights,
-                    plane,
-                    table,
-                    requests,
-                    causal,
-                    placement=placement,
-                    page_size=_PAGE,
-                    topk=_TOPK,
-                    softmax_scale=0.1,
-                    initial_tokens=0,
-                    local_tokens=0,
-                    max_logits_bytes=budget,
-                    row_owner=row_owner,
-                    logits_dtype=torch.float32,
-                )
-
-            reference = select(unsharded, full, None, False)
-            scorer = _index_scorer(q, weights, full, table, requests, causal, unsharded)
-            results = [reference]
-            for budget in (_PREFILL_BUDGET, None):
-                owner = select(sharded, local, budget, True)
-                # Paths may break FP8 score ties differently, so they compare as sets.
-                _assert_same_sets(owner, select(sharded, local, budget, False), causal)
-                _assert_same_sets(owner, reference, causal, scorer)
-                results.append(owner)
-            return results
-
-        generator = torch.Generator().manual_seed(4200 + degree)
-        seq_lens = [prefix + new for prefix, new in _PREFILL]
-        placed, virtual_blocks = _place_blocks(seq_lens, degree, generator)
-        table = _page_table(placed, _SHORT_COLUMNS).to(device)
-        requests, causal = _prefill_rows(_PREFILL, device)
+    def selections(table, virtual_blocks, requests, causal, seed):
+        """Row-owner, every-rank and unsharded selections of these rows,
+        with the budget and without."""
+        torch.manual_seed(seed)
         rows = causal.numel()
-        assert rows >= 1024
-        tile_rows = indexer._tile_rows(
-            rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET, logits_dtype=torch.float32
+        keys = torch.randn(
+            virtual_blocks * _BLOCK, _DIM, device=device, dtype=torch.bfloat16
         )
-        exchange_rows = indexer._exchange_rows(
-            rows, tile_rows, degree, _TOPK, _PREFILL_BUDGET, row_owner=True
-        )
-        # At least three exchanges; the last spans tiles and splits unevenly over ranks.
-        assert rows > 2 * exchange_rows and rows % exchange_rows > tile_rows
-        assert rows % exchange_rows % degree
-        selections(table, virtual_blocks, requests, causal, 4300 + degree)
-        print(
-            f"rank {rank}/{degree}: skewed prefill row-owner selection matched",
-            flush=True,
-        )
+        q = torch.randn(rows, _HEADS, _DIM, device=device, dtype=torch.bfloat16)
+        weights = torch.randn(rows, _HEADS, device=device, dtype=torch.bfloat16)
+        for tensor in (keys, q, weights):
+            dist.broadcast(tensor, 0)
+        sharded = CachePlacement(_BLOCK, virtual_blocks, group, rank)
+        unsharded = CachePlacement(_BLOCK, virtual_blocks, (rank,), 0)
+        local = _plane(keys, virtual_blocks, sharded, device)
+        full = _plane(keys, virtual_blocks, unsharded, device)
 
-        # Capture batch: rank 0 holds every page, so each row selects all its tokens.
-        capture_table = _page_table([[1] * (_SHORT_COLUMNS // 2)], _SHORT_COLUMNS)
-        requests = torch.zeros(_CAPTURE_ROWS, dtype=torch.int32, device=device)
-        causal = torch.arange(1, _CAPTURE_ROWS + 1, dtype=torch.int32, device=device)
-        visible = torch.arange(_TOPK, dtype=torch.int32, device=device)
-        every_token = torch.where(visible < causal.unsqueeze(1), visible, -1)
-        for indices, lens in selections(
-            capture_table.to(device), 2 * degree + 1, requests, causal, 4400 + degree
-        ):
-            torch.testing.assert_close(lens, causal, rtol=0, atol=0)
-            torch.testing.assert_close(
-                indices.sort(dim=-1).values,
-                every_token.sort(dim=-1).values,
-                rtol=0,
-                atol=0,
+        def select(placement, plane, budget, row_owner):
+            return indexer.select_dsa_topk(
+                q,
+                weights,
+                plane,
+                table,
+                requests,
+                causal,
+                placement=placement,
+                page_size=_PAGE,
+                topk=_TOPK,
+                softmax_scale=0.1,
+                initial_tokens=0,
+                local_tokens=0,
+                max_logits_bytes=budget,
+                row_owner=row_owner,
+                logits_dtype=torch.float32,
             )
-        print(
-            f"rank {rank}/{degree}: capture-batch row-owner selection matched",
-            flush=True,
+
+        reference = select(unsharded, full, None, False)
+        scorer = _index_scorer(q, weights, full, table, requests, causal, unsharded)
+        results = [reference]
+        for budget in (_PREFILL_BUDGET, None):
+            owner = select(sharded, local, budget, True)
+            # Paths may break FP8 score ties differently, so they compare as sets.
+            _assert_same_sets(owner, select(sharded, local, budget, False), causal)
+            _assert_same_sets(owner, reference, causal, scorer)
+            results.append(owner)
+        return results
+
+    generator = torch.Generator().manual_seed(4200 + degree)
+    seq_lens = [prefix + new for prefix, new in _PREFILL]
+    placed, virtual_blocks = _place_blocks(seq_lens, degree, generator)
+    table = _page_table(placed, _SHORT_COLUMNS).to(device)
+    requests, causal = _prefill_rows(_PREFILL, device)
+    rows = causal.numel()
+    assert rows >= 1024
+    tile_rows = indexer._tile_rows(
+        rows, _SHORT_COLUMNS, _PAGE, _PREFILL_BUDGET, logits_dtype=torch.float32
+    )
+    exchange_rows = indexer._exchange_rows(
+        rows, tile_rows, degree, _TOPK, _PREFILL_BUDGET, row_owner=True
+    )
+    # At least three exchanges; the last spans tiles and splits unevenly over ranks.
+    assert rows > 2 * exchange_rows and rows % exchange_rows > tile_rows
+    assert rows % exchange_rows % degree
+    selections(table, virtual_blocks, requests, causal, 4300 + degree)
+    print(
+        f"rank {rank}/{degree}: skewed prefill row-owner selection matched",
+        flush=True,
+    )
+
+    # Capture batch: rank 0 holds every page, so each row selects all its tokens.
+    capture_table = _page_table([[1] * (_SHORT_COLUMNS // 2)], _SHORT_COLUMNS)
+    requests = torch.zeros(_CAPTURE_ROWS, dtype=torch.int32, device=device)
+    causal = torch.arange(1, _CAPTURE_ROWS + 1, dtype=torch.int32, device=device)
+    visible = torch.arange(_TOPK, dtype=torch.int32, device=device)
+    every_token = torch.where(visible < causal.unsqueeze(1), visible, -1)
+    for indices, lens in selections(
+        capture_table.to(device), 2 * degree + 1, requests, causal, 4400 + degree
+    ):
+        torch.testing.assert_close(lens, causal, rtol=0, atol=0)
+        torch.testing.assert_close(
+            indices.sort(dim=-1).values,
+            every_token.sort(dim=-1).values,
+            rtol=0,
+            atol=0,
         )
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
-    finally:
-        dist.destroy_process_group()
+    print(
+        f"rank {rank}/{degree}: capture-batch row-owner selection matched",
+        flush=True,
+    )
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
 
 
 @pytest.mark.parametrize("degree", [2, 4, 8])
-def test_k31_dcp_prefill_topk_row_owner_matches_replicated(tmp_path, degree):
+def test_k31_dcp_prefill_topk_row_owner_matches_replicated(ranks, degree):
     if (
         torch.version.cuda is None
         or not torch.cuda.is_available()
@@ -894,12 +858,7 @@ def test_k31_dcp_prefill_topk_row_owner_matches_replicated(tmp_path, degree):
 
     if not current_platform().is_hopper_plus:
         pytest.skip("the DeepGEMM index scorer requires NVIDIA Hopper or newer")
-    mp.spawn(
-        _row_owner_worker,
-        args=(degree, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=degree,
-        join=True,
-    )
+    ranks.run(degree, _row_owner_case)
 
 
 # The output columns of the padded-replay test's DSA layers.
@@ -1099,12 +1058,7 @@ def _k31_dsa_layer(records: list):
     return Layer()
 
 
-def _padded_replay_worker(rank, degree, rendezvous):
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
-    # Runtime imports may initialize CUDA, so select the rank's device first.
-    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
-    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+def _padded_replay_case(rank):
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -1120,255 +1074,231 @@ def _padded_replay_worker(rank, degree, rendezvous):
     from tokenspeed.runtime.models import glm5
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
+    degree = dist.get_world_size()
     device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=degree,
-        device_id=device,
-        timeout=timedelta(seconds=300),
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
+    # The live prefills take several tiles and exchanges, the capture batch one.
+    budget_mb = _PREFILL_BUDGET >> 20
+    global_server_args_dict[glm5._INDEXER_PREFILL_MAX_LOGITS_MB_ARG] = budget_mb
+
+    # The live requests' blocks, about 70% of the longest one's on rank 0.
+    generator = torch.Generator().manual_seed(4700 + degree)
+    seq_lens = [prefix + new for prefix, new in _PREFILL]
+    placed, virtual_blocks = _place_blocks(seq_lens, degree, generator)
+    table = _page_table(placed, 2 * max(map(len, placed)))
+    placement = CachePlacement(_BLOCK, virtual_blocks, group, rank)
+    torch.manual_seed(4800 + degree)
+    rows = sum(new for _, new in _PREFILL)
+    keys = torch.randn(
+        virtual_blocks * _BLOCK, _DIM, device=device, dtype=torch.bfloat16
     )
-    try:
-        group = tuple(range(degree))
-        coordination = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
-        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
-        process_group_manager.register_process_group("gloo", group, coordination)
-        comm_backend = AutoBackend()
-        # PyNccl has no all-to-all, so the row-owner exchange uses torch.distributed.
-        comm_backend.configure(use_pynccl=False)
-        set_global_backend(comm_backend)
-        # The live prefills take several tiles and exchanges, the capture batch one.
-        budget_mb = _PREFILL_BUDGET >> 20
-        global_server_args_dict[glm5._INDEXER_PREFILL_MAX_LOGITS_MB_ARG] = budget_mb
+    q = torch.randn(rows, _HEADS, _DIM, device=device, dtype=torch.bfloat16)
+    weights = torch.randn(rows, _HEADS, device=device, dtype=torch.bfloat16)
+    for tensor in (keys, q, weights):
+        dist.broadcast(tensor, 0)
+    # PrefillGraph.make_dummy_batch's batch: every page on block 1, owned by rank 0.
+    capture_prefill = ((0, _CAPTURE_ROWS),)
+    capture_table = _page_table(
+        [[1] * (_CAPTURE_ROWS // _BLOCK)], _CAPTURE_ROWS // _PAGE
+    )
+    capture_causal = _prefill_rows(capture_prefill, device)[1]
+    visible = torch.arange(_TOPK, dtype=torch.int32, device=device)
+    every_token = torch.where(visible < capture_causal.unsqueeze(1), visible, -1)
+    # Live prefills above the row-owner gate, then below it (merged on every rank).
+    batches = (
+        (_PREFILL, table, 0),
+        (_PREFILL[1:], table[1:], _PREFILL[0][1]),
+    )
+    assert rows >= glm5._KVP_PREFILL_ROW_OWNER_MIN_ROWS > rows - _PREFILL[0][1]
 
-        # The live requests' blocks, about 70% of the longest one's on rank 0.
-        generator = torch.Generator().manual_seed(4700 + degree)
-        seq_lens = [prefix + new for prefix, new in _PREFILL]
-        placed, virtual_blocks = _place_blocks(seq_lens, degree, generator)
-        table = _page_table(placed, 2 * max(map(len, placed)))
-        placement = CachePlacement(_BLOCK, virtual_blocks, group, rank)
-        torch.manual_seed(4800 + degree)
-        rows = sum(new for _, new in _PREFILL)
-        keys = torch.randn(
-            virtual_blocks * _BLOCK, _DIM, device=device, dtype=torch.bfloat16
+    records = []
+    layer = _k31_dsa_layer(records)
+    comm = _IdentityAttnComm()
+
+    @break_point
+    def sparse_attention(positions, hidden_states, q_norm, latent_cache, ctx):
+        # KimiK31SparseMLAAttention._sparse_attention's DSA work.
+        return layer.forward_dsa_core(
+            positions, hidden_states, q_norm, latent_cache, ctx, comm
         )
-        q = torch.randn(rows, _HEADS, _DIM, device=device, dtype=torch.bfloat16)
-        weights = torch.randn(rows, _HEADS, device=device, dtype=torch.bfloat16)
-        for tensor in (keys, q, weights):
+
+    def forward(positions, hidden_states, q_norm, latent_cache, ctx):
+        # The first break's handoff is consumed before the second break reuses it.
+        hidden_states = hidden_states * 1
+        q_norm = q_norm * 1
+        first = sparse_attention(positions, hidden_states, q_norm, latent_cache, ctx)
+        first = first * 2
+        second = sparse_attention(positions, hidden_states, q_norm, latent_cache, ctx)
+        return first + second
+
+    def extend_ctx(backend, pool, prefill):
+        bs = len(prefill)
+        return ForwardContext(
+            attn_backend=backend,
+            token_to_kv_pool=pool,
+            bs=bs,
+            num_extends=bs,
+            input_num_tokens=sum(new for _, new in prefill),
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=ForwardOutputLayout(bs, bs, 0, 1),
+        )
+
+    # The query layout acts in the DSA leaf's sparse core, which this layer replaces.
+    selections = {}
+    for owned_width in (True, False):
+        backend = _KvpPrefillBackend(placement, owned_width)
+        pool = _IndexKPool(_plane(keys, virtual_blocks, placement, device))
+        # The bucket's static inputs, holding the capture batch's rows.
+        static_positions = torch.arange(_CAPTURE_ROWS, device=device)
+        static_hidden = torch.randn(
+            _CAPTURE_ROWS, _DIM + _HEADS, device=device, dtype=torch.bfloat16
+        )
+        static_q_norm = torch.randn(
+            _CAPTURE_ROWS, _HEADS * _DIM, device=device, dtype=torch.bfloat16
+        )
+        static_latent = torch.zeros(
+            _CAPTURE_ROWS, _OUT_COLUMNS, device=device, dtype=torch.bfloat16
+        )
+        for tensor in (static_hidden, static_q_norm):
             dist.broadcast(tensor, 0)
-        # PrefillGraph.make_dummy_batch's batch: every page on block 1, owned by rank 0.
-        capture_prefill = ((0, _CAPTURE_ROWS),)
-        capture_table = _page_table(
-            [[1] * (_CAPTURE_ROWS // _BLOCK)], _CAPTURE_ROWS // _PAGE
+
+        # Capture as PrefillGraph._capture_bucket does, then replay once unpadded.
+        backend.begin(capture_table, capture_prefill, device)
+        dummy = extend_ctx(backend, pool, capture_prefill)
+        capture = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
         )
-        capture_causal = _prefill_rows(capture_prefill, device)[1]
-        visible = torch.arange(_TOPK, dtype=torch.int32, device=device)
-        every_token = torch.where(visible < capture_causal.unsqueeze(1), visible, -1)
-        # Live prefills above the row-owner gate, then below it (merged on every rank).
-        batches = (
-            (_PREFILL, table, 0),
-            (_PREFILL[1:], table[1:], _PREFILL[0][1]),
-        )
-        assert rows >= glm5._KVP_PREFILL_ROW_OWNER_MIN_ROWS > rows - _PREFILL[0][1]
-
-        records = []
-        layer = _k31_dsa_layer(records)
-        comm = _IdentityAttnComm()
-
-        @break_point
-        def sparse_attention(positions, hidden_states, q_norm, latent_cache, ctx):
-            # KimiK31SparseMLAAttention._sparse_attention's DSA work.
-            return layer.forward_dsa_core(
-                positions, hidden_states, q_norm, latent_cache, ctx, comm
-            )
-
-        def forward(positions, hidden_states, q_norm, latent_cache, ctx):
-            # The first break's handoff is consumed before the second break reuses it.
-            hidden_states = hidden_states * 1
-            q_norm = q_norm * 1
-            first = sparse_attention(
-                positions, hidden_states, q_norm, latent_cache, ctx
-            )
-            first = first * 2
-            second = sparse_attention(
-                positions, hidden_states, q_norm, latent_cache, ctx
-            )
-            return first + second
-
-        def extend_ctx(backend, pool, prefill):
-            bs = len(prefill)
-            return ForwardContext(
-                attn_backend=backend,
-                token_to_kv_pool=pool,
-                bs=bs,
-                num_extends=bs,
-                input_num_tokens=sum(new for _, new in prefill),
-                forward_mode=ForwardMode.EXTEND,
-                output_layout=ForwardOutputLayout(bs, bs, 0, 1),
-            )
-
-        # The query layout acts in the DSA leaf's sparse core, which this layer replaces.
-        selections = {}
-        for owned_width in (True, False):
-            backend = _KvpPrefillBackend(placement, owned_width)
-            pool = _IndexKPool(_plane(keys, virtual_blocks, placement, device))
-            # The bucket's static inputs, holding the capture batch's rows.
-            static_positions = torch.arange(_CAPTURE_ROWS, device=device)
-            static_hidden = torch.randn(
-                _CAPTURE_ROWS, _DIM + _HEADS, device=device, dtype=torch.bfloat16
-            )
-            static_q_norm = torch.randn(
-                _CAPTURE_ROWS, _HEADS * _DIM, device=device, dtype=torch.bfloat16
-            )
-            static_latent = torch.zeros(
-                _CAPTURE_ROWS, _OUT_COLUMNS, device=device, dtype=torch.bfloat16
-            )
-            for tensor in (static_hidden, static_q_norm):
-                dist.broadcast(tensor, 0)
-
-            # Capture as PrefillGraph._capture_bucket does, then replay once unpadded.
-            backend.begin(capture_table, capture_prefill, device)
-            dummy = extend_ctx(backend, pool, capture_prefill)
-            capture = BreakableCapture(
-                memory_saver_adapter=TorchMemorySaverAdapter.create(
-                    False, device="cuda"
+        capture.stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad():
+            with torch.cuda.stream(capture.stream):
+                forward(
+                    static_positions,
+                    static_hidden,
+                    static_q_norm,
+                    static_latent,
+                    dummy,
                 )
-            )
-            capture.stream.wait_stream(torch.cuda.current_stream())
-            with torch.no_grad():
-                with torch.cuda.stream(capture.stream):
-                    forward(
+            torch.cuda.synchronize()
+            dist.barrier(group=coordination)
+            records.clear()
+            with active_forward(dummy):
+                with capture:
+                    output = forward(
                         static_positions,
                         static_hidden,
                         static_q_norm,
                         static_latent,
                         dummy,
                     )
-                torch.cuda.synchronize()
-                dist.barrier(group=coordination)
-                records.clear()
-                with active_forward(dummy):
-                    with capture:
-                        output = forward(
-                            static_positions,
-                            static_hidden,
-                            static_q_norm,
-                            static_latent,
-                            dummy,
-                        )
-                    capture.replay()
-            torch.cuda.synchronize()
-            assert capture.num_segments == 5
-            # Both layers, both passes: every row selects all its tokens, on rank 0.
-            assert len(records) == 4
-            for record in records:
-                torch.testing.assert_close(
-                    record.topk_lens, capture_causal, rtol=0, atol=0
-                )
-                torch.testing.assert_close(
-                    record.workspace_indices.sort(dim=-1).values,
-                    every_token.sort(dim=-1).values,
-                    rtol=0,
-                    atol=0,
-                )
-                if owned_width:
-                    owned = record.dcp_index.local_page_table >= 0
-                    assert bool(owned.all()) if rank == 0 else not bool(owned.any())
-                    assert record.dcp_index.columns == _CAPTURE_ROWS // _PAGE
-                    assert not bool(record.dcp_index.pages.overflow.any())
-                else:
-                    assert record.dcp_index is None
-            # The capture batch's index-K writes went to block 1's pages.
-            pool.plane = _plane(keys, virtual_blocks, placement, device)
-
-            selections[owned_width] = []
-            for prefill, batch_table, first_row in batches:
-                live_rows = sum(new for _, new in prefill)
-                rows_of_q = slice(first_row, first_row + live_rows)
-                slots = _extend_slots(batch_table, prefill).to(device)
-                positions = torch.cat(
-                    [torch.arange(p, p + n, device=device) for p, n in prefill]
-                )
-                hidden = torch.cat((keys[slots], weights[rows_of_q]), dim=1)
-                q_norm = q[rows_of_q].reshape(live_rows, -1)
-                latent = torch.zeros_like(static_latent[:live_rows])
-                causal = _prefill_rows(prefill, device)[1]
-
-                # Pad as PrefillGraph.replay: filler past live rows, bucket token count.
-                backend.begin(batch_table, prefill, device)
-                live = extend_ctx(backend, pool, prefill)
-                static_positions[:live_rows].copy_(positions)
-                static_positions[live_rows:].zero_()
-                static_hidden[:live_rows].copy_(hidden)
-                static_hidden[live_rows:].fill_(1e4)
-                static_q_norm[:live_rows].copy_(q_norm)
-                static_q_norm[live_rows:].fill_(1e4)
-                padded = dataclasses.replace(live, input_num_tokens=_CAPTURE_ROWS)
-                records.clear()
-                with torch.no_grad(), active_forward(padded):
-                    capture.replay(valid_rows=live_rows)
-                torch.cuda.synchronize()
-                replayed, replayed_output = list(records), output.clone()
-
-                # The same layers eagerly over the live rows.
-                backend.begin(batch_table, prefill, device)
-                records.clear()
-                with torch.no_grad():
-                    eager_output = forward(
-                        positions,
-                        hidden,
-                        q_norm,
-                        latent,
-                        extend_ctx(backend, pool, prefill),
-                    )
-                torch.cuda.synchronize()
-                eager = list(records)
-
-                assert len(replayed) == len(eager) == 2
-                for got, expected in zip(replayed, eager, strict=True):
-                    _assert_same_sets(
-                        (got.workspace_indices, got.topk_lens),
-                        (expected.workspace_indices, expected.topk_lens),
-                        causal,
-                    )
-                torch.testing.assert_close(
-                    replayed_output[:live_rows], eager_output, rtol=0, atol=0
-                )
-                assert not bool(replayed_output[live_rows:].any())
-                if owned_width:
-                    # Planned once at the owned width; the next layer reuses it.
-                    index = replayed[0].dcp_index
-                    width = -(-max(p + n for p, n in prefill) // _PAGE)
-                    assert replayed[1].dcp_index is index
-                    assert index.columns == min(backend.prefill_index_columns(), width)
-                    assert not bool(index.pages.overflow.any())
-                else:
-                    assert replayed[0].dcp_index is None
-                selections[owned_width].append((replayed, causal))
-            print(
-                f"rank {rank}/{degree}: owned_width={owned_width} padded replays "
-                "matched eager",
-                flush=True,
+                capture.replay()
+        torch.cuda.synchronize()
+        assert capture.num_segments == 5
+        # Both layers, both passes: every row selects all its tokens, on rank 0.
+        assert len(records) == 4
+        for record in records:
+            torch.testing.assert_close(record.topk_lens, capture_causal, rtol=0, atol=0)
+            torch.testing.assert_close(
+                record.workspace_indices.sort(dim=-1).values,
+                every_token.sort(dim=-1).values,
+                rtol=0,
+                atol=0,
             )
+            if owned_width:
+                owned = record.dcp_index.local_page_table >= 0
+                assert bool(owned.all()) if rank == 0 else not bool(owned.any())
+                assert record.dcp_index.columns == _CAPTURE_ROWS // _PAGE
+                assert not bool(record.dcp_index.pages.overflow.any())
+            else:
+                assert record.dcp_index is None
+        # The capture batch's index-K writes went to block 1's pages.
+        pool.plane = _plane(keys, virtual_blocks, placement, device)
 
-        # The owned width keeps every row's selection.
-        on, off = selections.values()
-        for (on_layers, causal), (off_layers, _) in zip(on, off, strict=True):
-            for got, expected in zip(on_layers, off_layers, strict=True):
+        selections[owned_width] = []
+        for prefill, batch_table, first_row in batches:
+            live_rows = sum(new for _, new in prefill)
+            rows_of_q = slice(first_row, first_row + live_rows)
+            slots = _extend_slots(batch_table, prefill).to(device)
+            positions = torch.cat(
+                [torch.arange(p, p + n, device=device) for p, n in prefill]
+            )
+            hidden = torch.cat((keys[slots], weights[rows_of_q]), dim=1)
+            q_norm = q[rows_of_q].reshape(live_rows, -1)
+            latent = torch.zeros_like(static_latent[:live_rows])
+            causal = _prefill_rows(prefill, device)[1]
+
+            # Pad as PrefillGraph.replay: filler past live rows, bucket token count.
+            backend.begin(batch_table, prefill, device)
+            live = extend_ctx(backend, pool, prefill)
+            static_positions[:live_rows].copy_(positions)
+            static_positions[live_rows:].zero_()
+            static_hidden[:live_rows].copy_(hidden)
+            static_hidden[live_rows:].fill_(1e4)
+            static_q_norm[:live_rows].copy_(q_norm)
+            static_q_norm[live_rows:].fill_(1e4)
+            padded = dataclasses.replace(live, input_num_tokens=_CAPTURE_ROWS)
+            records.clear()
+            with torch.no_grad(), active_forward(padded):
+                capture.replay(valid_rows=live_rows)
+            torch.cuda.synchronize()
+            replayed, replayed_output = list(records), output.clone()
+
+            # The same layers eagerly over the live rows.
+            backend.begin(batch_table, prefill, device)
+            records.clear()
+            with torch.no_grad():
+                eager_output = forward(
+                    positions,
+                    hidden,
+                    q_norm,
+                    latent,
+                    extend_ctx(backend, pool, prefill),
+                )
+            torch.cuda.synchronize()
+            eager = list(records)
+
+            assert len(replayed) == len(eager) == 2
+            for got, expected in zip(replayed, eager, strict=True):
                 _assert_same_sets(
                     (got.workspace_indices, got.topk_lens),
                     (expected.workspace_indices, expected.topk_lens),
                     causal,
                 )
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
-    finally:
-        dist.destroy_process_group()
+            torch.testing.assert_close(
+                replayed_output[:live_rows], eager_output, rtol=0, atol=0
+            )
+            assert not bool(replayed_output[live_rows:].any())
+            if owned_width:
+                # Planned once at the owned width; the next layer reuses it.
+                index = replayed[0].dcp_index
+                width = -(-max(p + n for p, n in prefill) // _PAGE)
+                assert replayed[1].dcp_index is index
+                assert index.columns == min(backend.prefill_index_columns(), width)
+                assert not bool(index.pages.overflow.any())
+            else:
+                assert replayed[0].dcp_index is None
+            selections[owned_width].append((replayed, causal))
+        print(
+            f"rank {rank}/{degree}: owned_width={owned_width} padded replays "
+            "matched eager",
+            flush=True,
+        )
+
+    # The owned width keeps every row's selection.
+    on, off = selections.values()
+    for (on_layers, causal), (off_layers, _) in zip(on, off, strict=True):
+        for got, expected in zip(on_layers, off_layers, strict=True):
+            _assert_same_sets(
+                (got.workspace_indices, got.topk_lens),
+                (expected.workspace_indices, expected.topk_lens),
+                causal,
+            )
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
 
 
 @pytest.mark.parametrize("degree", [2, 4])
-def test_k31_kvp_prefill_padded_replay_matches_eager(tmp_path, degree):
+def test_k31_kvp_prefill_padded_replay_matches_eager(ranks, degree):
     """Two Kimi-K3.1 DSA layers' breaks captured in a breakable prefill graph
     over a 2048-row bucket from the capture batch, whose pages all sit on
     rank 0's block, then replayed padded for live prefills above and below
@@ -1385,9 +1315,6 @@ def test_k31_kvp_prefill_padded_replay_matches_eager(tmp_path, degree):
 
     if not current_platform().is_hopper_plus:
         pytest.skip("the DeepGEMM index scorer requires NVIDIA Hopper or newer")
-    mp.spawn(
-        _padded_replay_worker,
-        args=(degree, f"file://{tmp_path / 'rendezvous'}"),
-        nprocs=degree,
-        join=True,
-    )
+    ranks.run(degree, _padded_replay_case)
+    # The case set the process's indexer prefill budget.
+    ranks.close()
