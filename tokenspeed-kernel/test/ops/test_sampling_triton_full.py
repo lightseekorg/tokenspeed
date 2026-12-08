@@ -66,6 +66,7 @@ def test_verify_chain_target_sampled_prefix_compare(device: str) -> None:
         candidates,
         target_sampled,
         write_rejected_targets=False,
+        count_bonus_token=False,
     )
 
     torch.testing.assert_close(
@@ -89,6 +90,42 @@ def test_verify_chain_target_sampled_prefix_compare(device: str) -> None:
         )
 
 
+def test_verify_chain_target_sampled_counts_the_bonus_token(device: str) -> None:
+    """With ``count_bonus_token`` the lengths are the tokens each chain emits
+    (its accepted drafts plus the bonus token); the tokens and indices are
+    those of a caller that adds the bonus token itself."""
+    generator = torch.Generator().manual_seed(0)
+    bs, n = 9, 5
+    candidates = torch.randint(0, 3, (bs, n), generator=generator, dtype=torch.int32)
+    target_sampled = torch.randint(0, 3, (bs * n,), generator=generator)
+    # One chain accepts every draft, one rejects its first.
+    target_sampled.view(bs, n)[0, : n - 1] = candidates[0, 1:]
+    target_sampled.view(bs, n)[1, 0] = candidates[1, 1] + 1
+    candidates, target_sampled = candidates.to(device), target_sampled.to(device)
+
+    def run(count_bonus_token: bool):
+        predicts = torch.full((bs * n,), -1, dtype=torch.int32, device=device)
+        accept_index = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+        accept_length = torch.full((bs,), -1, dtype=torch.int32, device=device)
+        verify_chain_target_sampled(
+            predicts,
+            accept_index,
+            accept_length,
+            candidates,
+            target_sampled,
+            write_rejected_targets=True,
+            count_bonus_token=count_bonus_token,
+        )
+        return predicts, accept_index, accept_length
+
+    drafts_only, with_bonus = run(False), run(True)
+
+    assert drafts_only[2].tolist() == [n - 1, 0, 1, 0, 1, 0, 0, 0, 0]
+    assert torch.equal(with_bonus[2], drafts_only[2] + 1)
+    assert torch.equal(with_bonus[0], drafts_only[0])
+    assert torch.equal(with_bonus[1], drafts_only[1])
+
+
 def test_chain_verifier_reuses_compile_after_one_token_offset(device: str) -> None:
     width = 8
     storage = torch.arange(width + 1, dtype=torch.int32, device=device)
@@ -106,6 +143,7 @@ def test_chain_verifier_reuses_compile_after_one_token_offset(device: str) -> No
             window.view(1, width),
             targets,
             write_rejected_targets=False,
+            count_bonus_token=False,
         )
 
     kernel = verify._verify_chain_target_sampled_kernel

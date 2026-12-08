@@ -92,6 +92,43 @@ def test_round_continues_from_each_requests_last_verified_row(
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("num_extends", [0, 2])
+def test_round_continues_a_stopped_request_from_one_row(device, num_extends):
+    """A stopped request accepted nothing; it starts the round as if it had
+    accepted one row, so none of its indices leaves its own rows. An extend
+    request's entry is not read."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    verified, accepts, slots, cached, seq_lens = _inputs(6, num_extends, 4, device, 1)
+    accepts[:num_extends] = 0
+    accepts[num_extends] = 0
+    accepts[-1] = 0
+    floored = accepts.clamp(min=1)
+
+    def run(lengths):
+        return prepare_draft_round(
+            verified,
+            lengths,
+            slots,
+            cached,
+            seq_lens,
+            num_extends=num_extends,
+            rows_per_request=4,
+            num_prefill_rows=7,
+            window=4,
+        )
+
+    expected = _expected(
+        (verified, floored, slots, cached, seq_lens), num_extends, 4, 7, 4
+    )
+    for lengths in (accepts, floored):
+        next_tokens, frontier, gather_ids = run(lengths)
+        assert next_tokens.tolist() == expected[0]
+        assert frontier.tolist() == expected[1]
+        assert gather_ids.tolist() == expected[2]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_round_fills_a_slice_of_a_fixed_window_and_reads_int64(device):
     """A captured graph's window is a slice of a larger buffer; the rows past
     the batch stay as they were."""

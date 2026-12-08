@@ -77,7 +77,9 @@ request's cache length plus its accepted tokens) and, per decode request, the
 forward row its last accepted token came from (`num_prefill_rows` plus its
 row among the decode rows). CUDA runs one Triton launch with every count a
 runtime argument; other devices run the same integer arithmetic as tensor
-ops. Accepted counts are at least 1 and at most `rows_per_request`.
+ops. Accepted counts are at most `rows_per_request`; a count below 1 (a
+stopped request, which keeps no token) is read as 1, so the request still
+indexes a row of its own.
 
 # K-row lengths
 

@@ -653,6 +653,7 @@ class _VerifyBatch:
             self.candidates,
             target,
             write_rejected_targets=False,
+            count_bonus_token=False,
         )
         return predicts, accept_index, accept_length
 
@@ -948,6 +949,7 @@ def test_chain_row_decisions_reproduce_exact_match_verify(device: str) -> None:
                 candidates.to(device),
                 target.to(device),
                 write_rejected_targets=False,
+                count_bonus_token=False,
             )
         batch_outputs.append((predicts, accept_index, accept_length))
     for got, want in zip(*batch_outputs):

@@ -569,6 +569,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             candidates=candidates.to(torch.int32),
             target_sampled=target_sampled,
             write_rejected_targets=False,
+            count_bonus_token=False,
         )
 
         accept_length += 1

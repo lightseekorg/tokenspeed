@@ -71,6 +71,8 @@ def _prepare_draft_round_kernel(
     live = requests < batch_size
     decode = live & (requests >= num_extends)
     accepted = tl.load(accept_lengths_ptr + requests, mask=decode, other=1).to(tl.int64)
+    # A request that accepted nothing had stopped: it continues from one row.
+    accepted = tl.maximum(accepted, 1)
     # A decode request's last accepted row among the decode requests' rows.
     decode_index = (requests - num_extends).to(tl.int64)
     last_row = decode_index * rows_per_request - 1 + accepted
@@ -108,7 +110,7 @@ def _prepare_draft_round_torch(
     next_tokens[:num_extends] = verified_ids[:num_extends, None]
     if batch_size == num_extends:
         return
-    accepted = accept_lengths[num_extends:].to(torch.int64)
+    accepted = accept_lengths[num_extends:].to(torch.int64).clamp(min=1)
     last_rows = (
         torch.arange(batch_size - num_extends, device=seq_lens.device)
         * rows_per_request
@@ -149,7 +151,9 @@ def prepare_draft_round(
         verified_ids: ``[num_extends + decodes * rows_per_request]`` integer
             verified tokens.
         accept_lengths: ``[batch]`` integer accepted rows of every decode
-            request, in ``[1, rows_per_request]``; extend entries are unused.
+            request, at most ``rows_per_request``; a request that accepted
+            none (it had stopped) continues as if it had accepted one, so
+            its indices stay in its rows. Extend entries are unused.
         req_pool_indices: ``[batch]`` int64 state slot of every request.
         valid_cache_lengths: ``[pool]`` int32 cache lengths before this
             forward's accepted tokens joined them.
@@ -167,10 +171,11 @@ def prepare_draft_round(
         ``[batch, window]`` int32 next verify window with every column the
         request's last verified token (``next_tokens_out`` when given);
         ``[batch]`` accepted lengths in ``seq_lens``' dtype (the extend
-        requests' ``seq_lens``, ``valid_cache_lengths + accept_lengths`` of
-        the decode requests); and ``[batch - num_extends]`` int64 input rows
-        the decode requests keep in the draft's first step
-        (``num_prefill_rows`` plus the request's last accepted row).
+        requests' ``seq_lens``, ``valid_cache_lengths`` plus the accepted
+        rows, at least one, of the decode requests); and
+        ``[batch - num_extends]`` int64 input rows the decode requests keep
+        in the draft's first step (``num_prefill_rows`` plus the request's
+        last accepted row).
 
     Raises:
         ValueError: A tensor is not the shape, dtype or layout the launch
