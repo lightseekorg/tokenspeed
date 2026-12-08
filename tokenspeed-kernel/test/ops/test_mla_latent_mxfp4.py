@@ -643,7 +643,7 @@ def _check_projected(out, q, cache, topk_slots, topk_lens, scale, weight, gate):
 
 
 @_gfx950
-@pytest.mark.parametrize("tokens", [1, 4, 16, 32, 64, 128])
+@pytest.mark.parametrize("tokens", [1, 4, 16, 32, 64, 128, 200, 256])
 @pytest.mark.parametrize("gated", [False, True])
 def test_gluon_decode_projected_value_matches_unfused_and_fp32(tokens, gated):
     from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
@@ -791,7 +791,7 @@ def test_gluon_decode_projected_value_refuses_other_sizes():
     assert not supported(heads=16)  # not Kimi TP8's projection
     assert not supported(value=64)
     assert supported(tokens=128)  # four key splits
-    assert not supported(tokens=256)  # two key splits: the unfused path is faster
+    assert supported(tokens=256)  # two key splits
     assert not supported(tokens=600)  # one key split: nothing to merge
     assert not supported(topk=64)  # one tile: one split
 

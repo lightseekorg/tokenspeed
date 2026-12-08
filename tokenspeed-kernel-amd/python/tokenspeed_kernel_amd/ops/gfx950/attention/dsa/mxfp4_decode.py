@@ -615,16 +615,20 @@ def _mxfp4_sparse_decode_kernel(
 
 def mxfp4_sparse_mla_decode_num_kv_splits(tokens: int, heads: int, topk: int) -> int:
     """Key splits per row of a decode launch, at least one 128-key tile a
-    split: one CTA per CU for the smallest grids, two (the kernel's LDS
-    occupancy) once 32 head groups share the merge's cost. Measured at Kimi
-    TP8 (12 heads a rank, top-k 2048) on MI355X: 16 splits for 1-32 rows, 8
-    for 64 rows, 4 for 128 rows."""
+    split. The CTA budget is one a CU for the smallest grids, two (the
+    kernel's LDS occupancy) once 32 head groups share the merge's cost; a
+    split costs its tile count, so of the split counts within the budget the
+    fewest that reach the smallest ``ceil(tiles / splits)`` win (more splits
+    only add partials to merge). At Kimi TP8 (12 heads a rank, top-k 2048)
+    on MI355X: 16 splits at 1, 16 and 32 rows, 8 at 24 and 48-64, 4 at
+    96-128, 3 at 160, 2 at 192-256, 1 past 256."""
     tiles = triton.cdiv(topk, _TILE_K)
     base_ctas = tokens * triton.cdiv(heads, _BLOCK_H)
     target_ctas = (
         2 * _GFX950_COMPUTE_UNITS if base_ctas >= 32 else _GFX950_COMPUTE_UNITS
     )
-    return max(1, min(tiles, _MAX_SPLITS, triton.cdiv(target_ctas, base_ctas)))
+    budget = max(1, min(tiles, _MAX_SPLITS, target_ctas // max(base_ctas, 1)))
+    return triton.cdiv(tiles, triton.cdiv(tiles, budget))
 
 
 def _check_decode_inputs(
@@ -912,8 +916,14 @@ def _projected_value_block(
     choice (a token a program with the narrowest value block whose programs
     fit one a CU, else two tokens a program) restricted to the blocks whose
     staged partials fit the LDS with at least four partial rows a program
-    (one a warp). None when no block fits."""
-    candidates = []
+    (one a warp). None when no block fits.
+
+    From 32 tokens the widest token block that keeps eight token blocks a
+    head (192 programs) goes first: a program stages its head's 64 value
+    columns (64 KB) once for all its tokens, and with one or two tokens a
+    program those re-reads dominated the merge (14.0 us vs 6.6 us at 128
+    rows, 8.2 vs 5.5 at 64, 6.6 vs 5.0 at 32 on MI355X)."""
+    candidates = [(block_t, 64) for block_t in (16, 8, 4) if tokens >= 8 * block_t]
     for block_n in (32, 64):
         if _PROJECT_HEADS * tokens * (_PROJECT_VALUE_DIM // block_n) <= (
             _GFX950_COMPUTE_UNITS
@@ -942,12 +952,11 @@ def gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950(
 ) -> bool:
     """Whether :func:`launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950`
     serves a decode of this size: Kimi TP8's value projection (12 heads of
-    128 values over the 512-channel latent) after at least four key splits
-    whose BF16 partials fit the projected reduction's LDS. With two or three
-    splits (more than 128 rows) the merge has too few partial rows a program
-    to hide the value GEMM, and the fused launch measured slower than the
-    unfused reduce + GEMM on MI355X (103 us vs 94 us at 256 rows). Host
-    values only."""
+    128 values over the 512-channel latent) after at least two key splits
+    whose BF16 partials fit the projected reduction's LDS. With the wide
+    token blocks of ``_projected_value_block`` the fused launch beats the
+    unfused reduce + GEMM at every split count it takes on MI355X (74 us vs
+    83 us at 256 rows, 2 splits). Host values only."""
     if (
         tokens < 1
         or (heads, value_head_dim, kv_lora_rank)
@@ -957,7 +966,7 @@ def gluon_mxfp4_sparse_mla_decode_projected_value_supported_gfx950(
         return False
     splits = mxfp4_sparse_mla_decode_num_kv_splits(tokens, heads, topk)
     return (
-        splits >= 4
+        splits >= 2
         and _projected_value_block(tokens, triton.next_power_of_2(splits), 2)
         is not None
     )

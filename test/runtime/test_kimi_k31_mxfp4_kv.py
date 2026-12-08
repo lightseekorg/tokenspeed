@@ -328,7 +328,7 @@ def test_a_decode_prologue_hands_the_dsa_decode_its_packed_query(mode):
         (1, 12, 1, True),
         (64, 12, 1, True),
         (128, 12, 1, True),
-        (256, 12, 1, False),  # two key splits: the unfused merge is faster
+        (256, 12, 1, True),  # two key splits
         (600, 12, 1, False),  # one key split: the decode returns the latent
         (4, 16, 1, False),  # not the projected reduction's Kimi TP8 shape
         (4, 12, 2, False),
