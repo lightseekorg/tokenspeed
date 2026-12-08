@@ -140,6 +140,7 @@ register_kernel(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
     priority=Priority.PERFORMANT,
+    features=frozenset({"num_token_non_padded"}),
     traits={"supports_output_buffers": frozenset({True})},
 )
 def triton_minimax_sigmoid_bias_topk(
@@ -151,6 +152,7 @@ def triton_minimax_sigmoid_bias_topk(
     normalize_topk_weights: bool,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused single-kernel routing via the minimax biased-topk Triton kernel.
 
@@ -158,6 +160,9 @@ def triton_minimax_sigmoid_bias_topk(
     expert group; the multi-launch torch reference costs ~3x on NVIDIA
     (40us vs 13us at [1, 896] topk=16). ``hidden_states`` is only shape-
     validated by the kernel wrapper, so the logits stand in for it.
+
+    ``num_token_non_padded`` is an optional [1] INT32 device count of leading
+    rows to route; later rows get ids -1 and weights 0. None routes every row.
     """
     if out is not None and not normalize_topk_weights and out[0].dtype != torch.float32:
         raise ValueError(
@@ -174,6 +179,7 @@ def triton_minimax_sigmoid_bias_topk(
         topk_group=1,
         num_fused_shared_experts=0,
         routed_scaling_factor=routed_scaling_factor,
+        num_token_non_padded=num_token_non_padded,
         weights_dtype=weights_dtype if normalize_topk_weights else torch.float32,
         out=out,
     )
@@ -215,6 +221,7 @@ def _invoke_packed(
     weights_dtype: torch.dtype,
     logical_to_physical_map: torch.Tensor | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch the packed K3 specialist after layout/dtype adapters.
 
@@ -238,6 +245,7 @@ def _invoke_packed(
         weights_dtype=weights_dtype,
         enable_pdl=pdl_enabled(),
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -252,6 +260,7 @@ _PACKED_SIGNATURES = format_signatures("router_logits", "dense", {torch.float32}
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_PACKED_SIGNATURES,
     priority=Priority.SPECIALIZED,
+    features=frozenset({"num_token_non_padded"}),
     traits={
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
@@ -267,6 +276,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
     normalize_topk_weights: bool,
     weights_dtype: torch.dtype,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed top-16 weights and ids for FP32 ``[tokens, 896]`` logits.
 
@@ -283,6 +293,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -294,6 +305,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_PACKED_SIGNATURES,
     priority=Priority.SPECIALIZED,
+    features=frozenset({"num_token_non_padded"}),
     traits={
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
@@ -310,6 +322,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
     logical_to_physical_map: torch.Tensor,
     weights_dtype: torch.dtype,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed top-16 weights and ids for FP32 ``[tokens, 896]`` logits.
 
@@ -327,6 +340,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
         logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
