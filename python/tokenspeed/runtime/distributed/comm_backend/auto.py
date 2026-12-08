@@ -850,6 +850,14 @@ class AutoBackend(CommBackend):
         # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
         if group in self._broadcasts:
             return self._broadcasts[group].cap_bytes >= cap_bytes
+        if (
+            current_platform().is_cdna4
+            and len(group) in (4, 8)
+            and not self._group_spans_nodes(group)
+            and not self._force_deterministic_rsag()
+        ):
+            # broadcast_from_first_rank routes these groups to Iris.
+            return self._iris.prepare_broadcast(group, cap_bytes)
         if len(group) < 2 or not current_platform().is_nvidia:
             return False
         from tokenspeed_kernel.ops.communication.cute_dsl import (
