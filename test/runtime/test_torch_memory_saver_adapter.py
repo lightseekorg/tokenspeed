@@ -20,6 +20,7 @@
 
 """CPU checks for managed versus resident native allocation scopes."""
 
+import os
 import subprocess
 import sys
 import weakref
@@ -762,6 +763,57 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
             check=True,
             timeout=timeout,
         )
+
+
+def _check_retained_gdn_on_cuda():
+    from test.runtime.test_gdn_deferred_state import case, refresh, run
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    reference = case(False, enable_memory_saver=True)
+    retained = case(True, 9, enable_memory_saver=True, preallocate_workspace=False)
+    with saver.named_region("attention_state"):
+        slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+        frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+        stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+        accepted = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+
+    for _ in range(3):
+        # The first metadata refresh allocates the retained workspace in the
+        # same way as a live eager batch, outside the enclosing startup scope.
+        for _ in range(2):
+            refresh(reference, [1, 2])
+            refresh(retained, [1, 2])
+            expected = run(reference, slots, frontier, stopped, accepted).cpu()
+            actual = run(retained, slots, frontier, stopped, accepted).cpu()
+            torch.testing.assert_close(actual, expected, atol=8e-4, rtol=2e-2)
+            frontier.index_add_(0, slots.long(), accepted)
+        retained.backend.materialize_recurrent_state(None)
+        torch.testing.assert_close(
+            retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
+        )
+
+        records = retained.backend._pending_state.retained_records[:, 1, :4]
+        address, contents = records.data_ptr(), records.cpu()
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert _ordinary_cuda_bytes() == 0
+        saver.resume(tag="weights")
+        assert records.data_ptr() == address
+        torch.testing.assert_close(records.cpu(), contents, atol=0, rtol=0)
+
+    # The subprocess owns these pools. Some Torch builds abort during
+    # interpreter shutdown when they destroy preload-backed MemPools.
+    os._exit(0)
+
+
+def test_retained_gdn_workspace_survives_weights_release():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+        pytest.skip("requires NVIDIA SM90+ with CUDA VMM memory-saver hooks")
+    pytest.importorskip("cutlass")
+    _run_with_cuda_memory_saver(_check_retained_gdn_on_cuda, timeout=300)
 
 
 @pytest.mark.skipif(
@@ -2694,3 +2746,67 @@ def test_dspark_adaptive_budget_buffers_survive_sleep_with_zero_ordinary_bytes()
             check=True,
             timeout=90,
         )
+
+
+def _check_qsa_rowtile_prefill_on_cuda():
+    from tokenspeed_kernel.ops.attention.qsa._cute_dsl.rowtile_prefill import (
+        cute_dsl_qsa_rowtile_prefill,
+    )
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("executor_inputs"):
+        q = torch.zeros((25, 24, 256), device="cuda", dtype=torch.bfloat16)
+        kv = torch.full((48, 2, 256), 2, device="cuda", dtype=torch.float8_e4m3fn)
+        blocks = torch.zeros((25, 1), dtype=torch.int32, device="cuda")
+        positions = torch.arange(25, dtype=torch.int32, device="cuda")
+        pages = torch.tensor([[2, 1]], device="cuda", dtype=torch.int32)
+        out = torch.empty_like(q)
+        cu_q = torch.zeros(2, dtype=torch.int32, device="cuda")
+        seq_lens = torch.empty(1, dtype=torch.int32, device="cuda")
+
+    def forward(rows):
+        cu_q[1] = rows
+        seq_lens.fill_(rows)
+        result = cute_dsl_qsa_rowtile_prefill(
+            q[:rows],
+            kv,
+            kv,
+            blocks[:rows],
+            positions[:rows],
+            pages,
+            cu_q,
+            seq_lens=seq_lens,
+            host_seq_lens=(rows,),
+            extend_lens=(rows,),
+            page_size=16,
+            scale=1 / 16,
+            out=out[:rows],
+        )
+        assert result.data_ptr() == out.data_ptr()
+        assert (result.cpu() == 2).all()
+
+    for rows in (7, 25):
+        forward(rows)
+        live = (
+            q,
+            kv.view(torch.uint8),
+            blocks,
+            positions,
+            pages,
+            cu_q,
+            seq_lens,
+            out[:rows],
+        )
+        snapshots = [(value, value.data_ptr(), value.cpu()) for value in live]
+        _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots)
+        forward(rows)
+
+
+def test_qsa_rowtile_prefill_survives_sleep_and_growth():
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    if not torch.cuda.is_available() or current_platform().arch_version != ArchVersion(
+        10, 7
+    ):
+        pytest.skip("requires SM107 and CUDA VMM memory-saver hooks")
+    _run_with_cuda_memory_saver(_check_qsa_rowtile_prefill_on_cuda, timeout=300)

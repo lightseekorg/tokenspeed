@@ -909,6 +909,7 @@ class ServerArgs:
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
+    gdn_history_capacity: int | None = None
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -3905,6 +3906,30 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if self.gdn_history_capacity is not None:
+            if not self.enable_deferred_gdn_state or not self.enable_replay_ssm:
+                raise ValueError(
+                    "--gdn-history-capacity requires --enable-deferred-gdn-state and ReplaySSM"
+                )
+            width = self.speculative_num_draft_tokens or 1
+            if self.speculative_algorithm is None or width < 2:
+                raise ValueError(
+                    "--gdn-history-capacity requires speculative verification"
+                )
+            if type(
+                self.gdn_history_capacity
+            ) is not int or not width <= self.gdn_history_capacity < (1 << 31):
+                raise ValueError(
+                    "--gdn-history-capacity must fit int32 and cover the verify width"
+                )
+            if (
+                self.speculative_draft_tree
+                or self.decode_monokernel
+                or self.pipeline_parallel_size != 1
+            ):
+                raise ValueError(
+                    "--gdn-history-capacity requires chain verify with one pipeline stage and no monokernel"
+                )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -5918,6 +5943,13 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
             help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
+        )
+        parser.add_argument(
+            "--gdn-history-capacity",
+            type=int,
+            default=ServerArgs.gdn_history_capacity,
+            help="Keep this many GDN recurrent records per request and layer, "
+            "including the verify window. Requires --enable-deferred-gdn-state.",
         )
         parser.add_argument(
             "--disable-replay-ssm",
