@@ -27,7 +27,6 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     torch_gdn_recurrence,
 )
 from tokenspeed_kernel.ops.attention.gdn import (
-    GDN_CHAIN_VERIFY_MAX_TOKENS,
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
     GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
     GdnCheckpointLayout,
@@ -2054,8 +2053,8 @@ def test_gdn_decode_mtp_replay_tree_sizes_match_step_form(
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_gdn_retained_replay_keeps_its_chain_widths(state_dtype):
-    """Retained chains verify 2 to 16 tokens; the wider chunked trees do not widen them."""
+def test_gdn_retained_replay_takes_the_chunked_tree_widths(state_dtype):
+    """Retained chains verify 2 tokens to the chunked tree's size: 16, or 32 on gfx950."""
     widths = {
         w
         for w in range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 2)
@@ -2063,7 +2062,7 @@ def test_gdn_retained_replay_keeps_its_chain_widths(state_dtype):
             torch.bfloat16, state_dtype=state_dtype, verify_width=w
         )
     }
-    assert widths == set(range(2, GDN_CHAIN_VERIFY_MAX_TOKENS + 1))
+    assert widths == set(range(2, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1))
 
 
 @pytest.mark.parametrize(

@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
     gdn_replay_commit,
     gdn_retained_commit,
+    gdn_retained_replay_supported,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
     gdn_chain_verify_kernel,
@@ -74,6 +75,11 @@ _STATE_TOLERANCES = {
         (torch.bfloat16, False, False, 4, 16, 3, (64, 8, 24), (0, 0)),
         (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24), (1, 0)),
         (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24), (0, 1)),
+        # Chains wider than 16 tokens, where the chunked tree verify holds them (gfx950).
+        (torch.bfloat16, False, False, 17, 68, 16, (2, 1, 2), (0, 0)),
+        (torch.float32, False, False, 24, 72, 5, (2, 1, 2), (0, 0)),
+        (torch.bfloat16, False, False, 32, 96, 31, (2, 1, 2), (0, 0)),
+        (torch.bfloat16, False, False, 32, 64, 1, (32, 8, 24), (0, 0)),
     ],
 )
 def test_gdn_retained_history_matches_recurrence_across_rounds(
@@ -86,6 +92,10 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     geometry,
     offsets,
 ):
+    if not gdn_retained_replay_supported(
+        torch.bfloat16, state_dtype=state_dtype, verify_width=verify_width
+    ):
+        pytest.skip(f"no retained verify of {verify_width} tokens on this platform")
     batch_size, heads, value_heads = geometry
     record_offset, value_offset = offsets
     full_rounds = (capacity - initial_accept - verify_width) // verify_width
