@@ -100,7 +100,10 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
 from tokenspeed.runtime.layers.attention.configs.base import resolve_cache_layer_types
-from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+from tokenspeed.runtime.layers.logits_processor import (
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SpeculativeSamplingPools,
@@ -223,6 +226,9 @@ class EagleHarness(Eagle4):
         self._target_done = torch.cuda.Event()
         # Recorded on the round stream behind a round's finalize (its verify_num).
         self._finalize_done = torch.cuda.Event()
+        # The target's logits processor (wire_target): whether its decode
+        # outputs are ones a narrower verify can pad.
+        self._target_logits_processor: LogitsProcessor | None = None
         # The target rows the decode graph being captured verifies (None: eager).
         self._graph_query_tokens: int | None = None
         # The padded batch whose round replay_decode_graph launched, until finish_round.
@@ -298,6 +304,13 @@ class EagleHarness(Eagle4):
             "top_k": torch.ones((max_bs,), dtype=torch.int32, device=device),
         }
         self.runtime_states.init_draft_tree_q(num_nodes, num_slots, num_candidates)
+
+    @override
+    def wire_target(self, target_model: torch.nn.Module) -> None:
+        super().wire_target(target_model)
+        processor = getattr(target_model, "logits_processor", None)
+        if isinstance(processor, LogitsProcessor):
+            self._target_logits_processor = processor
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
@@ -755,12 +768,26 @@ class EagleHarness(Eagle4):
         tree's nodes come first, so the rows past them are never accepted
         and need no forward. Larger batches, chains and platforms with
         device-side graph launch (whose rounds chain on the GPU, so the host
-        never waits for ``verify_num``) verify the full window."""
+        never waits for ``verify_num``) verify the full window. So do attention
+        DP ranks, whose decode graphs are padded globally (the harness has no
+        DP-local graphs): every rank must replay the same width, but each
+        reads its own round's ``verify_num``. And so does a target whose
+        decode logits come as a vocabulary shard or a DP sampling layout
+        plan, which ``pad_verify_rows`` cannot pad."""
         full = bs * self.spec_num_tokens
+        processor = self._target_logits_processor
         if (
             bs != 1
             or self.harness.compute_intensity == "chain_intensity"
             or eagle_harness_device_chain_available()
+            or self.draft_model_runner.mapping.attn.dp_size > 1
+            or (
+                processor is not None
+                and (
+                    processor.sampled_logits_vocab_sharded
+                    or processor.dp_sampling_enabled
+                )
+            )
         ):
             return (full,)
         return tuple(w for w in _VERIFY_WIDTH_BUCKETS if w < full) + (full,)

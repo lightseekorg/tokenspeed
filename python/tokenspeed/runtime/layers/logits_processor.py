@@ -499,6 +499,12 @@ class LogitsProcessor(nn.Module):
             )
         self.do_argmax = True
 
+    @property
+    def sampled_logits_vocab_sharded(self) -> bool:
+        """Whether ``keep_sampled_logits_vocab_sharded`` turned the shard on:
+        ``forward`` then returns the sampled rows as ``vocab_shard``."""
+        return self._sampled_shard_start is not None
+
     def sampled_shard_dtype(self, lm_head: VocabParallelEmbedding) -> torch.dtype:
         """The dtype of the shard logits ``sampled_vocab_shard`` hands the sampler: the head's projection dtype."""
         return lm_head.weight.dtype

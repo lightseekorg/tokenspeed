@@ -38,6 +38,7 @@ import random
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402
@@ -100,6 +101,7 @@ from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
     AttentionBackend,
 )
 from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
+    LogitsProcessor,
     LogitsProcessorOutput,
 )
 from tokenspeed.runtime.models.llama_eagle4 import (  # noqa: E402
@@ -783,6 +785,65 @@ def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) 
         drafter_module, "eagle_harness_device_chain_available", lambda: True
     )
     assert drafter.decode_graph_query_capacities(1) == (NODES,)
+    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+
+
+def _target_logits_processor(
+    *, vocab_sharded: bool, dp_sampling: bool
+) -> LogitsProcessor:
+    """The target's logits processor, its decode outputs a vocabulary shard
+    (``keep_sampled_logits_vocab_sharded``) or a DP sampling layout plan as
+    asked."""
+    processor = LogitsProcessor(
+        LlamaConfig(vocab_size=VOCAB, hidden_size=HIDDEN),
+        tp_rank=0,
+        tp_size=1,
+        tp_group=(0,),
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    if vocab_sharded:
+        processor._sampled_shard_start = 0
+    processor.dp_sampling_enabled = dp_sampling
+    return processor
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "attn_dp_size, vocab_sharded, dp_sampling, capacities",
+    [
+        (1, False, False, (8, 16, NODES)),
+        # Globally padded attention DP: every rank must replay one width.
+        (2, False, False, (NODES,)),
+        # Decode logits pad_verify_rows cannot pad.
+        (1, True, False, (NODES,)),
+        (1, False, True, (NODES,)),
+    ],
+)
+def test_one_request_verifies_the_full_window_where_widths_cannot_narrow(
+    tmp_path, attn_dp_size, vocab_sharded, dp_sampling, capacities
+) -> None:
+    """One request keeps the full window under attention data parallelism
+    (each rank would pick its width from its own round's ``verify_num``,
+    while the globally padded graphs' collectives need one width on every
+    rank) and for a target whose decode logits come as a vocabulary shard
+    or a DP sampling layout plan, which a narrower verify cannot pad."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    drafter.draft_model_runner.mapping = Mapping(
+        rank=0, world_size=attn_dp_size, attn_dp_size=attn_dp_size
+    )
+    drafter.wire_target(
+        SimpleNamespace(
+            logits_processor=_target_logits_processor(
+                vocab_sharded=vocab_sharded, dp_sampling=dp_sampling
+            )
+        )
+    )
+    assert drafter.decode_graph_query_capacities(1) == capacities
     assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
 
 
