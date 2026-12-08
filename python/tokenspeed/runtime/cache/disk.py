@@ -35,6 +35,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import torch
+
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
 
@@ -58,7 +60,7 @@ class DiskTierTuning:
         write_queue_depth: Of those, at most this many cleaning writes.
         max_io_bytes: Longer ranges are issued as several requests.
         max_operations: Disk operations in flight, reads and writes.
-        max_blocks_per_operation: Blocks one operation moves.
+        max_blocks_per_operation: Blocks one operation moves, from 1 to 1,048,576.
         host_blocks_fraction: The share of Host L2 blocks Disk operations
             may hold at once, counted in the densest group's blocks.
         write_host_blocks_fraction: Of those, the share cleaning writes may
@@ -95,6 +97,37 @@ class DiskTierTuning:
     min_clean_tokens: int = 0
     require_reuse_for_cleaning: bool = False
 
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("queue_depth", self.queue_depth),
+            ("write_queue_depth", self.write_queue_depth),
+            ("max_io_bytes", self.max_io_bytes),
+            ("max_operations", self.max_operations),
+            ("max_blocks_per_operation", self.max_blocks_per_operation),
+            ("max_queued_cleanings", self.max_queued_cleanings),
+            ("min_prefetch_tokens", self.min_prefetch_tokens),
+            ("wait_timeout_ms", self.wait_timeout_ms),
+            ("ready_timeout_ms", self.ready_timeout_ms),
+            ("push_ring_mb", self.push_ring_mb),
+            ("min_clean_tokens", self.min_clean_tokens),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"{name} must be an integer")
+        if not 1 <= self.max_blocks_per_operation <= (1 << 20):
+            raise ValueError("max_blocks_per_operation must be in [1, 1048576]")
+        for name, value in (
+            ("host_blocks_fraction", self.host_blocks_fraction),
+            ("write_host_blocks_fraction", self.write_host_blocks_fraction),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value <= 1
+            ):
+                raise ValueError(f"{name} must be a number in (0, 1]")
+        if not isinstance(self.require_reuse_for_cleaning, bool):
+            raise ValueError("require_reuse_for_cleaning must be a boolean")
+
     @classmethod
     def from_json(cls, text: str | None) -> DiskTierTuning:
         """Parse ``--disk-tier-config``; an unknown key is refused."""
@@ -113,10 +146,6 @@ class DiskTierTuning:
             raise ValueError(
                 f"max_io_bytes must be a positive multiple of {DIRECT_IO_ALIGNMENT}"
             )
-        if not 0 < tuning.host_blocks_fraction <= 1:
-            raise ValueError("host_blocks_fraction must be in (0, 1]")
-        if not 0 < tuning.write_host_blocks_fraction <= 1:
-            raise ValueError("write_host_blocks_fraction must be in (0, 1]")
         if tuning.push_ring_mb <= 0:
             raise ValueError("push_ring_mb must be positive")
         if tuning.min_clean_tokens < 0:
@@ -173,6 +202,7 @@ class DiskSettings:
         write_bytes_per_second: The write budget.
         host_buffer: The Host pool's address.
         host_buffer_bytes: Its size.
+        host_owner: The Host pool tensor whose storage is retained by the executor.
         groups: Per cache group, ``(packing, block_bytes, shard_count)``.
         lcm_block_bytes: One Host (and Disk) parent's bytes.
         num_host_lcm_blocks: Host parents, the null block excluded.
@@ -193,6 +223,7 @@ class DiskSettings:
     write_bytes_per_second: int
     host_buffer: int
     host_buffer_bytes: int
+    host_owner: torch.Tensor
     groups: tuple[tuple[int, int, int], ...]
     lcm_block_bytes: int
     num_host_lcm_blocks: int
@@ -227,9 +258,7 @@ def disk_settings(
     Args:
         server_args: The resolved server arguments.
         tuning: ``--disk-tier-config``.
-        host_storage: The Host pool, laid out with ``DIRECT_IO_ALIGNMENT``;
-            the caller keeps it for the process, since the executor
-            addresses it by pointer.
+        host_storage: The Host pool, laid out with ``DIRECT_IO_ALIGNMENT``.
         ownership: The Host pool's block owners: each group's shard count
             and this rank among a sharded group's owners.
         global_rank: This rank's global rank, which names its file.
@@ -250,6 +279,7 @@ def disk_settings(
         write_bytes_per_second=server_args.disk_tier_write_mbps * 1_000_000,
         host_buffer=int(host_storage.host_buffer.data_ptr()),
         host_buffer_bytes=int(host_storage.host_buffer_bytes),
+        host_owner=host_storage.host_buffer,
         groups=tuple(
             (int(packing), int(block_bytes), int(shards))
             for packing, block_bytes, shards in zip(

@@ -1524,9 +1524,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         slots = self.cache_slots(
             V41_COMPRESSOR_TAIL_GROUP_ID, positions, request_indices, forward_mode
         )
-        if content.is_cuda:
-            from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import dsv41
 
+        if dsv41.has_compressor_kernel(content):
             dsv41.compressor_tail_scatter(content, scores, tail, slots)
         else:
             live = slots >= 0
@@ -1574,9 +1574,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # Read before any writes: a scheduler-reused tail page must not destroy
         # the odd-prefix input needed by the first completed pair in this chunk.
         tail = self.cache_pool.compressor_tail(owner)
-        if content.is_cuda:
-            from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import dsv41
 
+        use_kernels = dsv41.has_compressor_kernel(content)
+        if use_kernels:
             pooled = dsv41.compressor_pool(
                 content,
                 scores,
@@ -1608,13 +1609,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 pooled[start:stop] = (
                     weights[:, 0] * prior_content + weights[:, 1] * content[start:stop]
                 ).masked_fill(~active[start:stop, None], 0)
-        if not content.is_cuda and norm_weight is not None:
+        if not use_kernels and norm_weight is not None:
             normalized = pooled.to(torch.bfloat16).float()
             normalized = normalized * torch.rsqrt(
                 normalized.square().mean(-1, keepdim=True) + norm_eps
             )
             pooled = (normalized * norm_weight.float()).to(torch.bfloat16)
-        if content.is_cuda:
+        if use_kernels:
             dsv41.compressor_tail_scatter(content, scores, tail, write_slots)
         else:
             live = write_slots >= 0
@@ -2813,6 +2814,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     def _decode_schedule(self, swa_lens, global_lens):
         from tokenspeed_kernel.ops.attention import dsv41
 
+        from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
+
         # The native schedule is a function of the per-request lengths, so
         # layers that read the same length tensors within one forward share
         # one producer and its GPU work runs once. Every forward starts from
@@ -2825,7 +2828,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         schedule = dsv41.new_attention_schedule()
         if schedule is not None:
             self._decode_schedules[key] = (swa_lens, global_lens, schedule)
-            if torch.cuda.is_current_stream_capturing():
+            if is_current_stream_capturing(swa_lens.device):
                 self._decode_schedule_keepalive.append(schedule)
         return schedule
 

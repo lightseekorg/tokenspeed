@@ -573,7 +573,9 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
             for (const auto& key : history) {
                 complete &= coordinator.GroupPrefixIndex(key.group_id).Contains(device, key);
             }
-            EXPECT_EQ(coordinator.GetBoundaryEventStatus(boundary, tail_tokens).device_publishable, complete);
+            EXPECT_EQ(
+                coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable,
+                complete);
         };
         const auto store = [&](BlockPool& pool, const CacheKey& key) {
             auto block = pool.AcquireBlock(key.group_id);
@@ -588,10 +590,10 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
         };
         const auto remove = [&](const CacheKey& key) { remove_from(device, key); };
         check();
-        EXPECT_FALSE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens).host_publishable);
+        EXPECT_FALSE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).host_publishable);
         for (const auto& key : history) store(host, key);
         check();  // Host history must not satisfy Device publication.
-        const auto on_host = coordinator.GetBoundaryEventStatus(boundary, tail_tokens);
+        const auto on_host = coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true);
         EXPECT_TRUE(on_host.host_publishable) << "complete Host history publishes on the Host medium";
         EXPECT_TRUE(on_host.retains_descriptor) << "a Host entry keeps the descriptor";
         const CacheKey state{.group_id = 2, .content_hash = boundary.content_hash};
@@ -603,7 +605,8 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
             store(device, key);
             check();
         }
-        EXPECT_TRUE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens).device_publishable);
+        EXPECT_TRUE(
+            coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable);
         remove(state);
         remove(swa);
         check();  // Complete history remains publishable without auxiliary state.
@@ -616,7 +619,8 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
         for (const auto& key : history) {
             remove(key);
             check();
-            EXPECT_FALSE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens).device_publishable);
+            EXPECT_FALSE(
+                coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable);
             store(device, key);
             check();
         }
@@ -624,14 +628,15 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
             remove(key);
             check();
         }
-        EXPECT_TRUE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens).retains_descriptor);
+        EXPECT_TRUE(
+            coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).retains_descriptor);
         remove(state);
         remove(swa);
         check();
-        EXPECT_TRUE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens).retains_descriptor)
+        EXPECT_TRUE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).retains_descriptor)
             << "the Host history still holds the boundary";
         for (const auto& key : history) remove_from(host, key);
-        const auto gone = coordinator.GetBoundaryEventStatus(boundary, tail_tokens);
+        const auto gone = coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true);
         EXPECT_FALSE(gone.host_publishable);
         EXPECT_FALSE(gone.retains_descriptor);
     }
