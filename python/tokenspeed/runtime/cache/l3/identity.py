@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import re
+import secrets
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -281,7 +282,9 @@ def checkpoint_id(
     # A live reload can replace files under the same path. Its caller retains
     # the result with the loaded weights for the lifetime of that registration.
     local_fingerprint = (
-        _hash_local_checkpoint if fresh_fingerprint else _local_checkpoint_fingerprint
+        _fresh_local_checkpoint_fingerprint
+        if fresh_fingerprint
+        else _local_checkpoint_fingerprint
     )
     if _is_object_store_uri(model_path):
         object_fingerprint = (
@@ -781,7 +784,9 @@ def _is_local_checkpoint_code(name: str) -> bool:
     return name.endswith(".py")
 
 
-def _local_checkpoint_code_files(model_dir: str) -> tuple[tuple[str, str], ...]:
+def _local_checkpoint_code_files(
+    model_dir: str, onerror: Callable[[OSError], None] | None
+) -> tuple[tuple[str, str], ...]:
     """Return ``(relative posix path, absolute path)`` for local custom code.
 
     Walks package subdirectories so an imported helper such as
@@ -798,7 +803,7 @@ def _local_checkpoint_code_files(model_dir: str) -> tuple[tuple[str, str], ...]:
     seen_real_dirs: set[str] = set()
     filesystem_root = os.path.abspath(os.sep)
     for dirpath, dirnames, filenames in os.walk(
-        model_dir, topdown=True, onerror=None, followlinks=True
+        model_dir, topdown=True, onerror=onerror, followlinks=True
     ):
         real_dir = os.path.realpath(dirpath)
         if real_dir == filesystem_root or real_dir in seen_real_dirs:
@@ -947,7 +952,11 @@ _object_store_checkpoint_fingerprint = functools.cache(_hash_object_store_checkp
 
 
 def _hash_local_checkpoint(
-    model_dir: str, load_format: str, extra_config_json: str
+    model_dir: str,
+    load_format: str,
+    extra_config_json: str,
+    *,
+    onerror: Callable[[OSError], None] | None = None,
 ) -> str:
     """Hash config/index/quant-config bytes and the selected weight files.
 
@@ -970,7 +979,9 @@ def _hash_local_checkpoint(
     hasher = hashlib.sha256()
     try:
         names = tuple(sorted(os.listdir(model_dir)))
-    except OSError:
+    except OSError as exc:
+        if onerror is not None:
+            onerror(exc)
         return hasher.hexdigest()
     extra_config = json.loads(extra_config_json)
     if not isinstance(extra_config, dict):
@@ -978,7 +989,7 @@ def _hash_local_checkpoint(
     selected_weights, extra_weight_files = _selected_weight_targets(
         model_dir, names=names, load_format=load_format, extra_config=extra_config
     )
-    for rel, path in _local_checkpoint_code_files(model_dir):
+    for rel, path in _local_checkpoint_code_files(model_dir, onerror):
         hasher.update(rel.encode())
         _update_file_digest(hasher, path)
     for name in names:
@@ -999,6 +1010,25 @@ def _hash_local_checkpoint(
 
 
 _local_checkpoint_fingerprint = functools.cache(_hash_local_checkpoint)
+
+
+def _fresh_local_checkpoint_fingerprint(
+    model_dir: str, load_format: str, extra_config_json: str
+) -> str:
+    # A loader may read explicit shard names in a search-only directory.
+    # Keep those weights usable without publishing a partial digest to peers.
+    def require_listing(error: OSError) -> None:
+        raise error
+
+    try:
+        return _hash_local_checkpoint(
+            model_dir, load_format, extra_config_json, onerror=require_listing
+        )
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Using a private peer identity for %s: %s", model_dir, exc
+        )
+        return "private-" + secrets.token_hex(32)
 
 
 def _sharded_state_pattern(extra_config: dict) -> str:
@@ -1099,8 +1129,8 @@ def _file_digest(path: str) -> str:
 # value so they still share L3. This is not a git SHA or package version:
 # those would split the store on every non-cache commit while staying
 # 0.1.0 across cache-affecting edits.
-# Isolates this Host-storage contract from earlier producer implementations.
-L3_RUNTIME_COMPAT = "2"
+# Qwen3 now resolves checkpoint names independently of the startup directory.
+L3_RUNTIME_COMPAT = "3"
 
 
 def storage_deployment_id(

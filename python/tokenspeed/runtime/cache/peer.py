@@ -44,6 +44,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from tokenspeed.runtime.cache.l3.identity import L3_RUNTIME_COMPAT
+
 if TYPE_CHECKING:
     from tokenspeed_engine.scheduler import PeerConfig
     from transformers import PretrainedConfig
@@ -450,6 +452,7 @@ def peer_semantic_id(
         return b""
     identity = {
         "format": 2,
+        "runtime_compat": L3_RUNTIME_COMPAT,
         "model": model_namespace,
         "revision": revision if pinned else "",
         "weight_version": version,

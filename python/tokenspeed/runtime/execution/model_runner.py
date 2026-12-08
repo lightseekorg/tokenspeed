@@ -53,6 +53,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     non_unit_kv_scale_message,
     record_non_unit_kv_scales,
 )
+from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.base.weight_update import weight_update_session
 from tokenspeed.runtime.moe.expert_location import (
     build_expert_placement,
@@ -820,12 +821,17 @@ class ModelRunner:
         )
         if not use_safetensors:
             return folder, None, None
+        held = self._disk_reload_shapes
         try:
             shapes = safetensors_tensor_shapes(files)
+            if isinstance(self.model, BaseCausalLM):
+                normalize = self.model.canonical_checkpoint_items
+                if normalize is not None:
+                    shapes = dict(normalize(shapes.items()))
+                    held = dict(normalize(held.items()))
         except ValueError as e:
             return folder, None, str(e)
 
-        held = self._disk_reload_shapes
         # The default loader fills a one-element parameter from any
         # one-element tensor, so those match whatever their shapes.
         mismatched = [

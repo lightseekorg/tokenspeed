@@ -34,6 +34,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shutil
 import sys
 import tempfile
 from datetime import timedelta
@@ -803,6 +804,7 @@ def test_ascend_disk_discard_rejects_duplicate_or_unknown_sources(
         (True, False, None),
         (False, False, None),
         (True, True, None),
+        (False, True, None),
         (False, False, 0),
         (False, False, 1),
     ],
@@ -828,7 +830,7 @@ def test_complete_qwen3_update_restores_fused_and_sharded_storage(
         for name, value in source.items()
     }
     assert model.required_weight_update_names() == (
-        checkpoint_source.keys() - model.weight_discard_redundant_checkpoint_names()
+        source.keys() - model.weight_discard_redundant_checkpoint_names()
     )
     pointers = [parameter.data_ptr() for parameter in model.parameters()]
     with torch.no_grad():
@@ -884,19 +886,95 @@ def test_complete_qwen3_update_restores_fused_and_sharded_storage(
         assert model.lm_head.weight is model.model.embed_tokens.weight
 
 
-@pytest.mark.parametrize("tied", [True, False])
-def test_embedding_complete_restore_rejects_sources_the_loader_cannot_write(tied):
-    model = make_qwen3_model(tied)
-    model.config.name_or_path = "Qwen3-Embedding"
-    for parameter in model.parameters():
-        parameter.data.fill_(0.25)
-    before = [parameter.detach().clone() for parameter in model.parameters()]
-    expected = "unexpected checkpoint weight" if tied else "no checkpoint source"
-    with pytest.raises(ValueError, match=expected):
+@pytest.mark.parametrize("bare", [False, True])
+def test_qwen3_startup_and_reload_use_checkpoint_names_after_relocation(tmp_path, bare):
+    from tokenspeed.runtime.configs.load_config import LoadConfig
+    from tokenspeed.runtime.execution.weight_loader import loaded_peer_checkpoint_id
+    from tokenspeed.runtime.utils.hf_transformers_utils import get_config
+
+    source = qwen3_checkpoint()
+    original, relocated = tmp_path / "qwen", tmp_path / "Qwen3-Embedding"
+    weights = (
+        {name.removeprefix("model."): w for name, w in source.items()}
+        if bare
+        else source
+    )
+    _write_qwen3_checkpoint(original, weights, "safetensors")
+    config = make_qwen3_config(tied=True)
+    config.architectures = ["Qwen3ForCausalLM"]
+    config.save_pretrained(original)
+    shutil.copytree(original, relocated)
+
+    models = []
+    checkpoints = []
+    for path in (original, relocated):
+        model = Qwen3ForCausalLM(
+            get_config(str(path), trust_remote_code=False), Mapping(rank=0)
+        )
+        loader = loader_module.DefaultModelLoader(LoadConfig(load_format="safetensors"))
+        loaded = model.load_weights(
+            loader.get_checkpoint_weights(str(path), None, model, model.mapping)
+        )
+        assert loaded == set(dict(model.named_parameters()))
+        torch.testing.assert_close(model.model.norm.weight, source["model.norm.weight"])
+        models.append(model)
+        runner = _runner(model, path)
+        checkpoints.append(
+            loaded_peer_checkpoint_id(
+                loader.checkpoint_sources, runner.server_args, "safetensors"
+            )
+        )
+        runner.server_args.enable_memory_saver = True
+        runner.server_args.weight_memory_policy = "cpu_backup"
+        runner.server_args.peer_prefix_port = 7100
+        ok, message = runner.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(
+                model_path=str(relocated),
+                load_format="safetensors",
+                weight_version="v1",
+            )
+        )
+        assert ok, message
+        assert runner.peer_checkpoint_id == checkpoints[-1]
+    assert checkpoints[0] == checkpoints[1]
+    for name, parameter in models[0].named_parameters():
+        torch.testing.assert_close(parameter, models[1].get_parameter(name))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_qwen3_rejects_conflicting_aliases_at_startup_and_across_chunks(reverse):
+    model = make_qwen3_model(tied=True)
+    values = [("model.norm.weight", torch.ones(16)), ("norm.weight", torch.zeros(16))]
+    if reverse:
+        values.reverse()
+    with pytest.raises(ValueError, match="Conflicting checkpoint names"):
+        model.load_weights(values)
+    with pytest.raises(ValueError, match="duplicate checkpoint weight"):
         with weight_update_session([model], require_complete=True, cpu_group=None):
-            model.load_weights(qwen3_checkpoint().items())
-    for parameter, previous in zip(model.parameters(), before, strict=True):
-        torch.testing.assert_close(parameter, previous)
+            for item in values:
+                model.load_weights([item])
+
+
+def test_qwen3_reload_checks_shapes_across_namespaces_before_writing(tmp_path):
+    source = qwen3_checkpoint()
+    original, wrong = tmp_path / "original", tmp_path / "wrong"
+    _write_qwen3_checkpoint(original, source, "safetensors")
+    _write_qwen3_checkpoint(
+        wrong,
+        {"embed_tokens.weight": torch.ones(64, 16) * 2, "norm.weight": torch.ones(17)},
+        "safetensors",
+    )
+    model = make_qwen3_model(tied=True)
+    model.load_weights(source.items())
+    runner = _runner(model, original)
+    ok, message = runner.update_weights_from_disk(
+        UpdateWeightFromDiskReqInput(model_path=str(wrong))
+    )
+    assert not ok and "nothing was written" in message
+    assert "'model.norm.weight' has shape [17], but [16]" in message
+    torch.testing.assert_close(
+        model.model.embed_tokens.weight, source["model.embed_tokens.weight"]
+    )
 
 
 @pytest.mark.parametrize("missing", ["self_attn.k_proj.weight", "mlp.up_proj.weight"])
