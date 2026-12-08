@@ -22,9 +22,11 @@
 
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
 
 import pytest
 import tokenspeed_engine.scheduler as ts
+import torch
 
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -369,13 +371,36 @@ def test_large_query_hash_scratch_is_prepaid():
     metadata = dict(plan.workspaces[0].metadata)
     assert metadata["entry_dest"] == 8 * 16 * 2048
     assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 65536
-    smaller = replace(config, queries=8)
-    small_metadata = smaller.metadata_counts()
-    assert small_metadata["hash_keys"] == small_metadata["hash_owners"] == 0
     # The allocator consumes exactly this list, so the global-table mode cannot
     # allocate a separate unbudgeted per-request hash after admission.
     assert metadata == config.metadata_counts()
-    assert config.temporary_bytes() == smaller.temporary_bytes()
+
+
+@pytest.mark.parametrize(
+    "limit,entries",
+    [(229568, 0), (229567, 8 * 32768), (99 * 1024, 8 * 32768)],
+)
+def test_w8_hash_budget_includes_full_cta_scratch(monkeypatch, limit, entries):
+    # Simulate devices with enough room for the entire CTA, one byte too
+    # little, or a lower capacity that cannot even hold the packed table.
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(shared_memory_per_block_optin=limit),
+    )
+    layout, groups, config = geometry()
+    config = replace(
+        config,
+        hot_tokens=8192,
+        reserved_tokens=1032,
+        queries=8,
+        topk=2048,
+        device_rows=8 * 9224,
+    )
+    plan = plan_cache_storage(layout.bind(1), groups, offload=config, device="cuda:0")
+    metadata = dict(plan.workspaces[0].metadata)
+    assert metadata["hash_keys"] == metadata["hash_owners"] == entries
 
 
 def test_history_rows_can_exceed_int32_without_expanding_hot_reads():

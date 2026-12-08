@@ -185,7 +185,7 @@ def cute_dsl_offload_materialize(
     width = topk.shape[-1] * queries
     from tokenspeed_kernel.ops.kvcache.offload import hash_geometry
 
-    size, shared = hash_geometry(queries, topk.shape[-1])
+    size, shared = hash_geometry(queries, topk.shape[-1], device=device.device)
     arrays = (
         topk,
         rids,

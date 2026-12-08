@@ -94,9 +94,12 @@ The allocator and budget planner share per-entry widths, including int64
 
 Shared tables pack a positive 47-bit history ID and a 16-bit owner into a
 64-bit slot. A per-selection cache records the hash slot for miss detection and
-output mapping. `hash_geometry` uses power-of-two tables where they fit and
-allows non-power-of-two shared tables up to 192 KiB for the packed slots.
-Larger geometries use budgeted global tables with int64 keys and int32 owners.
+output mapping. `hash_geometry` prefers a power-of-two table and caps packed
+tables at 24,576 slots. Shared placement charges the packed table, the
+per-selection slot cache, the cached current slots (with alignment), and
+the 128-byte scan scratch against the device's per-CTA opt-in limit. W8 with
+Top-K 2048 uses 229,568 bytes per CTA. If the full allocation does not fit,
+the storage planner budgets a global table with int64 keys and int32 owners.
 Global `entry_dest` separates canonical destinations from the final output.
 Each request's first `miss_counts` pairs hold the compact miss list in
 first-occurrence order. A persistent copy grid reads those counts on the GPU

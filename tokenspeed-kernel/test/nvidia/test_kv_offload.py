@@ -20,6 +20,7 @@
 
 """Runtime row counts must not specialize offload kernels."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -202,10 +203,19 @@ def test_hash_large_union_and_replay(queries, graph_mode):
         assert torch.equal(output[:n].long(), mapped)
 
 
-def test_w8_packed_hash_compacted_copy_graph():
+@pytest.mark.parametrize("low_smem", [False, True])
+def test_w8_hash_compacted_copy_graph(monkeypatch, low_smem):
     queries, topk, hot, stride, dim = 8, 2048, 8192, 9224, 576
     width = queries * topk
-    assert offload.hash_geometry(queries, topk) == (24576, True)
+    if low_smem:
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda device: SimpleNamespace(shared_memory_per_block_optin=99 * 1024),
+        )
+    slots, shared = offload.hash_geometry(queries, topk)
+    if low_smem:
+        assert (slots, shared) == (32768, False)
 
     hits, misses_per_query = 1792, 256
     hit_ids = torch.arange(1, hits + 1, dtype=torch.int64)
@@ -234,8 +244,9 @@ def test_w8_packed_hash_compacted_copy_graph():
     lru = torch.arange(hot, dtype=torch.int32, device="cuda").repeat(2)
     order = torch.empty(hot, dtype=torch.int32, device="cuda")
     free, count = torch.empty_like(rids), torch.empty_like(rids)
-    hash_keys = torch.empty(0, dtype=torch.int64, device="cuda")
-    hash_owners = torch.empty(0, dtype=torch.int32, device="cuda")
+    table_entries = 0 if shared else slots
+    hash_keys = torch.empty(table_entries, dtype=torch.int64, device="cuda")
+    hash_owners = torch.empty(table_entries, dtype=torch.int32, device="cuda")
 
     def step():
         offload.materialize(

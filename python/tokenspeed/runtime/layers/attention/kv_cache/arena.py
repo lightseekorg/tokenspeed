@@ -193,6 +193,7 @@ class CacheArena:
             plan,
             cache_group_specs,
             offload=self.storage_plan.offload,
+            device=device,
         )
         if self.storage_plan != expected_storage:
             raise ValueError("cache physical binding does not match its memory plan")

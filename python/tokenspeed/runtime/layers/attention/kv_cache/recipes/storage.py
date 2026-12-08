@@ -138,6 +138,7 @@ def compute_offload_capacity(
     device_budget_bytes: int,
     max_lcm_blocks: int,
     probe_lcm_blocks: int | None,
+    device=None,
 ) -> tuple[int, KVOffloadConfig]:
     """Compute history capacity after reserving every configured hot partition.
 
@@ -148,7 +149,9 @@ def compute_offload_capacity(
     Returns the history LCM block count (excluding the null parent) and the
     offload configuration with page-aligned device rows. No buffers are allocated.
     """
-    unit = plan_cache_storage(layout.bind(1), group_specs, offload=offload)
+    unit = plan_cache_storage(
+        layout.bind(1), group_specs, offload=offload, device=device
+    )
     specs = {s.group_id: s for s in group_specs}
     alignment = lcm(
         *(
@@ -192,6 +195,7 @@ def plan_cache_storage(
     group_specs: tuple[CacheGroupSpec, ...],
     *,
     offload: KVOffloadConfig | None,
+    device=None,
 ) -> CacheStoragePlan:
     """Bind placements and exact persistent allocations; validate row geometry."""
     if offload is None:
@@ -266,7 +270,7 @@ def plan_cache_storage(
                         // spec.rows_per_page
                     )
                     * spec.rows_per_page,
-                    tuple(offload.metadata_counts().items()),
+                    tuple(offload.metadata_counts(device=device).items()),
                     offload.temporary_bytes(),
                 )
             )

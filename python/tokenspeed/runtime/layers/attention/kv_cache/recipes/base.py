@@ -192,6 +192,7 @@ class CacheRecipe(ABC):
                 * (policy.hot_tokens + policy.reserved_tokens),
             )
         )
+        offload_device = None if offload is None else self.attn_config.device
         unit = layout.bind(1).narrow_to_layers(*resident_cache_window)
         workspace_bytes = self.workspace_bytes()
         local_limit, error = 0, None
@@ -213,6 +214,7 @@ class CacheRecipe(ABC):
                         * layout.prefix_granularity,
                     ),
                     probe_lcm_blocks=probe_parents,
+                    device=offload_device,
                 )
             elif probe_parents is not None:
                 local_limit = probe_parents
@@ -235,9 +237,14 @@ class CacheRecipe(ABC):
         if not 1 <= num_lcm_blocks <= capacity:
             raise ValueError("recipe capacity must fit the agreed parent limit")
         memory_plan = layout.bind(num_lcm_blocks)
-        storage_plan = plan_cache_storage(memory_plan, specs, offload=offload)
+        storage_plan = plan_cache_storage(
+            memory_plan, specs, offload=offload, device=offload_device
+        )
         resident_storage = plan_cache_storage(
-            memory_plan.narrow_to_layers(*resident_cache_window), specs, offload=offload
+            memory_plan.narrow_to_layers(*resident_cache_window),
+            specs,
+            offload=offload,
+            device=offload_device,
         )
         if (
             self.probe_batch_rows is None
