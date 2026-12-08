@@ -3546,6 +3546,12 @@ input into E4M3 groups and use public scaled matrix multiplication. Both paths
 perform gate/up projection, clamped activation, and down projection. The matrix
 path reuses existing route sorting and shared activation quantization.
 
+The small matrix schedule stages down-projection activations in 512-column
+shared-memory chunks, reusing each chunk for two 256-column weight tiles.
+This avoids overwriting shared memory between those weight tiles. The final
+chunk masks missing columns. Weight scales still apply to each 128-column
+partial result in order, before the route weight and BF16 output rounding.
+
 ### gfx950 block-FP8 expert dequantization
 
 `gluon_fp8_block_dequantize` expands E4M3 experts `[E, N, K]` with one FP32
