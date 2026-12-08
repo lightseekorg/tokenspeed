@@ -179,18 +179,21 @@ lifetime.
 To share the tables, follow these steps:
 
 1. If the participating hosts do not share a file system, start a fresh TCP
-   store server on the store host for each group launch before starting the
-   instances, and keep it running until all instances have loaded:
+   store server on a cluster-internal address on the store host for each group
+   launch before starting the instances, and keep it running until all
+   instances have loaded. The TCP store has no authentication and exchanges raw
+   CUDA FABRIC handles at startup, so bind it only to a cluster-internal
+   address:
 
    ```bash
    python -m tokenspeed.runtime.models.engram_group_store --serve 10.0.0.1:29600
    ```
 
-   Replace `10.0.0.1:29600` with a bindable address and free port on the store
-   host, and pass `tcp://HOST:PORT` in each instance's `--engram-group-store`
-   flag, replacing `HOST` and `PORT` with the store server's address and port.
-   Skip this step if all instances share a file system and will use a fresh
-   directory instead.
+   Replace `10.0.0.1:29600` with a bindable cluster-internal address and free
+   port on the store host, and pass `tcp://HOST:PORT` in each instance's
+   `--engram-group-store` flag, replacing `HOST` and `PORT` with the store
+   server's address and port. Skip this step if all instances share a file
+   system and will use a fresh directory instead.
 2. Start every instance with the same checkpoint, revision, Engram table
    layout, `--engram-group-size` (the total number of participating GPUs), and
    `--engram-group-store` (either a fresh shared directory or `tcp://HOST:PORT`
@@ -212,8 +215,7 @@ the checkpoint; with `--load-format runai_streamer` it range-reads that range
 from a `gs://` or `s3://` checkpoint. A small table can have owners with empty
 ranges.
 
-The store exchanges raw CUDA FABRIC handles at startup. A TCP store has no
-authentication: serve it on a cluster-internal address. Exporters keep their
+The store exchanges raw CUDA FABRIC handles at startup. Exporters keep their
 allocations alive through a single model-wide wait for all mappings and
 checkpoint writes. Each instance then reads the rows it needs independently.
 Restart the whole group with a fresh store to replace a worker or reload
