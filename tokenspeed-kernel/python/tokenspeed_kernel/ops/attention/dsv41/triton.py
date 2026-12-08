@@ -3389,8 +3389,11 @@ def pack_index_queries(values):
 # Absorption tiles of the fused index-K write (mla_query_absorb_folds).
 _ABSORB_BLOCK_M = 16
 _ABSORB_BLOCK_N = 16
-# Larger batches absorb with the standalone bmm.
+# Larger batches absorb with the standalone bmm. gfx1250's sums each output
+# as the same chain at every row count, so its decode folds through K3.1's
+# 288 rows.
 _ABSORB_MAX_TOKENS = 64
+_ABSORB_MAX_TOKENS_GFX1250 = 288
 
 
 def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
@@ -3410,9 +3413,10 @@ def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
         return False
     tokens, heads, k = q_nope.shape
     platform = current_platform()
+    max_tokens = _ABSORB_MAX_TOKENS_GFX1250 if platform.is_cdna5 else _ABSORB_MAX_TOKENS
     return (
         (platform.is_cdna4 or platform.is_cdna5)
-        and 0 < tokens <= _ABSORB_MAX_TOKENS
+        and 0 < tokens <= max_tokens
         and q_nope.dtype == w_kc.dtype == torch.bfloat16
         and w_kc.shape[:2] == (heads, k)
         and k in (64, 128, 256)
