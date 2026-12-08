@@ -129,6 +129,18 @@ def _format_section(stamp: dict[str, str], rows: list[str]) -> str:
     return validators + "".join(f"{row}\n" for row in rows)
 
 
+def _stamp_mismatch(
+    stamp: dict[str, str], current: dict[str, str]
+) -> dict[str, tuple[str | None, str | None]]:
+    # {key: (file, running)} for every key on which the two stamps differ.
+    keys = sorted(stamp.keys() | current.keys())
+    return {
+        key: (stamp.get(key), current.get(key))
+        for key in keys
+        if stamp.get(key) != current.get(key)
+    }
+
+
 def _read_section(stamp: dict[str, str], rows: list[str]) -> bool:
     # TunableOp reads results from a file only, and checks its stamp there.
     with tempfile.NamedTemporaryFile("w", suffix=".csv") as f:
@@ -260,14 +272,7 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
         return False
     rows = next((rows for stamp, rows in sections if stamp == current), None)
     if rows is None:
-        mismatches = [
-            {
-                key: (stamp.get(key), current.get(key))
-                for key in sorted(stamp.keys() | current.keys())
-                if stamp.get(key) != current.get(key)
-            }
-            for stamp, _ in sections
-        ]
+        mismatches = [_stamp_mismatch(stamp, current) for stamp, _ in sections]
         logger.warning(
             f"Ignoring tuned BLAS solutions {path}: no section was made for "
             f"the running stack (per section, file vs running: {mismatches}); "
@@ -420,10 +425,22 @@ def tune_hipblaslt_solutions(
     ]
     if all(stamp != current for stamp, _ in sections):
         merged.append((current, results))
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w") as f:
-        for stamp, section_rows in merged:
-            f.write(_format_section(stamp, section_rows))
+    # Write a temporary file and replace path with it, so a failed write
+    # cannot lose the sections of other stacks, which only those stacks can
+    # tune again.
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".csv")
+    try:
+        with os.fdopen(fd, "w") as f:
+            for stamp, section_rows in merged:
+                f.write(_format_section(stamp, section_rows))
+        # mkstemp makes the file private; a tuned file is readable by all.
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
     return len(results)
 
 
