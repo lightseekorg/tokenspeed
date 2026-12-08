@@ -4054,8 +4054,10 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
+            # Consumers (next layer's AttnRes mix + attn_reduce, capture taps,
+            # or final output norm) finish before the next layer reuses comm_buff.
             output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices
+                output, self.mapping.attn.tp_group, replica_slices, safe=False
             )
         return output
 

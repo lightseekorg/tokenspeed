@@ -248,8 +248,9 @@ class KimiLinearMoEDeepEP(nn.Module):
         if num_tokens == 0:
             return prefix_sum
         if tp.tp_size > 1:
+            # Consumed immediately by routed_expert_norm and routed_expert_up_proj.
             routed = token_all_gather(
-                routed, group=tp.tp_group, scattered_num_tokens=counts
+                routed, group=tp.tp_group, scattered_num_tokens=counts, safe=False
             )
         if self.routed_expert_norm is not None:
             routed = self.routed_expert_norm(routed)

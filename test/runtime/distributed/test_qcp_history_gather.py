@@ -203,7 +203,8 @@ class _RecordingBackend:
         self.sent_shapes.append(tuple(input.shape))
         return self.delegate.all_gather_single(output, input, group)
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens):
+    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         raise AssertionError("the history gather took the token all-gather")
 
     def __getattr__(self, name):

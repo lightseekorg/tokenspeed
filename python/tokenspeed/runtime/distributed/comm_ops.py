@@ -1208,16 +1208,21 @@ def token_all_gather(
     group: Group,
     scattered_num_tokens: list[int],
     backend=None,
+    *,
+    safe: bool = True,
 ) -> torch.Tensor:
     """All-gather with token-aware distribution (TritonRSAG).
 
     Args:
         scattered_num_tokens: Number of tokens on each rank in the group,
             e.g. [50, 50, 51, 49] for 4 ranks with 200 total tokens.
+        safe: When False, backends backed by a reusable symmetric buffer may
+            return a view of that buffer without cloning; callers must finish
+            consuming the result before the next collective reuses the buffer.
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.token_all_gather(tensor, group, scattered_num_tokens)
+    return backend.token_all_gather(tensor, group, scattered_num_tokens, safe=safe)
 
 
 def token_all_gather_rows(

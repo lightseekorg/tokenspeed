@@ -1333,15 +1333,8 @@ def nvidia_rsag_all_gather(
         state, hidden_states.shape[-1]
     )
     try:
-        src = hidden_states
-        if local_num_tokens > 0 and (
-            not src.is_contiguous() or src.data_ptr() % 16 != 0
-        ):
-            # clone() forces a fresh 16B-aligned allocation; contiguous() is a
-            # no-op on already-contiguous misaligned views.
-            src = src.clone(memory_format=torch.contiguous_format)
         nvidia_rsag_multimem_all_gather(
-            state, src, local_num_tokens, local_token_offset
+            state, hidden_states, local_num_tokens, local_token_offset
         )
         output = state.comm_buff[:total_num_tokens, :]
         return output.clone() if safe else output

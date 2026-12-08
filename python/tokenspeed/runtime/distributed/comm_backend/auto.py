@@ -357,10 +357,16 @@ class AutoBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor:
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
-            return self._rsag.token_all_gather(tensor, group, scattered_num_tokens)
-        return self._nccl.token_all_gather(tensor, group, scattered_num_tokens)
+            return self._rsag.token_all_gather(
+                tensor, group, scattered_num_tokens, safe=safe
+            )
+        return self._nccl.token_all_gather(
+            tensor, group, scattered_num_tokens, safe=safe
+        )
 
     def token_reduce_scatter(
         self,
