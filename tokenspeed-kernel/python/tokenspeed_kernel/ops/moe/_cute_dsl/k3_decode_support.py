@@ -37,18 +37,6 @@ KDA_ROWS, MLA_ROWS, DSA_ROWS, O_PROJ_WIDTH = 6288, 3648, 3808, 1536
 MAX_ROWS = 64
 
 
-def served_rows(graph_rows: set[int]) -> tuple[int, ...]:
-    """The decode graph row counts the chain is compiled for.
-
-    Args:
-        graph_rows: Token rows of each decode CUDA graph the executor captures.
-
-    Returns:
-        Every one of them up to ``MAX_ROWS``, ascending.
-    """
-    return tuple(sorted({rows for rows in graph_rows if 0 < rows <= MAX_ROWS}))
-
-
 def supports(
     *,
     tp_size: int,

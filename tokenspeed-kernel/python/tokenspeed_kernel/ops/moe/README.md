@@ -1071,13 +1071,13 @@ values do not recompile it.
 ## Kimi-K3 TP8 decode chain (`_cute_dsl/k3_decode.py`)
 
 On Blackwell with one TP8 group shared by attention and MoE, a decode forward
-(speculative verify included) of at most 64 token rows (the mailboxes' rows,
-`MAX_ROWS`) that a captured decode graph runs takes every MoE layer through one
-chain of vendored CuTe DSL kernels (`thirdparty/cute_dsl/k3_decode`). The chain
-compiles one variant per row count of the executor's decode graphs (requests
-times the verify width, `served_rows`), when it is bound and before capture: the
-graph ladder is the row bucketing: the chain adds no padding of its own, and a
-padded graph's filler rows take no expert (step 3).
+(speculative verify included) of at most 64 token rows (`MAX_ROWS`, the rows the
+mailboxes hold) that a captured decode graph runs takes every MoE layer through
+one chain of vendored CuTe DSL kernels (`thirdparty/cute_dsl/k3_decode`). When
+bound, before capture, the chain compiles one variant per row count of the
+decode graphs (requests times the verify width), so the graph ladder is the row
+bucketing: the chain adds no padding, and a padded graph's filler rows take no
+expert (step 3).
 The kernels hand rows to each other through Lamport mailboxes in multicast
 symmetric memory instead of NCCL collectives:
 

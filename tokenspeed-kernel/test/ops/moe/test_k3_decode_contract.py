@@ -124,16 +124,3 @@ def test_the_kimi_k3_tp8_attention_layers_are_served(rows):
 )
 def test_other_attention_layers_are_declined(overrides):
     assert not _attention_supports(**overrides)
-
-
-def test_the_chain_serves_every_decode_graph_row_count_up_to_its_mailboxes():
-    from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
-        MAX_ROWS,
-        served_rows,
-    )
-
-    # A 5-token verify over requests 1, 2, 4, 8 and 16, and 7 requests at 8 tokens.
-    rows = {5, 10, 20, 40, 80, 56}
-    assert served_rows(rows) == (5, 10, 20, 40, 56)
-    assert served_rows({MAX_ROWS, MAX_ROWS + 1}) == (MAX_ROWS,)
-    assert served_rows({128}) == ()

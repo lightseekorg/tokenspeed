@@ -311,7 +311,7 @@ class KimiK3DecodeMoE:
 
         Args:
             group: The MoE TP8 process group the mailboxes span.
-            batches: The token row counts the chain serves (``served_rows``).
+            batches: The token row counts the chain serves, at most ``MAX_ROWS``.
             verify_width: Rows per request of every decode forward (1 without
                 speculative decoding); picks the shared expert's splits.
             moe_layers: The model's MoE layer count; the tail rotates its
