@@ -1110,8 +1110,10 @@ polls the shared rows from their mailbox. Those tails keep their release after
 the output multicast: a release at entry lets kernels in that can
 hold the SMs the side stream still needs. The forward rejoins that side stream once
 at its end (`KimiK3DecodeMoE.join`), since a CUDA graph capture fails while a
-forked stream is not joined. These only reorder work; the outputs are the same
-bit for bit.
+forked stream is not joined. Above 8 rows the shared expert's down rows run
+beside the routed experts on every SM the experts' grid leaves, and on at least
+the tuned split count, which then caps that grid. These only reorder work; the
+outputs are the same bit for bit.
 
 Up to 8 rows a decode step is bound by HBM bandwidth, which the attention core
 and the all-reduces leave idle, so the chain prefetches weights into L2

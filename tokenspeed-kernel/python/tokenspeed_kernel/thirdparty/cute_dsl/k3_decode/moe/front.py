@@ -29,6 +29,7 @@ from ..common.primitives import (
 from ..gemm.projection import PreparedProjection
 from ..gemm.ws_gemm import WsGemm
 from .experts import PLAN_BYTES, plan_chunk
+from .experts_runtime import sm_count
 from .shared import compile_down, compile_shared, situ, weight_maps
 from .tail_runtime import CAP
 
@@ -372,8 +373,9 @@ def compile_publish(n, split, valid, batch, device, ks, geometry=None):
 
 
 class SharedFront:
-    def __init__(self, moe, packed, box, storage, batches, beta, linear_beta, plan=None, counters=None, q=1,):  # fmt: skip
-        """``plan``: the experts' plan buffer, written by the routing kernel at B>8;
+    def __init__(self, moe, packed, box, storage, batches, beta, linear_beta, routed, plan=None, counters=None, q=1,):  # fmt: skip
+        """``routed``: the routed experts the split's down rows run beside; ``plan``: the
+        experts' plan buffer, written by the routing kernel at B>8;
         ``counters``: the fused shared expert's model-owned barrier counters; ``q``: the
         deployment's verify length (its SPLITS entries)."""
         experts = moe.shared_experts
@@ -397,6 +399,9 @@ class SharedFront:
         fused = {b for b in batches if b > 8 and counters is not None and fused.get(b)}
         verify = q > 1
         split = batch_table(f"{SPLIT},{SPLITS[tp][verify]}")
+        sms = sm_count(dev)
+        # Every SM the experts' grid leaves, at least SPLIT's (which then caps that grid)
+        split = {b: max(n, sms - routed.grid_for(b)) for b, n in split.items() if n}
         self.split = {b: split[b] for b in fused if split.get(b)}  # down SMs
         if fused:  # TMA maps and counters of the fused kernel
             self.maps = weight_maps(gate_up, down)

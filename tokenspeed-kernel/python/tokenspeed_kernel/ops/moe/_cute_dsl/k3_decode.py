@@ -446,6 +446,14 @@ class KimiK3DecodeMoELayer:
             gate=SimpleNamespace(e_score_correction_bias=w["correction_bias"]),
         )
         state, batches = owner.state, owner.batches
+        experts = PersistentExperts(
+            w["w13"].view(torch.uint8),
+            w["w13_scale"].view(torch.uint8),
+            w["w2"].view(torch.uint8),
+            w["w2_scale"].view(torch.uint8),
+            beta=owner.beta,
+            linear_beta=owner.linear_beta,
+        )
         front = SharedFront(
             moe,
             self.packed,
@@ -454,17 +462,10 @@ class KimiK3DecodeMoELayer:
             batches,
             owner.beta,
             owner.linear_beta,
+            experts,
             plan=state.plan,
             counters=state.shared,
             q=owner.verify_width,
-        )
-        experts = PersistentExperts(
-            w["w13"].view(torch.uint8),
-            w["w13_scale"].view(torch.uint8),
-            w["w2"].view(torch.uint8),
-            w["w2_scale"].view(torch.uint8),
-            beta=owner.beta,
-            linear_beta=owner.linear_beta,
         )
         placement = (owner.tail_box, ordinal, owner.moe_layers)
         tail = PreparedTail(
