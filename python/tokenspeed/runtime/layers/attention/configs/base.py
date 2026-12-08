@@ -98,7 +98,9 @@ def resolve_cache_layer_types(
     dropped so the recipe resolves the draft to full history. A block drafter
     writes at the target's cache locations, so its storage IS the target's
     full-history group whatever compute mask its layers apply: the label
-    vector says so explicitly instead of losing the labels.
+    vector says so explicitly instead of losing the labels. The cache recipe
+    moves a block draft whose every layer slides into a window group of its
+    own (``CacheRecipe.draft_window_tokens``).
     """
     layer_types = tuple(
         getattr(hf_config, "cache_layer_types", None)

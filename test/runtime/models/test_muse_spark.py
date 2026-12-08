@@ -25,6 +25,7 @@ import math
 import os
 import socket
 import sys
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -33,6 +34,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.platform import current_platform
+from transformers import PretrainedConfig
 
 from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
 from tokenspeed.runtime.layers.linear import ColumnParallelLinear, RowParallelLinear
@@ -53,7 +55,11 @@ from tokenspeed.runtime.configs.muse_spark_config import (
     MuseSparkConfig,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import OrdinaryRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    DRAFT_SLIDING_ATTENTION,
     hybrid_slab_group_size,
     layer_group_ids,
 )
@@ -302,6 +308,116 @@ def test_muse_spark_config_groups_the_attention_pattern_into_caches() -> None:
     assert config.moe_intermediate_size == 64
     assert config.final_logit_softcapping == 20.0
     assert config.output_multiplier == 0.125
+
+
+def _muse_recipe(*, draft_layer_types: list[str]) -> OrdinaryRecipe:
+    """The ordinary MHA recipe over the Muse Spark attention pattern, with one
+    128-wide KV head per rank, and a five-layer DFlash block draft with two."""
+
+    @dataclass
+    class ModelMetadata:
+        # No checkpoint: the layer count, and the draft's window labels.
+        num_attention_layers: int
+        hf_config: PretrainedConfig | None = None
+
+    config = _config(62)
+
+    def attn(*, kv_heads, layer_types, windows, draft):
+        return AttnConfig(
+            device="cpu",
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_quant_method="none",
+            kernel_page_size=64,
+            context_len=4096,
+            max_bs=1,
+            max_resident_requests=1,
+            is_draft=draft,
+            draft_block_decode=draft,
+            components=(
+                MHAConfig(
+                    backend_name="triton",
+                    num_attention_heads=8,
+                    num_kv_heads=kv_heads,
+                    head_dim=128,
+                    attn_tp_size=1,
+                    cache_layer_types=layer_types,
+                    sliding_window_tokens=windows,
+                ),
+            ),
+        )
+
+    draft_layers = len(draft_layer_types)
+    return OrdinaryRecipe(
+        family="mha",
+        server_args=None,
+        model_config=ModelMetadata(62),
+        attn_config=attn(
+            kv_heads=1,
+            layer_types=tuple(config.cache_layer_types),
+            windows=config.sliding_window,
+            draft=False,
+        ),
+        draft_model_config=ModelMetadata(
+            draft_layers,
+            PretrainedConfig(layer_types=draft_layer_types, sliding_window=2048),
+        ),
+        # A block drafter's labels are full-history (resolve_cache_layer_types).
+        draft_attn_config=attn(
+            kv_heads=2,
+            layer_types=(FULL_ATTENTION,) * draft_layers,
+            windows=None,
+            draft=True,
+        ),
+        cache_budget_bytes=1 << 30,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+
+
+def _block_bytes(recipe: OrdinaryRecipe) -> dict[str, int]:
+    """Bytes each cache group's 64-token block holds."""
+    assert recipe.prefix_granularity == 64
+    return {
+        spec.group_id: sum(field.payload_bytes for field in fields)
+        for spec, fields in recipe.groups()
+    }
+
+
+def test_a_sliding_dflash_draft_keeps_its_window_in_a_group_of_its_own() -> None:
+    """A block draft whose every layer slides keeps its K/V pages in a
+    window group of its own, so the target's full-attention block carries
+    only target layers."""
+    recipe = _muse_recipe(draft_layer_types=[SLIDING_ATTENTION] * 5)
+    assert recipe.group_ids[62:] == (DRAFT_SLIDING_ATTENTION,) * 5
+    window = next(
+        spec for spec, _ in recipe.groups() if spec.group_id == DRAFT_SLIDING_ATTENTION
+    )
+    assert window.attn_kind == "sliding_window"
+    # hf sliding_window 2048: the window and the row reading it.
+    assert window.sliding_window_tokens == 2048
+    block_bytes = _block_bytes(recipe)
+    # 16 full layers x K and V x 128 x bf16 per token.
+    assert block_bytes[FULL_ATTENTION] == 524_288
+    # 5 draft layers x K and V x 2 heads x 128 x bf16 per token.
+    assert block_bytes[DRAFT_SLIDING_ATTENTION] == 327_680
+    # The target's sliding groups keep their own ids and window.
+    assert set(block_bytes) == {
+        FULL_ATTENTION,
+        DRAFT_SLIDING_ATTENTION,
+        f"{SLIDING_ATTENTION}_0",
+        f"{SLIDING_ATTENTION}_1",
+        f"{SLIDING_ATTENTION}_2",
+    }
+
+
+def test_a_dflash_draft_with_a_full_layer_stays_in_the_full_attention_group() -> None:
+    recipe = _muse_recipe(draft_layer_types=[SLIDING_ATTENTION] * 4 + [FULL_ATTENTION])
+    assert recipe.group_ids[62:] == (FULL_ATTENTION,) * 5
+    block_bytes = _block_bytes(recipe)
+    assert DRAFT_SLIDING_ATTENTION not in block_bytes
+    assert block_bytes[FULL_ATTENTION] == 524_288 + 327_680
 
 
 def test_config_rejects_a_rope_schedule_the_windows_contradict() -> None:
