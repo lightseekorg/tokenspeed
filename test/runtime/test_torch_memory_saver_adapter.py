@@ -2694,3 +2694,67 @@ def test_dspark_adaptive_budget_buffers_survive_sleep_with_zero_ordinary_bytes()
             check=True,
             timeout=90,
         )
+
+
+def _check_qsa_rowtile_prefill_on_cuda():
+    from tokenspeed_kernel.ops.attention.qsa._cute_dsl.rowtile_prefill import (
+        cute_dsl_qsa_rowtile_prefill,
+    )
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("executor_inputs"):
+        q = torch.zeros((25, 24, 256), device="cuda", dtype=torch.bfloat16)
+        kv = torch.full((48, 2, 256), 2, device="cuda", dtype=torch.float8_e4m3fn)
+        blocks = torch.zeros((25, 1), dtype=torch.int32, device="cuda")
+        positions = torch.arange(25, dtype=torch.int32, device="cuda")
+        pages = torch.tensor([[2, 1]], device="cuda", dtype=torch.int32)
+        out = torch.empty_like(q)
+        cu_q = torch.zeros(2, dtype=torch.int32, device="cuda")
+        seq_lens = torch.empty(1, dtype=torch.int32, device="cuda")
+
+    def forward(rows):
+        cu_q[1] = rows
+        seq_lens.fill_(rows)
+        result = cute_dsl_qsa_rowtile_prefill(
+            q[:rows],
+            kv,
+            kv,
+            blocks[:rows],
+            positions[:rows],
+            pages,
+            cu_q,
+            seq_lens=seq_lens,
+            host_seq_lens=(rows,),
+            extend_lens=(rows,),
+            page_size=16,
+            scale=1 / 16,
+            out=out[:rows],
+        )
+        assert result.data_ptr() == out.data_ptr()
+        assert (result.cpu() == 2).all()
+
+    for rows in (7, 25):
+        forward(rows)
+        live = (
+            q,
+            kv.view(torch.uint8),
+            blocks,
+            positions,
+            pages,
+            cu_q,
+            seq_lens,
+            out[:rows],
+        )
+        snapshots = [(value, value.data_ptr(), value.cpu()) for value in live]
+        _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots)
+        forward(rows)
+
+
+def test_qsa_rowtile_prefill_survives_sleep_and_growth():
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    if not torch.cuda.is_available() or current_platform().arch_version != ArchVersion(
+        10, 7
+    ):
+        pytest.skip("requires SM107 and CUDA VMM memory-saver hooks")
+    _run_with_cuda_memory_saver(_check_qsa_rowtile_prefill_on_cuda, timeout=300)
