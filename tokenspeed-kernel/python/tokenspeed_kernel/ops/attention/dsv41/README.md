@@ -84,11 +84,17 @@ Correctness checks therefore compare selected score multisets against the
 same BF16 input, while model-quality checks must assess the precision change
 separately. The Hopper score producer retains FP32 output.
 
-Prefill request-history batching is enabled only for the native Blackwell
-MXFP4 indexer with DeepGEMM and DeepSelect. Hopper and portable scorers retain
-per-request windows and reserve one packed index history; their internal query
-tiling remains responsible for bounding score memory. Cache planning uses the
-same capability check as window merging.
+Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
+batching MXFP4 prefill queries across requests. The dense scorer packs each
+request's keys once per batch and passes its own K range for each query.
+On Ascend, optional DeepSelect reads BF16 logits up to the query's exclusive
+end and returns its picks in ascending index order. Only holes in visible
+pages need masking. The adapter keeps that order when it removes masked picks,
+pads the tail with `-1` and writes the valid count. Without
+DeepSelect the Torch selector also needs the unused tail masked. Sparse
+Reindex scores only candidate blocks and maps its picks back to logical IDs.
+Hopper and portable scorers retain per-request windows. Cache planning uses
+the same capability check as window merging.
 
 ## Device verification budget selector (`select_verify_budget`)
 

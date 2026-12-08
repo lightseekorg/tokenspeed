@@ -21,6 +21,8 @@
 """Ascend MoE kernel registrations."""
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -43,6 +45,54 @@ if current_platform().is_npu:
     )
 
     _CAPABILITY = CapabilityRequirement(vendors=frozenset({"ascend"}))
+
+    if current_platform().is_ascend_950 and has_optional_package("deep_gemm"):
+        module = "tokenspeed_kernel_npu.ops.mega_moe"
+        register_kernel(
+            "moe",
+            "router_topk",
+            name="ascend_bf16_mega_gate",
+            solution="deepgemm",
+            capability=_CAPABILITY,
+            signatures=format_signatures(
+                ("hidden_states", "gate_weight"), "dense", {torch.bfloat16}
+            ),
+            traits={
+                "score_function": frozenset({"sqrt_softplus"}),
+                "routing_kind": frozenset({"plain", "bias"}),
+                "renormalize": frozenset({True}),
+                "mega_gate_geometry": frozenset({True}),
+            },
+            priority=Priority.PERFORMANT,
+        )(ImportRef(module, "ascend_bf16_mega_gate"))
+
+        register_kernel(
+            "moe",
+            "apply",
+            name="ascend_deep_gemm_mxfp4_mega_moe_apply",
+            solution="mega_moe",
+            capability=_CAPABILITY,
+            signatures=format_signatures("x", "dense", {torch.bfloat16}),
+            traits={
+                "weight_dtype": frozenset({"mxfp4"}),
+                "activation": frozenset({"silu", "swiglu"}),
+                "routing_mode": frozenset({"precomputed_topk"}),
+                "supports_deferred_finalize": frozenset({False}),
+                "supports_ep": frozenset({True}),
+                "supports_all_to_all_ep": frozenset({False}),
+                "persistent_workspace": frozenset({True}),
+                "swiglu_form": frozenset({"standard"}),
+                "activation_clamped": frozenset({False, True}),
+                "internal_activation_dtype": frozenset({"input"}),
+                "ispp_alignment": frozenset({256}),
+                "ispp_min": frozenset({512}),
+                "hidden_alignment": frozenset({512}),
+                "supports_bias": frozenset({False}),
+                "combine_order": frozenset({"rank"}),
+            },
+            priority=Priority.SPECIALIZED,
+            weight_preprocessor=ImportRef(module, "process_weights"),
+        )(ImportRef(module, "ascend_deep_gemm_mxfp4_mega_moe_apply"))
 
     @register_kernel(
         "moe",

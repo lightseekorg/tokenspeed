@@ -33,8 +33,9 @@ from tokenspeed_kernel.selection import kernel_override
 from utils import assert_no_cute_compile, assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107",
 )
 
 
@@ -44,7 +45,7 @@ pytestmark = pytest.mark.skipif(
         (128, 320, 3072, 16385),
         (2624, 320, 3072, 16385),
         (2560, 320, 1536, 16385),
-        (2048, 256, 3072, 16385),
+        (2048, 256, 1536, 16385),
         # The last sampled BF16 residual row starts past byte offset 2**31.
         pytest.param(
             2560, 320, 1536, 2**31 // (4 * 2560 * 2) + 2, id="large-byte-offset"

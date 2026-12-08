@@ -28,6 +28,7 @@ import torch
 from tokenspeed_engine.scheduler import (
     DiskConfig,
     PeerConfig,
+    SchedulerConfig,
     SharedL2Config,
     StorageConfig,
 )
@@ -435,4 +436,8 @@ def scheduler_config_from_args(
         config.disable_retraction = True
         config.require_ready_claim = server_args.decode_consumption == "peer"
     config.peer_config = peer_config
+    if server_args.short_prefill_aging == "wait-rounds":
+        config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitRounds
+    elif server_args.short_prefill_aging == "none":
+        config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.Disabled
     return config

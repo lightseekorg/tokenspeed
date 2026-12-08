@@ -23,7 +23,12 @@
 import pytest
 import torch
 from test_gdn_wy_cute_dsl import make_case, recurrence, reference
-from tokenspeed_kernel.ops.attention.gdn import GdnPendingReplay, gdn_decode_mtp
+from tokenspeed_kernel.ops.attention.gdn import (
+    GdnConvolutionPendingReplay,
+    GdnPendingReplay,
+    gdn_decode_mtp,
+)
+from tokenspeed_kernel.ops.conv import causal_conv1d_update
 from utils import assert_no_cute_compile, move_pages_past_int32
 
 
@@ -123,6 +128,42 @@ def make_pending(case, counts, *, capacity, bank):
     )
 
 
+@pytest.mark.parametrize(("batch", "heads", "vheads"), ((5, 1, 4), (32, 8, 24)))
+def test_deferred_wy_replays_distinct_rank_weights_and_key_fragments(
+    batch, heads, vheads
+):
+    case = make_case(
+        batch=batch,
+        tokens=4,
+        dtype=torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        tree=False,
+        strided=False,
+        heads=heads,
+        vheads=vheads,
+    )
+    previous = dict(case, k=torch.zeros_like(case["k"]), v=case["v"] + 0.25)
+    for rank, (first, second) in enumerate(((0, 7), (29, 35), (52, 63), (111, 125))):
+        previous["k"][:, rank, :, first] = 0.1875 * (rank + 1)
+        previous["k"][:, rank, :, second] = -0.3125
+    gates = torch.tensor([-5.0, -0.5, 0.75, -3.0], device="cuda", dtype=torch.bfloat16)
+    previous["a"] = gates[None, :, None].expand_as(case["a"])
+    counts = torch.arange(batch, device="cuda", dtype=torch.int32) % 5
+    pending = make_pending(previous, counts, capacity=batch + 2, bank=1)
+
+    expected_state = accepted_state(previous, counts)
+    indices = case["initial_state_indices"].long()
+    verify_state = case["initial_state"].double()
+    verify_state[indices] = expected_state
+    expected = reference(dict(case, initial_state=verify_state))
+
+    actual = gdn_decode_mtp(**case, pending_replay=pending)
+    torch.testing.assert_close(actual.double(), expected, rtol=8e-3, atol=5e-4)
+    torch.testing.assert_close(
+        case["initial_state"][indices], expected_state.bfloat16(), rtol=8e-3, atol=5e-4
+    )
+
+
 def test_deferred_wy_runtime_batch_capacity_bank_and_scale_do_not_recompile():
     cases = []
     for batch, capacity, bank in ((1, 2, 0), (3, 17, 1), (17, 48, 0)):
@@ -178,7 +219,8 @@ def test_deferred_wy_state_offsets_exceed_int32():
 
 
 @pytest.mark.parametrize(
-    ("batch", "heads", "vheads"), [(1, 16, 48), (16, 16, 48), (128, 4, 12)]
+    ("batch", "heads", "vheads"),
+    [(1, 16, 48), (16, 16, 48), (32, 8, 24), (64, 8, 24), (128, 4, 12)],
 )
 def test_deferred_wy_real_model_geometry(batch, heads, vheads):
     case = make_case(
@@ -212,8 +254,16 @@ def test_deferred_wy_real_model_geometry(batch, heads, vheads):
     )
 
 
-def test_deferred_wy_graph_replays_both_payload_banks():
-    batch = 64
+@pytest.mark.parametrize(
+    ("batch", "heads", "vheads", "packed_qk"),
+    (
+        (63, 4, 12, False),
+        (64, 4, 12, False),
+        (32, 8, 24, True),
+        (64, 4, 12, True),
+    ),
+)
+def test_deferred_wy_graph_replays_both_payload_banks(batch, heads, vheads, packed_qk):
     case = make_case(
         batch=batch,
         tokens=4,
@@ -221,8 +271,8 @@ def test_deferred_wy_graph_replays_both_payload_banks():
         state_dtype=torch.bfloat16,
         tree=False,
         strided=False,
-        heads=4,
-        vheads=12,
+        heads=heads,
+        vheads=vheads,
     )
     rows = torch.arange(batch, device="cuda", dtype=torch.int32)
     previous = (
@@ -240,12 +290,18 @@ def test_deferred_wy_graph_replays_both_payload_banks():
     initial = state.clone()
     indices = case["initial_state_indices"].long()
     gdn_decode_mtp(**case, pending_replay=pending)
+    if packed_qk:
+        # Warmup starts with separate allocations. Verify the packed views
+        # can enter the captured forward without triggering compilation.
+        qk = torch.cat((case["q"], case["k"]), dim=2)
+        case["q"], case["k"] = qk.split(heads, dim=2)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with assert_no_cute_compile(), torch.cuda.graph(graph):
         actual = gdn_decode_mtp(**case, pending_replay=pending)
     state.copy_(initial)
 
-    for bank, payload_case in enumerate(previous):
+    for bank in (0, 1, 0, 1):
+        payload_case = previous[bank]
         pending.rows.copy_(rows + bank * pending.steps.shape[1])
         pending.write_bank.fill_(1 - bank)
         committed = state.clone()
@@ -260,6 +316,77 @@ def test_deferred_wy_graph_replays_both_payload_banks():
         committed[indices] = accepted.bfloat16()
         torch.testing.assert_close(actual.double(), expected, rtol=8e-3, atol=5e-4)
         torch.testing.assert_close(state, committed, rtol=8e-3, atol=5e-4)
+
+
+@pytest.mark.parametrize("batch", [32, 64])
+def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(batch):
+    case = make_case(
+        batch=batch,
+        tokens=4,
+        dtype=torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        tree=False,
+        strided=False,
+        heads=8,
+        vheads=24,
+    )
+    previous = dict(case, k=-case["k"], v=case["v"] + 0.125)
+    counts = torch.arange(batch, device="cuda", dtype=torch.int32) % 5
+    payload = make_pending(previous, counts, capacity=batch + 1, bank=0)
+    lengths = torch.empty_like(counts)
+    pending = GdnConvolutionPendingReplay(
+        payload.payload,
+        payload.layer,
+        payload.rows,
+        lengths[None],
+        payload.pages,
+        payload.write_bank,
+    )
+
+    widths = (8 * 128, 8 * 128, 24 * 128)
+    mixed = torch.cat(tuple(case[name].flatten(2) for name in ("q", "k", "v")), dim=2)
+    conv_output = torch.empty_like(mixed)
+    width = mixed.shape[-1]
+    conv_state = mixed.new_zeros((batch, 4, width)).transpose(1, 2)
+    weight = mixed.new_zeros((width, 2))
+    weight[:, -1].fill_(1)
+    qkv = tuple(part.unflatten(2, (-1, 128)) for part in conv_output.split(widths, 2))
+    verify = dict(case, q=qkv[0], k=qkv[1], v=qkv[2])
+
+    def step():
+        lengths.copy_(counts)
+        causal_conv1d_update(
+            mixed.transpose(1, 2),
+            conv_state,
+            weight,
+            parent_indices=None,
+            out=conv_output.transpose(1, 2),
+        )
+        return gdn_decode_mtp(**verify, pending_replay=pending)
+
+    state = case["initial_state"]
+    initial = state.clone()
+    indices = case["initial_state_indices"].long()
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with assert_no_cute_compile(), torch.cuda.graph(graph):
+        actual = step()
+
+    for _ in range(2):
+        state.copy_(initial)
+        counts.add_(1).remainder_(5)
+        mixed.neg_()
+        accepted = accepted_state(previous, counts)
+        expected_pool = initial.double()
+        expected_pool[indices] = accepted
+        q, k, v = tuple(part.unflatten(2, (-1, 128)) for part in mixed.split(widths, 2))
+        expected = reference(dict(case, q=q, k=k, v=v, initial_state=expected_pool))
+
+        graph.replay()
+        torch.testing.assert_close(actual.double(), expected, rtol=8e-3, atol=5e-4)
+        torch.testing.assert_close(
+            state[indices], accepted.bfloat16(), rtol=8e-3, atol=5e-4
+        )
 
 
 def test_deferred_wy_rejects_non_k_last_state_rows():

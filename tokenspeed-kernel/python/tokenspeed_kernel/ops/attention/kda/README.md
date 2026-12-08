@@ -72,12 +72,33 @@ Rejected candidate suffixes need no clearing.
 Commit is a single launch over the refreshed `[groups, batch]` page bank and
 UINT64 `[layers, 13]` descriptors (ring/conv pointers, page count, ring/conv
 strides, v-major recurrent pointer/strides, ring slot stride). Reading `(eff,
-head)` from `prepared_round_state` (`[requests, 2]`): the first `cdiv(batch, 256)`
-programs publish each carried slot's `(eff + take, next_head + 1)` (or `(0, 0)`
-when `request_stopped[request_slot]` is set); the remaining
-`layers x min(heads, 16)` programs visit only ended rows to fold records and
-copy the last 3 accepted ring rows into the live page's `conv_state`.
-Continuing requests write no cache pages; uncarried rows stay untouched.
+head)` from the shared read-only `prepared_round_state` snapshot (`[requests, 2]`):
+the leading publisher programs (`cdiv(batch, 128)` on the CuTe DSL fast path;
+`cdiv(batch, 256)` on the Triton and Gluon fallbacks) publish each carried slot's
+`(eff + take, next_head + 1)` (or `(0, 0)` when `request_stopped[request_slot]`
+is set), while the remaining end-processing programs run independently with no
+cross-CTA wait, visiting only ended rows to fold records and copy the last 3
+accepted ring rows into the live page's `conv_state`. Continuing requests write
+no cache pages; uncarried rows stay untouched. On SM100, SM103, and SM107 with
+`cutlass` and `quack` installed, `head_dim == 128`, `history_capacity <= 32`,
+launch grids within CUDA limits, and records with unit last-dimension stride
+plus 16-byte aligned base addresses and outer strides (including outer-strided
+views that meet alignment), `resolve_kda_batched_retained_commit` dispatches to
+a single-launch CuTe DSL fast path (`_cute_dsl/retained_fold.py`) using
+`cdiv(batch, 128)` publisher CTAs plus `layers x heads` four-warp end CTAs
+(compiled with `min_blocks_per_mp` launch-bounds hint 6 for
+`history_capacity <= 16` and 4 for `17..32`). Each end CTA scans 128-row chunks
+using a hardware CTA OR reduction (`bar.red.or`) to skip chunks with no ended
+requests without stopping later chunk scans, collects per-warp ballots only for
+non-empty chunks, stages `(u, k, d)` once per valid ended row and head in shared
+memory, and folds ended rows in record order with per-thread 4x4 register
+subtiles and explicit FP32 FMAs, casting to the state dtype only on the final
+store. Other NVIDIA geometries, unaligned or
+non-unit-last-stride records, and unsupported architectures fall back to the
+Triton kernel (`layers x min(heads, 16)` end programs backed by the shared 2D
+tiled helper `retained_fold_state_tile`, also accumulating in FP32 in record
+order before the final cast); AMD uses its Gluon commit kernel with
+`layers x min(heads, 16)` end programs.
 
 ## NVIDIA verification
 
@@ -122,8 +143,8 @@ dense checkpoint.
 Verify reads convolution history from the slot's pre-convolution ring and
 recurrent base from the live page, writing neither pages nor counts nor ring
 states. Once per verify round before forward,
-`resolve_kda_batched_retained_prepare` runs one cross-layer Triton launch
-(shared by both vendors) that reads the shared count H and ring state:
+`resolve_kda_batched_retained_prepare` runs one cross-layer launch that reads
+the shared count H and ring state:
 - `0 <= H <= C - T` (`eff = H`): copies the source dense base when `live != source`, else no-op.
 - `C - T < H <= C` (`eff = 0`): folds records `[0, H)` onto the source dense base into `live`.
 - `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
@@ -131,9 +152,21 @@ A request whose ring state is 0 gets ring rows 0..2 of every layer it takes
 part in seeded from its source page's three convolution taps (its verify starts
 at ring head 3), and the launch writes each row's `prepared_round_state` `(eff, head)`.
 Records overflow and page moves leave the ring alone. Padding rows keep their
-pages and rings. Heads are split across programs when SM occupancy would
-otherwise be low, with more head parallelism on NVIDIA for sparse folding rows.
-AMD keeps its existing launch policy.
+pages and rings. Under the same SM100/103/107, `cutlass`/`quack`, geometry,
+grid-limit, and 16-byte-aligned unit-last-stride record eligibility rules
+(including outer-strided records whose base and outer strides are 16-byte
+aligned), the launch dispatches to the single-launch CuTe DSL fast path on a
+`[batch, splits, layers]` grid (4 warps per CTA, compiled with
+`min_blocks_per_mp` launch-bounds hint 8 for `history_capacity <= 16` and 4 for
+`17..32`, reusing the occupancy-based head `splits` policy). It shares the same per-thread 4x4 register-subtile FP32
+FMA fold core (accumulating in record order and casting on the final store),
+performs raw-bit page moves whenever `fold_count == 0`, and skips descriptor
+page-count and query-boundary reads on seeded, in-place, non-overflowing rows
+(source and live page indices are still read). Other geometries, unaligned or
+non-unit-last-stride records, unsupported NVIDIA architectures, and AMD use the
+shared Triton kernel backed by `retained_fold_state_tile` (likewise
+accumulating in FP32 in record order before casting on store), preserving
+baseline rounding semantics and AMD's launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
 prefix sums, value tiles and clustered producer sharing. Tiles that split a

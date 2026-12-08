@@ -91,11 +91,25 @@ pub struct Job {
     pub ios: Vec<Io>,
 }
 
+/// The result for one original row of a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowOutcome {
+    /// All chunks completed.
+    Ok,
+    /// At least one chunk reported a confirmed storage failure.
+    Failed,
+    /// Some chunks did not complete, without a confirmed failure on this row.
+    Skipped,
+}
+
 /// How a job ended, and how long it took.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobReport {
     /// Whether every range moved.
     pub outcome: Result<(), IoError>,
+    /// Outcomes in the order of the original `Job::ios`. Short writes and
+    /// reads that reach EOF confirm row failure, independently of device faults.
+    pub rows: Vec<RowOutcome>,
     /// From the submission until its first request went to the kernel:
     /// the time it waited behind other jobs, reads before writes, and the
     /// write budget. None if no request of it was issued.
@@ -121,11 +135,43 @@ pub enum IoError {
         expected: usize,
         /// Bytes moved.
         done: usize,
+        /// The read reached the end of the backing file.
+        eof: bool,
     },
     /// The job was cancelled, or the executor closed, before all of it was
     /// issued. What was issued retired.
     #[error("the disk job was cancelled")]
     Cancelled,
+}
+
+impl IoError {
+    /// Whether this error confirms a hard device, media, or backing-store fault.
+    pub fn is_device_fault(&self) -> bool {
+        matches!(
+            self,
+            Self::Os(
+                libc::EIO
+                    | libc::ENXIO
+                    | libc::ENODEV
+                    | libc::ESTALE
+                    | libc::EROFS
+                    | libc::ENOSPC
+                    | libc::EDQUOT
+                    | libc::EUCLEAN
+                    | libc::EBADMSG
+                    | libc::ENOTCONN
+                    | libc::EREMOTEIO
+                    | libc::ENOMEDIUM
+                    | libc::ENODATA
+            )
+        )
+    }
+
+    pub(crate) fn confirms_row_failure(&self, direction: Direction) -> bool {
+        self.is_device_fault()
+            || matches!(self, Self::Short { eof: true, .. })
+            || (direction == Direction::Write && matches!(self, Self::Short { .. }))
+    }
 }
 
 /// The queues' state.
@@ -274,7 +320,7 @@ impl CloseError {
 }
 
 /// Default budget for draining kernel I/O during shutdown.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The registered memory, cut into fixed-buffer pieces, by address.
 #[derive(Debug, Clone)]
@@ -337,6 +383,7 @@ impl Pieces {
     pub(crate) fn split(
         &self,
         io: Io,
+        io_index: usize,
         direction: Direction,
         max_io_bytes: usize,
     ) -> Option<Vec<Chunk>> {
@@ -347,6 +394,7 @@ impl Pieces {
             let len = remaining.min(end - address).min(max_io_bytes);
             chunks.push(Chunk {
                 job: 0,
+                io_index,
                 direction,
                 file_offset,
                 address,
@@ -519,9 +567,7 @@ impl Executor {
                     panic = dispatch::panic_message(payload.as_ref()),
                     "disk worker thread panicked during start rollback"
                 );
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    drop(payload);
-                }));
+                dispatch::discard_panic(payload);
             }
         }
         let mut state = self.lifecycle.state.lock();
@@ -678,7 +724,7 @@ impl Executor {
             return Err(SubmitError::Empty);
         }
         let mut chunks = Vec::with_capacity(job.ios.len());
-        for &io in &job.ios {
+        for (io_index, &io) in job.ios.iter().enumerate() {
             if io.len == 0
                 || io.file_offset % ALIGNMENT as u64 != 0
                 || io.address % ALIGNMENT != 0
@@ -695,7 +741,7 @@ impl Executor {
             }
             let split = self
                 .pieces
-                .split(io, job.direction, self.max_io_bytes)
+                .split(io, io_index, job.direction, self.max_io_bytes)
                 .ok_or(SubmitError::Unregistered(io))?;
             chunks.extend(split);
         }
@@ -746,9 +792,58 @@ impl Executor {
         self.shared.queues.lock().stats()
     }
 
+    /// Whether the executor stopped accepting I/O due to a Disk fault.
+    pub fn degraded(&self) -> bool {
+        self.shared.queues.lock().degraded()
+    }
+
+    /// Stop accepting I/O after a replica member reports degradation.
+    /// Cancel queued work and keep issued chunks until they retire.
+    pub fn degrade(&self) {
+        self.report_cancelled(|queues| queues.degrade());
+    }
+
+    /// Cancel any remaining queued chunks and notify jobs that can report.
+    /// Can be called repeatedly, including after a backend breakdown.
+    pub fn cancel_queued(&self) {
+        self.report_cancelled(|queues| queues.cancel_queued());
+    }
+
+    fn report_cancelled(&self, take: impl FnOnce(&mut dispatch::Queues) -> dispatch::Finished) {
+        let current = thread::current().id();
+        let mut _guard = None;
+        let finished = {
+            let mut state = self.lifecycle.state.lock();
+            let finished = take(&mut self.shared.queues.lock());
+            if !finished.is_empty() {
+                state.active_callbacks += 1;
+                state.callback_threads.push(current);
+                _guard = Some(CallbackGuard {
+                    lifecycle: &self.lifecycle,
+                    thread: current,
+                });
+            }
+            finished
+        };
+        self.shared.wake();
+        if !finished.is_empty() {
+            let record_panic = || {
+                let mut state = self.lifecycle.state.lock();
+                state.failure.get_or_insert(CloseError::CallbackPanic);
+                self.lifecycle.changed.notify_all();
+            };
+            dispatch::report_with_on_panic(finished, record_panic);
+        }
+    }
+
     /// Whether the backend broke down and stopped admitting work.
     pub fn broken(&self) -> bool {
         self.shared.queues.lock().broken()
+    }
+
+    /// Whether this job has issued I/O whose retirement could not be confirmed.
+    pub fn job_unretired(&self, job: JobId) -> bool {
+        self.shared.queues.lock().job_unretired(job.0)
     }
 
     /// Cancel queued work and wait for the threads and active cancellation
@@ -808,9 +903,7 @@ impl Executor {
                             panic = dispatch::panic_message(payload.as_ref()),
                             "disk cancellation callback panicked during close"
                         );
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            drop(payload);
-                        }));
+                        dispatch::discard_panic(payload);
                     }
                 }
             }
@@ -855,7 +948,7 @@ impl Executor {
     fn start_reaper(&self, state: &mut LifecycleState) -> Option<io::Error> {
         if state.threads.is_empty() {
             let queues = self.shared.queues.lock();
-            let abandoned = queues.has_inflight();
+            let abandoned = queues.has_inflight() || queues.unretired();
             let broken = queues.broken();
             drop(queues);
             if abandoned || self.shared.unretired() {
@@ -892,11 +985,7 @@ impl Executor {
                         let worker_name = worker.thread().name().unwrap_or("<unnamed>").to_owned();
                         if let Err(payload) = worker.join() {
                             let panic_msg = dispatch::panic_message(payload.as_ref()).to_owned();
-                            let _ =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                                    drop(payload)
-                                }));
-                            worker_panics.push((worker_name, panic_msg));
+                            worker_panics.push((worker_name, panic_msg, payload));
                             lifecycle
                                 .state
                                 .lock()
@@ -906,7 +995,7 @@ impl Executor {
                         }
                     }
                     let queues = shared.queues.lock();
-                    let abandoned = queues.has_inflight();
+                    let abandoned = queues.has_inflight() || queues.unretired();
                     let broken = queues.broken();
                     drop(queues);
                     let leases = {
@@ -929,12 +1018,13 @@ impl Executor {
                         }
                     };
                     drop_leases_contained(leases);
-                    for (worker_name, panic_msg) in worker_panics {
+                    for (worker_name, panic_msg, payload) in worker_panics {
                         tracing::error!(
                             worker = worker_name.as_str(),
                             panic = panic_msg.as_str(),
                             "disk worker thread panicked"
                         );
+                        dispatch::discard_panic(payload);
                     }
                 })
         };
@@ -986,7 +1076,7 @@ fn drop_lease_contained(lease: Box<dyn std::any::Any + Send + Sync>) {
             panic = dispatch::panic_message(payload.as_ref()),
             "retained disk memory lease destructor panicked during shutdown"
         );
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+        dispatch::discard_panic(payload);
     }
 }
 
@@ -1074,7 +1164,7 @@ impl Drop for ExitNotice<'_> {
                     panic = dispatch::panic_message(extra.as_ref()),
                     "disk cancellation callback panicked during worker exit"
                 );
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(extra)));
+                dispatch::discard_panic(extra);
             }
         }
         let unretired = self.shared.unretired();
@@ -1167,7 +1257,7 @@ mod tests {
             len: 3 * ALIGNMENT,
         };
         let chunks = pieces
-            .split(io, Direction::Read, 16 * ALIGNMENT)
+            .split(io, 0, Direction::Read, 16 * ALIGNMENT)
             .expect("registered");
         let cut: Vec<_> = chunks
             .iter()
@@ -1183,7 +1273,9 @@ mod tests {
             address: base + PIECE_BYTES + 2 * ALIGNMENT,
             len: ALIGNMENT,
         };
-        assert!(pieces.split(outside, Direction::Read, ALIGNMENT).is_none());
+        assert!(pieces
+            .split(outside, 0, Direction::Read, ALIGNMENT)
+            .is_none());
     }
 
     #[test]
@@ -1195,7 +1287,7 @@ mod tests {
             len: 5 * ALIGNMENT,
         };
         let lens: Vec<_> = pieces
-            .split(io, Direction::Write, 2 * ALIGNMENT)
+            .split(io, 0, Direction::Write, 2 * ALIGNMENT)
             .unwrap()
             .iter()
             .map(|chunk| chunk.len / ALIGNMENT)
@@ -1349,11 +1441,13 @@ mod tests {
                     let mut queues = shared.queues.lock();
                     queues.release_write();
                     let chunk = queues.next(shared.limits).unwrap();
-                    queues.finish(chunk, Ok(())).unwrap()
+                    let mut finished = Vec::new();
+                    queues.finish(chunk, Ok(()), &mut finished);
+                    finished
                 };
                 ready_tx.send(()).unwrap();
                 report.recv_timeout(timeout).unwrap();
-                dispatch::report(vec![finished]);
+                dispatch::report(finished);
             });
             let executor = Arc::new(executor);
             let callback_executor = executor.clone();
@@ -1439,8 +1533,9 @@ mod tests {
             Err(IoError::Cancelled)
         );
         // Caught panic payload is dropped inside an unwind guard so a
-        // panicking payload destructor is contained without aborting.
-        assert_eq!(dropped.try_recv(), Ok(()));
+        // panicking payload destructor is contained without aborting. The
+        // closer drops it only after every cancellation callback has run.
+        assert_eq!(dropped.recv_timeout(timeout), Ok(()));
         assert_eq!(
             closed.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -1688,6 +1783,8 @@ mod tests {
             (Backend::Psync, 2, "ts-disk-io-1"),
             (Backend::IoUring, 1, "ts-disk-uring"),
         ] {
+            let _fixed =
+                (backend == Backend::IoUring).then(|| crate::uring::FIXED_BUFFER_TESTS.lock());
             let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
             std::fs::remove_file(&path).unwrap();
             let _reset = ResetHook;
@@ -1765,5 +1862,51 @@ mod tests {
         let err = executor.close(timeout).unwrap_err();
         assert_eq!(err, CloseError::CallbackPanic);
         assert!(err.is_memory_safe_to_unmap());
+    }
+
+    #[test]
+    fn unrecovered_media_read_error_is_a_device_fault() {
+        assert!(IoError::Os(libc::ENODATA).is_device_fault());
+    }
+
+    #[test]
+    fn cancel_queued_and_degrade_deliver_reports_once_after_admission_breaks() {
+        for cancel in [Executor::cancel_queued, Executor::degrade] {
+            let (executor, _) = executor_with_worker(|_| {});
+            let (tx, rx) = mpsc::channel();
+            queue_write(&executor, move |report| tx.send(report.outcome).unwrap());
+            executor.shared.queues.lock().mark_broken();
+            cancel(&executor);
+            cancel(&executor);
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Err(IoError::Cancelled)]);
+            assert_eq!(executor.stats().cancelled_jobs, 1);
+        }
+    }
+
+    #[test]
+    fn worker_panic_payload_reentering_close_does_not_deadlock_reaper() {
+        struct CloseOnDrop(Arc<Executor>);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.close(Duration::from_secs(5));
+            }
+        }
+
+        let timeout = Duration::from_secs(5);
+        let (tx, rx) = mpsc::channel::<Arc<Executor>>();
+        let (executor, _) = executor_with_worker(move |_| {
+            let held = rx.recv_timeout(timeout).unwrap();
+            panic::panic_any(CloseOnDrop(held));
+        });
+        let executor = Arc::new(executor);
+        tx.send(executor.clone()).unwrap();
+        let start = Instant::now();
+        let err = executor.close(timeout).unwrap_err();
+        assert_eq!(err, CloseError::WorkerPanic);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "reaper waited on CloseOnDrop: {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -83,6 +83,26 @@ from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 
 platform = current_platform()
 
+if platform.is_ascend_950 and has_optional_package("deep_gemm"):
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        ascend_deep_gemm_dsv41_index_topk,
+    )
+
+    register_kernel(
+        "attention",
+        "dsv41_index_topk",
+        name="ascend_deep_gemm_dsv41_index_topk",
+        solution="deep_gemm",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_shards": frozenset({1}),
+            "index_heads": frozenset(range(4, 65, 4)),
+        },
+    )(ascend_deep_gemm_dsv41_index_topk)
+
 if platform.is_blackwell and has_optional_package("deep_gemm"):
     prepare_cuda_toolkit_env()
     import deep_gemm

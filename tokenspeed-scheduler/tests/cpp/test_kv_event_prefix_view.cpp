@@ -157,6 +157,45 @@ TEST(KvEventPrefixView, AWriteBackMovesABoundaryFromOneStreamToTheOther) {
         << "a stored boundary names where it is resident";
 }
 
+TEST(KvEventPrefixView, SparseMutationsEmitOnlyFinalVisibilityChanges) {
+    KvEventPrefixView view;
+    const std::array initial{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnDevice)};
+    ASSERT_EQ(view.ApplyMutations(initial).Size(), 2u);
+    // The new leaf can be visited before the root's withdrawal reaches it
+    // through the unchanged middle page.
+    const std::array withdraw{Gone(1), Resident(3, 2, kOnHost), Resident(3, 2, kOnDisk)};
+    EXPECT_EQ(Feed(view.ApplyMutations(withdraw)),
+              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kD, 2}, {false, kD, 1}}));
+    const std::array restore{Resident(1, std::nullopt, kOnDevice)};
+    EXPECT_EQ(Feed(view.ApplyMutations(restore)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                      {true, kD, 1}, {true, kD, 2}, {true, kK, 3}}));
+}
+
+TEST(KvEventPrefixView, EmptyBatchAndSameRoundParentAndMultipleChildrenUpdateWithoutFullSubtreeWalk) {
+    KvEventPrefixView view;
+    EXPECT_TRUE(view.ApplyMutations({}).Empty());
+    constexpr std::array<bool, kNumKvEventMedia> kHostAndDisk{false, true, true};
+    const std::array initial{
+        Resident(1, std::nullopt, kOnHost),
+        Resident(2, 1, kOnHost),
+        Resident(3, 1, kOnHost),
+        Resident(4, 2, kOnHost),
+    };
+    ASSERT_EQ(view.ApplyMutations(initial).Size(), 4u);
+
+    // Parent 1 mutates from Host -> Host+Disk (device/any visibility unchanged,
+    // so propagate_all is false), while sibling children 2 and 3 also mutate in
+    // the same batch and grandchild 4 stays untouched.
+    const std::array batch{
+        Resident(1, std::nullopt, kHostAndDisk),
+        Resident(2, 1, kHostAndDisk),
+        Resident(3, 1, kOnDisk),
+    };
+    EXPECT_EQ(Feed(view.ApplyMutations(batch)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                    {false, kH, 3}, {true, kK, 1}, {true, kK, 2}, {true, kK, 3}}));
+    EXPECT_TRUE(view.ApplyMutations({}).Empty());
+}
+
 TEST(KvEventPrefixView, TheMediumSurvivesTheBatchColumns) {
     const std::vector<KvCacheEvent> events{
         KvBlockStoredEvent{

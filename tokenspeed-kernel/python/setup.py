@@ -1161,6 +1161,9 @@ setup(
         "tokenspeed_kernel.ops.gemm._hipblaslt": ["configs/*.csv"],
         "tokenspeed_kernel.thirdparty.cuda": [
             "objs/**/*.so",
+            "csrc/full_vocab_scoring.cu",
+            "csrc/full_vocab_scoring_topk.cuh",
+            "csrc/full_vocab_scoring_LICENSE",
             "csrc/kimi3_router.cu",
             # Vendored FlashInfer/Cake Kimi-K3 front programs, JIT-built like the router.
             "csrc/kimi3_latent_front/*.cu",

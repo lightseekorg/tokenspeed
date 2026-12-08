@@ -49,6 +49,8 @@ use pyo3::{ffi as pyffi, prelude::*};
 
 use crate::profile::record_scheduler_span;
 
+// The generated advance_head wrapper mirrors the scheduler's C++ boundary.
+#[allow(clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "ts_scheduler")]
 mod ffi {
     /// Native scheduler observations, separate from scheduler feedback events.
@@ -497,12 +499,14 @@ mod ffi {
     }
 
     /// A Disk operation every cache owner finished (`cache::DiskDone`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct DiskDoneView {
         /// The operation.
         op_id: u64,
         /// Every owner moved every row.
         success: bool,
+        /// Operation row indices with a confirmed failure from any owner.
+        failed_rows: Vec<usize>,
     }
 
     /// The scheduler's Disk tier observations (`DiskStats`).
@@ -1118,6 +1122,8 @@ mod ffi {
             cancellations: &[StorageCancellationView],
             done: &[StorageDoneView],
             disk_done: &[DiskDoneView],
+            disk_degraded: bool,
+            disk_quarantined: &[u64],
             cache_events: &[CacheEvent],
         ) -> Result<()>;
         fn advance_peer(
@@ -1231,6 +1237,7 @@ mod ffi {
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
         fn is_waiting_for_first_decode(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
+        fn disk_has_quarantined(scheduler: &Scheduler) -> bool;
         fn storage_pending(scheduler: &Scheduler) -> bool;
         fn storage_current_pending(scheduler: &Scheduler) -> bool;
         fn storage_progress_pending(scheduler: &Scheduler) -> bool;
@@ -1364,6 +1371,10 @@ pub struct StorageRound {
     pub done: Vec<StorageDoneView>,
     /// Disk operations every owner finished, by op id.
     pub disk_done: Vec<DiskDoneView>,
+    /// Any owner stopped accepting Disk I/O.
+    pub disk_degraded: bool,
+    /// Disk tickets whose buffers must stay held after backend breakdown.
+    pub disk_quarantined: Vec<u64>,
 }
 
 extern "C" {
@@ -1630,6 +1641,8 @@ impl Scheduler {
             &storage.cancellations,
             &storage.done,
             &storage.disk_done,
+            storage.disk_degraded,
+            &storage.disk_quarantined,
             cache_events,
         )
     }
@@ -1924,6 +1937,11 @@ impl Scheduler {
     /// Retained and terminal-unknown tickets keep their resources but do not count.
     pub fn storage_progress_pending(&self) -> bool {
         ffi::storage_progress_pending(self.get())
+    }
+
+    /// Whether unretired Disk I/O permanently holds cache buffers.
+    pub fn disk_has_quarantined(&self) -> bool {
+        ffi::disk_has_quarantined(self.get())
     }
 
     /// Current-generation quarantined tickets blocking new storage work.

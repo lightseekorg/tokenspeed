@@ -56,7 +56,7 @@ mod uring;
 
 pub use executor::{
     Backend, CloseError, Direction, Executor, ExecutorConfig, Io, IoError, Job, JobId, JobReport,
-    Pressure, StartError, Stats, SubmitError,
+    Pressure, RowOutcome, StartError, Stats, SubmitError, CLOSE_TIMEOUT,
 };
 pub use file::{DiskFile, FileError, ALIGNMENT};
 pub use memory::Memory;

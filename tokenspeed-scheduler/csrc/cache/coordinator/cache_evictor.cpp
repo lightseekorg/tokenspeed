@@ -578,6 +578,14 @@ void CacheEvictor::InvalidateHostEntries() {
     }
 }
 
+void CacheEvictor::InvalidateDiskEntries() {
+    const BlockPool* pool = store_.DiskPool();
+    if (pool == nullptr) return;
+    store_.Boundaries().InvalidateDiskEntries([&] {
+        for (CacheGroup& group : store_.Groups()) group.Index().Invalidate(*pool);
+    });
+}
+
 void CacheEvictor::RecordTail(const ContentHash& prior, const TailPublication& tail) {
     const std::optional<TailTable::Tail> dropped = store_.Boundaries().RecordTail(prior, tail.tail_tokens, tail.hash);
     if (!dropped) {

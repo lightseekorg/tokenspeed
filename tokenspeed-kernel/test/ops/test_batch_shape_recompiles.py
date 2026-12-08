@@ -1007,6 +1007,29 @@ def test_kpool_dense_scores_width():
             assert torch.all(got[:, num_pools:] == -float("inf"))
 
 
+def test_kpool_decode_metadata_token_count_and_query_rows():
+    from tokenspeed_kernel.ops.attention.kpool import triton as kpool_triton
+
+    seq_lens = torch.arange(100, 100 + 300, dtype=torch.int32, device=DEVICE)
+
+    def run(requests, q_len):
+        req_ids, causal_lens = kpool_triton._prepare_kpool_decode_metadata(
+            seq_lens, requests * q_len, q_len
+        )
+        tokens = torch.arange(requests * q_len, device=DEVICE)
+        expected_reqs = tokens // q_len
+        expected_lens = seq_lens[expected_reqs] - (q_len - 1) + tokens % q_len
+        assert torch.equal(req_ids, expected_reqs.to(torch.int32))
+        assert torch.equal(causal_lens, expected_lens.clamp_min(0).to(torch.int32))
+
+    run(4, 4)
+    # Draft (one row a request) and verify (K + 1 rows) forwards and every
+    # batch size share the warmed binary.
+    with assert_no_triton_compile(kpool_triton._kpool_decode_metadata_kernel):
+        for requests, q_len in ((1, 1), (3, 4), (17, 6), (300, 1), (64, 8)):
+            run(requests, q_len)
+
+
 def test_compact_kvp_pages_table_width():
     from tokenspeed_kernel.ops.kvcache import triton_cache_placement as placement
 

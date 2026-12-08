@@ -91,6 +91,7 @@ private:
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> host_blocks;
         std::vector<std::int64_t> bytes_by_rank;
+        std::vector<std::string> prefix_hashes;
         ContentHash tail_prior;
         std::optional<TailPublication> tail;
         bool detached{false};

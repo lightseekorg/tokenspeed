@@ -216,7 +216,9 @@ def padded_shared_layout(operand_layout, shape, dtype, is_k_contig):
 
 
 @gluon.constexpr_function
-def attention_layouts(head_dim, block_n, is_fp8, dtype, num_warps, instr_shape):
+def attention_layouts(
+    head_dim, block_n, is_fp8, dtype, num_warps, instr_shape, fp8_pv_k_width
+):
     mfma = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=instr_shape,
@@ -225,9 +227,13 @@ def attention_layouts(head_dim, block_n, is_fp8, dtype, num_warps, instr_shape):
     )
     qk_layout = mfma
     pv_layout = mfma
-    # qk_kw is derived from a 128-bit load / dtype bitwidth; pv_kw is tuned.
+    # qk_kw is derived from a 128-bit load / dtype bitwidth. pv_kw for FP8 is
+    # the caller's: at 4 the transposed score layout already is the PV A
+    # operand layout (P needs no lane exchange) and V reads keys in the same
+    # order, which reorders only the MFMA's sum over keys; 8 exchanges P's
+    # columns with the lane-32 partner.
     qk_kw = 16 if is_fp8 else 8
-    pv_kw = 8 if is_fp8 else 4
+    pv_kw = fp8_pv_k_width if is_fp8 else 4
     q_layout = gl.DotOperandLayout(0, qk_layout, k_width=qk_kw)
     k_layout = gl.DotOperandLayout(1, qk_layout, k_width=qk_kw)
     p_layout = gl.DotOperandLayout(0, pv_layout, k_width=pv_kw)

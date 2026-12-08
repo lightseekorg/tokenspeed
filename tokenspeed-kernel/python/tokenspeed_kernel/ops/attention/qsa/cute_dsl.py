@@ -850,27 +850,41 @@ def cute_dsl_qsa_byte_union_prefill(
 
 
 if _PLATFORM.is_nvidia:
-    register_kernel(
-        "attention",
-        "qsa_block_prefill",
-        name="cute_dsl_qsa_byte_union_prefill",
-        solution="cute_dsl",
-        capability=CapabilityRequirement(
-            min_arch_version=ArchVersion(10, 7),
-            max_arch_version=ArchVersion(10, 7),
-            vendors=frozenset({"nvidia"}),
+    from tokenspeed_kernel.ops.attention.qsa._cute_dsl.rowtile_prefill import (
+        cute_dsl_qsa_rowtile_prefill,
+    )
+
+    # Keep the direct-cache kernel first for default and solution-level selection.
+    for implementation, priority, features in (
+        (cute_dsl_qsa_byte_union_prefill, Priority.SPECIALIZED, frozenset()),
+        (
+            cute_dsl_qsa_rowtile_prefill,
+            Priority.PERFORMANT,
+            frozenset({"qsa_host_kv_lengths"}),
         ),
-        signatures=frozenset(
-            {
-                format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    k_cache=dense_tensor_format(torch.float8_e4m3fn),
-                    v_cache=dense_tensor_format(torch.float8_e4m3fn),
-                ),
-            }
-        ),
-        priority=Priority.SPECIALIZED,
-    )(cute_dsl_qsa_byte_union_prefill)
+    ):
+        register_kernel(
+            "attention",
+            "qsa_block_prefill",
+            name=implementation.__name__,
+            solution="cute_dsl",
+            capability=CapabilityRequirement(
+                min_arch_version=ArchVersion(10, 7),
+                max_arch_version=ArchVersion(10, 7),
+                vendors=frozenset({"nvidia"}),
+            ),
+            signatures=frozenset(
+                {
+                    format_signature(
+                        q=dense_tensor_format(torch.bfloat16),
+                        k_cache=dense_tensor_format(torch.float8_e4m3fn),
+                        v_cache=dense_tensor_format(torch.float8_e4m3fn),
+                    ),
+                }
+            ),
+            priority=priority,
+            features=features,
+        )(implementation)
 
 
 def cute_dsl_blackwell_qsa_sparse_attention_prefill(
@@ -970,6 +984,7 @@ if _IS_NVIDIA_BLACKWELL:
         "can_use_cute_dsl_fp8_prefill_layout",
         "cute_dsl_fp8_qsa_sparse_prefill",
         "cute_dsl_qsa_byte_union_prefill",
+        "cute_dsl_qsa_rowtile_prefill",
         "can_use_cute_dsl_tma_gather_qsa",
         "cute_dsl_tma_gather_qsa_prefill",
         "can_use_cute_dsl_qwen4_exp_qsa_block_topk",

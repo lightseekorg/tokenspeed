@@ -71,6 +71,8 @@ class LinearAttnConfig(AttnComponentSpec):
     # folds, counting the verify window (--kda-history-capacity). None keeps
     # KDA_DEFAULT_HISTORY_CAPACITY of kv_cache/recipes/kda.py.
     kda_history_capacity: int | None = None
+    # GDN: explicit capacity opts into retaining accepted records across rounds.
+    gdn_history_capacity: int | None = None
     # Whether that workspace exists: Mamba2 rebuilds a branch's state by replaying its ancestors instead.
     tree_node_state_workspace: ClassVar[bool] = True
 
@@ -153,6 +155,7 @@ class LinearAttnConfig(AttnComponentSpec):
             conv_kernel_size=int(text_config.linear_conv_kernel_dim),
             layer_ids=tuple(linear_layer_ids),
             tp_size=tp_size,
+            gdn_history_capacity=server_args.gdn_history_capacity,
         )
 
 

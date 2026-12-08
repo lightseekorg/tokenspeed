@@ -139,6 +139,9 @@ def make_case(
     replay,
     tree,
     defer_recurrent_state,
+    history_capacity=None,
+    enable_memory_saver=False,
+    preallocate_workspace=True,
 ):
     width = 2 * _HEADS * head_dim + vheads * value_head_dim
     group = one_group(
@@ -153,7 +156,12 @@ def make_case(
         attn_kind="state",
     )
     plan = pack((group,), prefix_granularity=64).bind(8)
-    arena = CacheArena(plan, "cuda", cache_group_specs=(group[0],))
+    arena = CacheArena(
+        plan,
+        "cuda",
+        cache_group_specs=(group[0],),
+        enable_memory_saver=enable_memory_saver,
+    )
     pool = HybridMHATokenToKVPool(
         arena=arena,
         dtype=torch.bfloat16,
@@ -174,14 +182,15 @@ def make_case(
     state.copy_(rand(state.shape, state.dtype) * 0.02)
     conv[0].zero_()
     state[0].zero_()
-    inputs = dict(
-        mixed_qkv=rand((_BATCH * tokens, width), torch.bfloat16),
-        a=rand((_BATCH * tokens, vheads), torch.bfloat16),
-        b=rand((_BATCH * tokens, vheads), torch.bfloat16),
-        conv_weights=rand((width, 4), torch.bfloat16) * 0.1,
-        A_log=rand((vheads,), torch.float32) * 0.1,
-        dt_bias=rand((vheads,), torch.float32) * 0.1,
-    )
+    with arena.memory_saver_adapter.named_region("attention_state"):
+        inputs = dict(
+            mixed_qkv=rand((_BATCH * tokens, width), torch.bfloat16),
+            a=rand((_BATCH * tokens, vheads), torch.bfloat16),
+            b=rand((_BATCH * tokens, vheads), torch.bfloat16),
+            conv_weights=rand((width, 4), torch.bfloat16) * 0.1,
+            A_log=rand((vheads,), torch.float32) * 0.1,
+            dt_bias=rand((vheads,), torch.float32) * 0.1,
+        )
     config, spec = _mamba_config_pair(
         torch,
         heads=_HEADS,
@@ -196,6 +205,7 @@ def make_case(
         config.component(LinearAttnConfig),
         num_v_heads=vheads,
         head_v_dim=value_head_dim,
+        gdn_history_capacity=history_capacity,
     )
     backend = GdnAttnBackend(
         replace(config, components=(spec, linear), max_resident_requests=8),
@@ -204,8 +214,10 @@ def make_case(
         defer_recurrent_state=defer_recurrent_state,
     )
     backend.set_kv_pool(pool)
-    backend.init_cuda_graph_state(_BATCH)
-    backend.preallocate_verify_workspace(_BATCH, tokens)
+    with arena.memory_saver_adapter.named_region("attention_state"):
+        backend.init_cuda_graph_state(_BATCH)
+        if preallocate_workspace:
+            backend.preallocate_verify_workspace(_BATCH, tokens)
     parents = None
     if tree:
         parents = [

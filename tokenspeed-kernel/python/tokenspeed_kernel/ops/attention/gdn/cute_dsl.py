@@ -264,7 +264,7 @@ if _AVAILABLE:
         """Materialize previous accepted state and verify a T4 chain in one read.
 
         Arguments follow gdn_decode_mtp. ``pending_replay`` is required and
-        owns both payload banks. The conv has written this round's bank.
+        owns both payload banks. Convolution writes this round's bank.
         Current output uses continuous accepted-state algebra; persistent
         state is rounded once to BF16. There are no speculative state writes.
         """

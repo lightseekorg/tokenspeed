@@ -199,6 +199,19 @@ checkpoint writes. Each instance then reads the rows it needs independently.
 Restart the whole group with a fresh store to replace a worker or reload
 weights.
 
+On Ascend 950 with DeepEP-Ascend, a single-node V4.1 engine can publish
+Engram row shards across its HCCL process group. For an eight-NPU engine,
+pass `--engram-group-size 8`. Each rank loads its checkpoint rows and
+publishes their FP8 data and scales in HBM. Forward fetches can read rows
+from any rank in the same scale-up domain. Restart the engine to replace
+these immutable weights.
+
+Ascend 950 can also serve the Engram tables from host RAM. Use
+`--engram-host-table --engram-host-table-layout shared` and omit the HBM
+sharding option. The ranks on a host map one copy of each table. Choose
+`--engram-host-table-dir` on a filesystem with room for the packed tables
+when the default shared-memory filesystem is too small.
+
 ### Prepare and commit Engram history
 
 Before each forward, one pinned upload carries every request's Engram history

@@ -59,7 +59,7 @@ pub(super) fn prefix(tokens: &[i32]) -> Digest {
     Sha256::digest(w.finish()).into()
 }
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 enum Phase {
     Soft,
     Preparing,
@@ -392,6 +392,7 @@ impl Offers {
         o: &Offer,
         s: &mut Scheduler,
         pusher: &dyn PagePusher,
+        replica_can_serve_disk: bool,
         now: i64,
     ) -> (Option<Message>, Option<Vote>) {
         let no = || {
@@ -420,7 +421,7 @@ impl Offers {
                 r.phase = Phase::Preparing;
                 r.until = now.saturating_add(2_000_000);
                 let disk_ok = !r.checkpoint.pages.iter().any(|p| p.tier == PeerTier::Disk)
-                    || pusher.can_serve_disk();
+                    || replica_can_serve_disk;
                 r.held = disk_ok
                     && self.device_pin_gate.allows(&r.checkpoint.pages)
                     && s.pin_peer_offer(&r.checkpoint, now).unwrap_or(false);
@@ -500,8 +501,15 @@ impl Offers {
             }),
         )
     }
-    pub fn vote(&mut self, rank: usize, v: &Vote, s: &mut Scheduler, now: i64) -> Option<Message> {
-        self.vote_with(rank, v, now, |lease, t| {
+    pub fn vote(
+        &mut self,
+        rank: usize,
+        v: &Vote,
+        s: &mut Scheduler,
+        replica_can_serve_disk: bool,
+        now: i64,
+    ) -> Option<Message> {
+        self.vote_with(rank, v, replica_can_serve_disk, now, |lease, t| {
             s.close_peer_offer(lease, t).map_err(|e| e.to_string())
         })
     }
@@ -510,6 +518,7 @@ impl Offers {
         &mut self,
         rank: usize,
         v: &Vote,
+        replica_can_serve_disk: bool,
         now: i64,
         close_pin: impl FnMut(&PeerLeaseView, i64) -> Result<bool, String>,
     ) -> Option<Message> {
@@ -533,6 +542,12 @@ impl Offers {
         let ok = r.votes.iter().all(|v| *v == Some(1));
         match r.phase {
             Phase::Preparing => {
+                // Re-check replica Disk availability in lockstep on the grant
+                // round so a Disk breakdown or quarantine between PIN and vote
+                // tallying refuses the Disk offer cleanly instead of granting it.
+                let ok = ok
+                    && (replica_can_serve_disk
+                        || !r.checkpoint.pages.iter().any(|p| p.tier == PeerTier::Disk));
                 if ok {
                     r.phase = Phase::Granted;
                     // Every reader starts its submit window before its READY
@@ -651,7 +666,9 @@ mod verification {
         };
         // Simulated failure on initial close_peer_offer: transition to Closed,
         // emit Ack, but retain `held = true` and schedule retry at now + 1s.
-        let ack = offers.vote_with(0, &vote, 1_000_000, |_, _| Err("transient fault".into()));
+        let ack = offers.vote_with(0, &vote, true, 1_000_000, |_, _| {
+            Err("transient fault".into())
+        });
         assert!(matches!(
             ack,
             Some(Message::Ack(_, 7, Disposition::Complete, Closure::Closed))
@@ -690,5 +707,102 @@ mod verification {
         assert_eq!(calls, 2);
         assert!(offers.offer_id(&key).is_none());
         assert_eq!(offers.active_count(), 0);
+    }
+
+    #[test]
+    fn preparing_disk_offer_is_refused_when_replica_loses_disk_before_grant() {
+        let mut offers = Offers::new(Arc::new(DevicePinGate::default()));
+        let gen = |name: &str| Generation {
+            name: name.into(),
+            incarnation: 1,
+            epoch: 1,
+        };
+        let key = Key {
+            reader: gen("reader"),
+            holder: gen("holder"),
+            lease: 99,
+        };
+        let mut checkpoint = empty_event();
+        checkpoint.pages.push(ts_scheduler::PeerPageView {
+            group_id: 0,
+            slot: 0,
+            tier: PeerTier::Disk,
+            block_id: 1,
+        });
+        let offer = Offer {
+            id: 11,
+            end: 16,
+            manifest: [0; 32],
+        };
+        offers.records.insert(
+            key.clone(),
+            Record {
+                offer: offer.clone(),
+                query: [0; 32],
+                checkpoint,
+                prefix: [0; 32],
+                phase: Phase::Preparing,
+                held: true,
+                unpin_retry_us: 0,
+                votes: vec![Some(1), None],
+                until: 2_000_000,
+            },
+        );
+        let vote = Vote {
+            key: key.clone(),
+            offer: 11,
+            stage: PINNED,
+            value: 1,
+        };
+        // Even with unanimous PINNED=1 votes, Disk unavailability on the grant
+        // round must refuse the Disk offer cleanly instead of transitioning to Granted.
+        let reply = offers.vote_with(1, &vote, false, 1_000_000, |_, _| Ok(true));
+        assert_eq!(reply, Some(Message::Grant(key.clone(), offer, false)));
+        assert_eq!(offers.records[&key].phase, Phase::Preparing);
+
+        // Host-only offers still grant when Disk is unavailable.
+        let host_key = Key {
+            reader: gen("reader"),
+            holder: gen("holder"),
+            lease: 100,
+        };
+        let mut host_checkpoint = empty_event();
+        host_checkpoint.pages.push(ts_scheduler::PeerPageView {
+            group_id: 0,
+            slot: 0,
+            tier: PeerTier::Host,
+            block_id: 1,
+        });
+        let host_offer = Offer {
+            id: 12,
+            end: 16,
+            manifest: [0; 32],
+        };
+        offers.records.insert(
+            host_key.clone(),
+            Record {
+                offer: host_offer.clone(),
+                query: [0; 32],
+                checkpoint: host_checkpoint,
+                prefix: [0; 32],
+                phase: Phase::Preparing,
+                held: true,
+                unpin_retry_us: 0,
+                votes: vec![None],
+                until: 2_000_000,
+            },
+        );
+        let host_vote = Vote {
+            key: host_key.clone(),
+            offer: 12,
+            stage: PINNED,
+            value: 1,
+        };
+        let host_reply = offers.vote_with(0, &host_vote, false, 1_000_000, |_, _| Ok(true));
+        assert_eq!(
+            host_reply,
+            Some(Message::Grant(host_key.clone(), host_offer, true))
+        );
+        assert_eq!(offers.records[&host_key].phase, Phase::Granted);
     }
 }

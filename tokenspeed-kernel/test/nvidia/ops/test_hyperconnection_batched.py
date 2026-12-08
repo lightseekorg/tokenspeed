@@ -1062,7 +1062,7 @@ def test_prefill_up_mix_dynamic_graph(dtype, enable_pdl, has_inject):
     from tokenspeed_kernel.ops.residual.cute_dsl import supports_up_mix
 
     if not supports_up_mix(torch.device("cuda")):
-        pytest.skip("requires SM107 and CuTe DSL")
+        pytest.skip("requires SM100/SM103/SM107 and CuTe DSL")
     pdl_enabled(enable_pdl)
     x, projection, up = inputs(16385, dtype, has_inject)
     logical_rows = projection.shape[0]
@@ -1141,7 +1141,7 @@ def test_prefill_up_mix_fallback_contract():
     from tokenspeed_kernel.ops.residual.cute_dsl import supports_up_mix
 
     if not supports_up_mix(torch.device("cuda")):
-        pytest.skip("requires SM107 and CuTe DSL")
+        pytest.skip("requires SM100/SM103/SM107 and CuTe DSL")
     value, projection, up = inputs(4097, torch.bfloat16, True)
     packed = prepare_gated_residual_up_weight(up, 4, 2560, 320)
     storage = torch.empty(packed.numel() + 1, dtype=packed.dtype, device=packed.device)
@@ -1190,3 +1190,98 @@ def test_prefill_up_mix_fallback_contract():
             packed_up_weight=prepared,
         )
         torch.testing.assert_close(actual, expected, rtol=0.005, atol=0.002)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize("has_inject", [False, True])
+@torch.inference_mode()
+def test_prefill_up_mix_hc4_h2048_r256_dynamic_graph(dtype, enable_pdl, has_inject):
+    from tokenspeed_kernel.ops.residual import (
+        pad_gated_residual_projection_weight,
+        prepare_gated_residual_up_weight,
+        select_gated_residual_mix_kernel,
+    )
+    from tokenspeed_kernel.ops.residual.cute_dsl import (
+        supports_up_mix,
+        supports_up_mix_shape,
+    )
+
+    if not supports_up_mix(torch.device("cuda")):
+        pytest.skip("requires SM100/SM103/SM107 and CuTe DSL")
+    assert not supports_up_mix_shape(4, 2048, 320)
+    assert not supports_up_mix_shape(4, 2560, 256)
+    pdl_enabled(enable_pdl)
+    hc_count, hidden_size, lowrank = 4, 2048, 256
+    logical_rows = lowrank + (hc_count if has_inject else 0)
+    torch.manual_seed(42)
+    x = torch.randn((8193, hc_count * hidden_size), device="cuda", dtype=dtype)
+    projection = torch.randn(
+        (logical_rows, hc_count * hidden_size), device="cuda", dtype=dtype
+    ) * (1.0 / (hc_count * hidden_size) ** 0.5)
+    up = torch.randn((hc_count * hidden_size, lowrank), device="cuda", dtype=dtype) * (
+        1.0 / lowrank**0.5
+    )
+    projection = pad_gated_residual_projection_weight(
+        projection, projection_rows=logical_rows
+    )
+    packed = prepare_gated_residual_up_weight(up, hc_count, hidden_size, lowrank)
+    assert packed is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def invoke(value, override):
+        return gated_residual_mix(
+            value,
+            projection,
+            up,
+            hc_count,
+            hidden_size,
+            lowrank,
+            projection_rows=logical_rows,
+            weights_independent=True,
+            projection_scale=0.25,
+            packed_up_weight=packed,
+            override=override,
+        )
+
+    with torch.cuda.stream(stream):
+        invoke(x[:2048], None)
+    stream.synchronize()
+    for rows in (2047, 2048, 4096, 8192, 8193):
+        value = x[:rows]
+        kernel, _ = select_gated_residual_mix_kernel(
+            value,
+            projection,
+            up,
+            hc_count,
+            hidden_size,
+            lowrank,
+            weights_independent=True,
+            packed_up_weight=packed,
+            override=None,
+            solution=None,
+        )
+        expected_name = (
+            "triton_hyperconnection_mix"
+            if rows < 2048
+            else "cute_dsl_prefill_hyperconnection_mix"
+        )
+        assert kernel.name == expected_name
+        if rows < 2048:
+            invoke(value, None)
+            continue
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs = invoke(value, None)
+        value.normal_()
+        graph.replay()
+        expected = invoke(value, "triton_hyperconnection_mix")
+        torch.cuda.synchronize()
+        for actual, wanted in zip(outputs, expected):
+            if wanted is None:
+                assert actual is None
+            else:
+                assert torch.isfinite(actual).all()
+                torch.testing.assert_close(actual, wanted, rtol=0.005, atol=0.002)
+        graph.reset()

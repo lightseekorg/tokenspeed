@@ -183,6 +183,7 @@ class AttentionConfig:
             KV_DTYPE,
             num_warps=NUM_WARPS,
             instr_shape=[16, 16, 32],
+            fp8_pv_k_width=8,
         )
         reduce_layout = gl.BlockedLayout([1, HEAD_DIM // 64], [1, 64], [1, 1], [1, 0])
 

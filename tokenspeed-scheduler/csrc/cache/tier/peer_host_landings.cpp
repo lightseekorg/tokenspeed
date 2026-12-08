@@ -96,6 +96,9 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
                 coordinator_.Allocator(static_cast<std::int32_t>(group)).ResolveCacheBlockId(*reservation.blocks[i]),
         });
     }
+    const std::size_t full_pages =
+        static_cast<std::size_t>(reservation.num_tokens / coordinator_.Store().PrefixGranularity());
+    const auto landed_hashes = prompt.prefix_hashes.first(std::min(full_pages, prompt.prefix_hashes.size()));
     const std::uint64_t id = nextId();
     landings_.emplace(id,
                       Landing{.request_id = request_id,
@@ -104,6 +107,7 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
                               .keys = std::move(reservation.keys),
                               .host_blocks = std::move(reservation.blocks),
                               .bytes_by_rank = std::move(budget.destinations),
+                              .prefix_hashes = std::vector<std::string>(landed_hashes.begin(), landed_hashes.end()),
                               .tail_prior = std::move(reservation.tail_prior),
                               .tail = std::move(reservation.tail),
                               .recovery_metadata = coordinator_.TrackRecoveryMetadata(prompt, reservation.num_tokens)});
@@ -139,6 +143,11 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
     const std::int32_t landed_tokens = landed ? landing.end_tokens - landing.begin_tokens : 0;
     if (landed) {
         if (!landing.detached) {
+            BoundaryTree::Hold publication;
+            if (!landing.prefix_hashes.empty() || landing.tail) {
+                publication = coordinator_.Store().Boundaries().LinkPublication(
+                    CompletedPages{.prefix_hashes = landing.prefix_hashes, .tail = landing.tail});
+            }
             for (std::size_t i = 0; i < landing.keys.size(); ++i) {
                 coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
                                                    /*inherited_metadata=*/std::nullopt);

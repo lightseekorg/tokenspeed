@@ -85,21 +85,29 @@ public:
     void StartCleaning();
     // Retained as a no-op: residency cleaning holds no pending notification queue.
     void DropCleaning();
+    // Permanently stop Disk work and revoke indexed entries. Issued tickets
+    // still own their blocks until completion.
+    void Disable();
+    bool Disabled() const { return disabled_; }
 
     // Publishes what a finished operation moved: a read's Host entries, a
-    // write's Disk entries. A failed read drops the Disk entries it read.
+    // write's Disk entries. A failed read drops only confirmed failing rows.
     void Complete(const cache::DiskDone& event);
     std::vector<DiskOperation> TakeCommands();
 
     bool HasPending() const { return !operations_.empty(); }
     // Pending work a waiting request can still see finish.
     bool HasProgressPending() const;
+    bool HasCurrentPending() const;
+    bool HasQuarantined() const { return has_quarantined_; }
+    void Quarantine(std::uint64_t op_id);
     std::size_t NumOperations() const { return operations_.size(); }
     std::size_t NumHeldHostBlocks() const;
     // The Host blocks the operations hold: a write's indexed sources, a
     // read's unpublished targets. A cache clear drains them
     // (CacheCoordinator::CacheIsClearableAfterStorageDrain).
     std::vector<const CacheBlockRef*> HeldHostBlockRefs() const;
+    std::vector<const CacheBlockRef*> HeldDiskBlockRefs() const;
     std::size_t NumQueuedCleanings() const { return 0; }
     std::uint64_t WrittenBlocks() const { return written_blocks_; }
     std::uint64_t ReadBlocks() const { return read_blocks_; }
@@ -146,6 +154,7 @@ private:
         std::optional<TailPublication> tail;
         bool detached{false};
         bool completed{false};
+        bool quarantined{false};
         CacheCoordinator::RecoveryMetadata recovery_metadata;
     };
 
@@ -163,6 +172,8 @@ private:
     const DiskConfig config_;
     std::map<std::uint64_t, Ticket> operations_;
     std::vector<DiskOperation> commands_;
+    bool disabled_{false};
+    bool has_quarantined_{false};
     std::uint64_t next_id_{1};
     std::uint64_t written_blocks_{0};
     std::uint64_t read_blocks_{0};

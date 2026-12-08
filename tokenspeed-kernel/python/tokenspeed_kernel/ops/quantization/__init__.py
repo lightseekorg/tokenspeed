@@ -42,6 +42,7 @@ __all__ = [
     "rmsnorm_mxfp4_quant",
     "rmsnorm_nvfp4_quant",
     "rmsnorm_quantize_fp8_group32",
+    "silu_and_mul_quantize_fp8_group128",
     "silu_and_mul_quantize_fp8_group32",
 ]
 
@@ -140,6 +141,37 @@ def silu_and_mul_quantize_fp8_group32(
     kernel = select_kernel(
         "quantization",
         "silu_and_mul_fp8_group32_ue8m0",
+        format_signature(x=dense_tensor_format(x.dtype)),
+        traits={},
+        override=None,
+        solution=None,
+    )
+    return kernel(x, limit)
+
+
+def silu_and_mul_quantize_fp8_group128(
+    x: torch.Tensor, limit: float | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SwiGLU of BF16 gate/up rows, quantized for a [128, 128] block-FP8
+    projection.
+
+    The activation is ``silu(min(gate, limit)) * clamp(up, -limit, limit)``
+    rounded to BF16 as ``silu_and_mul`` does, then quantized per row and
+    128-column group in the token-group quantizer's reciprocal form: FP32
+    scales ``max(amax, 1e-10) / 448`` and E4M3 codes ``clamp(x * (1 /
+    scale))``, as the block-FP8 GEMMs read them (``GroupFp8Rows``).
+
+    Args:
+        x: BF16 ``[M, 2 * I]`` rows (gate columns, then up columns) with a
+            contiguous last axis; I divisible by 128.
+        limit: Positive SwiGLU clamp, or None for no clamp.
+
+    Returns:
+        E4M3 codes ``[M, I]`` and FP32 scales ``[M, I / 128]``.
+    """
+    kernel = select_kernel(
+        "quantization",
+        "silu_and_mul_fp8_group128",
         format_signature(x=dense_tensor_format(x.dtype)),
         traits={},
         override=None,

@@ -18,15 +18,18 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Batch-banked GDN replay workspace and slot-generation ownership."""
+"""GDN replay workspace and slot-generation ownership."""
 
 from __future__ import annotations
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
+    GdnConvolutionPendingReplay,
     GdnPendingReplay,
+    GdnRetainedReplay,
     gdn_pending_metadata,
     gdn_replay_commit,
+    gdn_retained_commit,
 )
 
 from tokenspeed.runtime.execution.slot_state import (
@@ -42,17 +45,31 @@ def deferred_gdn_metadata_bytes(*, layers: int, capacity: int, slot_count: int) 
     return 32 * slot_count + (77 + 8 * layers) * capacity + 12
 
 
+def gdn_retained_record_bytes(
+    *,
+    layers: int,
+    slot_count: int,
+    history_capacity: int,
+    geometry: tuple[int, int, int, int],
+) -> int:
+    heads, value_heads, key_dim, value_dim = geometry
+    width = heads * key_dim + value_heads * (value_dim + 1)
+    return layers * slot_count * history_capacity * width * torch.float32.itemsize
+
+
 class GdnPendingState:
-    """Keep payloads by batch; only ownership metadata is indexed by slot.
+    """Track replay ownership as request batches change.
 
     A slot record holds (generation, bank/row, frontier, current batch row).
-    The payload row also keeps
-    its generation, so reordering and slot reuse cannot revive an old prefix.
+    The bank row keeps its generation, so reordering and slot reuse cannot
+    revive an old prefix. One-round replay stores inputs in the batch banks.
+    Retained replay stores records by request slot and banks the metadata.
     All consumers run on the execution stream; a bank is overwritten only
     after its dropout materialization and the previous forward have landed.
     """
 
-    token_derived_slot_state: tuple[str, ...] = ()
+    # Retirement folds the records into the recurrent page before export.
+    token_derived_slot_state: tuple[str, ...] = ("retained_records",)
     constant_slot_state: tuple[str, ...] = ()
 
     def __init__(
@@ -61,22 +78,39 @@ class GdnPendingState:
         parameters: torch.Tensor,
         *,
         slot_count: int,
+        verify_width: int,
+        history_capacity: int | None,
         geometry: tuple[int, int, int, int],
+        state_dtype: torch.dtype,
         state_addresses: torch.Tensor,
         state_row_strides: torch.Tensor,
         rows_aligned: bool,
         group_indices: torch.Tensor,
     ):
         layers, tokens, width = payload.shape
-        self.capacity = tokens // 4
+        self.capacity = tokens // verify_width
+        self.verify_width = verify_width
+        self.history_capacity = history_capacity
         self.geometry = geometry
+        self.state_dtype = state_dtype
         self.parameters = parameters
         self.state_addresses = state_addresses
         self.state_row_strides = state_row_strides
         self.rows_aligned = rows_aligned
-        self.payload = torch.empty(
-            (2, layers, tokens, width), dtype=payload.dtype, device=payload.device
-        )
+        self.payload = payload
+        self.retained_records: torch.Tensor | None = None
+        if history_capacity is None:
+            self.payload = torch.empty(
+                (2, layers, tokens, width), dtype=payload.dtype, device=payload.device
+            )
+        else:
+            heads, value_heads, key_dim, value_dim = geometry
+            record_width = heads * key_dim + value_heads * (value_dim + 1)
+            self.retained_records = torch.empty(
+                (layers, slot_count, history_capacity, record_width),
+                dtype=torch.float32,
+                device=payload.device,
+            )
         self.records = torch.zeros(
             (slot_count, 4), dtype=torch.int64, device=payload.device
         )
@@ -133,11 +167,28 @@ class GdnPendingState:
             "state_row_strides",
             "group_indices",
         }
+        if self.retained_records is not None:
+            borrowed.add("payload")
         return sum(t.nbytes for name, t in self.buffers.items() if name not in borrowed)
 
-    def descriptor(self, layer: int, batch: int) -> GdnPendingReplay:
-        return GdnPendingReplay(
-            self.payload, layer, self.rows[:batch], self.steps, self.pages, self.bank
+    def descriptor(
+        self, layer: int, batch: int, *, after_convolution: bool
+    ) -> GdnPendingReplay | GdnRetainedReplay:
+        if self.retained_records is not None:
+            return GdnRetainedReplay(
+                self.retained_records[layer],
+                self.slots[:batch],
+                self.rows[:batch],
+                self.steps,
+            )
+        replay = GdnConvolutionPendingReplay if after_convolution else GdnPendingReplay
+        return replay(
+            self.payload,
+            layer,
+            self.rows[:batch],
+            self.current_steps[:batch].unsqueeze(0),
+            self.pages,
+            self.bank,
         )
 
     def warmup(self) -> None:
@@ -155,7 +206,7 @@ class GdnPendingState:
             self.current_steps, read_indices=self.pages[0], write_indices=self.pages[0]
         )
         gdn_replay_commit(
-            self.payload[0],
+            self.payload[0] if self.retained_records is None else self.payload,
             self.parameters,
             state_addresses=self.state_addresses,
             state_row_strides=self.state_row_strides,
@@ -164,9 +215,9 @@ class GdnPendingState:
             accepted_length=self.steps[0],
             request_mask=None,
             selected_requests=None,
-            draft_token_num=4,
+            draft_token_num=self.verify_width,
             geometry=self.geometry,
-            state_dtype=torch.bfloat16,
+            state_dtype=self.state_dtype,
             rows_aligned=self.rows_aligned,
         )
 
@@ -200,6 +251,8 @@ class GdnPendingState:
             input_writes=self.pages if input_writes is None else input_writes,
             batch=batch,
             requested=requested,
+            verify_width=self.verify_width,
+            history_capacity=self.history_capacity,
         )
 
     def _commit(
@@ -215,6 +268,32 @@ class GdnPendingState:
                 (pages, pages) if current_pages is None else current_pages
             )
             workspace = self.request_workspaces[bank, : batch + 1]
+            accepted = (
+                self.steps[bank]
+                if current_pages is None
+                else self.current_steps[:batch]
+            )
+            mask = None if selection is None else selection[bank, :batch]
+            if self.retained_records is not None:
+                slots = (
+                    self.row_slots[bank]
+                    if current_pages is None
+                    else self.slots[:batch]
+                )
+                gdn_retained_commit(
+                    self.retained_records,
+                    slots=slots,
+                    lengths=accepted,
+                    state_addresses=self.state_addresses,
+                    state_row_strides=self.state_row_strides,
+                    read_indices=read_indices,
+                    write_indices=write_indices,
+                    request_mask=mask,
+                    request_workspace=workspace,
+                    geometry=self.geometry,
+                    state_dtype=self.state_dtype,
+                )
+                continue
             gdn_replay_commit(
                 self.payload[bank],
                 self.parameters,
@@ -222,17 +301,13 @@ class GdnPendingState:
                 state_row_strides=self.state_row_strides,
                 read_indices=read_indices,
                 write_indices=write_indices,
-                accepted_length=(
-                    self.steps[bank]
-                    if current_pages is None
-                    else self.current_steps[:batch]
-                ),
-                request_mask=None if selection is None else selection[bank, :batch],
+                accepted_length=accepted,
+                request_mask=mask,
                 selected_requests=workspace if selection is None else None,
                 request_workspace=workspace if selection is not None else None,
-                draft_token_num=4,
+                draft_token_num=self.verify_width,
                 geometry=self.geometry,
-                state_dtype=torch.bfloat16,
+                state_dtype=self.state_dtype,
                 rows_aligned=self.rows_aligned,
             )
 

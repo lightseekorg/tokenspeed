@@ -194,14 +194,16 @@ def warmup_dense_kpool_decode_fallback(topk_pools: int, device: torch.device) ->
 
 
 @triton.jit(
-    do_not_specialize=["num_tokens"],
+    # The draft and verify forwards run 1 and K + 1 query rows a request:
+    # runtime, so both share one binary.
+    do_not_specialize=["num_tokens", "q_len_per_req"],
 )
 def _kpool_decode_metadata_kernel(
     seq_lens,
     req_ids,
     causal_lens,
     num_tokens,
-    q_len_per_req: tl.constexpr,
+    q_len_per_req,
     BLOCK: tl.constexpr,
 ):
     token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -225,7 +227,9 @@ def _prepare_kpool_decode_metadata(
     """Build request ids and visible lengths in one device launch."""
     req_ids = torch.empty(num_tokens, dtype=torch.int32, device=seq_lens.device)
     causal_lens = torch.empty_like(req_ids)
-    block = min(triton.next_power_of_2(num_tokens), 1024)
+    # One block size for every batch: a token count per binary would compile
+    # on the forward thread.
+    block = 256
     _kpool_decode_metadata_kernel[(triton.cdiv(num_tokens, block),)](
         seq_lens,
         req_ids,
