@@ -126,6 +126,7 @@ class AttentionConfig:
             KV_DTYPE,
             num_warps=NUM_WARPS,
             instr_shape=[32, 32, 64] if IS_FP8 else [32, 32, 16],
+            fp8_pv_k_width=8,
         )
         if IS_FP8:
             # Keep each MFMA wave's 32 rows during output narrowing. Only the
