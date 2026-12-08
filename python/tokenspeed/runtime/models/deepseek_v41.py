@@ -1942,7 +1942,7 @@ class DeepseekV41Attention(nn.Module):
             self.q_norm.variance_epsilon,
             scale_layout=self._q_scale_layout(None, True),
             override=None,
-            solution="triton",
+            solution=None,
         )
         q = self._project_fused_q(codes, scales, qr.dtype).unflatten(
             -1, (self.n_local_heads, self.head_dim)
@@ -2169,7 +2169,7 @@ class DeepseekV41Attention(nn.Module):
                 self.q_norm.variance_epsilon,
                 scale_layout=self._q_scale_layout(rows.keep_rows, fused_decode),
                 override=None,
-                solution="triton",
+                solution=None,
             )
         else:
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr

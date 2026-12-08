@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GFX950 E4M3 activation quantization: group-32 with UE8M0 scales, and
-SwiGLU fused with group-128 FP32-scale quantization."""
+"""GFX950 E4M3 activation quantization: group-32 with UE8M0 scales (alone,
+after RMSNorm, or after SwiGLU), and SwiGLU fused with group-128 FP32-scale
+quantization."""
 
 from __future__ import annotations
 
@@ -36,7 +37,9 @@ _NUM_WARPS = 4
 
 __all__ = [
     "launch_gluon_quantize_fp8_group32_ue8m0_gfx950",
+    "launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950",
     "launch_gluon_silu_and_mul_fp8_group128_gfx950",
+    "launch_gluon_silu_and_mul_fp8_group32_ue8m0_gfx950",
 ]
 
 
@@ -229,3 +232,174 @@ def launch_gluon_silu_and_mul_fp8_group128_gfx950(
             num_warps=1,
         )
     return q, scales
+
+
+@gluon.jit
+def _ue8m0_group32_codes(groups):
+    """E4M3 codes and UE8M0 exponents of FP32 ``[G, 32]`` groups.
+
+    The scale is max(amax, 1e-4) / 448 rounded up to a power of two by its
+    FP32 bits, as ``gluon_quantize_fp8_group32_ue8m0_gfx950`` computes it.
+    """
+    amax = gl.maximum(gl.max(gl.abs(groups), 1), 1.0e-4)
+    bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+    inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+    return (groups * inverse[:, None]).to(gl.float8e4nv), exponent
+
+
+@gluon.jit(do_not_specialize=("x_stride",))
+def gluon_silu_and_mul_fp8_group32_ue8m0_gfx950(
+    x,
+    q,
+    scales,
+    x_stride,
+    I: gl.constexpr,
+    LIMIT: gl.constexpr,
+    HAS_LIMIT: gl.constexpr,
+    BLOCK: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    # silu(gate) * up rounded to BF16 as the Triton silu_and_mul kernel does,
+    # then group-32 E4M3 codes with UE8M0 scales. A thread holds 8 values, so
+    # four lanes hold a group and its reduction stays in the warp.
+    layout: gl.constexpr = gl.BlockedLayout([1, 8], [16, 4], [NUM_WARPS, 1], [1, 0])
+    row = gl.program_id(0).to(gl.int64)
+    group = gl.program_id(1) * (BLOCK // 32) + gl.arange(
+        0, BLOCK // 32, layout=gl.SliceLayout(1, layout)
+    )
+    lane = gl.arange(0, 32, layout=gl.SliceLayout(0, layout))
+    column = group[:, None] * 32 + lane[None, :]
+    live = group < I // 32
+    gate = cdna4.buffer_load(x + row * x_stride, column, mask=live[:, None]).to(
+        gl.float32
+    )
+    up = cdna4.buffer_load(x + row * x_stride, column + I, mask=live[:, None]).to(
+        gl.float32
+    )
+    if HAS_LIMIT:
+        gate = gl.minimum(gate, LIMIT)
+        up = gl.minimum(gl.maximum(up, -LIMIT), LIMIT)
+    values = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(gl.bfloat16)
+    codes, exponent = _ue8m0_group32_codes(values.to(gl.float32))
+    cdna4.buffer_store(codes, q + row * I, column, mask=live[:, None])
+    cdna4.buffer_store(
+        exponent.to(gl.uint8), scales + row * (I // 32), group, mask=live
+    )
+
+
+def launch_gluon_silu_and_mul_fp8_group32_ue8m0_gfx950(
+    x: torch.Tensor, limit: float | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SwiGLU of BF16 gate/up rows, quantized to E4M3 with UE8M0 group-32 scales.
+
+    Args:
+        x: BF16 ``[M, 2 * I]`` rows (gate columns, then up columns) with a
+            contiguous last axis and ``I`` a multiple of 32.
+        limit: Positive SwiGLU clamp (``min(gate, limit)``,
+            ``clamp(up, -limit, limit)``), or None for no clamp.
+
+    Returns:
+        Contiguous E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]``,
+        bit-identical to ``triton_silu_and_mul_fp8_group32_ue8m0``.
+    """
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.stride(1) != 1:
+        raise ValueError("SwiGLU quantization requires BF16 [M, 2I] contiguous rows")
+    rows, inner = x.shape[0], x.shape[1] // 2
+    if x.shape[1] % 64:
+        raise ValueError("SwiGLU group-32 quantization requires I % 32 == 0")
+    if limit is not None and limit <= 0:
+        raise ValueError("The SwiGLU clamp must be positive")
+    q = torch.empty((rows, inner), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = torch.empty((rows, inner // 32), dtype=torch.uint8, device=x.device)
+    block = min(1024, triton.next_power_of_2(inner))
+    # A warp covers 16 groups; more warps would hold copies of the same groups.
+    num_warps = max(1, min(_NUM_WARPS, block // 512))
+    if rows:
+        gluon_silu_and_mul_fp8_group32_ue8m0_gfx950[(rows, triton.cdiv(inner, block))](
+            x,
+            q,
+            scales,
+            x.stride(0),
+            I=inner,
+            LIMIT=0.0 if limit is None else limit,
+            HAS_LIMIT=limit is not None,
+            BLOCK=block,
+            NUM_WARPS=num_warps,
+            num_warps=num_warps,
+        )
+    return q, scales
+
+
+@gluon.jit(do_not_specialize=("x_stride",))
+def gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
+    x,
+    weight,
+    normalized,
+    q,
+    scales,
+    x_stride,
+    K: gl.constexpr,
+    EPS: gl.constexpr,
+    BLOCK: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    # One row a program: RMSNorm in FP32, rounded to BF16, then group-32 E4M3
+    # codes with UE8M0 scales of the rounded values.
+    layout: gl.constexpr = gl.BlockedLayout([1, 8], [16, 4], [NUM_WARPS, 1], [1, 0])
+    row = gl.program_id(0).to(gl.int64)
+    group = gl.arange(0, BLOCK // 32, layout=gl.SliceLayout(1, layout))
+    lane = gl.arange(0, 32, layout=gl.SliceLayout(0, layout))
+    column = group[:, None] * 32 + lane[None, :]
+    live = group < K // 32
+    values = cdna4.buffer_load(x + row * x_stride, column, mask=live[:, None]).to(
+        gl.float32
+    )
+    w = cdna4.buffer_load(weight, column, mask=live[:, None]).to(gl.float32)
+    inverse = gl.rsqrt(gl.sum(gl.sum(values * values, 1), 0) / K + EPS)
+    rounded = (values * inverse * w).to(gl.bfloat16)
+    cdna4.buffer_store(rounded, normalized + row * K, column, mask=live[:, None])
+    codes, exponent = _ue8m0_group32_codes(rounded.to(gl.float32))
+    cdna4.buffer_store(codes, q + row * K, column, mask=live[:, None])
+    cdna4.buffer_store(
+        exponent.to(gl.uint8), scales + row * (K // 32), group, mask=live
+    )
+
+
+def launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """RMSNorm BF16 rows, then quantize them to E4M3 with UE8M0 group-32 scales.
+
+    Args:
+        x: BF16 ``[M, K]`` rows with a contiguous last axis, K divisible by 32.
+        weight: Contiguous BF16 ``[K]`` RMSNorm weight.
+        eps: Positive epsilon added to the row mean square.
+
+    Returns:
+        Contiguous BF16 normalized rows ``[M, K]``, E4M3 codes ``[M, K]`` and
+        canonical uint8 UE8M0 scales ``[M, K / 32]``, as
+        ``triton_rmsnorm_fp8_group32_ue8m0`` writes them.
+    """
+    m, k = x.shape
+    normalized = torch.empty((m, k), dtype=x.dtype, device=x.device)
+    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
+    block = triton.next_power_of_2(k)
+    # A warp covers 16 groups; more warps would hold copies of the same groups.
+    num_warps = max(1, min(_NUM_WARPS, block // 512))
+    if m:
+        gluon_rmsnorm_fp8_group32_ue8m0_gfx950[(m,)](
+            x,
+            weight,
+            normalized,
+            q,
+            scales,
+            x.stride(0),
+            K=k,
+            EPS=eps,
+            BLOCK=block,
+            NUM_WARPS=num_warps,
+            num_warps=num_warps,
+        )
+    return normalized, q, scales
