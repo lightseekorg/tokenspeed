@@ -1459,7 +1459,7 @@ def attn_res_rmsnorm_gfx1250(
         num_warps = _STAGED_NUM_WARPS
     else:
         kernel = gluon_attn_res_fwd_gfx1250
-        num_warps = _num_warps(tokens, num_valid_blocks)
+        num_warps = _num_warps(tokens, num_valid_blocks, delta is not None, hidden)
     kernel[(tokens,)](
         layer_residual,
         delta_tensor,
@@ -2442,7 +2442,9 @@ def _live_floor(tokens: int) -> int:
     return tokens // 2
 
 
-def _num_warps(tokens: int, num_valid_blocks: int) -> int:
+def _num_warps(
+    tokens: int, num_valid_blocks: int, has_delta: bool = False, hidden: int = 0
+) -> int:
     """Pick the workgroup size; every token runs on one workgroup.
 
     Long prefills are bandwidth-bound: four warps (one per SIMD) give each
@@ -2451,12 +2453,17 @@ def _num_warps(tokens: int, num_valid_blocks: int) -> int:
     every row's loads in flight, and eight warps share the tile. Decode
     grids leave most WGPs idle and each workgroup is VALU-bound: eight warps
     suit small batches and small tiles, while wider tiles at larger batches
-    spread over sixteen warps.
+    spread over sixteen warps. Kimi K3's 7168-wide rows with five to eight
+    snapshots run fastest on four warps, or eight with delta (48-96 rows on
+    MI455X, us: eight snapshots 4.37-4.51 -> 3.42-3.60, with delta
+    4.37-4.52 -> 4.26-4.36; five with delta 4.56-4.69 -> 3.61-3.73).
     """
     if tokens >= 256:
         return 8 if num_valid_blocks >= 10 else 4
     if tokens <= 16 or num_valid_blocks <= 4:
         return 8
+    if hidden == 7168 and num_valid_blocks <= 8:
+        return 8 if has_delta else 4
     return 16
 
 
