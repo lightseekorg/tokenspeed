@@ -406,6 +406,16 @@ launches from it declares the feature alongside the keyword, and the facade
 reads the registration rather than probing call signatures, so a
 `*args, **kwargs` wrapper never receives a keyword its launcher cannot take.
 
+`request_first_rows` (ascending host ints in `(0, tokens)`, the rows at which
+another request's rows begin; one request's rows share their `row_starts`)
+goes the same way to the leaves registered with the `request_first_rows`
+feature (`dsa.REQUEST_FIRST_ROWS_FEATURE`). It is a hint: a leaf scoring row
+tiles over the union of their rows' ranges may keep each tile within one
+request's rows, so that no tile walks two histories, and the selection never
+depends on it. A caller passes it only where a tile over two requests would
+cost (a request after the first reads a history), so other launches take no
+host work for it.
+
 `row_starts_cpu` optionally supplies an int32 or int64 CPU mirror of each query's
 inclusive workspace-row start, shape `[tokens]`. A strided mirror is valid.
 Together with `candidate_lens_cpu`, it lets a leaf plan groups of queries

@@ -214,12 +214,24 @@ def test_unknown_plane_dtypes_and_shapes_are_refused(topk_leaves):
         _decode_topk(torch.zeros((2, 64, HEAD_DIM), dtype=torch.bfloat16))
 
 
-def test_candidate_lens_cpu_reaches_only_leaves_declaring_the_feature(
-    fresh_registry, h100_platform
+@pytest.mark.parametrize(
+    ("keyword", "feature", "value"),
+    [
+        (
+            "candidate_lens_cpu",
+            dsa_pkg.CANDIDATE_LENS_CPU_FEATURE,
+            torch.tensor([8, 16], dtype=torch.int64),
+        ),
+        ("request_first_rows", dsa_pkg.REQUEST_FIRST_ROWS_FEATURE, (1,)),
+    ],
+)
+def test_host_hints_reach_only_leaves_declaring_their_feature(
+    fresh_registry, h100_platform, keyword, feature, value
 ):
     """An opaque ``*args, **kwargs`` wrapper (the AMD gluon registrations)
-    that does not declare ``CANDIDATE_LENS_CPU_FEATURE`` never receives the
-    keyword its launcher cannot take; a leaf declaring it does."""
+    that does not declare ``CANDIDATE_LENS_CPU_FEATURE`` (or
+    ``REQUEST_FIRST_ROWS_FEATURE``) never receives the keyword its launcher
+    cannot take; a leaf declaring it does."""
     _ = fresh_registry
     real_platform = Platform.get()
     Platform.override(h100_platform)
@@ -240,7 +252,7 @@ def test_candidate_lens_cpu_reaches_only_leaves_declaring_the_feature(
 
             features = {"batch_invariant", "forced_initial_local"}
             if declares:
-                features.add(dsa_pkg.CANDIDATE_LENS_CPU_FEATURE)
+                features.add(feature)
             KernelRegistry.get().register(
                 KernelSpec(
                     name=name,
@@ -260,12 +272,11 @@ def test_candidate_lens_cpu_reaches_only_leaves_declaring_the_feature(
 
         register("silent", declares=False)
         register("declaring", declares=True)
-        lens = torch.tensor([8, 16], dtype=torch.int64)
         plane = torch.zeros((128, FP8_ROW_BYTES), dtype=torch.uint8)
-        _prefill_topk(plane, candidate_lens_cpu=lens, solution="silent")
-        _prefill_topk(plane, candidate_lens_cpu=lens, solution="declaring")
-        assert "candidate_lens_cpu" not in seen["silent"][0]
-        assert seen["declaring"][0]["candidate_lens_cpu"] is lens
+        _prefill_topk(plane, **{keyword: value}, solution="silent")
+        _prefill_topk(plane, **{keyword: value}, solution="declaring")
+        assert keyword not in seen["silent"][0]
+        assert seen["declaring"][0][keyword] is value
     finally:
         Platform.override(real_platform)
 

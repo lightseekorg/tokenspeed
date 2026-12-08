@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import collections
+from collections.abc import Sequence
 from functools import cache
 
 import torch
@@ -4623,6 +4625,55 @@ def launch_gluon_dsa_owned_page_logits_gfx1250(
     return logits
 
 
+# Device row tables of the grouped prefill scorer by row count and request
+# first rows, which every indexer layer of a forward reuses; a table a
+# captured graph reads stays alive for good.
+_REQUEST_GROUP_ROWS: collections.OrderedDict[tuple, torch.Tensor] = (
+    collections.OrderedDict()
+)
+_REQUEST_GROUP_ROWS_KEPT = 64
+_CAPTURED_GROUP_ROWS: list[torch.Tensor] = []
+
+
+def _request_group_rows(
+    request_first_rows: Sequence[int],
+    start: int,
+    end: int,
+    group: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """The grouped scorer's ``group_rows`` for rows ``[start, end)``, whose
+    requests' rows begin at ``request_first_rows``: groups of at most
+    ``group`` rows that never hold two requests' rows, whose union span
+    would cover both histories. None where every request begins on a group
+    boundary, or under capture when the table is not built yet."""
+    firsts = tuple(row - start for row in request_first_rows if start < row < end)
+    if not any(row % group for row in firsts):
+        return None
+    key = (device, end - start, group, firsts)
+    table = _REQUEST_GROUP_ROWS.get(key)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if table is not None:
+        _REQUEST_GROUP_ROWS.move_to_end(key)
+        if capturing:
+            _CAPTURED_GROUP_ROWS.append(table)
+        return table
+    if capturing:
+        return None
+    bounds = [0, *sorted(firsts), end - start]
+    rows = [
+        row
+        for begin, stop in zip(bounds, bounds[1:])
+        for row in range(begin, stop, group)
+    ]
+    table = torch.tensor([*rows, end - start], dtype=torch.int32).pin_memory()
+    table = table.to(device, non_blocking=True)
+    _REQUEST_GROUP_ROWS[key] = table
+    if len(_REQUEST_GROUP_ROWS) > _REQUEST_GROUP_ROWS_KEPT:
+        _REQUEST_GROUP_ROWS.popitem(last=False)
+    return table
+
+
 @gluon.jit
 def _offset_selected_rows_kernel(out, row_starts, out_stride, topk: gl.constexpr):
     """Add each row's first workspace row to its selected columns, -1 kept."""
@@ -4653,6 +4704,7 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
     lens_out: torch.Tensor | None = None,
     index_k_format: str = "fp8_scaled",
     candidate_lens_cpu: torch.Tensor | None = None,
+    request_first_rows: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score standard FP8 workspace keys with Wave32 WMMA and return row ids.
     ``index_k_format="mxfp4"``: mxfp4 queries over an mxfp4 plane, which only
@@ -4660,7 +4712,8 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
     sizes an mxfp4 scorer's logits by the longest row where that is at most
     half the workspace, as when the rows' sequences each see their own
     history: the logits cap then takes as many rows per pass as for one
-    sequence."""
+    sequence. ``request_first_rows`` (the rows at which another request's
+    rows begin) keeps the grouped scorer's row groups within requests."""
     del index_k_fp8, index_k_scale
     topk = int(topk)
     _check_topk_contract(topk)
@@ -4750,6 +4803,7 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
         + index_k_cache.shape[1]
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
+        _PREFILL_ROWS,
         launch_gluon_dsa_prefill_rows_logits_gfx1250,
         prefill_rows_logits_supported,
     )
@@ -4785,6 +4839,13 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
                 page_size=int(page_size),
                 softmax_scale=softmax_scale,
                 logits_width=logits_width,
+                group_rows=(
+                    None
+                    if request_first_rows is None
+                    else _request_group_rows(
+                        request_first_rows, start, end, _PREFILL_ROWS, q.device
+                    )
+                ),
             )
             if logits_width is None:
                 _dsa_topk_indices(

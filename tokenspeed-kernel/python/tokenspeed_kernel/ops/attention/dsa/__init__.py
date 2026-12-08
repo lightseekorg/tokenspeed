@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Sequence
 
 import torch
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
@@ -43,6 +43,7 @@ from tokenspeed_kernel.signature import (
 from tokenspeed_kernel.traits import (
     CANDIDATE_LENS_CPU_FEATURE,
     INDEX_K_WORKSPACE_ROWS_FEATURE,
+    REQUEST_FIRST_ROWS_FEATURE,
     ROW_STARTS_CPU_FEATURE,
     SLOT_ORDERS,
 )
@@ -218,6 +219,8 @@ LSE_LN = math.log2(math.e)
 # count, from which it sizes its launches without a stream sync). The facade
 # hands the mirror to exactly the leaves declaring it, by registry lookup;
 # a ``*args, **kwargs`` wrapper that does not declare it never sees it.
+# ``REQUEST_FIRST_ROWS_FEATURE`` hands the ``request_first_rows`` hint the
+# same way.
 
 # Required when a caller supplies the host mirror of prefill workspace starts.
 
@@ -319,23 +322,30 @@ def _candidate_lens_cpu_kwargs(
     candidate_lens_cpu: torch.Tensor | None,
     *,
     kernel_plan: KernelPlan | None = None,
+    request_first_rows: Sequence[int] | None = None,
 ) -> dict:
-    """The ``candidate_lens_cpu`` kwarg for a selected top-k leaf, or nothing.
+    """The ``candidate_lens_cpu`` and ``request_first_rows`` kwargs for a
+    selected top-k leaf, or nothing.
 
-    Only a leaf registered with ``CANDIDATE_LENS_CPU_FEATURE`` takes the
-    keyword; the decision is the registration's, read here, never a signature
-    probe on the forward path.
+    Only a leaf registered with ``CANDIDATE_LENS_CPU_FEATURE`` (or
+    ``REQUEST_FIRST_ROWS_FEATURE``) takes the keyword; the decision is the
+    registration's, read here, never a signature probe on the forward path.
     """
-    if candidate_lens_cpu is None:
+    if candidate_lens_cpu is None and request_first_rows is None:
         return {}
     spec = (
         kernel_plan.spec
         if kernel_plan is not None
         else KernelRegistry.get().get_by_name(kernel.name)
     )
-    if spec is None or CANDIDATE_LENS_CPU_FEATURE not in spec.features:
+    if spec is None:
         return {}
-    return {"candidate_lens_cpu": candidate_lens_cpu}
+    kwargs = {}
+    if candidate_lens_cpu is not None and CANDIDATE_LENS_CPU_FEATURE in spec.features:
+        kwargs["candidate_lens_cpu"] = candidate_lens_cpu
+    if request_first_rows is not None and REQUEST_FIRST_ROWS_FEATURE in spec.features:
+        kwargs["request_first_rows"] = request_first_rows
+    return kwargs
 
 
 # The index-K formats whose rows ``dsa_prefill_topk`` takes in workspace-row
@@ -2153,6 +2163,7 @@ def dsa_prefill_topk(
     max_logits_bytes: int | None = None,
     candidate_lens_cpu: torch.Tensor | None = None,
     row_starts_cpu: torch.Tensor | None = None,
+    request_first_rows: Sequence[int] | None = None,
     initial_tokens: int = 0,
     local_tokens: int = 0,
     out: torch.Tensor | None = None,
@@ -2230,6 +2241,12 @@ def dsa_prefill_topk(
             unchanged. The caller must keep its values equal to row_starts
             for this invocation; equality is not checked to avoid a device
             synchronization. Strided CPU mirrors are accepted.
+        request_first_rows: Optional ascending host ints in ``(0, tokens)``,
+            the rows at which another request's rows begin (the rows of one
+            request share their ``row_starts``). A hint, handed only to
+            implementations registered with the ``request_first_rows``
+            feature, which may keep their row tiles within one request's
+            rows; the selection never depends on it.
         out: Optional contiguous int32 output buffer on q's device with shape
             [tokens, topk].
         lens_out: Optional contiguous int32 output buffer on q's device with
@@ -2366,7 +2383,10 @@ def dsa_prefill_topk(
         )
         kernel = kernel_plan.kernel
     candidate_lens_cpu_kwargs = _candidate_lens_cpu_kwargs(
-        kernel, candidate_lens_cpu, kernel_plan=kernel_plan
+        kernel,
+        candidate_lens_cpu,
+        kernel_plan=kernel_plan,
+        request_first_rows=request_first_rows,
     )
     index_k_rows_kwargs = _index_k_rows_kwargs(
         kernel,
@@ -2813,6 +2833,7 @@ __all__ = [
     "INDEX_CANDIDATE_SCORES_OUT_FEATURE",
     "INDEX_K_WORKSPACE_ROWS_FEATURE",
     "MXFP4_INDEX_QUERY_FORMAT",
+    "REQUEST_FIRST_ROWS_FEATURE",
     "ROW_STARTS_CPU_FEATURE",
     "SLOT_ORDERS",
     "DSAIndexCandidatePages",
