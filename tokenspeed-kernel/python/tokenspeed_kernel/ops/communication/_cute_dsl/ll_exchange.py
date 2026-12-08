@@ -20,8 +20,9 @@
 
 """One-hop all-gather, all-to-all and broadcast over symmetric memory.
 
-The payloads are small. Every rank owns a receive workspace ``[2 parities][ranks][cap units][32 B]``
-mapped by every peer. A 16-byte payload unit travels as four 64-bit LL
+The payloads are small. Every rank owns a receive workspace
+``[2 parities][ranks][cap units][32 B]`` mapped by every peer. A 16-byte
+payload unit travels as four 64-bit LL
 elements, each holding one payload word in its low half and the call's epoch
 in its high half, in one 32-byte relaxed system-scope store into the
 receiver's slot ``[parity][sender][unit]`` (all-gather: one store through the
