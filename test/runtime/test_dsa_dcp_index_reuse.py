@@ -760,8 +760,11 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(
     assert (record.topk_slots[:, 1:] == -1).all()
 
 
+@pytest.mark.parametrize("planned_bounds", [False, True])
 @pytest.mark.parametrize("first_rows", [None, (200, 400, 450, 500, 550, 700)])
-def test_row_groups_select_each_group_as_its_own_call(monkeypatch, first_rows):
+def test_row_groups_select_each_group_as_its_own_call(
+    monkeypatch, first_rows, planned_bounds
+):
     """``_select_prefill_topk_rows`` with ``row_groups`` selects every row as
     one call per group would, in fewer launches: a group with more than
     ``topk`` candidates and at least 384 rows is shared out over TP (rank k
@@ -772,7 +775,10 @@ def test_row_groups_select_each_group_as_its_own_call(monkeypatch, first_rows):
     records each rank's local rows, which the second pass's all-gather
     returns. Each call gets the rows at which another request's rows begin
     among its own (``first_rows``, given): every share after a rank's first,
-    and the requests' first rows inside its rows."""
+    and the requests' first rows inside its rows. A plan given the rows'
+    bounds (``planned_bounds``) hands the shared rows' bounds and lengths it
+    gathered once, and the every-candidate runs it selected once, to every
+    call instead."""
     topk, tp = 8, 4
     # Shared (400 rows), whole (100), every candidate (50), shared (384).
     bounds = [0, 400, 500, 550, 934]
@@ -802,9 +808,26 @@ def test_row_groups_select_each_group_as_its_own_call(monkeypatch, first_rows):
         layer = _layer()
         layer.prefill_topk_tp_split = True
         layer.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=tp, tp_rank=rank))
-        groups = layer._plan_prefill_topk_row_groups(
-            row_groups, lens, topk, torch.device("cpu"), request_first_rows=first_rows
+        bounds = (
+            dict(row_starts=row_starts, row_ends=row_ends) if planned_bounds else {}
         )
+        groups = layer._plan_prefill_topk_row_groups(
+            row_groups,
+            lens,
+            topk,
+            torch.device("cpu"),
+            request_first_rows=first_rows,
+            **bounds,
+        )
+        if planned_bounds:
+            assert torch.equal(groups.mine_starts, row_starts[groups.mine])
+            assert torch.equal(groups.mine_ends, row_ends[groups.mine])
+            assert torch.equal(groups.mine_lens_cpu, lens[groups.mine])
+            [(every, every_lens)] = groups.every
+            assert torch.equal(every_lens, lens[500:550].to(torch.int32))
+        else:
+            assert groups.mine_starts is None and groups.mine_lens_cpu is None
+            assert groups.every is None
         assert groups.runs == (
             ("shared", slice(0, 400)),
             ("whole", slice(400, 500)),
