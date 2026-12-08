@@ -92,7 +92,9 @@ def regions(hidden: int) -> tuple[tuple[str, int], ...]:
     return (
         # [source rank][H / 2] BF16 partial words a row, a tagged pair each
         ("apart", 4 * hidden // 2),
-        ("aflag", 4 * t),  # row 0: flag of rank r's task t at r * tasks + t
+        # row 0: flag of rank r's task t at r * tasks + t (a launch from the
+        # attention output: of 16-row tile i at i * 4 tasks + ..)
+        ("aflag", 4 * t * 3),
         ("yw", hidden // 4),  # y as BF16 words a row
         ("yflag", t),  # row 0: a flag a seam task
         ("yp", hidden // 2),  # y as BF16 words a row, a tagged pair each (the router's)
@@ -347,9 +349,12 @@ def seam_stage(
         # A flag a shd task (64 columns).
         mb.poll_flags("sflag", fs * (H // 64) + task // 2 + fr * 0)
     elif R > PAIR_ROWS:
+        # Every rank's flag (of every 16-row tile: wob's tasks take a tile).
+        TL: gl.constexpr = (R + 15) // 16 if schedule.has_stage(mb.plan, "wob") else 1
+        TP: gl.constexpr = triton.next_power_of_2(TL * W)
         fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-        src = gl.arange(0, W, fl)
-        mb.poll_flags("aflag", src * T + task)
+        f = gl.minimum(gl.arange(0, TP, fl), TL * W - 1)
+        mb.poll_flags("aflag", f // W * (4 * T) + f % W * T + task)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     wl: gl.constexpr = _words_layout(gl.num_warps())

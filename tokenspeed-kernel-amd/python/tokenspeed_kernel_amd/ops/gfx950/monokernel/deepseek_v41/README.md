@@ -113,8 +113,8 @@ output projections in place of `aput`:
 |---|---|---|---|
 | `att` | `core.py` | rows x 10 | One 64-key tile of a row's keys (the window's 2, then the top-k's 8), every head: the tile's softmax from an empty state (max, sum, unnormalized `P V`). |
 | `atc` | `core.py` | rows x heads / 16 x 8 | 16 heads and 64 dims of a row: the tiles' states merged with the sink, normalized and, in dims 448.., rotated back. |
-| `woa` | `head.py` | groups x 32 (64 at TP4) | 32 of a group's `wo_a` columns: the grouped GEMM's 4 K splits on four warp groups, added in split order, rounded to BF16, group-32 E4M3 in its epilogue. |
-| `wob` | `head.py` | 160 up to 8 rows, else 80 | 32 (past 8 rows 64) `wo_b` columns, rounded to BF16, to every rank's `apart` as `aput` puts the partial. |
+| `woa` | `head.py` | groups x 32 (64 at TP4), x 16-row tiles | 32 of a group's `wo_a` columns of a 16-row tile: the grouped GEMM's 4 K splits on four warp groups, added in split order, rounded to BF16, group-32 E4M3 in its epilogue. |
+| `wob` | `head.py` | 160 up to 8 rows, else 80, x 16-row tiles | 32 (past 8 rows 64) `wo_b` columns of a 16-row tile, rounded to BF16, to every rank's `apart` as `aput` puts the partial. |
 
 A launch with the next layer's boundary runs `mix` after `topk` (it also
 publishes the mixes) and replaces `red` with:

@@ -131,7 +131,9 @@ BASES = {
     # On CTAs that run no shu task before it: the routes are on the
     # experts' critical path.
     "topk": 140,
-    "sha": 160,
+    # Past the up tasks' CTAs: its poll of the shared expert's partials (all
+    # rows) would hold their up tasks back.
+    "sha": 238,
     "up": 0,
     # Past the CTAs of the routed up tasks (a launch's experts come first):
     # the routed down tasks there do not wait behind it.

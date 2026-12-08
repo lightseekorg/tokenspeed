@@ -70,6 +70,22 @@ def wob_n(rows):
     return 32 if int(rows) <= 8 else 64
 
 
+# 16-row tiles of a launch at most (48 rows): past 16 rows a woa or wob task
+# takes one tile of its columns, so the tiles run on CTAs side by side.
+MAX_TILES = gl.constexpr(3)
+
+
+def row_tiles(rows: int) -> int:
+    """16-row tiles of the woa and wob tasks: a task's own past 16 rows."""
+    return -(-rows // 16)
+
+
+@gluon.constexpr_function
+def tiles_n(rows):
+    """:func:`row_tiles` at compile time."""
+    return -(-int(rows) // 16)
+
+
 def groups(world: int) -> int:
     return 8 // world
 
@@ -84,7 +100,8 @@ def regions(world: int) -> tuple[tuple[str, int], ...]:
     width = groups(world) * int(O_RANK)
     return (
         ("wow", -(-wow_words(world) // 2)),  # words
-        ("woqf", width // int(COLUMNS)),  # row 0: a flag a woa task
+        # row 0: a flag a woa task (tile t's at t width / 32 ..)
+        ("woqf", width // int(COLUMNS) * int(MAX_TILES)),
     )
 
 
@@ -94,10 +111,15 @@ def stages(
     woa, wob = placement(bases, ("woa", "wob"))
     width = groups(world) * int(O_RANK)
     return (
-        Stage("woa", width // int(COLUMNS), woa, writes=("wow", "woqf")),
+        Stage(
+            "woa",
+            width // int(COLUMNS) * row_tiles(rows),
+            woa,
+            writes=("wow", "woqf"),
+        ),
         Stage(
             "wob",
-            hidden // wob_columns(rows),
+            hidden // wob_columns(rows) * row_tiles(rows),
             wob,
             reads=("wow", "woqf"),
             writes=("apart", "aflag"),
@@ -138,17 +160,21 @@ def _split_layout(num_warps):
 
 @gluon.jit
 def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of woa: a group's columns ``32 (task % 32) ..`` (group
-    ``task // 32``) for every row. With ``FROM_CORE`` its input is the
-    attention core's output (``core.py``'s ``xo``), else ``ops.attn``."""
+    """Task ``task`` of woa: a group's columns ``32 (c % 32) ..`` (group
+    ``c // 32``) of 16-row tile ``task // C`` (``c = task % C``, ``C`` the
+    tasks of a tile). With ``FROM_CORE`` its input is the attention core's
+    output (``core.py``'s ``xo``), else ``ops.attn``."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
     S: gl.constexpr = WOA_SPLITS
     KS: gl.constexpr = GROUP_K // WOA_SPLITS
     BLOCKS: gl.constexpr = O_RANK // COLUMNS
-    cb = task % BLOCKS
-    g = task // BLOCKS
+    C: gl.constexpr = schedule.stage_tasks(mb.plan, "woa") // tiles_n(R)
+    tile = task // C
+    c = task % C
+    cb = c % BLOCKS
+    g = c // BLOCKS
     m3: gl.constexpr = _split_layout(NW)
     dot_a: gl.constexpr = gl.DotOperandLayout(0, m3, 8)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, m3, 8)
@@ -176,55 +202,53 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
     gl_: gl.constexpr = moe_input._group_layout(NW)
     wl: gl.constexpr = gl.BlockedLayout([1, 2], [16, 4], [NW, 1], [1, 0])
     el: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    for t in gl.static_range((R + 15) // 16):
-        rows = t * 16 + am
-        if FROM_CORE:
-            a = cdna4.buffer_load(
-                xo,
-                4 * mb.row_offset(rows) + g * GROUP_K + as_ * KS + ak,
-                mask=(rows < R) & (ak < KS) & (as_ < S),
-                other=0.0,
-                cache=".cv",
-            )
-        else:
-            a = cdna4.buffer_load(
-                ops.attn,
-                rows * ops.attn_row + g * GROUP_K + as_ * KS + ak,
-                mask=(rows < R) & (ak < KS) & (as_ < S),
-                other=0.0,
-            )
-        parts = cdna4.mfma(a, b, gl.zeros([S, 16, COLUMNS], gl.float32, m3))
-        if t > 0:
-            gl.barrier()
-        p_smem.store(parts)
-        gl.barrier()
-        # [16, 32, S] -> the splits, added in split order (the regular fold).
-        p = p_smem.permute([1, 2, 0]).load(pl)
-        even, odd = gl.split(gl.reshape(p, [16, COLUMNS, 2, 2]))
-        s0, s2 = gl.split(even)
-        s1, s3 = gl.split(odd)
-        acc = gl.convert_layout(((s0 + s1) + s2) + s3, gl_)
-        codes, e = moe_input._quantize_e4m3(acc.to(gl.bfloat16).to(gl.float32))
-        words = gl.convert_layout(mx.pack_bytes(codes), wl)  # [16, 8]
-        wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
-        wj = gl.arange(0, 8, gl.SliceLayout(0, wl))
-        mb.store_words(
-            "wow",
-            (2 * mb.row_offset(wr) + task * 8)[:, None] + wj[None, :],
-            words,
-            mask=(wr < R)[:, None],
+    rows = tile * 16 + am
+    if FROM_CORE:
+        a = cdna4.buffer_load(
+            xo,
+            4 * mb.row_offset(rows) + g * GROUP_K + as_ * KS + ak,
+            mask=(rows < R) & (ak < KS) & (as_ < S),
+            other=0.0,
+            cache=".cv",
         )
-        e = gl.convert_layout(e, el)
-        er = t * 16 + gl.arange(0, 16, el)
-        mb.store_words("wow", 2 * mb.row_offset(er) + width // 4 + task, e, mask=er < R)
+    else:
+        a = cdna4.buffer_load(
+            ops.attn,
+            rows * ops.attn_row + g * GROUP_K + as_ * KS + ak,
+            mask=(rows < R) & (ak < KS) & (as_ < S),
+            other=0.0,
+        )
+    parts = cdna4.mfma(a, b, gl.zeros([S, 16, COLUMNS], gl.float32, m3))
+    p_smem.store(parts)
+    gl.barrier()
+    # [16, 32, S] -> the splits, added in split order (the regular fold).
+    p = p_smem.permute([1, 2, 0]).load(pl)
+    even, odd = gl.split(gl.reshape(p, [16, COLUMNS, 2, 2]))
+    s0, s2 = gl.split(even)
+    s1, s3 = gl.split(odd)
+    acc = gl.convert_layout(((s0 + s1) + s2) + s3, gl_)
+    codes, e = moe_input._quantize_e4m3(acc.to(gl.bfloat16).to(gl.float32))
+    words = gl.convert_layout(mx.pack_bytes(codes), wl)  # [16, 8]
+    wr = tile * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
+    wj = gl.arange(0, 8, gl.SliceLayout(0, wl))
+    mb.store_words(
+        "wow",
+        (2 * mb.row_offset(wr) + c * 8)[:, None] + wj[None, :],
+        words,
+        mask=(wr < R)[:, None],
+    )
+    e = gl.convert_layout(e, el)
+    er = tile * 16 + gl.arange(0, 16, el)
+    mb.store_words("wow", 2 * mb.row_offset(er) + width // 4 + c, e, mask=er < R)
     mb.raise_flag("woqf", task)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
 def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of wob: output columns ``N task ..`` for every row
-    (:func:`wob_columns`), to every rank's ``apart``."""
+    """Task ``task`` of wob: output columns ``N c ..`` (:func:`wob_columns`)
+    of 16-row tile ``task // C`` (``c = task % C``, ``C`` the tasks of a
+    tile), to every rank's ``apart``."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -232,46 +256,50 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     K: gl.constexpr = O_RANK * (8 // schedule.dims(mb.plan).world)
     mfma: gl.constexpr = shared._mfma_layout(NW)
     N: gl.constexpr = wob_n(R)
-    sbn = task * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
+    C: gl.constexpr = H // N
+    tile = task // C
+    c = task % C
+    sbn = c * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
     wts = shared._issue_groups(ops.wob, sbn * K, ops.wob_s, sbn * (K // 32), N, K // 32)
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    mb.poll_flags("woqf", gl.arange(0, K // 32, lanes))
+    # The woa tasks of this tile.
+    mb.poll_flags("woqf", tile * (K // 32) + gl.arange(0, K // 32, lanes))
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     ww = mb._words("wow").to(gl.pointer_type(gl.uint8), bitcast=True)
     sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
     T: gl.constexpr = H // COLUMNS
     wl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])
-    for t in gl.static_range((R + 15) // 16):
-        rows = t * 16 + sam
-        row_word = 2 * mb.row_offset(rows)
-        a_smem, s_smem = shared._stage_groups(
-            ww,
-            4 * row_word,
-            0,
-            4 * (row_word + K // 4),
-            rows < R,
-            4,
-            K // 32,
-        )
-        acc = shared._group_chain(
-            a_smem, s_smem, wts, gl.zeros([16, N], gl.float32, mfma)
-        )
-        mb.stamp(STAGE, trace.COMPUTED)
-        words = gl.convert_layout(shared.pair_words(acc), wl)  # [16, N / 2]
-        wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
-        wc = gl.arange(0, N // 2, gl.SliceLayout(0, wl))
-        if R <= seam.PAIR_ROWS:
-            row = mb.row_offset(wr) + RANK * (H // 2)
-            index = row[:, None] + (task * (N // 2) + wc)[None, :]
-            for p in gl.static_range(W):
-                mb.put_peer("apart", p, index, words, mask=(wr < R)[:, None])
-        else:
-            row = 2 * mb.row_offset(wr) + RANK * (H // 2)
-            index = row[:, None] + (task * (N // 2) + wc)[None, :]
-            for p in gl.static_range(W):
-                mb.store_words_peer("apart", p, index, words, mask=(wr < R)[:, None])
+    rows = tile * 16 + sam
+    row_word = 2 * mb.row_offset(rows)
+    a_smem, s_smem = shared._stage_groups(
+        ww,
+        4 * row_word,
+        0,
+        4 * (row_word + K // 4),
+        rows < R,
+        4,
+        K // 32,
+    )
+    acc = shared._group_chain(a_smem, s_smem, wts, gl.zeros([16, N], gl.float32, mfma))
+    mb.stamp(STAGE, trace.COMPUTED)
+    words = gl.convert_layout(shared.pair_words(acc), wl)  # [16, N / 2]
+    wr = tile * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
+    wc = gl.arange(0, N // 2, gl.SliceLayout(0, wl))
+    if R <= seam.PAIR_ROWS:
+        row = mb.row_offset(wr) + RANK * (H // 2)
+        index = row[:, None] + (c * (N // 2) + wc)[None, :]
+        for p in gl.static_range(W):
+            mb.put_peer("apart", p, index, words, mask=(wr < R)[:, None])
+    else:
+        row = 2 * mb.row_offset(wr) + RANK * (H // 2)
+        index = row[:, None] + (c * (N // 2) + wc)[None, :]
+        for p in gl.static_range(W):
+            mb.store_words_peer("apart", p, index, words, mask=(wr < R)[:, None])
     if R > seam.PAIR_ROWS:
+        # Tile t's flags at t * 4 T .. (seam.py).
         for j in gl.static_range(N // COLUMNS):
-            mb.raise_flag_peers("aflag", RANK * T + task * (N // COLUMNS) + j)
+            mb.raise_flag_peers(
+                "aflag", tile * (4 * T) + RANK * T + c * (N // COLUMNS) + j
+            )
     mb.stamp(STAGE, trace.END)
