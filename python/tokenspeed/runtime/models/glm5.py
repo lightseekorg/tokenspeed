@@ -276,6 +276,12 @@ class PrefillTopkRowGroups:
         mine_first_rows: Where another request's rows begin among ``mine``
             (``dsa_prefill_topk``'s ``request_first_rows``), if the call
             has request first rows.
+        mine_starts, mine_ends, mine_lens_cpu: The ``mine`` rows' workspace
+            bounds on the device and host candidate counts, where the plan
+            was given the call's bounds; the calls of every layer of the
+            forward read them.
+        every: The ``"every"`` runs' selections and lengths, in run order,
+            where the plan was given the call's bounds.
     """
 
     runs: tuple[tuple[str, slice], ...]
@@ -284,6 +290,10 @@ class PrefillTopkRowGroups:
     mine_rows: torch.Tensor | None = None
     position: torch.Tensor | None = None
     mine_first_rows: tuple[int, ...] | None = None
+    mine_starts: torch.Tensor | None = None
+    mine_ends: torch.Tensor | None = None
+    mine_lens_cpu: torch.Tensor | None = None
+    every: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
 
 
 @dataclass
@@ -1312,24 +1322,40 @@ class GlmDsaSparseAttentionMixin:
         if q.shape[0] == 0 or int(candidate_lens_cpu.max()) <= topk:
             return _select_every_candidate(row_starts, row_ends, topk)
 
-        def select(rows, out=None, lens_out=None, host_rows=None, first_rows=None):
+        def select(
+            rows,
+            out=None,
+            lens_out=None,
+            host_rows=None,
+            first_rows=None,
+            starts=None,
+            ends=None,
+            lens_cpu=None,
+        ):
             # A device index of rows reads the host lengths through host_rows
-            # and its request first rows from first_rows; a slice of rows
-            # finds them in request_first_rows.
+            # and its request first rows from first_rows, or takes its rows'
+            # bounds and lengths already gathered; a slice of rows finds them
+            # in request_first_rows.
             if host_rows is None:
                 first_rows = _first_rows_within(
                     request_first_rows, rows.start, rows.stop
                 )
+
+            def gather(x):
+                # index_select takes the int32 index as is; indexing would
+                # make it int64 on every call.
+                return x[rows] if host_rows is None else x.index_select(0, rows)
+
             query, q_scales = self._scorer_index_query(
-                q[rows] if query_proj is None else query_proj(q[rows]),
+                gather(q) if query_proj is None else query_proj(gather(q)),
                 index_k_cache,
             )
             return dsa_prefill_topk(
                 query,
-                weights[rows],
+                gather(weights),
                 kv_workspace_slots,
-                row_starts[rows],
-                row_ends[rows],
+                gather(row_starts) if starts is None else starts,
+                gather(row_ends) if ends is None else ends,
                 topk=topk,
                 softmax_scale=self.indexer.weights_softmax_scale,
                 batch_invariant=False,
@@ -1337,9 +1363,11 @@ class GlmDsaSparseAttentionMixin:
                 page_size=page_size,
                 q_scales=q_scales,
                 max_logits_bytes=max_logits_bytes,
-                candidate_lens_cpu=candidate_lens_cpu[
-                    rows if host_rows is None else host_rows
-                ],
+                candidate_lens_cpu=(
+                    candidate_lens_cpu[rows if host_rows is None else host_rows]
+                    if lens_cpu is None
+                    else lens_cpu
+                ),
                 slot_order=global_server_args_dict["dsa_slot_order"],
                 out=out,
                 lens_out=lens_out,
@@ -1397,6 +1425,8 @@ class GlmDsaSparseAttentionMixin:
         device: torch.device,
         request_first_rows: tuple[int, ...] | None = None,
         index_bytes: int = 4,
+        row_starts: torch.Tensor | None = None,
+        row_ends: torch.Tensor | None = None,
     ) -> PrefillTopkRowGroups:
         """How :meth:`_select_prefill_topk_rows` selects each range of
         ``row_groups`` (consecutive row ranges, together every row) as its
@@ -1406,7 +1436,8 @@ class GlmDsaSparseAttentionMixin:
         saves pays for their ``index_bytes``-wide selection all-gather (see
         ``_PREFILL_TOPK_SMALL_SPLIT_MARGIN``). Host values only, equal on
         every rank; ``request_first_rows`` where another request's rows
-        begin."""
+        begin. Given the rows' device bounds ``row_starts``/``row_ends``,
+        the plan holds this rank's shared rows' bounds and lengths too."""
         tp_size = self.mapping.attn.tp_size
         align = _PREFILL_TOPK_ROW_ALIGN
         split = self.prefill_topk_tp_split and tp_size > 1
@@ -1443,9 +1474,17 @@ class GlmDsaSparseAttentionMixin:
                 runs[-1] = (kind, slice(runs[-1][1].start, rows.stop))
             else:
                 runs.append((kind, rows))
+        planned_bounds = row_starts is not None and row_ends is not None
+        every = None
+        if planned_bounds:
+            every = tuple(
+                _select_every_candidate(row_starts[rows], row_ends[rows], topk)
+                for kind, rows in runs
+                if kind == "every"
+            )
         shared = [rows for rows, kind in zip(row_groups, kinds) if kind == "shared"]
         if not shared:
-            return PrefillTopkRowGroups(runs=tuple(runs))
+            return PrefillTopkRowGroups(runs=tuple(runs), every=every)
         shares = [share(rows) for rows in shared]
         per_rank = sum(shares)
         # Rank k's rows, its share of each shared range in range order.
@@ -1483,6 +1522,13 @@ class GlmDsaSparseAttentionMixin:
                 positions.append(torch.arange(b - a) + k * per_rank + landed[k])
                 landed[k] += b - a
         mine_rows, position = _int32_to_device((mine, torch.cat(positions)), device)
+        bounds = {}
+        if planned_bounds:
+            bounds = dict(
+                mine_starts=row_starts.index_select(0, mine_rows),
+                mine_ends=row_ends.index_select(0, mine_rows),
+                mine_lens_cpu=candidate_lens_cpu[mine],
+            )
         return PrefillTopkRowGroups(
             runs=tuple(runs),
             per_rank=per_rank,
@@ -1490,6 +1536,8 @@ class GlmDsaSparseAttentionMixin:
             mine_rows=mine_rows,
             position=position,
             mine_first_rows=mine_first_rows,
+            every=every,
+            **bounds,
         )
 
     def _select_prefill_topk_row_groups(
@@ -1522,6 +1570,9 @@ class GlmDsaSparseAttentionMixin:
                     lens_out=local_lens[:count],
                     host_rows=groups.mine,
                     first_rows=groups.mine_first_rows,
+                    starts=groups.mine_starts,
+                    ends=groups.mine_ends,
+                    lens_cpu=groups.mine_lens_cpu,
                 )
             gathered, gathered_lens = self._gather_prefill_topk_rows(
                 local, local_lens, gather_dtype
@@ -1529,9 +1580,10 @@ class GlmDsaSparseAttentionMixin:
             shared_selected = gathered.index_select(0, groups.position)
             shared_lens = gathered_lens.index_select(0, groups.position)
         indices, lens, at = [], [], 0
+        every = iter(groups.every or ())
         for kind, rows in groups.runs:
             if kind == "every":
-                selected = _select_every_candidate(
+                selected = next(every, None) or _select_every_candidate(
                     row_starts[rows], row_ends[rows], topk
                 )
             elif kind == "whole":
@@ -1788,6 +1840,8 @@ class GlmDsaSparseAttentionMixin:
                     row_starts.device,
                     request_first_rows=first_rows,
                     index_bytes=2 if plan.index_slots.numel() < 0xFFFF else 4,
+                    row_starts=row_starts[rows],
+                    row_ends=row_ends[rows],
                 )
             else:
                 groups = None
