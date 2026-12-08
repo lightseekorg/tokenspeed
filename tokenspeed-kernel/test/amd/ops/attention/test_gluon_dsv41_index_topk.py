@@ -687,18 +687,27 @@ def test_index_query_planes_do_not_specialize_on_rows_or_row_strides(device):
 
 
 # The absorb folds only where it reproduces the grouped decode GEMM's sums:
-# 12 heads of 128 by 512, at most 64 rows.
+# 12 heads of 128 by 512, at most 64 rows on gfx950 and 288 on gfx1250
+# (None: folds on gfx1250 only).
 @pytest.mark.parametrize(
     ("rows", "mla", "absorb"),
-    [(8, False, False), (8, True, True), (65, True, False)],
-    ids=["pack", "mla-absorb", "mla-unfolded"],
+    [
+        (8, False, False),
+        (8, True, True),
+        (65, True, None),
+        (288, True, None),
+        (289, True, False),
+    ],
+    ids=["pack", "mla-absorb", "mla-65", "mla-288", "mla-unfolded"],
 )
 def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, absorb):
+    if absorb is None:
+        absorb = current_platform().is_cdna5
     if absorb and not (current_platform().is_cdna4 or current_platform().is_cdna5):
         pytest.skip("GFX950 and GFX1250 MLA query absorb")
     torch.manual_seed(257)
     heads, nope, rope, rank = 12, 128, 64, 512
-    slots = torch.randperm(256, device=device)[:rows]
+    slots = torch.randperm(512, device=device)[:rows]
     index_k = torch.randn(rows, 128, device=device, dtype=torch.bfloat16)
     norm_weight, norm_bias = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
     projected = torch.randn(
@@ -706,7 +715,7 @@ def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, 
     )
     mla_q, index_q = projected.split([heads * (nope + rope), 32 * 128], dim=1)
     index_q = index_q.view(rows, 32, 128)
-    plane = torch.randint(0, 256, (256, 68), device=device, dtype=torch.uint8)
+    plane = torch.randint(0, 256, (512, 68), device=device, dtype=torch.uint8)
     expected = {"plane": plane.clone()}
     index_k_layernorm_fp8_scatter(
         expected["plane"],
@@ -730,7 +739,7 @@ def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, 
         ).transpose(1, 2)
         latent = torch.randn(rows, 1, rank + rope, device=device, dtype=torch.bfloat16)
         kv = torch.randint(
-            0, 256, (4, 64, rank + rope), device=device, dtype=torch.uint8
+            0, 256, (8, 64, rank + rope), device=device, dtype=torch.uint8
         ).view(torch.float8_e4m3fn)
         absorbed = torch.empty(rows, heads, rank, device=device, dtype=torch.bfloat16)
         bmm(q_nope.transpose(0, 1), w_kc.transpose(1, 2), out=absorbed.transpose(0, 1))
