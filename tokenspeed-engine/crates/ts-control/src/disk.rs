@@ -429,6 +429,7 @@ impl DiskTier {
             file = %settings.file.display(),
             bytes = settings.file_bytes,
             backend = ?settings.executor.backend,
+            uring_registration_mode = ?executor.stats().uring_registration_mode,
             "Disk tier started"
         );
         Ok(Self {
@@ -653,6 +654,7 @@ impl DiskTier {
             read_bytes: stats.read_bytes as f64,
             write_bytes: stats.write_bytes as f64,
             failed_jobs: stats.failed_jobs as f64,
+            actual_bounce_io_bytes_total: stats.actual_bounce_io_bytes_total as f64,
         }
     }
 
