@@ -625,7 +625,14 @@ def create_descriptor(
     stride_w_scale_k,
     GatherIndx,
     start_m,
+    GATHER_SHIFT: gl.constexpr = 0,
 ):
+    """TDM descriptors of one tile's operands.
+
+    With gathered X rows, output row ``i`` reads X row ``GatherIndx[start_m +
+    off_m + i] >> GATHER_SHIFT``: route rows (token * top_k + slot) give their
+    token with ``GATHER_SHIFT = log2(top_k)``.
+    """
     SCALE_BLOCK: gl.constexpr = cfg.SCALE_BLOCK
     PRESHUFFLE_FACTOR: gl.constexpr = cfg.PRESHUFFLE_FACTOR
     SCALE_KWIDTH: gl.constexpr = cfg.SCALE_KWIDTH
@@ -643,7 +650,12 @@ def create_descriptor(
             GatherIndx_ptr + offs_m_gather,
             mask=start_m + offs_m_gather < M,
             other=0,
-        ).to(cfg.index_type)
+        )
+        if GATHER_SHIFT:
+            # A signed // top_k here made the K3 gate/up GEMM 7% slower: its
+            # sign fix moves the indices to scalar registers.
+            gathered_m = gathered_m >> GATHER_SHIFT
+        gathered_m = gathered_m.to(cfg.index_type)
 
         x_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
             base=x_ptr,
