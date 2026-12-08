@@ -63,3 +63,11 @@ def test_rope_inplace_matches_triton():
         for tokens in (1, 7, 64):
             check((tokens, 64, 128))
     check((3, 8, 512))
+
+    # The common call: [tokens, dim] rows without head weights.
+    values = torch.randn(5, 192, device=DEVICE).to(torch.bfloat16)[:, :128]
+    positions = torch.randint(-2, 4096, (5,), device=DEVICE)
+    expected, actual = values.clone(), values.clone()
+    dsv41_triton.rope_inplace(expected, positions, cache)
+    launch_gluon_dsv41_rope_inplace_gfx950(actual, positions, cache, None, 1.0)
+    assert torch.equal(actual, expected)
