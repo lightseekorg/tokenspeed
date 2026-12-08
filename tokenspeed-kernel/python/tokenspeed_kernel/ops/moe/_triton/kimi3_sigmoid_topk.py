@@ -121,7 +121,6 @@ def _kimi3_sigmoid_bias_topk_kernel(
         HAS_DISPATCH_MAP,
     )
     if HAS_NON_PADDED:
-        # A padding row takes no expert: id -1, weight 0.
         live = row < tl.load(num_token_non_padded)
         selected_ids = tl.where(live, selected_ids, -1)
         selected_weights = tl.where(live, selected_weights, 0.0)

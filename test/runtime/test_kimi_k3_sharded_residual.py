@@ -40,6 +40,7 @@ from tokenspeed.runtime.models import kimi_k3, kimi_k3_comm  # noqa: E402
 
 _ROWS = 16
 _HIDDEN = 4
+_EXTEND_CTX = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
 
 
 def _peer_rows(rank: int) -> torch.Tensor:
@@ -178,13 +179,7 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
         kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
     ):
         prefix, history = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer,
-            torch.empty(0),
-            residual,
-            SimpleNamespace(forward_mode=ForwardMode.EXTEND),
-            blocks,
-            stream,
-            None,
+            layer, torch.empty(0), residual, _EXTEND_CTX, blocks, stream, None
         )
 
     assert layer.self_attn.call_args.kwargs["hidden_states"] is activation
@@ -234,13 +229,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
         mock.patch.object(kimi_k3, "_apply_attn_res", return_value=mlp_input) as mix,
     ):
         prefix, _ = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer,
-            torch.empty(0),
-            residual,
-            SimpleNamespace(forward_mode=ForwardMode.EXTEND),
-            blocks,
-            stream,
-            None,
+            layer, torch.empty(0), residual, _EXTEND_CTX, blocks, stream, None
         )
 
     everyone = torch.cat([_peer_rows(q) for q in range(8)])
@@ -616,13 +605,7 @@ def test_only_a_tp8_moe_takes_the_rows_the_attention_junction_keeps(
     blocks = torch.randn((4, rows, _HIDDEN), dtype=torch.bfloat16)
 
     kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-        layer,
-        torch.empty(0),
-        residual,
-        SimpleNamespace(forward_mode=ForwardMode.EXTEND),
-        blocks,
-        None,
-        None,
+        layer, torch.empty(0), residual, _EXTEND_CTX, blocks, None, None
     )
 
     mlp_input, prefix = moe.call_args.args
@@ -764,7 +747,7 @@ def test_kda_layer_takes_the_precomputed_projection():
             layer,
             torch.empty(0),
             _peer_rows(1),
-            SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+            _EXTEND_CTX,
             blocks,
             stream,
             None,

@@ -54,7 +54,6 @@ def _minimax_biased_grouped_topk_kernel(
     offs_e = tl.arange(0, BLOCK_E)
     expert_mask = offs_e < num_experts
     if has_non_padded:
-        # A padding row takes no expert: ids -1, weights 0.
         padding = token_id >= tl.load(num_token_non_padded_ptr)
 
     logits = tl.load(

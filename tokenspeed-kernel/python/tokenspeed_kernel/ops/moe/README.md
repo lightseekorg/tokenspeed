@@ -208,7 +208,8 @@ order. A row that picks one expert several times, as the argmax top-k does for
 a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
 routing. A biased-sigmoid top-k given `num_token_non_padded` (a device row
 count) gives the rows past it ids -1 and weights 0, so a padded decode graph's
-filler rows take no permuted row. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+filler rows take no permuted row. Up to 8,192 routes (512 rows at top-16) are
+planned this way, while
 autotuning, larger batches, and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits

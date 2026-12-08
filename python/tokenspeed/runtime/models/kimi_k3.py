@@ -1195,7 +1195,7 @@ def _decode_graph_rows() -> set[int]:
     return {batch * per_request for batch in ladder}
 
 
-def _decode_live_rows(ctx: "ForwardContext") -> torch.Tensor | None:
+def _decode_live_rows(ctx: ForwardContext) -> torch.Tensor | None:
     """A decode forward's live token rows as a [1] INT32 device count, else None.
 
     It is the KDA layers' last query offset, which every decode metadata refresh
