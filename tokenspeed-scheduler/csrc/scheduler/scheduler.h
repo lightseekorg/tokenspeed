@@ -214,7 +214,7 @@ public:
     // Explicit recovery. Old I/O blocks remain unavailable; new namespace
     // operations can use the remaining Host space and global I/O credits.
     bool CanClearCacheRetainingStorage() const;
-    bool StorageNonStorageClearable() const { return CanPrepareStorageClear(); }
+    bool StorageNonStorageClearable() const;
     bool ClearCacheRetainingStorage();
     bool StorageHasRetainedOperations() const {
         return storage_transfers_ && storage_transfers_->HasRetainedOperations();
@@ -227,7 +227,7 @@ public:
     }
     bool StorageCurrentPending() const {
         return (storage_transfers_ && storage_transfers_->HasCurrentPending()) ||
-               (disk_transfers_ && disk_transfers_->HasPending()) || peerHostLandingsPending();
+               (disk_transfers_ && disk_transfers_->HasCurrentPending()) || peerHostLandingsPending();
     }
     bool StorageProgressPending() const {
         return (storage_transfers_ && storage_transfers_->HasProgressPending()) ||
@@ -244,6 +244,9 @@ public:
     // The Disk tier's observations (docs/rfcs/0006-disk-tier.md); all zero
     // without one.
     DiskStats GetDiskStats() const;
+    void DisableDisk();
+    void QuarantineDiskOperation(std::uint64_t op_id);
+    bool DiskHasQuarantined() const { return disk_transfers_ && disk_transfers_->HasQuarantined(); }
     bool SharedPrefixStorageEnabled() const;
     struct SharedPrefixPublication {
         std::string status;
@@ -423,6 +426,7 @@ private:
     friend struct SchedulerTestAccess;
     bool clearCache(bool include_host);
     bool cacheIsClearable(bool include_host) const;
+    bool canPrepareStorageClear(bool allow_quarantined_disk) const;
     struct AdmissionMatch {
         PrefixProbe probe;
         bool waits_for_eviction_store{false};
@@ -959,6 +963,7 @@ private:
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
+    void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                              bool new_prompts_sealed);
     void scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
