@@ -791,7 +791,16 @@ def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
 def gdn_retained_replay_supported(
     dtype: torch.dtype, *, state_dtype: torch.dtype, verify_width: int
 ) -> bool:
-    """Return whether this platform can verify the given chain with retained records."""
+    """Check retained-replay kernel support for a chain verify window.
+
+    Args:
+        dtype: Data type of the query, key, and value tensors.
+        state_dtype: Data type of the recurrent state pool.
+        verify_width: Number of tokens per chain verify window.
+
+    Returns:
+        True if a registered retained-replay verify kernel matches.
+    """
     probe = torch.empty(0, dtype=dtype, device="meta")
     try:
         select_kernel(
@@ -990,8 +999,11 @@ def gdn_decode_mtp(
             needs ``disable_state_update``, and an ``intermediate_states_buffer``
             is given exactly when ``gdn_tree_verify_needs_node_states(T)``.
             Kernel selection requires tree support; ``None`` is a chain.
-        pending_replay: Previous accepted prefixes to replay while reading
-            the state for WY. Pass None explicitly for committed-state verify.
+        pending_replay: Pass None for committed-state verify. Both replay descriptors
+            require an output-only chain verify with ``replay_payload=None``.
+            ``GdnPendingReplay`` replays accepted prefixes from payload banks.
+            ``GdnRetainedReplay`` reads accepted FP32 history records and writes
+            candidate records into the same arena. It requires ``output_norm=None``.
         replay_payload: Optional contiguous ``[B * T, num_q_heads * head_dim +
             num_v_heads * head_v_dim + 2 * num_v_heads]`` ReplaySSM payload, in
             the inputs' dtype, that a chunked ReplaySSM tree verify fills with

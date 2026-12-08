@@ -435,19 +435,23 @@ use the same compiled kernel and CUDA graph.
 
 For aligned BF16 checkpoints with one history tile and a four-row verify
 bucket, the Blackwell kernel reads the checkpoint through a TMA descriptor.
-The descriptor carries the runtime page count and stride. For normalized
-Q/K with head dimensions from 64 to 256, the Gluon kernel issues the
-first checkpoint transfer before computing the Gram matrix, history and gates.
+The descriptor carries the runtime page count and stride.
+
+The Gluon kernel issues the first checkpoint transfer before computing the
+Gram matrix, history and gates for normalized Q/K with head dimensions from
+64 to 256.
+
 For K128 and value dimensions divisible by 64, the wide launch tier uses one
 warp per value tile and keeps Q/K in registers. Full V128 tiles share Q/K
 preparation and Gram across both value halves. On SM103, for a resident
 wave of full V128 tiles, two K32 transfers overlap current Q/K loads and
-a K64 transfer overlaps the retained Gram. The higher-capacity V64 tier
-reuses a single shared checkpoint buffer for both value panels, refilling
-it after the first panel's checkpoint products. The first four retained
-deltas and decays load while the kernel forms Gram. A 16-byte-aligned
-arena with aligned record rows uses vector key loads and vector async
-delta loads. Unaligned record views use scalar loads.
+a K64 transfer overlaps the retained Gram.
+
+The higher-capacity V64 tier reuses a single shared checkpoint buffer for
+both value panels, refilling it after the first panel's checkpoint products.
+The first four retained deltas and decays load while the kernel forms Gram.
+A 16-byte-aligned arena with aligned record rows uses vector key loads and
+vector async delta loads. Unaligned record views use scalar loads.
 
 On SM103, the K128 full-V128 launch reuses V64 checkpoint and retained-delta
 buffers when the head grid exceeds one full-panel wave and fits in one wave

@@ -2404,7 +2404,11 @@ class MambaAttnBackend(AttentionBackend):
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """This layer's ReplaySSM payload rows and the gate rows they save."""
+        """Return this layer's ReplaySSM payload rows and their gate rows.
+
+        Overrides may return None when retained records hold the replay inputs.
+        In that case, verify receives no separate replay payload.
+        """
         replay = self._gdn_replay
         layer_slot = replay.layer_ids.index(layer_id)
         # Model-static A_log and dt_bias copy once per layer in warmup, so capture records no copy.
@@ -2588,12 +2592,11 @@ class MambaAttnBackend(AttentionBackend):
             )
             output_state_indices = output_indices
         pending_replay = self._pending_replay_descriptor(layer_id, batch_size)
-        fused_norm = (
-            output_norm
-            if self._verify_fuses_output_norm
-            and not isinstance(pending_replay, GdnRetainedReplay)
-            else None
-        )
+        fused_norm = None
+        if self._verify_fuses_output_norm and not isinstance(
+            pending_replay, GdnRetainedReplay
+        ):
+            fused_norm = output_norm
         out = gdn_decode_mtp(
             query_b,
             key_b,
