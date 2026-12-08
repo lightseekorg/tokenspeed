@@ -4623,6 +4623,17 @@ def launch_gluon_dsa_owned_page_logits_gfx1250(
     return logits
 
 
+@gluon.jit
+def _offset_selected_rows_kernel(out, row_starts, out_stride, topk: gl.constexpr):
+    """Add each row's first workspace row to its selected columns, -1 kept."""
+    row = gl.program_id(0)
+    layout: gl.constexpr = _vector_layout(gl.num_warps(), topk // (32 * gl.num_warps()))
+    selected_ptrs = out + row * out_stride + gl.arange(0, topk, layout=layout)
+    selected = gl.load(selected_ptrs)
+    start = gl.load(row_starts + row)
+    gl.store(selected_ptrs, gl.where(selected >= 0, selected + start, selected))
+
+
 def launch_gluon_dsa_prefill_topk_standard_gfx1250(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -4641,10 +4652,15 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
     index_k_format: str = "fp8_scaled",
+    candidate_lens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score standard FP8 workspace keys with Wave32 WMMA and return row ids.
     ``index_k_format="mxfp4"``: mxfp4 queries over an mxfp4 plane, which only
-    the grouped rows scorer reads."""
+    the grouped rows scorer reads. ``candidate_lens_cpu`` (host row lengths)
+    sizes an mxfp4 scorer's logits by the longest row where that is at most
+    half the workspace, as when the rows' sequences each see their own
+    history: the logits cap then takes as many rows per pass as for one
+    sequence."""
     del index_k_fp8, index_k_scale
     topk = int(topk)
     _check_topk_contract(topk)
@@ -4699,10 +4715,22 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
         out.fill_(-1)
         lens_out.zero_()
         return out, lens_out
+    # Row-relative logits stay at least as wide as the wide plan's threshold
+    # when the workspace is, so the top-k keeps its plan.
+    logits_width = None
+    if mxfp4 and candidate_lens_cpu is not None:
+        narrow = max(
+            int(candidate_lens_cpu.max()), min(workspace_rows, _TOPK_COMPACT_MIN_COLS)
+        )
+        if 2 * narrow <= workspace_rows:
+            logits_width = narrow
     if max_logits_bytes is None:
         max_query_rows = q.shape[0]
     else:
-        max_query_rows = max(1, int(max_logits_bytes) // (max(workspace_rows, 1) * 4))
+        max_query_rows = max(
+            1,
+            int(max_logits_bytes) // (max(logits_width or workspace_rows, 1) * 4),
+        )
     if workspace_rows >= _TOPK_COMPACT_MIN_COLS:
         device_index = q.device.index
         if device_index is None:
@@ -4734,11 +4762,14 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
         kv_workspace_slots,
         page_size=int(page_size),
         logits_rows=min(max_query_rows, q.shape[0]),
+        logits_width=logits_width,
     )
     if mxfp4 and not grouped:
         raise ValueError(
             "gfx1250 mxfp4 prefill scoring needs every offset within int32"
         )
+    if logits_width is not None:
+        row_lens = row_ends - row_starts
     dummy_table = row_starts
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
@@ -4753,14 +4784,32 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
                 row_ends[start:end],
                 page_size=int(page_size),
                 softmax_scale=softmax_scale,
+                logits_width=logits_width,
             )
+            if logits_width is None:
+                _dsa_topk_indices(
+                    logits,
+                    row_starts[start:end],
+                    row_ends[start:end],
+                    topk=topk,
+                    out=out[start:end],
+                    lens_out=lens_out[start:end],
+                )
+                continue
             _dsa_topk_indices(
                 logits,
-                row_starts[start:end],
-                row_ends[start:end],
+                None,
+                row_lens[start:end],
                 topk=topk,
                 out=out[start:end],
                 lens_out=lens_out[start:end],
+            )
+            _offset_selected_rows_kernel[(end - start,)](
+                out[start:end],
+                row_starts[start:end],
+                out.stride(0),
+                topk=topk,
+                num_warps=4,
             )
             continue
         logits = torch.empty(
