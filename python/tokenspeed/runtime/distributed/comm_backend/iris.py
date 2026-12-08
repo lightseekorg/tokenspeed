@@ -45,6 +45,9 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
     )
+    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
+        IrisTokenExchange,
+    )
     from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
 
@@ -71,6 +74,7 @@ class IrisBackend(CommBackend):
         self._pull_exchanges: dict[Group, IrisPullExchange] = {}
         self._word_maxes: dict[Group, LamportWordMax] = {}
         self._topk_merges: dict[Group, IrisTopkGatherMerge] = {}
+        self._token_exchanges: dict[Group, IrisTokenExchange] = {}
         self._producer_direct_max_bytes = producer_direct_max_bytes
         self._max_numel = (
             min(producer_direct_max_bytes, _DEFAULT_ALL_REDUCE_MAX_BYTES)
@@ -658,6 +662,33 @@ class IrisBackend(CommBackend):
             output_split_sizes=output_split_sizes,
             input_split_sizes=input_split_sizes,
         )
+
+    def prepare_token_exchange(self, group: Group, max_elements: int) -> bool:
+        """Create the group's token-aware BF16 exchange once, with room for
+        ``max_elements`` gathered elements. The heap must hold it already."""
+        state = self._token_exchanges.get(group)
+        if state is not None:
+            if state.max_elements < max_elements:
+                raise RuntimeError(
+                    "the Iris token exchange was prepared below the requested "
+                    f"capacity: {state.max_elements} < {max_elements}"
+                )
+            return True
+        from tokenspeed_kernel.ops.communication.iris import (
+            create_iris_token_exchange,
+        )
+
+        self._token_exchanges[group] = create_iris_token_exchange(
+            pg_manager.get_process_group("nccl", group),
+            group.index(dist.get_rank()),
+            torch.device(f"cuda:{torch.cuda.current_device()}"),
+            max_elements,
+        )
+        return True
+
+    def token_exchange(self, group: Group) -> "IrisTokenExchange | None":
+        """The group's prepared token-aware exchange, if any."""
+        return self._token_exchanges.get(group)
 
     def token_all_gather(
         self,

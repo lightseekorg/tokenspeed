@@ -1056,6 +1056,36 @@ def _v41_all_reduce_capacities(
     }
 
 
+def _v41_token_exchange(
+    mapping: Mapping, hidden_size: int, max_num_tokens: int
+) -> tuple[Group, int] | None:
+    """The MoE group's gfx950 Iris token exchange and its element capacity.
+
+    Under attention DP the MoE gathers every rank's rows before the experts
+    and reduce-scatters them after (the routing mask rides along in eight
+    extra columns). None when the MoE all-reduces instead, owns its
+    communication, or the backend keeps the group off Iris.
+    """
+    moe = mapping.moe
+    if (
+        not current_platform().is_cdna4
+        or moe.tp_ep_size <= 1
+        or mapping.attn.tp_size == moe.tp_ep_size
+        or get_moe_backend().is_gluon_petit()
+        or get_moe_backend().is_mega_moe()
+    ):
+        return None
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+    backend = get_global_backend()
+    if not isinstance(backend, AutoBackend) or not backend.can_prepare_token_exchange(
+        moe.tp_ep_group
+    ):
+        return None
+    return moe.tp_ep_group, max_num_tokens * moe.tp_ep_size * (hidden_size + 8)
+
+
 def reserve_v41_all_reduce_heap(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> None:
@@ -1098,6 +1128,17 @@ def reserve_v41_all_reduce_heap(
     )
     if nbytes:
         reserve_iris_heap("deepseek-v41-all-reduce", nbytes)
+    exchange = _v41_token_exchange(mapping, hidden_size, max_num_tokens)
+    if exchange is not None and iris_backend.token_exchange(exchange[0]) is None:
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_token_exchange_heap_bytes,
+        )
+
+        group, max_elements = exchange
+        reserve_iris_heap(
+            "deepseek-v41-token-exchange",
+            iris_token_exchange_heap_bytes(max_elements, len(group)),
+        )
 
 
 def prepare_v41_all_reduce_buffers(
@@ -1129,13 +1170,22 @@ def prepare_v41_all_reduce_buffers(
 
     backend = get_global_backend()
     dtype = torch.bfloat16
-    if any(backend.iris.state(group, dtype) is None for group in capacities):
+    exchange = _v41_token_exchange(mapping, hidden_size, max_num_tokens)
+    if exchange is not None or any(
+        backend.iris.state(group, dtype) is None for group in capacities
+    ):
         from tokenspeed_kernel.ops.communication.iris import create_iris_heap
 
         # At the minimum size plus the reservations, rather than sized for
         # the first state alone.
         create_iris_heap()
     prepared = False
+    if exchange is not None:
+        prepared = backend.prepare_token_exchange(*exchange)
+        logger.info(
+            f"V4.1 Iris token exchange prepared: {exchange[1]} elements over "
+            f"{len(exchange[0])} ranks"
+        )
     for group, (staged_numel, producer_direct_numel) in capacities.items():
         # A state created earlier below these capacities raises: it cannot grow.
         prepared = (

@@ -145,6 +145,38 @@ def iris_symmetric_heap(group: dist.ProcessGroup, rank: int, device: torch.devic
     return context, IrisGroup(context, group, rank, device)
 
 
+def iris_token_exchange_heap_bytes(max_elements: int, world_size: int) -> int:
+    """Heap bytes of a token exchange holding ``max_elements`` BF16 elements."""
+    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
+        IrisTokenExchange,
+    )
+
+    return IrisTokenExchange.heap_bytes(max_elements, world_size)
+
+
+def create_iris_token_exchange(
+    group: dist.ProcessGroup, rank: int, device: torch.device, max_elements: int
+):
+    """Prepare a group's token-aware BF16 all-gather and reduce-scatter.
+
+    The heap must exist, with ``iris_token_exchange_heap_bytes`` reserved.
+    Every rank of the group calls it.
+
+    Returns:
+        The ``IrisTokenExchange``: ``all_gather(tensor, counts)`` and
+        ``reduce_scatter(tensor, counts)`` over rows that rank r owns
+        ``counts[r]`` of, in rank order.
+    """
+    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
+        IrisTokenExchange,
+    )
+
+    _, peers = iris_symmetric_heap(group, rank, device)
+    exchange = IrisTokenExchange(peers, max_elements)
+    peers.finish_prepare()
+    return exchange
+
+
 def create_iris_row_shards(
     shapes: list[tuple[int, int]], device: torch.device
 ) -> tuple[object, list[torch.Tensor], torch.Tensor, list[int]]:
