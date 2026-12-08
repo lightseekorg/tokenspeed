@@ -5887,7 +5887,7 @@ def _run_swa_prefill_layer0(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_prefill_direct_prefix_and_current_match_indirect_gathering(monkeypatch):
+def test_prefill_direct_prefix_and_current_match_indirect_gathering():
     """Single-batch prefix/current direct writes match indirect gather."""
     backend = _backend("cuda", 2)
     tables = _tables("cuda")
@@ -5927,19 +5927,19 @@ def test_prefill_direct_prefix_and_current_match_indirect_gathering(monkeypatch)
 
     # Compare direct prefix gather against forced multi-batch indirect gather.
     saved_swa = backend.cache_pool.swa(0).clone()
-    gather_outs = []
-    real_gather = dsv41.cache_gather
-
-    def spy_gather(cache, slots, fmt, out):
-        gather_outs.append(out is not None)
-        return real_gather(cache, slots, fmt, out)
-
-    monkeypatch.setattr(dsv41, "cache_gather", spy_gather)
     orig_rows = backend._prefill_kv_rows
     assert orig_rows >= 28
     backend._prefill_layouts.clear()
     direct_out = _run_swa_prefill_layer0(backend, q_cont, swa_cont, cont_meta)
-    assert gather_outs and all(gather_outs)
+    # Each request's old prefix lands in its workspace span, read from the
+    # cache before this step's rows were scattered.
+    for prefix_slots, dst_start, dst_stop in layout_cont.batches[0].prefix_spans:
+        torch.testing.assert_close(
+            backend._prefill_kv[dst_start:dst_stop],
+            dsv41.cache_gather(saved_swa, prefix_slots, backend.swa_format, None),
+            rtol=0,
+            atol=0,
+        )
 
     backend.cache_pool.swa(0).copy_(saved_swa)
     backend._prefill_layouts.clear()

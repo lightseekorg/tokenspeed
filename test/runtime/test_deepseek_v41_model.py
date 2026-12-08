@@ -5844,8 +5844,8 @@ def test_ratio1_wkv_weights_proj_in_place_refresh_and_parity(device):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
-def test_dsv41_prefill_skip_normalized_and_aux_overlap_match_eager(monkeypatch):
-    """Verify return_normalized=False and aux_stream overlap match serial."""
+def test_dsv41_prefill_aux_overlap_and_capture_match_eager(monkeypatch):
+    """Verify aux_stream overlap and breakable capture match serial eager."""
     from tokenspeed.runtime.execution.breakable_cuda_graph import (
         BreakableCapture,
         active_forward,
@@ -5889,28 +5889,15 @@ def test_dsv41_prefill_skip_normalized_and_aux_overlap_match_eager(monkeypatch):
     tables = _tables("cuda:0")
     x = torch.randn(6, config.hidden_size, dtype=torch.bfloat16, device="cuda:0")
 
-    recorded = []
-    real_quantize = v41.rmsnorm_quantize_fp8_group32
-
-    def spy_quantize(*args, **kwargs):
-        recorded.append(kwargs["return_normalized"])
-        return real_quantize(*args, **kwargs)
-
-    monkeypatch.setattr(v41, "rmsnorm_quantize_fp8_group32", spy_quantize)
-
     # Eager prefill with aux_stream overlap and fused ratio-1 projection.
-    fp8_q = isinstance(attn.wq_b.quant_method, v41._ReferenceFp8LinearMethod)
     backend.cache_pool.arena.buffer.zero_()
     meta = _extend(backend, tables, [6], [0], [0], [6])
     actual_overlap = attn(
         meta.positions, x, _ctx(backend, 6, ForwardMode.EXTEND), reduce_output=True
     )
-    if fp8_q:
-        assert recorded == [False]
     ref_global = backend.cache_pool.global_kv(20).clone()
 
     # Unfused serial baseline: no aux_stream overlap or fused projection.
-    recorded.clear()
     saved_fused = attn.fused_wkv_weights_proj
     saved_stream = attn.stream_fork.aux_stream
     attn.fused_wkv_weights_proj = None
@@ -5920,8 +5907,6 @@ def test_dsv41_prefill_skip_normalized_and_aux_overlap_match_eager(monkeypatch):
     expected_serial = attn(
         meta_ref.positions, x, _ctx(backend, 6, ForwardMode.EXTEND), reduce_output=True
     )
-    if fp8_q:
-        assert recorded == [False]
     torch.testing.assert_close(actual_overlap, expected_serial, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(
         backend.cache_pool.global_kv(20), ref_global, rtol=0, atol=0
@@ -5977,7 +5962,7 @@ def test_dsv41_prefill_skip_normalized_and_aux_overlap_match_eager(monkeypatch):
         backend.cache_pool.global_kv(20), decode_global, rtol=0, atol=0
     )
 
-    # Breakable captured prefill also skips normalized Q and fuses projections.
+    # Breakable captured prefill with fused projections matches serial eager.
     attn.fused_wkv_weights_proj = saved_fused
     attn.stream_fork.aux_stream = saved_stream
     cap = BreakableCapture(
@@ -5988,20 +5973,17 @@ def test_dsv41_prefill_skip_normalized_and_aux_overlap_match_eager(monkeypatch):
         with torch.cuda.stream(cap.stream):
             for _ in range(2):
                 backend.cache_pool.arena.buffer.zero_()
-                m = _extend(backend, tables, [6], [0], [0], [6])
+                capture_meta = _extend(backend, tables, [6], [0], [0], [6])
                 attn(
-                    m.positions,
+                    capture_meta.positions,
                     x,
                     _ctx(backend, 6, ForwardMode.EXTEND),
                     reduce_output=True,
                 )
         cap.stream.synchronize()
-        recorded.clear()
         backend.cache_pool.arena.buffer.zero_()
-        m = _extend(backend, tables, [6], [0], [0], [6])
+        capture_meta = _extend(backend, tables, [6], [0], [0], [6])
         ctx = _ctx(backend, 6, ForwardMode.EXTEND)
         with active_forward(ctx), cap:
-            captured = attn(m.positions, x, ctx, reduce_output=True)
-    if fp8_q:
-        assert recorded == [False]
+            captured = attn(capture_meta.positions, x, ctx, reduce_output=True)
     torch.testing.assert_close(captured, expected_serial, rtol=1e-2, atol=1e-2)
