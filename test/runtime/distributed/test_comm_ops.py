@@ -22,6 +22,18 @@ from tokenspeed.runtime.distributed.comm_ops import all_to_all_single
 from tokenspeed.runtime.distributed.mapping import Mapping
 
 
+def _set_nvidia_platform(monkeypatch) -> None:
+    import tokenspeed.runtime.distributed.comm_backend.auto as auto
+
+    monkeypatch.setattr(
+        auto,
+        "current_platform",
+        lambda: SimpleNamespace(
+            is_nvidia=True, is_amd=False, is_cdna4=False, is_cdna5=False
+        ),
+    )
+
+
 class TestAutoBackendTopology:
     @pytest.fixture
     def backend(self, monkeypatch):
@@ -52,18 +64,6 @@ class TestAutoBackendTopology:
         import tokenspeed_kernel.ops.communication.fabric as fabric
 
         monkeypatch.setattr(fabric, "group_has_fabric", lambda ranks: supported)
-
-    @staticmethod
-    def _set_nvidia_platform(monkeypatch) -> None:
-        import tokenspeed.runtime.distributed.comm_backend.auto as auto
-
-        monkeypatch.setattr(
-            auto,
-            "current_platform",
-            lambda: SimpleNamespace(
-                is_nvidia=True, is_amd=False, is_cdna4=False, is_cdna5=False
-            ),
-        )
 
     @pytest.mark.parametrize("deterministic", [False, True])
     @pytest.mark.parametrize("batch_invariant", [False, True])
@@ -220,16 +220,13 @@ class TestAutoBackendTopology:
     ):
         """Reuses an armed RSAG buffer for oversized sums instead of NCCL."""
         import tokenspeed.runtime.distributed.comm_backend.triton_rsag as rsag_mod
-        from tokenspeed.runtime.distributed.comm_backend.triton_rsag import (
-            TritonRSAGBackend,
-        )
 
         group = tuple(range(8))
         backend._trtllm_ar.has_trtllm_ar.return_value = True
         backend._trtllm_ar.try_all_reduce.return_value = None
         monkeypatch.setattr(backend, "_multicast_reachable", lambda _group: True)
-        self._set_nvidia_platform(monkeypatch)
-        rsag = TritonRSAGBackend(fallback=backend._nccl)
+        _set_nvidia_platform(monkeypatch)
+        rsag = rsag_mod.TritonRSAGBackend(fallback=backend._nccl)
         backend._rsag = rsag
         monkeypatch.setattr(rsag, "_get_max_num_gathered_tokens", lambda: 32)
         monkeypatch.setattr(
@@ -282,16 +279,13 @@ class TestAutoBackendTopology:
     ):
         """Falls back to NCCL without creating or overflowing an RSAG buffer."""
         import tokenspeed.runtime.distributed.comm_backend.triton_rsag as rsag_mod
-        from tokenspeed.runtime.distributed.comm_backend.triton_rsag import (
-            TritonRSAGBackend,
-        )
 
         group = tuple(range(8))
         backend._trtllm_ar.has_trtllm_ar.return_value = True
         backend._trtllm_ar.try_all_reduce.return_value = None
         monkeypatch.setattr(backend, "_multicast_reachable", lambda _group: True)
-        self._set_nvidia_platform(monkeypatch)
-        rsag = TritonRSAGBackend(fallback=backend._nccl)
+        _set_nvidia_platform(monkeypatch)
+        rsag = rsag_mod.TritonRSAGBackend(fallback=backend._nccl)
         backend._rsag = rsag
         backend._nccl.all_reduce.return_value = "nccl-result"
         monkeypatch.setattr(
@@ -341,7 +335,7 @@ class TestAutoBackendTopology:
     def test_all_reduce_past_the_workspace_without_multicast_uses_nccl(
         self, backend, monkeypatch
     ):
-        self._set_nvidia_platform(monkeypatch)
+        _set_nvidia_platform(monkeypatch)
         backend._trtllm_ar.has_trtllm_ar.return_value = True
         backend._trtllm_ar.try_all_reduce.return_value = None
         monkeypatch.setattr(backend, "_multicast_reachable", lambda _group: False)
