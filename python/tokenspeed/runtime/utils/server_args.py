@@ -922,7 +922,6 @@ class ServerArgs:
     enable_output_logprobs: bool = False
     # Fixed graph width for opt-in full-vocabulary binary output; 0 disables it.
     full_vocab_top_k: int = 0
-    full_vocab_top_k_solution: str | None = None
     # Optional diagnostics over the same distribution as output logprobs.
     enable_output_cumulative_probs: bool = False
     # Sizing knob for prompt (input) logprobs: prompt rows pushed through the
@@ -1329,10 +1328,6 @@ class ServerArgs:
             return
         if not 1 <= self.full_vocab_top_k <= 128:
             raise ValueError("--full-vocab-top-k must be 0 (off) or between 1 and 128")
-        if not self.full_vocab_top_k_solution:
-            raise ValueError(
-                "--full-vocab-top-k requires an explicit --full-vocab-top-k-solution"
-            )
         if (
             not self.enable_output_logprobs
             or self.logprob_order not in BLOCKWISE_LOGPROB_ORDERS
@@ -5946,12 +5941,6 @@ class ServerArgs:
             help="Fixed K (1..128) for opt-in binary full-vocabulary head/tail output; 0 disables it.",
         )
         parser.add_argument(
-            "--full-vocab-top-k-solution",
-            type=str,
-            default=ServerArgs.full_vocab_top_k_solution,
-            help="Explicit block-sum-exp solution for full-vocabulary binary scores.",
-        )
-        parser.add_argument(
             "--enable-output-logprobs",
             action="store_true",
             default=ServerArgs.enable_output_logprobs,
@@ -6081,8 +6070,9 @@ class ServerArgs:
             "--disable-kda-prefill-graph",
             action="store_true",
             help="Disable KDA prefill CUDA graphs while retaining ordinary "
-            "prefill and decode graph settings. Supported cutedsl_kda prefill "
-            "attention is included in prefill graphs by default.",
+            "prefill and decode graph settings. KDA prefill attention whose "
+            "kernel plans from capacity (cutedsl_kda, cudnn, AMD gfx950) is "
+            "included in prefill graphs by default.",
         )
         parser.add_argument(
             "--prefill-graph-max-tokens",
