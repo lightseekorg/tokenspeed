@@ -75,8 +75,11 @@ class CommBackend(ABC):
         return False
 
     def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
-        """Collectively prepare a one-hop ``broadcast_from_first_rank`` of up to
-        ``cap_bytes``; False keeps the generic broadcast."""
+        """Collectively prepare a one-hop ``broadcast_from_first_rank``.
+
+        Payloads of up to ``cap_bytes`` take it; False keeps the generic
+        broadcast.
+        """
         return False
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:

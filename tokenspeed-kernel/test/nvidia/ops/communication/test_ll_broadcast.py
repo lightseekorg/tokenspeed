@@ -52,7 +52,10 @@ TORCHRUN = "LOCAL_RANK" in os.environ
 
 
 def _state(gloo, device, *, root=0, multicast=True):
-    """A broadcast state over ``gloo``; ``multicast=False`` forces the unicast kernel."""
+    """A broadcast state over ``gloo``.
+
+    ``multicast=False`` forces the unicast kernel.
+    """
     if multicast:
         return create_ll_broadcast_state(
             gloo,
