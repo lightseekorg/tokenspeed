@@ -260,15 +260,23 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
     return result
 
 
-def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
-    """Front smg's single backend with the ``passthrough`` routing policy.
+def _gateway_args_with_default_policy(
+    gateway_args: list[str], engine_count: int = 1
+) -> list[str]:
+    """Front smg's backend with the ``passthrough`` routing policy, or with
+    ``round_robin`` across an attention-DP engine's replicas.
 
-    ``ts serve`` always orchestrates exactly one engine endpoint, so smg's binary
-    default (``cache_aware``) is pure overhead here: it runs the load-aware worker
-    monitor and subscribes to the engine's KV events. The ``passthrough`` policy
-    (smg#1797) forwards every request to the single healthy worker with no
-    load-aware routing or KV-event subscription. Separately,
-    ``--disable-load-monitoring`` turns off smg's background engine-load polling.
+    With one engine replica, smg's binary default (``cache_aware``) is pure
+    overhead: it runs the load-aware worker monitor and subscribes to the
+    engine's KV events. The ``passthrough`` policy (smg#1797) forwards every
+    request to the single healthy worker with no load-aware routing or
+    KV-event subscription. Separately, ``--disable-load-monitoring`` turns off
+    smg's background engine-load polling.
+
+    Under attention DP every replica registers as its own worker
+    (``engine_count``), and ``passthrough`` would send every request to the
+    first one, leaving the other replicas idle. ``round_robin`` spreads the
+    requests over all of them, still without load monitoring.
 
     Default-when-unset: an explicit operator ``--policy`` is preserved.
 
@@ -280,7 +288,8 @@ def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
     """
     if _operator_policy(gateway_args) is not None:
         return gateway_args
-    return [*gateway_args, "--policy", DEFAULT_SMG_POLICY]
+    policy = DEFAULT_SMG_POLICY if engine_count == 1 else "round_robin"
+    return [*gateway_args, "--policy", policy]
 
 
 _TOKENIZER_CACHE_FLAGS = (
@@ -729,12 +738,12 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
 
 
 def _gateway_args_with_defaults(
-    gateway_args: list[str], tokenizer: str | None = None
+    gateway_args: list[str], tokenizer: str | None = None, engine_count: int = 1
 ) -> list[str]:
     gateway_args = _gateway_args_with_default_port(gateway_args)
     gateway_args = _gateway_args_with_default_reasoning_parser(gateway_args, tokenizer)
     gateway_args = _gateway_args_with_smg_disable_defaults(gateway_args)
-    gateway_args = _gateway_args_with_default_policy(gateway_args)
+    gateway_args = _gateway_args_with_default_policy(gateway_args, engine_count)
     gateway_args = _gateway_args_with_default_tokenizer_cache(gateway_args)
     return _gateway_args_with_default_log_level(gateway_args)
 
@@ -1117,16 +1126,15 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
         if model_id is not None:
             _prewarm_hf_tokenizer(model_id)
         tokenizer = _template_tokenizer(gateway_args)
-    gateway_args = _gateway_args_with_defaults(gateway_args, tokenizer)
-    gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
-    user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
-    user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
-
     try:
         layout = _engine_layout(engine_args)
     except ServeConfigError as error:
         sys.stderr.write(f"ts serve: {error}\n")
         sys.exit(2)
+    gateway_args = _gateway_args_with_defaults(gateway_args, tokenizer, layout.count)
+    gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
+    user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
+    user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
     if node_rank == 0:
         rc = asyncio.run(
             run_smg(
