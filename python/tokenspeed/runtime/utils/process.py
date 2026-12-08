@@ -28,15 +28,14 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from multiprocessing.connection import Connection
+from typing import Any
 
 import psutil
 
-from tokenspeed.runtime.entrypoints.ready_messages import (
-    receive_ready_messages as receive_ready_messages,
-)
+from tokenspeed.runtime.entrypoints import ready_messages
 
 _process_shutdown_started = False
 
@@ -165,9 +164,6 @@ def start_process_with_ready_pipe(
     return proc, reader
 
 
-_READY_WAIT_POLL_S = 0.2
-
-
 def receive_ready_messages(
     readers: Sequence[Connection],
     procs: Sequence[mp.Process],
@@ -200,40 +196,13 @@ def receive_ready_messages(
             including one that had already reported, or closed its pipe
             while cleanup still runs: its peers may be waiting on it.
     """
-    messages: list[Any] = [None] * len(readers)
-    reader_indices = {reader: index for index, reader in enumerate(readers)}
-    pending = set(readers)
-    sentinels = {proc.sentinel: index for index, proc in enumerate(procs)}
-    waitables = [*reader_indices, *sentinels]
-    poll_timeout = _READY_WAIT_POLL_S if stop_requested is not None else None
-    while True:
-        if stop_requested is not None and stop_requested():
-            raise InterruptedError("Scheduler startup interrupted by shutdown request")
-        if not pending:
-            return messages
-        ready = connection.wait(waitables, timeout=poll_timeout)
-        if stop_requested is not None and stop_requested():
-            raise InterruptedError("Scheduler startup interrupted by shutdown request")
-        for reader in [obj for obj in ready if obj in reader_indices]:
-            index = reader_indices[reader]
-            try:
-                message = reader.recv()
-            except EOFError:
-                _raise_process_died(procs, index)
-            if reader not in pending:
-                raise RuntimeError(
-                    f"Scheduler process {index} reported readiness twice"
-                )
-            messages[index] = message
-            pending.remove(reader)
-        for index in [sentinels[obj] for obj in ready if obj in sentinels]:
-            _raise_process_died(procs, index)
+    if stop_requested is None:
+        return ready_messages.receive_ready_messages(readers, procs)
 
+    def check_stop() -> None:
+        if stop_requested():
+            raise InterruptedError("Scheduler startup interrupted by shutdown request")
 
-def _raise_process_died(procs: Sequence[mp.Process], index: int) -> None:
-    proc = procs[index]
-    raise RuntimeError(
-        f"Scheduler process {index} (pid {proc.pid}) exited or closed its "
-        f"ready pipe before startup finished (exit code {proc.exitcode}). "
-        "Please check if there are relevant logs."
+    return ready_messages.receive_ready_messages_checked(
+        readers, procs, check_wait=check_stop
     )

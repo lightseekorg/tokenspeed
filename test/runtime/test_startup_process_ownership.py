@@ -211,7 +211,7 @@ def _run_launcher(
     launcher_ready = mp.Event()
     log_output = _SignalOnWrite(logging_signal) if logging_signal is not None else None
     supervise_schedulers = engine_module._supervise_schedulers
-    receive_ready_messages = engine_module.receive_ready_messages
+    receive_ready_messages_checked = engine_module.receive_ready_messages_checked
 
     def start_without_model(server_args, port_args, metrics_relay, parent_death_signal):
         # Replace GPU/model loading only: the launcher's supervision, signal
@@ -238,7 +238,7 @@ def _run_launcher(
     def receive_starting_workers(*args, **kwargs):
         if during_startup:
             launcher_ready.set()
-        return receive_ready_messages(*args, **kwargs)
+        return receive_ready_messages_checked(*args, **kwargs)
 
     try:
         with contextlib.ExitStack() as resources, pytest.MonkeyPatch.context() as patch:
@@ -256,12 +256,15 @@ def _run_launcher(
                 engine_module, "_supervise_schedulers", supervise_ready_workers
             )
             patch.setattr(
-                engine_module, "receive_ready_messages", receive_starting_workers
+                engine_module,
+                "receive_ready_messages_checked",
+                receive_starting_workers,
             )
             if exit_grace_s is not None:
                 patch.setattr(engine_module, "_SCHEDULER_EXIT_GRACE_S", exit_grace_s)
                 patch.setattr(engine_module, "_SCHEDULER_CLEANUP_JOIN_S", exit_grace_s)
             status = 0
+            startup_error = None
             try:
                 engine_module.launch_scheduler_headless(
                     ServerArgs(
@@ -274,6 +277,11 @@ def _run_launcher(
                 )
             except SystemExit as exc:
                 status = exc.code
+            except RuntimeError as exc:
+                if not during_startup:
+                    raise
+                startup_error = str(exc)
+                status = 1
         for proc, _ in started:
             proc.join(_TIMEOUT_S)
         writer.send(
@@ -281,6 +289,7 @@ def _run_launcher(
                 "status": status,
                 "alive": [proc.is_alive() for proc, _ in started],
                 "exitcodes": [proc.exitcode for proc, _ in started],
+                "startup_error": startup_error,
                 "logging_signal_delivered": (
                     log_output is not None and log_output.delivered
                 ),
@@ -409,6 +418,9 @@ def test_shutdown_before_ready_allows_restart_on_the_same_port(sig):
     assert result["status"] == 1
     assert result["alive"] == [False]
     assert result["exitcodes"] == [-signal.SIGKILL]
+    assert result["startup_error"] == (
+        "Scheduler shutdown grace expired before startup completed"
+    )
     assert is_port_available(port)
 
     restarted = _launch([(_listen_on_restart, (port,))])

@@ -1525,7 +1525,7 @@ def test_failed_grammar_release_preserves_the_request_owner_for_diagnosis(
 ):
     from tokenspeed.runtime.grammar.host_grammar import HostGrammar
 
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit(
         [("retiring", 41, msgspec.msgpack.encode(_resolved("retiring")), [], 10, None)]
     )
@@ -1555,7 +1555,7 @@ def test_failed_shared_memory_release_never_reports_success(executor, monkeypatc
     )
     from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit(
         [
             (
@@ -1600,7 +1600,7 @@ def test_retry_after_partial_release_never_frees_a_grammar_twice(executor, monke
     )
     from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 
-    plane = _data_plane(DeviceHandle(executor))
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit(
         [("partial", 43, msgspec.msgpack.encode(_resolved("partial")), [], 10, None)]
     )

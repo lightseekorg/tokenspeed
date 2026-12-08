@@ -81,13 +81,17 @@ def _receive_ready_messages(
     reader_indices = {reader: index for index, reader in enumerate(readers)}
     pending = set(readers)
     sentinels = {proc.sentinel: index for index, proc in enumerate(procs)}
-    while pending:
+    while True:
         if check_wait is not None:
             check_wait()
+        if not pending:
+            return messages
         ready = connection.wait(
             [*reader_indices, *sentinels],
             timeout=0.1 if check_wait is not None else None,
         )
+        if check_wait is not None:
+            check_wait()
         for reader in [obj for obj in ready if obj in reader_indices]:
             index = reader_indices[reader]
             try:
@@ -102,7 +106,6 @@ def _receive_ready_messages(
             pending.remove(reader)
         for index in [sentinels[obj] for obj in ready if obj in sentinels]:
             _raise_process_died(procs, index)
-    return messages
 
 
 def _raise_process_died(procs: Sequence[mp.Process], index: int) -> None:

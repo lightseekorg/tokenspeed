@@ -36,7 +36,11 @@ from tokenspeed.runtime.entrypoints.process_shutdown import (  # noqa: E402
     SchedulerShutdown,
 )
 from tokenspeed.runtime.entrypoints.ready_messages import (  # noqa: E402
+    receive_ready_messages,
     receive_ready_messages_checked,
+)
+from tokenspeed.runtime.utils.process import (  # noqa: E402
+    receive_ready_messages as receive_ready_messages_compat,
 )
 
 
@@ -50,6 +54,104 @@ def _delayed_ready(writer):
     time.sleep(0.2)
     writer.send({"status": "ready"})
     time.sleep(30)
+
+
+def _close_ready_pipe(writer):
+    writer.close()
+
+
+def _cancel_when_reporting(started, report, cancelled, sent, writer):
+    started.set()
+    assert report.wait(5)
+    cancelled.set()
+    writer.send({"status": "ready"})
+    sent.set()
+    time.sleep(30)
+
+
+@pytest.mark.parametrize(
+    "receive",
+    [receive_ready_messages, receive_ready_messages_compat],
+    ids=["entrypoint", "compatibility"],
+)
+def test_ready_wait_returns_the_message_without_stopping_its_owner(receive):
+    context = mp.get_context("spawn")
+    reader, writer = context.Pipe(duplex=False)
+    process = context.Process(target=_delayed_ready, args=(writer,))
+    process.start()
+    writer.close()
+    try:
+        assert receive([reader], [process]) == [{"status": "ready"}]
+        assert process.is_alive()
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join(timeout=3)
+        reader.close()
+
+
+@pytest.mark.parametrize(
+    "receive",
+    [receive_ready_messages, receive_ready_messages_compat],
+    ids=["entrypoint", "compatibility"],
+)
+def test_ready_wait_rejects_a_closed_pipe(receive):
+    context = mp.get_context("spawn")
+    reader, writer = context.Pipe(duplex=False)
+    process = context.Process(target=_close_ready_pipe, args=(writer,))
+    process.start()
+    writer.close()
+    try:
+        with pytest.raises(RuntimeError, match="exited or closed its ready pipe"):
+            receive([reader], [process])
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join(timeout=3)
+        reader.close()
+
+
+@pytest.mark.parametrize("api", ["compatibility", "checked"])
+def test_cancellation_wins_when_the_last_ready_message_arrives(api):
+    context = mp.get_context("spawn")
+    reader, writer = context.Pipe(duplex=False)
+    started, report, cancelled, sent = [context.Event() for _ in range(4)]
+    process = context.Process(
+        target=_cancel_when_reporting,
+        args=(started, report, cancelled, sent, writer),
+    )
+    process.start()
+    writer.close()
+
+    def stop_requested():
+        # Hold the first cancellation snapshot until the real producer has
+        # sent its last ready message and requested cancellation concurrently.
+        requested = cancelled.is_set()
+        report.set()
+        assert sent.wait(5)
+        return requested
+
+    def check_wait():
+        if stop_requested():
+            raise InterruptedError("startup cancelled")
+
+    try:
+        assert started.wait(5)
+        with pytest.raises(InterruptedError, match="startup"):
+            if api == "compatibility":
+                receive_ready_messages_compat(
+                    [reader], [process], stop_requested=stop_requested
+                )
+            else:
+                receive_ready_messages_checked(
+                    [reader], [process], check_wait=check_wait
+                )
+        assert process.is_alive()
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join(timeout=3)
+        reader.close()
 
 
 def test_termination_grace_applies_before_any_rank_reports_ready():

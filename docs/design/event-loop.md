@@ -119,6 +119,9 @@ The same shutdown grace applies while ranks are still initializing: the ready
 wait checks cancellation, then hands expired shutdown to the launcher that owns
 process-tree cleanup. This grace starts at a stop request, not at model loading;
 a long checkpoint load can use its independent distributed/startup deadlines.
+The launcher and compatibility callers share one wait over all ready pipes and
+process sentinels. It checks pending shutdown before and after polling, before
+accepting the last readiness report.
 
 What an engine registers with tells its frontend what it serves: the
 request types it takes (an encode server takes encode requests only), the
