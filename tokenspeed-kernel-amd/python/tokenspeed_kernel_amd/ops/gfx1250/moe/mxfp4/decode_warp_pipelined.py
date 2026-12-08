@@ -1083,7 +1083,10 @@ def _route_step(
 ):
     """Refill the slot the previous step read with K tile ``k_tile +
     NUM_BUFFERS - 1``, cast this K tile's token rows to E4M3 once, as the
-    routing launch would have (``x / x_global_scale``), and accumulate it."""
+    routing launch would have (``x / x_global_scale``), and accumulate it.
+
+    ``x_fp8`` is the E4M3 tile, or an E4M3 view of the whole ring with twice
+    the row width, whose rows' first halves hold a slot's cast rows."""
     refill = k_tile + cfg.NUM_BUFFERS - 1
     pred = (refill < k_tiles).to(gl.int32)
     _route_issue_w(
@@ -1105,12 +1108,16 @@ def _route_step(
         [1, 8], [1, 32], [cfg.NUM_WARPS, 1], [1, 0]
     )
     rows = x_buffer.index(slot).load(CAST_LAYOUT)
-    x_fp8.slice(0, x_buffer.shape[1], 0).store(
+    if len(x_fp8.shape) == 3:
+        x_tile = x_fp8.index(slot).slice(0, cfg.BLOCK_K, 1)
+    else:
+        x_tile = x_fp8
+    x_tile.slice(0, x_buffer.shape[1], 0).store(
         (rows.to(gl.float32) * inv_x_scale).to(gl.float8e4nv)
     )
     sub_k: gl.constexpr = cfg.BLOCK_K // cfg.NUM_SUBTILES_K
     for k_idx in gl.static_range(cfg.NUM_SUBTILES_K):
-        x = x_fp8.slice(k_idx * sub_k, sub_k, 1).load(layout=cfg.dot_layout_x)
+        x = x_tile.slice(k_idx * sub_k, sub_k, 1).load(layout=cfg.dot_layout_x)
         w_scale = load_w_scale_slice(
             cfg, w_scale_buffer.index(slot), k_idx * sub_k, sub_k, 0, cfg.BLOCK_N
         )
@@ -1159,22 +1166,26 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     NUM_BUFFERS: gl.constexpr,
     W_CACHE_MODIFIER: gl.constexpr,
     X_ROWS: gl.constexpr = 16,
+    X_IN_PLACE: gl.constexpr = False,
     W_KPLANE_ROWS: gl.constexpr = 0,
 ):
     """Gate/up GEMM of up to X_ROWS (8 or 16) tokens straight from their
     top-k ids.
 
     Program (route r, N tile) takes the expert of route r and exits unless r
-    is that expert's first route. Row t of its tile is token t, gathered
-    (BF16 or FP16, cast to E4M3 on the way into the WMMA) when token t
-    selected the expert and zero otherwise, and is stored to every route of
-    token t to the expert: the output is in route order, ``[T * TOPK, N //
-    2]``. Rows, weights and numerics are those of the routed launch, so each
-    route row has the bits of the expert-sorted row it would write. With
-    X_ROWS 8 the ring holds 8 token rows; WMMA rows 8-15 are never stored.
-    With W_KPLANE_ROWS, W is stored one 128-wide K step per plane of that
-    many rows (kplane_mxfp4_weight_gfx1250 with 64-byte planes), and each K
-    tile loads its BLOCK_K // 128 planes as one 3-D TDM tile.
+    is that expert's first route; with X_ROWS 16 the programs take the
+    routes last to first. Row t of its tile is token t, gathered (BF16 or
+    FP16, cast to E4M3 on the way into the WMMA) when token t selected the
+    expert and zero otherwise, and is stored to every route of token t to
+    the expert: the output is in route order, ``[T * TOPK, N // 2]``. Rows,
+    weights and numerics are those of the routed launch, so each route row
+    has the bits of the expert-sorted row it would write. With X_ROWS 8 the
+    ring holds 8 token rows; WMMA rows 8-15 are never stored. With
+    X_IN_PLACE (X_ROWS 16) the E4M3 rows go to the ring slot they were read
+    from rather than to a separate tile. With W_KPLANE_ROWS, W is stored one
+    128-wide K step per plane of that many rows (kplane_mxfp4_weight_gfx1250
+    with 64-byte planes), and each K tile loads its BLOCK_K // 128 planes as
+    one 3-D TDM tile.
     """
     NUM_WARPS: gl.constexpr = 8
     BLOCK_M: gl.constexpr = 16
@@ -1185,6 +1196,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     gl.static_assert(K % BLOCK_K == 0 and BLOCK_K % 128 == 0)
     gl.static_assert(K // BLOCK_K >= NB - 1 and NB >= 2)
     gl.static_assert(TOPK <= 32 and (X_ROWS == 8 or X_ROWS == 16))
+    gl.static_assert(not X_IN_PLACE or X_ROWS == BLOCK_M)
     cfg = WarpPipelineConfig(
         BLOCK_M,
         BLOCK_N,
@@ -1201,8 +1213,15 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     )
     grid_n: gl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
     pid = gl.program_id(0)
-    route = pid // grid_n
-    pid_n = pid - route * grid_n
+    if X_ROWS == BLOCK_M:
+        # Past 8 tokens the programs outgrow the resident slots. An expert's
+        # repeat routes exit at once and are mostly later tokens': taken
+        # first, they free their slots for the programs that compute.
+        route = T * TOPK - 1 - pid // grid_n
+        pid_n = pid % grid_n
+    else:
+        route = pid // grid_n
+        pid_n = pid - route * grid_n
 
     ROUTE_LAYOUT: gl.constexpr = gl.BlockedLayout([1], [32], [NUM_WARPS], [0])
     routes = gl.arange(0, BLOCK_M * TOPK, ROUTE_LAYOUT)
@@ -1313,11 +1332,22 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     )
     for slot in gl.static_range(NB - 1):
         _route_issue_x(cfg, x_desc, x_buffer, gathered_m, slot, slot, 1)
-    # The E4M3 rows of the K tile being multiplied, in the routed launch's X
-    # layout.
-    x_fp8 = gl.allocate_shared_memory(
-        gl.float8e4nv, [BLOCK_M, BLOCK_K], cfg.shared_layout_x
-    )
+    if X_IN_PLACE:
+        # E4M3 row t of a slot is the first half of its BF16 row t: a view
+        # padded as the ring is keeps the rows on a 528 B stride, four banks
+        # apart, and frees the tile's 4 KB (three-slot programs: four per CU).
+        X_FP8_LAYOUT: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[2 * BLOCK_K, 16]], [X_ROWS, 2 * BLOCK_K], [1, 0]
+        )
+        x_fp8 = x_buffer.reinterpret(
+            gl.float8e4nv, [NB, X_ROWS, 2 * BLOCK_K], X_FP8_LAYOUT
+        )
+    else:
+        # The E4M3 rows of the K tile being multiplied, in the routed launch's
+        # X layout.
+        x_fp8 = gl.allocate_shared_memory(
+            gl.float8e4nv, [BLOCK_M, BLOCK_K], cfg.shared_layout_x
+        )
 
     x_scale = load_scale(XGlobalScale)
     if XGlobalScale is None:

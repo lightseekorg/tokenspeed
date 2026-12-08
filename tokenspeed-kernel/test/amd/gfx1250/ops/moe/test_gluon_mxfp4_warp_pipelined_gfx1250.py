@@ -561,7 +561,9 @@ def test_decode_kplane_gate_up_matches_nmajor_bits_gfx1250(
         assert torch.equal(kplane.view(torch.uint8), nmajor.view(torch.uint8))
 
 
-def _routed_and_route_free(layer: Layer, case: Case, exact: bool, n_tiles: int):
+def _routed_and_route_free(
+    layer: Layer, case: Case, exact: bool, n_tiles: int, x_in_place: bool = False
+):
     """The routed decode gate/up and down rows, scattered to route order, and
     the rows of the route-free kernels that read the top-k ids directly."""
     module = layer.module
@@ -618,6 +620,7 @@ def _routed_and_route_free(layer: Layer, case: Case, exact: bool, n_tiles: int):
         y_global_scale=w2.act_scale,
         activation=_activation(case),
         exact_activation=exact,
+        x_in_place=x_in_place,
     )
     free_down = fused._launch_decode_routes_down(
         by_route,
@@ -637,20 +640,27 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
 
 
 # Up to 16 tokens; K-plane and N-major down weights, static scales, bias, a
-# partial last group of down N tiles (10 tiles of 128 by 4) and several routes
-# of one token to the same expert.
+# partial last group of down N tiles (10 tiles of 128 by 4), several routes
+# of one token to the same expert and 9-16 tokens cast to E4M3 in place.
 @pytest.mark.parametrize(
-    "case,exact,n_tiles,kplane,repeat",
+    "case,exact,n_tiles,kplane,repeat,x_in_place",
     [
-        (Case(1, 32, 2048, 384, 8, "situ", False, False), True, 1, True, False),
-        (Case(8, 32, 2048, 384, 8, "situ", False, True), False, 2, True, False),
-        (Case(16, 16, 2304, 384, 8, "situ", False, True), True, 4, False, False),
-        (Case(5, 16, 1280, 512, 4, "swiglu", True, True), True, 4, False, True),
+        (Case(1, 32, 2048, 384, 8, "situ", False, False), True, 1, True, False, False),
+        (Case(8, 32, 2048, 384, 8, "situ", False, True), False, 2, True, False, False),
+        (Case(16, 16, 2304, 384, 8, "situ", False, True), True, 4, False, False, False),
+        (Case(5, 16, 1280, 512, 4, "swiglu", True, True), True, 4, False, True, False),
+        (Case(12, 32, 2048, 384, 8, "situ", False, True), True, 2, True, False, True),
+        (Case(16, 16, 1280, 512, 4, "swiglu", True, True), True, 4, False, True, True),
     ],
     ids=str,
 )
 def test_decode_route_free_gemms_match_routed_bits_gfx1250(
-    case: Case, exact: bool, n_tiles: int, kplane: bool, repeat: bool
+    case: Case,
+    exact: bool,
+    n_tiles: int,
+    kplane: bool,
+    repeat: bool,
+    x_in_place: bool,
 ) -> None:
     layer = _make_layer(case, seed=41 + case.tokens)
     if kplane:
@@ -663,7 +673,7 @@ def test_decode_route_free_gemms_match_routed_bits_gfx1250(
         ids[:, 1] = ids[:, 0]
         layer = layer._replace(topk_ids=ids)
     by_route, routed_down, free, free_down = _routed_and_route_free(
-        layer, case, exact, n_tiles
+        layer, case, exact, n_tiles, x_in_place
     )
     torch.cuda.synchronize()
     assert torch.count_nonzero(_bits(by_route)).item() > 0

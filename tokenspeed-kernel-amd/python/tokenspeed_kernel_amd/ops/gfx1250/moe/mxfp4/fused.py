@@ -3669,24 +3669,32 @@ def _launch_decode_routes_down(
 # 8 24.48 -> 22.47, 12 33.36 -> 32.39, 16 41.48 -> 36.97. At 9-15 tokens a
 # two-slot ring measured faster on MI455X (9 27.4 -> 26.8, 10 29.2 -> 27.7,
 # 12 31.2 -> 30.0, 15 34.3 -> 32.6); at 6-8 and at 16 tokens it lost 4-5 us.
+# Casting the token rows to E4M3 in their ring slots fits four three-slot
+# programs per CU instead of three, so at 9-12 tokens, where every program
+# that computes is then resident, three slots won again (9 26.98 -> 23.73,
+# 10 28.40 -> 25.19, 11 29.45 -> 26.44, 12 30.38 -> 27.34, with the routes
+# taken last to first); from 13 tokens (32.61 against 31.09) and at 16 the
+# separate E4M3 tile stayed faster.
 # Key: (experts, hidden, intermediate per partition, top-k, SiTU activation,
 # K-plane gate/up weights); entries (first tokens, last tokens, gate/up K
-# tile, ring slots, down N tiles).
+# tile, ring slots, down N tiles, E4M3 cast in place).
 _ROUTE_FREE_DECODE: dict[
-    tuple[int, int, int, int, bool, bool], tuple[tuple[int, int, int, int, int], ...]
+    tuple[int, int, int, int, bool, bool],
+    tuple[tuple[int, int, int, int, int, bool], ...],
 ] = {
     (896, 3584, 384, 16, True, False): (
-        (1, 4, 256, 4, 1),
-        (5, 6, 256, 4, 2),
-        (7, 8, 256, 3, 2),
+        (1, 4, 256, 4, 1, False),
+        (5, 6, 256, 4, 2, False),
+        (7, 8, 256, 3, 2, False),
     ),
     (896, 3584, 384, 16, True, True): (
-        (1, 1, 512, 4, 1),
-        (2, 5, 512, 3, 1),
-        (6, 8, 256, 4, 2),
-        (9, 10, 256, 2, 2),
-        (11, 15, 256, 2, 4),
-        (16, 16, 256, 3, 4),
+        (1, 1, 512, 4, 1, False),
+        (2, 5, 512, 3, 1, False),
+        (6, 8, 256, 4, 2, False),
+        (9, 10, 256, 3, 2, True),
+        (11, 12, 256, 3, 4, True),
+        (13, 15, 256, 2, 4, False),
+        (16, 16, 256, 3, 4, False),
     ),
 }
 
@@ -3725,8 +3733,8 @@ def _route_free_decode_moe(
     )
     kplane = bool(getattr(w13_raw, "kplane_bytes", 0))
     tiles = [
-        (block_k, buffers, n_tiles)
-        for lo, hi, block_k, buffers, n_tiles in _ROUTE_FREE_DECODE.get(
+        (block_k, buffers, n_tiles, x_in_place)
+        for lo, hi, block_k, buffers, n_tiles, x_in_place in _ROUTE_FREE_DECODE.get(
             (*shape, kplane), ()
         )
         if lo <= tokens <= hi
@@ -3738,7 +3746,7 @@ def _route_free_decode_moe(
         or hidden_states.stride(1) != 1
     ):
         return None
-    block_k, num_buffers, n_tiles = tiles[0]
+    block_k, num_buffers, n_tiles, x_in_place = tiles[0]
     # Imported here because warp_pipelined imports this module.
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import warp_pipelined
 
@@ -3764,6 +3772,7 @@ def _route_free_decode_moe(
         exact_activation=not approximate,
         block_k=block_k,
         num_buffers=num_buffers,
+        x_in_place=x_in_place,
     )
     flat = _launch_decode_routes_down(
         intermediate,

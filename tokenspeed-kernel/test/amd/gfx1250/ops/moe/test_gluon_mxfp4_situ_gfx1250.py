@@ -513,7 +513,7 @@ def test_kimi_k3_tp_situ_kplane_gate_up_matches_nmajor_gfx1250(
         monkeypatch.setitem(
             fused._ROUTE_FREE_DECODE,
             (16, 3584, 384, 16, True, True),
-            ((1, 4, 512, 3, 1), (5, 16, 256, 3, 4)),
+            ((1, 4, 512, 3, 1, False), (5, 16, 256, 3, 4, True)),
         )
 
     def apply() -> torch.Tensor:
