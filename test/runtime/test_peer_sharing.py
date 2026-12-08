@@ -564,23 +564,25 @@ def test_gpu_peer_saver_accepts_a_target_only_updater():
 
 
 def test_remappable_recipe_identifies_only_the_loaded_models():
-    kwargs = dict(ordinary_layout=None, paired_weights=True)
+    from transformers import Qwen3Config
+
+    config = Qwen3Config()
+    single = dict(target_config=config, draft_config=None)
+    kwargs = dict(ordinary_layout=None, target_config=config, draft_config=config)
     target = {"target": "schema"}
     with pytest.raises(ValueError, match="state ABI"):
-        remappable_peer_state_abi(None, ordinary_layout=None, paired_weights=False)
-    plain = remappable_peer_state_abi(
-        None, ordinary_layout="layout-a", paired_weights=False
+        remappable_peer_state_abi(None, ordinary_layout=None, **single)
+    plain = remappable_peer_state_abi(None, ordinary_layout="layout-a", **single)
+    config.name_or_path = "/another/worker/snapshot"
+    assert (
+        remappable_peer_state_abi(None, ordinary_layout="layout-a", **single) == plain
     )
-    other = remappable_peer_state_abi(
-        None, ordinary_layout="layout-b", paired_weights=False
-    )
+    other = remappable_peer_state_abi(None, ordinary_layout="layout-b", **single)
     assert peer_semantic_id("target", None, "v1", plain) != peer_semantic_id(
         "target", None, "v1", other
     )
     assert (
-        remappable_peer_state_abi(target, ordinary_layout=None, paired_weights=False)[
-            "target"
-        ]
+        remappable_peer_state_abi(target, ordinary_layout=None, **single)["target"]
         == "schema"
     )
     for draft in (
@@ -593,6 +595,13 @@ def test_remappable_recipe_identifies_only_the_loaded_models():
             remappable_peer_state_abi({**target, "draft": draft}, **kwargs)
     abi = {**target, "draft": {"checkpoint": "sha256:" + "a" * 64, "window": 256}}
     pair = remappable_peer_state_abi(abi, **kwargs)
+    other_config = Qwen3Config(hidden_size=config.hidden_size * 2)
+    changed_draft = remappable_peer_state_abi(
+        abi, **{**kwargs, "draft_config": other_config}
+    )
+    assert peer_semantic_id("target", None, "v1", pair) != peer_semantic_id(
+        "target", None, "v1", changed_draft
+    )
     for change in ({"checkpoint": "snapshot-92f0"}, {"window": 512}):
         changed = remappable_peer_state_abi(
             {**abi, "draft": {**abi["draft"], **change}}, **kwargs
@@ -601,8 +610,8 @@ def test_remappable_recipe_identifies_only_the_loaded_models():
             "target", None, "v1", changed
         )
     assert remappable_peer_state_abi(
-        abi, ordinary_layout=None, paired_weights=False
-    ) == remappable_peer_state_abi(target, ordinary_layout=None, paired_weights=False)
+        abi, ordinary_layout=None, **single
+    ) == remappable_peer_state_abi(target, ordinary_layout=None, **single)
     with pytest.raises(ValueError, match="state ABI"):
         remappable_peer_state_abi({"draft": abi["draft"]}, **kwargs)
 

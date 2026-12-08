@@ -44,6 +44,7 @@ from unittest import mock
 import pytest
 import torch
 from safetensors.torch import save_file
+from transformers import LlamaConfig
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -58,6 +59,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (  # noqa: E402
 )
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromMooncakeReqInput,
 )
 from tokenspeed.runtime.execution.ascend_memory_saver_device import (  # noqa: E402
     AscendMemorySaverDeviceHandle,
@@ -81,6 +83,7 @@ from tokenspeed.runtime.models.base.weight_update import (  # noqa: E402
     weight_update_session,
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE  # noqa: E402
+from tokenspeed.runtime.models.llama import LlamaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.qwen3 import Qwen3ForCausalLM  # noqa: E402
 
 
@@ -394,6 +397,66 @@ def test_partial_disk_update_agrees_copy_errors_only_across_participating_ranks(
     )
 
 
+@pytest.mark.parametrize("from_disk", [False, True])
+def test_cpu_backed_peer_refuses_unsupported_load_before_invalidating_weights(
+    tmp_path, monkeypatch, from_disk
+):
+    config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=32,
+    )
+    model = LlamaForCausalLM(config, Mapping(rank=0))
+    handle, runner, state = _saver_handle(
+        model, tmp_path, "cpu_backup", monkeypatch, device="cpu"
+    )
+    runner.server_args.model_update_draft_weights = "retain"
+    req = (
+        UpdateWeightFromDiskReqInput(model_path=str(tmp_path))
+        if from_disk
+        else UpdateWeightsFromMooncakeReqInput(
+            version=2, weight_version=None, flush_cache=True
+        )
+    )
+    # Ordinary CPU-backed updates can be partial, including on this model.
+    assert handle.check_weight_update(req)[0]
+    runner.server_args.peer_prefix_port = 7100
+    handle._rebuild_peer_geometry = lambda version: None
+    for check in (handle.check_weight_update, handle.update_weights):
+        ok, message = check(req)
+        assert not ok and "does not support complete weight updates" in message
+        state.require_usable()
+    handle.before_kv_resume()
+    assert state.local_update_success is None
+
+
+def test_cpu_backed_peer_checks_only_models_the_load_replaces(tmp_path, monkeypatch):
+    model = make_qwen3_model(tied=True)
+    handle, runner, _ = _saver_handle(
+        model, tmp_path, "cpu_backup", monkeypatch, device="cpu"
+    )
+    runner.server_args.peer_prefix_port = 7100
+    handle._rebuild_peer_geometry = lambda version: None
+    # A shell around a supported LM cannot certify its own complete load.
+    handle._executor.draft_model_runner = SimpleNamespace(
+        model=torch.nn.Sequential(model)
+    )
+    sdk = UpdateWeightsFromMooncakeReqInput(
+        version=2, weight_version=None, flush_cache=True
+    )
+    runner.server_args.model_update_draft_weights = "retain"
+    assert handle.check_weight_update(sdk)[0]
+    runner.server_args.model_update_draft_weights = "refresh"
+    disk = UpdateWeightFromDiskReqInput(model_path=str(tmp_path))
+    assert handle.check_weight_update(disk)[0]
+    ok, message = handle.check_weight_update(sdk)
+    assert not ok and "Sequential cannot validate a complete weight update" in message
+
+
 @pytest.mark.parametrize("complete", [False, True])
 @pytest.mark.parametrize("device", ["cuda", "npu"])
 def test_peer_disk_load_uses_one_resolved_checkpoint(
@@ -463,6 +526,74 @@ def test_peer_disk_load_uses_one_resolved_checkpoint(
         assert "missing checkpoint weights" in message
         with pytest.raises(RuntimeError, match="restart"):
             state.require_usable()
+
+
+@pytest.mark.parametrize("new_theta", [10000.0, 1000000.0])
+def test_peer_reload_keeps_resident_rope_identity(tmp_path, new_theta):
+    from tokenspeed.runtime.cache.peer import (
+        peer_semantic_id,
+        remappable_peer_state_abi,
+    )
+    from tokenspeed.runtime.configs.load_config import LoadConfig
+    from tokenspeed.runtime.execution.weight_loader import loaded_peer_checkpoint_id
+
+    folder = tmp_path / "snapshot"
+    weights = qwen3_checkpoint()
+    _write_qwen3_checkpoint(folder, weights, "safetensors")
+    config = make_qwen3_config(tied=True)
+    config.save_pretrained(folder)
+
+    def fresh_model():
+        model = Qwen3ForCausalLM(Qwen3Config.from_pretrained(folder), Mapping(rank=0))
+        loader = loader_module.DefaultModelLoader(LoadConfig(load_format="safetensors"))
+        model.load_weights(
+            loader.get_checkpoint_weights(str(folder), None, model, model.mapping)
+        )
+        return model, loader.checkpoint_sources
+
+    resident, _ = fresh_model()
+    runner = _runner(resident, folder)
+    runner.server_args.enable_memory_saver = True
+    runner.server_args.weight_memory_policy = "cpu_backup"
+    runner.server_args.peer_prefix_port = 7100
+
+    # Publish new weights and config at the same path. Reload replaces parameters
+    # but leaves the resident model's rotary embedding in place.
+    config.rope_theta = new_theta
+    config.save_pretrained(folder)
+    save_file(
+        {name: value * 2 for name, value in weights.items()},
+        str(folder / "model.safetensors"),
+    )
+    req = UpdateWeightFromDiskReqInput(
+        model_path=str(folder), load_format="safetensors", weight_version="v2"
+    )
+    ok, message = runner.update_weights_from_disk(req)
+    assert ok, message
+
+    fresh, sources = fresh_model()
+    assert runner.peer_checkpoint_id == loaded_peer_checkpoint_id(
+        sources, runner.server_args, req.load_format
+    )
+    for name, parameter in resident.named_parameters():
+        torch.testing.assert_close(parameter, fresh.get_parameter(name))
+    same_rope = torch.equal(
+        resident.model.layers[0].self_attn.rotary_emb.cos_sin_cache,
+        fresh.model.layers[0].self_attn.rotary_emb.cos_sin_cache,
+    )
+    assert same_rope == (new_theta == 10000.0)
+
+    def identity(model):
+        abi = remappable_peer_state_abi(
+            None,
+            ordinary_layout="layout",
+            target_config=model.config,
+            draft_config=None,
+        )
+        abi["target_checkpoint"] = runner.peer_checkpoint_id
+        return peer_semantic_id("qwen3", None, req.weight_version, abi)
+
+    assert (identity(resident) == identity(fresh)) == same_rope
 
 
 def _check_disk_refusal_on_rank(rank, root):

@@ -1391,6 +1391,9 @@ class DeviceHandle:
             UpdateWeightsFromDistributedReqInput,
             UpdateWeightsFromMooncakeReqInput,
         )
+        from tokenspeed.runtime.models.base.weight_update import (
+            complete_weight_update_names,
+        )
 
         if type(req) not in (
             UpdateWeightFromDiskReqInput,
@@ -1433,7 +1436,21 @@ class DeviceHandle:
             return False, "Discard policy requires a complete Model Updater SDK update"
         try:
             state.check_update()
-        except RuntimeError as exc:
+            if (
+                state.policy == "cpu_backup"
+                and self._rebuild_peer_geometry is not None
+                and type(req) is not UpdateWeightsFromDistributedReqInput
+            ):
+                # Peer identity can advance only after a complete replacement.
+                # Refuse an unsupported model while the old weights and KV are valid.
+                models = (
+                    self._mooncake_update_models()
+                    if type(req) is UpdateWeightsFromMooncakeReqInput
+                    else [self._executor.model_runner.model]
+                )
+                for model in models:
+                    complete_weight_update_names(model)
+        except Exception as exc:
             return False, str(exc)
         return True, "ready for weight update"
 
@@ -2580,7 +2597,12 @@ def build_device_side(
                 ordinary_layout=(
                     peer_deployment_id if attention.ordinary_target_only else None
                 ),
-                paired_weights=draft_model_config is not None,
+                target_config=model_config.hf_config,
+                draft_config=(
+                    draft_model_config.hf_config
+                    if draft_model_config is not None
+                    else None
+                ),
             )
 
         def identity_for_version(version: str) -> bytes:

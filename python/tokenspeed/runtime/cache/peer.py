@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from tokenspeed_engine.scheduler import PeerConfig
+    from transformers import PretrainedConfig
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
@@ -385,17 +386,39 @@ class PeerSharingSettings:
     source_role: str = ""
 
 
+def _resident_model_config(config: PretrainedConfig) -> dict:
+    """Snapshot the effective model settings separately from checkpoint provenance."""
+    values = config.to_dict()
+    configs = [values]
+    while configs:
+        fields = configs.pop()
+        fields.pop("_name_or_path", None)
+        fields.pop("transformers_version", None)
+        configs.extend(
+            value
+            for value in fields.values()
+            if isinstance(value, dict) and "model_type" in value
+        )
+    return values
+
+
 def remappable_peer_state_abi(
-    recipe_abi: dict | None, *, ordinary_layout: str | None, paired_weights: bool
+    recipe_abi: dict | None,
+    *,
+    ordinary_layout: str | None,
+    target_config: PretrainedConfig,
+    draft_config: PretrainedConfig | None,
 ) -> dict:
-    """Bind ordinary target KV to one layout; a custom recipe owns its state ABI."""
+    """Bind the recipe layout to the configurations used to construct the resident models."""
     abi = dict(recipe_abi or {})
     draft = abi.pop("draft", None)
     if not abi and ordinary_layout:
         abi["same_layout"] = ordinary_layout
     if not abi:
         raise ValueError("Peer memory saver requires a versioned cache state ABI")
-    if paired_weights:
+    # A weight reload replaces tensors, but keeps startup state such as RoPE.
+    abi["target_config"] = _resident_model_config(target_config)
+    if draft_config is not None:
         checkpoint = draft.get("checkpoint") if isinstance(draft, dict) else None
         # The recipe identifies the weights it actually loaded and owns the
         # encoding of that immutable identity and its layout fields.
@@ -404,6 +427,7 @@ def remappable_peer_state_abi(
                 "Peer memory saver requires the loaded draft checkpoint and layout"
             )
         abi["draft"] = draft
+        abi["draft_config"] = _resident_model_config(draft_config)
     abi["requires_explicit_peer_read_retirement"] = True
     return abi
 
