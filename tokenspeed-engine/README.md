@@ -55,9 +55,10 @@ local stream with a terminal chunk whose `finish_reason` is `"abort"`.
 terminal result after queued chunks and preserve a concurrent result that
 closed the stream first. Use fresh request ids for subsequent submissions.
 `abort_engine(rid)` sends the same wire abort while retaining the local stream
-and its in-flight count until the engine's terminal frame or a connection
-failure. A frontend that owns a bounded drain can use it to receive the
-engine's final tokens and usage; the caller must enforce its drain deadline.
+and its in-flight count to drain output already in transit. The native engine
+normally retires a client abort silently, so a terminal frame and final usage
+may never arrive. The caller must enforce a drain deadline and drop the stream
+at that deadline; an arriving terminal or connection failure can end it earlier.
 See the
 [request lifecycle contract](../docs/design/event-loop.md#request-identity-and-submission-failures).
 

@@ -445,6 +445,32 @@ async fn abort_engine_keeps_the_stream_attached_for_the_engine_finish() {
 }
 
 #[tokio::test]
+async fn abort_engine_silent_retirement_releases_admission_when_the_drain_expires() {
+    let (client, mut engines) = connect_silent(1).await;
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    assert_eq!(next(&mut stream).await.unwrap().unwrap().output_ids, [1]);
+    assert!(client.abort_engine("r").await.unwrap());
+    assert_eq!(
+        engines[0].next_received().await,
+        EngineRequest::Abort(vec!["r".into()])
+    );
+    // Native retirement can be silent; no terminal or final usage is promised.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.in_flight(), [1]);
+    drop(stream);
+    assert_eq!(client.in_flight(), [0]);
+    assert!(!client.abort_engine("r").await.unwrap());
+}
+
+#[tokio::test]
 async fn abort_before_the_first_output_reports_the_submitted_prompt_length() {
     let (client, _engines) = connect_silent(1).await;
     let stream = client.generate(request("r", Some(0))).await.unwrap();

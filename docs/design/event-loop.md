@@ -198,9 +198,11 @@ ids keep delayed wire output or abort messages from reaching a later request.
 
 `abort_engine(rid)` sends the same abort while preserving the original local
 stream and admission. It returns whether a request was found and the abort
-was sent; it does not confirm engine retirement. The native terminal frame
-or a connection failure ends that stream. A frontend using this API owns
-its drain deadline and must drop the stream if the engine never finishes.
+was sent; it does not confirm engine retirement. The native engine normally
+retires a client abort without publishing a terminal frame. Output already in
+transit remains deliverable, but final usage is not guaranteed. The caller
+must bound this drain and drop the stream at its deadline to release local
+admission. An arriving terminal frame or connection failure can end it earlier.
 
 On disaggregated engines, `bootstrap_room` carries the same one-active-request
 rule across distinct request IDs. Peer state is keyed by room, so every new
