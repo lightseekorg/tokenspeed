@@ -156,6 +156,15 @@ _DENSE_MID_M_PARTITIONED_MIN_K = 3584
 _DENSE_MID_M_PARTITIONED_WEIGHTS = _DENSE_M32_WEIGHTS
 _DENSE_MID_M_PARTITIONED_MAX_M = 192
 _DENSE_MID_M_NARROW_TILE_MAX_M = 128
+# The K3.1 TP8 layer 0 dense MLP gate/up, as (N, K), is wider than
+# _DENSE_M64_MAX_N, so past 16 rows it ran on hipBLASLt. Through
+# _K3_DENSE_GATE_UP_MAX_M rows the decode entry runs it on these tiles,
+# one K split, XCD-ordered (cold weights, MI455X, us at 17/48/64/96/128/
+# 192/288 rows: 19.0/22.0/23.0/26.5/31.3/40.3/104.1 -> 10.7/13.1/13.2/
+# 18.0/18.1/20.1/34.0); K is summed in another order, with the same error
+# against an FP32 product.
+_K3_DENSE_GATE_UP = (8448, 7168)
+_K3_DENSE_GATE_UP_MAX_M = 288
 # This package runs on gfx1250, and that part has 256 CUs.
 _NUM_CUS = 256
 _REDUCE_BLOCK_N = 512
@@ -1218,6 +1227,31 @@ def use_gluon_wmma_dense_gfx1250(m: int, k: int, n: int) -> bool:
     return 1 <= m < _DENSE_M64_MIN_M
 
 
+def use_gluon_wmma_dense_decode_gfx1250(m: int, k: int, n: int) -> bool:
+    """Return whether ``gluon_wmma_tdm_dense_gfx1250`` takes this decode
+    projection: what ``use_gluon_wmma_dense_gfx1250`` accepts, and the K3.1
+    dense MLP gate/up through ``_K3_DENSE_GATE_UP_MAX_M`` rows. Only the
+    decode entry takes the latter, so large-M row tails keep their rule."""
+    return use_gluon_wmma_dense_gfx1250(m, k, n) or (
+        (n, k) == _K3_DENSE_GATE_UP
+        and _DENSE_M64_MIN_M <= m <= _K3_DENSE_GATE_UP_MAX_M
+    )
+
+
+def _k3_dense_gate_up_tiles(
+    m: int,
+) -> tuple[int, int, int, tuple[tuple[int, int], ...], bool]:
+    """Return ``(block_m, block_n, block_k, warp_bases, partitioned)`` for
+    the K3.1 dense MLP gate/up at 17-288 rows."""
+    if m <= 32:
+        return 32, 64, 256, _WARP_BASES_4, False
+    if m <= 64:
+        return 64, 64, 128, _WARP_BASES_4, False
+    if m <= 192:
+        return 64, 128, 128, _WARP_BASES_4, True
+    return 128, 128, 128, _WARP_BASES_4, True
+
+
 def _check_projection_rows(m: int) -> None:
     if not 1 <= m <= _DENSE_MAX_M:
         raise ValueError(f"A must contain 1 to {_DENSE_MAX_M} rows, got {m}")
@@ -1257,7 +1291,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             raise ValueError(f"{name} must be contiguous GPU BF16 colocated with A")
     if split_k not in (None, 1, 2, 4, 8):
         raise ValueError("split_k must be one of 1, 2, 4, or 8")
-    if not use_gluon_wmma_dense_gfx1250(m, k, n):
+    if not use_gluon_wmma_dense_decode_gfx1250(m, k, n):
         raise ValueError(
             f"dense WMMA needs 1 <= M < {_LARGEM_MIN_M}, K % 128 == 0, "
             f"N % 16 == 0 and, from M={_DENSE_M64_MIN_M}, N <= "
@@ -1278,6 +1312,24 @@ def gluon_wmma_tdm_dense_gfx1250(
             f"out must be GPU BF16 ({m}, {n}) with unit row stride colocated with A"
         )
 
+    if (n, k) == _K3_DENSE_GATE_UP and m >= _DENSE_M64_MIN_M:
+        block_m, block_n, block_k, warp_bases, partitioned = _k3_dense_gate_up_tiles(
+            m
+        )
+        _launch_wmma_tdm_dense_tiles(
+            A,
+            B,
+            out,
+            block_m=block_m,
+            block_n=block_n,
+            block_k=block_k,
+            warp_bases=warp_bases,
+            split_k=1 if split_k is None else split_k,
+            num_buffers=_DENSE_BUFFERS,
+            num_xcds=_LARGEM_NUM_XCDS,
+            partitioned=partitioned,
+        )
+        return out
     if _use_dense_mid_m_tiles(m):
         _launch_dense_mid_m(A, B, out, split_k)
         return out
@@ -3614,6 +3666,7 @@ __all__ = [
     "supports_gluon_grouped_mm_a16w16_fp8_gfx1250",
     "gluon_grouped_mm_a16w16_gfx1250",
     "use_gluon_wmma_dense_gfx1250",
+    "use_gluon_wmma_dense_decode_gfx1250",
     "gluon_mm_a16w16_gfx1250",
     "gluon_mm_a16w16_largem_gfx1250",
     "gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250",
