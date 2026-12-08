@@ -28,6 +28,7 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _DENSE_M32_WEIGHTS,
     _WARP_BASES_8,
     _dense_m16_tiles,
     _dense_m64_tiles,
@@ -147,13 +148,43 @@ def test_dense_batch_sizes_reuse_compilation(kda):
             return gluon_wmma_tdm_kda_qkvfab_gfx1250(a[:rows], b)
         return gluon_wmma_tdm_dense_gfx1250(a[:rows], b, split_k=2)
 
-    # One 16-row chunk binary and one 64-row tile binary serve every batch.
+    # One 16-row chunk binary and one 64-row tile binary serve every batch;
+    # the qkvfab's 32-row tiles take one binary through 32 rows and one past.
     project(2)
+    project(24)
     project(40)
     with assert_no_triton_compile(_wmma_tdm_dense_kernel):
         for rows in (1, 4, 8, 16, 32, 64):
             actual = project(rows)
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("n,k", sorted(_DENSE_M32_WEIGHTS))
+@pytest.mark.parametrize("m", [17, 24, 32, 33, 48, 64])
+def test_dense_m32_tiles_keep_the_64_row_tile_bits(m, n, k):
+    """The K3.1 projections' 32-row tiles split the output, not the K sum,
+    so 17-64 rows keep the bits of one 64-row tile."""
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    block_n, block_k, warp_bases, split_k = _dense_m64_tiles(k, n)
+    assert block_n == 32 and split_k is None
+    whole = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    _launch_wmma_tdm_dense_tiles(
+        a,
+        b,
+        whole,
+        block_m=64,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=None,
+        num_buffers=8,
+    )
+    assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), whole)
+    if (n, k) == (6288, 7168):
+        assert torch.equal(gluon_wmma_tdm_kda_qkvfab_gfx1250(a, b), whole)
+    torch.testing.assert_close(whole, a @ b.T, atol=1e-2, rtol=1e-2)
 
 
 def test_dense_m64_tiles():
