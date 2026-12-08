@@ -538,7 +538,8 @@ def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The 16-expert module stands in for Kimi K3's 896 experts; its 65 rows
-    # per expert take the 32-row down tiles under the forced threshold.
+    # per expert take the 32-row down and gate/up tiles under the forced
+    # thresholds.
     module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(65)
     plan = _make_plan()
     kernel_moe_process_weights(plan, module)
@@ -558,7 +559,14 @@ def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
     monkeypatch.setattr(
         fused,
         "_PREFILL_FP8_SHAPE_TILES",
-        {(16, 3584, 384, 16, True): ({"group_m": 1}, {"group_m": 1}, 1 << 20)},
+        {
+            (16, 3584, 384, 16, True): (
+                {"group_m": 1},
+                {"group_m": 1},
+                1 << 20,
+                1 << 20,
+            )
+        },
     )
     updated = apply()
     torch.cuda.synchronize()

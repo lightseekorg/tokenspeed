@@ -3245,15 +3245,23 @@ _PREFILL_DOWN_TILES = {
 }
 # Updates of those tiles by (experts, hidden, intermediate per partition,
 # top-k, SiTU): the gate/up and down updates, and the routed rows per expert
-# below which the down projection takes 32-row tiles. Kimi K3 TP8 from 1024 to
-# 8192 tokens: one M tile per swizzle group (GROUP_M 1), so an expert's N
-# tiles run back to back on one XCD, took 3-6% off both projections; 32-row
-# down tiles another 7% at 1024 tokens (18 rows per expert) but lost from
-# 2048 tokens (37 rows) on. Four gate/up warps (32x128 per warp instead of
-# 32x64, so fewer LDS operand reads per WMMA) took another 2-3% off gate/up
-# at 1024 and 8192 tokens; at 3072 tokens they measured 0-1% faster.
+# below which the down and the gate/up projections take 32-row tiles. Kimi K3
+# TP8 from 1024 to 8192 tokens: one M tile per swizzle group (GROUP_M 1), so
+# an expert's N tiles run back to back on one XCD, took 3-6% off both
+# projections. Four gate/up warps (32x128 per warp instead of 32x64, so fewer
+# LDS operand reads per WMMA) took another 2-3% off gate/up at 1024 and 8192
+# tokens; at 3072 tokens they measured 0-1% faster. 32-row tiles against
+# 64-row ones, us: down at 1024 tokens (18 rows per expert) 63.1 vs 66.3,
+# 1280 (23) 67.5 vs 68.1, 1408 (25) 69.9 vs 68.9, 1536 (27) 73.8 vs 71.3;
+# gate/up at 1024 90.5 vs 90.3, 1280 87.2 vs 91.4, 1536 91.3 vs 93.5, 1792
+# (32) 101.5 vs 98.5, 3072 (55) 124.9 vs 116.5.
 _PREFILL_FP8_SHAPE_TILES = {
-    (896, 3584, 384, 16, True): ({"group_m": 1, "num_warps": 4}, {"group_m": 1}, 32),
+    (896, 3584, 384, 16, True): (
+        {"group_m": 1, "num_warps": 4},
+        {"group_m": 1},
+        24,
+        28,
+    ),
 }
 
 # MXFP4 activations (A4W4) take eight warps, a two-buffer ring and the XCD
@@ -3696,7 +3704,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             "gfx1250 Gluon MXFP4 MoE supports activation 'silu', "
             f"'swiglu', or 'situ', got {activation!r}"
         )
-    down_block_m = block_m
+    gate_up_block_m = down_block_m = block_m
     if decode:
         gate_up_tiles = decode_tile_config(int(hidden_states.shape[-1]))
         # The down projection reduces over the activation's half of W13's N.
@@ -3729,11 +3737,16 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 )
             )
             if shape_tiles is not None:
-                gate_up_update, down_update, small_down_rows = shape_tiles
+                gate_up_update, down_update, small_down_rows, small_gate_up_rows = (
+                    shape_tiles
+                )
                 gate_up_tiles = {**gate_up_tiles, **gate_up_update}
                 down_tiles = {**down_tiles, **down_update}
-                if block_m is None and topk_ids.numel() < small_down_rows * num_experts:
-                    down_block_m = 32
+                if block_m is None:
+                    if topk_ids.numel() < small_down_rows * num_experts:
+                        down_block_m = 32
+                    if topk_ids.numel() < small_gate_up_rows * num_experts:
+                        gate_up_block_m = 32
         else:
             gate_up_tiles = _PREFILL_MXFP4_ACTIVATION_GATE_UP_TILES
             down_tiles = _PREFILL_MXFP4_ACTIVATION_DOWN_TILES
@@ -3827,7 +3840,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 fused_activation=fused_activation,
                 scale_preshuffle=True,
                 **gate_up_tiles,
-                **launch,
+                **{**launch, "block_m": gate_up_block_m},
             )
         stage2_kwargs = dict(x_format="e4m3", x_global_scale=w2_weight.act_scale)
     if use_wp_down:
