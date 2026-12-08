@@ -3741,7 +3741,6 @@ class DeepseekV41Model(nn.Module):
             engram_storage = resolve_engram_host_alloc(mapping.attn.tp_size)
         elif config.engram_layer_ids and EngramIrisShards.serves(mapping):
             engram_storage = EngramIrisShards(config, device)
-        self.engram_storage = engram_storage
         self.engram_host_layout: str | None = (
             engram_storage.layout
             if isinstance(engram_storage, EngramHostAlloc)
@@ -5171,6 +5170,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             torch.distributed.barrier()
 
     def post_load_weights(self) -> None:
+        iris_shards = None
         for module in self.modules():
             if isinstance(module, MoELayer):
                 module.process_weights_after_loading(module)
@@ -5187,6 +5187,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 module.prepare_decode_mhc_weights()
             elif isinstance(module, DeepseekV41Engram):
                 module.prepare_mxfp8_rows(sync=False)
+                iris_shards = module.embed.iris or iris_shards
         # Linear postprocessing above chooses the native projection layout.
         for module in self.modules():
             if isinstance(module, DeepseekV41Attention):
@@ -5202,11 +5203,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             # One barrier after all Engram layers instead of per-layer barriers
             # so ranks owning different Engram subsets cannot deadlock.
             torch.distributed.barrier()
-        if self.model is not None and isinstance(
-            self.model.engram_storage, EngramIrisShards
-        ):
+        if iris_shards is not None:
             # Peers read this rank's canonicalized rows from now on.
-            self.model.engram_storage.publish_loaded()
+            iris_shards.publish_loaded()
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded
