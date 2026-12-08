@@ -38,8 +38,10 @@ store that already admitted a full group rejects later members as stale.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import logging
+import os
 import re
 import signal
 import socket
@@ -55,6 +57,9 @@ TCP_STORE_SCHEME = "tcp://"
 # Set by serve_engram_group_store. Members refuse a TCP store without it, as
 # they refuse a directory holding anything besides the group's store file.
 _SERVER_KEY = "engram_group_store_server"
+# Bounded wait so a member racing between listener.listen() and server.set()
+# succeeds, while a foreign TCPStore still fails promptly.
+_SERVER_KEY_WAIT_TIMEOUT = timedelta(seconds=5)
 _ADDRESS = re.compile(r"(?:\[([^\[\]]+)\]|([^:\[\]/]+)):([0-9]{1,5})")
 
 
@@ -77,7 +82,7 @@ def parse_store_address(address: str) -> tuple[str, int]:
 
 
 def tcp_store_address(store: str) -> tuple[str, int] | None:
-    """Returns (hostname, port) of a ``tcp://`` store, None for a directory."""
+    """Return (hostname, port) of a ``tcp://`` store, None for a directory."""
     if not store.startswith(TCP_STORE_SCHEME):
         return None
     return parse_store_address(store.removeprefix(TCP_STORE_SCHEME))
@@ -110,12 +115,14 @@ def open_engram_group_store(store: str, timeout: timedelta) -> torch.distributed
             timeout=timeout,
             wait_for_workers=False,
         )
-        if not client.check([_SERVER_KEY]):
+        try:
+            client.wait([_SERVER_KEY], min(timeout, _SERVER_KEY_WAIT_TIMEOUT))
+        except RuntimeError:
             raise ValueError(
                 f"{store} is not an Engram group store. Start one with "
                 "`python -m tokenspeed.runtime.models.engram_group_store "
                 "--serve HOST:PORT`"
-            )
+            ) from None
         return client
     directory = Path(store)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -178,18 +185,33 @@ def serve_engram_group_store(hostname: str, port: int) -> torch.distributed.TCPS
         hostname, port, type=socket.SOCK_STREAM
     )[0]
     listener = socket.socket(family, kind, protocol)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(sockaddr)
-    listener.listen()
-    # A TCPStore given only a port listens on every interface. Hand it the
-    # socket bound above instead; it takes ownership of the descriptor.
-    server = torch.distributed.TCPStore(
-        host_name=hostname,
-        port=listener.getsockname()[1],
-        is_master=True,
-        wait_for_workers=False,
-        master_listen_fd=listener.detach(),
-    )
+    listen_fd: int | None = None
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(sockaddr)
+        listener.listen()
+        bound_port = listener.getsockname()[1]
+        # A TCPStore given only a port listens on every interface. Hand it the
+        # socket bound above instead; it takes ownership of the descriptor.
+        listen_fd = listener.detach()
+        server = torch.distributed.TCPStore(
+            host_name=hostname,
+            port=bound_port,
+            is_master=True,
+            wait_for_workers=False,
+            master_listen_fd=listen_fd,
+        )
+    except BaseException:
+        if listen_fd is not None:
+            try:
+                os.close(listen_fd)
+            except OSError as close_err:
+                # TCPStore may already have closed the fd before raising.
+                if close_err.errno != errno.EBADF:
+                    raise
+        else:
+            listener.close()
+        raise
     server.set(_SERVER_KEY, b"1")
     return server
 

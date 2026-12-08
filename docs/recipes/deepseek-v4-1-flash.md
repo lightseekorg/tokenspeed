@@ -182,8 +182,9 @@ To share the tables, follow these steps:
    layout, `--engram-group-size` (the total number of participating GPUs), and
    `--engram-group-store`, where the workers meet at startup: a fresh directory
    on a file system they all see or, when their hosts share no file system,
-   `tcp://HOST:PORT` of a store server. Start a fresh server for each group and
-   launch, before its instances, and keep it running until they have loaded:
+   `tcp://HOST:PORT` of a store server. For each group launch, start a fresh
+   server before the group's instances and keep it running until they have
+   loaded:
 
    ```bash
    python -m tokenspeed.runtime.models.engram_group_store --serve 10.0.0.1:29600
