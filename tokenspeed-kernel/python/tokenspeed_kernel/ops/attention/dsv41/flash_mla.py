@@ -308,7 +308,11 @@ def flashmla_selected_attention_fp8(
     SWA and optional global cache inputs are page-planar fields with physical
     slots [T, capacity] and lengths [T]; a BF16 workspace [rows, 1, 512] and
     its indices [T, capacity] may replace them. Empty selections produce zero.
-    The caller supplies bounded metadata; paged fields include a null page.
+
+    The caller supplies bounded metadata: nonnegative slots address their
+    cache field, lengths are within the selection capacity, and nonnegative
+    positions are within the RoPE table. Paged fields include a readable null
+    page.
 
     Args:
         q: Permuted BF16 [T, H, 512] query tensor.

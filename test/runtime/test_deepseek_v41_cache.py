@@ -6150,6 +6150,63 @@ def test_canonical_swa_plan_and_prefill_batch_match_sort_reference():
             )
 
 
+def test_canonical_swa_plan_batches_prefix_cache_slots(monkeypatch):
+    """Skip empty SWA prefix lookups and batch mixed prefixes in one call."""
+    backend = _backend("cpu", 4)
+    tables = _multi_request_tables("cpu", 4)
+    cache_slots = backend.cache_slots
+    calls = []
+
+    def tracked_cache_slots(group_id, positions, request_indices, forward_mode):
+        calls.append((group_id, positions.numel()))
+        return cache_slots(group_id, positions, request_indices, forward_mode)
+
+    monkeypatch.setattr(backend, "cache_slots", tracked_cache_slots)
+
+    # Replay-only spans have no old SWA prefix, so planning skips cache_slots.
+    replay_meta = _extend(backend, tables, [16, 12], [128, 64], [16, 8], [144, 76])
+    calls.clear()
+    replay_plan = backend._swa_query_plan(
+        replay_meta.positions,
+        replay_meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=None,
+    )
+    assert calls == []
+    assert replay_plan.prefix_slots.numel() == 0
+
+    # Fresh, replay, partial and full prefixes resolve in one batched lookup.
+    mixed_meta = _extend(
+        backend,
+        tables,
+        [8, 16, 10, 12],
+        [0, 128, 40, 200],
+        [0, 16, 0, 0],
+        [8, 144, 50, 212],
+    )
+    calls.clear()
+    mixed_plan = backend._swa_query_plan(
+        mixed_meta.positions,
+        mixed_meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=None,
+    )
+    assert calls == [(SWA, 40 + 127)]
+    assert [req.prefix_slots.numel() for req in mixed_plan.requests] == [0, 0, 40, 127]
+    expected = torch.cat(
+        [
+            entry[3]
+            for entry in _reference_swa_plan_sort(
+                backend,
+                mixed_meta.positions,
+                backend._prefill_spans,
+                ForwardMode.EXTEND,
+            )
+        ]
+    )
+    assert torch.equal(mixed_plan.prefix_slots, expected)
+
+
 def _install_cpu_v41_prefill_kernels(monkeypatch):
     """Deterministic CPU stand-ins for the GPU-only V4.1 prefill kernels."""
 
