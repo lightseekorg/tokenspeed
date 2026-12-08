@@ -3878,9 +3878,9 @@ class ServerArgs:
             raise ValueError(
                 "Engram group shards are immutable and stay mapped while peers serve"
             )
-        # Apart from dummy weights, these formats load the Engram tables only
-        # through safetensors get_slice, this rank's rows only; runai_streamer
-        # range-reads them from object-store checkpoints.
+        # Apart from dummy weights, each format loads only this rank's Engram
+        # table rows: the safetensors paths use get_slice, and runai_streamer
+        # range-reads those rows from object-store checkpoints.
         if self.load_format not in ("auto", "safetensors", "runai_streamer", "dummy"):
             raise ValueError(
                 "Engram group shards require safetensors, auto, runai_streamer "

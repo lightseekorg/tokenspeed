@@ -208,8 +208,8 @@ Use this option when the participating hosts do not share a file system.
    port on the store host.
 2. Start every instance with the same checkpoint, revision, Engram table
    layout, `--engram-group-size` (the total number of participating GPUs), and
-   `--engram-group-store tcp://HOST:PORT` (using the store server's address and
-   port from step 1).
+   `--engram-group-store tcp://`*`HOST`*`:`*`PORT`*. Replace *`HOST`* and
+   *`PORT`* with the store server's address and port from step 1.
 
    For example, two separately launched two-GPU instances both take
    `--engram-group-size 4 --engram-group-store tcp://10.0.0.1:29600`. Replace
