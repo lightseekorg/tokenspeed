@@ -311,22 +311,26 @@ def gluon_dsv41_dense_prefill_gfx950(
 
     # Q[split, head, channel] goes straight into the A-operand registers.
     # q, out, and kv are contiguous with 512-element rows (checked on launch).
+    # q and out are addressed from this (token, head group)'s 64-bit base, so
+    # they may exceed 2 GiB; lane offsets stay 32-bit inside the 16-row tile.
+    tile_base = (token_idx.to(tl.int64) * num_heads + head_offset) * HEAD_DIM
     q_split = gl.arange(
         0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, q_dot_layout))
     )
-    q_heads = head_offset + gl.arange(
+    q_rows = gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(0, gl.SliceLayout(2, q_dot_layout))
     )
+    q_heads = head_offset + q_rows
     q_dims = gl.arange(
         0, SPLIT_D, layout=gl.SliceLayout(0, gl.SliceLayout(1, q_dot_layout))
     )
     q_offsets = (
-        (token_idx * num_heads + q_heads[None, :, None]) * HEAD_DIM
+        q_rows[None, :, None] * HEAD_DIM
         + q_split[:, None, None] * SPLIT_D
         + q_dims[None, None, :]
     )
     q_dot = gl.amd.cdna4.buffer_load(
-        ptr=q,
+        ptr=q + tile_base,
         offsets=q_offsets,
         mask=(q_heads < num_heads)[None, :, None],
         other=0.0,
@@ -444,9 +448,8 @@ def gluon_dsv41_dense_prefill_gfx950(
         denominator[:, None] > 0.0, accumulator / safe_denominator[:, None], 0.0
     )
 
-    out_heads = head_offset + gl.arange(
-        0, BLOCK_H, layout=gl.SliceLayout(1, mfma_value)
-    )
+    out_rows = gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, mfma_value))
+    out_heads = head_offset + out_rows
     out_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, mfma_value))
     result = accumulator.to(out.dtype.element_ty)
     if OUT_ROPE:
@@ -461,12 +464,10 @@ def gluon_dsv41_dense_prefill_gfx950(
             ),
             mfma_value,
         )
-    out_offsets = (token_idx * num_heads + out_heads[:, None]) * HEAD_DIM + out_dims[
-        None, :
-    ]
+    out_offsets = out_rows[:, None] * HEAD_DIM + out_dims[None, :]
     gl.amd.cdna4.buffer_store(
         stored_value=result,
-        ptr=out,
+        ptr=out + tile_base,
         offsets=out_offsets,
         mask=(out_heads < num_heads)[:, None],
     )
@@ -655,8 +656,8 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
     kv_rows = kv.reshape(-1, 512)
     width = indices.shape[1]
     # Buffer offsets are 32-bit byte offsets, and _OOB_ROW must lie past kv.
-    if kv_rows.shape[0] >= _OOB_ROW.value or q.numel() * q.element_size() >= 2**31:
-        raise ValueError("q and kv must each be smaller than 2 GiB")
+    if kv_rows.shape[0] >= _OOB_ROW.value:
+        raise ValueError("kv must be smaller than 2 GiB")
     grid = (q.shape[0], triton.cdiv(q.shape[1], _BLOCK_H))
     gluon_dsv41_dense_prefill_gfx950[grid](
         q,

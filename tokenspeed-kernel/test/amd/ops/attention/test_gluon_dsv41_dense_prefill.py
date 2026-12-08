@@ -207,6 +207,62 @@ def test_gluon_dsv41_dense_prefill_registered_widths(width: int) -> None:
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
+# A 32,768-token step with every head on the rank: q is 2 GiB, then more than
+# 2 GiB. 128 heads with width 640 take the sparse kernel, whose last token row
+# starts 2**31 elements into q and out.
+@pytest.mark.parametrize(
+    "tokens, heads, width",
+    [(32768, 64, 128), (33024, 64, 128), (32769, 128, 640)],
+)
+def test_gluon_dsv41_dense_prefill_large_q(tokens: int, heads: int, width: int) -> None:
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device=device).manual_seed(29)
+    kv_rows = 4096
+    q = torch.randn(
+        (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    kv = torch.randn(
+        (kv_rows, 512), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    indices = torch.randint(
+        0,
+        kv_rows,
+        (tokens, width),
+        dtype=torch.int32,
+        device=device,
+        generator=generator,
+    )
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    lens[1::3] = width // 2
+    sink = torch.randn(heads, dtype=torch.float32, device=device, generator=generator)
+    scale = 512**-0.5
+    out = torch.full_like(q, float("nan"))
+    dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=out,
+        lse=None,
+        override="gluon_dsv41_dense_prefill_gfx950",
+        solution=None,
+    )
+    # Every element is written exactly where it belongs: rows across the whole
+    # of q, including those on both sides of the 2 GiB byte and 2**31 element
+    # offsets, match the reference.
+    assert not out.isnan().any()
+    # The first rows at 2 GiB (2**30 elements) and at 2**31 elements.
+    gib2_row, elements_row = 2**30 // (heads * 512), 2**31 // (heads * 512)
+    spread = {0, 1, tokens // 2, tokens - 2, tokens - 1}
+    spread |= {gib2_row - 1, gib2_row, elements_row - 1, elements_row}
+    rows = torch.tensor(sorted(r for r in spread if r < tokens), device=device)
+    expected = _reference(q[rows], kv, indices[rows], lens[rows], sink, scale)
+    torch.testing.assert_close(out[rows], expected, atol=8e-3, rtol=8e-3)
+
+
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dsv41_dense_prefill gluon")
 @pytest.mark.parametrize("requests", [1, 16])
 def test_gluon_dsv41_dense_prefill_dspark_window(requests: int) -> None:

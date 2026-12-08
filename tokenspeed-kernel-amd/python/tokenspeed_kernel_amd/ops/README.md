@@ -1873,9 +1873,10 @@ The gfx950 and gfx1250 packages provide dense-workspace selected prefill
   widths are 128, 133, 384, 512, 640, 768, 1024, and 1152; 133 is the DSpark
   draft window of 128 rows plus the 5-row block. gfx950 runs a ragged width
   in its generic kernel, whose final 32-slot tile reads out-of-range slots as
-  holes. On gfx950,
-  `q` and the workspace must each be smaller than 2 GiB (32-bit buffer
-  offsets).
+  holes. On gfx950, the workspace must be smaller than 2 GiB (32-bit buffer
+  offsets). `q` and the output have no such bound: each workgroup addresses
+  them from a 64-bit base at its token's row, with 32-bit offsets inside the
+  row.
 - Negative indices are holes. Invalid indices, empty selections, partial
   tiles, and lengths outside the selected capacity do not read invalid rows.
   Unsupported traits use the portable implementation.
