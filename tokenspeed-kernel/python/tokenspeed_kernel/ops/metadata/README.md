@@ -66,6 +66,14 @@ verified against. CUDA runs one Triton launch with every count and limit a
 runtime argument; other devices run the same integer arithmetic as tensor
 ops.
 
+# Padding tails
+
+`PaddingTails` records a set of persistent one-dimensional buffers once and
+`fill` resets each of them past the step's live token or live request count.
+CUDA runs one Triton launch, one program per buffer, with the two counts as
+launch arguments, so a step uploads nothing for it; other devices run the same
+fills as tensor ops.
+
 # Draft round
 
 `prepare_draft_round` starts a hidden-state drafter's round after the

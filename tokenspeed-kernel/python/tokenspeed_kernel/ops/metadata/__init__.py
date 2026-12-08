@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.metadata.k_row_lengths import (
     expand_k_row_lengths,
     expand_k_row_requests,
 )
+from tokenspeed_kernel.ops.metadata.padding_tails import PaddingTails, TailLength
 from tokenspeed_kernel.ops.metadata.prep_tape import PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.stop_conditions import (
     REQUEST_ENDED,
@@ -42,9 +43,11 @@ from tokenspeed_kernel.ops.metadata.stopped_rows import pad_stopped_table_rows
 
 __all__ = [
     "BLOCK_TABLE_ROW_FIELDS",
+    "PaddingTails",
     "PrepTape",
     "REQUEST_ENDED",
     "Reg",
+    "TailLength",
     "advance_accepted_frontier",
     "apply_stop_conditions",
     "broadcast_block_lengths",
