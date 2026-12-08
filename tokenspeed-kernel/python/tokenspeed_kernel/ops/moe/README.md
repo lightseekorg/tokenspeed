@@ -1076,8 +1076,8 @@ On Blackwell with one TP8 group shared by attention and MoE, a decode forward
 chain of vendored CuTe DSL kernels (`thirdparty/cute_dsl/k3_decode`). The chain
 compiles one variant per row count of the executor's decode graphs (requests
 times the verify width, `served_rows`), when it is bound and before capture: the
-graph ladder is the row bucketing, and a forward never pads into a larger chain
-variant.
+graph ladder is the row bucketing: the chain adds no padding of its own, and a
+padded graph's filler rows take no expert (step 3).
 The kernels hand rows to each other through Lamport mailboxes in multicast
 symmetric memory instead of NCCL collectives:
 

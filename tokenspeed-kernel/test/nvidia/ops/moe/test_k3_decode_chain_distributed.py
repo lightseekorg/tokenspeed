@@ -465,8 +465,8 @@ def test_reverted_scheduling_matches_bit_for_bit(reverted, chain, reverted_chain
         _assert_equal(outputs, expected, f"step {step} ({batch} rows)")
 
 
-# (graph rows, live rows) of padded decode graphs at verify widths 1 and 8.
-PADDED = ((4, 3), (8, 2), (8, 5), (32, 24), (64, 40), (64, 56))
+# (graph rows, live rows) of padded decode graphs at verify widths 1, 5 and 8.
+PADDED = ((4, 3), (8, 2), (8, 5), (20, 15), (32, 24), (40, 25), (64, 40), (64, 56))
 
 
 @pytest.mark.parametrize("batch, live", PADDED)
