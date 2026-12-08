@@ -500,6 +500,9 @@ class ModelExecutorConfig:
     enable_nan_detection: bool = False
     disable_autotune: bool = False
     enable_cudagraph_gc: bool = False
+    # Keep each decode graph's capture-time metadata identities, which
+    # --reload-forward-keep-previous compares across captures.
+    record_graph_metadata: bool = False
 
     # ====== DP =========
     data_parallel_size: int = 1
@@ -612,6 +615,7 @@ class ModelExecutorConfig:
             disable_autotune=server_args.disable_autotune,
             autotune_cache_key=_autotune_cache_key(server_args, model_config),
             enable_cudagraph_gc=server_args.enable_cudagraph_gc,
+            record_graph_metadata=server_args.reload_forward_keep_previous,
             max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
             disable_prefill_graph=disable_prefill_graph,
             prefill_graph_max_tokens=_resolve_prefill_graph_max_tokens(server_args),

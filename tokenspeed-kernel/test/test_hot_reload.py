@@ -36,6 +36,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import format_signature
 from tokenspeed_kernel.warmup import warmup_registrations
+from utils import assert_no_triton_compile
 
 KERNELS = """
 import functools
@@ -717,6 +718,33 @@ def test_a_revert_puts_back_every_patched_object(package):
     assert kernels.scaled(1) == 10
 
 
+def test_a_reload_moves_between_its_two_versions_any_number_of_times(package):
+    package.write("kernels", KERNELS)
+    package.write("user", USER)
+    kernels, user = package.module("kernels"), package.module("user")
+    f, layer = kernels.f, kernels.Layer()
+    tracker = package.tracker()
+    package.edit("kernels", "return x + 1", "return x + 100")
+    package.edit("kernels", 'return "layer"', 'return "layer:" + super().who()')
+    package.edit("kernels", "scale = 2", "scale = 3")
+    report = package.reload_stale(tracker)
+
+    def version():
+        return (user.use(1), layer.forward(1), layer.who(), kernels.cached(5))
+
+    new = version()
+    assert new == (101, 303, "layer:base", 105)
+    # As a kept version moves: record the serving one, put the parked one back.
+    parked = report.before()
+    for expected in [(2, 4, "layer", 6), new, (2, 4, "layer", 6), new]:
+        serving = report.record()
+        parked()
+        parked = serving
+        assert version() == expected
+        # The same objects serve each version, so earlier references follow.
+        assert kernels.f is f and user.f is f and isinstance(layer, kernels.Layer)
+
+
 def test_an_unchanged_rewrite_is_not_stale_once_loaded(package):
     package.write("kernels", KERNELS)
     kernels = package.module("kernels")
@@ -817,6 +845,28 @@ def test_an_edited_bare_kernel_compiles_on_its_old_object_and_reverts(package, s
     torch.testing.assert_close(bare.run(x.clone()), x + 7)
     report.revert()
     torch.testing.assert_close(bare.run(x.clone()), x + 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_each_version_of_a_kernel_keeps_its_compiled_binary(package):
+    package.write("bare", BARE_TRITON)
+    bare = package.module("bare")
+    kernel = bare._add
+    x = torch.zeros(256, device="cuda")
+    torch.testing.assert_close(bare.run(x.clone()), x + 1)
+    tracker = package.tracker()
+    package.edit("bare", "+ 1.0, mask=mask)", "+ 7.0, mask=mask)")
+    report = package.reload_stale(tracker)
+    torch.testing.assert_close(bare.run(x.clone()), x + 7)
+
+    parked = report.before()
+    for added in [1.0, 7.0, 1.0]:
+        serving = report.record()
+        parked()
+        parked = serving
+        # Each version launches the binary it compiled before, as a captured graph does.
+        with assert_no_triton_compile(kernel):
+            torch.testing.assert_close(bare.run(x.clone()), x + added)
 
 
 CUTE_DSL = """

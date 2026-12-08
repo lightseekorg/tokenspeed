@@ -582,6 +582,11 @@ class BaseDrafter:
         if self.decode_overlap is not None:
             self.decode_overlap.settle()
 
+    @property
+    def captures_round_graphs(self) -> bool:
+        """Whether ``capture_round_graphs`` records graphs of the drafter's own."""
+        return False
+
     def capture_round_graphs(
         self, graph_bs: int, *, stream: torch.cuda.Stream, pool: tuple[int, int]
     ) -> None:

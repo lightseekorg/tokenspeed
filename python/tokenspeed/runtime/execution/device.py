@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
+    from tokenspeed.runtime.execution.forward_step import DecodeGraphs
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.model_runner import ModelRunner
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
@@ -1524,18 +1525,15 @@ class DeviceHandle:
             with current_platform().restore_stack_limit():
                 executor.autotune(keep_loaded_tactics=True)
 
-        def recapture() -> None:
-            # A rollback's recapture follows a failed capture, which left its own dummy inputs.
-            executor.forget_served_inputs()
-            recapture_graphs(executor, server_args)
-
         with allow_host_sync(
             "a forward reload warms kernels and captures graphs"
         ), preserve_expert_load_for_warmup(
             _warmup_expert_placements(executor), executor.execution_stream
         ):
             return self._forward_reloader.reload(
-                req.modules, warm=warm, recapture=recapture
+                req.modules,
+                warm=warm,
+                graphs=_ExecutorGraphs(executor, server_args),
             )
 
     def commit_weight_update(self, success: bool) -> None:
@@ -1638,13 +1636,19 @@ def arm_data_plane_sync_debug(device: str) -> None:
     )
 
 
-def _forward_reloader(server_args: ServerArgs, global_rank: int) -> ForwardReloader:
+def _forward_reloader(
+    server_args: ServerArgs, global_rank: int, executor: ModelExecutor
+) -> ForwardReloader:
     """The development reloader, planning on the first rank of the world group."""
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
     )
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
 
+    if server_args.reload_forward_keep_previous:
+        refusal = _keep_previous_refusal(executor)
+        if refusal is not None:
+            raise ValueError(f"--reload-forward-keep-previous: {refusal}")
     mapping = server_args.mapping
     world = mapping.world_group
     planner_rank = world[0] if world else global_rank
@@ -1661,7 +1665,57 @@ def _forward_reloader(server_args: ServerArgs, global_rank: int) -> ForwardReloa
         ),
         planner_rank=planner_rank,
         is_planner=global_rank == planner_rank,
+        keep_previous=server_args.reload_forward_keep_previous,
     )
+
+
+def _keep_previous_refusal(executor: ModelExecutor) -> str | None:
+    """Why this engine's graphs cannot be kept beside a new capture, or None.
+
+    Only the decode graphs of the forward step runner are detached and
+    attached again; every graph another owner captures would be dropped or
+    left reading the previous version's tensors.
+    """
+    if torch.device(executor.device).type != "cuda":
+        return (
+            f"decode graphs are kept on CUDA and ROCm GPUs only, not {executor.device}"
+        )
+    if executor.forward_step.disable:
+        return "this engine captures no decode graphs"
+    if not executor.prefill_graph.disable:
+        return "prefill graphs are not kept; start with --disable-prefill-graph"
+    if executor.forward_step.draft_overlap is not None:
+        return "the draft overlap's graph state is not kept"
+    if executor.drafter is not None and executor.drafter.captures_round_graphs:
+        return "the drafter captures round graphs of its own, which are not kept"
+    return None
+
+
+class _ExecutorGraphs:
+    """The executor's decode graphs, as a forward reload replaces them (``ForwardGraphs``)."""
+
+    def __init__(self, executor: ModelExecutor, server_args: ServerArgs) -> None:
+        self._executor = executor
+        self._server_args = server_args
+
+    def recapture(self) -> None:
+        # A rollback's recapture follows a failed capture, which left its own dummy inputs.
+        self._executor.forget_served_inputs()
+        recapture_graphs(self._executor, self._server_args)
+
+    def detach(self) -> DecodeGraphs:
+        return self._executor.forward_step.detach_graphs()
+
+    def capture(self) -> None:
+        # No rebind: the backends keep the metadata tensors the detached graphs read.
+        self._executor.forget_served_inputs()
+        _capture_serving_graphs(self._executor, self._server_args)
+
+    def attach(self, graphs: DecodeGraphs) -> None:
+        self._executor.forward_step.attach_graphs(graphs)
+
+    def moved(self, graphs: DecodeGraphs) -> str | None:
+        return self._executor.forward_step.moved_metadata(graphs)
 
 
 def _replays_prefill_graphs(server_args: ServerArgs, model_config) -> bool:
@@ -2751,7 +2805,7 @@ def build_device_side(
             weight_memory=weight_memory,
             rebuild_peer_geometry=rebuild_peer_geometry,
             forward_reloader=(
-                _forward_reloader(server_args, global_rank)
+                _forward_reloader(server_args, global_rank, executor)
                 if server_args.allow_reload_forward
                 else None
             ),

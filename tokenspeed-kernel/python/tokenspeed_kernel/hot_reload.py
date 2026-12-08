@@ -118,11 +118,33 @@ class ReloadReport:
     seconds: float = 0.0
     # The reverse of every change, applied last first by revert().
     undo: list[Callable[[], None]] = field(default_factory=list, repr=False)
+    # One per undo entry: records the present state of what that entry restores, as a closure that puts it back.
+    recorders: list[Callable[[], Callable[[], None]]] = field(
+        default_factory=list, repr=False
+    )
 
     def revert(self) -> None:
         """Undo the reload exactly: patched objects, module namespaces and kernel registrations return to their earlier state."""
         while self.undo:
             self.undo.pop()()
+
+    def before(self) -> Callable[[], None]:
+        """What revert() does, as a closure that leaves the report intact and may run again once record()'s closure ran."""
+        return functools.partial(_run_all, list(reversed(self.undo)))
+
+    def record(self) -> Callable[[], None]:
+        """The present state of every object the reload changed, as a closure that puts it back; it may run any number of times.
+
+        Putting a version back this way keeps the objects themselves, so earlier
+        references and the kernels they compiled serve that version again
+        without re-executing its sources.
+        """
+        return functools.partial(_run_all, [recorder() for recorder in self.recorders])
+
+
+def _run_all(steps: Sequence[Callable[[], None]]) -> None:
+    for step in steps:
+        step()
 
 
 def _in_packages(name: str, packages: Sequence[str]) -> bool:
@@ -408,17 +430,7 @@ def reload_modules(sources: Sequence[ModuleSource]) -> ReloadReport:
     registered = registry.snapshot()
     warmups = warmup_registrations()
     jit_functions = {} if _IS_NPU else triton.runtime.jit._triton_jit_function_registry
-    named_kernels = dict(jit_functions)
-
-    def restore_namespaces() -> None:
-        for module, namespace in zip(modules, saved):
-            module.__dict__.clear()
-            module.__dict__.update(namespace)
-        registry.restore(registered)
-        restore_warmup_registrations(warmups)
-        jit_functions.clear()
-        jit_functions.update(named_kernels)
-        linecache.checkcache()
+    restore_namespaces = _namespace_restorer(modules, registry, jit_functions)
 
     imported = set(sys.modules)
     current = ""
@@ -434,6 +446,9 @@ def reload_modules(sources: Sequence[ModuleSource]) -> ReloadReport:
         raise ReloadError(f"{current}: {type(error).__name__}: {error}") from error
     report = ReloadReport(modules=[source.name for source in sources])
     report.undo.append(restore_namespaces)
+    report.recorders.append(
+        functools.partial(_namespace_restorer, modules, registry, jit_functions)
+    )
     try:
         # A registration the edited source no longer makes is not left selectable.
         dropped = [
@@ -502,6 +517,15 @@ class _Patcher:
         self.replacements: dict[int, Any] = {}
         # Keeps the new objects alive so their ids stay unique.
         self._new: list[Any] = []
+
+    def _keep(
+        self,
+        undo: Callable[[], None],
+        recorder: Callable[[], Callable[[], None]],
+    ) -> None:
+        """Record how to undo one change, and how to record later what that change touched."""
+        self.report.undo.append(undo)
+        self.report.recorders.append(recorder)
 
     def pair(self, module: types.ModuleType, old_namespace: dict[str, Any]) -> None:
         """Pair each object ``module`` defines anew under a name with the one that name defined before."""
@@ -599,7 +623,7 @@ class _Patcher:
         if isinstance(new, _LRU_WRAPPER):
             old.cache_clear()
             # Results cached under the new code must not outlive a revert either.
-            self.report.undo.append(old.cache_clear)
+            self._keep(old.cache_clear, functools.partial(_always, old.cache_clear))
             return self._patch(old.__wrapped__, new.__wrapped__)
         if isinstance(new, (staticmethod, classmethod)):
             return self._patch(old.__func__, new.__func__)
@@ -652,41 +676,18 @@ class _Patcher:
 
     def _save_function(self, function: Any) -> None:
         """Record how to put ``function`` back as it is now."""
-        code, defaults, kwdefaults = (
-            function.__code__,
-            function.__defaults__,
-            function.__kwdefaults__,
+        self._keep(
+            _function_restorer(function),
+            functools.partial(_function_restorer, function),
         )
-        annotations, name, qualname = (
-            function.__annotations__,
-            function.__name__,
-            function.__qualname__,
-        )
-        state = dict(function.__dict__)
-        cells = list(function.__closure__ or ())
-        values = [_cell_value(cell) for cell in cells]
-
-        def restore() -> None:
-            function.__code__ = code
-            function.__defaults__ = defaults
-            function.__kwdefaults__ = kwdefaults
-            function.__annotations__ = annotations
-            function.__name__ = name
-            function.__qualname__ = qualname
-            function.__dict__.clear()
-            function.__dict__.update(state)
-            for cell, value in zip(cells, values):
-                if value is not _MISSING:
-                    cell.cell_contents = value
-
-        self.report.undo.append(restore)
 
     def _redirect(self, old: Any, new: Any) -> None:
         """Make an old function call its new definition, whose closure differs in shape."""
         targets = old.__globals__.setdefault(_TARGETS, {})
         key = f"{old.__qualname__}@{id(old):x}"
-        self.report.undo.append(
-            functools.partial(_restore_item, targets, key, targets.get(key, _MISSING))
+        self._keep(
+            _item_restorer(targets, key),
+            functools.partial(_item_restorer, targets, key),
         )
         targets[key] = new
         # The trampoline keeps the old closure's length, which its code must match, but never reads it.
@@ -756,8 +757,9 @@ class _Patcher:
             except TypeError:
                 self.report.stale.append(f"{_describe(old)} (base classes)")
             else:
-                self.report.undo.append(
-                    functools.partial(_restore_attribute, old, "__bases__", previous)
+                self._keep(
+                    functools.partial(_restore_attribute, old, "__bases__", previous),
+                    functools.partial(_bases_restorer, old),
                 )
         for name, member in list(old.__dict__.items()):
             if name in new.__dict__ or name in _CLASS_OWN_KEYS:
@@ -773,8 +775,9 @@ class _Patcher:
                     # An enum member, for one, cannot be deleted.
                     self.report.stale.append(f"{_describe(old)}.{name}")
                     continue
-                self.report.undo.append(
-                    functools.partial(_restore_attribute, old, name, member)
+                self._keep(
+                    functools.partial(_restore_attribute, old, name, member),
+                    functools.partial(_member_restorer, old, name),
                 )
                 self.report.patched += 1
         for name, value in list(new.__dict__.items()):
@@ -806,8 +809,9 @@ class _Patcher:
             except (AttributeError, TypeError):
                 self.report.stale.append(f"{old.__module__}.{old.__qualname__}.{name}")
                 continue
-            self.report.undo.append(
-                functools.partial(_restore_attribute, old, name, current)
+            self._keep(
+                functools.partial(_restore_attribute, old, name, current),
+                functools.partial(_member_restorer, old, name),
             )
             self.report.patched += 1
 
@@ -821,8 +825,7 @@ class _Patcher:
             self.replacements[id(new.fn)] = old.fn
             self._new.append(new.fn)
             self._patch_kernel(old.fn, new.fn)
-        saved = dict(old.__dict__)
-        self.report.undo.append(functools.partial(_restore_state, old, saved))
+        self._keep(_state_restorer(old), functools.partial(_state_restorer, old))
         state = {
             key: self._translate(_adopt(value, new, old))
             for key, value in new.__dict__.items()
@@ -862,6 +865,85 @@ def _restore_attribute(owner: type, name: str, value: Any) -> None:
 def _restore_state(owner: Any, state: dict[str, Any]) -> None:
     owner.__dict__.clear()
     owner.__dict__.update(state)
+
+
+# Restorers: each records what one kind of change touches, as it is now, and returns the closure that puts it back.
+
+
+def _always(step: Callable[[], None]) -> Callable[[], None]:
+    return step
+
+
+def _namespace_restorer(
+    modules: Sequence[types.ModuleType],
+    registry: KernelRegistry,
+    jit_functions: dict[str, Any],
+) -> Callable[[], None]:
+    namespaces = [dict(module.__dict__) for module in modules]
+    registered = registry.snapshot()
+    warmups = warmup_registrations()
+    named_kernels = dict(jit_functions)
+
+    def restore() -> None:
+        for module, namespace in zip(modules, namespaces):
+            module.__dict__.clear()
+            module.__dict__.update(namespace)
+        registry.restore(registered)
+        restore_warmup_registrations(warmups)
+        jit_functions.clear()
+        jit_functions.update(named_kernels)
+        linecache.checkcache()
+
+    return restore
+
+
+def _function_restorer(function: Any) -> Callable[[], None]:
+    code, defaults, kwdefaults = (
+        function.__code__,
+        function.__defaults__,
+        function.__kwdefaults__,
+    )
+    annotations, name, qualname = (
+        function.__annotations__,
+        function.__name__,
+        function.__qualname__,
+    )
+    state = dict(function.__dict__)
+    cells = list(function.__closure__ or ())
+    values = [_cell_value(cell) for cell in cells]
+
+    def restore() -> None:
+        function.__code__ = code
+        function.__defaults__ = defaults
+        function.__kwdefaults__ = kwdefaults
+        function.__annotations__ = annotations
+        function.__name__ = name
+        function.__qualname__ = qualname
+        function.__dict__.clear()
+        function.__dict__.update(state)
+        for cell, value in zip(cells, values):
+            if value is not _MISSING:
+                cell.cell_contents = value
+
+    return restore
+
+
+def _item_restorer(mapping: dict[str, Any], key: str) -> Callable[[], None]:
+    return functools.partial(_restore_item, mapping, key, mapping.get(key, _MISSING))
+
+
+def _bases_restorer(owner: type) -> Callable[[], None]:
+    return functools.partial(_restore_attribute, owner, "__bases__", owner.__bases__)
+
+
+def _member_restorer(owner: type, name: str) -> Callable[[], None]:
+    return functools.partial(
+        _restore_attribute, owner, name, owner.__dict__.get(name, _MISSING)
+    )
+
+
+def _state_restorer(owner: Any) -> Callable[[], None]:
+    return functools.partial(_restore_state, owner, dict(owner.__dict__))
 
 
 def _adopt(value: Any, new: Any, old: Any) -> Any:

@@ -402,6 +402,19 @@ def _update_npu_graph_lengths(graph: object, seq_lens: torch.Tensor) -> None:
         graph.update(cpu_update_input=[{"actual_seq_lengths_kv": lengths}])
 
 
+@dataclasses.dataclass
+class DecodeGraphs:
+    """One capture of a runner's decode graphs, keyed by ``(variant, bs)``.
+
+    ``metadata`` holds, per graph, the identity of every attention metadata
+    tensor it read at capture (graph_ptr_guard).
+    """
+
+    graphs: dict[tuple[str, int], object]
+    output_buffers: dict[tuple[str, int], tuple]
+    metadata: dict[tuple[str, int], dict[str, dict]]
+
+
 class ForwardStepRunner:
     """Owns one forward step end to end: metadata prep, then execution.
 
@@ -565,6 +578,9 @@ class ForwardStepRunner:
         # re-verified before every replay (graph_ptr_guard). Off by default —
         # replays then pay a single bool check.
         self._graph_debug = graph_debug_enabled()
+        # The snapshots are also kept without it when detached graphs are
+        # compared with a later capture (moved_metadata).
+        self._record_metadata = self._graph_debug or config.record_graph_metadata
         self._metadata_snapshots: dict[tuple[str, int], dict[str, dict]] = {}
 
         self._forward_func: Callable | None = forward_func
@@ -738,6 +754,56 @@ class ForwardStepRunner:
         self._reported_query_graphs.clear()
         # The tables name no arena; only the graphs and their pool go.
         global_graph_memory_pool = None
+
+    def detach_graphs(self) -> DecodeGraphs:
+        """Take the captured graphs out of service, keeping them and the pool they share.
+
+        The next capture records beside them, into the same pool: they never
+        replay while another graph does. Attaching them again is valid while
+        they read the metadata tensors the refresh writes (moved_metadata).
+        """
+        if self.draft_overlap is not None:
+            raise RuntimeError("decode graphs with draft overlap cannot be detached")
+        detached = DecodeGraphs(
+            self.graphs, self.output_buffers, self._metadata_snapshots
+        )
+        self.graphs = {}
+        self.output_buffers = {}
+        self._metadata_snapshots = {}
+        self._reported_query_graphs.clear()
+        self.last_graph_bs = None
+        return detached
+
+    def attach_graphs(self, graphs: DecodeGraphs) -> None:
+        """Serve ``graphs``, which this runner captured on its current pools, in place of the attached ones."""
+        self.graphs = graphs.graphs
+        self.output_buffers = graphs.output_buffers
+        self._metadata_snapshots = graphs.metadata
+        self._reported_query_graphs.clear()
+        self.last_graph_bs = None
+
+    def moved_metadata(self, graphs: DecodeGraphs) -> str | None:
+        """Why detached ``graphs`` read other metadata tensors than the attached graphs do, or None.
+
+        The refresh before every replay writes the tensors the attached graphs
+        read, so detached graphs serve correctly only while each tensor they
+        read at capture is still the one the attached graph of the same key
+        read at its capture.
+        """
+        for key in graphs.graphs:
+            recorded = graphs.metadata.get(key)
+            current = self._metadata_snapshots.get(key)
+            if recorded is None or current is None:
+                return f"no capture-time metadata to compare for graph {key}"
+            for side, identities in recorded.items():
+                now = current.get(side, {})
+                for path, identity in identities.items():
+                    if now.get(path) != identity:
+                        return (
+                            f"the {side} metadata tensor {path} of graph {key} "
+                            f"moved: {identity} at its capture, {now.get(path)} now"
+                        )
+        return None
 
     def _cuda_graph_capture_variants(self, bs: int) -> tuple[str, ...]:
         variants = (CUDA_GRAPH_VARIANT_DEFAULT,)
@@ -1104,7 +1170,7 @@ class ForwardStepRunner:
 
         global_graph_memory_pool = graph.pool()
 
-        if self._graph_debug and self.device != "npu":
+        if self._record_metadata and self.device != "npu":
             self._snapshot_graph_metadata((variant, bs))
 
         if self.drafter is not None:
