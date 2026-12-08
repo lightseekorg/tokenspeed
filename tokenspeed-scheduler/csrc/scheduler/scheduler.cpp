@@ -510,6 +510,25 @@ void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
 }
 
 void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
+    submitRequests(request_specs, std::nullopt);
+}
+
+void Scheduler::SubmitLocalProbe(const RequestSpec& spec, LocalProbePlan plan) {
+    if ((plan == LocalProbePlan::kPrefill && config_.role != Role::kP) ||
+        (plan == LocalProbePlan::kDecode && config_.role != Role::kD)) {
+        throw std::invalid_argument("local probe plan does not match scheduler role");
+    }
+    if (plan != LocalProbePlan::kPrefill && plan != LocalProbePlan::kDecode) {
+        throw std::invalid_argument("invalid local probe plan");
+    }
+    if (plan == LocalProbePlan::kDecode && spec.tokens.size() != 1) {
+        throw std::invalid_argument("a local decode probe requires exactly one seed token");
+    }
+    submitRequests({spec}, plan);
+}
+
+void Scheduler::submitRequests(const std::vector<RequestSpec>& request_specs,
+                               std::optional<LocalProbePlan> local_probe_plan) {
     ProfileSpan profile_span{"Scheduler::SubmitRequests"};
     std::unordered_set<std::string> request_ids;
     request_ids.reserve(request_specs.size());
@@ -557,7 +576,9 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
             throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
                                         " exceeds cache capacity " + std::to_string(max_single_request_tokens_));
         }
-        pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
+        pending_requests.push_back(local_probe_plan
+                                       ? std::make_unique<Request>(spec, config_.prefix_granularity, *local_probe_plan)
+                                       : std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
     }
 
     // With prefix caching, every first admission reads the prompt's page

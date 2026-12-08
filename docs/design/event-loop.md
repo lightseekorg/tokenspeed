@@ -1961,6 +1961,79 @@ cache group. A hybrid backend forwards the same snapshot to its children;
 slot-only children still receive their slot indices. After the transfer succeeds,
 the backend receives that slot's readiness hook before its first decode.
 
+## Serving health
+
+Serving health combines lifecycle, control-loop progress, local business
+compute and a replica-local forward check. Each DP owns its own evidence;
+the gateway requires every expected DP to pass. Starting, maintenance and
+Fatal states override all timestamps. A Fatal failure remains unavailable.
+
+TOKENSPEED_HEALTH_TIMEOUT_MS configures one duration for business evidence
+freshness, busy no-progress age, control-loop age and the complete probe
+budget. The default is 10000 milliseconds. At the limit, busy work is
+unhealthy; an idle DP with expired or missing evidence requires a real
+probe, including admission, compute and complete retirement within that
+same duration.
+
+Business with local work must keep completing valid forwards within the
+configured timeout. The idle-to-busy transition starts its first budget;
+new arrivals and health queries never extend it. Work awaiting local
+admission counts, including a forward already removed from the in-flight
+queue while completion blocks. A remote-only PD wait is not local work.
+
+Fresh business evidence answers a check without adding work. An idle
+replica without fresh evidence admits a small internal request through its
+ordinary scheduler and data plane. P executes a local prefill without a
+transfer. D allocates local pages and slots, initializes a zero-history
+seed and performs a real decode or verify. A combined engine completes
+both prefill and decode, producing at least two tokens. P uses enough new
+query rows for every query shard and disables prefix reuse for the probe.
+These paths test local model execution, not PD transport.
+
+Business, startup and probe admissions have explicit internal provenance.
+Only valid rows from a current-generation business admission renew business
+time; internal probes never do. Cancellation, already-finished rows,
+numerical corruption, startup and DP padding do not qualify. Middle
+prefill chunks do. A failure followed by an empty queue is not recovery:
+the DP needs new successful compute after that failure, from business or a
+probe. Heartbeats alone cannot remove that requirement.
+
+A maintenance round trip does not clear an observed fault. Rejected and
+no-op management requests preserve the serving generation and busy
+deadline. Queued memory or weight requests enter maintenance only after
+validation admits a real transition; an ongoing cache clear keeps that
+state while it yields. Business and probe completion times are captured
+before the scheduling lock is reacquired, so lock contention cannot turn
+old compute into new recovery evidence. Retirement reports accompany the
+replica relay only while a probe is active on every replica member.
+Business evidence retains its compute completion time; answering a pending
+check with success also requires its original deadline and current health
+conditions to hold at publication under the health state lock.
+
+The frontend I/O runtime handles check_health and typed CheckHealth
+asynchronously, so a blocked scheduling loop cannot block the deadline or
+business input reception. Concurrent callers share one probe and the first
+caller's original deadline. Timeout answers failure but retains ownership
+of claimed work. Start and cancel commands ride the replica relay; only
+the owner reads its monotonic deadline. Every member participates in the
+normal DP/TP/PP planning sequence. Before an unstarted probe is planned,
+all replica members reach a readiness barrier and the owner authorizes
+that round against its original deadline.
+
+A probe retires only after every replica member confirms normal request
+release, absence from output and scheduler state, no dispatched rows and a
+completed FIFO release fence. Probe release uses a fence even when the
+model otherwise does not require replay retirement. A late completion
+cannot turn an expired check into success or validate a newer generation.
+Private routing keys remain reserved through retirement; frontend input
+cannot cancel or impersonate internal probe provenance.
+
+Pause, memory release, reload and weight operations invalidate evidence
+before potentially blocking work. Completed restoration starts a new
+serving generation, which needs its own compute evidence. See
+[server configuration](../configuration/server.md#serving-health) for
+budgets and the separate SMG dependency boundary.
+
 ## Startup process ownership
 
 The launcher starts every local rank before waiting for readiness, and

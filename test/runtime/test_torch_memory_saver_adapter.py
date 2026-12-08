@@ -2649,3 +2649,58 @@ def test_dspark_adaptive_budget_buffers_survive_sleep_with_zero_ordinary_bytes()
             check=True,
             timeout=90,
         )
+
+
+def _check_empty_slot_retirement_on_cuda() -> None:
+    from test.runtime.test_rust_host import _data_plane, _GpuFenceExecutor
+
+    from tokenspeed.runtime.execution.device import DeviceHandle
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("runtime_states"):
+        output = torch.zeros(1, device="cuda", dtype=torch.int32)
+    pointer = output.data_ptr()
+    executor = _GpuFenceExecutor(output)
+    executor.execution_stream.wait_stream(torch.cuda.current_stream())
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    for retirement_id in range(1, 4):
+        executor.pending_draft = True
+        with torch.cuda.stream(executor.execution_stream):
+            output.fill_(7)
+        plane.release([], retirement_id=retirement_id)
+        executor.execution_stream.synchronize()
+        assert plane.poll_replay_retirement() == retirement_id
+        assert output.item() == 8
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        ordinary_bytes = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume(tag="weights")
+        assert output.data_ptr() == pointer
+        assert output.item() == 8
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_empty_slot_retirement_survives_sleep_with_zero_ordinary_bytes():
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_torch_memory_saver_adapter import "
+                "_check_empty_slot_retirement_on_cuda; "
+                "_check_empty_slot_retirement_on_cuda()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=90,
+        )

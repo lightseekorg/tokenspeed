@@ -390,7 +390,7 @@ protected:
     std::int32_t Fetch(const PeerFetchOperation& fetch, bool read_succeeds, bool head_between = false) {
         const PeerAnswer pinned = servicer_.Pin(fetch.lease);
         // Every destination has a holder page at its slot.
-        const PeerAnswer& looked_up = servicer_.Answer(fetch.lease);
+        const PeerAnswer looked_up = servicer_.Answer(fetch.lease);
         for (const PeerPage& destination : fetch.destinations) {
             EXPECT_TRUE(std::ranges::any_of(looked_up.pages,
                                             [&](const PeerPage& page) {

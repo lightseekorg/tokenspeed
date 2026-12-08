@@ -183,6 +183,22 @@ class QueryShardPlan:
                 "query shard local_rows_per_request must sum to this rank's rows"
             )
 
+    @staticmethod
+    def minimum_tokens_for_all_ranks(size: int) -> int:
+        """Return the shortest computed request span with work on every rank.
+
+        Args:
+            size: Ranks of the query-context-parallel group.
+
+        Returns:
+            New query rows required in one forward, excluding cached history.
+            Remainder-first zigzag gives the first ``size`` segments one row
+            each before assigning any rank's second segment.
+        """
+        if size < 1:
+            raise ValueError(f"query shard size must be positive, got {size}")
+        return size
+
     @classmethod
     def from_forward(
         cls,

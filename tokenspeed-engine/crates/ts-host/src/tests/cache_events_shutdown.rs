@@ -127,6 +127,7 @@ class CpuConfig:
     top_k_exclusive_max: int = 128
     max_model_len: int = 256
     max_req_input_len: int = 128
+    probe_prefill_tokens: int = 1
     multimodal: bool = False
     lm_head_tp_under_dp: bool = False
     stream_interval: int = 1
@@ -244,6 +245,7 @@ fn shutdown_child(test: &str, retain_owner: bool) -> Vec<Value> {
         // parent test process as though it were the production launcher.
         let _ = crate::LAUNCHER_FAILURE.set(crate::LauncherFailure {
             notification: Default::default(),
+            health: Default::default(),
             logged: Default::default(),
             parent: None,
         });

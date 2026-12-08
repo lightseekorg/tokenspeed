@@ -195,6 +195,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_scenarios.cpp
         tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
+        tests/cpp/test_local_probe.cpp
         tests/cpp/test_delayed_decode_admission.cpp
         tests/cpp/test_token_level_hits.cpp
         tests/cpp/test_outside_event_handler.cpp

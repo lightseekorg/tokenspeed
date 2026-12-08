@@ -429,6 +429,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         in_flight_depth: 1,
         prefill_delay: None,
         limits: IngressLimits {
+            probe_prefill_tokens: 1,
             vocab_size: 1 << 17,
             eos_token_ids: vec![2],
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),

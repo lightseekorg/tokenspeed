@@ -28,6 +28,10 @@
 
 namespace tokenspeed {
 
+// The dedicated local-probe submission entry chooses preparation, not a second
+// execution path. Client RequestSpec deliberately carries no internal origin.
+enum class LocalProbePlan : std::uint8_t { kPrefill, kDecode };
+
 struct RequestSpec {
     std::string request_id;
     // The control plane's immutable admission identity. Required when cache

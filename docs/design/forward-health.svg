@@ -1,0 +1,286 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1660" viewBox="0 0 1600 1660" role="img" aria-labelledby="title desc" font-family="Helvetica, Arial, sans-serif">
+  <title id="title">DP-scoped forward health: evidence, idle probes and gateway aggregation</title>
+  <desc id="desc">The gateway adapter requires all expected DPs to pass. Each DP maintains independent health evidence, checks business progress, and runs a real local probe when idle without fresh evidence. P, D and combined probes share ordinary scheduling and all-member retirement. Deadlines run independently of the control loop; failures cannot recover from queue drain alone.</desc>
+  <rect x="0" y="0" width="1600" height="1660" rx="0" fill="#f4f7fb" stroke="#f4f7fb" stroke-width="1.4" />
+  <text x="48" y="60" font-size="37" fill="#14263f" font-weight="700" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="48" dy="0">DP-scoped forward health</tspan>
+  </text>
+  <text x="48" y="99" font-size="21" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="48" dy="0">Business progress when active. Real model execution when idle.</tspan>
+  </text>
+  <rect x="1290" y="40" width="262" height="30" rx="15" fill="#e7edfb" stroke="#e7edfb" stroke-width="1.4" />
+  <text x="1421.0" y="61" font-size="14" fill="#355cbd" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1421.0" dy="0">Default T = 10 seconds</tspan>
+  </text>
+  <rect x="48" y="138" width="1504" height="406" rx="18" fill="#ffffff" stroke="#dbe3ef" stroke-width="1.4" />
+  <rect x="72" y="160" width="32" height="28" rx="7" fill="#e9efff" stroke="#e9efff" stroke-width="1.4" />
+  <text x="88" y="180" font-size="14" fill="#355cbd" font-weight="700" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="88" dy="0">01</tspan>
+  </text>
+  <text x="118" y="181" font-size="23" fill="#14263f" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="118" dy="0">Scope and integration boundary</tspan>
+  </text>
+  <text x="1528" y="180" font-size="16" fill="#67788e" font-weight="400" text-anchor="end" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1528" dy="0">Per-DP truth · all expected DPs must pass</tspan>
+  </text>
+  <rect x="72" y="200" width="1456" height="112" rx="12" fill="#f6f8ff" stroke="#9cabd6" stroke-width="1.4" stroke-dasharray="7 5" />
+  <text x="96" y="229" font-size="13" fill="#52649a" font-weight="700" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">EXTERNAL GATEWAY ADAPTER</tspan>
+  </text>
+  <text x="96" y="260" font-size="22" fill="#183867" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">GET /health_generate</tspan>
+  </text>
+  <text x="96" y="287" font-size="16" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Matching adapter required; separate package</tspan>
+  </text>
+  <path d="M 527 257 L 594 257" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <text x="616" y="253" font-size="19" fill="#253c60" font-weight="600" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="616" dy="0">Check every expected DP in every worker</tspan>
+  </text>
+  <text x="616" y="281" font-size="16" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="616" dy="0">Empty / missing / timeout / false → unhealthy</tspan>
+  </text>
+  <path d="M 1044 257 L 1102 257" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <rect x="1124" y="224" width="184" height="30" rx="15" fill="#e3f5ed" stroke="#e3f5ed" stroke-width="1.4" />
+  <text x="1216.0" y="245" font-size="14" fill="#217051" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1216.0" dy="0">All pass → 200</tspan>
+  </text>
+  <rect x="1324" y="224" width="180" height="30" rx="15" fill="#fde9e8" stroke="#fde9e8" stroke-width="1.4" />
+  <text x="1414.0" y="245" font-size="14" fill="#a63e38" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1414.0" dy="0">Any fail → 503</tspan>
+  </text>
+  <text x="1124" y="286" font-size="16" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1124" dy="0">/health reports gateway liveness only</tspan>
+  </text>
+  <path d="M 426 312 L 426 354" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <text x="447" y="339" font-size="15" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="447" dy="0">check_health / typed CheckHealth</tspan>
+  </text>
+  <rect x="72" y="354" width="708" height="166" rx="12" fill="#f7faff" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="96" y="385" font-size="22" fill="#173862" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">DP 0 · logical replica</tspan>
+  </text>
+  <text x="96" y="414" font-size="17" fill="#355cbd" font-weight="600" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Native I/O runtime</tspan>
+  </text>
+  <text x="96" y="443" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Health: lifecycle · epoch · business progress · fault</tspan>
+  </text>
+  <line x1="96" y1="459" x2="756" y2="459" stroke="#dbe3ef" stroke-width="1" />
+  <text x="96" y="486" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Control loop + ordinary scheduler + required TP / PP members</tspan>
+  </text>
+  <text x="96" y="507" font-size="14" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Same host or across hosts</tspan>
+  </text>
+  <path d="M 1174 312 L 1174 354" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <text x="1195" y="339" font-size="15" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1195" dy="0">check_health / typed CheckHealth</tspan>
+  </text>
+  <rect x="820" y="354" width="708" height="166" rx="12" fill="#f7faff" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="844" y="385" font-size="22" fill="#173862" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="844" dy="0">DP 1 … N · logical replicas</tspan>
+  </text>
+  <text x="844" y="414" font-size="17" fill="#355cbd" font-weight="600" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="844" dy="0">Native I/O runtime</tspan>
+  </text>
+  <text x="844" y="443" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="844" dy="0">Health: lifecycle · epoch · business progress · fault</tspan>
+  </text>
+  <line x1="844" y1="459" x2="1504" y2="459" stroke="#dbe3ef" stroke-width="1" />
+  <text x="844" y="486" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="844" dy="0">Control loop + ordinary scheduler + required TP / PP members</tspan>
+  </text>
+  <text x="844" y="507" font-size="14" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="844" dy="0">Identical policy; independent evidence</tspan>
+  </text>
+  <rect x="48" y="580" width="1504" height="432" rx="18" fill="#ffffff" stroke="#dbe3ef" stroke-width="1.4" />
+  <rect x="72" y="602" width="32" height="28" rx="7" fill="#e9efff" stroke="#e9efff" stroke-width="1.4" />
+  <text x="88" y="622" font-size="14" fill="#355cbd" font-weight="700" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="88" dy="0">02</tspan>
+  </text>
+  <text x="118" y="623" font-size="23" fill="#14263f" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="118" dy="0">One policy per DP</tspan>
+  </text>
+  <text x="1528" y="622" font-size="16" fill="#67788e" font-weight="400" text-anchor="end" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1528" dy="0">One timeout T for evidence, progress, heartbeat and probe</tspan>
+  </text>
+  <rect x="72" y="644" width="408" height="205" rx="12" fill="#f7faff" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="96" y="676" font-size="20" fill="#173862" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Evidence from ordinary execution</tspan>
+  </text>
+  <text x="96" y="714" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Current epoch + business admission</tspan>
+    <tspan x="96" dy="29">Valid forward completion</tspan>
+    <tspan x="96" dy="29">Original compute-completion time</tspan>
+  </text>
+  <line x1="96" y1="790" x2="456" y2="790" stroke="#dbe3ef" stroke-width="1" />
+  <text x="96" y="821" font-size="17" fill="#355cbd" font-weight="600" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Only business refreshes business success.</tspan>
+  </text>
+  <rect x="72" y="869" width="408" height="119" rx="12" fill="#fff9ed" stroke="#ecd6a2" stroke-width="1.4" />
+  <text x="96" y="902" font-size="19" fill="#835b19" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">A drained queue is not recovery</tspan>
+  </text>
+  <text x="96" y="932" font-size="17" fill="#7e6b47" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">After a fault: require new successful</tspan>
+    <tspan x="96" dy="25">compute; heartbeat alone is insufficient.</tspan>
+  </text>
+  <path d="M 480 745 L 514 745" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <rect x="526" y="644" width="1002" height="344" rx="12" fill="#ffffff" stroke="#dbe3ef" stroke-width="1.4" />
+  <rect x="526" y="644" width="1002" height="62" rx="12" fill="#edf2fc" stroke="#edf2fc" stroke-width="1.4" />
+  <text x="550" y="670" font-size="12" fill="#52649a" font-weight="700" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="550" dy="0">PREREQUISITES</tspan>
+  </text>
+  <text x="550" y="694" font-size="18" fill="#253c60" font-weight="600" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="550" dy="0">Serving + heartbeat age &lt; T; Starting / maintenance / Fatal → unhealthy</tspan>
+  </text>
+  <text x="550" y="742" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="550" dy="0">Busy · no-progress age &lt; T</tspan>
+  </text>
+  <rect x="1258" y="718" width="246" height="34" rx="8" fill="#e3f5ed" stroke="#e3f5ed" stroke-width="1.4" />
+  <text x="1381" y="741" font-size="17" fill="#217051" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1381" dy="0">Healthy*</tspan>
+  </text>
+  <line x1="550" y1="762" x2="1504" y2="762" stroke="#dbe3ef" stroke-width="1" />
+  <text x="550" y="797" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="550" dy="0">Busy · no-progress age ≥ T</tspan>
+  </text>
+  <rect x="1258" y="773" width="246" height="34" rx="8" fill="#fde9e8" stroke="#fde9e8" stroke-width="1.4" />
+  <text x="1381" y="796" font-size="17" fill="#a63e38" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1381" dy="0">Unhealthy</tspan>
+  </text>
+  <line x1="550" y1="817" x2="1504" y2="817" stroke="#dbe3ef" stroke-width="1" />
+  <text x="550" y="852" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="550" dy="0">Idle · fresh business success</tspan>
+  </text>
+  <rect x="1258" y="828" width="246" height="34" rx="8" fill="#e3f5ed" stroke="#e3f5ed" stroke-width="1.4" />
+  <text x="1381" y="851" font-size="17" fill="#217051" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1381" dy="0">Healthy*</tspan>
+  </text>
+  <line x1="550" y1="872" x2="1504" y2="872" stroke="#dbe3ef" stroke-width="1" />
+  <text x="550" y="907" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="550" dy="0">Idle · no fresh evidence / recovery needed</tspan>
+  </text>
+  <rect x="1258" y="883" width="246" height="34" rx="8" fill="#fff3d8" stroke="#fff3d8" stroke-width="1.4" />
+  <text x="1381" y="906" font-size="17" fill="#8b641d" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1381" dy="0">Run or join probe</tspan>
+  </text>
+  <text x="550" y="962" font-size="16" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="550" dy="0">* No unresolved fault. New arrivals, queries and probes never renew the busy budget.</tspan>
+  </text>
+  <rect x="48" y="1048" width="1504" height="524" rx="18" fill="#ffffff" stroke="#dbe3ef" stroke-width="1.4" />
+  <rect x="72" y="1070" width="32" height="28" rx="7" fill="#e9efff" stroke="#e9efff" stroke-width="1.4" />
+  <text x="88" y="1090" font-size="14" fill="#355cbd" font-weight="700" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="88" dy="0">03</tspan>
+  </text>
+  <text x="118" y="1091" font-size="23" fill="#14263f" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="118" dy="0">Idle probe through the ordinary execution path</tspan>
+  </text>
+  <text x="1528" y="1090" font-size="16" fill="#67788e" font-weight="400" text-anchor="end" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1528" dy="0">No separate mock model · no PD KV transfer required</tspan>
+  </text>
+  <rect x="72" y="1110" width="402" height="84" rx="12" fill="#edf2fc" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="92" y="1142" font-size="20" fill="#173862" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="92" dy="0">Native I/O · shared check</tspan>
+  </text>
+  <text x="92" y="1171" font-size="16" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="92" dy="0">First caller fixes T; independent I/O timer</tspan>
+  </text>
+  <rect x="514" y="1110" width="454" height="84" rx="12" fill="#edf2fc" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="534" y="1142" font-size="20" fill="#173862" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="534" dy="0">Replica coordinator</tspan>
+  </text>
+  <text x="534" y="1171" font-size="16" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="534" dy="0">Owner authorizes start before deadline</tspan>
+  </text>
+  <rect x="1008" y="1110" width="520" height="84" rx="12" fill="#edf2fc" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="1028" y="1142" font-size="20" fill="#173862" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1028" dy="0">Ordinary scheduler + data plane</tspan>
+  </text>
+  <text x="1028" y="1171" font-size="16" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1028" dy="0">All required ranks join normal planning</tspan>
+  </text>
+  <path d="M 474 1152 L 510 1152" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <path d="M 968 1152 L 1004 1152" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <line x1="303" y1="1216" x2="1297" y2="1216" stroke="#7c91ad" stroke-width="1" />
+  <path d="M 1268 1194 L 1268 1216" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <path d="M 303.0 1216 L 303.0 1234" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <rect x="72" y="1234" width="462" height="120" rx="12" fill="#eef4ff" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="94" y="1268" font-size="21" fill="#355cbd" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="94" dy="0">P · local prefill</tspan>
+  </text>
+  <text x="94" y="1301" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="94" dy="0">Fresh rows for every query shard</tspan>
+    <tspan x="94" dy="27">Bypass prefix reuse; discard output</tspan>
+  </text>
+  <line x1="303.0" y1="1354" x2="303.0" y2="1372" stroke="#7c91ad" stroke-width="1" />
+  <path d="M 789.0 1216 L 789.0 1234" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <rect x="558" y="1234" width="462" height="120" rx="12" fill="#eaf6f2" stroke="#bfdfd1" stroke-width="1.4" />
+  <text x="580" y="1268" font-size="21" fill="#247457" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="580" dy="0">D · local decode / verify</tspan>
+  </text>
+  <text x="580" y="1301" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="580" dy="0">Allocate slots / pages; zero-history seed</tspan>
+    <tspan x="580" dy="27">Initialize state; execute real decode</tspan>
+  </text>
+  <line x1="789.0" y1="1354" x2="789.0" y2="1372" stroke="#7c91ad" stroke-width="1" />
+  <path d="M 1286.0 1216 L 1286.0 1234" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <rect x="1044" y="1234" width="484" height="120" rx="12" fill="#f1effb" stroke="#d6cdef" stroke-width="1.4" />
+  <text x="1066" y="1268" font-size="21" fill="#6652a3" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1066" dy="0">Combined · prefill + decode</tspan>
+  </text>
+  <text x="1066" y="1301" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1066" dy="0">Ordinary generation; at least 2 tokens</tspan>
+    <tspan x="1066" dy="27">Prevent early EOS termination</tspan>
+  </text>
+  <line x1="1286.0" y1="1354" x2="1286.0" y2="1372" stroke="#7c91ad" stroke-width="1" />
+  <line x1="303" y1="1372" x2="1286" y2="1372" stroke="#7c91ad" stroke-width="1" />
+  <path d="M 800 1372 L 800 1390" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <rect x="72" y="1390" width="1456" height="72" rx="12" fill="#f7faff" stroke="#cbd9ee" stroke-width="1.4" />
+  <text x="96" y="1419" font-size="13" fill="#52649a" font-weight="700" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">VALID COMPUTE + COMPLETE RETIREMENT</tspan>
+  </text>
+  <text x="96" y="1445" font-size="18" fill="#253c60" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Every replica member: request released · no remaining output / scheduler / dispatched rows · FIFO release fence complete</tspan>
+  </text>
+  <path d="M 528 1462 L 528 1482" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
+  <rect x="72" y="1482" width="914" height="64" rx="12" fill="#e3f5ed" stroke="#bfdfd1" stroke-width="1.4" />
+  <text x="96" y="1508" font-size="19" fill="#217051" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Before original deadline + current health valid → true</tspan>
+  </text>
+  <text x="96" y="1533" font-size="16" fill="#426f5d" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="96" dy="0">Probe success answers this check; it never refreshes business-success time.</tspan>
+  </text>
+  <rect x="1006" y="1482" width="522" height="64" rx="12" fill="#fde9e8" stroke="#edc9c6" stroke-width="1.4" />
+  <text x="1026" y="1508" font-size="19" fill="#a63e38" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1026" dy="0">I/O timeout → false; reject late success</tspan>
+  </text>
+  <text x="1026" y="1533" font-size="16" fill="#93635e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="1026" dy="0">Keep claimed ownership until safe retirement.</tspan>
+  </text>
+  <text x="48" y="1614" font-size="17" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="48" dy="0">Detection scope: DP-level compute availability. No per-request watchdog, output-quality validation or end-to-end PD transport validation.</tspan>
+  </text>
+  <text x="48" y="1642" font-size="16" fill="#7b899d" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
+    <tspan x="48" dy="0">Shared collectives may couple DP execution. Independent health evidence does not guarantee independent forward progress.</tspan>
+  </text>
+  <polygon points="594.00,257.00 586.00,253.00 586.00,261.00" fill="#7c91ad" />
+  <polygon points="1102.00,257.00 1094.00,253.00 1094.00,261.00" fill="#7c91ad" />
+  <polygon points="426.00,354.00 430.00,346.00 422.00,346.00" fill="#7c91ad" />
+  <polygon points="426.00,312.00 422.00,320.00 430.00,320.00" fill="#7c91ad" />
+  <polygon points="1174.00,354.00 1178.00,346.00 1170.00,346.00" fill="#7c91ad" />
+  <polygon points="1174.00,312.00 1170.00,320.00 1178.00,320.00" fill="#7c91ad" />
+  <polygon points="514.00,745.00 506.00,741.00 506.00,749.00" fill="#7c91ad" />
+  <polygon points="510.00,1152.00 502.00,1148.00 502.00,1156.00" fill="#7c91ad" />
+  <polygon points="1004.00,1152.00 996.00,1148.00 996.00,1156.00" fill="#7c91ad" />
+  <polygon points="1268.00,1216.00 1272.00,1208.00 1264.00,1208.00" fill="#7c91ad" />
+  <polygon points="303.00,1234.00 307.00,1226.00 299.00,1226.00" fill="#7c91ad" />
+  <polygon points="789.00,1234.00 793.00,1226.00 785.00,1226.00" fill="#7c91ad" />
+  <polygon points="1286.00,1234.00 1290.00,1226.00 1282.00,1226.00" fill="#7c91ad" />
+  <polygon points="800.00,1390.00 804.00,1382.00 796.00,1382.00" fill="#7c91ad" />
+  <polygon points="528.00,1482.00 532.00,1474.00 524.00,1474.00" fill="#7c91ad" />
+  <path d="M 273 1110 L 273 1100 L 1540 1100 L 1540 1514 L 1528 1514" fill="none" stroke="#c36b62" stroke-width="1.5" stroke-dasharray="5 5" stroke-linejoin="round" />
+  <polygon points="1528,1514 1536,1510 1536,1518" fill="#c36b62" />
+</svg>

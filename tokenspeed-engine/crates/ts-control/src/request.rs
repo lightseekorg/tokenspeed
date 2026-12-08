@@ -30,6 +30,34 @@ use ts_wire::{
 
 use crate::grammar::ReasoningGrammar;
 
+/// Internal provenance, assigned by the engine rather than the frontend wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOrigin {
+    /// A client generation request.
+    Business,
+    /// A replica-local forward check, identified without a cross-process clock.
+    Probe {
+        /// Identity of the replica-local check.
+        id: u64,
+        /// Serving generation that owns this check.
+        epoch: crate::health::HealthEpoch,
+    },
+    /// Engine warm-up before the frontend attaches.
+    Startup,
+}
+
+impl RequestOrigin {
+    /// Whether request-level business observability includes this admission.
+    pub fn is_business(self) -> bool {
+        matches!(self, Self::Business)
+    }
+
+    /// Whether this admission is an internal local probe.
+    pub fn is_probe(self) -> bool {
+        matches!(self, Self::Probe { .. })
+    }
+}
+
 /// Why an abort happened, as the frontend sees it (`ABORT_CODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortCode {
@@ -273,6 +301,8 @@ impl StreamOutputTiming {
 /// One admitted request.
 #[derive(Debug, Clone)]
 pub struct RequestState {
+    /// Engine-assigned provenance; never decoded from the frontend.
+    pub origin: RequestOrigin,
     /// Present on requests dispatched with a peer hint.
     pub peer_usage: Option<PeerUsage>,
     /// Prompt token ids.
@@ -417,6 +447,7 @@ impl RequestState {
     ) -> Self {
         let prompt_len = prompt_ids.len() as i64;
         Self {
+            origin: RequestOrigin::Business,
             prompt_len,
             prompt_ids,
             max_new_tokens,

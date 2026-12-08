@@ -48,6 +48,21 @@ Adaptive DSpark confidence and verification feedback use the same admission
 identity, so a reused public RID cannot retain the previous admission’s
 predictions. Retraction preserves confidence for the restored admission.
 
+A D-local probe starts with one explicit seed token at position zero and no
+accepted history. The scheduler grants its ordinary request row, decode permit
+and cache pages and emits the request row once in
+ExecutionPlan.local_decode_initializations. After page copies and zeroing,
+before its first ordinary decode or verify, the device initializes only those
+request rows: zero valid cache lengths, reset runtime stop/candidate flags and
+proposal sentinels, and reseed token-derived history. Target and distinct
+draft backends discard old residency, request workspace and pending recurrent
+replay; Inkling clears remote hydration but keeps its ring, whose reads before
+position zero are masked. MTP clears its cross-round stash because its first
+decode reads it before writing it. Separate execution slots retain the normal
+fresh-slot reset. Sampling and admission-keyed drafter state keep their normal
+preparation. No remote-ready signal, global warmup or second forward path is
+involved.
+
 A retraction keeps the admission identity. A sampler snapshot records whether
 that admission prepared the slot: an image taken before the first local
 prepare contains no previous occupant's payload. Restoring a prepared image

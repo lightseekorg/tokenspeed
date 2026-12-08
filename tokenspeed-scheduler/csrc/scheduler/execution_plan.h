@@ -82,6 +82,11 @@ public:
 
     const std::vector<Operation>& Operations() const { return operations_; }
 
+    // Fresh local D slots: initialize empty-history runtime state after this
+    // plan's cache copies/zeroing and before its ordinary decode forward. CPU
+    // descriptors only; each slot appears once at successful first admission.
+    std::vector<std::int32_t> local_decode_initializations;
+
     // Cache child pages newly assigned in this plan that nothing fills whole
     // (a copy destination or a remote landing's block is left out). Group
     // identity is required because one LCM parent can still contain live

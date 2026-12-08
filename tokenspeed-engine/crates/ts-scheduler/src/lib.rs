@@ -117,6 +117,15 @@ mod ffi {
         max_cached_prefix_tokens: i32,
     }
 
+    /// Preparation for an internal request that executes locally on a PD worker.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LocalProbePlan {
+        /// Run the ordinary prefill path and retire locally.
+        Prefill,
+        /// Admit empty history and consume one seed in ordinary decode/verify.
+        Decode,
+    }
+
     /// The kind of a [`ForwardEvent`].
     #[derive(Debug)]
     enum ForwardEventKind {
@@ -1039,6 +1048,11 @@ mod ffi {
         ) -> Result<()>;
 
         fn submit_requests(scheduler: Pin<&mut Scheduler>, specs: &[RequestSpec]) -> Result<()>;
+        fn submit_local_probe(
+            scheduler: Pin<&mut Scheduler>,
+            spec: &RequestSpec,
+            plan: LocalProbePlan,
+        ) -> Result<()>;
         fn next_execution_plan(
             scheduler: Pin<&mut Scheduler>,
             allow_prefill: bool,
@@ -1174,6 +1188,7 @@ mod ffi {
         ) -> Result<Vec<SharedL2ProxyBlockView>>;
 
         fn plan_forward_batches(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
+        fn plan_local_decode_initializations(plan: &ExecutionPlan) -> Vec<i32>;
         fn plan_completed_prompts(plan: &ExecutionPlan) -> Vec<String>;
         fn plan_needs_device(plan: &ExecutionPlan) -> bool;
         fn plan_has_pages_to_copy(plan: &ExecutionPlan) -> bool;
@@ -1243,11 +1258,11 @@ pub use ffi::{
     BlockTableView, CacheEvent, CacheEventKind, CacheGroupPages, CacheObservation,
     CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, DiskDoneView, DiskOpKind,
     DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent, ForwardEventKind, GdsStatsView,
-    KvEventView, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView,
-    PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PinSampleView,
-    PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView, SchedulerSizes,
-    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView,
-    SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
+    KvEventView, LocalProbePlan, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView,
+    PeerFetchView, PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier,
+    PinSampleView, PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView,
+    SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind,
+    SharedL2OpView, SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
     StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
     StorageStatsView, StorageTickView, TransferBatchView,
 };
@@ -1415,6 +1430,16 @@ impl Scheduler {
     pub fn submit_requests(&mut self, specs: &[RequestSpec]) -> Result<(), cxx::Exception> {
         let _span = profile::span("Scheduler::submit_requests");
         ffi::submit_requests(self.pinned(), specs)
+    }
+
+    /// Submit a local PD probe through its dedicated preparation entry.
+    /// Ordinary request specs cannot select this origin.
+    pub fn submit_local_probe(
+        &mut self,
+        spec: &RequestSpec,
+        plan: LocalProbePlan,
+    ) -> Result<(), cxx::Exception> {
+        ffi::submit_local_probe(self.pinned(), spec, plan)
     }
 
     /// Plan the next round. `allow_prefill` gates the fused role's prefill
@@ -2024,6 +2049,11 @@ pub struct ExecutionPlan(cxx::UniquePtr<ffi::ExecutionPlan>);
 unsafe impl Send for ExecutionPlan {}
 
 impl ExecutionPlan {
+    /// Fresh local D slots to initialize after cache zero/copy, before forward.
+    pub fn local_decode_initializations(&self) -> Vec<i32> {
+        ffi::plan_local_decode_initializations(&self.0)
+    }
+
     /// The model batches, in plan order.
     pub fn forward_batches(&self) -> Vec<ForwardBatchView> {
         let _span = profile::span("ExecutionPlan::forward_batches");

@@ -53,6 +53,11 @@ Request::Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool 
       state_{awaits_bootstrap ? fsm::State{fsm::Bootstrapping{&token_container_, prefix_granularity}}
                               : fsm::State{fsm::Submitted{&token_container_, prefix_granularity}}} {}
 
+Request::Request(const RequestSpec& spec, std::int32_t prefix_granularity, LocalProbePlan plan)
+    : Request(spec, prefix_granularity, /*awaits_bootstrap=*/false) {
+    local_probe_plan_ = plan;
+}
+
 std::span<const std::string> Request::PromptPrefixHashes() {
     return PromptPrefixHashes(submitted_prompt_size_ / prefix_granularity_);
 }

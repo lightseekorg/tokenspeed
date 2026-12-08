@@ -129,6 +129,7 @@ public:
     static constexpr std::int64_t kNoProgressAbortPlans{4096};
 
     void SubmitRequests(const std::vector<RequestSpec>& request_specs);
+    void SubmitLocalProbe(const RequestSpec& spec, LocalProbePlan plan);
     // Install before submission. The scheduler keeps the sink alive through
     // destruction of every request and in-flight slot owner.
     void SetCacheEventSink(std::shared_ptr<CacheEventSink> sink);
@@ -506,6 +507,10 @@ private:
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
                                                              std::int64_t kv_token_limit, std::int32_t yield_tokens);
+    void submitRequests(const std::vector<RequestSpec>& request_specs, std::optional<LocalProbePlan> local_probe_plan);
+    std::optional<DecodeOperation> scheduleLocalDecodeProbe(ExecutionPlan& plan, AdmissionFeedback& feedback,
+                                                            Request& request);
+
     std::optional<fsm::ScheduleDecodeEvent> scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                            Request* request);
 

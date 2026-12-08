@@ -257,10 +257,99 @@ pub(super) fn assert_no_launcher_notification(test: &str, child: impl FnOnce()) 
 }
 
 #[test]
+fn control_panic_publishes_fatal_before_local_cleanup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ts_control::health::{Health, HealthLifecycle};
+
+    struct Cleanup<'a> {
+        health: &'a Health,
+        saw_fatal: &'a AtomicBool,
+    }
+
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.saw_fatal.store(
+                self.health.snapshot().lifecycle == HealthLifecycle::Fatal,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    let health = Arc::new(Health::new(Duration::from_secs(45), Instant::now()));
+    health.mark_serving(Instant::now());
+    let launcher = LauncherFailure {
+        notification: OnceLock::new(),
+        logged: Default::default(),
+        parent: None,
+        health: Mutex::new(None),
+    };
+    launcher.register_health(health.clone());
+    let saw_fatal = AtomicBool::new(false);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _cleanup = Cleanup {
+            health: &health,
+            saw_fatal: &saw_fatal,
+        };
+        let _notice = super::PanicNotice(&launcher);
+        panic!("control thread panic");
+    }));
+    assert!(panicked.is_err());
+    assert!(saw_fatal.load(Ordering::Relaxed));
+    assert!(!health.check(Instant::now()));
+}
+
+#[test]
+fn ordinary_scope_exit_does_not_publish_a_panic_failure() {
+    use ts_control::health::{Health, HealthLifecycle};
+
+    let health = Arc::new(Health::new(Duration::from_secs(45), Instant::now()));
+    health.mark_serving(Instant::now());
+    let launcher = LauncherFailure {
+        notification: OnceLock::new(),
+        logged: Default::default(),
+        parent: None,
+        health: Mutex::new(None),
+    };
+    launcher.register_health(health.clone());
+    {
+        let _notice = super::PanicNotice(&launcher);
+    }
+    // Idle readiness needs compute evidence; this guard only preserves lifecycle.
+    assert_eq!(health.snapshot().lifecycle, HealthLifecycle::Serving);
+}
+
+#[test]
+fn fatal_health_is_published_before_serving_cleanup() {
+    use ts_control::health::{Health, HealthLifecycle};
+
+    let health = Arc::new(Health::new(Duration::from_secs(45), Instant::now()));
+    health.mark_serving(Instant::now());
+    let launcher = LauncherFailure {
+        notification: OnceLock::new(),
+        logged: Default::default(),
+        parent: None,
+        health: Mutex::new(None),
+    };
+    launcher.register_health(health.clone());
+    let error = finish_serving(
+        Err(LoopError::Scheduler("serving failed".to_owned())),
+        &launcher,
+        || {
+            assert_eq!(health.snapshot().lifecycle, HealthLifecycle::Fatal);
+            assert!(!health.check(Instant::now()));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, HostError::Loop(LoopError::Scheduler(_))));
+}
+
+#[test]
 fn cleanup_failure_is_logged_without_replacing_the_serving_error() {
     // No owning launcher in this in-process diagnostic test.
     let launcher = LauncherFailure {
         notification: OnceLock::new(),
+        health: Mutex::new(None),
         logged: Default::default(),
         parent: None,
     };
@@ -292,6 +381,7 @@ fn cleanup_failure_is_logged_without_replacing_the_serving_error() {
 fn cleanup_failure_after_success_still_propagates() {
     let launcher = LauncherFailure {
         notification: OnceLock::new(),
+        health: Mutex::new(None),
         logged: Default::default(),
         parent: None,
     };
@@ -310,6 +400,7 @@ fn reports_keep_distinct_errors_without_repeating_propagated_failures() {
 
     let launcher = LauncherFailure {
         notification: OnceLock::new(),
+        health: Mutex::new(None),
         logged: Default::default(),
         parent: None,
     };

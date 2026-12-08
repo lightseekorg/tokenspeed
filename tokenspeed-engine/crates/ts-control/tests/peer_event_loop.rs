@@ -179,6 +179,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
     LoopConfig {
         in_flight_depth,
         limits: IngressLimits {
+            probe_prefill_tokens: 1,
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),

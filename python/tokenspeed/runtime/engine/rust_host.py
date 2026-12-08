@@ -510,6 +510,8 @@ class HostConfig:
             when the backend normalizes every positive finite top_k.
         max_model_len: The longest request, prompt and output.
         max_req_input_len: The longest prompt.
+        probe_prefill_tokens: Computed rows a local prefill probe must run in
+            one forward to cover every model query-shard rank.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
         lm_head_tp_under_dp: LM-head TP under attention DP, which cannot
@@ -620,6 +622,7 @@ class HostConfig:
     top_k_exclusive_max: int | None
     max_model_len: int
     max_req_input_len: int
+    probe_prefill_tokens: int
     logprob_servability: LogprobServability
     lm_head_tp_under_dp: bool
     stream_interval: int
@@ -1088,7 +1091,8 @@ class HostDataPlane:
     def release(self, rids: list[str], retirement_id: int | None = None) -> None:
         """Forget requests that ended. Their grammar matchers and
         shared-memory features go behind every forward launched before this,
-        the ones that may read them."""
+        the ones that may read them. An explicit retirement fence also proves
+        completion of pending drafting when there are no recurrent slots."""
         requests = [(rid, self._requests.pop(rid)) for rid in rids]
         retirement_slots = []
         if retirement_id is not None:
@@ -1097,7 +1101,7 @@ class HostDataPlane:
                 for _, request in requests
                 if request.replay_slot is not None
             ]
-        if retirement_slots or any(
+        if retirement_id is not None or any(
             request.grammar is not None
             or (
                 request.multimodal_inputs is not None
@@ -1815,6 +1819,7 @@ class HostBootstrap:
                 ).top_k_exclusive_max,
                 max_model_len=max_model_len,
                 max_req_input_len=max_req_input_len,
+                probe_prefill_tokens=specs.probe_prefill_tokens,
                 logprob_servability=LogprobServability.of(
                     server_args,
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,

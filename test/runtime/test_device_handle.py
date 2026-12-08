@@ -388,6 +388,7 @@ def _plan(
     has_peer_fetches=False,
     state_commit_fence=None,
     state_folds=None,
+    local_decode_initializations=(),
 ):
     """A round's ExecutionPlan as ``execute`` reads it — every field the real
     plan exposes, so a fake cannot hide a renamed one. ``pages_to_zero`` is
@@ -416,7 +417,98 @@ def _plan(
         remote_prefill=remote_prefill,
         has_peer_fetches=has_peer_fetches,
         state_commit_fence=state_commit_fence,
+        local_decode_initializations=list(local_decode_initializations),
     )
+
+
+def test_local_decode_first_forward_reads_fresh_state_and_later_steps_keep_progress(
+    monkeypatch,
+):
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+
+    class _Stream:
+        def wait_stream(self, other):
+            pass
+
+    class _Executor(ModelExecutor):
+        def __init__(self):
+            self.device = "cpu"
+            self.device_module = torch.cuda
+            self.execution_stream = _Stream()
+            self.default_stream = _Stream()
+            self.runtime_states = RuntimeStates(4, 16, 16, 1, device="cpu")
+            self.attn_backend = CachePoolBinding()
+            self.draft_attn_backend = None
+            self.drafter = None
+
+        def execute_forward_op(self, *args, **kwargs):
+            # Weights are absent; expose the real state the first model step reads.
+            return self.runtime_states.valid_cache_lengths.clone()
+
+    # This test lacks CUDA streams and a pinned-memory allocator.
+    tensor = torch.tensor
+
+    def unpinned_tensor(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return tensor(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", unpinned_tensor)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    executor = _Executor()
+    executor.runtime_states.valid_cache_lengths.fill_(23)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+
+    first = handle.execute(
+        _plan(local_decode_initializations=[2]),
+        _planned(num_extends=0),
+        cache_ops=(),
+    )
+    assert first.tolist() == [23, 23, 0, 23, 23]
+    executor.runtime_states.valid_cache_lengths[2] = 1
+    second = handle.execute(_plan(), _planned(num_extends=0), cache_ops=())
+    assert second.tolist() == [23, 23, 1, 23, 23]
+
+
+def test_explicit_empty_retirement_waits_for_device_completion():
+    """No recurrent slots still leaves real queued device work to fence."""
+
+    class _Event:
+        ready = False
+
+        def record(self, stream):
+            pass
+
+        def query(self):
+            return self.ready
+
+    event = _Event()
+
+    class _DeviceModule:
+        @staticmethod
+        def Event():
+            return event
+
+        @staticmethod
+        def stream(stream):
+            return nullcontext()
+
+    class _Executor:
+        device = "cpu"
+        device_module = _DeviceModule()
+        execution_stream = object()
+
+        def complete_pending_drafting(self):
+            pass
+
+    # A CPU test substitutes only the unavailable device event and stream.
+    handle = DeviceHandle(_Executor(), fence_l2_transfers_before_forward=False)
+    handle.execute(_plan(), None, cache_ops=(), retirement_id=7)
+
+    assert handle.poll_replay_retirement() == 0
+    event.ready = True
+    assert handle.poll_replay_retirement() == 7
 
 
 class _WriteBackOp:
@@ -1948,6 +2040,7 @@ def test_device_consumes_the_explicit_snapshot_without_reading_plan_cache():
     class Plan:
         def __init__(self):
             self.pages_to_zero = {}
+            self.local_decode_initializations = []
             self.remote_decode = None
             self.remote_prefill = None
             self.state_commit_fence = None

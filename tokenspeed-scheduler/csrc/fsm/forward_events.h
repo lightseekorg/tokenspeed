@@ -102,6 +102,24 @@ private:
     bool awaits_result_{false};
 };
 
+// A local D probe starts with a sampled seed and no computed history. Its
+// first admission still owns ordinary pages, a request row and a decode permit.
+struct ScheduleLocalDecodeEvent : InvalidTransitionHandler<ScheduleLocalDecodeEvent> {
+    using InvalidTransitionHandler<ScheduleLocalDecodeEvent>::operator();
+    ScheduleLocalDecodeEvent(ForwardResources resources, std::int32_t decode_input_tokens)
+        : resources_{std::move(resources)}, decode_input_tokens_{decode_input_tokens} {}
+
+    Decoding operator()(Submitted&& state) {
+        resources_.token_container = state.TokenContainerPtr();
+        resources_.prefix_granularity = state.PrefixGranularity();
+        return Decoding{std::move(resources_), decode_input_tokens_};
+    }
+
+private:
+    ForwardResources resources_;
+    std::int32_t decode_input_tokens_;
+};
+
 struct ScheduleDecodeEvent : InvalidTransitionHandler<ScheduleDecodeEvent> {
     using InvalidTransitionHandler<ScheduleDecodeEvent>::operator();
 

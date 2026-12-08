@@ -401,6 +401,18 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.reset_request_workspace(request_slots, stream=stream)
 
+    def initialize_local_decode_slots(
+        self, request_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        """Discard state that a new zero-history decode must never consume.
+
+        Cache pages have already been prepared by the scheduler's plan.
+        Broadcast to children; stateful nodes clear only the selected slots'
+        replay or remote-hydration metadata before the ordinary first forward.
+        """
+        for child in self.child_backends():
+            child.initialize_local_decode_slots(request_slots, stream=stream)
+
     def deferred_decode_state_groups(self) -> frozenset[str]:
         """State groups whose decode state reaches the live block only when
         this node commits it at a request's end or a retraction.

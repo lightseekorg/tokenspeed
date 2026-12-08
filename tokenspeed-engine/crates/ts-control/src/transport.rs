@@ -33,17 +33,19 @@
 //! reply comes back: the loop sees only its own operations. The loop answers
 //! each kind of operation in the order it received them, so the transport
 //! keeps, per kind, who asked for each one in that order.
+//! Health checks join an independently timed forward check on the I/O runtime.
+//! Waiting for a probe never blocks reception of ordinary business input.
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use tokio::runtime::Runtime;
 use ts_wire::{
-    control::ControlReplySlim,
+    control::{CheckHealthReqOutput, ControlReplySlim},
     decode_frames, encode_frames,
     frames::{REQ_TYPE_CONTROL, REQ_TYPE_ENCODE},
     handshake::{STATUS_HELLO, STATUS_READY},
@@ -59,6 +61,7 @@ use crate::{
     calls::{self, FLUSH_RETRY_INTERVAL},
     encode::Intake,
     event_loop::{Frontend, Load},
+    health::Health,
     output::StreamedOutput,
 };
 
@@ -176,6 +179,68 @@ impl Outgoing {
 
 type OutgoingSender = tokio::sync::mpsc::UnboundedSender<Outgoing>;
 
+/// Intercept health on native I/O. Each caller waits asynchronously while the
+/// shared check owns one original deadline and at most one probe per replica.
+fn intercept_health(
+    request: EngineRequest,
+    health: &Option<Arc<Health>>,
+    outputs: &OutgoingSender,
+    engine_index: u16,
+) -> Option<EngineRequest> {
+    match request {
+        EngineRequest::Call(call) if call.method == "check_health" => {
+            let health = health.clone();
+            let outputs = outputs.clone();
+            tokio::spawn(async move {
+                let (success, message) = if call.args.is_empty() {
+                    (
+                        match health {
+                            Some(health) => health.check_forward().await,
+                            None => false,
+                        },
+                        None,
+                    )
+                } else {
+                    (false, Some("check_health takes no arguments".to_owned()))
+                };
+                let reply = EngineOutput::ControlReply(ControlReplySlim {
+                    call_id: call.call_id,
+                    success,
+                    message,
+                    engine_index: i64::from(engine_index),
+                });
+                let _ = outputs.send(Outgoing::Frames(reply.to_frames()));
+            });
+            None
+        }
+        EngineRequest::Control(request)
+            if matches!(request.as_ref(), ControlRequest::CheckHealth(_)) =>
+        {
+            let ControlRequest::CheckHealth(request) = *request else {
+                unreachable!("health request");
+            };
+            let health = health.clone();
+            let outputs = outputs.clone();
+            tokio::spawn(async move {
+                let success = match health {
+                    Some(health) => health.check_forward().await,
+                    None => false,
+                };
+                let reply = EngineOutput::Control(Box::new(ControlOutput::CheckHealth(
+                    CheckHealthReqOutput {
+                        rid: request.rid,
+                        http_worker_ipc: request.http_worker_ipc,
+                        success,
+                    },
+                )));
+                let _ = outputs.send(Outgoing::Frames(reply.to_frames()));
+            });
+            None
+        }
+        request => Some(request),
+    }
+}
+
 /// Push every message from the returned channel on `output`, as engine
 /// `engine_index`'s.
 fn spawn_output(runtime: &Runtime, mut output: PushSocket, engine_index: u16) -> OutgoingSender {
@@ -248,11 +313,41 @@ impl EngineTransport {
         ready: EngineCoreReadyResponse,
         init_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::connect_inner(handshake_address, engine_index, ready, init_timeout, None)
+    }
+
+    /// Connect and register as in [`Self::connect`], sharing forward-health
+    /// evidence and bounded probe ownership with the control loop.
+    pub fn connect_with_health(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        health: Arc<Health>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_inner(
+            handshake_address,
+            engine_index,
+            ready,
+            init_timeout,
+            Some(health),
+        )
+    }
+
+    fn connect_inner(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        health: Option<Arc<Health>>,
+    ) -> Result<Self, TransportError> {
         let runtime = runtime("ts-transport")?;
         let (mut input, output) =
             runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
 
         let (request_tx, requests) = mpsc::channel();
+        let outputs = spawn_output(&runtime, output, engine_index);
+        let health_outputs = outputs.clone();
         runtime.spawn(async move {
             loop {
                 let frames = match input.recv().await {
@@ -264,6 +359,9 @@ impl EngineTransport {
                 };
                 match EngineRequest::from_frames(&frames) {
                     Ok(request) => {
+                        let Some(request) = intercept_health(request, &health, &health_outputs, engine_index) else {
+                            continue;
+                        };
                         if request_tx.send(request).is_err() {
                             return;
                         }
@@ -274,7 +372,6 @@ impl EngineTransport {
                 }
             }
         });
-        let outputs = spawn_output(&runtime, output, engine_index);
         Ok(Self {
             engine_index,
             requests,

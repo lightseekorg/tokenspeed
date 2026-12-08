@@ -64,7 +64,7 @@ use ts_metrics::{DiskMetrics, EngineMetrics, L3Metrics};
 use ts_pd::{EmbeddingItem, EmbeddingReceiver, LandedItems, PdError, PdEvent, TransferPeer};
 use ts_scheduler::{
     profile, CacheEvent, CacheOpKind, ExecutionPlan, ForwardBatchView, ForwardEvent,
-    ForwardEventKind, Scheduler, SchedulerSizes, StorageRound, StorageTickView,
+    ForwardEventKind, LocalProbePlan, Scheduler, SchedulerSizes, StorageRound, StorageTickView,
 };
 use ts_wire::{
     control::{FlushCacheReqOutput, ProfileReqOutput},
@@ -78,9 +78,11 @@ use crate::{
     control::{self, ControlConfig, Controls, Drain, Effect},
     disk::{DiskError, DiskTier},
     eplb::{self, InternalOp, SlotMoves},
+    forward_health::{self, Command as HealthCommand, ForwardHealth},
     grammar::{
         self as grammar_cache, GrammarKey, Grammars, InvalidGrammar, Lookup, ThinkingBudgetTokens,
     },
+    health::{Health, HealthLifecycle},
     ingress::{self, Admission, Admitted, Constraint, IngressLimits},
     kv_events::KvEventPublisher,
     l3::{L3Error, Tier},
@@ -90,7 +92,7 @@ use crate::{
     },
     peer::{Peer, PeerError},
     relay::{self, RelayError},
-    request::RequestGrammar,
+    request::{RequestGrammar, RequestOrigin},
     request_stats::PdTimings,
     shared_l2::{Pool, PoolClient, PoolError},
 };
@@ -722,6 +724,15 @@ struct ReplayRetirements {
     completed: u64,
 }
 
+struct InFlight<P> {
+    batch: ForwardBatchView,
+    input_logprobs: Option<InputLogprobPlan>,
+    pending: P,
+    /// The dispatch epoch and admission IDs in batch row order.
+    health: Option<(u64, Vec<u64>)>,
+    origins: Vec<RequestOrigin>,
+}
+
 /// One rank's scheduling loop.
 pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// Held for the whole round. A peer holder's endpoint answers from the
@@ -734,6 +745,10 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     data_plane: D,
     frontend: F,
     outputs: OutputProcessor,
+    forward_health: Option<ForwardHealth>,
+    startup_origin: bool,
+    stopping: bool,
+    replay_fences_required: bool,
     config: LoopConfig,
     ranks: Ranks,
     transfer: Option<Box<dyn TransferPeer + Send>>,
@@ -763,7 +778,10 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The token-history rows' owners, for a model that reads them.
     history: Option<HistoryRows>,
     /// Dispatched forwards, oldest first, with the prompt rows each gathers.
-    in_flight: VecDeque<(ForwardBatchView, Option<InputLogprobPlan>, D::Pending)>,
+    in_flight: VecDeque<InFlight<D::Pending>>,
+    health: Option<Arc<Health>>,
+    /// Evidence from a commit awaiting this round's scheduler feedback.
+    committed_business_success: Option<(u64, Instant)>,
     /// Forwards queued on the device and forwards whose results came back.
     forwards_dispatched: u64,
     forwards_completed: u64,
@@ -853,6 +871,9 @@ struct Relayed {
     peer_reports: Vec<Vec<u8>>,
     /// Most recent replay fence every replica member has completed.
     replay_completed: Option<u64>,
+    health_command: Option<HealthCommand>,
+    health_retired: bool,
+    health_failed: bool,
 }
 
 impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
@@ -879,10 +900,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|(limit, timeout)| {
                 crate::epd_admission::Gate::new(limit, timeout, ranks.replica.index() == 0)
             });
-        let replay_retirements = data_plane
-            .replay_retirement_enabled()
-            .then(ReplayRetirements::default);
+        let replay_fences_required = data_plane.replay_retirement_enabled();
+        let replay_retirements = replay_fences_required.then(ReplayRetirements::default);
         Self {
+            forward_health: None,
+            startup_origin: false,
+            stopping: false,
+            replay_fences_required,
             controls: Controls::new(config.controls.clone()),
             batch_logger: BatchLogger::new(config.batch_log.clone()),
             history: config
@@ -911,6 +935,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             grammar_queue: Vec::new(),
             last_prefix_hits: Default::default(),
             in_flight: VecDeque::new(),
+            health: None,
+            committed_business_success: None,
             forwards_dispatched: 0,
             forwards_completed: 0,
             copies_confirmed_at: None,
@@ -940,10 +966,80 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
     }
 
+    /// Publish this rank's progress to its transport. The host enters serving
+    /// after warm-up and frontend registration.
+    pub fn attach_health(&mut self, health: Arc<Health>) {
+        self.forward_health = Some(ForwardHealth::new(
+            health.clone(),
+            self.ranks.mesh.rank(),
+            self.outputs.role(),
+        ));
+        self.replay_retirements
+            .get_or_insert_with(ReplayRetirements::default);
+        self.health = Some(health);
+    }
+
+    fn begin_health_maintenance(&self) {
+        if let Some(health) = &self.health {
+            if health.snapshot().lifecycle == HealthLifecycle::Serving {
+                health.begin_maintenance();
+            }
+        }
+    }
+
+    fn health_maintenance(&self) -> bool {
+        self.controls.admit_blocked()
+            || self.controls.releasing_or_released()
+            || self.controls.reload_pending()
+            || self.cache_clear_started.is_some()
+            || self.collective_resume_pending
+    }
+
+    fn observe_business_work(&self) {
+        if let Some(health) = &self.health {
+            health.observe_work(Instant::now(), true);
+        }
+    }
+
+    fn business_work(&self, reported_sizes: Option<&SchedulerSizes>) -> bool {
+        if self
+            .in_flight
+            .iter()
+            .any(|flight| flight.origins.iter().any(|origin| origin.is_business()))
+            || !self.grammar_queue.is_empty()
+            || !self.withheld.is_empty()
+            || self.epd_gate.as_ref().is_some_and(|gate| gate.has_ready())
+        {
+            return true;
+        }
+        if self.outputs.num_business_running() == 0 {
+            return false;
+        }
+        // Remote-only waits cannot produce a local model commit. Once D
+        // receives KV, the ready/decoding request counts as local work.
+        // P no longer owes a forward once its final prompt chunk committed.
+        if self.outputs.role() == crate::output::Role::Plain {
+            return true;
+        }
+        let sizes = reported_sizes
+            .cloned()
+            .unwrap_or_else(|| self.scheduler.sizes());
+        if self.outputs.role() == crate::output::Role::Decode {
+            sizes.waiting > 0 || sizes.running > 0
+        } else {
+            sizes.waiting > 0
+                || self.outputs.unfinished_business_prompts()
+                    > sizes.bootstrapping + self.staged.len()
+        }
+    }
+
     /// Run rounds until a stop is requested on the rank that decides for the
     /// others, or something fails.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), LoopError> {
         while !self.round(stop.load(Ordering::Relaxed))? {}
+        if let Some(health) = &self.forward_health {
+            health.health.begin_maintenance();
+        }
         Ok(())
     }
 
@@ -963,6 +1059,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         phases: Vec<Vec<EngineRequest>>,
         stop: &AtomicBool,
     ) -> Result<bool, LoopError> {
+        self.startup_origin = true;
         for requests in phases {
             let mut submitted = if self.owns_frontend() {
                 requests
@@ -992,7 +1089,225 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             self.startup_cache_clear = false;
         }
+        self.startup_origin = false;
         Ok(false)
+    }
+
+    /// Lifecycle snapshots change before work that may wait on the device.
+    /// Only completed restoration starts a new generation with empty evidence.
+    fn update_health_lifecycle(&self) {
+        let Some(health) = &self.forward_health else {
+            return;
+        };
+        let available = !self.startup_origin
+            && !self.stopping
+            && !self.controls.admit_blocked()
+            && !self.controls.releasing_or_released()
+            && !self.collective_resume_pending
+            && self.cache_clear_started.is_none();
+        match (health.health.snapshot().lifecycle, available) {
+            (HealthLifecycle::Serving, false) => health.health.begin_maintenance(),
+            (HealthLifecycle::Maintenance, true) => {
+                health.health.mark_serving(Instant::now());
+            }
+            _ => {}
+        }
+    }
+
+    /// Prepare or cancel an internal admission at a replica-identical boundary.
+    /// A cancellation suppresses this round's forwards and feeds Abort through
+    /// the ordinary tail after older dispatched rows have committed.
+    fn apply_health_command(
+        &mut self,
+        command: Option<HealthCommand>,
+        released: &mut Vec<String>,
+    ) -> Result<Option<String>, LoopError> {
+        let Some(command) = command else {
+            return Ok(None);
+        };
+        let Some(health) = self.forward_health.as_mut() else {
+            return Err(LoopError::Control(
+                "replica health configuration differs across ranks".to_owned(),
+            ));
+        };
+        match command {
+            HealthCommand::Cancel { id } => {
+                let Some(probe) = health.active.as_mut().filter(|probe| probe.id == id) else {
+                    return Ok(None);
+                };
+                probe.failed = true;
+                probe.cancelled = true;
+                let rid = probe.rid.clone();
+                if probe.admission == 0 {
+                    return Ok(None);
+                }
+                if let Some(state) = self.outputs.state(&rid) {
+                    let expected_origin = RequestOrigin::Probe {
+                        id: probe.id,
+                        epoch: probe.epoch,
+                    };
+                    if state.admission != probe.admission || state.origin != expected_origin {
+                        return Err(LoopError::Control(
+                            "a private probe routing key changed admission before retirement"
+                                .to_owned(),
+                        ));
+                    }
+                    self.outputs.mark_abort(&rid, false);
+                    let committed = self.outputs.reap_unscheduled(&rid);
+                    released.extend(committed.released);
+                }
+                Ok(Some(rid))
+            }
+            HealthCommand::Start { id, epoch } => {
+                health.begin(id, epoch);
+                let snapshot = health.health.snapshot();
+                let available = snapshot.lifecycle == HealthLifecycle::Serving
+                    && snapshot.epoch == epoch
+                    && !self.startup_origin
+                    && !self.stopping
+                    && self.cache_clear_started.is_none()
+                    && !self.controls.admit_blocked()
+                    && !self.controls.releasing_or_released()
+                    && !self.collective_resume_pending;
+                let admission = available
+                    .then(|| health.admission(&self.config.limits, self.outputs.role()))
+                    .flatten();
+                let Some(mut admission) = admission else {
+                    let probe = health.active.as_mut().expect("started above");
+                    probe.failed = true;
+                    probe.released = true;
+                    health.note_admission_failed();
+                    return Ok(None);
+                };
+                if self.outputs.state(&admission.rid).is_some()
+                    || self.scheduler.request_token_size(&admission.rid) >= 0
+                {
+                    let probe = health.active.as_mut().expect("started above");
+                    probe.failed = true;
+                    probe.released = true;
+                    health.note_admission_failed();
+                    return Ok(None);
+                }
+                self.outputs.assign_admission(&mut admission.state);
+                admission.spec.admission_id = admission.state.admission;
+                health.active.as_mut().expect("started above").admission =
+                    admission.state.admission;
+                self.data_plane.admit(std::slice::from_ref(&admission))?;
+                let rid = admission.rid.clone();
+                self.outputs.register(rid.clone(), admission.state);
+                let submitted = match self.outputs.role() {
+                    crate::output::Role::Plain => self.scheduler.submit_requests(&[admission.spec]),
+                    crate::output::Role::Prefill => self
+                        .scheduler
+                        .submit_local_probe(&admission.spec, LocalProbePlan::Prefill),
+                    crate::output::Role::Decode => self
+                        .scheduler
+                        .submit_local_probe(&admission.spec, LocalProbePlan::Decode),
+                };
+                if let Err(error) = submitted {
+                    health.active.as_mut().expect("started above").failed = true;
+                    let failed = self.outputs.fail_unscheduled(
+                        &rid,
+                        &format!("Local probe admission failed: {}", error.what()),
+                        None,
+                    );
+                    released.extend(failed.released);
+                    health.note_admission_failed();
+                } else {
+                    health.note_admitted();
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Before planning an unstarted probe, let every replica member finish
+    /// admission and the round's blocking head work. The owner then checks its
+    /// native deadline and broadcasts an irrevocable permission for this round.
+    /// If the scheduler does not select the probe, the next round needs another
+    /// permission. Normal DP and device-queue delays after selection belong to
+    /// that submitted round and keep its ordinary retirement ownership.
+    fn permit_probe_round(
+        &mut self,
+        released: &mut Vec<String>,
+    ) -> Result<Option<String>, LoopError> {
+        let Some(health) = self
+            .forward_health
+            .as_ref()
+            .filter(|health| health.needs_start_permission())
+        else {
+            return Ok(None);
+        };
+        let id = health
+            .active
+            .as_ref()
+            .expect("a pending probe has an admission")
+            .id;
+        let replica = &self.ranks.replica;
+        if replica.size() > 1 {
+            // Probe-only readiness, before the owner's monotonic decision: a
+            // slow follower must not inherit a permit chosen while it was still
+            // preparing its admission, gate, storage, or shared-L2 work.
+            self.ranks.mesh.all_gather(replica, &[])?;
+        }
+        let owner = self.owns_frontend();
+        let permitted = owner
+            && self
+                .forward_health
+                .as_ref()
+                .expect("configured above")
+                .permit_start_round();
+        let permitted = if replica.size() == 1 {
+            permitted
+        } else {
+            let payload = if owner {
+                vec![u8::from(permitted)]
+            } else {
+                Vec::new()
+            };
+            let payload = self.ranks.mesh.broadcast(replica, 0, payload)?;
+            let [permitted] = payload.as_slice() else {
+                return Err(RelayError::Truncated.into());
+            };
+            *permitted != 0
+        };
+        if permitted {
+            return Ok(None);
+        }
+        self.apply_health_command(Some(HealthCommand::Cancel { id }), released)
+    }
+
+    /// Scheduler ownership, old rows and forward-queue release all have to
+    /// retire. The normal replica relay intersects this observation.
+    fn health_retirement_status(&self) -> Option<(bool, bool)> {
+        let probe = self.forward_health.as_ref()?.active.as_ref()?;
+        if probe.admission == 0 {
+            return Some((probe.released, true));
+        }
+        let rows_pending = self.in_flight.iter().any(|flight| {
+            flight.origins.iter().any(|origin| {
+                *origin
+                    == RequestOrigin::Probe {
+                        id: probe.id,
+                        epoch: probe.epoch,
+                    }
+            })
+        });
+        let fence_completed = probe
+            .retirement
+            .zip(self.replay_retirements.as_ref())
+            .is_some_and(|(id, fences)| fences.completed >= id);
+        let ready = probe.released
+            && fence_completed
+            && !rows_pending
+            && self.outputs.state(&probe.rid).is_none()
+            && self.scheduler.request_token_size(&probe.rid) < 0;
+        let completed = match self.outputs.role() {
+            crate::output::Role::Plain => probe.prefill_completed && probe.decode_completed,
+            crate::output::Role::Prefill => probe.prefill_completed,
+            crate::output::Role::Decode => probe.decode_completed,
+        };
+        Some((ready, probe.failed || !completed))
     }
 
     /// The frontend, for attaching one after [`Self::warm_up`].
@@ -1014,6 +1329,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     fn idle(&self) -> bool {
         self.cache_clear_started.is_none()
+            && self
+                .forward_health
+                .as_ref()
+                .is_none_or(|health| health.active.is_none())
             && self.requests_idle()
             && !self.scheduler.storage_progress_pending()
     }
@@ -1130,7 +1449,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// One round, with this rank's stop request. Returns whether the ranks
     /// agreed to stop after it.
     pub fn round(&mut self, stop_requested: bool) -> Result<bool, LoopError> {
-        self.round_with(stop_requested, Vec::new())
+        let result = self.round_with(stop_requested, Vec::new());
+        if result.is_err() {
+            if let Some(health) = &self.health {
+                health.mark_fatal();
+            }
+        }
+        result
     }
 
     /// A round whose replica-first member also receives `submitted`, the
@@ -1142,6 +1467,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<bool, LoopError> {
         if self.mixed_peer_memory.is_none() {
             self.check_memory_participation()?;
+        }
+        if stop_requested {
+            self.stopping = true;
+            self.begin_health_maintenance();
         }
         // Hand off to a waiting peer servicer even in rounds with no device,
         // transfer, collective, or frontend wait. With no waiter this costs
@@ -1158,7 +1487,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let wait = (submitted.is_empty()
                 && (self.idle() || self.waiting_for_embeddings())
                 && self.dp_idle)
-                .then_some(IDLE_WAIT);
+                .then(|| {
+                    self.health
+                        .as_ref()
+                        .map_or(IDLE_WAIT, |health| health.idle_wait(IDLE_WAIT))
+                });
             let _span = profile::span("Frontend::receive");
             let mut received = submitted;
             let frontend = &mut self.frontend;
@@ -1173,6 +1506,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Nothing reaches a rank whose frontend is gone: it stops as on a
         // stop request, so every rank stops after this round.
         let stop_requested = stop_requested || self.frontend.closed();
+        if stop_requested {
+            self.begin_health_maintenance();
+        }
+        if received
+            .iter()
+            .any(|request| matches!(request, EngineRequest::Add(_)))
+        {
+            self.observe_business_work();
+        }
         let storage_report = self
             .l3
             .as_ref()
@@ -1180,6 +1522,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .or_else(|| self.disk.as_ref().map(DiskTier::report));
         let peer_report = self.peer.as_mut().map(Peer::report);
         let replay_completed = self.poll_replay_retirements()?;
+        let has_business = self.business_work(None)
+            || received
+                .iter()
+                .any(|request| matches!(request, EngineRequest::Add(_)));
+        let health_command = if self.owns_frontend() {
+            self.forward_health
+                .as_mut()
+                .and_then(|health| health.command(has_business))
+        } else {
+            None
+        };
         let Relayed {
             mut stop,
             messages,
@@ -1187,14 +1540,32 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             storage_reports,
             peer_reports,
             replay_completed,
+            health_command,
+            health_retired,
+            health_failed,
         } = self.relay(
             stop_requested,
             received,
             storage_report,
             peer_report,
             replay_completed,
+            health_command,
         )?;
+        if stop {
+            self.begin_health_maintenance();
+        }
+        if !self.owns_frontend()
+            && messages
+                .iter()
+                .any(|request| matches!(request, EngineRequest::Add(_)))
+        {
+            self.observe_business_work();
+        }
         let mut busy = self.agree_replay_retirements(replay_completed) || !messages.is_empty();
+        let role = self.outputs.role();
+        if let Some(health) = self.forward_health.as_mut() {
+            health.finish(health_retired, health_failed, role);
+        }
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&peer_reports)?;
@@ -1213,6 +1584,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Every round on every rank, so the attention-DP ranks agree on the
         // flushes and weight operations they run together.
         let (memory_resident, release_pending, nccl_release_pending) = self.gate()?;
+        if !memory_resident {
+            self.begin_health_maintenance();
+        }
         if release_pending && self.config.controls.replica_memory_transitions {
             // The gate may have just started a release drain.
             self.apply_pause_transitions(&mut outputs, &mut released)?;
@@ -1221,9 +1595,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.data_plane.finish_memory_resume()?;
             self.collective_resume_pending = false;
         }
+        self.update_health_lifecycle();
+        let health_cancelled = self.apply_health_command(health_command, &mut released)?;
         let forward_allowed = memory_resident
             && !self.controls.forward_blocked()
-            && self.cache_clear_started.is_none();
+            && self.cache_clear_started.is_none()
+            && health_cancelled.is_none();
 
         // The storage tick and the cache-op acknowledgments advance at the
         // head of the round, so this round's plan sees them.
@@ -1276,7 +1653,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             let cache_ops = plan.cache_ops();
             self.cache_ops.dispatched(&cache_ops);
-            let retirement_id = if self.replay_retirements.is_some()
+            let retirement_id = if self.replay_fences_required
                 && cache_ops
                     .iter()
                     .any(|op| op.kind == CacheOpKind::SnapshotStore)
@@ -1341,6 +1718,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             )?;
             self.poll_transfers(&mut events, &mut outputs, &mut released)?;
         }
+        if let Some(rid) = health_cancelled {
+            events.push(pd_event(ForwardEventKind::Abort, &rid, -1));
+        }
         // The forward-result feedback point: everything committed this round
         // reaches the scheduler before the next round plans.
         if !events.is_empty() {
@@ -1372,11 +1752,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             || !outputs.is_empty()
             || !released.is_empty();
         if !released.is_empty() {
-            let retirement_id = self.issue_replay_retirement();
+            let probe_released = self
+                .forward_health
+                .as_ref()
+                .and_then(|health| health.active.as_ref())
+                .is_some_and(|probe| released.contains(&probe.rid));
+            let retirement_id = if self.replay_fences_required || probe_released {
+                self.issue_replay_retirement()
+            } else {
+                None
+            };
             self.data_plane.release(&released, retirement_id)?;
+            if let Some(health) = self.forward_health.as_mut() {
+                health.released(&released, retirement_id);
+            }
         }
-        if self.owns_frontend() {
-            let sizes = self.scheduler.sizes();
+        let reported_sizes = self.owns_frontend().then(|| self.scheduler.sizes());
+        if let Some(sizes) = &reported_sizes {
             let load = Load {
                 num_running: self.outputs.num_running() as i64,
                 num_waiting: sizes.waiting as i64,
@@ -1402,6 +1794,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
+        if let Some(health) = &self.health {
+            let now = Instant::now();
+            let committed = self.committed_business_success.take();
+            if stop || !memory_resident || self.health_maintenance() {
+                self.begin_health_maintenance();
+            } else {
+                if health.snapshot().lifecycle == HealthLifecycle::Maintenance {
+                    health.mark_serving(now);
+                }
+                if let Some((epoch, completed_at)) = committed {
+                    health.record_business_success(epoch, completed_at);
+                }
+                health.observe_work(now, self.business_work(reported_sizes.as_ref()));
+            }
+        }
         let replies = self.controls.take_replies();
         busy |= !replies.is_empty();
         for reply in replies {
@@ -1410,6 +1817,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         drop(round_span);
         if busy {
             held_spans.keep();
+        }
+        if let Some(health) = &self.health {
+            health.heartbeat(Instant::now());
         }
         Ok(stop)
     }
@@ -1426,6 +1836,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         allow_prefill: bool,
     ) -> Result<bool, LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
+        if let Some(rid) = self.permit_probe_round(released)? {
+            // No plan has been built, so there is no scheduled row to roll back.
+            // Reap queued work through the ordinary tail, after older real rows.
+            self.commit_down_to(0, events, outputs, released)?;
+            events.push(pd_event(ForwardEventKind::Abort, &rid, -1));
+            self.record_scheduler_metrics(None, &[], 0);
+            let dp = self.dp_round(None, stop, false)?;
+            let forwarded = dp.as_ref().is_some_and(|dp| dp.idle_forward);
+            if let Some(dp) = dp.filter(|dp| dp.idle_forward) {
+                if self.copies_confirmed_at.is_none() {
+                    let data_plane = &mut self.data_plane;
+                    ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.idle_forward(&dp))?;
+                } else {
+                    self.data_plane.idle_forward(&dp)?;
+                }
+            }
+            self.note_forward(forwarded)?;
+            return Ok(true);
+        }
         let plan = self
             .scheduler
             .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
@@ -1464,7 +1893,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.cache_ops.dispatched(&cache_ops);
         self.dispatch_peer(&plan);
         let aborts = plan.aborts();
-        let retirement_id = if self.replay_retirements.is_some()
+        let retirement_id = if self.replay_fences_required
             && (!aborts.is_empty()
                 || cache_ops
                     .iter()
@@ -1482,9 +1911,31 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .into_iter()
             .next()
             .filter(|batch| !batch.request_ids.is_empty());
+        // Capture admission provenance before a dispatch dependency commits
+        // older rows: an eager grammar can finish and remove these same RIDs.
+        let forward_rows = forward.as_ref().map(|batch| {
+            batch
+                .request_ids
+                .iter()
+                .map(|rid| {
+                    self.outputs
+                        .state(rid)
+                        .map_or((0, RequestOrigin::Business), |state| {
+                            (state.admission, state.origin)
+                        })
+                })
+                .collect::<Vec<_>>()
+        });
         if collect_pd_timings {
             if let Some(batch) = &forward {
                 self.outputs.mark_planned(&batch.request_ids, false);
+            }
+        }
+        if let (Some(health), Some(batch)) = (self.forward_health.as_mut(), forward.as_ref()) {
+            for rid in &batch.request_ids {
+                if let Some(state) = self.outputs.state(rid) {
+                    health.mark_planned(rid, state.admission, state.origin);
+                }
             }
         }
         // Keep `self.scheduler` locked for coordinated peers and whenever
@@ -1494,6 +1945,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let dp_unlock = self.peer.as_ref().is_some_and(Peer::lends_scheduler)
             && !has_device_copies
             && self.copies_confirmed_at.is_none();
+        if forward_rows
+            .as_ref()
+            .is_some_and(|rows| rows.iter().any(|(_, origin)| origin.is_business()))
+        {
+            self.observe_business_work();
+        }
         let dp = self.dp_round(forward.as_ref(), stop, dp_unlock)?;
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
             // Padding for a peer is not a local request batch.
@@ -1566,6 +2023,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let device_work = plan.needs_device() || idle_forward || retirement_id.is_some();
         if device_work {
             let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
+            let health = forward.as_ref().and_then(|_| {
+                self.health.as_ref().map(|health| {
+                    let admissions = forward_rows
+                        .as_ref()
+                        .expect("forward provenance")
+                        .iter()
+                        .map(|(admission, _)| *admission)
+                        .collect();
+                    (health.epoch(), admissions)
+                })
+            });
             let executed = if copies_clear
                 && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
             {
@@ -1583,7 +2051,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 // The batch itself waits for its commit: nothing below reads it.
                 let batch = forward.take().expect("a pending forward has a batch");
                 let input_logprobs = logprobs.and_then(|plan| plan.input);
-                self.in_flight.push_back((batch, input_logprobs, pending));
+                self.in_flight.push_back(InFlight {
+                    batch,
+                    input_logprobs,
+                    pending,
+                    health,
+                    origins: forward_rows
+                        .as_ref()
+                        .expect("forward provenance")
+                        .iter()
+                        .map(|(_, origin)| *origin)
+                        .collect(),
+                });
                 self.forwards_dispatched += 1;
                 forwarded = true;
                 queued = true;
@@ -2703,6 +3182,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             ready => ready,
         };
         if let Some(op) = &ready {
+            if control::is_weight_load(op) {
+                self.begin_health_maintenance();
+            }
             want_flush |= control::wants_flush(op);
         }
         if !want_flush && !self.startup_cache_clear {
@@ -2850,6 +3332,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let peer_kv = tags.iter().any(|tag| tag == "kv_cache")
             && self.peer.as_ref().is_some_and(Peer::follows_memory);
         if call.release {
+            self.begin_health_maintenance();
             if peer_kv {
                 self.peer.as_mut().expect("memory peer").pause_for_memory();
                 self.peer_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
@@ -3112,6 +3595,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .tags
                 .as_deref()
                 .expect("queued resume has normalized tags");
+            self.begin_health_maintenance();
             self.data_plane.resume_memory(tags)?;
             tracing::info!(?tags, "memory resumed");
             self.controls.finish_resume(tags);
@@ -3128,6 +3612,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     .to_owned(),
             ),
             _ => {
+                if control::is_weight_load(&op) {
+                    self.begin_health_maintenance();
+                }
                 let (local, message) = self.data_plane.update_weights(&op)?;
                 let agreed = self.converge(local)?;
                 let message = if local && !agreed {
@@ -3149,6 +3636,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // commits usability until that final result also converged.
             let agreed = self.converge(success)?;
             self.data_plane.commit_weight_update(agreed)?;
+            if !agreed {
+                if let Some(health) = &self.health {
+                    health.mark_fatal();
+                }
+            }
             agreed
         } else {
             success
@@ -3266,6 +3758,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     .to_owned(),
             ));
         }
+        self.begin_health_maintenance();
         let (local, message) = self.data_plane.reload_forward(op)?;
         let agreed = self.converge(local)?;
         Ok(if local && !agreed {
@@ -3648,6 +4141,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     fn apply_memory_transition(&mut self, tags: &[String], release: bool) -> Result<(), LoopError> {
+        self.begin_health_maintenance();
         // A device failure reaches the launcher before cleanup. Peers must
         // never publish success while they wait for the failed rank.
         let done = if release {
@@ -3765,7 +4259,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             ControlRequest::Profile(profile) => Some(profile.clone()),
             _ => None,
         };
-        match self.controls.handle(request, refusal) {
+        let effect = self.controls.handle(request, refusal);
+        if self.health_maintenance() {
+            self.begin_health_maintenance();
+        }
+        match effect {
             Effect::DemoteSessions(ids, ended) => {
                 let changed = self.scheduler.demote_sessions(&ids, ended);
                 // All mirrored schedulers must apply the metadata mutation before
@@ -3872,6 +4370,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }));
             }
             Effect::ResumeMemory(tags) => {
+                self.begin_health_maintenance();
                 self.data_plane.resume_memory(&tags)?;
                 tracing::info!(?tags, "memory resumed");
                 self.controls.finish_resume(&tags);
@@ -3891,6 +4390,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         storage_report: Option<Vec<u8>>,
         peer_report: Option<Vec<u8>>,
         mut replay_completed: Option<u64>,
+        health_command: Option<HealthCommand>,
     ) -> Result<Relayed, LoopError> {
         let decisions = if self.owns_frontend() {
             self.epd_gate
@@ -3900,6 +4400,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             Vec::new()
         };
+        let local_health = self.health_retirement_status();
+        let mut health_retired = local_health.is_none_or(|status| status.0);
+        let mut health_failed = local_health.is_some_and(|status| status.1);
+        // Start and finish change active ownership in the same round on every
+        // replica member, including failed, cancelled and maintenance probes.
+        let health_enabled = local_health.is_some();
         let replica = &self.ranks.replica;
         if replica.size() == 1 {
             return Ok(Relayed {
@@ -3909,22 +4415,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 storage_reports: storage_report.into_iter().collect(),
                 peer_reports: peer_report.into_iter().collect(),
                 replay_completed,
+                health_command,
+                health_retired,
+                health_failed,
             });
         }
         let _span = profile::span("EventLoop::relay");
         let owner = self.owns_frontend();
         let payload = if owner {
-            relay::encode_round(stop_requested, &received, &decisions)
+            relay::encode_internal_round(
+                stop_requested,
+                &received,
+                &decisions,
+                &forward_health::encode(health_command),
+            )
         } else {
             Vec::new()
         };
-        // Every member's reports ride the relay: one exchange a round for
-        // all of them, in the same order on every member.
         let (has_storage, has_peer) = (storage_report.is_some(), peer_report.is_some());
         let reports: Vec<Vec<u8>> = storage_report
             .into_iter()
             .chain(peer_report)
             .chain(replay_completed.map(|id| id.to_le_bytes().to_vec()))
+            .chain(health_enabled.then(|| vec![u8::from(health_retired), u8::from(health_failed)]))
             .collect();
         let (mut storage_reports, mut peer_reports) = (Vec::new(), Vec::new());
         let relayed = if reports.is_empty() {
@@ -3958,13 +4471,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .ok_or(RelayError::Truncated)?;
                     *completed = (*completed).min(id);
                 }
+                if health_enabled {
+                    let [retired, failed] = parts.next().ok_or(RelayError::Truncated)? else {
+                        return Err(RelayError::Truncated.into());
+                    };
+                    health_retired &= *retired != 0;
+                    health_failed |= *failed != 0;
+                }
             }
             relayed
         };
-        let (stop, messages, decisions) = if owner {
-            (stop_requested, received, decisions)
+        let (stop, messages, decisions, health_command) = if owner {
+            (stop_requested, received, decisions, health_command)
         } else {
-            relay::decode_round(&relayed)?
+            let (stop, messages, decisions, internal) = relay::decode_internal_round(&relayed)?;
+            (stop, messages, decisions, forward_health::decode(internal)?)
         };
         Ok(Relayed {
             decisions,
@@ -3973,6 +4494,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             storage_reports,
             peer_reports,
             replay_completed,
+            health_command,
+            health_retired,
+            health_failed,
         })
     }
 
@@ -4124,6 +4648,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.ranks.mesh.all_gather_i64(world, &row)?
         };
         *stop = rows.iter().any(|row| row[3] != 0);
+        if *stop {
+            self.begin_health_maintenance();
+        }
         let any_work = rows.iter().any(|row| row[0] > 0);
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
@@ -4339,9 +4866,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<(), LoopError> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
-            let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
+            let InFlight {
+                batch,
+                input_logprobs,
+                pending,
+                health,
+                origins,
+            } = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
-            let result = {
+            let (result, completed_at) = {
                 let _window = self
                     .peer
                     .as_ref()
@@ -4349,7 +4882,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     .and_then(|p| {
                         p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
                     });
-                ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
+                ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                    // Peer work may delay scheduler lock reacquisition after compute finishes.
+                    data_plane
+                        .complete(pending)
+                        .map(|result| (result, Instant::now()))
+                })?
             };
             if let Some(metrics) = &self.metrics {
                 let prefill_requests = batch.num_extends;
@@ -4375,15 +4913,57 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             let serving_compiles = result.serving_compiles;
             let result = self.adopt_last_stage(result)?;
-            let Committed {
-                events: committed_events,
-                outputs: committed_outputs,
-                released: committed_released,
-                stats,
-            } = self
-                .outputs
-                .commit(&batch, input_logprobs.as_ref(), &result)?;
-            self.record_commit(stats, serving_compiles);
+            let failed_probe_rows: Vec<usize> = origins
+                .iter()
+                .enumerate()
+                .filter_map(|(row, origin)| {
+                    if !origin.is_probe() {
+                        return None;
+                    }
+                    let failed = result
+                        .nan_flags
+                        .as_ref()
+                        .is_some_and(|flags| flags.get(row).is_some_and(|flag| *flag != 0))
+                        || self
+                            .outputs
+                            .state(&batch.request_ids[row])
+                            .is_some_and(|state| state.numerical_error_detected || state.to_abort);
+                    failed.then_some(row)
+                })
+                .collect();
+            let admissions = health.as_ref().map_or(&[][..], |(_, ids)| ids.as_slice());
+            let (committed, business_success) = self.outputs.commit_with_evidence(
+                &batch,
+                input_logprobs.as_ref(),
+                &result,
+                admissions,
+            )?;
+            if let Some(coordinator) = self.forward_health.as_mut() {
+                for (row, origin) in origins.iter().copied().enumerate() {
+                    if origin.is_probe() {
+                        let valid = admissions.get(row).is_some_and(|admission| {
+                            *admission != 0
+                                && committed
+                                    .successful_rows
+                                    .iter()
+                                    .any(|fact| fact.row == row && fact.admission == *admission)
+                        }) && (self.outputs.role() != crate::output::Role::Prefill
+                            || usize::try_from(batch.input_lengths[row])
+                                .is_ok_and(|rows| rows >= self.config.limits.probe_prefill_tokens));
+                        coordinator.record_row(
+                            origin,
+                            valid,
+                            failed_probe_rows.contains(&row),
+                            row >= batch.num_extends,
+                            completed_at,
+                        );
+                    }
+                }
+            }
+            if business_success {
+                self.committed_business_success = health.map(|(epoch, _)| (epoch, completed_at));
+            }
+            self.record_commit(committed.stats, serving_compiles);
             if batch.num_extends == 0 {
                 self.batch_logger.record_decode(&result.output_lengths);
             }
@@ -4401,9 +4981,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                 }
             }
-            events.extend(committed_events);
-            outputs.extend(committed_outputs);
-            released.extend(committed_released);
+            absorb(committed, events, outputs, released);
         }
         Ok(())
     }
@@ -4527,6 +5105,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             match message {
                 EngineRequest::Abort(rids) => {
                     for rid in rids {
+                        if self
+                            .forward_health
+                            .as_ref()
+                            .is_some_and(|health| health.reserves_rid(&rid))
+                            || self
+                                .outputs
+                                .state(&rid)
+                                .is_some_and(|state| state.origin.is_probe())
+                        {
+                            continue;
+                        }
                         if let Some(mut pending) =
                             self.epd_gate.as_mut().and_then(|g| g.cancel(&rid))
                         {
@@ -4563,13 +5152,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                 }
                 EngineRequest::Add(request) => {
+                    let private_collision = matches!(&request.rid, Some(StrOrList::One(rid))
+                        if self.forward_health.as_ref().is_some_and(|health| health.reserves_rid(rid)));
                     if let Some(StrOrList::One(rid)) = &request.rid {
                         // The wire routes outputs by rid alone: an error for a
                         // duplicate would terminate the original stream too.
                         // Check before ingress, which can itself emit errors.
-                        if !seen.insert(rid.clone())
-                            || self.outputs.state(rid).is_some()
-                            || self.epd_gate.as_ref().is_some_and(|g| g.contains(rid))
+                        if !private_collision
+                            && (!seen.insert(rid.clone())
+                                || self.outputs.state(rid).is_some()
+                                || self.epd_gate.as_ref().is_some_and(|g| g.contains(rid)))
                         {
                             tracing::warn!(
                                 rid,
@@ -4580,7 +5172,24 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                     match ingress::admit(*request, &self.config.limits) {
                         Some(Admitted::Run(mut admission)) => {
-                            if self.scheduler.request_token_size(&admission.rid) >= 0 {
+                            if self.startup_origin {
+                                admission.state.origin = RequestOrigin::Startup;
+                            }
+                            if private_collision {
+                                // Probe output is private: answering this conflict
+                                // cannot terminate another public request stream.
+                                // Keep its routing key reserved through release,
+                                // not just until scheduler/output removal.
+                                admission.state.abort(
+                                    "Request id is reserved by an internal operation; retry with a new request id",
+                                    true,
+                                    Some(409),
+                                );
+                                outputs.extend(self.outputs.publish_finished_at_admission(
+                                    &admission.rid,
+                                    admission.state,
+                                ));
+                            } else if self.scheduler.request_token_size(&admission.rid) >= 0 {
                                 // Final output precedes scheduler retirement.
                                 // No old output state remains, so this refusal
                                 // can safely answer the new request.
@@ -4596,8 +5205,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             } else {
                                 match self.reserve_bootstrap_room(admission.bootstrap.as_ref()) {
                                     Ok(room_lease) => {
-                                        admission.state.pd_timings =
-                                            PdTimings::new(self.outputs.role(), Instant::now());
+                                        if admission.state.origin.is_business() {
+                                            admission.state.pd_timings =
+                                                PdTimings::new(self.outputs.role(), Instant::now());
+                                        }
                                         if let Some(metadata_bytes) =
                                             staged_bytes.filter(|_| admission.bootstrap.is_some())
                                         {
@@ -4744,6 +5355,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             admission.spec.admission_id = admission.state.admission;
         }
         // The data plane learns a request before the scheduler can plan it.
+        self.observe_business_work();
         self.data_plane.admit(&admissions)?;
         let mut submissions = Vec::with_capacity(admissions.len());
         for (admission, room_lease) in admissions.into_iter().zip(room_leases) {

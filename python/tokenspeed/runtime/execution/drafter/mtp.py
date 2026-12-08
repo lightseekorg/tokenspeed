@@ -88,6 +88,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.slot_state import stream_scope
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -409,6 +410,15 @@ class Mtp(HiddenStateDrafter):
         # The stash is a forward by-product (the target hiddens one position
         # behind the last k-1 committed ids); recomputing it needs an extend.
         return [self._stash_tokens_buf[slot], self._stash_hidden_buf[slot]]
+
+    @override
+    def initialize_local_decode_slots(
+        self, request_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        # The first decode reads this stash without an earlier extend to fill it.
+        with stream_scope(stream):
+            self._stash_tokens_buf.index_fill_(0, request_slots, 0)
+            self._stash_hidden_buf.index_fill_(0, request_slots, 0)
 
     # ------------------------------------------------------------------
     # Internal helpers

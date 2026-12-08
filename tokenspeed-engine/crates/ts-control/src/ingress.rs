@@ -54,6 +54,9 @@ pub struct IngressLimits {
     pub max_model_len: i64,
     /// The longest prompt.
     pub max_req_input_len: i64,
+    /// Computed rows one local prefill probe needs in a single forward to
+    /// give every model query-shard rank work; cached history does not count.
+    pub probe_prefill_tokens: usize,
     /// `--enable-output-logprobs`.
     pub enable_output_logprobs: bool,
     /// A disaggregated engine: every request names its peer node.
@@ -831,6 +834,7 @@ mod tests {
             top_k_exclusive_max: Some(sampling::TOP_K_FUSED_MAX),
             max_model_len: 100,
             max_req_input_len: 90,
+            probe_prefill_tokens: 1,
             enable_output_logprobs: false,
             requires_bootstrap: false,
             multimodal: false,

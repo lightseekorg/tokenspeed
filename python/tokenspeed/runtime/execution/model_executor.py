@@ -2893,6 +2893,37 @@ class ModelExecutor:
             )
         return rows
 
+    def initialize_local_decode_slots(
+        self, request_pool_indices: Sequence[int]
+    ) -> None:
+        """Prepare newly admitted zero-history slots before their first decode.
+
+        The scheduler owns their cache pages and emits these slots once, in
+        the same plan as its first ordinary decode or verify. Reset only the
+        new admissions: no prompt ran locally or arrived from a peer to
+        initialize the runtime, recurrent replay, or drafter working rows.
+        """
+        if not request_pool_indices:
+            return
+        rows = self._write_valid_cache_lengths(
+            request_pool_indices, [0] * len(request_pool_indices)
+        )
+        self.attn_backend.reset_request_workspace(rows, stream=self.execution_stream)
+        self.attn_backend.initialize_local_decode_slots(
+            rows, stream=self.execution_stream
+        )
+        draft_backend = self.draft_attn_backend
+        if draft_backend is not None and draft_backend is not self.attn_backend:
+            draft_backend.invalidate_cache_residency(rows, stream=self.execution_stream)
+            draft_backend.reset_request_workspace(rows, stream=self.execution_stream)
+            draft_backend.initialize_local_decode_slots(
+                rows, stream=self.execution_stream
+            )
+        if self.drafter is not None:
+            self.drafter.initialize_local_decode_slots(
+                rows, stream=self.execution_stream
+            )
+
     def execute_forward_op(
         self,
         forward_op,

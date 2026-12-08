@@ -644,6 +644,7 @@ fn a_failed_answer_is_logged_once_across_both_threads() {
         || {
             let launcher = LAUNCHER_FAILURE.get_or_init(|| crate::LauncherFailure {
                 notification: std::sync::OnceLock::new(),
+                health: std::sync::Mutex::new(None),
                 logged: Default::default(),
                 parent: None,
             });
@@ -686,6 +687,7 @@ fn a_blocked_error_log_does_not_hide_the_failure_or_block_later_errors() {
             assert_failure_is_published_before_logging(
                 crate::LauncherFailure {
                     notification: std::sync::OnceLock::new(),
+                    health: std::sync::Mutex::new(None),
                     logged: Default::default(),
                     parent: None,
                 },

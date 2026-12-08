@@ -91,6 +91,68 @@ To send observations to another monitoring system, install and select a
 [metric output plugin](../metrics-plugins.md). Selecting only external outputs
 does not start a Prometheus endpoint.
 
+## Serving health
+
+The native control call check_health takes no arguments and returns
+ControlReplySlim.success. Typed CheckHealthReqInput returns
+CheckHealthReqOutput.success, preserving rid and http_worker_ipc. The
+transport handles these asynchronously on its independent I/O runtime.
+
+A serving DP requires a recent control heartbeat. Pending local business
+must also keep making valid forward progress within its timeout. Busy
+work is healthy before that limit and unhealthy once it reaches the
+limit; an internal probe cannot override it. Timing starts when an idle
+DP receives business work and resets only on valid business forward
+progress. New arrivals do not reset that budget, and earlier idle time
+does not count against the first new business forward.
+
+Fresh business success answers without extra compute. When a DP has no
+local business work and no fresh business success, a health call submits
+one replica-local forward probe through the ordinary scheduler. Concurrent
+calls share it. P runs local prefill, D runs real decode with local seed
+KV, and a combined engine completes prefill and decode. No PD transfer is
+required. Probe success does not refresh business success time, so later
+idle calls verify computation again rather than keeping business evidence
+artificially fresh.
+
+Once missing progress has made a DP unavailable, queue drain and a fresh
+heartbeat cannot alone recover it. Successful compute after the failure is
+required. A timed-out claimed probe owns its resources until every replica
+member has retired them and completed its release fence; later calls
+cannot start a replacement early. Startup, maintenance and Fatal still
+override compute. Restoring a lifecycle starts new-generation evidence;
+Fatal cannot be cleared by a successful probe.
+
+TOKENSPEED_HEALTH_TIMEOUT_MS is the single setting for business success
+freshness, busy no-progress age, control heartbeat age and the total shared
+probe budget. Its default is 10000 milliseconds. The allowed range remains
+1 through 45000 milliseconds to leave transport headroom within the
+matching gateway's 50-second control-call deadline. Invalid values fail
+before model bootstrap. For example, set a 20-second timeout before launch:
+
+```bash
+export TOKENSPEED_HEALTH_TIMEOUT_MS=20000
+```
+
+At the configured limit, busy work without valid forward progress is
+unhealthy. An idle DP with equally old or missing business evidence runs
+a real forward probe whose admission, compute and complete retirement must
+all fit within that same timeout. There is no separate freshness setting.
+Choose the value for the longest normal prefill chunk and scheduler delay.
+The gateway request deadline must allow the engine probe budget and
+transport overhead.
+
+The HTTP gateway is a separate package. The pinned tokenspeed-smg
+1.16.0.post20261121 provides gateway-only /health liveness; its stock
+TokenSpeed ZMQ route does not implement /health_generate. The matching
+adapter must check every expected DP in every worker, fail on empty
+membership, missing responses or timeout, and keep checking unavailable
+workers so they can recover. Changing the engine alone does not alter the
+stock gateway HTTP behavior. The check_health wire result stays boolean.
+
+See [the event-loop contract](../design/event-loop.md#serving-health) for
+admission ownership, distributed scope and cleanup.
+
 ## Prometheus metrics
 
 With `--enable-metrics` and the `prometheus` reporter, every engine rank on a
