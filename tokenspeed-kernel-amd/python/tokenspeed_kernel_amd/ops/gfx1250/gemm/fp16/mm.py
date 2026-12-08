@@ -203,16 +203,21 @@ _LARGEM_MAX_M = {(7168, 1536): 4095}
 # From this K the 128 x 64 dense tiles, where one wave of them covers the
 # output, beat the large-M kernel's 128 x 128 tiles; shorter K loses to them.
 _LARGEM_DENSE_MIN_K = 1024
-# The K3 MLA [qkv_a | gate] weight (2112 + 1536 rows) runs as one GEMM where
-# the large-M dispatch runs both halves unsplit on one kernel family, which the
-# packed GEMM then runs too, so it stores their bits: the dense kernel at
-# 768-1920 rows (the gate half splits K through 640 rows; the qkv half leaves
-# dense tiles at 1921), the large-M kernel's own tiles at 2689-3072 (the gate
-# half's dense tiles end at 2688; from 3328 rows two GEMMs are faster).
-# 1024 rows 71.2 -> 35.2 us, 1536 93.4 -> 76.3, 3072 110.0 -> 105.4.
+# The K3 MLA [qkv_a | gate] weight (2112 + 1536 rows) runs as one GEMM over
+# the packed weight at these rows, on kernels without CTA clusters: one wave
+# of the dense kernel's 128 x 64 tiles where it covers the output, else of its
+# 128 x 128 tiles, up to _MLA_QKV_GATE_PACKED_DENSE_MAX_M rows, then the
+# large-M kernel's own tiles (256 x 256 from 4096 rows). Between the ranges
+# two GEMMs are as fast (3073-4095 rows) or faster (hipBLASLt past 4352 rows,
+# where the 256 x 256 tiles take a second wave, except at 6144-7168). It stores
+# the two GEMMs' bits at 641-1024 (the gate half splits K through 640 rows)
+# and 2689-3072; elsewhere only the order of the K sums differs.
+# Two GEMMs -> one, us (x8pfd15): 512 45.4 -> 26.6, 704 49.9 -> 33.0, 1536
+# 75.9 -> 57.7, 2048 96.3 -> 62.5, 2688 108.0 -> 99.2, 4096 131.5 -> 109.5,
+# 4352 242.0 -> 111.3, 6144 257.6 -> 202.3, 6912 352.5 -> 209.9.
 _MLA_QKV_GATE_PACKED_SHAPE = (7168, 3648)
-_MLA_QKV_GATE_PACKED_DENSE_ROWS = (768, 1920)
-_MLA_QKV_GATE_PACKED_LARGEM_ROWS = (2689, 3072)
+_MLA_QKV_GATE_PACKED_ROWS = ((512, 3072), (4096, 4352), (6144, 7168))
+_MLA_QKV_GATE_PACKED_DENSE_MAX_M = 1024
 
 
 def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
@@ -226,15 +231,11 @@ def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
 
 
 def use_gluon_mla_qkv_gate_packed_gfx1250(m: int, k: int, n: int) -> bool:
-    """Return whether one CDNA5 GEMM over the K3 MLA packed QKV-a/gate weight
-    stores what ``gluon_mm_a16w16_largem_gfx1250`` stores for its halves."""
+    """Return whether the K3 MLA QKV-a/gate projection runs as one CDNA5 GEMM
+    over its packed weight (``_MLA_QKV_GATE_PACKED_ROWS``)."""
 
     return (k, n) == _MLA_QKV_GATE_PACKED_SHAPE and any(
-        lo <= m <= hi
-        for lo, hi in (
-            _MLA_QKV_GATE_PACKED_DENSE_ROWS,
-            _MLA_QKV_GATE_PACKED_LARGEM_ROWS,
-        )
+        lo <= m <= hi for lo, hi in _MLA_QKV_GATE_PACKED_ROWS
     )
 
 
@@ -1279,8 +1280,8 @@ def gluon_wmma_tdm_dense_gfx1250(
         _launch_dense_mid_m(A, B, out, split_k)
         return out
     if _use_dense_m64_tile(m):
-        block_m, block_n, block_k, warp_bases, m64_split, num_xcds = (
-            _dense_m64_launch(m, k, n)
+        block_m, block_n, block_k, warp_bases, m64_split, num_xcds = _dense_m64_launch(
+            m, k, n
         )
         _launch_wmma_tdm_dense_tiles(
             A,
@@ -3078,11 +3079,8 @@ def gluon_mm_a16w16_largem_gfx1250(
 def gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250(
     A: torch.Tensor, B: torch.Tensor
 ) -> torch.Tensor:
-    """Project K3 MLA QKV-a and gate rows with one GEMM over the packed weight.
-
-    At the rows ``use_gluon_mla_qkv_gate_packed_gfx1250`` admits, the output
-    equals ``gluon_mm_a16w16_largem_gfx1250`` over ``B[:2112]`` and
-    ``B[2112:]``, side by side.
+    """Project K3 MLA QKV-a and gate rows with one GEMM over the packed weight,
+    at the rows ``use_gluon_mla_qkv_gate_packed_gfx1250`` admits.
     """
 
     if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
@@ -3092,8 +3090,7 @@ def gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250(
     if not use_gluon_mla_qkv_gate_packed_gfx1250(m, k, n):
         raise ValueError(
             "gfx1250 MLA packed projection requires B [3648,7168] and M in "
-            f"{_MLA_QKV_GATE_PACKED_DENSE_ROWS} or "
-            f"{_MLA_QKV_GATE_PACKED_LARGEM_ROWS}, got M={m} N={n} K={k}"
+            f"{_MLA_QKV_GATE_PACKED_ROWS}, got M={m} N={n} K={k}"
         )
     if (
         A.dtype != torch.bfloat16
@@ -3107,9 +3104,9 @@ def gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250(
             "gfx1250 MLA packed projection requires contiguous GPU BF16 inputs"
         )
     out = A.new_empty((m, n))
-    if m >= _MLA_QKV_GATE_PACKED_LARGEM_ROWS[0]:
+    if m > _MLA_QKV_GATE_PACKED_DENSE_MAX_M:
         _launch_largem_tiles(A, B, out)
-    elif triton.cdiv(m, 128) * triton.cdiv(n, 128) <= _NUM_CUS:
+    elif triton.cdiv(m, 128) * triton.cdiv(n, 64) > _NUM_CUS:
         _launch_wmma_tdm_dense_tiles(
             A,
             B,

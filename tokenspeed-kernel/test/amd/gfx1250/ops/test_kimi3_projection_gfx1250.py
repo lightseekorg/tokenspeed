@@ -325,29 +325,37 @@ def test_kimi3_gfx1250_large_m_mla_qkv_gate_matches(
     )
 
 
-# Where the two GEMMs run one kernel family unsplit (768-1920 rows the dense
-# kernel, 2689-3072 the large-M kernel's own tiles), auto runs one GEMM over
-# the packed weight, returned as views of it, with the two GEMMs' bits; the
-# rows past each edge keep the two GEMMs.
+# Auto runs one GEMM over the packed weight, returned as views of it, at
+# 512-3072, 4096-4352 and 6144-7168 rows, with the two GEMMs' bits at
+# 641-1024 (the dense kernel's 128 x 128 tiles) and 2689-3072 (the large-M
+# kernel's tiles) and elsewhere their accuracy against fp32 (only the order
+# of the K sums differs); the rows between the ranges keep the two GEMMs.
 @pytest.mark.parametrize(
-    "num_tokens,packed",
+    "num_tokens,form",
     [
-        (767, False),
-        (768, True),
-        (1024, True),
-        (1025, True),
-        (1536, True),
-        (1920, True),
-        (1921, False),
-        (2688, False),
-        (2689, True),
-        (3072, True),
-        (3073, False),
+        (512, "sum_order"),
+        (640, "sum_order"),
+        (641, "bitwise"),
+        (767, "bitwise"),
+        (1024, "bitwise"),
+        (1025, "sum_order"),
+        (1920, "sum_order"),
+        (1921, "sum_order"),
+        (2688, "sum_order"),
+        (2689, "bitwise"),
+        (3072, "bitwise"),
+        (3073, "two"),
+        (4095, "two"),
+        (4096, "sum_order"),
+        (4352, "sum_order"),
+        (4353, "two"),
+        (6143, "two"),
+        (6144, "sum_order"),
+        (7168, "sum_order"),
+        (7169, "two"),
     ],
 )
-def test_kimi3_gfx1250_mla_qkv_gate_packed_keeps_split_bits(
-    num_tokens: int, packed: bool
-) -> None:
+def test_kimi3_gfx1250_mla_qkv_gate_packed_rows(num_tokens: int, form: str) -> None:
     generator = torch.Generator(device="cuda")
     generator.manual_seed(3648 + num_tokens)
     hidden_states = torch.randn(
@@ -366,13 +374,25 @@ def test_kimi3_gfx1250_mla_qkv_gate_packed_keeps_split_bits(
     )
 
     automatic = kernel_kimi3_mla_qkv_gate_projection(hidden_states, weight, 2112)
-    split = kernel_kimi3_mla_qkv_gate_projection(
-        hidden_states, weight, 2112, solution="gluon_largem_gfx1250"
-    )
     assert automatic.packed is None
-    assert (automatic.qkv.stride(0) == 3648) == packed
-    assert torch.equal(automatic.qkv, split.qkv)
-    assert torch.equal(automatic.gate, split.gate)
+    assert (automatic.qkv.stride(0) == 3648) == (form != "two")
+    if form == "two":
+        return
+    split = kernel_kimi3_mla_qkv_gate_projection(
+        hidden_states,
+        weight,
+        2112,
+        solution="gluon_largem_gfx1250" if num_tokens < 4096 else "split",
+    )
+    got = torch.cat((automatic.qkv, automatic.gate), dim=1)
+    want = torch.cat((split.qkv, split.gate), dim=1)
+    if form == "bitwise":
+        assert torch.equal(got, want)
+        return
+    reference = hidden_states.float() @ weight.float().T
+    error = (got.float() - reference).abs().max()
+    assert error <= 1.25 * (want.float() - reference).abs().max()
+    torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
 
 
 def test_kimi3_gfx1250_large_m_mla_query_matches() -> None:
