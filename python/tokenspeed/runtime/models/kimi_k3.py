@@ -2659,23 +2659,28 @@ def prepare_k3_all_reduce_buffers(
 
 # Captured graphs retain each shape's address across later batches and layers.
 _AMD_MOE_JOIN_LANES: dict[tuple, torch.Tensor] = {}
+# Through 64 rows any call keeps its lane; past that, through K3.1's widest
+# decode step (48 requests of 6 rows), only the sizes CUDA graphs capture do,
+# so eager prefill chunks do not each pin one.
+_AMD_MOE_JOIN_LANE_EAGER_MAX_ROWS = 64
+_AMD_MOE_JOIN_LANE_MAX_ROWS = 288
 
 
 def _amd_moe_join_lane(like: torch.Tensor, width: int) -> torch.Tensor | None:
-    """Reuse a single-row lane or a CDNA5 strided-output buffer through M64."""
+    """Reuse a single-row lane or a CDNA5 strided-output buffer through M288."""
     lane = allreduce_fusion_lane(like, width, enabled=True)
     if lane is not None:
         return lane
     rows = like.shape[0]
-    if (
-        not current_platform().is_cdna5
-        or not 1 < rows <= 64
-        or rows * width * like.element_size() > COMM_ONESHOT_MAX_BYTES
-    ):
+    if not current_platform().is_cdna5 or not 1 < rows <= _AMD_MOE_JOIN_LANE_MAX_ROWS:
         return None
     key = (rows, width, like.dtype, like.device)
     lane = _AMD_MOE_JOIN_LANES.get(key)
-    if lane is None and not torch.cuda.is_current_stream_capturing():
+    if (
+        lane is None
+        and not torch.cuda.is_current_stream_capturing()
+        and (rows <= _AMD_MOE_JOIN_LANE_EAGER_MAX_ROWS or get_is_cuda_graph_phase())
+    ):
         lane = like.new_zeros((rows, width))
         _AMD_MOE_JOIN_LANES[key] = lane
     return lane
