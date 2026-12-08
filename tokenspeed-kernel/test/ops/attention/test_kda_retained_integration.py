@@ -411,6 +411,7 @@ def _commit_case(
     state_dtype=torch.float32,
     request_slots=(1, 3, 0, -1),
     request_slot_dtype=torch.int32,
+    contiguous_records=False,
 ):
     """Build a 3-layer, 2-group retained commit test case with 3 active rows and 1 padding row."""
     heads, dim, channels, layers, capacity = 2, 128, 768, 3, 8
@@ -436,16 +437,25 @@ def _commit_case(
         [1, max(1, window - 1), window, 1], device="cuda", dtype=torch.int32
     )
     record_slots = torch.tensor([1, 3, 0, -1], device="cuda", dtype=torch.int64)
-    # FP32 records per request slot and layer; no axis is contiguous.
-    shape = (4, layers + 1, heads, capacity, dim * 2)
-    records = tuple(
-        field[:, :layers, ..., ::2]
-        for field in (
+    # FP32 records per request slot and layer; contiguous exercises the CuTe DSL
+    # fast path while strided exercises the Triton fallback.
+    if contiguous_records:
+        shape = (4, layers, heads, capacity, dim)
+        records = (
             torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
             torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
             torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
         )
-    )
+    else:
+        shape = (4, layers + 1, heads, capacity, dim * 2)
+        records = tuple(
+            field[:, :layers, ..., ::2]
+            for field in (
+                torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+                torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+                torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
+            )
+        )
     # One more flag than record slots; slot 2 ends without a row here.
     request_stopped = torch.zeros(5, device="cuda", dtype=torch.bool)
     request_stopped[list(stopped_slots)] = True
@@ -612,7 +622,10 @@ def test_batched_retained_commit_packed_groups_and_padding(window, padded):
 
 @pytest.mark.parametrize("window", [1, 4])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_batched_retained_commit_folds_ended_requests(window, state_dtype):
+@pytest.mark.parametrize("contiguous_records", [False, True])
+def test_batched_retained_commit_folds_ended_requests(
+    window, state_dtype, contiguous_records
+):
     """A request that ended in this forward leaves a dense live page.
 
     Slots 3 and 0 (rows 1 and 2) ended, so their records through this
@@ -623,7 +636,10 @@ def test_batched_retained_commit_folds_ended_requests(window, state_dtype):
     from torch.profiler import ProfilerActivity, profile
 
     args, keepalive, actual, expected = _commit_case(
-        window, stopped_slots=(3, 0, 2), state_dtype=state_dtype
+        window,
+        stopped_slots=(3, 0, 2),
+        state_dtype=state_dtype,
+        contiguous_records=contiguous_records,
     )
     torch.cuda.synchronize()
     with profile(activities=[ProfilerActivity.CUDA]) as trace:
@@ -1195,10 +1211,11 @@ def test_retained_commit_graph_refresh_and_layer_subset():
     torch.testing.assert_close(convs[1], before_conv[1], atol=0, rtol=0)
 
 
-def test_retained_commit_does_not_specialize_dynamic_metadata():
+@pytest.mark.parametrize("contiguous_records", [False, True])
+def test_retained_commit_does_not_specialize_dynamic_metadata(contiguous_records):
     from tokenspeed_kernel.ops.attention.kda._retained import _kernels
 
-    args, keepalive, _, _ = _commit_case(4)
+    args, keepalive, _, _ = _commit_case(4, contiguous_records=contiguous_records)
     commit = _resolve_commit()
     args["accepted_length"].fill_(1)
     commit(**args)
@@ -1263,7 +1280,7 @@ def test_retained_commit_does_not_specialize_dynamic_metadata():
             )
 
 
-def _prepare_case(window, *, state_dtype=torch.float32):
+def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False):
     """Build a 3-layer, 2-group retained prepare case with strided arenas and ring seeding."""
     heads, dim, layers, capacity, slots, pages, rows = 2, 128, 3, 8, 8, 10, 9
     channels, qkv_ring_rows = 3 * heads * dim, window + 3
@@ -1295,15 +1312,23 @@ def _prepare_case(window, *, state_dtype=torch.float32):
         6: capacity - window + 1,
         7: 2,
     }
-    shape = (slots, layers + 1, heads, capacity, dim * 2)
-    records = tuple(
-        field[:, :layers, ..., ::2]
-        for field in (
+    if contiguous_records:
+        shape = (slots, layers, heads, capacity, dim)
+        records = (
             torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
             torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
             torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
         )
-    )
+    else:
+        shape = (slots, layers + 1, heads, capacity, dim * 2)
+        records = tuple(
+            field[:, :layers, ..., ::2]
+            for field in (
+                torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+                torch.randn(shape, device="cuda", dtype=torch.float32) * 0.03,
+                torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
+            )
+        )
     # Strided counts and ring states the layers share.
     replay = torch.zeros(slots, 5, device="cuda", dtype=torch.int32)[:, 1:3]
     for slot, count in counts.items():
@@ -1411,11 +1436,12 @@ def _resolve_prepare():
 @pytest.mark.parametrize("window", [1, 4])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("captured", [False, True])
+@pytest.mark.parametrize("contiguous_records", [False, True])
 def test_batched_retained_prepare_folds_private_and_overflowing_rows(
-    window, state_dtype, captured
+    window, state_dtype, captured, contiguous_records
 ):
     args, states, expected_states, seeding = _prepare_case(
-        window, state_dtype=state_dtype
+        window, state_dtype=state_dtype, contiguous_records=contiguous_records
     )
     rings, expected_rings, expected_snapshot, _ = seeding
     fields = ("retained_correction", "retained_key", "retained_decay")
@@ -1462,12 +1488,15 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     )
 
 
-def test_batched_retained_prepare_does_not_specialize_dynamic_metadata():
+@pytest.mark.parametrize("contiguous_records", [False, True])
+def test_batched_retained_prepare_does_not_specialize_dynamic_metadata(
+    contiguous_records,
+):
     from tokenspeed_kernel.ops.attention.kda._triton.retained import (
         retained_batched_prepare_kernel,
     )
 
-    args, _, _, keepalive = _prepare_case(4)
+    args, _, _, keepalive = _prepare_case(4, contiguous_records=contiguous_records)
     prepare = _resolve_prepare()
     prepare(**args)
     with assert_no_triton_compile(retained_batched_prepare_kernel):
