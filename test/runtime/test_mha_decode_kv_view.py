@@ -61,7 +61,7 @@ class _Pool:
         return self.v
 
 
-def _backend(kv_cache_dtype, *, draft_block_decode=False):
+def _backend(kv_cache_dtype, *, draft_block_decode=False, spec_tokens=1):
     spec = MHAConfig(
         backend_name="mha",
         num_attention_heads=8,
@@ -77,7 +77,7 @@ def _backend(kv_cache_dtype, *, draft_block_decode=False):
         context_len=256,
         max_bs=4,
         max_resident_requests=4,
-        speculative_num_draft_tokens=1,
+        speculative_num_draft_tokens=spec_tokens,
         is_draft=False,
         draft_block_decode=draft_block_decode,
         components=(spec,),
@@ -118,18 +118,36 @@ def test_sliding_fp8_layer_views_the_decode_cache():
     assert view.max_seqlen_k == backend.max_context_len
 
 
+@pytest.mark.parametrize("dtype", [BF16, FP8])
+@pytest.mark.parametrize("window_left", [-1, 2047])
+def test_view_serves_any_unscaled_cache_without_speculation(dtype, window_left):
+    backend = _backend(dtype)
+    _publish(backend)
+    pool = _Pool(dtype)
+    view = backend.decode_kv_view(_layer(window_left), pool)
+    assert view is not None
+    assert view.k_cache.dtype == dtype
+    assert view.k_cache.data_ptr() == pool.k.data_ptr()
+
+
 @pytest.mark.parametrize(
     "case",
-    ["no decode metadata", "bf16 cache", "full attention", "scaled cache"],
+    ["no decode metadata", "full attention verify", "scaled cache"],
 )
 def test_view_declines_what_it_cannot_carry(case):
-    backend = _backend(BF16 if case == "bf16 cache" else FP8)
+    backend = _backend(FP8, spec_tokens=4 if case == "full attention verify" else 1)
     if case != "no decode metadata":
         _publish(backend)
-    layer = _layer(-1 if case == "full attention" else 2047)
+    layer = _layer(-1 if case == "full attention verify" else 2047)
     if case == "scaled cache":
         layer.load_kv_cache_scale("self_attn.kv_scale", torch.tensor(0.5))
     assert backend.decode_kv_view(layer, _Pool(FP8)) is None
+
+
+def test_sliding_layer_views_the_verify_cache():
+    backend = _backend(FP8, spec_tokens=4)
+    _publish(backend)
+    assert backend.decode_kv_view(_layer(2047), _Pool(FP8)) is not None
 
 
 def test_view_declines_block_draft_decode():
