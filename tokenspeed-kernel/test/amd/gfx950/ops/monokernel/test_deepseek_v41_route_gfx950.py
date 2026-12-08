@@ -39,6 +39,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     layer,
     moe_input,
+    router,
     seam,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
@@ -80,6 +81,7 @@ def test_moe_input_and_routing_match_regular_kernels(rows):
     partials = y.float().view(rows, tasks, 32).square().sum(-1)
     for r in range(rows):
         fill_words(scratch, plan, "yw", y[r].view(torch.int32), row=r)
+        fill(scratch, plan, "yp", y[r].view(torch.int32), tag, row=r)
         sp = torch.zeros(tasks, int(seam.SP), device="cuda")
         sp[:, 0] = partials[r]
         fill(scratch, plan, "sp", sp.view(torch.int32), tag, row=r)
@@ -132,20 +134,34 @@ def test_moe_input_and_routing_match_regular_kernels(rows):
         xw[:, w8:w8s].contiguous().view(torch.uint8), want8.view(torch.uint8)
     )
     assert torch.equal(xw[:, w8s:].contiguous().view(torch.uint8), want8s)
-    # The router partials and the top-k, bit for bit the regular kernels.
-    want_parts = launch_gluon_router_sqrt_softplus_topk_gemv_gfx950(x, gate_w)
+    # The router partials: the regular kernel's of y times the norm weight
+    # (the norm scale applies to their sum; up to 16 rows the launch's
+    # partials split K otherwise), and the top-k, the regular kernel's of
+    # their sum times the norm scale.
+    want_parts = launch_gluon_router_sqrt_softplus_topk_gemv_gfx950(
+        (y.float() * norm_w.float()).bfloat16(), gate_w
+    )
     got_parts = torch.stack(
         [
-            payloads(scratch, plan, "lg", want_parts.shape[0] * 384, tag, row=r)
+            payloads(scratch, plan, "lg", H // router.slice_k(rows) * 384, tag, row=r)
             .view(torch.float32)
             .view(-1, 384)
             for r in range(rows)
         ],
         dim=1,
     )
-    assert torch.equal(got_parts, want_parts)
+    if got_parts.shape == want_parts.shape:
+        assert torch.equal(got_parts, want_parts)
+    else:
+        want = want_parts.sum(0)
+        torch.testing.assert_close(
+            got_parts.sum(0), want, rtol=1e-5, atol=1e-5 * want.abs().max().item()
+        )
+    logits = got_parts[0]
+    for part in got_parts[1:]:
+        logits = logits + part
     weights, ids, _ = launch_gluon_sqrt_softplus_topk_gfx950(
-        want_parts, 6, True, bias, None, None, False, 1.5
+        (logits * rs)[None], 6, True, bias, None, None, False, 1.5
     )
     rt = torch.stack(
         [payloads(scratch, plan, "rt", 12, tag, row=r) for r in range(rows)]

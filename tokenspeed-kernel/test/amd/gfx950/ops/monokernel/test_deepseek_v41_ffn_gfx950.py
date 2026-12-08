@@ -250,7 +250,7 @@ def _check_boundary(
     ops: res'' from the regular MoE output and the launch's FFN mixes, the
     next mixes from the launch's res'', x from res'' and the FFN pre (V4.1's
     shifted collapse), x's codes from its x, the tap from res''."""
-    res2, pre2, post2, comb2, x2, x8, x8s, tap = boundary
+    res2, pre2, post2, comb2, x2, x8, x8s, tap, _ = boundary
     want_res2 = mhc_post(moe, res_out, post_out.unsqueeze(-1), comb_out)
     _assert_mostly_close(res2, want_res2)
     # The next layer's DSpark input tap: res'' 's mean over the streams.
@@ -268,6 +268,33 @@ def _check_boundary(
     )
     assert torch.equal(x8.view(torch.uint8), codes.view(torch.uint8))
     assert torch.equal(x8s, scales.view(torch.uint8))
+
+
+def _front_mixes(rows, chain, scale, base, boundary, device):
+    """The front's fmx stage alone: the mixes from the join's partials."""
+    plan = layer.front_plan(FLASH_TP4, rows, chain, None, 0, False, True).only(("fmx",))
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device)
+    dummy = torch.zeros(1, device=device)
+    layer.launch_gluon_deepseek_v41_front_gfx950(
+        plan,
+        scratch,
+        torch.full((1,), 1, dtype=torch.int32, device=device),
+        0,
+        (dummy,) * 15,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        1e-6,
+        1e-6,
+        1.0,
+        (-1, 1),
+        (0, 0.0, 0.0),
+        None,
+        (scale, base, boundary[1], boundary[2], boundary[3], boundary[8]),
+    )
 
 
 def _worker(rank, port, rows, chain, same, tail):
@@ -312,6 +339,8 @@ def _worker(rank, port, rows, chain, same, tail):
                 torch.zeros(rows, H, dtype=torch.float8_e4m3fn, device=device),
                 torch.zeros(rows, H // 32, dtype=torch.uint8, device=device),
                 torch.zeros(rows, H, dtype=torch.bfloat16, device=device),
+                # The join's partial sums (the next front's mixes).
+                torch.zeros(rows * (H // 32) * 26, device=device),
             )
             dist.barrier()
             layer.launch_gluon_deepseek_v41_ffn_gfx950(
@@ -345,6 +374,9 @@ def _worker(rank, port, rows, chain, same, tail):
                     (res_out, fn2, scale2, base2, norm2, *boundary) if tail else None
                 ),
             )
+            if tail:
+                # The next layer's front computes the boundary's mixes (fmx).
+                _front_mixes(rows, chain, scale2, base2, boundary, device)
             torch.cuda.synchronize()
             parts = torch.stack(
                 [_partial(rows, k, r, device, same) for r in range(WORLD)]

@@ -817,6 +817,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         select: Any,
         compress: Any,
         entry: tuple | None,
+        mixes: tuple | None = None,
     ) -> None:
         """Launch one layer's attention front for one decode step on this
         rank: the rotated query to q_out, its normed latent's E4M3 codes and
@@ -846,6 +847,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             None if select is None else select.kind,
             0 if compress is None else weights.compress_dims[0],
             entry is not None,
+            mixes is not None,
         )
         index_ops = None
         select_ops, select_dims = None, (-1, 1)
@@ -928,6 +930,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             select_dims,
             weights.compress_dims,
             None,
+            mixes,
         )
 
     @register_kernel(
@@ -1023,6 +1026,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device),
                 torch.empty(rows, H // 32, dtype=torch.uint8, device=device),
                 part,
+                torch.empty(rows * (H // 32) * 26, dtype=torch.float32, device=device),
             )
         else:
             tail_ops = _dsv41_layer.unread_tail_ops(seam_ops, weights.norm_ops)
@@ -1085,6 +1089,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         select: str | None,
         select_shapes: tuple[int, ...],
         entered: bool,
+        mixes: bool = False,
     ) -> None:
         """Compile the attention front for rows token rows without running it.
 
@@ -1097,6 +1102,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 candidate blocks a Reindex row, the candidate capacity and
                 the global cache's ratio.
             entered: Whether the front starts from the residual streams.
+            mixes: Whether the front computes the layer's attention mixes
+                from the previous launch's join partials first.
         """
         _require(not entered or weights.entry is not None, "no attention entry")
         index = select is not None
@@ -1112,7 +1119,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         group = select_shapes[4] if index else 1
         chain = 1 if rows % group else group
         plan = _dsv41_layer.front_plan(
-            weights.dims, rows, chain, select, c_ratio, entered
+            weights.dims, rows, chain, select, c_ratio, entered, mixes
         )
         index_ops = (torch.empty(16, dtype=torch.int64, device=device),)
         select_ops, select_dims = index_ops, (-1, 1)
@@ -1227,6 +1234,17 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             select_ops,
             compress_ops,
             entry_ops,
+            (
+                (
+                    *(torch.empty(24, dtype=torch.float32, device=device),) * 2,
+                    *(torch.empty(rows, 16, dtype=torch.float32, device=device),) * 3,
+                    torch.empty(
+                        rows * (H // 32) * 26, dtype=torch.float32, device=device
+                    ),
+                )
+                if mixes
+                else index_ops
+            ),
             swa.stride(0),
             swa.shape[0],
             None,

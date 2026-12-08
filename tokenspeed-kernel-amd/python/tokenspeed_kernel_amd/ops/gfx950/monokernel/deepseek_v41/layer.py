@@ -34,8 +34,8 @@ Stages in plan order (each module's docstring gives the math):
 
 A launch with the next layer's boundary (``tail``) replaces red with the
 join (``seam.py``: the MoE all-reduce, the FFN sublayer's post and the next
-attention input's collapse), xa (``moe_input.py``: the next attention input)
-and amix (``seam.py``: the next layer's attention mixes).
+attention input's collapse) and xa (``moe_input.py``: the next attention
+input); the next layer's front computes its attention mixes (fmx).
 Its outputs are the next layer's attention inputs; the MoE output is not.
 
 The peer regions' copy of a launch is ``parity``, which alternates from one
@@ -65,7 +65,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     shared,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import Dims
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan, Stage
 
 GRID = 256
 NUM_WARPS = 8
@@ -114,17 +114,16 @@ ORDER_TAIL = (
     "down",
     "join",
     "xa",
-    "amix",
 )
 
 # A launch whose next layer writes an Engram first ends with that write and
 # the next layer's attention entry (``engram.py``, ``entry.py``) in place of
-# xa and amix.
-ORDER_ENGRAM = ORDER_TAIL[:-3] + ("egt", "join", "ewk", "egg", "ent", "exa", "emx")
+# xa.
+ORDER_ENGRAM = ORDER_TAIL[:-2] + ("egt", "join", "ewk", "egg", "ent", "exa", "emx")
 
 BASES = {
     "aput": 0,
-    "seam": 96,
+    "seam": 112,
     "nrm": 0,
     "xq": 200,
     "router": 0,
@@ -141,14 +140,13 @@ BASES = {
     "red": 96,
     "mix": 200,
     # A join task on its seam task's CTA (it reads back that task's res').
-    "join": 96,
+    "join": 112,
     # The attention core and output projections, in place of aput.
     "att": 0,
     "atc": 128,
     "woa": 192,
     "wob": 32,
     "xa": 40,
-    "amix": 80,
     "egt": 0,
     "ewk": 0,
     "egg": 200,
@@ -214,10 +212,20 @@ def ffn_plan(
         for stage in (
             seam.stages(bases("aput", "seam", "mix"), rows, H)
             + moe_input.stages(bases("nrm", "xq"), rows, H)
-            + router.stages(bases("router", "topk"), rows, H)
+            + router.stages(
+                # Up to SPLIT_ROWS rows the router tasks fit CTAs 16..75,
+                # free from the wob tasks on (the seam's run past them).
+                (
+                    {**bases("router", "topk"), "router": 16}
+                    if rows <= int(router.SPLIT_ROWS)
+                    else bases("router", "topk")
+                ),
+                rows,
+                H,
+            )
             + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
             + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
-            + seam.tail_stages(bases("join", "amix"), rows, H)
+            + seam.tail_stages(bases("join"), rows, H)
             + moe_input.tail_stages(bases("xa"), rows, H)
             + head.stages(bases("woa", "wob"), rows, H, dims.world)
             + engram.stages(bases("egt", "ewk", "egg"), rows, H, dims.world)
@@ -472,12 +480,6 @@ def gluon_deepseek_v41_ffn_gfx950(
         task, active = schedule.stage_task(PLAN, "xa")
         if active:
             moe_input.xa_stage(mb, task, tops, H, RMS_EPS_C, "xa")
-        gl.amd.hint.sched_barrier()
-        task, active = schedule.stage_task(PLAN, "amix")
-        if active:
-            seam.mix_stage(
-                mb.row(task), task, tops, H, RMS_EPS_C, HC_EPS_C, "amix", "sp2"
-            )
     elif schedule.has_stage(PLAN, "mix"):
         task, active = schedule.stage_task(PLAN, "mix")
         if active:
@@ -488,7 +490,10 @@ def gluon_deepseek_v41_ffn_gfx950(
 def unread_tail_ops(seam_ops: tuple, norm_ops: tuple) -> tuple:
     """``tail_ops`` for a plan without the next layer's boundary (unread)."""
     res, fn, scale, base = seam_ops[1], seam_ops[5], seam_ops[6], seam_ops[7]
-    return (res, fn, scale, base, norm_ops[0], res, *seam_ops[9:], res, res, res, res)
+    return (
+        *(res, fn, scale, base, norm_ops[0], res, *seam_ops[9:]),
+        *(res, res, res, res, res),
+    )
 
 
 def unread_head_ops(seam_ops: tuple) -> tuple:
@@ -633,13 +638,18 @@ def front_plan(
     select: str | None,
     compress_ratio: int,
     entered: bool,
+    mixes: bool = False,
 ) -> Plan:
     """The attention front's plan for ``rows`` token rows of requests of
     ``chain`` tokens; for an index source (``select`` one of ``SELECTS``)
     with the indexer's query and the top-k selection, for a KV source
     (``compress_ratio`` 1 or 2, else 0) with its compressor first; with
-    ``entered``, from the residual streams (the attention entry first). It
+    ``entered``, from the residual streams (the attention entry first);
+    with ``mixes``, the layer's attention mixes from the previous launch's
+    join partials first (fmx, on CTAs that wait on qn otherwise). It
     exchanges nothing with other ranks."""
+    if mixes and entered:
+        raise ValueError("an entered front computes its mixes in its entry")
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
@@ -650,6 +660,8 @@ def front_plan(
         raise ValueError("a KV source's front runs its index source's selection")
     stages = ()
     regions = front.regions()
+    if mixes:
+        stages += (Stage("fmx", rows, 224),)
     if entered:
         stages += entry.stages(ENTRY_BASES, rows, dims.hidden, ())
         regions += entry.regions(dims.hidden)
@@ -666,6 +678,7 @@ def front_plan(
             produce,
             compress_ratio > 0,
             1 if select == "reindex" else chain,
+            select == "reindex",
         )
         regions += index.regions()
     return Plan(
@@ -689,6 +702,7 @@ def gluon_deepseek_v41_front_gfx950(
     select_ops,
     compress_ops,
     entry_ops,
+    mix_ops,
     swa_page_stride,
     swa_pages,
     trace_buf,
@@ -704,6 +718,22 @@ def gluon_deepseek_v41_front_gfx950(
     table = trace.allocate(trace_buf)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, table)
     ops = front.FrontOps(*front_ops)
+    if schedule.has_stage(PLAN, "fmx"):
+        task, active = schedule.stage_task(PLAN, "fmx")
+        if active:
+            seam.mix_stage(
+                mb.row(task),
+                task,
+                seam.MixOps(*mix_ops),
+                H,
+                _RMS_EPS,
+                _HC_EPS,
+                "fmx",
+                "sp",
+                False,
+                True,
+            )
+        gl.amd.hint.sched_barrier()
     ENTRY: gl.constexpr = schedule.has_stage(PLAN, "ent")
     if ENTRY:
         eops = entry.EntryOps(*entry_ops)
@@ -729,9 +759,12 @@ def gluon_deepseek_v41_front_gfx950(
     # The wqb weights of the CTA's first wqb task load past its qkv task
     # (from the start on a CTA without one), under its q / kv norms and the
     # wait on every row's q. Past one round (TP2) a task loads its own.
-    WQB: gl.constexpr = schedule.stage_tasks(PLAN, "wqb")
-    wqb_task, wqb_rounds = schedule.stage_rounds(PLAN, "wqb")
-    wqb_wts = front.wqb_weights(gl.minimum(wqb_task, WQB - 1), ops)
+    # (A plan without wqb is a test's stage subset.)
+    WQB_ON: gl.constexpr = schedule.has_stage(PLAN, "wqb")
+    if WQB_ON:
+        WQB: gl.constexpr = schedule.stage_tasks(PLAN, "wqb")
+        wqb_task, wqb_rounds = schedule.stage_rounds(PLAN, "wqb")
+        wqb_wts = front.wqb_weights(gl.minimum(wqb_task, WQB - 1), ops)
     if schedule.has_stage(PLAN, "qn"):
         task, active = schedule.stage_task(PLAN, "qn")
         if active:
@@ -756,13 +789,14 @@ def gluon_deepseek_v41_front_gfx950(
         if active:
             compress.cpj_stage(mb, task, cmp_ops, H, ENTRY, "cpj")
         gl.amd.hint.sched_barrier()
-    if wqb_rounds > 0:
-        front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb")
-    if WQB > G:
-        for i in range(1, wqb_rounds):
-            gl.amd.hint.sched_barrier()
-            task = wqb_task + i * G
-            front.wqb_stage(mb, task, ops, front.wqb_weights(task, ops), "wqb")
+    if WQB_ON:
+        if wqb_rounds > 0:
+            front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb")
+        if WQB > G:
+            for i in range(1, wqb_rounds):
+                gl.amd.hint.sched_barrier()
+                task = wqb_task + i * G
+                front.wqb_stage(mb, task, ops, front.wqb_weights(task, ops), "wqb")
     if schedule.has_stage(PLAN, "iqb"):
         gl.amd.hint.sched_barrier()
         task, active = schedule.stage_task(PLAN, "iqb")
@@ -785,9 +819,10 @@ def gluon_deepseek_v41_front_gfx950(
         if active:
             index.isc_stage(mb, task, sops, schedule.has_stage(PLAN, "cwr"), "isc")
         gl.amd.hint.sched_barrier()
-        task, active = schedule.stage_task(PLAN, "isl")
-        if active:
-            index.isl_stage(mb, task, sops, "isl")
+        if schedule.has_stage(PLAN, "isl"):
+            task, active = schedule.stage_task(PLAN, "isl")
+            if active:
+                index.isl_stage(mb, task, sops, "isl")
         if schedule.has_stage(PLAN, "ibm"):
             gl.amd.hint.sched_barrier()
             task, active = schedule.stage_task(PLAN, "ibm")
@@ -822,6 +857,7 @@ def launch_gluon_deepseek_v41_front_gfx950(
     select_dims: tuple[int, int],
     compress_dims: tuple[int, float, float],
     trace_buf: torch.Tensor | None,
+    mix_ops: tuple | None = None,
 ) -> None:
     """Run one attention front launch of ``plan`` on this rank.
 
@@ -850,6 +886,8 @@ def launch_gluon_deepseek_v41_front_gfx950(
         select_dims: ``index.SelectOps``'s ``(CAND, RATIO)``.
         compress_dims: ``compress.CompressOps``'s ``(RATIO, EPS, K_EPS)``.
         trace_buf: None, or int64 ``[grid, trace.EVENTS, num_warps]``.
+        mix_ops: ``seam.MixOps``'s fields in order for a plan with the mixes
+            (``mixes``), else None.
     """
     gluon_deepseek_v41_front_gfx950[(plan.grid,)](
         scratch,
@@ -860,6 +898,7 @@ def launch_gluon_deepseek_v41_front_gfx950(
         select_ops if select_ops is not None else (scratch,),
         compress_ops if compress_ops is not None else (scratch,),
         entry_ops if entry_ops is not None else (scratch,),
+        mix_ops if mix_ops is not None else (scratch,),
         swa_page_stride,
         swa_pages,
         trace_buf,

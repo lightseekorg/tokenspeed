@@ -410,6 +410,7 @@ def deepseek_v41_front_decode(
     select: IndexSelection | None,
     compress: CompressorWrite | None,
     entry: tuple | None,
+    mixes: tuple[torch.Tensor, ...] | None = None,
 ) -> None:
     """One decode step of a packed layer's attention front: wq_a_wkv, the q
     and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
@@ -447,6 +448,11 @@ def deepseek_v41_front_decode(
             the attention sublayer's FP32 pre, post and comb mixes and the
             BF16 attention input ``[rows, H]``; the front then writes
             ``x8``, ``x8s`` (and reads ``x`` as) that input. Else None.
+        mixes: For a front whose previous launch ended with this layer's
+            boundary but not its mixes: the layer's FP32 ``hc_attn_scale``
+            ``[3]`` and ``hc_attn_base`` ``[24]``, the FP32 pre, post and comb
+            outputs ``[rows, 4]``, ``[rows, 4]``, ``[rows, 4, 4]`` and that
+            launch's join partials (its ``tail_outputs``' last). Else None.
     """
     layer.front(
         weights=layer.weights,
@@ -466,6 +472,7 @@ def deepseek_v41_front_decode(
         select=select,
         compress=compress,
         entry=entry,
+        mixes=mixes,
     )
 
 
@@ -476,6 +483,7 @@ def deepseek_v41_front_compile(
     select: str | None,
     select_shapes: tuple[int, ...],
     entered: bool,
+    mixes: bool = False,
 ) -> None:
     """Compile the attention front for ``rows`` rows without running it.
 
@@ -490,7 +498,8 @@ def deepseek_v41_front_compile(
             global cache's ratio and the rows of a request; else ().
 
     A ``select`` of a layer packed with ``compress`` compiles its front with
-    the compressor; ``entered`` compiles it from the residual streams.
+    the compressor; ``entered`` compiles it from the residual streams;
+    ``mixes`` with the layer's attention mixes first.
     """
     layer.front_compile(
         weights=layer.weights,
@@ -499,6 +508,7 @@ def deepseek_v41_front_compile(
         select=select,
         select_shapes=select_shapes,
         entered=entered,
+        mixes=mixes,
     )
 
 

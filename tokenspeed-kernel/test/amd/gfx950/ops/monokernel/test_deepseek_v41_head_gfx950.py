@@ -31,7 +31,7 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import words  # noqa: E402
+from monokernel_testing import payloads, words  # noqa: E402
 from test_deepseek_v41_shared_gfx950 import _e4m3, _regular_mm  # noqa: E402
 from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     grouped_bf16_projection_quantize_fp8,
@@ -39,11 +39,13 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     head,
     layer,
+    seam,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     FLASH_TP4,
     Dims,
 )
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
 
 STEP = 13
 LAYER = 5
@@ -106,8 +108,17 @@ def test_output_projections_match_regular_kernels(rows, dims):
     )
     assert torch.equal(wow[:, width // 4 :].to(torch.uint8), scales)
     want = _regular_mm(codes.view(rows, -1), scales, wob, wob_s)
+    # The partials as tagged pairs up to PAIR_ROWS rows, else as words.
+    tag = launch_tag(STEP, LAYER)
     apart = torch.stack(
-        [words(scratch, plan, "apart", H // 2, row=r) for r in range(rows)]
+        [
+            (
+                payloads(scratch, plan, "apart", H // 2, tag, row=r)
+                if rows <= seam.PAIR_ROWS
+                else words(scratch, plan, "apart", H // 2, row=r)
+            )
+            for r in range(rows)
+        ]
     ).view(torch.bfloat16)
     # wo_b's warp-group chains add in another order than the regular
     # GEMM's single chain.

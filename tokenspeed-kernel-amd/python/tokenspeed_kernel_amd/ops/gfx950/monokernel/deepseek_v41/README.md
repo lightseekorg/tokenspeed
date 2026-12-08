@@ -92,13 +92,13 @@ One launch has 256 CTAs of 8 warps. The stages, in plan order:
 
 | Stage | Module | Tasks | Work |
 |---|---|---|---|
-| `aput` | `seam.py` | 160 | This rank's partial of 32 columns as plain words to every rank, a flag a task. |
-| `seam` | `seam.py` | 160 | The ranks' partials folded in rank order; the attention post (`mhc_post`'s FMA order); the FFN input's collapse `y` (rounded to BF16, as `mhc_apply_pre`); partial sums of `y^2`, the 24 mixes and the streams' squares. |
+| `aput` | `seam.py` | 160 | This rank's partial of 32 columns to every rank: up to 8 rows as tagged pairs, past them as plain words under a flag a task. |
+| `seam` | `seam.py` | 160 | The ranks' partials folded in rank order; the attention post (`mhc_post`'s FMA order); the FFN input's collapse `y` (rounded to BF16, as `mhc_apply_pre`; up to 16 rows also as tagged pairs for the router); partial sums of `y^2`, the 24 mixes and the streams' squares. |
 | `nrm` | `moe_input.py` | 1 a row | The FFN norm's scale. |
 | `xq` | `moe_input.py` | 40 | The MoE input `bf16(y rs w)` as BF16, MXFP4 and group-32 E4M3, as words under a flag a task. |
-| `router` | `router.py` | 240 | 16 experts over a 512-wide K slice of `x`, which it computes from the seam's `y` and nrm's scale as xq does: one BF16 MFMA chain from zero (the regular split-K router's partial). |
+| `router` | `router.py` | 60 up to 16 rows, else 240 | The gate times `bf16(y w)` from the seam's `y` (the norm scale applies in `topk`): up to 16 rows 32 experts over a 1024-wide K slice, the K split over the waves; past them 16 experts over a 512-wide slice, one BF16 MFMA chain from zero. |
 | `shu` | `shared.py` | 180 at TP4, 360 at TP2 (two rounds) | 32 of the shared expert's gate / up columns over one of the regular MXFP8 GEMM's 5 K splits. |
-| `topk` | `router.py` | 1 a row | The slices summed in order, sqrt-softplus scores, top 6 with the bias, renormalized x 1.5. |
+| `topk` | `router.py` | 1 a row | The slices summed in order times nrm's scale, sqrt-softplus scores, top 6 with the bias, renormalized x 1.5. |
 | `sha` | `shared.py` | 18 | The splits summed in order, SwiGLU (limit 10), group-32 E4M3. |
 | `up` | `experts.py` | rows x 6 x 18 (x 9 past one row) | A route's 64 interleaved gate / up columns at one row: the regular stage 1's MXFP4 chain over K, SwiGLU and MXFP4 quantization. Past one row, 128 columns of one of the launch's distinct experts, for every row that picked it (one MFMA row a pick, the same chain); the tasks past the last distinct expert do nothing. |
 | `shd` | `shared.py` | 80 | The shared expert's down projection of 64 columns, this rank's partial to every rank. |
@@ -114,20 +114,19 @@ output projections in place of `aput`:
 | `att` | `core.py` | rows x 10 | One 64-key tile of a row's keys (the window's 2, then the top-k's 8), every head: the tile's softmax from an empty state (max, sum, unnormalized `P V`). |
 | `atc` | `core.py` | rows x heads / 16 x 8 | 16 heads and 64 dims of a row: the tiles' states merged with the sink, normalized and, in dims 448.., rotated back. |
 | `woa` | `head.py` | groups x 32 (64 at TP4) | 32 of a group's `wo_a` columns: the grouped GEMM's 4 K splits on four warp groups, added in split order, rounded to BF16, group-32 E4M3 in its epilogue. |
-| `wob` | `head.py` | 80 | 64 `wo_b` columns, rounded to BF16, to every rank's `apart` as `aput` puts the partial (a flag a 32 columns). |
+| `wob` | `head.py` | 160 up to 8 rows, else 80 | 32 (past 8 rows 64) `wo_b` columns, rounded to BF16, to every rank's `apart` as `aput` puts the partial. |
 
 A launch with the next layer's boundary runs `mix` after `topk` (it also
 publishes the mixes) and replaces `red` with:
 
 | Stage | Module | Tasks | Work |
 |---|---|---|---|
-| `join` | `seam.py` | 160 | `seam` on the MoE partials: the fold, the FFN sublayer's post on its seam task's `res'`, the next attention input's collapse and its partial sums with the next layer's mixes. |
+| `join` | `seam.py` | 160 | `seam` on the MoE partials: the fold, the FFN sublayer's post on its seam task's `res'`, the next attention input's collapse and its partial sums with the next layer's mixes (also to global memory, for the next front's `fmx`). |
 | `xa` | `moe_input.py` | 40 | Its own norm scale from the join's partials; the next attention input as BF16 and group-32 E4M3. |
-| `amix` | `seam.py` | 1 a row | `mix` on the join's partials: the next layer's attention mixes. |
 
 A launch before an Engram layer writes the Engram, then the next layer's
-attention entry, in place of `xa` and `amix` (`join` stores the streams
-written through):
+attention entry, in place of `xa` (`join` stores the streams written
+through):
 
 | Stage | Module | Tasks | Work |
 |---|---|---|---|
@@ -140,6 +139,7 @@ The front's stages, in plan order (`layer.FRONT_BASES`):
 
 | Stage | Module | Tasks | Work |
 |---|---|---|---|
+| `fmx` | `seam.py` | 1 a row (after a launch's join) | `mix` on the join's partials: the layer's attention mixes. |
 | `ent` | `entry.py` | 160 (a front from the streams) | `seam`'s collapse without a fold or post: the input `y` with the incoming pre mix, its partial sums with the layer's mixes. |
 | `exa` | `entry.py` | 40 (a front from the streams) | `xa` on `ent`'s partials: the attention input as BF16 and group-32 E4M3, written through. |
 | `emx` | `entry.py` | 1 a row (a front from the streams) | `mix` on `ent`'s partials: the attention sublayer's mixes. |
@@ -153,9 +153,9 @@ The front's stages, in plan order (`layer.FRONT_BASES`):
 | `cwr` | `compress.py` | 1 a row (a KV source) | The row's latent (the gated pool of its pair and its norm at ratio 2, the norm at 1), its RoPE'd global row and its index key (`wk`, the key norm, the RoPE), packed into the caches at its slot. |
 | `ctl` | `compress.py` | 1 a row (ratio 2) | The row's projection into the compressor tail, after every row's pool. |
 | `isc` | `index.py` | rows / group x S | Every S-th 512-key chunk of a group's scored keys (a request's rows of a Full source share the keys): the head weights' sum of the ReLU of the MXFP4 products, to the logits. |
-| `isl` | `index.py` | rows x C | The top 512 of a C-th of a row's logits (the radix select), and a full chunk's least pick. |
+| `isl` | `index.py` | rows x C (a Full or the candidate source) | The top 512 of a C-th of a row's logits (the radix select), and a full chunk's least pick. |
 | `ibm`, `ibs` | `index.py` | rows x C, 1 a row (the candidate source) | The 8-row blocks' maxima, then the row's best blocks: the Reindex sources' candidates. |
-| `imr` | `index.py` | 1 a row | The top 512 of the chunks' picks at or above their least full-chunk pick, position-sorted, and their global slots. |
+| `imr` | `index.py` | 1 a row | The top 512 of the chunks' picks at or above their least full-chunk pick (a Reindex source: of its candidates' scores), position-sorted, and their global slots. |
 
 ## Placement
 

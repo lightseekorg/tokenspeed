@@ -2963,7 +2963,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                         hidden_states, pre_mix, pending_post, capture_input
                     )
 
-            core = self._front(ctx, rows, entry, streams)
+            core = self._front(
+                ctx, rows, entry, streams, isinstance(pending_post, V41HCJoined)
+            )
         if core is not None:
             core, (residual, (attn_pre, post, comb), captured) = core
             partial = core[0]
@@ -3039,11 +3041,12 @@ class DeepseekV41DecoderLayer(nn.Module):
             codes, scales = v41_quantize_fp8(x)
         return residual, x, codes, scales, mixes, captured
 
-    def _front(self, ctx, rows: V41RowPlan, entry, streams):
+    def _front(self, ctx, rows: V41RowPlan, entry, streams, joined: bool):
         """The first launch of a decode step's layer: the monokernel's
         attention front from ``entry()``'s boundary, or with ``streams``
         (the residual streams and incoming pre mix) from them, the front's
-        entry computing the boundary (a KV source's front also writes its
+        entry computing the boundary; after a ``joined`` launch it computes
+        the boundary's mixes (a KV source's front also writes its
         compressed rows, an index source's selects its top-k rows). Returns
         the attention core's
         operands for the FFN launch (the rotated query first) and the
@@ -3083,6 +3086,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             select,
             compress,
             streams,
+            # The previous launch's join left the mixes to this front.
+            mixes if joined and self.monokernel.front_mixes(self.layer_id) else None,
         )
         if entered is not None:
             mixes = entered[:3]

@@ -44,6 +44,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     core,
     moe_input,
+    seam,
     shared,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
@@ -54,7 +55,19 @@ O_RANK = gl.constexpr(1024)  # output columns of a wo_a group
 GROUP_K = gl.constexpr(4096)  # input of a wo_a group: 8 heads of 512
 WOA_SPLITS = gl.constexpr(4)
 COLUMNS = gl.constexpr(32)
-WOB_COLUMNS = gl.constexpr(64)
+
+
+def wob_columns(rows: int) -> int:
+    """Output columns of a wob task: 32 up to 8 rows (more, smaller tasks
+    finish sooner), else 64 (fewer tasks over the wider rows)."""
+    return 32 if rows <= 8 else 64
+
+
+@gluon.constexpr_function
+def wob_n(rows):
+    """:func:`wob_columns` at compile time (the JIT scanner refuses a call to
+    a plain helper)."""
+    return 32 if int(rows) <= 8 else 64
 
 
 def groups(world: int) -> int:
@@ -84,7 +97,7 @@ def stages(
         Stage("woa", width // int(COLUMNS), woa, writes=("wow", "woqf")),
         Stage(
             "wob",
-            hidden // int(WOB_COLUMNS),
+            hidden // wob_columns(rows),
             wob,
             reads=("wow", "woqf"),
             writes=("apart", "aflag"),
@@ -210,15 +223,15 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
 
 @gluon.jit
 def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of wob: output columns ``64 task ..`` for every row, to
-    every rank's ``apart`` (aput's tasks ``2 task``, ``2 task + 1``)."""
+    """Task ``task`` of wob: output columns ``N task ..`` for every row
+    (:func:`wob_columns`), to every rank's ``apart``."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
     W: gl.constexpr = schedule.world(mb.plan)
     K: gl.constexpr = O_RANK * (8 // schedule.dims(mb.plan).world)
     mfma: gl.constexpr = shared._mfma_layout(NW)
-    N: gl.constexpr = WOB_COLUMNS
+    N: gl.constexpr = wob_n(R)
     sbn = task * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
     wts = shared._issue_groups(ops.wob, sbn * K, ops.wob_s, sbn * (K // 32), N, K // 32)
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
@@ -248,10 +261,17 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
         words = gl.convert_layout(shared.pair_words(acc), wl)  # [16, N / 2]
         wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
         wc = gl.arange(0, N // 2, gl.SliceLayout(0, wl))
-        row = 2 * mb.row_offset(wr) + RANK * (H // 2)
-        index = row[:, None] + (task * (N // 2) + wc)[None, :]
-        for p in gl.static_range(W):
-            mb.store_words_peer("apart", p, index, words, mask=(wr < R)[:, None])
-    for j in gl.static_range(N // COLUMNS):
-        mb.raise_flag_peers("aflag", RANK * T + task * (N // COLUMNS) + j)
+        if R <= seam.PAIR_ROWS:
+            row = mb.row_offset(wr) + RANK * (H // 2)
+            index = row[:, None] + (task * (N // 2) + wc)[None, :]
+            for p in gl.static_range(W):
+                mb.put_peer("apart", p, index, words, mask=(wr < R)[:, None])
+        else:
+            row = 2 * mb.row_offset(wr) + RANK * (H // 2)
+            index = row[:, None] + (task * (N // 2) + wc)[None, :]
+            for p in gl.static_range(W):
+                mb.store_words_peer("apart", p, index, words, mask=(wr < R)[:, None])
+    if R > seam.PAIR_ROWS:
+        for j in gl.static_range(N // COLUMNS):
+            mb.raise_flag_peers("aflag", RANK * T + task * (N // COLUMNS) + j)
     mb.stamp(STAGE, trace.END)
