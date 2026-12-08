@@ -1143,6 +1143,7 @@ class TestCaptureFailureIsLoudTest:
         pg._encoders = {}
         pg._decoders = {}
         pg._narrowing = None
+        pg._backend_state_ready = False
         pg.attn_backend = SimpleNamespace(
             init_prefill_graph_state=lambda **kwargs: None
         )
@@ -1180,6 +1181,35 @@ class TestCaptureFailureIsLoudTest:
 
     def test_successful_capture_does_not_raise(self):
         self._bare().capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+
+    def test_a_capture_beside_detached_graphs_keeps_the_backend_prefill_state(self):
+        inits = []
+        pg = self._bare()
+        pg.attn_backend = SimpleNamespace(
+            init_prefill_graph_state=lambda **kwargs: inits.append(kwargs)
+        )
+
+        def _capture_all_buckets(_decode_wrapper, _entries, _observer):
+            pg._captures[4, None] = (f"graph {len(pg._captures)}", len(inits))
+
+        pg._capture_all_buckets = _capture_all_buckets
+        pg.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+        first, first_embeds = dict(pg._captures), pg._input_embeds_buf
+
+        detached = pg.detach_graphs()
+        pg.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+
+        # The second set reads the state the first capture initialized.
+        assert len(inits) == 1
+        assert detached.captures == first and pg._captures is not detached.captures
+        assert pg._input_embeds_buf is not first_embeds
+        pg.attach_graphs(detached)
+        assert pg._captures is detached.captures
+        assert pg._input_embeds_buf is first_embeds
+        # A release drops the graphs and the state with them.
+        pg.release_graphs()
+        pg.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+        assert len(inits) == 2
 
 
 class TestNarrowingPrefillGraphTest:

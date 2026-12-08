@@ -1027,7 +1027,7 @@ class ServerArgs:
     enable_memory_saver: bool = False
     # Dev: permit the reload_forward control call; nothing reloads until it arrives.
     allow_reload_forward: bool = False
-    # Dev: a reload keeps the version it replaces, with its decode graphs, to switch back to.
+    # Dev: a reload keeps the version it replaces, with its graphs, to switch back to.
     reload_forward_keep_previous: bool = False
     weight_memory_policy: Literal["cpu_backup", "discard"] | None = None
     acl_graph_memory_policy: Literal["discard", "cpu_backup"] = dataclasses.field(
@@ -6198,12 +6198,11 @@ class ServerArgs:
             "--reload-forward-keep-previous",
             action="store_true",
             help="Development, with --allow-reload-forward: each reload captures the "
-            "new decode graphs beside the serving ones and keeps those, with the code "
-            "they ran, as the previous version. A reload whose sources are the previous "
-            "version's switches back to it in milliseconds, without re-executing, "
-            "warming or capturing; a failed capture leaves the old graphs serving. "
-            "Costs the GPU memory of a second set of decode graphs; requires "
-            "--disable-prefill-graph.",
+            "new decode and prefill graphs beside the serving ones and keeps those, "
+            "with the code they ran, as the previous version. A reload whose sources "
+            "are the previous version's switches back to it in milliseconds, without "
+            "re-executing, warming or capturing; a failed capture leaves the old "
+            "graphs serving. Costs the GPU memory of a second set of graphs.",
         )
         parser.add_argument(
             "--weight-memory-policy",

@@ -157,7 +157,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_engine.scheduler import Cache
@@ -219,6 +219,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_step import DecodeGraphs
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.model_runner import ModelRunner
+    from tokenspeed.runtime.execution.prefill_graph import PrefillGraphs
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
@@ -1672,9 +1673,9 @@ def _forward_reloader(
 def _keep_previous_refusal(executor: ModelExecutor) -> str | None:
     """Why this engine's graphs cannot be kept beside a new capture, or None.
 
-    Only the decode graphs of the forward step runner are detached and
-    attached again; every graph another owner captures would be dropped or
-    left reading the previous version's tensors.
+    Only the forward step runner's decode graphs and the target's prefill
+    graphs are detached and attached again; every graph another owner
+    captures would be dropped or left reading the previous version's tensors.
     """
     if torch.device(executor.device).type != "cuda":
         return (
@@ -1682,17 +1683,30 @@ def _keep_previous_refusal(executor: ModelExecutor) -> str | None:
         )
     if executor.forward_step.disable:
         return "this engine captures no decode graphs"
-    if not executor.prefill_graph.disable:
-        return "prefill graphs are not kept; start with --disable-prefill-graph"
     if executor.forward_step.draft_overlap is not None:
         return "the draft overlap's graph state is not kept"
     if executor.drafter is not None and executor.drafter.captures_round_graphs:
         return "the drafter captures round graphs of its own, which are not kept"
+    if (
+        executor.captures_drafter_prefill_graph
+        or executor.captures_drafter_extend_graphs
+    ):
+        return (
+            "the drafter captures prefill or extend graphs of its own, which are "
+            "not kept; start with --disable-prefill-graph"
+        )
     return None
 
 
+class _DetachedGraphs(NamedTuple):
+    """The executor's graphs out of service: decode, and prefill when captured."""
+
+    decode: DecodeGraphs
+    prefill: PrefillGraphs | None
+
+
 class _ExecutorGraphs:
-    """The executor's decode graphs, as a forward reload replaces them (``ForwardGraphs``)."""
+    """The executor's graphs, as a forward reload replaces them (``ForwardGraphs``)."""
 
     def __init__(self, executor: ModelExecutor, server_args: ServerArgs) -> None:
         self._executor = executor
@@ -1703,19 +1717,23 @@ class _ExecutorGraphs:
         self._executor.forget_served_inputs()
         recapture_graphs(self._executor, self._server_args)
 
-    def detach(self) -> DecodeGraphs:
-        return self._executor.forward_step.detach_graphs()
+    def detach(self) -> _DetachedGraphs:
+        return _DetachedGraphs(
+            self._executor.forward_step.detach_graphs(),
+            self._executor.prefill_graph.detach_graphs(),
+        )
 
     def capture(self) -> None:
         # No rebind: the backends keep the metadata tensors the detached graphs read.
         self._executor.forget_served_inputs()
         _capture_serving_graphs(self._executor, self._server_args)
 
-    def attach(self, graphs: DecodeGraphs) -> None:
-        self._executor.forward_step.attach_graphs(graphs)
+    def attach(self, graphs: _DetachedGraphs) -> None:
+        self._executor.forward_step.attach_graphs(graphs.decode)
+        self._executor.prefill_graph.attach_graphs(graphs.prefill)
 
-    def moved(self, graphs: DecodeGraphs) -> str | None:
-        return self._executor.forward_step.moved_metadata(graphs)
+    def moved(self, graphs: _DetachedGraphs) -> str | None:
+        return self._executor.forward_step.moved_metadata(graphs.decode)
 
 
 def _replays_prefill_graphs(server_args: ServerArgs, model_config) -> bool:

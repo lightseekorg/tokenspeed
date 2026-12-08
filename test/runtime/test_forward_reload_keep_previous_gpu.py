@@ -66,7 +66,6 @@ class Engine:
                 MODEL,
                 "--allow-reload-forward",
                 "--reload-forward-keep-previous",
-                "--disable-prefill-graph",
                 "--max-model-len",
                 "2048",
                 "--gpu-memory-utilization",
