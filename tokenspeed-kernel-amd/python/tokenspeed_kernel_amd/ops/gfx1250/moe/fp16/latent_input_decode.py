@@ -584,10 +584,15 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     Past 128 tokens those would take a second wave of workgroups, and
     128-column tiles keep the grid within one: 1.5x at 144-288 tokens (288:
     36.8 -> 24.5 us with cold weights) and 1.2x through 511. Row tiles of a
-    column tile run on one XCD, so they read its weight slices through one L2.
-    The 64- and 128-column tiles stream 128-deep K tiles through an eight-
-    and a five-deep ring (1.1x at 65-511 tokens, 288: 24.2 -> 22.4 us); the
-    16-column ones keep 256-deep tiles (128-deep: 10-11 -> 14-15 us).
+    column tile run on one XCD, so they read its weight slices through one L2;
+    33-64 tokens order their column tiles that way too (64 tokens 12.0 ->
+    11.1 us). The 64-column tiles stream 256-deep K tiles through a four-deep
+    ring (65-128 tokens 16.8-17.0 -> 14.4-14.8 us against 128-deep tiles in
+    an eight-deep ring) and the 128-column ones 128-deep tiles through a
+    five-deep ring (1.1x at 129-511 tokens, 288: 24.2 -> 22.4 us); the
+    16-column ones keep 256-deep tiles (128-deep: 10-11 -> 14-15 us). The
+    accumulators take the K chunks in order, so the K tile leaves every
+    output's bits.
     Past 320 tokens the 64-row tiles would take a second wave, so 128-row
     tiles read from partitioned LDS keep one: 1.3x at 352-512 tokens (384:
     38.9 -> 29.5 us).
@@ -597,9 +602,9 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     if tokens <= 32:
         return _NoSplitConfig(32, 16, 256, 6, ((1, 0),))
     if tokens <= 64:
-        return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)))
+        return _NoSplitConfig(64, 16, 256, 6, ((1, 0), (2, 0)), _NUM_XCDS)
     if tokens <= 128:
-        return _NoSplitConfig(64, 32, 128, 8, ((0, 1), (1, 0)), _NUM_XCDS)
+        return _NoSplitConfig(64, 32, 256, 4, ((0, 1), (1, 0)), _NUM_XCDS)
     if tokens <= 320:
         return _NoSplitConfig(64, 64, 128, 5, ((0, 1), (1, 0)), _NUM_XCDS)
     return _NoSplitConfig(128, 64, 128, 4, ((0, 1), (1, 0)), _NUM_XCDS, True)

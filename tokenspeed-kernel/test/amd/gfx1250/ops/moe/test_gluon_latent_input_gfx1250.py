@@ -115,6 +115,36 @@ def test_decode_streamed_weight_matches_cached(
         assert torch.equal(got, expected)
 
 
+# 33-64 tokens order their column tiles by XCD and 65-128 stream 256-deep K
+# tiles; the accumulators take the K chunks in order, so the outputs keep the
+# bits of the tiles they replaced.
+@pytest.mark.parametrize(
+    ("tokens", "replaced"),
+    [
+        (33, (64, 16, 256, 6, ((1, 0), (2, 0)), 1)),
+        (64, (64, 16, 256, 6, ((1, 0), (2, 0)), 1)),
+        (65, (64, 32, 128, 8, ((0, 1), (1, 0)), 8)),
+        (96, (64, 32, 128, 8, ((0, 1), (1, 0)), 8)),
+        (128, (64, 32, 128, 8, ((0, 1), (1, 0)), 8)),
+    ],
+)
+def test_decode_retuned_tiles_keep_the_bits(tokens, replaced) -> None:
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import latent_input_decode
+
+    packed, views = _weights()
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    got = _project(hidden, views, "gluon_latent_input_decode_gfx1250")
+    before = latent_input_decode._launch_decode(
+        hidden,
+        packed,
+        GATE_CLAMP,
+        UP_CLAMP,
+        latent_input_decode._NoSplitConfig(*replaced),
+    )
+    for output, expected in zip(got, before, strict=True):
+        assert torch.equal(output, expected)
+
+
 def test_decode_batch_sizes_share_binaries() -> None:
     """Only the row-tile bucket specializes the decode kernels. Warm each
     bucket and integer class once; every other batch size reuses them."""
