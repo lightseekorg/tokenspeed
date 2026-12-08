@@ -276,6 +276,22 @@ class PlatformInfo:
             return _hip_host_get_device_pointer(ptr)
         return ptr
 
+    def reserve_kernel_scratch(self, device_index: int) -> None:
+        """Keep device memory free for the runtime's on-demand kernel scratch.
+
+        The HSA runtime allocates kernel scratch on demand, outside the
+        caching allocator. Under memory pressure the allocator keeps every
+        byte it freed cached, and the next launch that needs more scratch
+        aborts with HSA_STATUS_ERROR_OUT_OF_RESOURCES. Capping the allocator
+        2 GiB short of the device keeps that much free: past the cap it
+        releases cached blocks and retries instead. Measured on gfx950, where
+        2 GiB is 0.7% of the memory; a no-op elsewhere.
+        """
+        if not self.is_cdna4:
+            return
+        total = torch.cuda.get_device_properties(device_index).total_memory
+        torch.cuda.set_per_process_memory_fraction(1 - (2 << 30) / total, device_index)
+
     @contextlib.contextmanager
     def restore_stack_limit(self) -> Iterator[None]:
         """Restore, when the block exits normally, the stack limit its kernels raised.
