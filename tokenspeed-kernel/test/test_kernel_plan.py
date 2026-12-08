@@ -502,7 +502,7 @@ def test_moe_mask_is_consumed_or_rejected(supports_mask):
         max_num_tokens_per_gpu,
         do_finalize,
         enable_pdl,
-        valid_token_mask=None
+        valid_token_mask=None,
     ):
         return x if valid_token_mask is None else x * valid_token_mask[:, None]
 
@@ -547,11 +547,102 @@ def test_moe_mask_is_consumed_or_rejected(supports_mask):
     w = torch.nn.Module()
     if supports_mask:
         torch.testing.assert_close(
-            moe_apply(plan, x, w, None, valid_token_mask=mask), x * mask[:, None]
+            moe_apply(plan, x, w, None, valid_token_mask=mask, routing_staged=False),
+            x * mask[:, None],
         )
         with pytest.raises(ValueError, match="match its input rows"):
-            moe_apply(plan, x, w, None, valid_token_mask=mask[:1])
+            moe_apply(plan, x, w, None, valid_token_mask=mask[:1], routing_staged=False)
     else:
         with pytest.raises(ValueError, match="cannot consume a live-row mask"):
-            moe_apply(plan, x, w, None, valid_token_mask=mask)
-    torch.testing.assert_close(moe_apply(plan, x, w, None), x)
+            moe_apply(plan, x, w, None, valid_token_mask=mask, routing_staged=False)
+    torch.testing.assert_close(moe_apply(plan, x, w, None, routing_staged=False), x)
+
+
+@pytest.mark.parametrize("supports_staging", [False, True])
+def test_moe_apply_forwards_or_rejects_routing_staged(
+    supports_staging: bool,
+) -> None:
+    """Verify ``moe_apply`` forwards or rejects ``routing_staged``."""
+    from tokenspeed_kernel.ops.moe import moe_apply, moe_plan
+
+    if supports_staging:
+
+        def apply_kernel(
+            *,
+            plan,
+            x,
+            w,
+            router_logits,
+            topk_weights,
+            topk_ids,
+            num_tokens_global,
+            max_num_tokens_per_gpu,
+            do_finalize,
+            enable_pdl,
+            routing_staged: bool,
+        ):
+            return x * 2 if routing_staged else x
+
+        apply_kernel._tokenspeed_prepare_mega_moe_staging_buffers = (  # type: ignore[attr-defined]
+            lambda _plan, _w, _n: None
+        )
+    else:
+
+        def apply_kernel(
+            *,
+            plan,
+            x,
+            w,
+            router_logits,
+            topk_weights,
+            topk_ids,
+            num_tokens_global,
+            max_num_tokens_per_gpu,
+            do_finalize,
+            enable_pdl,
+        ):
+            return x
+
+    KernelRegistry.get().register(
+        KernelSpec(
+            name="reference_staged_moe",
+            family="moe",
+            mode="apply",
+            solution="reference",
+            format_signatures=format_signatures("x", "dense", {torch.float32}),
+            traits={
+                "weight_dtype": frozenset({"unquant"}),
+                "routing_mode": frozenset({"precomputed_topk"}),
+                "combine_order": frozenset({"rank"}),
+            },
+        ),
+        apply_kernel,
+    )
+    plan = moe_plan(
+        "unquant",
+        input_dtype=torch.float32,
+        activation="swiglu",
+        routing_mode="precomputed_topk",
+        a2a_backend="none",
+        ep_size=1,
+        ispp=4,
+        hidden=4,
+        num_experts=2,
+        top_k=1,
+        swiglu_form="standard",
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=False,
+        combine_order="rank",
+        solution="reference",
+    )
+    x = torch.arange(12).float().reshape(3, 4)
+    w = torch.nn.Module()
+    torch.testing.assert_close(moe_apply(plan, x, w, None, routing_staged=False), x)
+    if supports_staging:
+        torch.testing.assert_close(
+            moe_apply(plan, x, w, None, routing_staged=True), x * 2
+        )
+    else:
+        with pytest.raises(ValueError, match="staged routing"):
+            moe_apply(plan, x, w, None, routing_staged=True)

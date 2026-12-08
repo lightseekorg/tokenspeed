@@ -734,7 +734,8 @@ if _HAS_DEEP_GEMM:
         enable_pdl: bool,
         routing_prepared: tuple[EplbDispatch, torch.Tensor] | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-        routing_staged: bool = False,
+        *,
+        routing_staged: bool,
     ) -> torch.Tensor:
         """Run MegaMoE over ``x``'s precomputed routes.
 
@@ -777,8 +778,8 @@ if _HAS_DEEP_GEMM:
             max_num_tokens=max_num_tokens,
         )
         # Physical-ID callers share the warmed int32 input. EPLB staging reads
-        # the router's logical IDs directly and widens the mapped slots on store.
-        # Staged routing is the buffer's INT64 ids and is not read again.
+        # logical IDs directly and widens the mapped slots on store. Staged
+        # routing is the buffer's INT64 IDs and is not read again.
         if routing_prepared is None and not routing_staged:
             topk_ids = topk_ids.to(torch.int32)
         output = torch.empty_like(x, dtype=torch.bfloat16)
@@ -898,6 +899,28 @@ if _HAS_MEGA_GATE:
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """BF16 router GEMM and sqrt-softplus top-k in one DeepGEMM launch.
+
+        Args:
+            hidden_states: Contiguous BF16 router inputs shaped
+                ``[tokens, hidden]`` with ``hidden % 256 == 0``.
+            gate_weight: Contiguous BF16 router weights shaped
+                ``[experts, hidden]`` with ``experts`` in ``4..512`` and
+                divisible by 4.
+            top_k: Number of experts selected per token (1..32).
+            renormalize: Must be True; selected weights are normalized before
+                scaling.
+            correction_bias: Optional ``[experts]`` selection-only bias.
+            hash_indices_table: Must be ``None``; hash routing is unsupported.
+            input_ids: Must be ``None``; hash routing is unsupported.
+            routed_scaling_factor: Finite scale applied to normalized weights.
+            image_bias: Optional ``[experts]`` selection bias replacing
+                ``correction_bias`` on masked rows; must be supplied together
+                with ``image_token_mask``.
+            image_token_mask: Optional ``[tokens]`` bool mask selecting
+                ``image_bias`` rows; must be supplied together with
+                ``image_bias``.
+            out: Optional contiguous ``(topk_weights, topk_ids)`` pair shaped
+                ``[tokens, top_k]`` (FP32 and INT64), written in place.
 
         Returns:
             Tuple ``(topk_weights, topk_ids)`` with FP32 weights and INT64

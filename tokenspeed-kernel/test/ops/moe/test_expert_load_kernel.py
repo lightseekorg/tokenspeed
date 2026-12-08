@@ -65,31 +65,47 @@ def test_record_expert_load_cpu_parity_and_validation(
     load = torch.tensor([10, 0, 5, 1], dtype=load_dtype)
     expected = _reference_record_expert_load(ids_view, live_rows, load)
 
-    record_expert_load(ids_view, live_rows, load)
+    record_expert_load(ids_view, live_rows, load, override=None, solution=None)
     assert torch.equal(load, expected)
 
     paused = torch.tensor([False], dtype=torch.bool)
-    record_expert_load(ids_view, live_rows, load, recording_enabled=paused)
+    record_expert_load(
+        ids_view,
+        live_rows,
+        load,
+        recording_enabled=paused,
+        override=None,
+        solution=None,
+    )
     assert torch.equal(load, expected)
 
     enabled = torch.tensor(True, dtype=torch.bool)
     expected_after = _reference_record_expert_load(
         ids_view, live_rows, load, recording_enabled=enabled
     )
-    record_expert_load(ids_view, live_rows, load, recording_enabled=enabled)
+    record_expert_load(
+        ids_view,
+        live_rows,
+        load,
+        recording_enabled=enabled,
+        override=None,
+        solution=None,
+    )
     assert torch.equal(load, expected_after)
 
     empty_ids = torch.empty((0, 4), dtype=id_dtype)
-    record_expert_load(empty_ids, live_rows, load)
+    record_expert_load(empty_ids, live_rows, load, override=None, solution=None)
     assert torch.equal(load, expected_after)
 
     with pytest.raises(ValueError, match="live_rows"):
-        record_expert_load(ids, live_rows[:2], load)
+        record_expert_load(ids, live_rows[:2], load, override=None, solution=None)
     with pytest.raises(ValueError, match="out of range"):
         record_expert_load(
             torch.tensor([[4, 0]], dtype=id_dtype),
             torch.tensor([True]),
             torch.zeros(4, dtype=load_dtype),
+            override=None,
+            solution=None,
         )
 
 
@@ -120,11 +136,25 @@ def test_record_expert_load_gpu_matches_reference_and_captures_graph(
     )
 
     expected = _reference_record_expert_load(topk_ids, live_rows, physical_load, toggle)
-    record_expert_load(topk_ids, live_rows, physical_load, recording_enabled=toggle)
+    record_expert_load(
+        topk_ids,
+        live_rows,
+        physical_load,
+        recording_enabled=toggle,
+        override=None,
+        solution=None,
+    )
     assert torch.equal(physical_load, expected)
 
     # Empty forward is a safe no-op.
-    record_expert_load(topk_ids[:0], live_rows, physical_load, recording_enabled=toggle)
+    record_expert_load(
+        topk_ids[:0],
+        live_rows,
+        physical_load,
+        recording_enabled=toggle,
+        override=None,
+        solution=None,
+    )
     assert torch.equal(physical_load, expected)
 
     # Verify CUDA Graph capture and replay accumulate deterministically,
@@ -135,7 +165,14 @@ def test_record_expert_load_gpu_matches_reference_and_captures_graph(
     )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        record_expert_load(topk_ids, live_rows, physical_load, recording_enabled=toggle)
+        record_expert_load(
+            topk_ids,
+            live_rows,
+            physical_load,
+            recording_enabled=toggle,
+            override=None,
+            solution=None,
+        )
     physical_load.copy_(initial)
     graph.replay()
     if toggle is not None:
@@ -170,6 +207,8 @@ def test_record_expert_load_does_not_recompile_across_batches(
         live_bank[:1],
         load_bank[:num_experts],
         recording_enabled=toggle,
+        override=None,
+        solution=None,
     )
     with assert_no_triton_compile(expert_load._record_expert_load_kernel):
         for offset, (rows, top_k) in enumerate(
@@ -193,6 +232,8 @@ def test_record_expert_load_does_not_recompile_across_batches(
                 live_bank[offset:],
                 layer_load,
                 recording_enabled=toggle,
+                override=None,
+                solution=None,
             )
 
 
@@ -219,7 +260,7 @@ def test_record_expert_load_handles_offsets_past_2pow31() -> None:
     strided_ids = torch.as_strided(id_pool, size=(2, 4), stride=(big_stride, 1))
     live_rows = torch.tensor([False, True], dtype=torch.bool, device="cuda")
 
-    record_expert_load(strided_ids, live_rows, big_load)
+    record_expert_load(strided_ids, live_rows, big_load, override=None, solution=None)
     assert big_load[0].item() == 0
     assert big_load[5].item() == 1
     assert big_load[tail_idx].item() == 2

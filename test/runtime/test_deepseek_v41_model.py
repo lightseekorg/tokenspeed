@@ -6178,8 +6178,10 @@ def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
     monkeypatch.setattr(
         v41,
         "kernel_record_expert_load",
-        lambda ids, mask, phys, recording_enabled=None: load_warm_calls.append(
-            (ids.dtype, phys.dtype, recording_enabled is not None)
+        lambda ids, mask, phys, *, recording_enabled=None, override, solution: (
+            load_warm_calls.append(
+                (ids.dtype, phys.dtype, recording_enabled is not None)
+            )
         ),
     )
     row_mask = ExpertLoadRowMask(SimpleNamespace(rank=0, world_size=1), local_rows=True)

@@ -194,4 +194,6 @@ class LayerExpertLoad:
             self.rows.rows(topk_ids.shape[0]),
             self.physical_load,
             recording_enabled=self.rows.recording_enabled,
+            override=None,
+            solution=None,
         )

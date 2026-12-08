@@ -1111,10 +1111,11 @@ regression on small token counts.
 
 ## Masked expert load recording (`record_expert_load`)
 
-`record_expert_load(topk_ids, live_rows, physical_load, *, recording_enabled=None)`
-accumulates non-negative physical expert IDs on active (`live_rows[row]`) rows
-into `physical_load` in one portable Triton launch
-(`triton_record_expert_load`), with a PyTorch path for CPU tensors. Tile
+`record_expert_load(topk_ids, live_rows, physical_load, *,
+recording_enabled=None, override, solution)` accumulates non-negative physical
+expert IDs on active (`live_rows[row]`) rows into `physical_load` in one
+portable Triton launch (`triton_record_expert_load`), with a PyTorch path for
+CPU tensors. Tile
 dimensions stay fixed (`32 x 8`), while row counts, `top_k`, physical slot
 count, strides, and base pointer alignments use `do_not_specialize` /
 `do_not_specialize_on_alignment` and `int64` offsets so varying serving shapes

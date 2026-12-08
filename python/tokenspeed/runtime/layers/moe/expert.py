@@ -934,7 +934,8 @@ class MoELayer(torch.nn.Module):
         valid_token_mask: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         defer_topk_reduce: bool = False,
-        routing_staged: bool = False,
+        *,
+        routing_staged: bool,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -954,6 +955,15 @@ class MoELayer(torch.nn.Module):
                 ``moe.utils.use_deepep_low_latency``.
             overlap_fn: Optional work to run inside an all-to-all EP dispatch
                 window; ignored by plans that own no dispatch legs.
+            shared_input: Optional activated shared-expert input shaped
+                ``[tokens, shared_size]``; must be supplied together with
+                ``shared_weight`` and ``shared_out``.
+            shared_weight: Optional shared-expert down-projection weight shaped
+                ``[output_size, shared_size]``; must be supplied together with
+                ``shared_input`` and ``shared_out``.
+            shared_out: Optional destination for the shared-expert down
+                projection shaped ``[tokens, output_size]``; must be supplied
+                together with ``shared_input`` and ``shared_weight``.
             x_quantized: ``hidden_states`` already quantized in the kernel's
                 activation format (for NVFP4: packed E2M1 rows and linear E4M3
                 block scales; for DeepGEMM MegaMoE its staging buffers'
@@ -971,9 +981,10 @@ class MoELayer(torch.nn.Module):
             defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
                 slot rows for the caller to reduce; requires
                 ``supports_defer_topk_reduce``.
-            routing_staged: The top-k tensors are the staging buffers' routing
-                views a fused router filled (``mega_moe_staging_buffers``);
-                requires ``x_quantized``.
+            routing_staged: Whether the top-k tensors are the staging buffers'
+                routing views filled by a fused router
+                (``mega_moe_staging_buffers``); requires ``x_quantized`` when
+                True.
 
         Returns:
             Finalized ``[tokens, hidden]`` hidden states, the

@@ -421,8 +421,25 @@ def stage_mega_moe_routing_inputs(
     """Write only the routing into MegaMoE's symmetric buffer.
 
     For a launch whose FP8 codes and scales a producer already wrote into the
-    buffer. ``live_requests`` and ``routing_prepared`` mean what they mean for
-    ``stage_mxfp4_mega_moe_inputs``.
+    buffer.
+
+    Args:
+        topk_weights: Source routing weights shaped ``[num_tokens, top_k]``
+            (float32).
+        topk_ids: Source expert IDs shaped ``[num_tokens, top_k]`` (int32 or
+            int64); logical IDs with ``routing_prepared``, physical otherwise.
+        topk_idx_out: Symmetric-buffer destination shaped
+            ``[num_tokens, top_k]`` (int64), written in place with physical
+            IDs or ``-1`` for masked filler rows.
+        topk_weights_out: Symmetric-buffer destination shaped
+            ``[num_tokens, top_k]`` (float32), written in place with routing
+            weights or ``0.0`` for masked filler rows.
+        live_requests: Optional int32 ``(live, padded)`` device tensor of shape
+            ``(2,)`` masking filler rows past ``num_tokens * live // padded``.
+        routing_prepared: Optional ``(EplbDispatch, record_rows)`` pair with
+            EPLB replica tables and a contiguous 1D bool mask covering at least
+            ``num_tokens`` rows; maps logical IDs and counts sampled loads
+            before masking dispatch padding.
     """
     _launch_stage_kernel(
         None,

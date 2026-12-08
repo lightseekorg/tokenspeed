@@ -374,6 +374,14 @@ def test_shifted_mhc_direct_staging_needs_a_capable_mega_mhc(monkeypatch):
             try_mhc_shifted_post_pre_norm_quantize_fp8(
                 **args, y_fp8_out=staging["y_fp8_out"]
             )
+        with pytest.raises(ValueError, match="together"):
+            native.shifted_post_pre_norm_quantize_fp8(
+                **args, y_fp8_out=staging["y_fp8_out"]
+            )
+        with pytest.raises(ValueError, match="together"):
+            native.shifted_post_pre_norm_quantize_fp8(
+                **args, shared_sf_block_m=staging["shared_sf_block_m"]
+            )
 
         for doc, available in (
             (

@@ -3290,6 +3290,7 @@ class KimiLinearMoE(nn.Module):
             do_finalize=do_finalize,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            routing_staged=False,
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
         return routed

@@ -5437,6 +5437,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                                 dummy_mask,
                                 dummy_load,
                                 recording_enabled=toggle,
+                                override=None,
+                                solution=None,
                             )
                         warmed_loads.add(load_key)
         max_tokens = _max_forward_tokens() if attentions else None

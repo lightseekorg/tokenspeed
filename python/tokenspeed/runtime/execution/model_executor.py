@@ -1618,6 +1618,7 @@ class ModelExecutor:
                     topk_weights=topk_weights,
                     topk_ids=topk_ids.to(torch.int32),
                     num_tokens_global=num_tokens,
+                    routing_staged=False,
                 )
             else:
                 kernel_moe_apply(
@@ -1626,6 +1627,7 @@ class ModelExecutor:
                     layer,
                     scores.to(torch.float32),
                     num_tokens_global=num_tokens,
+                    routing_staged=False,
                 )
             logger.info(
                 f"Kernel warmup covered draft experts {layer.prefix!s} "

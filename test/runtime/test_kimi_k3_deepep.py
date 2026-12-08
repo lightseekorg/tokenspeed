@@ -108,8 +108,10 @@ def test_deepep_routes_unique_rows_and_joins_attention_tp(
         max_num_tokens_per_gpu,
         do_finalize,
         low_latency,
-        overlap_fn
+        overlap_fn,
+        routing_staged,
     ):
+        assert not routing_staged
         events.append("dispatch")
         torch.testing.assert_close(hidden_states, source)
         expected_live = locations[start : start + len(source)] > 0

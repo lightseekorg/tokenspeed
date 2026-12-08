@@ -372,7 +372,21 @@ def validate_record_expert_load_inputs(
     physical_load: torch.Tensor,
     recording_enabled: torch.Tensor | None,
 ) -> tuple[int, int, int]:
-    """Validate shapes, dtypes, and devices for ``record_expert_load``."""
+    """Validate shapes, dtypes, and devices for ``record_expert_load``.
+
+    Args:
+        topk_ids: Physical expert IDs shaped ``[rows, top_k]`` (int32 or
+            int64).
+        live_rows: 1D boolean row mask covering at least ``rows`` elements.
+        physical_load: 1D int32 or int64 per-expert counter buffer with at
+            least one slot.
+        recording_enabled: Optional 1-element boolean device flag gating
+            updates.
+
+    Returns:
+        Tuple ``(rows, top_k, num_physical_experts)`` giving the row count,
+        top-k width, and physical-expert count.
+    """
     if topk_ids.ndim != 2:
         raise ValueError("topk_ids must be 2D [rows, top_k]")
     if topk_ids.dtype not in (torch.int32, torch.int64):
@@ -435,8 +449,8 @@ def record_expert_load(
     physical_load: torch.Tensor,
     *,
     recording_enabled: torch.Tensor | None = None,
-    override: str | None = None,
-    solution: str | None = None,
+    override: str | None,
+    solution: str | None,
 ) -> None:
     """Count non-negative physical expert routes on live rows in place.
 
@@ -445,8 +459,10 @@ def record_expert_load(
         live_rows: Boolean row mask covering at least ``rows`` elements.
         physical_load: 1D int32 or int64 counters incremented in place.
         recording_enabled: Optional 1-element bool device flag gating updates.
-        override: Optional registered kernel override name.
-        solution: Optional registered solution filter.
+        override: Registered kernel override name, or ``None`` for automatic
+            selection.
+        solution: Registered solution filter, or ``None`` for automatic
+            selection.
     """
     rows, top_k, num_physical_experts = validate_record_expert_load_inputs(
         topk_ids, live_rows, physical_load, recording_enabled
@@ -2873,7 +2889,8 @@ def moe_apply(
     valid_token_mask: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     defer_topk_reduce: bool = False,
-    routing_staged: bool = False,
+    *,
+    routing_staged: bool,
 ):
     """Apply a planned MoE kernel.
 
@@ -2923,10 +2940,10 @@ def moe_apply(
         routing_prepared: Routing metadata for the selected apply kernel.
             MegaMoE accepts (EplbDispatch, live_rows) with logical top-k IDs.
             The split NVFP4 kernel accepts metadata filled by top-k.
-        routing_staged: ``topk_weights`` and ``topk_ids`` are the
+        routing_staged: Whether ``topk_weights`` and ``topk_ids`` are the
             ``MegaMoEStagingBuffers`` routing views a fused router filled, so
-            the kernel skips its routing staging. Requires ``x_quantized``.
-            Only forwarded when True; kernels that cannot consume it reject it.
+            the kernel skips its routing staging. Requires ``x_quantized``
+            when True; plans without staging buffers reject ``True``.
         deferred_out: Optional caller-owned route destination for
             ``do_finalize=False``; requires ``supports_deferred_out``.
         out: Optional caller-owned destination for the finalized rows;
@@ -2984,8 +3001,10 @@ def moe_apply(
     quantized_kwargs = {"x_quantized": x_quantized} if x_quantized is not None else {}
     if routing_prepared is not None:
         quantized_kwargs["routing_prepared"] = routing_prepared
-    if routing_staged:
-        quantized_kwargs["routing_staged"] = True
+    if plan.get("prepare_mega_moe_staging_buffers") is not None:
+        quantized_kwargs["routing_staged"] = routing_staged
+    elif routing_staged:
+        raise ValueError("selected MoE plan cannot consume staged routing")
     output_kwargs = {"deferred_out": deferred_out} if deferred_out is not None else {}
     if valid_token_mask is not None:
         output_kwargs["valid_token_mask"] = valid_token_mask

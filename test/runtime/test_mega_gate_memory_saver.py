@@ -39,6 +39,15 @@ register_cuda_ci(
 
 @torch.inference_mode()
 def _check_mega_gate_release() -> None:
+    """Verify MegaGate workspace barriers across repeated release cycles.
+
+    Warms ``deep_gemm_bf16_mega_gate`` eagerly on a CUDA stream and captures a
+    CUDA graph, then runs two memory-saver pause/resume cycles. Each cycle
+    asserts that device memory is reclaimed with zero ordinary CUDA allocator
+    occupancy, resumes with preserved tensor data pointers and byte contents,
+    and checks exact eager and graph-replay parity (including a fresh stream
+    allocated after the first release).
+    """
     from tokenspeed_kernel.ops.moe import moe_topk
     from tokenspeed_kernel.workspace import register_workspace_region
 

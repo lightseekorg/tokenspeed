@@ -1387,6 +1387,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
         shared_weight=None,
         shared_out=None,
         out=out if do_finalize else None,
+        routing_staged=False,
     )
     actual = ("kernel_routing" if ids is None else "precomputed_topk", do_finalize)
     modes = (
@@ -1465,6 +1466,7 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
             shared_weight=None,
             shared_out=None,
             out=out,
+            routing_staged=False,
         )
     assert len(calls) == 1
     assert torch.all(out == -1)
@@ -1497,6 +1499,7 @@ def test_moe_apply_rejects_output_requests_the_plan_cannot_honor(monkeypatch, ca
             shared_out=None,
             out=out if case == "out_without_finalize" else None,
             defer_topk_reduce=case == "defer_without_support",
+            routing_staged=False,
         )
     assert calls == []
     assert torch.all(out == -1)

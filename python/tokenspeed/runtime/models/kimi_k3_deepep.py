@@ -244,6 +244,7 @@ class KimiLinearMoEDeepEP(nn.Module):
             do_finalize=True,
             low_latency=use_deepep_low_latency(ctx, tp.dp_size),
             overlap_fn=compute_shared,
+            routing_staged=False,
         )
         if shared is None:
             raise RuntimeError("MoE did not execute its shared-expert callback")

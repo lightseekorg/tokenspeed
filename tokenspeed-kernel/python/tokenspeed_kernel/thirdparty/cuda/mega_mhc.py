@@ -224,18 +224,16 @@ def shifted_post_pre_norm_quantize_fp8(
     the codes and both scale layouts are written there instead, and the
     codes and routed scales are returned.
     """
+    supplied = (y_fp8_out, y_routed_sf_out, y_shared_sf_out, shared_sf_block_m)
+    if any(v is not None for v in supplied) and any(v is None for v in supplied):
+        raise ValueError("MegaMoE staging targets must be supplied together")
     direct_targets = None
     if shared_sf_block_m is not None:
         if not is_mega_mhc_direct_staging_available():
             raise RuntimeError(
                 "Installed DeepGEMM mega_mhc cannot write MegaMoE staging buffers"
             )
-        direct_targets = (
-            y_fp8_out,
-            y_routed_sf_out,
-            y_shared_sf_out,
-            shared_sf_block_m,
-        )
+        direct_targets = supplied
     new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf = _launch(
         x,
         residual,

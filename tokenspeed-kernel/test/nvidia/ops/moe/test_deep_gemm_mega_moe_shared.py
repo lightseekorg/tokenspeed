@@ -117,7 +117,7 @@ def process_group():
 
 def _apply(plan, w, x, weights, ids):
     return mega_moe.deep_gemm_mxfp4_mega_moe_apply(
-        plan, x, w, None, weights, ids, None, None, True, False
+        plan, x, w, None, weights, ids, None, None, True, False, routing_staged=False
     )
 
 
@@ -370,7 +370,7 @@ def test_direct_staging_skips_the_staging_kernel(monkeypatch):
         assert scales.data_ptr() == buffers.x_sf.data_ptr()
         return buffers, res, x
 
-    def apply(buffers, x, topk_weights, topk_ids, **kwargs):
+    def apply(buffers, x, topk_weights, topk_ids, *, routing_staged: bool, **kwargs):
         return mega_moe.deep_gemm_mxfp4_mega_moe_apply(
             plan,
             x,
@@ -383,12 +383,13 @@ def test_direct_staging_skips_the_staging_kernel(monkeypatch):
             True,
             False,
             x_quantized=buffers.x_quantized,
+            routing_staged=routing_staged,
             **kwargs,
         )
 
     # Compile the routing-only staging of this tile size first.
     warm_buffers, _, warm_x = stage_activations(17)
-    apply(warm_buffers, warm_x, *route(warm_x))
+    apply(warm_buffers, warm_x, *route(warm_x), routing_staged=False)
 
     stage_calls = {"full": 0, "routing": 0}
     for name, key in (
@@ -430,6 +431,6 @@ def test_direct_staging_skips_the_staging_kernel(monkeypatch):
     # Without staged routing only the routes are staged, and a new row count
     # of a warmed tile size compiles nothing.
     with assert_no_triton_compile(mega_moe_stage._stage_mxfp4_mega_moe_inputs_kernel):
-        routed = apply(buffers, x, weights.clone(), ids.int())
+        routed = apply(buffers, x, weights.clone(), ids.int(), routing_staged=False)
     assert stage_calls == {"full": 0, "routing": 1}
     torch.testing.assert_close(routed, direct, atol=0, rtol=0)
