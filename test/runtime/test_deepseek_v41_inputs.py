@@ -850,7 +850,6 @@ def test_executor_input_capacity_covers_decode_capture(
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
-        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=16,
         query_shard_size=1,
         query_shard_rank=0,
@@ -911,7 +910,10 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
     executor._active_positions_override = None
     executor._active_multimodal_context = None
-    executor.prefill_graph = SimpleNamespace(select_buckets=lambda ctx, mm: None)
+    executor.prefill_graph = SimpleNamespace(
+        select_buckets=lambda ctx, mm: None,
+        eager_padded_rows=lambda ctx, mm, kwargs: None,
+    )
     ctx = SimpleNamespace(
         input_num_tokens=num_tokens, forward_mode=mode, bs=1, query_shard=None
     )
@@ -1023,6 +1025,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.runtime_states = runtime
     executor.model_runner = runner
     executor.drafter = None
+    executor.full_vocab_topk = None
     executor._samples_from_vocab_shard = False
     pg = PrefillGraph.__new__(PrefillGraph)
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")

@@ -40,7 +40,10 @@ from tokenspeed.runtime.models import kimi_k3, kimi_k3_comm  # noqa: E402
 
 _ROWS = 16
 _HIDDEN = 4
-_EXTEND_CTX = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+
+
+def _extend_ctx() -> SimpleNamespace:
+    return SimpleNamespace(forward_mode=ForwardMode.EXTEND)
 
 
 def _peer_rows(rank: int) -> torch.Tensor:
@@ -179,7 +182,7 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
         kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
     ):
         prefix, history = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, _EXTEND_CTX, blocks, stream, None
+            layer, torch.empty(0), residual, _extend_ctx(), blocks, stream, None
         )
 
     assert layer.self_attn.call_args.kwargs["hidden_states"] is activation
@@ -229,7 +232,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
         mock.patch.object(kimi_k3, "_apply_attn_res", return_value=mlp_input) as mix,
     ):
         prefix, _ = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, _EXTEND_CTX, blocks, stream, None
+            layer, torch.empty(0), residual, _extend_ctx(), blocks, stream, None
         )
 
     everyone = torch.cat([_peer_rows(q) for q in range(8)])
@@ -514,7 +517,6 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     )
     rejected = [
         stream(1016),
-        stream(8200),
         stream(2048, pp_size=2),
         stream(2048, attn={"dp_size": 2}),
         stream(2048, attn={"tp_size": 4}),
@@ -522,15 +524,48 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
         stream(2048, moe={"tp_ep_group": ("other",)}),
     ]
     if cdna4:
-        # The Iris mix takes 1024 rows and needs equal shares.
+        # The Iris mix takes 1024 to 16384 rows and needs equal shares.
         assert stream(1024).first_row == 512
-        rejected.append(stream(2052))
+        assert stream(16384).first_row == 8192
+        rejected += [stream(2052), stream(16392)]
     else:
         # The row junction follows the staged all-reduce from 1025 rows, in any split.
         uneven = stream(8113)
         assert (uneven.first_row, uneven.owned_rows) == (4060, 1015)
-        rejected += [stream(1024), stream(2048, junction_rows=None)]
+        rejected += [stream(1024), stream(8200), stream(2048, junction_rows=None)]
     assert all(rejected_stream is None for rejected_stream in rejected)
+
+
+def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
+    """The prefill row tile is the Iris MoE tail's KDA projection tile, capped
+    at the rows that tail was prepared for; without it any row count serves."""
+    group = ("tp",)
+    attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=2, tp_group=group)
+    moe = SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group)
+    tail = SimpleNamespace(
+        sharded=SimpleNamespace(
+            NEXT_PROJECTION_ROW_TILE=4096,
+            output=torch.empty((16384, 7168), device="meta"),
+        )
+    )
+
+    def row_tile(states, **changes):
+        mapping = SimpleNamespace(
+            pp_size=1,
+            attn=SimpleNamespace(**{**vars(attn), **changes.get("attn", {})}),
+            moe=SimpleNamespace(**{**vars(moe), **changes.get("moe", {})}),
+        )
+        return kimi_k3.KimiLinearModel.prefill_row_tile(
+            SimpleNamespace(mapping=mapping, iris_states=states)
+        )
+
+    assert row_tile({group: tail}) == (4096, 16384)
+    # No Iris state (off gfx950), or one without the row-sharded MoE tail.
+    assert row_tile({}) is None
+    assert row_tile({group: SimpleNamespace(sharded=None)}) is None
+    # A MoE that refuses owned rows never takes the row-sharded tail.
+    assert row_tile({group: tail}, attn={"dp_size": 2}) is None
+    assert row_tile({group: tail}, moe={"ep_size": 8}) is None
 
 
 @pytest.mark.parametrize("moe_ep_size", (1, 2))
@@ -605,7 +640,7 @@ def test_only_a_tp8_moe_takes_the_rows_the_attention_junction_keeps(
     blocks = torch.randn((4, rows, _HIDDEN), dtype=torch.bfloat16)
 
     kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-        layer, torch.empty(0), residual, _EXTEND_CTX, blocks, None, None
+        layer, torch.empty(0), residual, _extend_ctx(), blocks, None, None
     )
 
     mlp_input, prefix = moe.call_args.args
@@ -747,7 +782,7 @@ def test_kda_layer_takes_the_precomputed_projection():
             layer,
             torch.empty(0),
             _peer_rows(1),
-            _EXTEND_CTX,
+            _extend_ctx(),
             blocks,
             stream,
             None,

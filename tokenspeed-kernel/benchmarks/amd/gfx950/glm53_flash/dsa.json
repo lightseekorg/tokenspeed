@@ -440,6 +440,27 @@
       }
     },
     {
+      "id": "glm53_flash.attention.kpool_decode_topk/mtp-verify-long-context-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "kpool_decode_topk",
+        "parameters": {
+          "batch": [1, 4, 8, 24],
+          "q_len_per_req": [4, 6],
+          "sequence_length": [153600, 307200],
+          "max_context": 1048588
+        },
+        "cold_cache": true,
+        "seed": 2507
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 3
+      }
+    },
+    {
       "id": "glm53_flash.attention.dsa_decode/ordinary-kv-cache",
       "comparison_epoch": 1,
       "measurement_blocks": 50,

@@ -217,6 +217,60 @@ those rows, including mixed batches and history loops where only one request
 has keys. Nonempty rows keep their original output and LSE. Repeated prefix
 merges therefore preserve a zero-history request's current causal result.
 
+### DeepSeek V4.1 on Ascend 950
+
+The optional Ascend builds of DeepGEMM and FlashMLA provide the
+`deep_gemm` and `flash_mla` Python modules. Build both against the same CANN,
+PyTorch and torch-npu stack used by the worker. Ascend DeepGEMM also requires
+its matched communication libraries at runtime.
+
+For MXFP4 routed experts use `--moe-backend mega_moe` with MoE TP 1 and
+an EP process group. The expert intermediate size must be at least 512 and a
+multiple of 256. The kernel takes precomputed top-k IDs and weights.
+It packs the routed weights and compatible FP8 shared expert into their
+checkpoint parameter storage and shares one symmetric communication buffer
+across sequential layers of the same geometry. Sparse attention passes the
+compact BF16 prefill workspace to Ascend FlashMLA. For paged inputs it gathers
+the selected rows in bounded query tiles, preserving TokenSpeed's page-planar
+SWA and global cache layouts. Ascend FlashMLA's direct paged reader expects
+interleaved rows.
+
+V4.1 routes text tokens from BF16 hidden states using DeepGEMM-Ascend
+MegaGate. The expert correction bias affects selection. Expert outputs use
+the six selected unbiased scores after normalization and routing scale.
+Uniform routing benchmarks compute gate logits with a BF16 GEMM and then
+apply TokenSpeed's existing simulated routing distribution.
+
+The native shifted mHC operator combines the previous sublayer output with
+its residual and computes the next layer's mixture coefficients. The attention
+handoff can also return group-32 FP8 activations and packed scales for the
+Q/KV projection. The FFN handoff consumes BF16 activations.
+
+On ratio-2 KV source layers, the compressor and index head weights share a
+BF16 GEMM when both consume all the same rows. The two compressor outputs
+retain FP32 precision for pooling. The index head weights round to BF16.
+
+The ratio-2 KV compressor pools all query rows in one Triton launch. Each
+row reads its predecessor from this batch or the strided LCM tail. Inactive
+rows produce zero. The kernel rounds the pooled values to BF16 before the
+optional RMSNorm. A separate scatter publishes the retained tail rows after
+all reads, including when the scheduler reuses a page.
+
+The V4.1 indexer uses DeepGEMM-Ascend to score MXFP4 index keys. Full prefill
+with declared shared histories gathers each history once for dense MQA. Full
+decode and verify can pass the page table and index field directly to paged
+MQA. Both Ascend paged readers accept 64 rows of key codes followed by 64
+rows of scales in each page, with an independent byte stride between pages.
+
+Long Reindex uses paged sparse MQA for up to 32 heads on ABI-compatible
+pages. It maps each query's candidate blocks to physical pages and prepares
+fresh native metadata because the metadata holds a snapshot of those keys.
+Eight-row blocks in native padding alias a candidate. The final selection
+excludes padding, duplicate blocks, holes and future rows. Short candidate
+pools that fit Top-K are selected whole. For other supported head counts or
+strided bytes within a page, Reindex packs only the nominated blocks for
+dense MQA.
+
 ### Sampling dispatcher
 
 The Ascend sampler calls `torch.ops.custom` for filtering, categorical sampling,

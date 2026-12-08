@@ -388,6 +388,7 @@ def kpool_decode_topk(
     tokens, num_heads, head_dim = q.shape
     traits = {
         "q_len": int(q_len_per_req),
+        "index_heads": int(num_heads),
         "head_dim": int(head_dim),
         "page_size": int(page_size),
         "pool_size": int(pool_size),
@@ -847,6 +848,7 @@ def kpool_decode_select_candidates(
     tokens, num_heads, head_dim = q.shape
     traits = {
         "q_len": int(q_len_per_req),
+        "index_heads": int(num_heads),
         "head_dim": int(head_dim),
         "page_size": int(page_size),
         "pool_size": int(pool_size),

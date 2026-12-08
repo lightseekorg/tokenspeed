@@ -1819,6 +1819,7 @@ class ExpertsKernel(ExpertsGeometry):
         self, sm, workspace, output, tmem, ranges, batch, live, parity, scalars
     ):
         _, warp, lane, _ = thread()
+        rows = live[0]  # reloaded: holding the entry load spills B<=8's x registers
         ew, eg = (warp & 3, (warp - 4) // 4)
         full = view(sm.iterator, self.off_misc + self.bar_accfull, Uint64, 16)
         empty = view(sm.iterator, self.off_misc + self.bar_accempty, Uint64, 16)
@@ -1848,7 +1849,7 @@ class ExpertsKernel(ExpertsGeometry):
                 else:
                     self.fc2(sm, workspace, output, values, a, b, ranges)
         if cutlass.const_expr(self.publish):
-            self.finalize(workspace, output, batch, live, scalars[3:])
+            self.finalize(workspace, output, batch, rows, scalars[3:])
 
     @cute.jit
     def __call__(self, *args):
@@ -1992,7 +1993,7 @@ class ExpertsKernel(ExpertsGeometry):
                     tmem,
                     ranges,
                     batch,
-                    rows,
+                    live,
                     generation & 1,
                     scalars,
                 )

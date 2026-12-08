@@ -71,6 +71,10 @@ def configure_prefill(backend, heads=8):
 
     backend._retained_records = None
     backend._prefill_graph_enabled = True
+    # As the CuteDSL kernel declares; the metadata tests run on any platform.
+    backend._prefill_supports_capacity = True
+    backend._scan_stores_checkpoints = False
+    backend._state_checkpoint_interval = None
     backend._prefill_uses_state_pages = False
     backend.kda_backend = "cutedsl_kda"
     backend._prefill_metadata = {}
@@ -439,6 +443,9 @@ def test_eager_and_capture_use_the_same_metadata_contract_without_retaining_eage
         # As KDA serves: its prefill metadata carries no request rows, and the
         # executor stages each row's execution slot on its own.
         ("cutedsl_kda", 8, False),
+        # The AMD registry's choice (gfx950 Gluon), which also fuses the conv.
+        ("auto", 8, True),
+        ("auto", 8, False),
     ],
 )
 def test_outer_graph_replays_lengths_pages_and_states(
@@ -448,9 +455,13 @@ def test_outer_graph_replays_lengths_pages_and_states(
         CAUSAL_CONV1D_BLOCK_M,
         build_causal_conv1d_prefill_metadata,
     )
-    from tokenspeed_kernel.ops.attention.kda import kda_prefill_takes_plan
+    from tokenspeed_kernel.ops.attention.kda import (
+        kda_paged_prefill_supports_capacity,
+        kda_prefill_takes_plan,
+    )
     from tokenspeed_kernel.ops.attention.kda.cudnn import cudnn_kda_supported
     from tokenspeed_kernel.ops.attention.kda.cute_dsl import cutedsl_kda_supported
+    from tokenspeed_kernel.platform import current_platform
 
     from tokenspeed.runtime.execution.forward_batch_info import (
         CaptureHiddenMode,
@@ -462,7 +473,13 @@ def test_outer_graph_replays_lengths_pages_and_states(
     )
     from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
 
-    if not cutedsl_kda_supported():
+    solution = None if backend_name == "auto" else backend_name
+    if backend_name == "auto":
+        if not current_platform().is_amd or not kda_paged_prefill_supports_capacity(
+            torch.bfloat16, solution=None
+        ):
+            pytest.skip("requires an AMD KDA prefill planning from capacity")
+    elif not cutedsl_kda_supported():
         pytest.skip("requires the native CuteDSL KDA prefill")
     if backend_name == "cudnn" and not cudnn_kda_supported():
         pytest.skip("requires the cuDNN KDA prefill")
@@ -511,9 +528,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
         kda_backend=backend_name,
         kda_recurrent_layout="v_major",
         # As _publish_cache_pool: only a plan-taking kernel gets a shared plan.
-        _prefill_takes_plan=kda_prefill_takes_plan(
-            torch.bfloat16, solution=backend_name
-        ),
+        _prefill_takes_plan=kda_prefill_takes_plan(torch.bfloat16, solution=solution),
     )
     backend.layer_state = lambda layer_id: (
         backend.forward_metadata.state_in_blocks_by_group["state"],
@@ -777,7 +792,9 @@ def test_outer_graph_replays_lengths_pages_and_states(
                 A_log=kwargs["A_log"],
                 dt_bias=kwargs["dt_bias"],
                 lower_bound=-5.0,
-                solution=backend_name,
+                solution=solution,
+                # As every forward here, where the scan applies the conv.
+                fused_conv=True,
             )
             expected_rows.append(
                 result.flatten(0, 1).flatten(1) * rows[:, 3 * channels : 4 * channels]
@@ -887,6 +904,7 @@ def test_plain_metadata_norms_the_zero_padded_bucket():
         ),
         kda_backend="auto",
         kda_recurrent_layout=kda_recurrent_layout(),
+        _scan_stores_checkpoints=False,
     )
     host = torch.cat((torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)))
     bounds = host.to(device="cuda", dtype=torch.int32)
@@ -1338,6 +1356,7 @@ def test_executor_prepares_eager_prefill_metadata_before_any_layer(
     executor.prefill_graph = SimpleNamespace(
         select_buckets=lambda *_: (7, None) if use_graph else None,
         replay=lambda *_, **kwargs: events.append("graph"),
+        eager_padded_rows=lambda *_: None,
     )
     executor.model_runner = SimpleNamespace(
         forward=lambda *_, **__: events.append("eager")
