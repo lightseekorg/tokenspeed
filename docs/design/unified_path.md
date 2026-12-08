@@ -3149,3 +3149,21 @@ to select replay for writeback. The pinned slot
 uploads remain alive through the completion event. All metadata stages,
 including acceptance and exit operations outside target capture, are warmed
 before serving. Pipeline-parallel execution commits immediately.
+
+## Canonical draft sampling scratch
+
+The `rl-bitwise` draft sampler selects the canonical probability recipe through
+kernel traits. It preserves the softmax, Gumbel and argmax leaves and fuses only
+their bookkeeping. The executor's existing `runtime_states` region owns its
+persistent scratch, including offsets and finite-check partials. A weights
+release restores their contents and addresses before captured graphs replay.
+The softmax leaf's lazily cached workspace uses the registered persistent
+workspace region as well, so its first eager call cannot retain an ordinary
+allocator segment across a release.
+The same region owns the draft model's reusable zero residual and lazy DSA
+length rows and state-verify row grids. Their eager growth can happen after
+startup or at a batch size outside the capture ladder; it must preserve the
+same release/resume contract as buffers allocated during initialization.
+Retraction images continue to carry q, the request parameters and the committed
+frontier through their existing owners. Batch-local round offsets are rebuilt
+from that frontier before each proposal round, including after a slot move.

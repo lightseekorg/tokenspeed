@@ -257,6 +257,7 @@ def _draft_sample_record(
     name="triton_draft_sample_and_record",
     solution="triton",
     priority=Priority.PORTABLE,
+    traits={"probability_order": frozenset({"tiled"})},
     signatures=frozenset(
         format_signature(
             logits=dense_tensor_format(dtype), q=dense_tensor_format(torch.float32)

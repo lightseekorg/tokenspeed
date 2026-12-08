@@ -65,7 +65,10 @@ def test_gumbel_scratch_shape_covers_the_kernel_blocks() -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_draft_sample_records_biased_rows_without_recompiling(device, dtype):
+@pytest.mark.parametrize("probability_order", ["canonical", "tiled"])
+def test_draft_sample_records_biased_rows_without_recompiling(
+    device, dtype, probability_order
+):
     from tokenspeed_kernel.ops.sampling import (
         draft_sample_and_record,
         draft_sample_workspace,
@@ -95,7 +98,9 @@ def test_draft_sample_records_biased_rows_without_recompiling(device, dtype):
     positions = torch.arange(pool, device=device, dtype=torch.int32) * 13
     q = torch.full((pool, width, vocab), -7.0, device=device)
     tokens = torch.full((rows, width), -1, dtype=torch.int32, device=device)
-    workspace = draft_sample_workspace(rows, vocab, device)
+    workspace = draft_sample_workspace(
+        rows, vocab, device, probability_order=probability_order, pool_rows=pool
+    )
 
     def run(count, step):
         return draft_sample_and_record(
@@ -118,16 +123,32 @@ def test_draft_sample_records_biased_rows_without_recompiling(device, dtype):
         )
 
     run(rows, 0)
-    with assert_no_triton_compile(
-        _draft_sample_partials, _draft_sample_reduce, _draft_sample_record
-    ):
+    from tokenspeed_kernel.ops.sampling.triton.canonical_draft import (
+        _finish_tokens,
+        _finite_partials,
+        _prepare,
+        _record_q,
+    )
+
+    kernels = (
+        (_prepare, _finite_partials, _record_q, _finish_tokens)
+        if probability_order == "canonical"
+        else (_draft_sample_partials, _draft_sample_reduce, _draft_sample_record)
+    )
+    with assert_no_triton_compile(*kernels):
         for count in (1, 3, rows):
             run(count, 1)
     combined = logits + bias.to(dtype)
-    expected = torch.softmax(combined.float() / temperatures[slots, None], -1)
+    if probability_order == "canonical":
+        from tokenspeed_kernel.ops.sampling.flashinfer import softmax
+
+        expected = softmax(combined.contiguous(), temperature=temperatures[slots, None])
+    else:
+        expected = torch.softmax(combined.float() / temperatures[slots, None], -1)
+    invalid = ~torch.isfinite(expected).all(1)
     expected[1].zero_()
     expected[1, 31] = 1
-    expected[2:4].fill_(3.0)
+    expected.masked_fill_(invalid[:, None], 3.0)
     torch.testing.assert_close(q[write_slots, 1], expected, rtol=2e-6, atol=2e-7)
     offsets = positions.long() * width + DRAFT_SAMPLE_OFFSET_SALT + 1
     ids, scores, reference = _gumbel_scratch(rows, vocab, device)
@@ -148,7 +169,10 @@ def test_draft_sample_records_biased_rows_without_recompiling(device, dtype):
     assert (q[0] == -7).all()
 
 
-def test_draft_sample_records_a_pool_slot_beyond_int32_offsets(device):
+@pytest.mark.parametrize("probability_order", ["canonical", "tiled"])
+def test_draft_sample_records_a_pool_slot_beyond_int32_offsets(
+    device, probability_order
+):
     from tokenspeed_kernel.ops.sampling import (
         draft_sample_and_record,
         draft_sample_workspace,
@@ -174,7 +198,9 @@ def test_draft_sample_records_a_pool_slot_beyond_int32_offsets(device):
         positions,
         None,
         q,
-        draft_sample_workspace(1, vocab, device),
+        draft_sample_workspace(
+            1, vocab, device, probability_order=probability_order, pool_rows=2
+        ),
         step=0,
         offset_scale=2,
         sentinel=3.0,

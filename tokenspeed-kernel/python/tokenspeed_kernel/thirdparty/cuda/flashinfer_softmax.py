@@ -28,6 +28,7 @@ from typing import Optional, Union
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _WORKSPACE_BYTES = 1 * 1024 * 1024
 
@@ -49,7 +50,8 @@ def _load_module():
 
 @functools.cache
 def _get_workspace(device: torch.device) -> torch.Tensor:
-    return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+    with persistent_workspace_region():
+        return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
 
 
 def softmax(

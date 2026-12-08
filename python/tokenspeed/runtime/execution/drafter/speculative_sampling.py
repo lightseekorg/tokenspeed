@@ -67,7 +67,9 @@ from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
 )
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -163,7 +165,15 @@ class DraftProposalSampler:
             # logits, which a hot-token head keeps narrower than the full vocab.
             draft_vocab_size = vocab_size if vocab_map is None else vocab_map.shape[0]
             self._sample_workspace = draft_sample_workspace(
-                max_bs, draft_vocab_size, device
+                max_bs,
+                draft_vocab_size,
+                device,
+                probability_order=(
+                    "canonical"
+                    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                    else "tiled"
+                ),
+                pool_rows=pool_rows,
             )
             if vocab_map is not None:
                 if (
