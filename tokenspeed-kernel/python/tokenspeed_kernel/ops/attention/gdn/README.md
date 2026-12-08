@@ -380,11 +380,10 @@ page pitches. With a prepared prefix and one resident wave, each replay
 warp keeps its four packed key fragments in registers across the value tiles.
 
 The banked chain convolution waits for the previous payload and state
-snapshot before releasing its successor. The replay descriptor carries
-that ordering to a captured WY kernel, which can read the previous inputs
-early while still waiting before accessing the current convolution output.
-A single resident wave uses a completion dependency on convolution.
-Startup warms the packed and unpacked layouts and the small-batch path.
+snapshot before releasing its successor. WY uses a completion dependency
+on that convolution, including for eager warmup and multi-wave graphs.
+Other pending callers retain PDL. Startup warms the packed and unpacked
+layouts and the small-batch path.
 Batch sizes, page strides, accepted lengths and bank indices are runtime
 values. State rows are dense K-last and 16-byte aligned, with room for
 padding between rows.
