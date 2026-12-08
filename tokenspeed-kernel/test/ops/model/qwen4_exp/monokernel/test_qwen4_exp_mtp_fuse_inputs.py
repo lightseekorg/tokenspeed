@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
     select_qwen4_exp_mtp_fuse_inputs_kernel,
 )
 from tokenspeed_kernel.ops.model.qwen4_exp.monokernel.triton import (
+    MTP_FUSE_INPUTS_MAX_ROWS,
     _qwen4_exp_mtp_fuse_inputs_kernel,
 )
 from utils import assert_no_triton_compile
@@ -82,9 +83,9 @@ def _run(kernel, ops) -> torch.Tensor:
     return out
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 6, 8])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 6, 8, 9, 13, 16])
 def test_mtp_fuse_inputs_matches_the_model_math(rows):
-    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(MTP_FUSE_INPUTS_MAX_ROWS)
     ops = _operands(rows, rows)
     got, ref = _run(kernel, ops), _reference(ops)
     # Only the linears' FP32 summation order differs. A linear's output can
@@ -96,9 +97,11 @@ def test_mtp_fuse_inputs_matches_the_model_math(rows):
     assert (got != ref).float().mean().item() < 1e-3
 
 
-@pytest.mark.parametrize("rows", [4, 5, 8])
+@pytest.mark.parametrize("rows", [4, 5, 8, 9, 14, 16])
 def test_rows_equal_one_row_launches(rows):
-    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
+    """Also across the two column widths: a one-row launch takes 16 columns
+    a program, a launch past 8 rows 32."""
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(MTP_FUSE_INPUTS_MAX_ROWS)
     ops = _operands(rows, 7)
     together = _run(kernel, ops)
     for r in range(rows):
@@ -108,10 +111,21 @@ def test_rows_equal_one_row_launches(rows):
 
 
 def test_row_count_does_not_recompile():
-    """Every row count shares one binary: a program owns one 4-row tile and
-    the grid grows with the rows."""
-    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(8)
+    """The row counts share two binaries: a program owns one 4-row tile, the
+    grid grows with the rows, and the column width changes once, past 8
+    rows."""
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(MTP_FUSE_INPUTS_MAX_ROWS)
     _run(kernel, _operands(1, 0))
+    _run(kernel, _operands(9, 0))
     with assert_no_triton_compile(_qwen4_exp_mtp_fuse_inputs_kernel):
-        for rows in (2, 3, 4, 5, 6, 7, 8):
+        for rows in range(2, MTP_FUSE_INPUTS_MAX_ROWS + 1):
             _run(kernel, _operands(rows, rows))
+
+
+def test_hidden_size_must_fill_the_operand_runs():
+    kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(MTP_FUSE_INPUTS_MAX_ROWS)
+    ops = _operands(1, 0)
+    for name in ("embedding", "fc_embedding", "fc_hidden"):
+        ops[name] = ops[name][..., : H - 32].contiguous()
+    with pytest.raises(ValueError, match="runs of 512"):
+        _run(kernel, ops)
