@@ -17,6 +17,14 @@ the short prompt-length slice and the packed output tokens. Predicated
 slot writes retain the original indices so gather substitutes never
 alias a live request's stopped state.
 
+# Stopped rows
+
+`pad_stopped_table_rows` sets the block-table rows of stopped requests to -1
+in a stack of `[tables, batch, columns]` tables: a forward dispatched behind
+the round that ended its request then runs as a state padding row. CUDA runs
+one Triton launch that reads each request's stopped flag and pads its row in
+every table; other devices run the same fill as tensor ops.
+
 # Accepted frontier
 
 The frontier advances each live slot by its extend input length or its
@@ -48,6 +56,15 @@ rows_per_request - 1 + accepted`, the accepted count clamped to the request's
 rows and the row clamped into the batch. CUDA runs one Triton launch over
 requests and column tiles; other devices run the same arithmetic as tensor
 ops. A drafter seeds its next proposals from these rows.
+
+# Decode input ids
+
+`gather_decode_input_ids` writes a decode forward's input tokens: each
+request's row of the per-slot verify window, the first token clamped into the
+input vocabulary and the candidates into the output vocabulary they are
+verified against. CUDA runs one Triton launch with every count and limit a
+runtime argument; other devices run the same integer arithmetic as tensor
+ops.
 
 # Draft round
 
