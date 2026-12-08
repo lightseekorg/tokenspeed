@@ -57,6 +57,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _HEADS, _LATENT, _DIM, _VALUE, _PAGE, _GRANULARITY = 12, 512, 576, 128, 64, 128
+# A rank may still compile a cold kernel for minutes while its peer waits.
+_GROUP_TIMEOUT_S = 600
 
 
 def _leaf(rank: int, *, kvp: bool, dtype, queries: int, draft: bool, blocks: int):
@@ -123,7 +125,7 @@ def _prepare_value_tail(group: tuple[int, ...], rows: int) -> "DcpValueTail":
         "gloo", group, dist.new_group(backend="gloo")
     )
     comm.prepare_decode_exchange(
-        group, 120, value_heads=_HEADS, decode_rows=rows, float_words=False
+        group, _GROUP_TIMEOUT_S, value_heads=_HEADS, decode_rows=rows, float_words=False
     )
     return comm._VALUE_TAILS[group]
 
@@ -288,7 +290,7 @@ def _setup(rank: int, world_size: int, rendezvous: str) -> None:
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
-        timeout=timedelta(seconds=120),
+        timeout=timedelta(seconds=_GROUP_TIMEOUT_S),
     )
     mapping = Mapping(
         rank=rank,
