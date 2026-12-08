@@ -3514,11 +3514,12 @@ def _decode_w_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str
 # Decode GEMMs, as (experts, K, N) of their weights, that store their output
 # rows non-temporally (".cs") from the given number of rows on. The Kimi K3
 # TP8 down writes 15 MB or more of route rows there, read once by the weighted
-# sum. Whole layer, median of three rounds on MI455X: 224 tokens 110.6 ->
-# 110.3 us, 256 113.2 -> 111.9, 288 116.6 -> 115.0, 384 126.6 -> 122.7, 768
-# 163.1 -> 156.0; from 32 to 160 tokens it measured 0.1-0.7 us slower.
+# sum. Whole layer, median of three rounds on MI455X: 192 tokens 106.8 ->
+# 106.6 us, 224 110.6 -> 110.3, 256 113.2 -> 111.9, 288 116.6 -> 115.0, 384
+# 126.6 -> 122.7, 768 163.1 -> 156.0; from 32 to 160 tokens it measured
+# 0.1-0.7 us slower.
 _DECODE_STREAMED_OUTPUTS: dict[tuple[int, int, int], int] = {
-    (896, 384, 3584): 224 * 16,
+    (896, 384, 3584): 192 * 16,
 }
 
 
@@ -3622,7 +3623,9 @@ def _launch_decode_routes_down(
 # 12.20 us, 2 15.86 -> 13.20, 4 18.54 -> 17.16, 6 25.62 -> 21.97, 8 27.89 ->
 # 26.47; 12 tokens measured even. On K-plane gate/up weights, against the
 # routed launch on N-major ones: 1 token 12.29 -> 11.08, 4 17.07 -> 15.36,
-# 8 24.48 -> 22.47, 12 33.36 -> 32.39, 16 41.48 -> 36.97.
+# 8 24.48 -> 22.47, 12 33.36 -> 32.39, 16 41.48 -> 36.97. At 9-15 tokens a
+# two-slot ring measured faster on MI455X (9 27.4 -> 26.8, 10 29.2 -> 27.7,
+# 12 31.2 -> 30.0, 15 34.3 -> 32.6); at 6-8 and at 16 tokens it lost 4-5 us.
 # Key: (experts, hidden, intermediate per partition, top-k, SiTU activation,
 # K-plane gate/up weights); entries (first tokens, last tokens, gate/up K
 # tile, ring slots, down N tiles).
@@ -3638,9 +3641,9 @@ _ROUTE_FREE_DECODE: dict[
         (1, 1, 512, 4, 1),
         (2, 5, 512, 3, 1),
         (6, 8, 256, 4, 2),
-        (9, 10, 256, 3, 2),
-        (11, 12, 256, 4, 4),
-        (13, 16, 256, 3, 4),
+        (9, 10, 256, 2, 2),
+        (11, 15, 256, 2, 4),
+        (16, 16, 256, 3, 4),
     ),
 }
 

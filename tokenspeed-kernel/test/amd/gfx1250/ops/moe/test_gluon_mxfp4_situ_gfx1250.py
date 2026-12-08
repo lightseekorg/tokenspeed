@@ -538,8 +538,8 @@ def test_kimi_k3_tp_situ_kplane_gate_up_matches_nmajor_gfx1250(
 def test_kimi_k3_tp_situ_streamed_decode_down_output_matches_gfx1250(
     monkeypatch: pytest.MonkeyPatch, num_tokens: int
 ) -> None:
-    assert fused._decode_y_cache_modifier(896, 384, 3584, 223 * 16) == ""
-    assert fused._decode_y_cache_modifier(896, 384, 3584, 224 * 16) == ".cs"
+    assert fused._decode_y_cache_modifier(896, 384, 3584, 191 * 16) == ""
+    assert fused._decode_y_cache_modifier(896, 384, 3584, 192 * 16) == ".cs"
     assert fused._decode_y_cache_modifier(896, 3584, 768, 288 * 16) == ""
     module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
         num_tokens
