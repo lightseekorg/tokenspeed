@@ -777,10 +777,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         ).slice(0, TOKEN_WIDTH, dim=0)
     else:
         decay_rows = vector_rows.slice(3 * D, D, dim=1)
-    if VALUE_SPLITS == 1:
-        # A whole-head program stores its window records before its panel,
-        # so their acknowledgements overlap the steps rather than end the
-        # program; split programs measured no gain from it.
+    # A program that owns its head or norms nothing stores the window's
+    # records before its panel, so their acknowledgements overlap the steps
+    # rather than end the program; split programs that take part in the norm
+    # measured no gain from it.
+    STORE_EARLY: gl.constexpr = VALUE_SPLITS == 1 or not OUTPUT_NORM
+    if STORE_EARLY and owner_split:
         _kda_store_window(
             normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared),
             decay_rows,
@@ -1050,7 +1052,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                             mask=norm_live,
                         )
 
-    if owner_split and VALUE_SPLITS > 1:
+    if not STORE_EARLY and owner_split:
         _kda_store_window(
             normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared),
             decay_rows,
