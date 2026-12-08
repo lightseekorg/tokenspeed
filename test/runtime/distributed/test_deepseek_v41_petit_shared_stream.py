@@ -65,7 +65,7 @@ import shutil
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -183,12 +183,14 @@ def _load_weights(moe, rank: int) -> None:
         scales.view(torch.uint8).fill_(122)  # 2**-5
         linear.quant_method.process_weights_after_loading(linear)
     experts = moe.experts
-    for name, scale in (("w13", 118), ("w2", 120)):
-        weight = getattr(experts, f"{name}_weight")
+    for weight, weight_scale, scale in (
+        (experts.w13_weight, experts.w13_weight_scale, 118),
+        (experts.w2_weight, experts.w2_weight_scale, 120),
+    ):
         weight.data.copy_(
             torch.randint(0, 256, weight.shape, generator=generator, dtype=torch.uint8)
         )
-        getattr(experts, f"{name}_weight_scale").data.fill_(scale)
+        weight_scale.data.fill_(scale)
     moe.process_weights_after_loading(moe)
     experts.process_weights_after_loading(experts)
 
@@ -355,6 +357,13 @@ class _Watchdog:
         pytest.fail(f"case {self.case}: {what} hung for {_WATCHDOG_S} s")
 
 
+@dataclass(frozen=True)
+class _PetitRank:
+    moe: torch.nn.Module
+    rank: int
+    pids: list[int]
+
+
 @pytest.fixture(scope="module")
 def petit():
     """One DeepseekV41MoE layer through Gluon Petit at EP4, one per rank."""
@@ -411,7 +420,7 @@ def petit():
             _load_weights(moe, mapping.rank)
             pids = [None] * _WORLD_SIZE
             dist.all_gather_object(pids, os.getpid())
-            yield SimpleNamespace(moe=moe, rank=mapping.rank, pids=pids)
+            yield _PetitRank(moe=moe, rank=mapping.rank, pids=pids)
     finally:
         faulthandler.cancel_dump_traceback_later()
         dist.destroy_process_group()
