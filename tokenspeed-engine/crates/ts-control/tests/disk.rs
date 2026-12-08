@@ -28,7 +28,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     path::PathBuf,
-    sync::Once,
+    sync::{Arc, Once},
     time::{Duration, Instant},
 };
 
@@ -153,7 +153,7 @@ impl Drop for ScratchFile {
 struct Replica {
     scheduler: Scheduler,
     disk: DiskTier,
-    host: Memory,
+    host: Arc<parking_lot::Mutex<Memory>>,
     host_layout: HostLayout,
     _file: ScratchFile,
     acks: Vec<CacheEvent>,
@@ -168,7 +168,9 @@ struct Replica {
 impl Replica {
     fn start(backend: Backend) -> Self {
         let file = ScratchFile::new(&format!("{backend:?}"));
-        let host = Memory::map(HOST_BLOCKS * BLOCK_BYTES).unwrap();
+        let host = Arc::new(parking_lot::Mutex::new(
+            Memory::map(HOST_BLOCKS * BLOCK_BYTES).unwrap(),
+        ));
         let host_layout = layout(HOST_BLOCKS);
         let disk = DiskTier::start(
             &DiskSettings {
@@ -181,10 +183,14 @@ impl Replica {
                     max_io_bytes: 1 << 20,
                     write_bytes_per_second: 1 << 30,
                 },
-                host: HostBuffer {
-                    base: host.address(),
-                    len: host.size(),
+                host: {
+                    let host = host.lock();
+                    HostBuffer {
+                        base: host.address(),
+                        len: host.size(),
+                    }
                 },
+                host_owner: host.clone(),
                 host_layout: host_layout.clone(),
                 disk_layout: layout(DISK_BLOCKS),
                 max_operations: 4,
@@ -229,10 +235,10 @@ impl Replica {
                 match op.kind {
                     // The Host copy may be dropped now; nothing reads it again
                     // for this test unless a prefetch rewrites it.
-                    DiskOpKind::Write => self.host.write_at(offset, &[0; BLOCK_BYTES]),
+                    DiskOpKind::Write => self.host.lock().write_at(offset, &[0; BLOCK_BYTES]),
                     DiskOpKind::Read => {
                         let mut landed = vec![0; BLOCK_BYTES];
-                        self.host.read_at(offset, &mut landed);
+                        self.host.lock().read_at(offset, &mut landed);
                         assert_eq!(
                             &landed, &self.on_disk[&op.disk_blocks[row]],
                             "Disk block {} came back changed",
@@ -255,7 +261,7 @@ impl Replica {
                     let page = vec![self.next_pattern; BLOCK_BYTES];
                     self.next_pattern = self.next_pattern.wrapping_add(1).max(1);
                     let offset = self.host_offset(op.group_ids[row], op.host_blocks[row]);
-                    self.host.write_at(offset, &page);
+                    self.host.lock().write_at(offset, &page);
                     self.on_disk.insert(op.disk_blocks[row], page);
                 }
             }

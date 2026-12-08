@@ -20,9 +20,9 @@
 
 """Gather uint8 rows from a host-resident table onto the device.
 
-The table stays in pinned, cudaHostRegistered or ``host_memory`` (host-NUMA
-cuMem) host memory. The kernel reads it through a device-visible pointer (UVA
-on NVIDIA, hipHostGetDevicePointer on AMD). Invalid indices write zeros.
+The kernel reads host rows through a device-visible pointer (UVA on NVIDIA,
+hipHostGetDevicePointer on AMD, or a CANN mapped host address on Ascend 950).
+Invalid indices write zeros.
 Callers own dequantization so FP8/E8M0 rounding stays with the same torch
 casts as the GPU-resident path.
 """
@@ -52,7 +52,8 @@ def uint8_row_gather(
 
     Args:
         table: Host or device uint8 ``[rows, width]``. Host tables must be
-            GPU-visible (pinned or ``register_host_tensor_for_gpu_access``).
+            device-visible. On Ascend 950 register the host allocation with
+            ``register_host_tensor_for_gpu_access`` before the gather.
         indices: Int32/int64 ids with arbitrary shape. Negative or out-of-range
             ids produce a zero row.
         out: Optional contiguous uint8 ``[*indices.shape, width]`` on
