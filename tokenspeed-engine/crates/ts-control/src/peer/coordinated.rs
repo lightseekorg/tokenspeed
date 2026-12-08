@@ -505,8 +505,11 @@ impl Control {
                 } else {
                     Message::Offered(k.clone(), None)
                 };
-                if matches!(&reply, Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous)
-                {
+                if matches!(
+                    &reply,
+                    Message::Offered(_, Some((o, _, pages)))
+                        if Some(o.id) != previous && pages.len() <= super::v1::MAX_MANIFEST_ROWS
+                ) {
                     self.proposals.push((now, m.clone(), reply.clone()));
                 }
                 self.send(reply);

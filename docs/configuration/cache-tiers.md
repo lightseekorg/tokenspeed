@@ -708,7 +708,7 @@ defaults:
 | `min_prefetch_tokens` | 256 | The fewest tokens past the local hit worth a read. |
 | `wait_timeout_ms` | 10000 | How long a prompt waits for its read before it runs from the local hit. |
 | `ready_timeout_ms` | 5000 | How long a finished read is held for its prompt. |
-| `push_ring_mb` | 512 | With `--peer-prefix-port`, the staging memory a peer push reads Disk blocks into, rounded up to whole blocks. |
+| `push_ring_mb` | 512 | With `--peer-prefix-port`, the staging ring budget a peer push maps and registers for Disk reads, rounded up to whole sub-chunk slots (at most 4 MiB each). With coalescing enabled (the default), up to `min(total_slots / 2, 16)` slots are carved out of this budget as reserved pack slots for gathering fragmented writes (keeping at least 1 read slot and 1 pack slot when the budget fits only 1 slot). Set `TOKENSPEED_PEER_PUSH_COALESCE=0` to devote every slot to reads. |
 | `min_clean_tokens` | 0 | Minimum prefix branch length (in tokens) required to clean a Host tip to Disk when the branch length is known; `0` disables the length filter. |
 | `require_reuse_for_cleaning` | false | When `true`, skip cleaning Host tips that were never reused after initial publication. |
 

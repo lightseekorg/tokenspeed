@@ -243,6 +243,11 @@ fn shutdown_event_loop<Loop>(
         }
     }
     drop(event_loop);
+    if ts_mooncake::teardown_failed() {
+        tracing::warn!(
+            "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+        );
+    }
     close_python()
 }
 
@@ -1351,6 +1356,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     }
     let peer = peer_sharing
         .map(|settings| {
+            let cache_owner = Arc::new(Python::attach(|py| bootstrap.clone_ref(py)));
             peer::start(
                 settings,
                 &mut ranks.mesh,
@@ -1359,6 +1365,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 peer_outbox.get(),
                 disk.as_ref(),
                 config.controls.replica_memory_transitions,
+                cache_owner,
             )
         })
         .transpose()

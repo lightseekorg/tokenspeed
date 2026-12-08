@@ -96,6 +96,7 @@ public:
         std::int32_t slot{0};
         CacheTier tier{CacheTier::kDevice};
         std::int32_t block_id{0};
+        std::uint64_t slot_gen{0};
 
         bool operator==(const ListedPage&) const = default;
     };
