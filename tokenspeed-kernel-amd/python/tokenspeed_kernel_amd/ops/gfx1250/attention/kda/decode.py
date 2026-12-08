@@ -57,11 +57,12 @@ def _kda_value_splits(batch: int) -> int:
 def _kda_verify_panel_rows(value_splits: int) -> int:
     """Return the value rows a verify program updates per step of its panel loop.
 
-    A program walks its panels in series, so each split owns one panel of
-    its share of the head. A program that owns a whole head walks two 64-row
-    panels, which keeps the second panel's load under the first's update.
+    Each split owns one panel of its share of the head, so a program that
+    owns a whole head updates all 128 rows per step: two 64-row panels in
+    series pay the steps' dependent chain twice (12 requests: 9.4 -> 8.5 us
+    with the record stores ahead of the steps).
     """
-    return min(64, 128 // value_splits)
+    return 128 // value_splits
 
 
 @gluon.jit
@@ -194,6 +195,59 @@ def _kda_staged_replay(
             d = staged_d.index(position).load(KEY_LAYOUT)
             running = running * d[None, :] + u[:, None] * k[None, :]
     return running
+
+
+@gluon.jit
+def _kda_store_window(
+    key_rows,
+    decay_rows,
+    raw_rows,
+    key_base,
+    decay_base,
+    ring_base,
+    token_count,
+    ring_head,
+    kg_pos_stride,
+    k_channel_stride,
+    d_pos_stride,
+    d_channel_stride,
+    QKV_RING_ROW_STRIDE: gl.constexpr,
+    TOKENS_PER_SEQUENCE: gl.constexpr,
+    TOKEN_WIDTH: gl.constexpr,
+    H: gl.constexpr,
+    D: gl.constexpr,
+    rows_layout: gl.constexpr,
+):
+    """Store the window's normalized keys and decays as its candidate
+    records, and its pre-convolution rows for commit: candidate t in the
+    slot's ring row (head + t) mod RING."""
+    token_rows = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout))
+    row_channels = gl.arange(0, D, layout=gl.SliceLayout(0, rows_layout))
+    rows_live = token_rows[:, None] < token_count
+    cdna5.buffer_store(
+        key_rows.load(rows_layout),
+        key_base,
+        token_rows[:, None] * kg_pos_stride + row_channels[None, :] * k_channel_stride,
+        mask=rows_live,
+    )
+    cdna5.buffer_store(
+        decay_rows.load(rows_layout),
+        decay_base,
+        token_rows[:, None] * d_pos_stride + row_channels[None, :] * d_channel_stride,
+        mask=rows_live,
+    )
+    raw_parts = gl.arange(0, 4 * TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout))[
+        :, None
+    ]
+    cdna5.buffer_store(
+        raw_rows.load(rows_layout).to(ring_base.dtype.element_ty),
+        ring_base,
+        retained_ring_row(ring_head + raw_parts // 4, TOKENS_PER_SEQUENCE)
+        * QKV_RING_ROW_STRIDE
+        + (raw_parts % 4) * (H * D)
+        + row_channels[None, :],
+        mask=(raw_parts % 4 < 3) & (raw_parts // 4 < token_count),
+    )
 
 
 @gluon.jit(
@@ -717,6 +771,45 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
         decays = shared_vectors
         decay_column: gl.constexpr = 3 * D
 
+    if raw_g is None:
+        decay_rows = projected_decay.reinterpret(
+            gl.float32, [GATE_ROWS, D], rows_shared
+        ).slice(0, TOKEN_WIDTH, dim=0)
+    else:
+        decay_rows = vector_rows.slice(3 * D, D, dim=1)
+    if VALUE_SPLITS == 1:
+        # A whole-head program stores its window records before its panel,
+        # so their acknowledgements overlap the steps rather than end the
+        # program; split programs measured no gain from it.
+        _kda_store_window(
+            normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared),
+            decay_rows,
+            raw_vectors.reinterpret(
+                mixed_qkv.dtype.element_ty, [4 * TOKEN_WIDTH, D], rows_shared
+            ),
+            retained_key
+            + slot * kg_slot_stride
+            + record_head * kg_head_stride
+            + start * kg_pos_stride,
+            retained_decay
+            + slot * d_page_stride
+            + record_head * d_head_stride
+            + start * d_pos_stride,
+            qkv_ring_rows + head_idx * D,
+            token_count,
+            ring_head,
+            kg_pos_stride,
+            k_channel_stride,
+            d_pos_stride,
+            d_channel_stride,
+            QKV_RING_ROW_STRIDE,
+            TOKENS_PER_SEQUENCE,
+            TOKEN_WIDTH,
+            H,
+            D,
+            rows_layout,
+        )
+
     # A step's output and correction land in column `step` of a register
     # tile whose rows sit where the step's value rows do, and the tile is
     # stored after the last step: a store between dependent steps stalls the
@@ -957,55 +1050,34 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                             mask=norm_live,
                         )
 
-    if owner_split:
-        rows_live = token_rows[:, None] < token_count
-        cdna5.buffer_store(
-            normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).load(
-                rows_layout
+    if owner_split and VALUE_SPLITS > 1:
+        _kda_store_window(
+            normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared),
+            decay_rows,
+            raw_vectors.reinterpret(
+                mixed_qkv.dtype.element_ty, [4 * TOKEN_WIDTH, D], rows_shared
             ),
             retained_key
             + slot * kg_slot_stride
             + record_head * kg_head_stride
             + start * kg_pos_stride,
-            token_rows[:, None] * kg_pos_stride
-            + row_channels[None, :] * k_channel_stride,
-            mask=rows_live,
-        )
-        if raw_g is None:
-            decay_rows = (
-                projected_decay.reinterpret(gl.float32, [GATE_ROWS, D], rows_shared)
-                .slice(0, TOKEN_WIDTH, dim=0)
-                .load(rows_layout)
-            )
-        else:
-            decay_rows = vector_rows.slice(3 * D, D, dim=1).load(rows_layout)
-        cdna5.buffer_store(
-            decay_rows,
             retained_decay
             + slot * d_page_stride
             + record_head * d_head_stride
             + start * d_pos_stride,
-            token_rows[:, None] * d_pos_stride
-            + row_channels[None, :] * d_channel_stride,
-            mask=rows_live,
-        )
-        # The pre-convolution bytes retained for commit, candidate t in the
-        # slot's ring row (head + t) mod RING.
-        raw_parts = gl.arange(
-            0, 4 * TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout)
-        )[:, None]
-        cdna5.buffer_store(
-            raw_vectors.reinterpret(
-                mixed_qkv.dtype.element_ty, [4 * TOKEN_WIDTH, D], rows_shared
-            )
-            .load(rows_layout)
-            .to(qkv_ring.dtype.element_ty),
             qkv_ring_rows + head_idx * D,
-            retained_ring_row(ring_head + raw_parts // 4, TOKENS_PER_SEQUENCE)
-            * QKV_RING_ROW_STRIDE
-            + (raw_parts % 4) * (H * D)
-            + row_channels[None, :],
-            mask=(raw_parts % 4 < 3) & (raw_parts // 4 < token_count),
+            token_count,
+            ring_head,
+            kg_pos_stride,
+            k_channel_stride,
+            d_pos_stride,
+            d_channel_stride,
+            QKV_RING_ROW_STRIDE,
+            TOKENS_PER_SEQUENCE,
+            TOKEN_WIDTH,
+            H,
+            D,
+            rows_layout,
         )
 
 
