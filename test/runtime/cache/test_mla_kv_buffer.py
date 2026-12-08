@@ -729,8 +729,7 @@ def test_latent_write_target_carries_the_pool_sanitize():
 @pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_latent_prologue_hands_attention_the_cache_dtype(hybrid, dtype):
-    """An FP8 latent cache gets an FP8 query, a decode's included; the pool
-    decides, hybrid or not."""
+    """An FP8 latent cache gets an FP8 query; the pool decides, hybrid or not."""
     from types import SimpleNamespace
 
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode

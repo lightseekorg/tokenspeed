@@ -1510,8 +1510,6 @@ class DeepseekV3AttentionMLA(nn.Module):
             )
         )
         if Q.shape[0] == 0 and ctx.query_shard is None:
-            # The latent output is in the activation dtype whatever form the
-            # prologue returned the query in (a packed MXFP8 decode query).
             attn_output = output.new_empty(0, Q.shape[1] * self.kv_lora_rank)
         else:
             attn_output = self.attn_mqa(

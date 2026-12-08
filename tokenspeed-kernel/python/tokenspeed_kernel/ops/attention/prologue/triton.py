@@ -1281,10 +1281,8 @@ def triton_mxfp4_mla_prologue(
     cache: LatentKVCache,
     enable_pdl: bool,
 ) -> MLAPrologueOutput:
-    """One launch: quantize the leading ``cache.slots`` latent rows to MXFP4
-    rows in the cache and copy ``q_pe`` into the query's RoPE channels -- or,
-    with ``cache.mxfp8_query``, pack the query into the MXFP8 decode query
-    the MXFP4 decode reads."""
+    """Store MXFP4 latent rows and fill the query's RoPE channels (or pack
+    the MXFP8 decode query for ``cache.mxfp8_query``) in one launch."""
     del expanded, rotary, enable_pdl
     rope = q_pe.shape[-1]
     rank = latent_cache.shape[-1] - rope

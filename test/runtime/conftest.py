@@ -112,8 +112,7 @@ def kimi_recipe(
             indexer_logits_dtype=torch.float32,
         )
         if kv_cache_mxfp4:
-            # As the server composes it: the registry resolves (and checks)
-            # the full-attention leaf behind the hybrid backend.
+            # As the server composes it; the registry checks the leaf.
             target_softmax = dataclasses.replace(
                 target_softmax, backend_name="hybrid_linear_attn"
             )

@@ -106,8 +106,6 @@ class MLAConfig(SoftmaxAttnConfig):
                 )
                 is not None
             )
-        # MXFP4 latent rows are bytes (mla_mxfp4_row_bytes); AttnConfig
-        # refuses them outside DSA.
         mxfp4 = server_args.kv_cache_dtype == "mxfp4"
         return AttnConfig(
             components=(spec,),

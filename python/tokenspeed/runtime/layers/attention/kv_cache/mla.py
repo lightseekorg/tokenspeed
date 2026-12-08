@@ -83,9 +83,7 @@ class MLATokenToKVPool(CachePool):
 
     @property
     def latent_mxfp4(self) -> bool:
-        # MXFP4 rows are bytes: e2m1 latent codes, UE8M0 scales, BF16 rope
-        # (``tokenspeed_kernel.ops.kvcache.mla_mxfp4``); the config only
-        # resolves the cache dtype to uint8 for ``--kv-cache-dtype mxfp4``.
+        # Only ``--kv-cache-dtype mxfp4`` resolves the cache dtype to uint8.
         return self.dtype == torch.uint8
 
     # Quantized MLA splits one logical cache into three planes, so its

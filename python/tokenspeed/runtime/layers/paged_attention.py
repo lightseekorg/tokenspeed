@@ -553,8 +553,7 @@ class PagedAttention(nn.Module):
     ) -> MLAPrologueOutput:
         """Run an MLA layer's prologue: rotate, write the latent rows to
         ``slots``, and return attention inputs (FP8 for an FP8 cache, not
-        per-token-head planes; a decode's packed MXFP8 query where the
-        backend ``reads_mxfp8_decode_query``).
+        per-token-head planes).
 
         Args:
             query: ``[num_tokens, num_heads, q_nope_dim + rope_dim]`` whose
