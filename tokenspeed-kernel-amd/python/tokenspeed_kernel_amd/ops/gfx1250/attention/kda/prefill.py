@@ -132,24 +132,6 @@ def _shift_bands(
     return shifted
 
 
-@gluon.jit
-def _column_beta(
-    beta_base, band, rows_left, beta_stride, BC: gl.constexpr, layout: gl.constexpr
-):
-    """sigmoid(beta) of column band ``band``, along the last axis of ``layout``; 0 past the sequence."""
-    column = band * BC + gl.arange(
-        0, BC, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout))
-    )
-    inside = column < rows_left
-    beta = cdna5.buffer_load(
-        beta_base,
-        gl.minimum(column, rows_left - 1) * beta_stride,
-        mask=inside,
-        other=0.0,
-    ).to(gl.float32)
-    return gl.where(inside, gl.fdiv(1.0, 1.0 + gl.exp(-beta)), 0.0)[None, None, :]
-
-
 @gluon.jit(launch_metadata=_prefill_launch_metadata)
 def gluon_kda_paged_prefill_prepare_gfx1250(
     q,
@@ -275,11 +257,12 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         other=0.0,
     ).to(gl.float32)
     beta = gl.where(beta_mask, gl.fdiv(1.0, 1.0 + gl.exp(-beta)), 0.0)
-    # The same betas along block columns, which scale the inverse's columns.
-    beta0 = _column_beta(beta_base, 0, rows_left, beta_stride, BC, mf)
-    beta1 = _column_beta(beta_base, 1, rows_left, beta_stride, BC, mf)
-    beta2 = _column_beta(beta_base, 2, rows_left, beta_stride, BC, mf)
-    beta3 = _column_beta(beta_base, 3, rows_left, beta_stride, BC, mf)
+    # The column betas, the per-band factors and Q's operand wait in LDS until
+    # they are used: held in registers they kept the kernel above 341 VGPRs,
+    # which fits only 2 programs per CU instead of 3.
+    small_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    beta_smem = gl.allocate_shared_memory(gl.float32, [NB, BC], small_layout)
+    beta_smem.store(beta)
 
     cdna5.tdm.async_wait(1)
     g_mask = _band_index(NB, 0, bf) * BC + _band_index(BC, 1, bf) < rows_left
@@ -311,40 +294,53 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         + gl.arange(0, D, layout=gl.SliceLayout(0, band_layout)),
         gl.exp2(last),
     )
-    to_pivot = gl.convert_layout(gl.exp2(pivot), gl.SliceLayout(1, mf))[:, None, :]
-    to_last = gl.convert_layout(gl.exp2(last[None, :] - pivot), gl.SliceLayout(1, mf))[
-        :, None, :
-    ]
+    to_pivot = gl.allocate_shared_memory(gl.float32, [NB, D], small_layout)
+    to_last = gl.allocate_shared_memory(gl.float32, [NB, D], small_layout)
+    to_pivot.store(gl.exp2(pivot))
+    to_last.store(gl.exp2(last[None, :] - pivot))
 
     # Rows decayed to their band's pivot (lhs) and columns lifted from it; a
     # bridge exp(pivot_b - pivot_J) on row band b's rows meets column band J.
     # Q's rows, K's rows and K's columns are formed one after the other:
     # letting the scheduler interleave them made the kernel 10-15% slower.
-    rise = gl.exp2(in_band)
     q_f = q_smem.reshape([NB, BC, D]).load(mf).to(gl.float32)
     q_f = q_f * gl.rsqrt(gl.sum(q_f * q_f, axis=2) + 1e-6)[:, :, None]
+    rise = gl.exp2(in_band)
     q_rows = q_f * rise * SCALE
     cdna5.buffer_store(
-        (q_rows * to_pivot).to(qg.dtype.element_ty),
+        (q_rows * to_pivot.load(gl.SliceLayout(1, mf))[:, None, :]).to(
+            qg.dtype.element_ty
+        ),
         qg + tile_base,
         tile_offsets,
         mask=tile_mask,
     )
-    q_lhs = gl.convert_layout(q_rows.to(gl.bfloat16), a3)
+    # The gate is in registers now, so its LDS holds Q's operand, and Q's and
+    # K's hold W's right-hand side and the lifted columns, as bf16 whatever
+    # the 16-bit input type.
+    q_operand = g_smem.reinterpret(gl.bfloat16)
+    q_operand.store(gl.reshape(q_rows.to(gl.bfloat16), [BT, D]))
     gl.amd.hint.sched_barrier()
     k_f = k_smem.reshape([NB, BC, D]).load(mf).to(gl.float32)
     k_f = k_f * gl.rsqrt(gl.sum(k_f * k_f, axis=2) + 1e-6)[:, :, None]
     k_rows = k_f * rise
-    # Q and K are in registers now, so their LDS holds W's right-hand side and
-    # the lifted columns, as bf16 whatever the 16-bit input type.
     key_rhs = q_smem.reinterpret(gl.bfloat16)
-    key_rhs.store(gl.reshape((k_rows * to_pivot).to(gl.bfloat16), [BT, D]))
+    key_rhs.store(
+        gl.reshape(
+            (k_rows * to_pivot.load(gl.SliceLayout(1, mf))[:, None, :]).to(
+                gl.bfloat16
+            ),
+            [BT, D],
+        )
+    )
     k_lhs = gl.convert_layout(k_rows.to(gl.bfloat16), a3)
     gl.amd.hint.sched_barrier()
     fall = gl.exp2(-in_band)
     k_cols = k_f * fall
     cdna5.buffer_store(
-        (k_cols * to_last).to(kg.dtype.element_ty),
+        (k_cols * to_last.load(gl.SliceLayout(1, mf))[:, None, :]).to(
+            kg.dtype.element_ty
+        ),
         kg + tile_base,
         tile_offsets,
         mask=tile_mask,
@@ -360,6 +356,7 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     aqk_offsets = gl.minimum(block_row, rows_left - 1) * (H * BT) + block_col
     aqk_mask = block_row < rows_left
     pivot_band = gl.arange(0, NB, layout=gl.SliceLayout(1, band_layout))[:, None]
+    q_lhs = q_operand.reshape([NB, BC, D]).load(a3)
     n0 = gl.zeros([NB, BC, BC], gl.float32, mb)
     n1 = gl.zeros([NB, BC, BC], gl.float32, mb)
     n2 = gl.zeros([NB, BC, BC], gl.float32, mb)
@@ -438,14 +435,8 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         block = gl.where(selector == J + 1, x1, block)
         block = gl.where(selector == J + 2, x2, block)
         block = gl.where(selector == J + 3, x3, block)
-        if J == 0:
-            block = block * beta0
-        elif J == 1:
-            block = block * beta1
-        elif J == 2:
-            block = block * beta2
-        else:
-            block = block * beta3
+        column_beta = beta_smem.slice(J, 1, dim=0).load(gl.SliceLayout(1, mf))
+        block = block * column_beta[:, None, :]
         inverse.slice(J * BC, BC, dim=1).store(
             gl.reshape(block.to(gl.bfloat16), [BT, BC])
         )
