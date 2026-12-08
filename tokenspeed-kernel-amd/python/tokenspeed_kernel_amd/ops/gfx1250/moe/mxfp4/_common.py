@@ -386,6 +386,8 @@ class MoEConfig:
     index_type: gl.constexpr
     # N of K-plane weights (see create_descriptor), or 0 for N-major rows.
     W_KPLANE_ROWS: gl.constexpr
+    # Cache modifier of the weight and weight-scale loads, "" or ".cs".
+    W_CACHE_MODIFIER: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -408,6 +410,7 @@ class MoEConfig:
         USE_GATHER=False,
         NUM_WARPS=4,
         W_KPLANE_ROWS=0,
+        W_CACHE_MODIFIER="",
     ):
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_N = gl.constexpr(BLOCK_N)
@@ -458,6 +461,7 @@ class MoEConfig:
         )
         self.NUM_WARPS = gl.constexpr(NUM_WARPS)
         self.W_KPLANE_ROWS = gl.constexpr(W_KPLANE_ROWS)
+        self.W_CACHE_MODIFIER = gl.constexpr(W_CACHE_MODIFIER)
 
         BLOCK_K_SCALE = BLOCK_K // SCALE_BLOCK
         self.index_type = gl.constexpr(index_type)
@@ -817,7 +821,8 @@ class MoEProgramBase:
                         self.w_scale_buffer.index(load_idx % cfg.NUM_BUFFERS),
                         cfg.TDM_WARP_USED_HINT_W_SCALE,
                     ),
-                ]
+                ],
+                cache_modifier=cfg.W_CACHE_MODIFIER,
             )
         elif not cfg.FUSE_X_W:
             if cfg.W_KPLANE_ROWS:
@@ -827,6 +832,7 @@ class MoEProgramBase:
                     self.w_buffer.index(load_idx % cfg.NUM_BUFFERS),
                     pred=pred,
                     warp_used_hint=cfg.TDM_WARP_USED_HINT_W,
+                    cache_modifier=cfg.W_CACHE_MODIFIER,
                 )
             elif cfg.W_TRANSPOSE:
                 gl.amd.cdna5.tdm.async_load(
@@ -835,6 +841,7 @@ class MoEProgramBase:
                     self.w_buffer.index(load_idx % cfg.NUM_BUFFERS),
                     pred=pred,
                     warp_used_hint=cfg.TDM_WARP_USED_HINT_W,
+                    cache_modifier=cfg.W_CACHE_MODIFIER,
                 )
             else:
                 gl.amd.cdna5.tdm.async_load(
@@ -843,6 +850,7 @@ class MoEProgramBase:
                     self.w_buffer.index(load_idx % cfg.NUM_BUFFERS),
                     pred=pred,
                     warp_used_hint=cfg.TDM_WARP_USED_HINT_W,
+                    cache_modifier=cfg.W_CACHE_MODIFIER,
                 )
 
         if cfg.WITH_X_MX_SCALE:
@@ -878,6 +886,7 @@ class MoEProgramBase:
                 self.w_scale_buffer.index(load_idx % cfg.NUM_BUFFERS),
                 pred=pred,
                 warp_used_hint=cfg.TDM_WARP_USED_HINT_W_SCALE,
+                cache_modifier=cfg.W_CACHE_MODIFIER,
             )
 
         return load_idx + 1

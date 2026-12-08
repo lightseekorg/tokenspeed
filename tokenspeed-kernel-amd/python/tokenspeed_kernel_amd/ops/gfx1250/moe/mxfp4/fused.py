@@ -824,6 +824,7 @@ def _matmul(
     NUM_WARPS: gl.constexpr = 4,
     PARTIAL_TDM: gl.constexpr = False,
     W_KPLANE_ROWS: gl.constexpr = 0,
+    W_CACHE_MODIFIER: gl.constexpr = "",
 ):
     gl.static_assert(RAGGED_DIMENSION is None or RAGGED_DIMENSION == "M")
     gl.static_assert(
@@ -873,6 +874,7 @@ def _matmul(
         USE_GATHER=USE_GATHER,
         NUM_WARPS=NUM_WARPS,
         W_KPLANE_ROWS=W_KPLANE_ROWS,
+        W_CACHE_MODIFIER=W_CACHE_MODIFIER,
     )
 
     PACKED_BLOCK_K_W: gl.constexpr = BLOCK_K // cfg.DIV_FACTOR_W
@@ -1812,6 +1814,24 @@ def _prefill_weight_launch(
     return launch
 
 
+# Prefill GEMMs launched by _launch_prefill_matmul, as (experts, K, N) of their
+# weights, that load the weights non-temporally (".cs") from the given number
+# of routed rows on. Kimi K3 TP8 gate/up and down, whole layer in graphs,
+# median of five rounds on MI455X, neither streamed vs both: 1792 tokens
+# 201.2 -> 196.0 us, 2048 213.1 -> 208.5, 3072 249.6 -> 244.4, 4096 293.3 ->
+# 289.0, 8192 471.3 -> 463.4. Streaming the gate/up alone gains less at each
+# of these sizes; at 1536 tokens both measured -0.9% in one job, +1.6% in another.
+_PREFILL_STREAMED_WEIGHTS: dict[tuple[int, int, int], int] = {
+    (896, 3584, 768): 1792 * 16,
+    (896, 384, 3584): 1792 * 16,
+}
+
+
+def _prefill_w_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str:
+    min_rows = _PREFILL_STREAMED_WEIGHTS.get((num_experts, k, n))
+    return ".cs" if min_rows is not None and rows >= min_rows else ""
+
+
 def _launch_prefill_matmul(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -1882,6 +1902,7 @@ def _launch_prefill_matmul(
         gather_input_rows=None if gather_indx is None else int(x.shape[-2]),
         scatter_writeback_rows=None if scatter_indx is None else y_rows,
     )
+    w_cache_modifier = _prefill_w_cache_modifier(int(w.shape[0]), K, N, M)
     _matmul[(grid_m * grid_n,)](
         out_base,
         *out_matmul.stride(),
@@ -1942,6 +1963,7 @@ def _launch_prefill_matmul(
         PARTIAL_TDM=False,
         W_KPLANE_ROWS=weight.kplane_rows,
         num_warps=num_warps,
+        **({"W_CACHE_MODIFIER": w_cache_modifier} if w_cache_modifier else {}),
     )
     return out_base[0]
 
