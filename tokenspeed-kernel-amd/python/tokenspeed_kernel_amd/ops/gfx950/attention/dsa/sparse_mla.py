@@ -6347,8 +6347,8 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
     if workspace_rows and pooled_k_cache.shape[0] == 0:
         raise ValueError("a nonempty prefill plan requires pooled cache pages")
     # The query and workspace-slot loads take 32-bit buffer offsets.
-    if tokens * q.stride(0) >= 2**31:
-        raise ValueError("KPool plan scorer requires fewer than 2**31 query elements")
+    if tokens * q.stride(0) * q.element_size() >= 2**31:
+        raise ValueError("KPool plan scorer requires fewer than 2**30 query elements")
     if workspace_rows * pool_workspace_slots.element_size() >= 2**31:
         raise ValueError("KPool plan scorer requires fewer than 2**28 workspace rows")
 
