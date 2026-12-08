@@ -319,6 +319,34 @@ def test_dense_mid_m_four_warp_128_column_tiles_keep_the_bits(m):
     assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), eight)
 
 
+@pytest.mark.parametrize("n,k", sorted(_DENSE_M32_WEIGHTS))
+@pytest.mark.parametrize("m", [65, 96, 128, 129, 192])
+def test_dense_mid_m_partitioned_tiles_keep_the_bits(m, n, k):
+    """The K3.1 projections' partitioned mid-M tiles (64 columns through 128
+    rows) split the output, not the K sum, so they keep the bits of the
+    mid-M rule's tiles."""
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(m, k, n)
+    rule = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    _launch_wmma_tdm_dense_tiles(
+        a,
+        b,
+        rule,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=1,
+        num_buffers=num_buffers,
+        num_xcds=8,
+        partitioned=block_m == 128 and k >= 3584,
+    )
+    assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), rule)
+    torch.testing.assert_close(rule, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
 def test_dense_mid_m_batch_sizes_reuse_compilation():
     k, n = 7168, 6288
     torch.manual_seed(1250)
