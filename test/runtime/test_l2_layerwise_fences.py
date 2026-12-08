@@ -303,6 +303,8 @@ def host_cache(request, io_backend):
         kvp_rank=0,
         disk_backend=None,
         nprocs_per_node=1,
+        local_device_ids=None,
+        node_rank=0,
         world_cpu_group=None,
         block_alignment=1,
     )

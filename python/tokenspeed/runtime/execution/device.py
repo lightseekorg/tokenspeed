@@ -2496,6 +2496,11 @@ def build_device_side(
             kvp_rank=server_args.mapping.attn.kvp_rank,
             disk_backend=server_args.disk_tier_io,
             nprocs_per_node=server_args.mapping.nprocs_per_node,
+            local_device_ids=tuple(
+                server_args.mapping.base_gpu_id + i * server_args.mapping.gpu_id_step
+                for i in range(server_args.mapping.nprocs_per_node)
+            ),
+            node_rank=server_args.mapping.node_rank,
             cache_observation_capacity=cache_observation_capacity,
             world_cpu_group=cpu_group,
         )

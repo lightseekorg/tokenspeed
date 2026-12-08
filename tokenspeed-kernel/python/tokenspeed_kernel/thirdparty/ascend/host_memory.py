@@ -25,13 +25,18 @@ import errno
 import logging
 import mmap
 import os
+import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from pathlib import Path
 
 HOST_MAPPING_ALIGNMENT = 2 << 20
 HOST_REGISTRATION_CHUNK_BYTES = 4 << 30
 _ACL_HOST_REGISTER_MAPPED = 0
 _MADV_POPULATE_WRITE = 23  # Linux UAPI, available since 5.14.
+_TOPO_INFO_MAX_LENGTH = 32
+_DCMI_ERR_CODE_NOT_SUPPORT = -8255
+_NODE_ROOT = Path("/sys/devices/system/node")
 _LOG = logging.getLogger(__name__)
 # Keep mappings alive until process exit if DMA retirement or unregister fails.
 _QUARANTINED_HOST_MAPPINGS: list[object] = []
@@ -191,6 +196,136 @@ def probe_ascend_host_register(device: int) -> tuple[bool, str | None]:
 
 def mapped_host_bytes(nbytes: int) -> int:
     return -(-nbytes // HOST_MAPPING_ALIGNMENT) * HOST_MAPPING_ALIGNMENT
+
+
+def _parse_cpu_list(value: str) -> tuple[int, ...]:
+    if not value.strip():
+        return ()
+    cpus: set[int] = set()
+    for part in value.strip().split(","):
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part.strip())
+        if match is None:
+            raise ValueError(f"Invalid CPU range: {part!r}")
+        start = int(match[1])
+        end = int(match[2]) if match[2] is not None else start
+        if end < start:
+            raise ValueError(f"Reversed CPU range: {part!r}")
+        cpus.update(range(start, end + 1))
+    return tuple(sorted(cpus))
+
+
+def _numa_nodes_for_cpus(cpus: Iterable[int]) -> set[int]:
+    target = set(cpus)
+    if not target:
+        return set()
+    nodes: set[int] = set()
+    for path in sorted(_NODE_ROOT.glob("node[0-9]*/cpulist")):
+        node = int(path.parent.name[4:])
+        if target.intersection(_parse_cpu_list(path.read_text())):
+            nodes.add(node)
+    return nodes
+
+
+def _detect_npu_affinity_cpus(device: int) -> tuple[int, ...] | None:
+    """Query NPU host-local CPUs via ACL + DCMI; returns () if unsupported (A3)."""
+    try:
+        acl = ctypes.CDLL("libascendcl.so")
+        dcmi = ctypes.CDLL("libdcmi.so")
+        try:
+            get_physical_id = acl.aclrtGetPhyDevIdByUserDevId
+        except AttributeError:
+            get_physical_id = acl.aclrtGetPhyDevIdByLogicDevId
+        get_physical_id.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_int32)]
+        get_physical_id.restype = ctypes.c_int
+        dcmi.dcmi_init.argtypes = []
+        dcmi.dcmi_init.restype = ctypes.c_int
+        get_card_chip = dcmi.dcmi_get_card_id_device_id_from_phyid
+        get_card_chip.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+        ]
+        get_card_chip.restype = ctypes.c_int
+        get_affinity = dcmi.dcmi_get_affinity_cpu_info_by_device_id
+        get_affinity.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        get_affinity.restype = ctypes.c_int
+        if dcmi.dcmi_init() != 0:
+            return None
+        physical_id = ctypes.c_int32(-1)
+        if get_physical_id(device, ctypes.byref(physical_id)) != 0:
+            return None
+        if physical_id.value < 0:
+            return None
+        card_id, chip_id = ctypes.c_int(-1), ctypes.c_int(-1)
+        if (
+            get_card_chip(
+                ctypes.byref(card_id), ctypes.byref(chip_id), physical_id.value
+            )
+            != 0
+        ):
+            return None
+        if card_id.value < 0 or chip_id.value < 0:
+            return None
+        buffer = ctypes.create_string_buffer(_TOPO_INFO_MAX_LENGTH)
+        length = ctypes.c_int()
+        status = get_affinity(
+            card_id.value, chip_id.value, buffer, ctypes.byref(length)
+        )
+        if status == _DCMI_ERR_CODE_NOT_SUPPORT:
+            return ()
+        if status != 0 or not 0 <= length.value < len(buffer):
+            return None
+        cpus = _parse_cpu_list(buffer.value.decode("ascii"))
+        return cpus if cpus else None
+    except (OSError, AttributeError, ValueError, UnicodeDecodeError) as exc:
+        _LOG.debug(f"Ascend NPU {device} CPU affinity query unavailable: {exc}")
+        return None
+
+
+def host_numa_node(device: int, *, use_thread_affinity: bool = True) -> int | None:
+    """Resolve the host NUMA node local to an Ascend NPU, or None if unknown.
+
+    Uses ACL physical-device lookup plus DCMI CPU affinity mapped through
+    ``/sys/devices/system/node/node*/cpulist``. When ``use_thread_affinity`` is
+    True (for the current process's own NPU) and DCMI reports an NPU spans
+    multiple NUMA nodes (or reports ``NOT_SUPPORT`` on uniform A3 supernodes),
+    intersects with or falls back to the current thread's ``sched_getaffinity``
+    only when that resolves to a unique NUMA node. Pass
+    ``use_thread_affinity=False`` when probing peer device indices so the
+    caller's own worker CPU affinity never cross-pollutes peer results.
+    """
+    if device < 0:
+        raise ValueError(f"device must be non-negative, got {device}")
+    affinity_cpus = _detect_npu_affinity_cpus(device)
+    if affinity_cpus is None:
+        return None
+    try:
+        if affinity_cpus:
+            nodes = _numa_nodes_for_cpus(affinity_cpus)
+            if len(nodes) == 1:
+                return next(iter(nodes))
+            if len(nodes) > 1 and use_thread_affinity:
+                allowed = set(os.sched_getaffinity(0))
+                local_nodes = _numa_nodes_for_cpus(
+                    set(affinity_cpus).intersection(allowed)
+                )
+                if len(local_nodes) == 1:
+                    return next(iter(local_nodes))
+            return None
+        if not use_thread_affinity:
+            return None
+        # DCMI returned NOT_SUPPORT (e.g. A3 supernode): use the worker's
+        # single pinned NUMA node when cpu_affinity already confined it.
+        nodes = _numa_nodes_for_cpus(os.sched_getaffinity(0))
+        return next(iter(nodes)) if len(nodes) == 1 else None
+    except (OSError, ValueError, AttributeError) as exc:
+        _LOG.debug(f"Could not resolve host NUMA node for NPU {device}: {exc}")
+        return None
 
 
 class _HostMapping:

@@ -329,17 +329,63 @@ def _round_up(value: int, multiple: int) -> int:
     return (value + multiple - 1) // multiple * multiple
 
 
-def host_numa_node(device_index: int) -> int | None:
-    """The host NUMA node of a GPU (``CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID``).
+def host_numa_node(
+    device: int | torch.device, *, use_thread_affinity: bool = True
+) -> int | None:
+    """The host NUMA node local to an accelerator device, or None if unknown.
 
     Args:
-        device_index: CUDA device whose host NUMA node is queried.
+        device: Accelerator device index (uses the current platform) or a
+            ``torch.device`` (dispatches by ``device.type`` for CUDA and NPU).
+        use_thread_affinity: Whether thread CPU affinity (``sched_getaffinity``)
+            may narrow or supply the NUMA node on Ascend when DCMI reports
+            multiple nodes or ``NOT_SUPPORT``. Set to ``False`` when probing
+            peer device indices.
 
     Returns:
-        The node id, or None off NVIDIA or when the GPU reports none.
+        The host NUMA node id, or None on unsupported platforms or when the
+        device topology reports no unique NUMA node.
     """
-    driver = _driver()
-    return None if driver is None else driver.host_numa_node(device_index)
+    if isinstance(device, int):
+        try:
+            is_npu = current_platform().is_npu
+        except RuntimeError:
+            is_npu = False
+        if is_npu:
+            from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+                host_numa_node as ascend_host_numa_node,
+            )
+
+            if use_thread_affinity:
+                return ascend_host_numa_node(device)
+            return ascend_host_numa_node(device, use_thread_affinity=False)
+        driver = _driver()
+        return None if driver is None else driver.host_numa_node(device)
+    device_type = getattr(device, "type", None)
+    if device_type == "cuda":
+        driver = _driver()
+        if driver is None:
+            return None
+        index = (
+            int(device.index)
+            if device.index is not None
+            else int(torch.cuda.current_device())
+        )
+        return driver.host_numa_node(index)
+    if device_type == "npu":
+        from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+            host_numa_node as ascend_host_numa_node,
+        )
+
+        index = (
+            int(device.index)
+            if device.index is not None
+            else int(torch.get_device_module("npu").current_device())
+        )
+        if use_thread_affinity:
+            return ascend_host_numa_node(index)
+        return ascend_host_numa_node(index, use_thread_affinity=False)
+    return None
 
 
 @functools.cache

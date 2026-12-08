@@ -353,6 +353,8 @@ def _build(
             kvp_rank=rank,
             disk_backend=None,
             nprocs_per_node=1,
+            local_device_ids=None,
+            node_rank=0,
             world_cpu_group=None,
             block_alignment=1,
         )
@@ -532,6 +534,8 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
                 kvp_rank=0,
                 disk_backend=None,
                 nprocs_per_node=1,
+                local_device_ids=None,
+                node_rank=0,
                 world_cpu_group=None,
                 block_alignment=1,
             )
@@ -552,6 +556,8 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
                 kvp_rank=0,
                 disk_backend=None,
                 nprocs_per_node=1,
+                local_device_ids=None,
+                node_rank=0,
                 world_cpu_group=None,
                 block_alignment=1,
             )
@@ -1242,6 +1248,8 @@ def _round_trip_two_ranks(io_backend, executors):
                 kvp_rank=rank,
                 disk_backend=None,
                 nprocs_per_node=1,
+                local_device_ids=None,
+                node_rank=0,
                 world_cpu_group=None,
                 block_alignment=1,
             )

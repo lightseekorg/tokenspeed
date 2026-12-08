@@ -926,6 +926,8 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
         kvp_rank=0,
         disk_backend=None,
         nprocs_per_node=1,
+        local_device_ids=None,
+        node_rank=0,
         world_cpu_group=None,
         block_alignment=1,
     )

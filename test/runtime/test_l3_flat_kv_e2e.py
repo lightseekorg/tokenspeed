@@ -210,6 +210,8 @@ class TestL3FlatKvRoundTripTest:
                     kvp_rank=rank,
                     disk_backend=None,
                     nprocs_per_node=1,
+                    local_device_ids=None,
+                    node_rank=0,
                     world_cpu_group=None,
                     block_alignment=1,
                 )
@@ -372,6 +374,8 @@ class TestL3FlatKvRoundTripTest:
             io_backend=io_backend,
             attn_tp_rank=0,
             nprocs_per_node=1,
+            local_device_ids=None,
+            node_rank=0,
             world_cpu_group=None,
             block_alignment=1,
         )
