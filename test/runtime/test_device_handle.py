@@ -89,7 +89,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 )
 from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
 
-register_cuda_ci(est_time=20, suite="runtime-2gpu")
+register_cuda_ci(est_time=20, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _execute(handle, plan, planned):

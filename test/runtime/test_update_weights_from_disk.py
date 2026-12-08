@@ -49,7 +49,7 @@ from safetensors.torch import save_file
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.configs.qwen3_config import Qwen3Config  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402

@@ -221,6 +221,12 @@ the prepared state matching `logits.dtype`, with the portable packed-key
 all-reduce prepared as the fallback for any other dtype. They never construct,
 rendezvous or allocate communication state.
 
+The same startup pass prepares the vocabulary-to-request exchange for shared
+attention-DP heads, sized by the per-rank decode token capacity. Draft and
+target heads reuse the backend-owned exchange for a shared vocabulary width.
+Prepared even BF16 exchanges write caller-owned full-vocabulary rows directly,
+without a separate receive-layout copy; other layouts keep the generic collective.
+
 ### Ascend context-parallel decode
 
 Ascend DSA context-parallel decode uses one prepared communicator for fused
@@ -417,7 +423,11 @@ from one first bound to that pool:
   memory profile cannot hold it, since a serving arena would not fit either)
   and captures a few entries of each
   ladder -- the widest three, then one a third and one two thirds of the
-  way down -- with a driver-memory delta around each capture. The widest
+  way down -- with a driver-memory delta around each capture. After a
+  ladder's first capture, each delta drops what the allocator's default pool
+  grew by: an eager warmup or attention break can leave a block live in that
+  pool, and the block pins its segment until a later capture frees it, so the
+  raw delta can include whole segments that are not graph memory. The widest
   samples form a window priced at its positive bytes, plus one granule the
   window may hide (readings move in 2 MiB, from the driver's graph memory
   and the allocator's segments alike), over every marginal; each sample
@@ -2085,6 +2095,12 @@ softcapping or full-logit outputs. Selection sizes derive from `k`; the lower
 limits. GVR selection shares attention's runtime-managed workspace and process
 PDL setting, and warms its fixed tile width across all three row tiers on the
 first call so later eager batches and graph replay reuse the prepared plans.
+
+Whole-row sampled proposals use tiled statistics, a row reduction, and a
+direct FP32 `q` write to the request pool. DSpark's Markov bias is added
+inside these kernels, preserving activation rounding and the existing RNG
+stream. The verifier keeps its recorded-probability contract; scratch is
+allocated with sampled-drafting state before serving.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's

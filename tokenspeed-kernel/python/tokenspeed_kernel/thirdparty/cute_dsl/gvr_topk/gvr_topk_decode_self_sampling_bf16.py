@@ -1163,11 +1163,11 @@ class GvrPackedClampWindowKernel:
                             output_row[output_position] = selected_index
                 if cutlass.const_expr(group_index == self.parts - 1):
                     if thread_index < tail_count:
-                        output_position = _packed_clamp_cursor(
+                        tail_output_position = _packed_clamp_cursor(
                             histogram_address, tail_bin, crossing_bin
                         )
-                        if output_position < top_k:
-                            output_row[output_position] = tail_index
+                        if tail_output_position < top_k:
+                            output_row[tail_output_position] = tail_index
 
     @cute.jit
     def _row_body(
@@ -1528,15 +1528,16 @@ class GvrPackedClampWindowKernel:
                 vector_index = thread_index + cutlass.Int32(fragment_index * self.blk)
                 if cutlass.const_expr(full) or vector_index < body_vectors:
                     for pair_index in cutlass.range_constexpr(2):
-                        key_pair = packed_fragments[fragment_index][pair_index]
+                        high_bin_key_pair = packed_fragments[fragment_index][pair_index]
                         for half_index in cutlass.range_constexpr(2):
-                            key = cutlass.Uint32(
-                                _half_code(key_pair, half_index == 1, False)
+                            high_bin_key = cutlass.Uint32(
+                                _half_code(high_bin_key_pair, half_index == 1, False)
                             )
                             gvr._red_shared_add1__reg(
                                 histogram_address
                                 + cutlass.Int32(
-                                    (key >> cutlass.Uint32(8)) << cutlass.Uint32(2)
+                                    (high_bin_key >> cutlass.Uint32(8))
+                                    << cutlass.Uint32(2)
                                 )
                             )
             if thread_index < tail_count:
@@ -1565,17 +1566,18 @@ class GvrPackedClampWindowKernel:
                 vector_index = thread_index + cutlass.Int32(fragment_index * self.blk)
                 if cutlass.const_expr(full) or vector_index < body_vectors:
                     for pair_index in cutlass.range_constexpr(2):
-                        key_pair = packed_fragments[fragment_index][pair_index]
+                        low_bin_key_pair = packed_fragments[fragment_index][pair_index]
                         for half_index in cutlass.range_constexpr(2):
-                            key = cutlass.Uint32(
-                                _half_code(key_pair, half_index == 1, False)
+                            low_bin_key = cutlass.Uint32(
+                                _half_code(low_bin_key_pair, half_index == 1, False)
                             )
                             gvr._red_shared_add1_if_eq(
                                 low_address
                                 + cutlass.Int32(
-                                    (key & cutlass.Uint32(255)) << cutlass.Uint32(2)
+                                    (low_bin_key & cutlass.Uint32(255))
+                                    << cutlass.Uint32(2)
                                 ),
-                                key >> cutlass.Uint32(8),
+                                low_bin_key >> cutlass.Uint32(8),
                                 crossing_high,
                             )
             if thread_index < tail_count:
@@ -1606,13 +1608,13 @@ class GvrPackedClampWindowKernel:
             tie_address = shared_base + cutlass.Int32(7 * 4)
             for fragment_index in cutlass.range_constexpr(self.vpt):
                 for pair_index in cutlass.range_constexpr(2):
-                    key_pair = packed_fragments[fragment_index][pair_index]
+                    radix_key_pair = packed_fragments[fragment_index][pair_index]
                     for half_index in cutlass.range_constexpr(2):
-                        key = cutlass.Uint32(
-                            _half_code(key_pair, half_index == 1, False)
+                        radix_key = cutlass.Uint32(
+                            _half_code(radix_key_pair, half_index == 1, False)
                         )
                         output_position = _code_radix_cursor(
-                            key,
+                            radix_key,
                             crossing_high,
                             threshold,
                             histogram_address,

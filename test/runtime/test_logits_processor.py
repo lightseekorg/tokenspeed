@@ -11,7 +11,7 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=90, suite="runtime-1gpu")
+register_cuda_ci(est_time=90, suite="runtime-1gpu", exclusive_group="process-groups")
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
@@ -1033,9 +1033,9 @@ def test_startup_prepares_shared_head_before_first_forward(monkeypatch, mode, ve
     draft = torch.nn.Module()
     draft.lm_head = language.lm_head
     draft.logits_processor = processor
-    prepare_logits_communication(model)
+    prepare_logits_communication(model, max_tokens=4)
     prepared = processor._dist_argmax_state
-    prepare_logits_communication(draft)
+    prepare_logits_communication(draft, max_tokens=4)
     assert processor._dist_argmax_state is prepared
 
     def gather(output, logits, group):
@@ -1130,7 +1130,7 @@ def test_inactive_argmax_preserves_weightless_quantized_head():
     model = torch.nn.Module()
     model.logits_processor = processor
     model.lm_head = Head()
-    prepare_logits_communication(model)
+    prepare_logits_communication(model, max_tokens=4)
     hidden = torch.tensor([[1.0, 2.0]])
     logits = processor._get_logits(
         hidden,

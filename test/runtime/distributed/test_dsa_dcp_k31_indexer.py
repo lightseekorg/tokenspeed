@@ -84,6 +84,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the DeepGEMM index-candidate scorer is NVIDIA-only",
+    exclusive_group="process-groups",
 )
 
 _HEADS, _DIM, _TOPK, _PAGE, _BLOCK, _Q_LEN = 32, 128, 2048, 64, 128, 8

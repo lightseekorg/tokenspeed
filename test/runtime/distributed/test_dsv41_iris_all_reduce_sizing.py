@@ -43,7 +43,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-4gpu")
+register_cuda_ci(est_time=60, suite="runtime-4gpu", exclusive_group="process-groups")
 
 _HIDDEN = 5120
 _ENGRAM_WIDTH = 6144

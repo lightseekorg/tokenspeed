@@ -938,9 +938,14 @@ class ModelExecutor:
         self._graph_support = graph_support
         self.device_module = torch.get_device_module(self.device)
         if self._pp_is_last_stage:
-            prepare_logits_communication(self.model_runner.model)
+            prepare_logits_communication(
+                self.model_runner.model, max_tokens=max_bs * config.output_length
+            )
             if self._draft_model_runner is not None:
-                prepare_logits_communication(self._draft_model_runner.model)
+                prepare_logits_communication(
+                    self._draft_model_runner.model,
+                    max_tokens=max_bs * config.output_length,
+                )
             if self.drafter is not None:
                 self.drafter.prepare_communication()
         self._build_graph_owners()
@@ -2762,12 +2767,13 @@ class ModelExecutor:
                 rank=self._cache_kvp_rank,
             )
 
-        def sanitize(pool, pool_pages) -> bool:
+        def sanitize(pool, pool_pages) -> str | None:
+            """Zero ``pool_pages`` and return the pool method that did it."""
             zero_new_blocks = getattr(pool, "zero_new_blocks", None)
             zero_pages = getattr(pool, "zero_pages", None)
             if isinstance(pool_pages, Mapping) and callable(zero_new_blocks):
                 zero_new_blocks(pool_pages)
-                return True
+                return "zero_new_blocks"
             if callable(zero_pages):
                 page_ids = (
                     sorted(
@@ -2781,21 +2787,31 @@ class ModelExecutor:
                     else pool_pages
                 )
                 zero_pages(page_ids)
-                return True
+                return "zero_pages"
             if getattr(pool, "requires_page_zeroing", False):
                 raise RuntimeError(
                     "scheduler emitted pages to zero but an active KV "
                     "pool does not implement physical-page sanitization"
                 )
-            return False
+            return None
 
         with nvtx_range("zero_cache_pages", color="purple"):
-            sanitized = sanitize(self.token_to_kv_pool, pages)
+            target_pool = self.token_to_kv_pool
+            target_method = sanitize(target_pool, pages)
+            sanitized = target_method is not None
             draft_pool = self.draft_token_to_kv_pool
-            if draft_pool is not None and getattr(
-                draft_pool,
-                "requires_page_zeroing",
-                False,
+            # zero_new_blocks clears every field of the given pages in the
+            # pool's arena, so a draft view over the target's arena has
+            # nothing left to clear.
+            draft_shares_cleared_arena = (
+                target_method == "zero_new_blocks"
+                and draft_pool is not None
+                and draft_pool.arena is target_pool.arena
+            )
+            if (
+                draft_pool is not None
+                and not draft_shares_cleared_arena
+                and getattr(draft_pool, "requires_page_zeroing", False)
             ):
                 draft_pages = pages
                 if isinstance(pages, Mapping):
@@ -2810,8 +2826,8 @@ class ModelExecutor:
                         for group_id, page_ids in pages.items()
                         if group_id in draft_group_ids
                     }
-                if draft_pages:
-                    sanitized = sanitize(draft_pool, draft_pages) or sanitized
+                if draft_pages and sanitize(draft_pool, draft_pages) is not None:
+                    sanitized = True
         if not sanitized:
             return None
         if torch.device(self.device).type not in {"cuda", "npu"}:
