@@ -40,7 +40,7 @@ _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, suite="runtime-2gpu")
+register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
 _VOCAB, _HIDDEN, _MAX_BS, _SPEC_NUM_TOKENS, _ROWS = 32768, 64, 4, 4, 6
 _GROUP = (0, 1)

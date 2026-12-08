@@ -307,6 +307,31 @@ def test_host_write_policy_round_trips():
     assert ts.Scheduler(cfg).host_pool_total_blocks() == 8
 
 
+def test_host_tail_checkpoint_eviction_requires_local_lru_write_back_and_state():
+    cfg = _make_k3_config()
+    cfg.disable_l2_cache = False
+    cfg.num_host_pages = 33
+    cfg.host_group_packing = [
+        group.cache_blocks_per_lcm_block for group in cfg.cache_groups
+    ]
+    cfg.evict_host_tail_checkpoints_first = True
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    with pytest.raises(ValueError, match="requires write_back"):
+        ts.Scheduler(cfg)
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+    assert ts.Scheduler(cfg).host_pool_total_blocks() == 32
+    cfg.prefix_cache_evict_policy = "gds"
+    cfg.prefix_cache_gds_prefill_cost = [1, 0]
+    with pytest.raises(ValueError, match="requires LRU"):
+        ts.Scheduler(cfg)
+    cfg.prefix_cache_evict_policy = "lru"
+    cfg.prefix_cache_gds_prefill_cost = None
+    cfg.cache_groups = [cfg.cache_groups[0]]
+    cfg.host_group_packing = [cfg.host_group_packing[0]]
+    with pytest.raises(ValueError, match="cacheable State group"):
+        ts.Scheduler(cfg)
+
+
 def test_an_eviction_store_is_stream_ordered_and_published_at_its_ack():
     """Under Host write-back (the prefill role) nothing reaches the Host until
     an admission evicts: a handed-off prompt's pages leave the Device for the

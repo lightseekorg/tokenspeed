@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
+from typing_extensions import override
 
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_PREFILL_QUERY_TILE,
@@ -582,6 +583,18 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
         location.num_layers = config.text_config.dspark_num_stages
         location.num_logical_experts = config.text_config.dspark_n_routed_experts
         return location
+
+    @classmethod
+    @override
+    def get_routed_expert_shape(cls, config):
+        """The DSpark draft's routed-expert shape: the target's widths with
+        ``dspark_n_routed_experts`` experts and ``dspark_num_experts_per_tok``
+        per token."""
+        return replace(
+            super().get_routed_expert_shape(config),
+            num_experts=config.text_config.dspark_n_routed_experts,
+            top_k=config.text_config.dspark_num_experts_per_tok,
+        )
 
     def get_hot_token_id(self):
         return None

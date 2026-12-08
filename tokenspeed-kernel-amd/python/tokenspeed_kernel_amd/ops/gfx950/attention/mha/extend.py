@@ -324,6 +324,7 @@ class ExtendConfig:
         IS_FP8,
         KV_DTYPE,
         q_strides,
+        KV_SPLIT,
     ):
         assert HEAD_DIM in (64, 128, 256)
         assert BLOCK_N == PAGE_SIZE
@@ -351,6 +352,19 @@ class ExtendConfig:
             KV_DTYPE,
             num_warps=NUM_WARPS,
             instr_shape=[32, 32, 64] if IS_FP8 else [32, 32, 16],
+            # FP8 PV operands at k_width 4 match the score layout, so P needs
+            # no lane exchange; only the MFMA's sum over keys is reordered.
+            # Measured faster only on the 4-wave unsplit tile at head dim 64
+            # and group 8. The 8-wave and split-K binaries spill at 4, and
+            # head dim 256 runs slower without spilling, so the rest keep 8.
+            fp8_pv_k_width=(
+                4
+                if NUM_WARPS == 4
+                and HEAD_DIM == 64
+                and padded_group_size == 8
+                and not KV_SPLIT
+                else 8
+            ),
         )
 
         self.N_HEADS = gl.constexpr(N_HEADS)
@@ -1346,6 +1360,7 @@ def gluon_mha_extend_gfx950(
         IS_FP8,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
+        False,  # KV_SPLIT
     )
     pid_q = gl.program_id(0)
     if RAGGED:
@@ -1493,6 +1508,7 @@ def gluon_mha_extend_split_gfx950(
         IS_FP8,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
+        True,  # KV_SPLIT
     )
     if RAGGED:
         kv_head = gl.program_id(1)

@@ -69,6 +69,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41Attention,
     v41_mxfp8_config,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -450,7 +451,10 @@ def test_ratio2_prefill_replay_preserves_prefix_kv():
     ctx = _ctx(backend, capacity, mode)
     with active_forward(ctx), backend.prefill_graph_scope():
         staged(ctx)
-        graph = BreakableCapture(run_segments_while_capturing=True)
+        graph = BreakableCapture(
+            run_segments_while_capturing=True,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with graph:
             actual = staged(ctx)
 
@@ -559,12 +563,19 @@ def test_ced_source_replay_matches_eager_across_narrowing():
         ):
             decode(ctx)
         ctx.is_prefill_graph_dummy = True
-        encoder = BreakableCapture(run_segments_while_capturing=True)
+        encoder = BreakableCapture(
+            run_segments_while_capturing=True,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
         with encoder:
             encode(ctx)
         land()
         decode(ctx)
-        decoder = BreakableCapture(pool=encoder.pool, run_segments_while_capturing=True)
+        decoder = BreakableCapture(
+            pool=encoder.pool,
+            run_segments_while_capturing=True,
+            memory_saver_adapter=encoder.memory_saver_adapter,
+        )
         with decoder:
             output = decode(ctx)
 

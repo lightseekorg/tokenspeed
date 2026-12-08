@@ -42,6 +42,7 @@ from tokenspeed.runtime.layers.hyperconnection import (
 )
 from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpModel, _Qwen4ExpDecoderMixin
 from tokenspeed.runtime.models.qwen4_exp_nextn import Qwen4ExpDraftAttentionDecoderLayer
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def test_runtime_uses_tokenspeed_kernel_boundary() -> None:
@@ -941,7 +942,9 @@ def test_fused_prefill_graph_replay() -> None:
         "residual", "gated_residual_prefill", "cute_dsl_gated_residual_prefill"
     ):
         prepare_gated_residual_prefill_weights([mixer])
-        graph = BreakableCapture()
+        graph = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
         graph.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(graph.stream):
             mixer.combine_mix(block, state, ctx)

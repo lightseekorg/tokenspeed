@@ -659,12 +659,16 @@ prompt-end state onto another request's canonical checkpoint before the
 rotation; slot 0 then pins that equivalent checkpoint through the finish.
 
 KDA keeps its FP32 decode records and their accepted count, one for all its
-layers, in the request's execution slot, outside the LCM arena. The live State
-block holds only the dense base and the convolution state, exactly as without
-retained history; the scheduler and the cache see nothing else. Prefill writes complete
+layers, in the request's execution slot, outside the LCM arena, beside a ring
+of each layer's last raw pre-convolution inputs (below). The live State block
+holds only the dense base and the convolution state, exactly as without
+retained history, once the slot is materialized into it; the scheduler and the
+cache see nothing else. Prefill writes complete
 checkpoints. The decode commit of the forward that ends a request (the
 sampling epilogue has set `RuntimeStates.stopped` for its slot) folds the
-slot's accepted records into the live block and clears the count. The block
+slot's accepted records into the live block, writes the ring's last three
+accepted inputs as its convolution state and clears the count and ring
+state. The block
 a finish publishes is thus a self-contained dense checkpoint before the host
 learns that the request ended. BF16 dense storage rounds at this boundary.
 A finish the device's stop criteria do not explain -- a grammar that ends
@@ -686,14 +690,18 @@ backend declares its State groups as deferring their decode state
 and the scheduler lists a decoded victim's live block in each of them, the
 one its decode steps write in place, in the plan's `state_folds`, by execution
 slot. Before the plan's stores, copies, zeroing and forward, the data plane
-folds all listed slots across all layers in one asynchronous launch, then clears
-their counts once (`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on the image: a retraction
-whose image the split refuses after the publication aborts the victim, but its
-publication stands, and the fold completes it before any reader. A
+folds all listed slots' records into their blocks and writes any seeded ring's
+last three inputs as its convolution state across all layers in one
+asynchronous launch, then clears their counts and ring states once
+(`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on
+the image: a retraction whose image the split refuses after the publication
+aborts the victim, but its publication stands, and the fold completes it before
+any reader. A
 block the publication swapped for another request's equal entry is not
 listed; that entry already holds the complete state. The FP32 records stay in
 the GPU workspace. Restore copies the complete dense and convolution states
-and starts the restored slot with an accepted count of zero. A remote peer
+and starts the restored slot with an accepted count of zero and an unseeded
+ring, so its first verify reads the restored block. A remote peer
 does not observe stream order: with peers, a plan whose retractions publish
 such an endpoint carries a `state_commit_fence`; the data plane acknowledges
 it on the execution stream right behind the folds, and the scheduler refuses
@@ -817,18 +825,20 @@ decays; one INT32 count shared across layers tracks updates accepted since the
 dense base. Batch reordering changes the mapping from batch rows to execution
 slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 
-Verify replays the accepted updates in order to reconstruct the current
-state. It appends candidates after that accepted prefix. Commit writes the
-accepted convolution windows into the live blocks, then sets the slot's count
-to the records the verify read plus the accepted count (or clears it for a
-request that ends in that forward, below); it is the count's only writer in a
-decode round and writes it once, in a second launch after every layer has
-read it. For
-example, after four candidates and two acceptances, the next verify starts
-writing at index two. Eager execution and CUDA graphs reuse the refreshed page
-bank and execution-slot routing (`bind_execution_slots`): row 0 is the null
-slot and rows past the batch read the padding slot `max_bs + 1`, both with zero
-count.
+Each execution slot also keeps a per-layer pre-convolution ring of `R = T + 3`
+raw QKV rows (`T = draft_token_num`) in `conv_state.dtype`, paired with a shared
+INT32 ring state (`0` when unseeded, else `head + 1`) alongside the accepted
+count in `[slots, 2]` `retained_slot_state`. Verify reads the 3 rows before `head`
+and writes candidate `t` to `(head + t) mod R` without overlap; no ongoing
+decode round writes a block's `conv_state`.
+
+Verify replays accepted updates and appends candidates after that prefix. Commit
+runs as a single launch per round: for continuing requests it only updates
+`(count, qkv_ring_state)` without touching cache blocks; for requests ending in the
+forward it folds accepted records, writes the ring's last 3 accepted rows into
+the live block, and clears both fields. Eager execution and CUDA graphs share
+the refreshed page bank and execution-slot routing (`bind_execution_slots`),
+with null slot `0` and padding slot `max_bs + 1` kept at `(0, 0)`.
 
 Each layer has room for `--kda-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
@@ -842,43 +852,50 @@ dense base before the slot is reused, even for a request whose own window is
 shorter. A change of live page likewise starts from a copy of the dense base.
 Both run before the verify forward, in one launch for every layer, once the
 metadata refresh has resolved the round's pages
-(`KdaAttnBackend._prepare_retained_history`), and the launch only reads the
-count H. With verify window T and capacity C, every layer acts alike: when H
+(`KdaAttnBackend._prepare_retained_history`), and the launch reads
+`(H, qkv_ring_state)` without modifying `retained_slot_state`. With verify window T and capacity C, every layer acts alike: when H
 fits (`0 <= H <= C - T`), `eff = H` and a distinct live block gets a copy of
 the source dense base; when H overflows (`C - T < H <= C`), every layer folds
 records `[0, H)` into its live block and uses `eff = 0`; an invalid H (`< 0` or
-`> C`) writes the source dense base with no record applied (`eff = 0`).
+`> C`) writes the source dense base with no record applied (`eff = 0`). Both the
+overflow fold and the page move write the recurrent state only: the ring
+belongs to the execution slot, so it keeps its window across them. The same
+launch seeds an unseeded ring's rows 0..2 from the input block's three
+convolution taps (the first verify after a seed writes from row 3) and
+snapshots each row's `eff` and ring head. Verify reads only the snapshotted
+ring head and live blocks (deriving `eff` from H), and writes neither a block
+nor a count; the commit reads both snapshotted fields and derives the new count
+from `eff`. The base uses `--mamba-ssm-dtype` (FP32 or BF16). Replay
+accumulates in FP32 and rounds when it writes the dense base.
 
-Verify reads convolution history from the source block and recurrent state from
-the prepared live block, and writes neither a block nor a
-count, and the commit derives the new count from `eff`. The base uses
-`--mamba-ssm-dtype` (FP32 or BF16). Replay accumulates in FP32 and rounds
-when it writes the dense base.
+The ring window is materialized into a block's `conv_state` only at three
+boundaries (all clearing `(count, qkv_ring_state)` to `(0, 0)` afterward):
 
-Prefill gathers each layer's source state (unchecked, avoiding host sync) and
-clears the shared counts once after the last KDA layer's gather. A decode
-commit updates the live convolution window and advances the shared count to
-`eff + acceptance` (or folds the accepted records and clears the count when the
-request ends). Retraction folds all layers' victims in one checked cross-layer
-launch before storing its image: an out-of-range count leaves the block
-unchanged and raises `RuntimeError` on the host. A published or imaged block is
-therefore a
-self-contained dense checkpoint, and prefill to decode transfer carries it
-unchanged.
+- **Request end**: commit folds records and writes the last 3 accepted ring rows into the live block.
+- **Retraction**: `fold_deferred_state` folds records and writes seeded ring rows across all layers before imaging; restore starts unseeded.
+- **Prefill continuation**: each layer's gather writes seeded ring rows over copied taps before prefill convolution, and a single reset clears `(count, qkv_ring_state)` after the last KDA layer.
+
+Overflow folds, page moves, and `weights` memory-saver release/resume do not
+materialize or clear the ring (the ring and `retained_slot_state` live in the restorable
+region). Published or imaged blocks are self-contained dense checkpoints.
 
 Execution-slot lifecycle follows [Scheduler: execution slots](scheduler.md#execution-slots):
-the executor clears fresh slots' counts before forward
+the executor clears fresh slots' counts and ring states before forward
 (`reset_execution_workspace`), retraction folds and clears each victim's
 execution slot ahead of fresh resets (`fold_deferred_state`; every listed fold
 carries a valid slot), and an in-forward finish folds and clears in commit.
-Records never enter a retraction image and are untouched by PD landings,
-request-row rebinds, or restores.
+Records and rings never enter a retraction image and are untouched by PD
+landings, request-row rebinds, or restores.
 
-Cache recipes size record and count storage to `RequestSlotLayout(max_bs).capacity`
-rows (including null and padding), independent of `max_resident_requests`, so
-extra decode slots add no retained bytes. Original QKV and execution-slot
-routing are budgeted separately by verify batch size; prefill-only engines
-allocate no decode records.
+Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
+`3 * heads * head_dim` elements, independent of `--kda-history-capacity`), and
+`retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
+`kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
+`prepared_round_state` are budgeted by verify batch size; prefill-only engines
+allocate no decode records. On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
+4,608 BF16 channels): 4.245 MiB ring + 19.41 MiB FP32 records + 8 B state =
+23.65 MiB/slot. Adding LCM pages grows dense checkpoint capacity without
+growing the record budget.
 
 ### Python runtime: maps logical to physical, perceives as little as possible
 
@@ -1865,7 +1882,11 @@ Its responsibilities:
   dropping it loses nothing a prefetch cannot read back. A checkpoint ranks
   clean by its State; one whose victim would also take a dirty page (above it
   or under it) ranks with the dirty Host-only cache instead. Evictions in the
-  clean class count as `HostEvictionStats::clean`.
+  clean class count as `HostEvictionStats::clean`. With
+  `--kvstore-evict-tail-checkpoints-first`, the local write-back LRU segment
+  planner ranks dirty Host-only partial-page checkpoints before other dirty
+  Host-only entries. Both classes keep their existing retention and access
+  order. A tail can resume only a prompt that shares its partial page.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
   The boundary tree counts each node's closed-group duplicates as entries
@@ -3265,6 +3286,43 @@ not require a GDN component. Recurrent shapes and replay settings are read
 only when that component exists; a recurrent layer label without matching
 linear-attention geometry still fails during recipe construction.
 
+### Splitting a KPool selection over attention-TP ranks
+
+Attention TP shards the attention heads, not the indexer: every rank of the
+attention-TP group projects the same index queries over the whole index
+cache, so a replicated selection repeats the same work on every rank.
+`KPoolRuntime` (GLM-5.3-Flash) splits it instead, with the group as its one
+parameter; a group of one rank selects every row whole.
+
+* **Prefill splits rows.** Rank `r` of `P` selects plan rows `r, r + P, ...`
+  (`KPoolRowShare`, built once per forward with the plan): a row's cost
+  follows its visible pools, and striding gives every rank the same mix of
+  each request's rows, whatever the batch's prefixes. It selects them as
+  request-local pool ids (`kpool_prefill_select_pools`); one all-gather of
+  the ids (2 KiB a row, a quarter of the expanded slots) puts every row on
+  every rank, and each rank expands them to FlatKV slots
+  (`kpool_expand_pools`). The selection treats rows independently under the
+  batch's `max_num_pools`, so a row selects what the whole batch selects
+  for it.
+* **Decode splits each row's pages.** A decode round has too few rows
+  (requests times the verify width) to share, over long histories. Rank `r`
+  scores every row's index pages `r, r + P, ...` and keeps their best
+  `topk_pools` with scores (`kpool_decode_select_candidates`); one
+  all-gather of the `(pool, score)` records and a merge on every rank
+  (`dsa_merge_candidates`) select each row's best `topk_pools`, which each
+  rank expands (`kpool_decode_expand_pools`). A rank scores a pool as the
+  whole-row scorer does, so the merge selects the whole row's pools. The row count is static per captured graph, so whether a round
+  splits, and its collective, are fixed per graph and equal on every rank.
+* **Exactness.** Either split selects the set of pools the replicated
+  selection does, except pools whose FP32 scores tie a row's
+  `topk_pools`-th within rounding. The gfx950 scorers round a row's scores
+  with its place in a tile, and the radix selectors break exact ties in
+  arrival order, so the replicated selection already swaps such pools
+  between ranks and runs (about one pool in one row of a thousand on random
+  keys); a split hands every rank the same selection instead. Neither
+  fixes the order of a row's pools, which the radix selectors emit in a
+  run-dependent order.
+
 ## Code placement
 
 * Prefix-matching code (prefix hashing, match/lookup, reuse boundaries) lives
@@ -3829,6 +3887,13 @@ The runtime retires replay before reading or reusing its old State block or
 request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
+
+With retained GDN history, the two banks track ownership and accepted
+counts while the records themselves follow resident request slots. Each
+record holds FP32 normalized keys, corrections, and one log decay per
+value head. The cache recipe reserves that storage for all resident slots
+before sizing the arena. Retirement folds the records into the same dense
+State pages used for snapshots and transfers.
 
 ## Hybrid recovery eviction
 

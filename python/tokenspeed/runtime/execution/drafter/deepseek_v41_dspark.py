@@ -1206,7 +1206,9 @@ class DeepseekV41DSpark(BaseDrafter):
                     _allocate()
             torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool, stream=stream):
+            with self.memory_saver_adapter.cuda_graph(
+                graph, pool=pool, stream=stream, tag="cuda_graph"
+            ):
                 _allocate()
             self._verify_budget_graphs[(graph_bs, capacity)] = graph
         self._verify_layout_counts = None

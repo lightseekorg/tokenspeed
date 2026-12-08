@@ -28,7 +28,10 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel.ops.sampling import write_synthetic_verify_outputs
+from tokenspeed_kernel.ops.sampling import (
+    sample_synthetic_targets,
+    write_synthetic_verify_outputs,
+)
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend import get_global_backend
@@ -160,8 +163,11 @@ class SamplingBackendConfig:
         if not isinstance(npu_sampling_top_p_top_k_cap, bool):
             raise ValueError("HF config npu_sampling_top_p_top_k_cap must be a boolean")
 
+        prefill_only = server_args.disaggregation_mode == "prefill"
         return cls(
-            synthetic_acceptance_length=server_args.synthetic_acceptance_length,
+            synthetic_acceptance_length=(
+                None if prefill_only else server_args.synthetic_acceptance_length
+            ),
             sampling_stream=server_args.sampling_stream,
             logprob_order=server_args.logprob_order,
             npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
@@ -172,10 +178,12 @@ class SamplingBackendConfig:
             enable_speculative_sampling=(
                 server_args.enable_speculative_sampling
                 and not server_args.speculative_draft_tree
+                and not prefill_only
             ),
             sampled_draft_trees=(
                 server_args.enable_speculative_sampling
                 and server_args.speculative_draft_tree
+                and not prefill_only
             ),
             spec_reject_draft_prob_threshold=(
                 server_args.spec_reject_draft_prob_threshold
@@ -682,7 +690,11 @@ class SamplingBackend(ABC):
 
     @staticmethod
     def sample_synthetic_targets(
-        target_probs: torch.Tensor, lengths: torch.Tensor, coins: torch.Tensor
+        target_probs: torch.Tensor,
+        lengths: torch.Tensor,
+        slots: torch.Tensor,
+        seeds: torch.Tensor,
+        frontiers: torch.Tensor,
     ) -> torch.Tensor:
         """Draw each row's correction/bonus token from the target distribution.
 
@@ -691,19 +703,15 @@ class SamplingBackend(ABC):
                 temperature / top-k / top-p).
             lengths: ``[bs]`` synthetic lengths in ``[1, N]``; the token lands
                 at verify position ``length - 1``.
-            coins: ``[bs]`` uniforms in ``(0, 1)`` prepared outside the graph.
+            slots: ``[bs]`` request slots in target row order.
+            seeds: Pool-indexed int64 request seeds.
+            frontiers: Pool-indexed accepted input lengths before forward.
 
         Returns:
-            ``[bs]`` int64 token ids. Inverse-CDF sampling: greedy rows (a
-            one-hot after top-k = 1) return their argmax, and a zero-probability
-            token is never chosen.
+            ``[bs]`` int64 token ids. Position-keyed Gumbel-max sampling:
+            greedy rows return their argmax; zero-probability tokens cannot win.
         """
-        bs, n, vocab = target_probs.shape
-        rows = torch.arange(bs, device=target_probs.device) * n + (lengths.long() - 1)
-        cdf = target_probs.reshape(bs * n, vocab).index_select(0, rows).cumsum_(1)
-        threshold = (coins * cdf[:, -1]).unsqueeze(1)
-        tokens = torch.searchsorted(cdf, threshold, right=True).squeeze(1)
-        return tokens.clamp_(max=vocab - 1)
+        return sample_synthetic_targets(target_probs, lengths, slots, seeds, frontiers)
 
     def write_synthetic_outputs(
         self,

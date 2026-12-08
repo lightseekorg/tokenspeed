@@ -377,13 +377,16 @@ impl Pair {
         self.decode_outbox.hand_over_remote_prefill().unwrap();
     }
 
-    /// The forward thread hands over a Prefill plan's remote decode of
-    /// `rid`.
-    pub(crate) fn send(&self, rid: &str, token: i32, candidates: Vec<i32>) -> Result<(), String> {
-        self.prefill_outbox
-            .stage_remote_decode(remote_decode(rid, token, candidates))
-            .unwrap();
-        self.prefill_outbox.hand_over_remote_decode()
+    /// The control thread publishes a Prefill plan's remote decode of `rid`.
+    pub(crate) fn send(
+        &mut self,
+        rid: &str,
+        token: i32,
+        candidates: Vec<i32>,
+    ) -> Result<(), String> {
+        self.prefill
+            .send_remote_decode(remote_decode(rid, token, candidates))
+            .map_err(|error| error.to_string())
     }
 }
 

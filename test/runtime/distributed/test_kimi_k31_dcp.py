@@ -41,7 +41,7 @@ sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 sys.path.insert(0, str(_TEST_DIR.parent))  # ``test.runtime.*``
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=240, suite="runtime-2gpu")
+register_cuda_ci(est_time=240, suite="runtime-2gpu", exclusive_group="process-groups")
 
 _HEADS = 12
 

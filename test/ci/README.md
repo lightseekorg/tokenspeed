@@ -65,7 +65,8 @@ NVIDIA kernel unit tests are split by path to keep individual jobs around
 | `part-v` | Remaining NVIDIA `ops/` tests |
 
 Parts ii–v run their test files in four pytest-xdist workers that share the
-GPU (`-n 4 --dist loadfile`), which keeps each file's tests in one worker.
+GPU (`-n 4`). The `--dist loadfile` option keeps each file's tests in one
+worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
@@ -87,12 +88,23 @@ once on the task's GPUs. A file that reads device-wide free memory, starts an
 engine (which sizes its cache from that memory and binds default ports), or
 asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
 the shared files. A pre-commit check requires it for runtime tests that call
-`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`. Files
+registering the same `exclusive_group` run one at a time, each next to other
+files; tests that start multi-process groups use `"process-groups"`, since two
+of them sharing the GPUs can cross rendezvous ports or time out a collective,
+and a pre-commit check requires it of them.
 `--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
 `CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
 that host packed tasks, whose CPUs and host memory carry them, and
 `runtime-2gpu` runs serially on AMD, where concurrent two-rank tests have hung
 in Iris initialization.
+
+Each file's process, and every process it starts, gets `OMP_NUM_THREADS` set to
+`TEST_FILE_CPU_THREADS` (`test/ci_system/ci_utils.py`) unless the runner's
+environment sets it. PyTorch otherwise starts an intra-op thread per host core,
+and the small CPU tensor ops that runtime tests build fixtures and checkpoints
+from spend most of their time waking those threads, more so when files run side
+by side on a busy host.
 
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its

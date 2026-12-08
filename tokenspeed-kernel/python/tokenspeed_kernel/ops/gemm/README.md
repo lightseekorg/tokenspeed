@@ -274,10 +274,13 @@ either kind (rocBLAS ones are named `Gemm_Rocblas_*`).
 tuning tool are in `_hipblaslt/tuning.py`. Tuned files are committed in
 `_hipblaslt/configs/`, one per GPU architecture:
 `gcn_arch=`*`architecture`*`.csv` serves every GPU whose `gcnArchName` equals
-the file's `GCN_ARCH_NAME` stamp. TunableOp checks solutions against the
-architecture and library builds stamped in a file, and the file is chosen by
-that stamp alone, never by `torch.cuda.get_device_name()`, which some drivers
-report as a generic `AMD Radeon Graphics`. Every GPU model of an architecture
+the file's `GCN_ARCH_NAME` stamp. A file has one section per software stack:
+the `Validator` rows TunableOp writes (PyTorch, HIP, hipBLASLt and rocBLAS
+builds, and the architecture), then the GEMM rows tuned on that stack, so the
+ROCm 7.2 and TheRock builds each keep their own rows. TunableOp checks
+solutions against the stamp, and the file is chosen by the architecture stamp
+alone, never by `torch.cuda.get_device_name()`, which some drivers report as a
+generic `AMD Radeon Graphics`. Every GPU model of an architecture
 loads the same solution rows. A row may change result
 bits against the default solution, within BF16 rounding, but it must be
 correct on every GPU model of the architecture and not slower than the
@@ -285,16 +288,16 @@ default on any of them.
 
 Serving loads its GPU's architecture file (`find_hipblaslt_tuned_file`)
 automatically, through `hipblaslt.py`, once per process and before graph
-capture, and replays it read-only through PyTorch TunableOp. GEMMs the file
-does not list keep the default solution. Serving never rewrites the file, and
+capture, and replays the section of the running stack read-only through
+PyTorch TunableOp. GEMMs the section does not list keep the default solution. Serving never rewrites the file, and
 tunes only with the opt-in switch below. An architecture without a file logs a
 warning that its GEMMs run untuned and keeps the defaults.
 
-A results file is valid only for the PyTorch, HIP, hipBLASLt and rocBLAS
-versions and the GPU architecture stamped in its `Validator` rows. On any
-mismatch the whole file is ignored with one warning and every GEMM keeps the
-default. Regenerate the file after changing the stack, on an idle GPU of the
-serving type, for each weight shape `N x K` and each row count to cover
+A section is valid only for the PyTorch, HIP, hipBLASLt and rocBLAS versions
+and the GPU architecture stamped in its `Validator` rows. When no section
+matches the running stack, the file is ignored with one warning and every GEMM
+keeps the default. Tune a section for each serving stack, on an idle GPU of
+the serving type, for each weight shape `N x K` and each row count to cover
 (captured verify or decode token counts):
 
 ```bash
@@ -304,9 +307,10 @@ python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning --dtype bfloat16 \
 ```
 
 Without `--out`, the tool writes the architecture file of the GPU it runs on
-in `_hipblaslt/configs/`. If the file exists with the running stack's stamp,
-its GEMMs are kept and only new ones are timed; on another stack the tool
-stops, and the file must be deleted to re-tune. Before committing new rows,
+in `_hipblaslt/configs/`. If the file has a section with the running stack's
+stamp, its GEMMs are kept and only new ones are timed; otherwise the tool adds
+a section. Sections of other stacks are kept as they are; delete a section to
+re-tune its GEMMs. Before committing new rows,
 check each on every GPU model of the architecture: drop a row that is slower
 than the default on any of them. Tuning rotates weight copies through
 `--cold-bytes`, so each timing reads the weight from HBM as a serving step
@@ -319,8 +323,9 @@ During kernel warmup, before graph capture, serving then runs one eager
 decode step per captured batch size inside `hipblaslt_online_tuning()`:
 TunableOp times every solution of each GEMM it has no entry for, with the
 same rotating cold-weight buffer as the tool (512 MiB), and keeps the
-fastest. GEMMs the file lists are not re-timed, and a file from another stack
-is still ignored, so then every GEMM of those steps is tuned. Tuning stops
+fastest. GEMMs the loaded section lists are not re-timed, and a file with no section
+for the running stack is still ignored, so then every GEMM of those steps is
+tuned. Tuning stops
 before capture; the picks stay in the process and nothing is written, the
 committed file included. The cost is startup time on every start and every
 rank, and picks may differ between starts and ranks within BF16 rounding;

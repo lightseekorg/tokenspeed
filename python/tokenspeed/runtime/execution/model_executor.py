@@ -480,9 +480,8 @@ class ModelExecutorConfig:
     # ``[rows, vocab]`` logits; log-softmax is row-local so the value never
     # changes a result.
     input_logprob_chunk_tokens: int
-    # --full-vocab-top-k width and the explicitly selected normalizer solution.
+    # --full-vocab-top-k width; the registry selects the normalizer.
     full_vocab_top_k: int
-    full_vocab_top_k_solution: str | None
     # Draft-prob rejection sampling: the drafter records its per-step
     # proposal distributions in RuntimeStates.draft_probs and verify accepts
     # with coin * q(x) < p(x) (see --enable-speculative-sampling). Selects
@@ -622,7 +621,6 @@ class ModelExecutorConfig:
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",
             full_vocab_top_k=server_args.full_vocab_top_k,
-            full_vocab_top_k_solution=server_args.full_vocab_top_k_solution,
             input_logprob_chunk_tokens=server_args.input_logprob_chunk_tokens,
             decode_only_attention=server_args.disaggregation_mode == "decode",
             query_shard_size=server_args.mapping.attn.qcp_size,
@@ -645,7 +643,10 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
-            enable_speculative_sampling=server_args.enable_speculative_sampling,
+            enable_speculative_sampling=(
+                server_args.enable_speculative_sampling
+                and server_args.disaggregation_mode != "prefill"
+            ),
             spec_reject_draft_prob_threshold=server_args.spec_reject_draft_prob_threshold,
             spec_topk=(
                 server_args.speculative_eagle_topk
@@ -706,7 +707,7 @@ class ModelExecutor:
                 k=config.full_vocab_top_k,
                 vocab_block=vocab_block,
                 form=form,
-                solution=config.full_vocab_top_k_solution,
+                solution=None,
             )
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
@@ -935,9 +936,14 @@ class ModelExecutor:
         self._graph_support = graph_support
         self.device_module = torch.get_device_module(self.device)
         if self._pp_is_last_stage:
-            prepare_logits_communication(self.model_runner.model)
+            prepare_logits_communication(
+                self.model_runner.model, max_tokens=max_bs * config.output_length
+            )
             if self._draft_model_runner is not None:
-                prepare_logits_communication(self._draft_model_runner.model)
+                prepare_logits_communication(
+                    self._draft_model_runner.model,
+                    max_tokens=max_bs * config.output_length,
+                )
             if self.drafter is not None:
                 self.drafter.prepare_communication()
         self._build_graph_owners()
@@ -1242,6 +1248,7 @@ class ModelExecutor:
                             plan=plan,
                             ladders=self.drafter_extend_ladders(entries),
                             stream=self.forward_step.stream,
+                            memory_saver_adapter=self.memory_saver_adapter,
                             num_warmup=self.prefill_graph.num_warmup,
                             target_hidden_width=width,
                             target_hidden_dtype=dtype,
@@ -1511,12 +1518,16 @@ class ModelExecutor:
             else ib.positions_buf[rows]
         )
         with active_forward(ctx):
-            self.model_runner.forward(
+            logits_output = self.model_runner.forward(
                 ctx=ctx,
                 input_ids=ib.input_ids_buf[rows],
                 positions=positions,
                 **self._model_input_kwargs(num_tokens, ctx.bs, rows),
             )
+            # Extend warmup never samples, including on prefill-only workers.
+            if self.full_vocab_topk is not None:
+                self.full_vocab_topk.prepare(logits_output.next_token_logits)
+            del logits_output
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
 
@@ -2219,7 +2230,7 @@ class ModelExecutor:
             allow_defer=(
                 ctx.forward_mode.is_decode()
                 and ctx.num_extends == 0
-                and ctx.output_layout.decode_width == 4
+                and ctx.output_layout.decode_width == self.config.spec_num_tokens
             ),
         )
 
@@ -2758,12 +2769,13 @@ class ModelExecutor:
                 rank=self._cache_kvp_rank,
             )
 
-        def sanitize(pool, pool_pages) -> bool:
+        def sanitize(pool, pool_pages) -> str | None:
+            """Zero ``pool_pages`` and return the pool method that did it."""
             zero_new_blocks = getattr(pool, "zero_new_blocks", None)
             zero_pages = getattr(pool, "zero_pages", None)
             if isinstance(pool_pages, Mapping) and callable(zero_new_blocks):
                 zero_new_blocks(pool_pages)
-                return True
+                return "zero_new_blocks"
             if callable(zero_pages):
                 page_ids = (
                     sorted(
@@ -2777,21 +2789,31 @@ class ModelExecutor:
                     else pool_pages
                 )
                 zero_pages(page_ids)
-                return True
+                return "zero_pages"
             if getattr(pool, "requires_page_zeroing", False):
                 raise RuntimeError(
                     "scheduler emitted pages to zero but an active KV "
                     "pool does not implement physical-page sanitization"
                 )
-            return False
+            return None
 
         with nvtx_range("zero_cache_pages", color="purple"):
-            sanitized = sanitize(self.token_to_kv_pool, pages)
+            target_pool = self.token_to_kv_pool
+            target_method = sanitize(target_pool, pages)
+            sanitized = target_method is not None
             draft_pool = self.draft_token_to_kv_pool
-            if draft_pool is not None and getattr(
-                draft_pool,
-                "requires_page_zeroing",
-                False,
+            # zero_new_blocks clears every field of the given pages in the
+            # pool's arena, so a draft view over the target's arena has
+            # nothing left to clear.
+            draft_shares_cleared_arena = (
+                target_method == "zero_new_blocks"
+                and draft_pool is not None
+                and draft_pool.arena is target_pool.arena
+            )
+            if (
+                draft_pool is not None
+                and not draft_shares_cleared_arena
+                and getattr(draft_pool, "requires_page_zeroing", False)
             ):
                 draft_pages = pages
                 if isinstance(pages, Mapping):
@@ -2806,8 +2828,8 @@ class ModelExecutor:
                         for group_id, page_ids in pages.items()
                         if group_id in draft_group_ids
                     }
-                if draft_pages:
-                    sanitized = sanitize(draft_pool, draft_pages) or sanitized
+                if draft_pages and sanitize(draft_pool, draft_pages) is not None:
+                    sanitized = True
         if not sanitized:
             return None
         if torch.device(self.device).type not in {"cuda", "npu"}:
@@ -3271,14 +3293,6 @@ class ModelExecutor:
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
                 next_input_ids = None
                 spec_candidate_tokens = None
-                if (
-                    capture_next_input_ids
-                    and self.drafter is not None
-                    and num_extends > 0
-                ):
-                    next_input_ids = self.runtime_states.future_input_map.index_select(
-                        0, self.input_buffers.req_pool_indices_buf[:num_extends]
-                    ).to("cpu", non_blocking=True)
 
                 # The candidate-vs-target compare reads the window as a chain.
                 if (
@@ -3342,6 +3356,16 @@ class ModelExecutor:
             # Enqueued behind the output copies; the next forward or task completes the rest.
             if self.drafter is not None and total_tokens > 0:
                 self.drafter.finish_round(ctx, self.forward_step.last_graph_bs)
+            if capture_next_input_ids and num_extends > 0 and self.drafter is not None:
+                # Prefill bootstrap completion covers the drafter's KV and
+                # candidates (e.g. EAGLE-Harness writes future_input_map in
+                # complete_round).
+                if total_tokens > 0:
+                    self.drafter.complete_round()
+                next_input_ids = self.runtime_states.future_input_map.index_select(
+                    0, self.input_buffers.req_pool_indices_buf[:num_extends]
+                ).to("cpu", non_blocking=True)
+                copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
 

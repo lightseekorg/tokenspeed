@@ -173,12 +173,24 @@ def triton_kpool_decode_append(
 
 @functools.lru_cache(maxsize=1)
 def _load_gvr_topk():
-    from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
-        gvr_decode_topk,
-        has_gvr_topk,
-    )
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
 
-    return gvr_decode_topk, has_gvr_topk
+    return cute_dsl
+
+
+def _use_gvr_topk(topk_pools: int) -> bool:
+    # The FP32 prefill fallback stores four int32 indices per vector.
+    return topk_pools % 4 == 0 and _load_gvr_topk().has_gvr_topk()
+
+
+def warmup_dense_kpool_decode_fallback(topk_pools: int, device: torch.device) -> None:
+    """Warm the first dense decode of a server that only prefills during startup."""
+    if _use_gvr_topk(topk_pools):
+        from tokenspeed_kernel.platform import pdl_enabled
+
+        _load_gvr_topk().warmup_gvr_prefill_topk(
+            topk_pools, torch.float32, device, pdl=pdl_enabled()
+        )
 
 
 @triton.jit(
@@ -225,6 +237,231 @@ def _prepare_kpool_decode_metadata(
         num_stages=1,
     )
     return req_ids, causal_lens
+
+
+@triton.jit(
+    do_not_specialize=["num_tokens", "part", "num_parts"],
+)
+def _kpool_decode_part_metadata_kernel(
+    seq_lens,
+    req_ids,
+    part_causal_lens,
+    part_pools,
+    num_tokens,
+    part,
+    num_parts,
+    q_len_per_req: tl.constexpr,
+    pool_size: tl.constexpr,
+    page_size: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # A row's part holds its visible pools on index pages part, part + P, ...
+    token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = token < num_tokens
+    req = token // q_len_per_req
+    q_offset = token - req * q_len_per_req
+    seq_len = tl.load(seq_lens + req, mask=mask, other=0).to(tl.int32)
+    causal_len = tl.maximum(seq_len - (q_len_per_req - 1) + q_offset, 0)
+    pools = causal_len // pool_size
+    full_pages = pools // page_size
+    # Pages k < full_pages with k % num_parts == part; never negative for
+    # part < num_parts.
+    owned_full_pages = (full_pages - part + num_parts - 1) // num_parts
+    partial = tl.where(full_pages % num_parts == part, pools % page_size, 0)
+    owned = owned_full_pages * page_size + partial
+    tl.store(req_ids + token, req, mask=mask)
+    tl.store(part_causal_lens + token, owned * pool_size, mask=mask)
+    tl.store(part_pools + token, owned, mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=["logits_stride", "part", "num_parts"],
+)
+def _kpool_part_candidates_kernel(
+    logits,
+    positions,
+    part_pools,
+    pools_out,
+    scores_out,
+    logits_stride,
+    part,
+    num_parts,
+    page_size: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # A row's selected local columns as request-local pool ids with scores:
+    # local page k of part p is the row's page k * num_parts + p.
+    row = tl.program_id(0)
+    ranks = tl.arange(0, BLOCK)
+    in_topk = ranks < TOPK
+    column = tl.load(positions + row * TOPK + ranks, mask=in_topk, other=-1)
+    valid = in_topk & (column >= 0) & (column < tl.load(part_pools + row))
+    score = tl.load(
+        logits + row.to(tl.int64) * logits_stride + column,
+        mask=valid,
+        other=-float("inf"),
+    )
+    local_page = column // page_size
+    pool = (local_page * num_parts + part) * page_size + column - local_page * page_size
+    tl.store(pools_out + row * TOPK + ranks, tl.where(valid, pool, -1), mask=in_topk)
+    tl.store(
+        scores_out + row * TOPK + ranks,
+        tl.where(valid, score, -float("inf")),
+        mask=in_topk,
+    )
+
+
+def _select_part_candidates_dense(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    part: int,
+    num_parts: int,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int,
+    apply_relu: bool,
+    max_seq_len: int,
+    logical_topk: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One part's top pools of every decode row with their scores.
+
+    Scores the part's pages through a table of only those pages (each pool
+    scored as the whole-row scorer scores it), selects with
+    ``logical_topk``, GVR, or ``torch.topk`` as the dense decode does, and
+    maps the selected local columns back to request-local pool ids. The
+    score width is the part's share of the static context bound, so graph
+    replays reuse one launch shape.
+    """
+    pool_size, page_size, topk_pools = int(pool_size), int(page_size), int(topk_pools)
+    q_len_per_req, part, num_parts = int(q_len_per_req), int(part), int(num_parts)
+    num_tokens = q.shape[0]
+    if q_len_per_req < 1 or num_tokens % q_len_per_req:
+        raise ValueError(
+            f"q_len_per_req={q_len_per_req} must divide tokens={num_tokens}"
+        )
+    if not 0 <= part < num_parts:
+        raise ValueError(f"part {part} is outside {num_parts} parts")
+    if seq_lens.numel() < num_tokens // q_len_per_req:
+        raise ValueError(
+            f"seq_lens must cover {num_tokens // q_len_per_req} requests, "
+            f"got {seq_lens.numel()}"
+        )
+    device = q.device
+    pools = torch.empty((num_tokens, topk_pools), dtype=torch.int32, device=device)
+    scores = torch.empty((num_tokens, topk_pools), dtype=torch.float32, device=device)
+    if num_tokens == 0:
+        return pools, scores
+    if not q.is_cuda:
+        raise RuntimeError("KPool decode top-k requires CUDA tensors")
+
+    req_ids = torch.empty(num_tokens, dtype=torch.int32, device=device)
+    part_causal_lens = torch.empty_like(req_ids)
+    part_pools = torch.empty_like(req_ids)
+    block = min(triton.next_power_of_2(num_tokens), 1024)
+    _kpool_decode_part_metadata_kernel[(triton.cdiv(num_tokens, block),)](
+        seq_lens.to(device=device).contiguous(),
+        req_ids,
+        part_causal_lens,
+        part_pools,
+        num_tokens=num_tokens,
+        part=part,
+        num_parts=num_parts,
+        q_len_per_req=q_len_per_req,
+        pool_size=pool_size,
+        page_size=page_size,
+        BLOCK=block,
+        num_warps=1,
+        num_stages=1,
+    )
+    part_table = (
+        index_block_table[:, part::num_parts].to(device=device, dtype=torch.int32)
+    ).contiguous()
+    # The part's share of the whole-row static bound, in whole pages.
+    bound_pools = min(
+        index_block_table.shape[1] * page_size, max(int(max_seq_len) // pool_size, 1)
+    )
+    bound_pages = triton.cdiv(bound_pools, page_size)
+    max_num_pools = triton.cdiv(bound_pages, num_parts) * page_size
+
+    use_gvr = logical_topk is None and _use_gvr_topk(topk_pools)
+    bounded_topk = use_gvr or logical_topk is not None
+    row_bytes = max_num_pools * torch.float32.itemsize
+    rows_per_tile = min(num_tokens, max(1, _MAX_DENSE_LOGITS_BYTES // row_bytes))
+    logits_workspace = torch.empty(
+        (rows_per_tile, max_num_pools), dtype=torch.float32, device=device
+    )
+    # The logical selector pads every row's positions with -1 itself.
+    positions = (
+        torch.empty((num_tokens, topk_pools), dtype=torch.int32, device=device)
+        if logical_topk is not None
+        else torch.full((num_tokens, topk_pools), -1, dtype=torch.int32, device=device)
+    )
+    if logical_topk is not None:
+        part_starts = torch.zeros_like(part_pools)
+        selected_lens = torch.empty_like(part_pools)
+    take = min(topk_pools, max_num_pools)
+    for start in range(0, num_tokens, rows_per_tile):
+        end = min(start + rows_per_tile, num_tokens)
+        logits = score_kpool_dense(
+            q[start:end].contiguous(),
+            pooled_k_cache,
+            weights[start:end].contiguous(),
+            part_causal_lens[start:end],
+            req_ids[start:end],
+            part_table,
+            pool_size=pool_size,
+            page_size=page_size,
+            softmax_scale=softmax_scale,
+            apply_relu=apply_relu,
+            max_num_pools=max_num_pools,
+            out=logits_workspace[: end - start],
+            length_masked_consumer=bounded_topk,
+        )
+        tile_positions = positions[start:end]
+        if logical_topk is not None:
+            logical_topk(
+                logits,
+                part_starts[start:end],
+                part_pools[start:end],
+                topk=topk_pools,
+                out=tile_positions,
+                lens_out=selected_lens[start:end],
+            )
+        elif use_gvr:
+            _load_gvr_topk().gvr_decode_topk(
+                logits,
+                part_pools[start:end],
+                q_len_per_req=1,
+                max_seq_len=max_num_pools,
+                out=tile_positions,
+            )
+        else:
+            tile_positions[:, :take].copy_(
+                torch.topk(logits, k=take, dim=-1, sorted=False).indices
+            )
+        _kpool_part_candidates_kernel[(end - start,)](
+            logits,
+            tile_positions,
+            part_pools[start:end],
+            pools[start:end],
+            scores[start:end],
+            logits.stride(0),
+            part,
+            num_parts,
+            page_size=page_size,
+            TOPK=topk_pools,
+            BLOCK=triton.next_power_of_2(topk_pools),
+            num_warps=4,
+            num_stages=1,
+        )
+    return pools, scores
 
 
 def _empty_result(
@@ -316,8 +553,7 @@ def _select_pools_dense(
             )
         elif use_gvr_topk:
             assert pool_indices is not None
-            gvr_decode_topk, _ = _load_gvr_topk()
-            gvr_decode_topk(
+            _load_gvr_topk().gvr_decode_topk(
                 logits,
                 pool_lens[start:end],
                 q_len_per_req=1,
@@ -486,8 +722,7 @@ def dense_kpool_decode_topk(
         num_tokens,
         q_len_per_req,
     )
-    _, has_gvr_topk = _load_gvr_topk()
-    use_gvr = logical_topk is None and has_gvr_topk()
+    use_gvr = logical_topk is None and _use_gvr_topk(topk_pools)
     if use_gvr or logical_topk is not None or torch.cuda.is_current_stream_capturing():
         max_num_pools = max(index_block_table.shape[1] * int(page_size), 1)
         if max_seq_len is not None:
@@ -530,6 +765,47 @@ def dense_kpool_decode_topk(
         append_tail=append_tail,
         out=out,
         lens_out=lens_out,
+    )
+
+
+def _select_prefill_pools(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    causal_lens: torch.Tensor,
+    req_ids: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    apply_relu: bool,
+    max_num_pools: int,
+    chunk_pools: int,
+    max_logits_bytes: int | None,
+) -> torch.Tensor:
+    """Request-local prefill pool ids; rows of at most ``topk_pools`` pools
+    are left unset, as the expansion takes every pool of such a row."""
+    device = q.device
+    max_num_pools = max(int(max_num_pools), 1)
+    if max_num_pools <= topk_pools:
+        return torch.empty((q.shape[0], topk_pools), dtype=torch.int32, device=device)
+    return select_kpool_chunked(
+        q.contiguous(),
+        pooled_k_cache,
+        weights.to(torch.float32).contiguous(),
+        causal_lens,
+        req_ids,
+        index_block_table.to(device=device, dtype=torch.int32).contiguous(),
+        pool_size=pool_size,
+        page_size=page_size,
+        topk_pools=topk_pools,
+        softmax_scale=softmax_scale,
+        apply_relu=apply_relu,
+        max_num_pools=max_num_pools,
+        chunk_pools=chunk_pools,
+        max_logits_bytes=max_logits_bytes,
     )
 
 
@@ -639,27 +915,22 @@ def triton_kpool_prefill_topk(
 
     if max_num_pools is None:
         max_num_pools = int(causal_lens.max().item()) // pool_size
-    max_num_pools = max(int(max_num_pools), 1)
-    pool_indices = torch.empty(
-        (num_tokens, topk_pools), dtype=torch.int32, device=device
+    pool_indices = _select_prefill_pools(
+        q,
+        pooled_k_cache,
+        weights,
+        causal_lens,
+        req_ids,
+        index_block_table,
+        pool_size=pool_size,
+        page_size=int(page_size),
+        topk_pools=topk_pools,
+        softmax_scale=softmax_scale,
+        apply_relu=apply_relu,
+        max_num_pools=int(max_num_pools),
+        chunk_pools=chunk_pools,
+        max_logits_bytes=max_logits_bytes,
     )
-    if max_num_pools > topk_pools:
-        pool_indices = select_kpool_chunked(
-            q.contiguous(),
-            pooled_k_cache,
-            weights.to(torch.float32).contiguous(),
-            causal_lens,
-            req_ids,
-            index_block_table.to(device=device, dtype=torch.int32).contiguous(),
-            pool_size=pool_size,
-            page_size=int(page_size),
-            topk_pools=topk_pools,
-            softmax_scale=softmax_scale,
-            apply_relu=apply_relu,
-            max_num_pools=max_num_pools,
-            chunk_pools=chunk_pools,
-            max_logits_bytes=max_logits_bytes,
-        )
     return expand_kpool_to_flat_kv(
         pool_indices,
         causal_lens,
@@ -673,4 +944,219 @@ def triton_kpool_prefill_topk(
     )
 
 
-__all__ = ["triton_dense_kpool_decode_topk", "triton_kpool_prefill_topk"]
+@register_kernel(
+    "attention",
+    "kpool_prefill_select_pools",
+    name="triton_kpool_prefill_select_pools",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=frozenset({format_signature(q=dense_tensor_format(torch.bfloat16))}),
+    traits={**_TRAITS, "topk_layout": frozenset({"pool_ids"})},
+    priority=Priority.PORTABLE,
+)
+def triton_kpool_prefill_select_pools(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    req_ids: torch.Tensor,
+    causal_lens: torch.Tensor,
+    pool_workspace_slots: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    max_num_pools: int,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    apply_relu: bool,
+    max_logits_bytes: int | None,
+) -> torch.Tensor:
+    """Select ragged-prefill pools as request-local ids through the page table.
+
+    Args and returns as ``kpool_prefill_select_pools``; the portable scorer
+    reads pools through ``index_block_table`` and ignores the workspace
+    plan.
+    """
+    del pool_workspace_slots, row_starts, row_ends
+    if q.shape[0] == 0:
+        return torch.empty((0, int(topk_pools)), dtype=torch.int32, device=q.device)
+    if not q.is_cuda:
+        raise RuntimeError("KPool prefill top-k requires CUDA tensors")
+    return _select_prefill_pools(
+        q,
+        pooled_k_cache,
+        weights,
+        causal_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+        req_ids.to(device=q.device, dtype=torch.int32).contiguous(),
+        index_block_table,
+        pool_size=int(pool_size),
+        page_size=int(page_size),
+        topk_pools=int(topk_pools),
+        softmax_scale=softmax_scale,
+        apply_relu=apply_relu,
+        max_num_pools=int(max_num_pools),
+        chunk_pools=_DEFAULT_CHUNK_POOLS,
+        max_logits_bytes=max_logits_bytes,
+    )
+
+
+@register_kernel(
+    "attention",
+    "kpool_expand_pools",
+    name="triton_kpool_expand_pools",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=frozenset(
+        {format_signature(pool_indices=dense_tensor_format(torch.int32))}
+    ),
+    traits={
+        "pool_size": frozenset({2, 4, 8, 16}),
+        "topk_layout": frozenset({"global_slots"}),
+    },
+    priority=Priority.PORTABLE,
+)
+def triton_kpool_expand_pools(
+    pool_indices: torch.Tensor,
+    causal_lens: torch.Tensor,
+    req_ids: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    kv_page_size: int,
+    append_tail: bool,
+    out: torch.Tensor | None,
+    lens_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand selected pools into global FlatKV slots.
+
+    Args and returns as ``kpool_expand_pools``.
+    """
+    device = pool_indices.device
+    return expand_kpool_to_flat_kv(
+        pool_indices,
+        causal_lens.to(device=device, dtype=torch.int32).contiguous(),
+        req_ids.to(device=device, dtype=torch.int32).contiguous(),
+        kv_block_table.to(device=device, dtype=torch.int32).contiguous(),
+        pool_size=int(pool_size),
+        kv_page_size=int(kv_page_size),
+        append_tail=append_tail,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
+@register_kernel(
+    "attention",
+    "kpool_decode_select_candidates",
+    name="triton_dense_kpool_decode_select_candidates",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=frozenset({format_signature(q=dense_tensor_format(torch.bfloat16))}),
+    traits={**_TRAITS, "topk_layout": frozenset({"pool_candidates"})},
+    priority=Priority.PORTABLE,
+)
+def triton_dense_kpool_decode_select_candidates(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    part: int,
+    num_parts: int,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int,
+    apply_relu: bool,
+    max_seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One part's decode candidates, scored densely, selected with GVR or
+    ``torch.topk``. Args and returns as ``kpool_decode_select_candidates``."""
+    return _select_part_candidates_dense(
+        q,
+        pooled_k_cache,
+        weights,
+        seq_lens,
+        index_block_table,
+        part=part,
+        num_parts=num_parts,
+        pool_size=pool_size,
+        page_size=page_size,
+        topk_pools=topk_pools,
+        softmax_scale=softmax_scale,
+        q_len_per_req=q_len_per_req,
+        apply_relu=apply_relu,
+        max_seq_len=max_seq_len,
+        logical_topk=None,
+    )
+
+
+@register_kernel(
+    "attention",
+    "kpool_decode_expand_pools",
+    name="triton_kpool_decode_expand_pools",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=frozenset(
+        {format_signature(pool_indices=dense_tensor_format(torch.int32))}
+    ),
+    traits={
+        "pool_size": frozenset({2, 4, 8, 16}),
+        "topk_layout": frozenset({"global_slots"}),
+    },
+    priority=Priority.PORTABLE,
+)
+def triton_kpool_decode_expand_pools(
+    pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    q_len_per_req: int,
+    pool_size: int,
+    kv_page_size: int,
+    append_tail: bool,
+    out: torch.Tensor | None,
+    lens_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand decode rows' selected pools into global FlatKV slots.
+
+    Args and returns as ``kpool_decode_expand_pools``.
+    """
+    num_tokens = pool_indices.shape[0]
+    q_len_per_req = int(q_len_per_req)
+    if q_len_per_req < 1 or num_tokens % q_len_per_req:
+        raise ValueError(
+            f"q_len_per_req={q_len_per_req} must divide tokens={num_tokens}"
+        )
+    device = pool_indices.device
+    if num_tokens == 0:
+        req_ids = causal_lens = torch.empty(0, dtype=torch.int32, device=device)
+    else:
+        req_ids, causal_lens = _prepare_kpool_decode_metadata(
+            seq_lens.to(device=device).contiguous(), num_tokens, q_len_per_req
+        )
+    return expand_kpool_to_flat_kv(
+        pool_indices,
+        causal_lens,
+        req_ids,
+        kv_block_table.to(device=device, dtype=torch.int32).contiguous(),
+        pool_size=int(pool_size),
+        kv_page_size=int(kv_page_size),
+        append_tail=append_tail,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
+__all__ = [
+    "triton_dense_kpool_decode_select_candidates",
+    "triton_kpool_decode_expand_pools",
+    "triton_dense_kpool_decode_topk",
+    "triton_kpool_prefill_topk",
+    "triton_kpool_prefill_select_pools",
+    "triton_kpool_expand_pools",
+]
