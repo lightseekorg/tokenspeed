@@ -73,11 +73,7 @@ def test_dynamic_rows_do_not_compile(rid_dtype, output_dtype):
         offload.copy_rows(host, device, full[:n], slots[:n], writeback=False)
         offload.accepted_ids(full[:n], accepted[:n], accepted_full[:n], queries=1)
         seeded.zero_()
-        history = (
-            torch.arange(64, 96, dtype=torch.int64, device="cuda")
-            .expand(n, -1)
-            .contiguous()
-        )
+        history = torch.arange(64, 96, dtype=torch.int64, device="cuda").expand(n, -1)
         hot_rows = selected.to(torch.int64)[:, None] * 40 + torch.arange(
             32, dtype=torch.int64, device="cuda"
         )
@@ -85,7 +81,7 @@ def test_dynamic_rows_do_not_compile(rid_dtype, output_dtype):
         offload.reset_lru(lru, None, hot=32)
         offload.reset_lru(lru, selected, hot=32)
         offload.materialize(
-            history[:, :8].contiguous(),
+            history[:, :8],
             selected,
             keys,
             slots[:n],
@@ -116,7 +112,7 @@ def test_dynamic_rows_do_not_compile(rid_dtype, output_dtype):
     assert torch.equal(accepted_full[:31], full[:31])
 
 
-@pytest.mark.parametrize("queries", [1, 4, 8])
+@pytest.mark.parametrize("queries", [1, 4, 8, 16])
 @pytest.mark.parametrize("graph_mode", [False, True])
 def test_hash_large_union_and_replay(queries, graph_mode):
     """Exercise shared/global tables, duplicate tags and padding."""
@@ -204,6 +200,91 @@ def test_hash_large_union_and_replay(queries, graph_mode):
         step()
         assert count[0].item() == 0
         assert torch.equal(output[:n].long(), mapped)
+
+
+def test_w8_packed_hash_compacted_copy_graph():
+    queries, topk, hot, stride, dim = 8, 2048, 8192, 9224, 576
+    width = queries * topk
+    assert offload.hash_geometry(queries, topk) == (24576, True)
+
+    hits, misses_per_query = 1792, 256
+    hit_ids = torch.arange(1, hits + 1, dtype=torch.int64)
+    missing_ids = torch.arange(hits + 1, hits + 1 + queries * misses_per_query)
+    selected = torch.cat(
+        (hit_ids.expand(queries, -1), missing_ids.view(queries, misses_per_query)),
+        dim=1,
+    )
+    topk_rows = selected.T.contiguous().cuda().T
+    bits = torch.arange(hits + missing_ids.numel() + 1, dtype=torch.int16)[:, None]
+    host = (
+        (bits ^ torch.arange(dim, dtype=torch.int16)).view(torch.bfloat16).pin_memory()
+    )
+    device = torch.zeros((2 * stride, dim), dtype=host.dtype, device="cuda")
+    device[stride : stride + hits].copy_(host[1 : hits + 1], non_blocking=True)
+
+    initial_keys = torch.full((2 * stride,), -1, dtype=torch.int64, device="cuda")
+    initial_keys[stride : stride + hits] = hit_ids.cuda()
+    keys = initial_keys.clone()
+    rids = torch.ones(1, dtype=torch.int32, device="cuda")
+    current = torch.zeros(queries, dtype=torch.int64, device="cuda")
+    miss, dst, dest = [
+        torch.empty(width, dtype=torch.int64, device="cuda") for _ in range(3)
+    ]
+    output = torch.empty(width, dtype=torch.int32, device="cuda")
+    lru = torch.arange(hot, dtype=torch.int32, device="cuda").repeat(2)
+    order = torch.empty(hot, dtype=torch.int32, device="cuda")
+    free, count = torch.empty_like(rids), torch.empty_like(rids)
+    hash_keys = torch.empty(0, dtype=torch.int64, device="cuda")
+    hash_owners = torch.empty(0, dtype=torch.int32, device="cuda")
+
+    def step():
+        offload.materialize(
+            topk_rows,
+            rids,
+            keys,
+            current,
+            miss,
+            dst,
+            output,
+            host,
+            device,
+            lru,
+            order,
+            free,
+            count,
+            dest,
+            hash_keys,
+            hash_owners,
+            hot=hot,
+            stride=stride,
+            queries=queries,
+        )
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    keys.copy_(initial_keys)
+    offload.reset_lru(lru, None, hot=hot)
+    graph.replay()
+    miss_count = missing_ids.numel()
+    assert count.item() == miss_count
+    assert torch.equal(miss[:miss_count].cpu(), missing_ids)
+    assert miss[miss_count:].eq(-1).all()
+    assert dst[miss_count:].eq(-1).all()
+    assert torch.equal(
+        dst[:miss_count], output.view(queries, topk)[:, hits:].flatten().long()
+    )
+    mapped = output.clone()
+    assert torch.equal(
+        device[mapped.long()].view(torch.int16).cpu(),
+        host[selected.flatten()].view(torch.int16),
+    )
+
+    graph.replay()
+    assert count.item() == 0
+    assert miss.eq(-1).all() and dst.eq(-1).all()
+    assert torch.equal(output, mapped)
 
 
 def test_hash_collisions_and_large_positive_ids():
