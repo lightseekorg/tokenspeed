@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.gemm import (
 )
 from tokenspeed_kernel.ops.gemm._gluon.gemv import gluon_simt_gemm_fp32
 from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4
+from tokenspeed_kernel.ops.gemm.hipblaslt import hipblaslt_replays_tuned_mm
 from tokenspeed_kernel.ops.gemm.native import MV_FP8_WEIGHT_SIGNATURES
 from tokenspeed_kernel.ops.gemm.triton import (
     MXFP4_LINEAR_LINEAR_LAYOUT,
@@ -808,7 +809,11 @@ if platform.is_amd:
         # than the GEMV's 2-4 and 5-16 buckets and keeps those rows.
         if m > 1 and _supports_rowcta_bf16_gemv(m, n, k):
             return False
-        return _supports_gemv_a16w16(m, n, k) and _prefers_gemv_a16w16(m, n, k)
+        # Rows a tuned default beats stay with the GEMV unless this process
+        # replays that tuned solution (its software stack has a section).
+        return _supports_gemv_a16w16(m, n, k) and _prefers_gemv_a16w16(
+            m, n, k, default_is_tuned=hipblaslt_replays_tuned_mm
+        )
 
     # Ranked above the decode GEMM: the GEMV's measured buckets are the
     # shapes where it beat the default selection.

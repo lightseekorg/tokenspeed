@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu_layout import (
 from tokenspeed_kernel.ops.gemm._flashinfer.fp8_quant import (
     flashinfer_fp8_blockscale_quantize_prepacked,
 )
+from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import on_hipblaslt_replay_change
 from tokenspeed_kernel.ops.gemm._triton.bf16x3 import (
     BF16X3_MIN_M,
     split_fp32_weight_bf16x3,
@@ -2226,6 +2227,11 @@ def _select_mv(
         ):
             return reg.get_impl(spec.name)
     return torch_decode_gemv
+
+
+# Some mv choices depend on which GEMMs replay a tuned BLAS solution
+# (gluon._gemv_a16w16_filter): choose again once that changes.
+on_hipblaslt_replay_change(_select_mv.cache_clear)
 
 
 def _use_mv(
