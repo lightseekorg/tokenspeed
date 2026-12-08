@@ -2385,7 +2385,8 @@ class DSABackend(PagedAttentionBackend):
         for group in groups:
             rows = group.query
             kv = self.gather_history_kv_pages(layer, token_to_kv_pool, group)
-            out[rows] = self._prefill_rows(
+            self._prefill_rows_into(
+                out[rows],
                 layer,
                 q_view[rows],
                 kv,
@@ -2422,6 +2423,7 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         kv_seq_lens: torch.Tensor | None,
         max_seq_len: int,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``dsa_prefill`` of rows against a gathered buffer ``kv``."""
         # This call mirrors the unsharded arm's: every kernel facade option
@@ -2443,10 +2445,18 @@ class DSABackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             k_scale=1.0,
             return_lse=False,
+            out=out,
             solution=self.kernel_solution,
             kernel_plan=self.prefill_kernel_plan,
             slot_order=self.slot_order,
         )
+
+    def _prefill_rows_into(self, out: torch.Tensor, *args) -> None:
+        """:meth:`_prefill_rows` stored in ``out``, rows of a group's output:
+        a core that cannot store there returns its own tensor, copied in."""
+        attended = self._prefill_rows(*args, out=out)
+        if attended.data_ptr() != out.data_ptr():
+            out.copy_(attended)
 
     def _forward_row_shard_sparse_prefill(
         self,

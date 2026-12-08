@@ -692,6 +692,8 @@ def test_the_history_arm_attends_gathered_groups_with_the_querys_heads(monkeypat
             call["kv_cache"][slots], plane[history], rtol=0, atol=0
         )
         assert torch.equal(call["topk_slots"], topk[local])
+        # The core may store the group's rows in place; this one returns its own.
+        assert call["out"].data_ptr() == out[local].data_ptr()
         assert torch.all(out[local] == index)
 
 
