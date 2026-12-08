@@ -314,7 +314,7 @@ class TestAutoBackendTopology:
         monkeypatch.setattr(
             rsag_mod,
             "all_gather",
-            lambda _state, tensor, _token_list_in_group: torch.zeros(
+            lambda _state, tensor, token_list_in_group: torch.zeros(
                 8, 4, dtype=tensor.dtype
             ),
         )
