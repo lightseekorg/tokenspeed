@@ -21,6 +21,7 @@
 """Retained serving contract: batched prepare, public verify, gathered endpoints,
 batched commit."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -581,6 +582,65 @@ def _commit_case(
     return kwargs, originals, (convs, replay, states), expected
 
 
+@contextmanager
+def _assert_cutedsl_dispatch(compile_fn_name: str, *, expect_dispatch: bool):
+    """Verify CuTe DSL dispatch when supported, without importing cutlass elsewhere."""
+    from tokenspeed_kernel.ops.attention.kda._retained import _cutedsl_fold_supported
+
+    if not _cutedsl_fold_supported():
+        yield
+        return
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl import retained_fold
+
+    compile_fn = getattr(retained_fold, compile_fn_name)
+    before = compile_fn.cache_info()
+    yield
+    after = compile_fn.cache_info()
+    total_delta = (after.hits + after.misses) - (before.hits + before.misses)
+    if expect_dispatch:
+        assert total_delta > 0, f"expected CuTe DSL dispatch via {compile_fn_name}"
+    else:
+        assert total_delta == 0, f"unexpected CuTe DSL dispatch via {compile_fn_name}"
+
+
+@contextmanager
+def _assert_no_cutedsl_compile(
+    compile_fn_name: str,
+    *,
+    expect_hits: bool,
+    expected_calls: int | None = None,
+):
+    """Assert dynamic metadata changes trigger zero new CuTe DSL compilations."""
+    from tokenspeed_kernel.ops.attention.kda._retained import _cutedsl_fold_supported
+
+    if not _cutedsl_fold_supported():
+        yield
+        return
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl import retained_fold
+
+    compile_fn = getattr(retained_fold, compile_fn_name)
+    before = compile_fn.cache_info()
+    yield
+    after = compile_fn.cache_info()
+    assert after.misses == before.misses, (
+        f"unexpected CuTe DSL recompile in {compile_fn_name}: "
+        f"misses {before.misses} -> {after.misses}"
+    )
+    hit_delta = after.hits - before.hits
+    if expect_hits:
+        if expected_calls is not None:
+            assert hit_delta == expected_calls, (
+                f"expected {expected_calls} CuTe DSL cache hits in "
+                f"{compile_fn_name}, got {hit_delta}"
+            )
+        else:
+            assert hit_delta > 0, f"expected CuTe DSL cache hits in {compile_fn_name}"
+    else:
+        assert (
+            hit_delta == 0
+        ), f"unexpected CuTe DSL cache hits in {compile_fn_name}: {hit_delta}"
+
+
 def _resolve_commit():
     commit = kda.resolve_kda_batched_retained_commit(
         torch.bfloat16, num_heads=2, head_dim=128, recurrent_layout="v_major"
@@ -642,7 +702,12 @@ def test_batched_retained_commit_folds_ended_requests(
         contiguous_records=contiguous_records,
     )
     torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as trace:
+    with (
+        _assert_cutedsl_dispatch(
+            "_compile_batched_commit", expect_dispatch=contiguous_records
+        ),
+        profile(activities=[ProfilerActivity.CUDA]) as trace,
+    ):
         _resolve_commit()(**args)
         torch.cuda.synchronize()
     launched = [
@@ -661,6 +726,218 @@ def test_batched_retained_commit_folds_ended_requests(
     )
     for state, expected_state in zip(states, expected_states):
         torch.testing.assert_close(state, expected_state, **tolerance)
+
+
+@pytest.mark.parametrize(
+    "group_count,capacity",
+    [(5, 17), (32, 17), (33, 32)],
+)
+def test_batched_retained_commit_cutedsl_multichunk_groups_and_capacity(
+    group_count, capacity
+):
+    """Cover multi-chunk end scans (empty first 128-row chunk, ended row in
+    second chunk), all publisher group_count branches (5..32 and >32), and
+    higher history_capacity (17..32) on the CuTe DSL commit fast path."""
+    torch.manual_seed(1700 + group_count * 10 + capacity)
+    batch = 160
+    window = 4
+    heads, dim, layers = 2, 128, 3
+    channels = heads * dim * 3
+    qkv_ring_rows = window + 3
+    slots = 8
+    pages = 12
+    # Place carried rows in chunk 0 (no ended rows) and chunk 1 (ended,
+    # final-group-only continuing, and unlisted-group-only non-published).
+    row_c0 = 11  # chunk 0, continuing (valid in all listed groups)
+    row_c1_end = 135  # chunk 1, ended (valid in all listed groups)
+    row_c1_cont = 148  # chunk 1, continuing (valid ONLY in final listed group)
+    row_unlisted = 152  # chunk 1, valid ONLY in an unlisted group (must NOT publish)
+    active_rows = (row_c0, row_c1_end, row_c1_cont, row_unlisted)
+    slot_for_row = {row_c0: 1, row_c1_end: 3, row_c1_cont: 5, row_unlisted: 7}
+    req_for_row = {row_c0: 2, row_c1_end: 4, row_c1_cont: 6, row_unlisted: 7}
+
+    # Exercise first, middle, and final group indices; group 1 is never listed
+    # because group_count >= 5 implies group_count // 2 >= 2.
+    listed_groups = (0, group_count // 2, group_count - 1)
+    unlisted_group = 1
+    assert unlisted_group not in listed_groups
+    groups = torch.tensor(listed_groups, device="cuda", dtype=torch.int32)
+    reads = torch.full((group_count, batch), -1, device="cuda", dtype=torch.int32)
+    writes = torch.full((group_count, batch), -1, device="cuda", dtype=torch.int32)
+    for idx, row in enumerate((row_c0, row_c1_end)):
+        for g in listed_groups:
+            reads[g, row] = 1 + ((idx * 3 + g) % (pages - 1))
+            writes[g, row] = 1 + ((idx * 3 + g + 1) % (pages - 1))
+    # Continuing row valid ONLY in the final listed group (group 4 / 31 / 32)
+    # so publisher bitmask/loop regressions at the high group index are caught.
+    last_group = group_count - 1
+    reads[last_group, row_c1_cont] = 4
+    writes[last_group, row_c1_cont] = 5
+    # Row valid ONLY in an unlisted group must not be treated as carried/published.
+    reads[unlisted_group, row_unlisted] = 6
+    writes[unlisted_group, row_unlisted] = 7
+
+    accepted = torch.zeros(batch, device="cuda", dtype=torch.int32)
+    starts = torch.zeros(batch + 1, device="cuda", dtype=torch.int32)
+    tok_counts = [0] * batch
+    for row, take in (
+        (row_c0, 2),
+        (row_c1_end, 3),
+        (row_c1_cont, 4),
+        (row_unlisted, 2),
+    ):
+        accepted[row] = take
+        tok_counts[row] = window
+    for r in range(batch):
+        starts[r + 1] = starts[r] + tok_counts[r]
+
+    record_slots = torch.full((batch,), -1, device="cuda", dtype=torch.int64)
+    request_slots = torch.full((batch,), -1, device="cuda", dtype=torch.int32)
+    snapshot_rows = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
+    replay = torch.zeros(slots, 2, device="cuda", dtype=torch.int32)
+    replay[:, 0] = 7
+    replay[:, 1] = 2
+
+    prior_counts = {
+        row_c0: 4,
+        row_c1_end: capacity - window,
+        row_c1_cont: 5,
+        row_unlisted: 6,
+    }
+    ring_heads = {row_c0: 3, row_c1_end: 5, row_c1_cont: 4, row_unlisted: 3}
+    for row in active_rows:
+        record_slots[row] = slot_for_row[row]
+        request_slots[row] = req_for_row[row]
+        snapshot_rows[row, 0] = prior_counts[row]
+        snapshot_rows[row, 1] = ring_heads[row]
+
+    request_stopped = torch.zeros(8, device="cuda", dtype=torch.bool)
+    request_stopped[req_for_row[row_c1_end]] = True
+
+    records = (
+        torch.randn(
+            slots, layers, heads, capacity, dim, device="cuda", dtype=torch.float32
+        )
+        * 0.1,
+        torch.randn(
+            slots, layers, heads, capacity, dim, device="cuda", dtype=torch.float32
+        )
+        * 0.1,
+        torch.rand(
+            slots, layers, heads, capacity, dim, device="cuda", dtype=torch.float32
+        )
+        * 0.5
+        + 0.4,
+    )
+
+    expected_replay = replay.clone()
+    for row in (row_c0, row_c1_end, row_c1_cont):
+        slot = slot_for_row[row]
+        take = int(accepted[row])
+        if row == row_c1_end:
+            expected_replay[slot] = 0
+        else:
+            expected_replay[slot, 0] = prior_counts[row] + take
+            expected_replay[slot, 1] = (ring_heads[row] + take) % qkv_ring_rows + 1
+    # row_unlisted has no valid page in any listed group, so slot 7 stays untouched.
+
+    originals, convs, states, descriptors = [], [], [], []
+    expected_convs, expected_states = [], []
+    for layer in range(layers):
+        qkv = torch.randn(
+            int(starts[-1]), channels, device="cuda", dtype=torch.bfloat16
+        )
+        conv = torch.randn(pages, channels, 3, device="cuda", dtype=torch.float32)
+        ring = torch.zeros(
+            slots, qkv_ring_rows, channels, device="cuda", dtype=torch.float32
+        )
+        g = int(groups[layer])
+        for row in active_rows:
+            src_page = int(reads[g, row])
+            if src_page <= 0:
+                continue
+            slot = slot_for_row[row]
+            start = int(starts[row])
+            for tap in range(3):
+                ring[slot, (ring_heads[row] - 3 + tap) % qkv_ring_rows] = conv[
+                    src_page, :, tap
+                ]
+            for token in range(window):
+                ring[slot, (ring_heads[row] + token) % qkv_ring_rows] = qkv[
+                    start + token
+                ]
+        state = (
+            torch.randn(pages, heads, dim, dim, device="cuda", dtype=torch.float32)
+            * 0.05
+        ).to(torch.bfloat16)
+        expected_conv = conv.clone()
+        expected_state = state.to(torch.float32, copy=True)
+        # Only row_c1_end (in chunk 1) should materialize conv & recurrent state.
+        end_slot = slot_for_row[row_c1_end]
+        end_src = int(reads[g, row_c1_end])
+        end_dst = int(writes[g, row_c1_end])
+        end_take = int(accepted[row_c1_end])
+        end_start = int(starts[row_c1_end])
+        expected_conv[end_dst] = torch.cat(
+            (conv[end_src], qkv[end_start : end_start + end_take].float().T), dim=-1
+        )[:, -3:]
+        expected_state[end_dst] = _fold(
+            state[end_dst],
+            records,
+            end_slot,
+            layer,
+            prior_counts[row_c1_end] + end_take,
+        )
+        descriptors.append(
+            [
+                ring.data_ptr(),
+                conv.data_ptr(),
+                pages,
+                ring.stride(1),
+                conv.stride(0),
+                conv.stride(1),
+                conv.stride(2),
+                state.data_ptr(),
+                *state.stride(),
+                ring.stride(0),
+            ]
+        )
+        originals.append(ring)
+        convs.append(conv)
+        states.append(state)
+        expected_convs.append(expected_conv)
+        expected_states.append(expected_state.to(torch.bfloat16))
+
+    with _assert_cutedsl_dispatch("_compile_batched_commit", expect_dispatch=True):
+        _resolve_commit()(
+            descriptors=torch.tensor(descriptors, device="cuda", dtype=torch.uint64),
+            group_indices=groups,
+            read_indices=reads,
+            write_indices=writes,
+            accepted_length=accepted,
+            query_start_loc=starts,
+            record_slots=record_slots,
+            record_slot_count=slots,
+            retained_correction=records[0],
+            retained_key=records[1],
+            retained_decay=records[2],
+            retained_slot_state=replay,
+            prepared_round_state=snapshot_rows,
+            request_slots=request_slots,
+            request_stopped=request_stopped,
+            draft_token_num=window,
+            history_capacity=capacity,
+            num_heads=heads,
+            head_dim=dim,
+            conv_width=4,
+            conv_state_dtype=torch.float32,
+            recurrent_state_dtype=torch.bfloat16,
+        )
+    torch.testing.assert_close(replay, expected_replay, atol=0, rtol=0)
+    for conv, expected_conv in zip(convs, expected_convs):
+        torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
+    for state, expected_state in zip(states, expected_states):
+        torch.testing.assert_close(state, expected_state, atol=1e-5, rtol=8e-3)
 
 
 @pytest.mark.parametrize("window", [1, 4])
@@ -1244,7 +1521,14 @@ def test_retained_commit_does_not_specialize_dynamic_metadata(contiguous_records
         request_slots=args["request_slots"][:2],
         prepared_round_state=args["prepared_round_state"][:2],
     )
-    with assert_no_triton_compile(kernels.retained_batched_commit_kernel):
+    with (
+        assert_no_triton_compile(kernels.retained_batched_commit_kernel),
+        _assert_no_cutedsl_compile(
+            "_compile_batched_commit",
+            expect_hits=contiguous_records,
+            expected_calls=12,
+        ),
+    ):
         commit(**offset_slots)
         commit(**offset_accepted)
         commit(**offset_both)
@@ -1449,7 +1733,10 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     replay = args["retained_slot_state"].clone()
     initial = [x.clone() for x in states]
     prepare = _resolve_prepare()
-    prepare(**args)
+    with _assert_cutedsl_dispatch(
+        "_compile_batched_prepare", expect_dispatch=contiguous_records
+    ):
+        prepare(**args)
     if captured:
         for value, before in zip(states, initial):
             value.copy_(before)
@@ -1499,7 +1786,14 @@ def test_batched_retained_prepare_does_not_specialize_dynamic_metadata(
     args, _, _, keepalive = _prepare_case(4, contiguous_records=contiguous_records)
     prepare = _resolve_prepare()
     prepare(**args)
-    with assert_no_triton_compile(retained_batched_prepare_kernel):
+    with (
+        assert_no_triton_compile(retained_batched_prepare_kernel),
+        _assert_no_cutedsl_compile(
+            "_compile_batched_prepare",
+            expect_hits=contiguous_records,
+            expected_calls=5,
+        ),
+    ):
         for batch, padded in ((1, 1), (2, 5), (5, 16), (17, 17), (33, 48)):
             # Padding rows only: the launches still run with these strides. As
             # in serving, each row of the padded tables starts on 128 bytes.

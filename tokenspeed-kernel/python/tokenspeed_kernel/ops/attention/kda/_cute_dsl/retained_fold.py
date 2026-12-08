@@ -54,7 +54,7 @@ _STATE_KEY_STRIDE = 11
 _QKV_RING_SLOT_STRIDE = 12
 _QKV_RING_HISTORY = 3
 
-_THREADS = 256
+_THREADS = 128
 _PREP_THREADS = 128
 _DIM = 128
 _RPT = 4
@@ -474,6 +474,24 @@ def _vote_ballot(pred: Int32, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _bar_red_or(pred: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(
+            T.i32(),
+            [Int32(pred)],
+            "{ .reg .pred %p, %q; "
+            "setp.ne.s32 %p, $1, 0; "
+            "bar.red.or.pred %q, 0, %p; "
+            "selp.s32 $0, 1, 0, %q; }",
+            "=r,r,~{memory}",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
 def _ctz32(val: Int32, *, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(
@@ -501,6 +519,13 @@ def _fma(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
             ip,
         )
     )
+
+
+@cute.jit
+def _load_idx_raw(base_byte: Int64, index: Int64, elem_bytes: cutlass.Constexpr[int]):
+    if const_expr(elem_bytes == 4):
+        return _ldg_i32(base_byte + index * Int64(4))
+    return _ldg_i64(base_byte + index * Int64(8))
 
 
 @cute.jit
@@ -590,6 +615,7 @@ def _fold_head_dim128(
     capacity: cutlass.Constexpr[int],
     state_bytes: cutlass.Constexpr[int],
     threads: cutlass.Constexpr[int] = _THREADS,
+    allow_zero_copy: cutlass.Constexpr[bool] = True,
 ):
     """Fold ``count`` retained records into one 128x128 head."""
     k_group = tid % Int32(32)
@@ -607,11 +633,12 @@ def _fold_head_dim128(
         & ((row_bytes & align_mask) == Int64(0))
     )
 
-    if count == Int32(0):
+    if const_expr(allow_zero_copy) and count == Int32(0):
         if fast_vec:
             k_byte_off = Int64(k_group * Int32(4 * state_bytes))
-            for v0 in cutlass.range_constexpr(0, _DIM, v_step):
-                vr_base = Int32(v0) + v_lane * Int32(_RPT)
+            v0 = Int32(0)
+            while v0 < Int32(_DIM):
+                vr_base = v0 + v_lane * Int32(_RPT)
                 if const_expr(state_bytes == 2):
                     raw = []
                     for r in cutlass.range_constexpr(_RPT):
@@ -646,10 +673,12 @@ def _fold_head_dim128(
                             + k_byte_off,
                             raw[r],
                         )
+                v0 = v0 + Int32(v_step)
         else:
             k_start = Int64(k_group * Int32(4))
-            for v0 in cutlass.range_constexpr(0, _DIM, v_step):
-                vr_base = Int32(v0) + v_lane * Int32(_RPT)
+            v0 = Int32(0)
+            while v0 < Int32(_DIM):
+                vr_base = v0 + v_lane * Int32(_RPT)
                 for r in cutlass.range_constexpr(_RPT):
                     src_row = src_head_byte + Int64(vr_base + Int32(r)) * row_bytes
                     dst_row = dst_head_byte + Int64(vr_base + Int32(r)) * row_bytes
@@ -659,6 +688,7 @@ def _fold_head_dim128(
                             _stg_b16_cs(dst_row + k_off, _ldg_b16_cs(src_row + k_off))
                         else:
                             _stg_b32_cs(dst_row + k_off, _ldg_b32_cs(src_row + k_off))
+                v0 = v0 + Int32(v_step)
     else:
         vecs_per_row = const_expr(_DIM // 4)
         rows_per_step = const_expr(threads // vecs_per_row)
@@ -667,31 +697,30 @@ def _fold_head_dim128(
         col_bytes = Int64(col_vec * Int32(16))
         col_sbytes = col_vec * Int32(16)
 
-        if count > Int32(0):
-            for t0 in cutlass.range_constexpr(0, capacity, rows_per_step):
-                t = Int32(t0) + row_lane
-                if t < count:
-                    t64 = Int64(t)
-                    s_off = t * Int32(_DIM * 4) + col_sbytes
-                    _sts_f32x4(
-                        su_base + s_off,
-                        _ldg_f32x4_cs(u_h_byte + t64 * u_t_bytes + col_bytes),
-                    )
-                    _sts_f32x4(
-                        sk_base + s_off,
-                        _ldg_f32x4_cs(k_h_byte + t64 * k_t_bytes + col_bytes),
-                    )
-                    _sts_f32x4(
-                        sd_base + s_off,
-                        _ldg_f32x4_cs(d_h_byte + t64 * d_t_bytes + col_bytes),
-                    )
+        t = row_lane
+        while t < count:
+            t64 = Int64(t)
+            s_off = t * Int32(_DIM * 4) + col_sbytes
+            _sts_f32x4(
+                su_base + s_off,
+                _ldg_f32x4_cs(u_h_byte + t64 * u_t_bytes + col_bytes),
+            )
+            _sts_f32x4(
+                sk_base + s_off,
+                _ldg_f32x4_cs(k_h_byte + t64 * k_t_bytes + col_bytes),
+            )
+            _sts_f32x4(
+                sd_base + s_off,
+                _ldg_f32x4_cs(d_h_byte + t64 * d_t_bytes + col_bytes),
+            )
+            t = t + Int32(rows_per_step)
 
         if fast_vec:
             k_byte_off = Int64(k_group * Int32(4 * state_bytes))
             vr_base0 = v_lane * Int32(_RPT)
-            acc0 = []
+            acc = []
             for r in cutlass.range_constexpr(_RPT):
-                acc0.append(
+                acc.append(
                     _load_state_vec4(
                         src_head_byte
                         + Int64(vr_base0 + Int32(r)) * row_bytes
@@ -701,12 +730,11 @@ def _fold_head_dim128(
                 )
             cute.arch.sync_threads()
 
-            for v0 in cutlass.range_constexpr(0, _DIM, v_step):
-                vr_base = Int32(v0) + v_lane * Int32(_RPT)
+            v0 = Int32(0)
+            while v0 < Int32(_DIM):
+                vr_base = v0 + v_lane * Int32(_RPT)
                 v_smem_base = vr_base * Int32(4)
-                if const_expr(v0 == 0):
-                    acc = acc0
-                else:
+                if v0 > Int32(0):
                     acc = []
                     for r in cutlass.range_constexpr(_RPT):
                         acc.append(
@@ -740,11 +768,13 @@ def _fold_head_dim128(
                         acc[r],
                         state_bytes,
                     )
+                v0 = v0 + Int32(v_step)
         else:
             cute.arch.sync_threads()
             k_start = Int64(k_group * Int32(4))
-            for v0 in cutlass.range_constexpr(0, _DIM, v_step):
-                vr_base = Int32(v0) + v_lane * Int32(_RPT)
+            v0 = Int32(0)
+            while v0 < Int32(_DIM):
+                vr_base = v0 + v_lane * Int32(_RPT)
                 v_smem_base = vr_base * Int32(4)
                 acc = []
                 for r in cutlass.range_constexpr(_RPT):
@@ -779,6 +809,7 @@ def _fold_head_dim128(
                         acc[r],
                         state_bytes,
                     )
+                v0 = v0 + Int32(v_step)
 
 
 class retained_batched_commit:
@@ -812,8 +843,12 @@ class retained_batched_commit:
         self.start_bytes = start_bytes
         self.record_slot_bytes = record_slot_bytes
         self.request_slot_bytes = request_slot_bytes
-        # 3 * capacity * 128 * 4B + 32B warp ballot scratch + alignment slack.
-        self.smem_bytes = 3 * capacity * _DIM * 4 + 512
+        self.threads = _THREADS
+        # 6 CTAs/SM * 128 threads allows up to 80 regs/thread (eliminating local-memory spills)
+        # while keeping 6 * 148 = 888 CTAs/wave (single wave for 69x12 and 34x16) and 6 * 24.4 KiB <= 228 KiB SMEM.
+        self.min_blocks = 6 if capacity <= 16 else _MIN_BLOCKS
+        # 3 * capacity * 128 * 4B + 16B warp ballot scratch + alignment slack.
+        self.smem_bytes = 3 * capacity * _DIM * 4 + 384
 
     @cute.jit
     def __call__(
@@ -886,10 +921,10 @@ class retained_batched_commit:
             publishers,
         ).launch(
             grid=[total_blocks, 1, 1],
-            block=[_THREADS, 1, 1],
+            block=[self.threads, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
-            min_blocks_per_mp=_MIN_BLOCKS,
+            min_blocks_per_mp=self.min_blocks,
         )
 
     @cute.kernel
@@ -943,74 +978,245 @@ class retained_batched_commit:
         program64 = Int64(program)
         tid64 = Int64(tid)
 
-        desc_base = _ptr_to_i64(descriptors)
-        groups_base = _ptr_to_i64(groups)
-        reads_base = _ptr_to_i64(reads)
-        writes_base = _ptr_to_i64(writes)
-        acc_base = _ptr_to_i64(accepted)
-        starts_base = _ptr_to_i64(starts)
-        rslots_base = _ptr_to_i64(record_slots)
         qslots_base = _ptr_to_i64(request_slots)
         stopped_base = _ptr_to_i64(request_stopped)
-        snap_base = _ptr_to_i64(snapshot)
-        slot_state_base = _ptr_to_i64(retained_slot_state)
         ring_rows = const_expr(self.window + _QKV_RING_HISTORY)
 
+        smem = cutlass.memory.SmemAllocator()
+        su = smem.allocate_tensor(
+            Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
+        )
+        sk = smem.allocate_tensor(
+            Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
+        )
+        sd = smem.allocate_tensor(
+            Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
+        )
+        sw = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
+        su_base = _smem_addr(su)
+        sk_base = _smem_addr(sk)
+        sd_base = _smem_addr(sd)
+        sw_base = _smem_addr(sw)
+
         if program64 < publishers:
-            row64 = program64 * Int64(_THREADS) + tid64
-            if row64 < batch:
-                pages = _ldg_u64(desc_base + Int64(_PAGES * 8))
-                begin = _load_idx(starts_base, row64 * query_stride, self.start_bytes)
-                next_pos = _load_idx(
-                    starts_base, (row64 + Int64(1)) * query_stride, self.start_bytes
-                )
-                tok_count = next_pos - begin
-                record_slot = _load_idx(
-                    rslots_base, row64 * record_slot_stride, self.record_slot_bytes
-                )
-                request_slot = _load_idx(
+            desc_base = _ptr_to_i64(descriptors)
+            groups_base = _ptr_to_i64(groups)
+            reads_base = _ptr_to_i64(reads)
+            writes_base = _ptr_to_i64(writes)
+            acc_base = _ptr_to_i64(accepted)
+            starts_base = _ptr_to_i64(starts)
+            rslots_base = _ptr_to_i64(record_slots)
+            snap_base = _ptr_to_i64(snapshot)
+            slot_state_base = _ptr_to_i64(retained_slot_state)
+
+            lane_id = tid & Int32(31)
+            warp_id = tid >> Int32(5)
+            row64 = program64 * Int64(self.threads) + tid64
+            in_batch = row64 < batch
+
+            # Wave 1: issue ALL independent cold HBM loads back-to-back with zero
+            # intervening register consumers (no cvt/sub/branch between ld.global
+            # inline-asm ops), so every miss overlaps into a single HBM round-trip.
+            use_bitmask_groups = group_count <= Int64(32)
+            has_lg0 = use_bitmask_groups & (tid64 < layers)
+            lg0_raw = Int32(0) if const_expr(self.group_bytes == 4) else Int64(0)
+            if has_lg0:
+                lg0_raw = _load_idx_raw(groups_base, tid64, self.group_bytes)
+
+            pages = Int64(0)
+            qslot_raw = (
+                Int32(-1) if const_expr(self.request_slot_bytes == 4) else Int64(-1)
+            )
+            begin_raw = Int32(0) if const_expr(self.start_bytes == 4) else Int64(0)
+            next_raw = Int32(0) if const_expr(self.start_bytes == 4) else Int64(0)
+            rslot_raw = (
+                Int32(-1) if const_expr(self.record_slot_bytes == 4) else Int64(-1)
+            )
+            take_raw = Int32(0) if const_expr(self.accepted_bytes == 4) else Int64(0)
+            old32 = Int32(0)
+            head32 = Int32(0)
+            s0_raw = Int32(0) if const_expr(self.read_bytes == 4) else Int64(0)
+            d0_raw = Int32(0) if const_expr(self.write_bytes == 4) else Int64(0)
+            s1_raw = Int32(0) if const_expr(self.read_bytes == 4) else Int64(0)
+            d1_raw = Int32(0) if const_expr(self.write_bytes == 4) else Int64(0)
+            s2_raw = Int32(0) if const_expr(self.read_bytes == 4) else Int64(0)
+            d2_raw = Int32(0) if const_expr(self.write_bytes == 4) else Int64(0)
+            s3_raw = Int32(0) if const_expr(self.read_bytes == 4) else Int64(0)
+            d3_raw = Int32(0) if const_expr(self.write_bytes == 4) else Int64(0)
+            if in_batch:
+                # Issue qslot first so Wave-2 stopped load can launch earliest.
+                qslot_raw = _load_idx_raw(
                     qslots_base, row64 * request_slot_stride, self.request_slot_bytes
                 )
-                take64 = _load_idx(
+                pages = _ldg_u64(desc_base + Int64(_PAGES * 8))
+                begin_raw = _load_idx_raw(
+                    starts_base, row64 * query_stride, self.start_bytes
+                )
+                next_raw = _load_idx_raw(
+                    starts_base, (row64 + Int64(1)) * query_stride, self.start_bytes
+                )
+                rslot_raw = _load_idx_raw(
+                    rslots_base, row64 * record_slot_stride, self.record_slot_bytes
+                )
+                take_raw = _load_idx_raw(
                     acc_base, row64 * accepted_stride, self.accepted_bytes
                 )
                 old32 = _ldg_i32(snap_base + (row64 * Int64(2)) * Int64(4))
                 head32 = _ldg_i32(snap_base + (row64 * Int64(2) + Int64(1)) * Int64(4))
-
-                paged = Int32(0)
-                g64 = Int64(0)
-                while g64 < group_count:
-                    listed = Int32(0)
-                    ly64 = Int64(0)
-                    while ly64 < layers:
-                        if _load_idx(groups_base, ly64, self.group_bytes) == g64:
-                            listed = Int32(1)
-                            ly64 = layers
-                        else:
-                            ly64 = ly64 + Int64(1)
-                    if listed != Int32(0):
-                        src = _load_idx(
+                if group_count <= Int64(4):
+                    rr = row64 * read_row_stride
+                    wr = row64 * write_row_stride
+                    if group_count > Int64(0):
+                        s0_raw = _load_idx_raw(reads_base, rr, self.read_bytes)
+                        d0_raw = _load_idx_raw(writes_base, wr, self.write_bytes)
+                    if group_count > Int64(1):
+                        s1_raw = _load_idx_raw(
+                            reads_base, read_group_stride + rr, self.read_bytes
+                        )
+                        d1_raw = _load_idx_raw(
+                            writes_base, write_group_stride + wr, self.write_bytes
+                        )
+                    if group_count > Int64(2):
+                        s2_raw = _load_idx_raw(
                             reads_base,
-                            g64 * read_group_stride + row64 * read_row_stride,
+                            Int64(2) * read_group_stride + rr,
                             self.read_bytes,
                         )
-                        dst = _load_idx(
+                        d2_raw = _load_idx_raw(
                             writes_base,
-                            g64 * write_group_stride + row64 * write_row_stride,
+                            Int64(2) * write_group_stride + wr,
                             self.write_bytes,
                         )
-                        if (
-                            (src > Int64(0))
-                            & (src < pages)
-                            & (dst > Int64(0))
-                            & (dst < pages)
-                        ):
-                            paged = paged + Int32(1)
-                    g64 = g64 + Int64(1)
+                    if group_count > Int64(3):
+                        s3_raw = _load_idx_raw(
+                            reads_base,
+                            Int64(3) * read_group_stride + rr,
+                            self.read_bytes,
+                        )
+                        d3_raw = _load_idx_raw(
+                            writes_base,
+                            Int64(3) * write_group_stride + wr,
+                            self.write_bytes,
+                        )
 
-                stopped = Int32(0)
+            # Wave 2: consume qslot_raw first to issue stopped_base load immediately,
+            # overlapping its HBM latency with group bitmask reduction and conversions.
+            stopped = Int32(0)
+            request_slot = Int64(qslot_raw)
+            if in_batch:
                 if (request_slot >= Int64(0)) & (request_slot < stopped_count):
                     stopped = _ldg_u8(stopped_base + request_slot * stopped_stride)
+
+            listed_mask = Int32(0)
+            if use_bitmask_groups:
+                my_mask = Int32(0)
+                if has_lg0:
+                    lg0 = Int64(lg0_raw)
+                    if (lg0 >= Int64(0)) & (lg0 < group_count):
+                        my_mask = Int32(1) << Int32(lg0)
+                ly64 = tid64 + Int64(self.threads)
+                while ly64 < layers:
+                    lg = _load_idx(groups_base, ly64, self.group_bytes)
+                    if (lg >= Int64(0)) & (lg < group_count):
+                        my_mask = my_mask | (Int32(1) << Int32(lg))
+                    ly64 = ly64 + Int64(self.threads)
+                warp_mask = Int32(cute.arch.warp_redux_sync(my_mask, "or"))
+                if lane_id == Int32(0):
+                    _sts_i32(sw_base + warp_id * Int32(4), warp_mask)
+                cute.arch.sync_threads()
+                listed_mask = (
+                    _lds_i32(sw_base)
+                    | _lds_i32(sw_base + Int32(4))
+                    | _lds_i32(sw_base + Int32(8))
+                    | _lds_i32(sw_base + Int32(12))
+                )
+
+            if in_batch:
+                begin = Int64(begin_raw)
+                tok_count = Int64(next_raw) - begin
+                record_slot = Int64(rslot_raw)
+                take64 = Int64(take_raw)
+                paged = Int32(0)
+                if group_count <= Int64(4):
+                    g_ok_mask = Int32(0)
+                    if group_count > Int64(0):
+                        s0 = Int64(s0_raw)
+                        d0 = Int64(d0_raw)
+                        if (
+                            (s0 > Int64(0))
+                            & (s0 < pages)
+                            & (d0 > Int64(0))
+                            & (d0 < pages)
+                        ):
+                            g_ok_mask = g_ok_mask | Int32(1)
+                    if group_count > Int64(1):
+                        s1 = Int64(s1_raw)
+                        d1 = Int64(d1_raw)
+                        if (
+                            (s1 > Int64(0))
+                            & (s1 < pages)
+                            & (d1 > Int64(0))
+                            & (d1 < pages)
+                        ):
+                            g_ok_mask = g_ok_mask | Int32(2)
+                    if group_count > Int64(2):
+                        s2 = Int64(s2_raw)
+                        d2 = Int64(d2_raw)
+                        if (
+                            (s2 > Int64(0))
+                            & (s2 < pages)
+                            & (d2 > Int64(0))
+                            & (d2 < pages)
+                        ):
+                            g_ok_mask = g_ok_mask | Int32(4)
+                    if group_count > Int64(3):
+                        s3 = Int64(s3_raw)
+                        d3 = Int64(d3_raw)
+                        if (
+                            (s3 > Int64(0))
+                            & (s3 < pages)
+                            & (d3 > Int64(0))
+                            & (d3 < pages)
+                        ):
+                            g_ok_mask = g_ok_mask | Int32(8)
+                    if (g_ok_mask & listed_mask) != Int32(0):
+                        paged = Int32(1)
+                else:
+                    g64 = Int64(0)
+                    while g64 < group_count:
+                        listed = Int32(0)
+                        if use_bitmask_groups:
+                            listed = (listed_mask >> Int32(g64)) & Int32(1)
+                        else:
+                            ly64 = Int64(0)
+                            while ly64 < layers:
+                                if (
+                                    _load_idx(groups_base, ly64, self.group_bytes)
+                                    == g64
+                                ):
+                                    listed = Int32(1)
+                                    ly64 = layers
+                                else:
+                                    ly64 = ly64 + Int64(1)
+                        if listed != Int32(0):
+                            src = _load_idx(
+                                reads_base,
+                                g64 * read_group_stride + row64 * read_row_stride,
+                                self.read_bytes,
+                            )
+                            dst = _load_idx(
+                                writes_base,
+                                g64 * write_group_stride + row64 * write_row_stride,
+                                self.write_bytes,
+                            )
+                            if (
+                                (src > Int64(0))
+                                & (src < pages)
+                                & (dst > Int64(0))
+                                & (dst < pages)
+                            ):
+                                paged = paged + Int32(1)
+                        g64 = g64 + Int64(1)
 
                 carried = (
                     (paged > Int32(0))
@@ -1040,22 +1246,6 @@ class retained_batched_commit:
                     _stg_i32(dst_addr, out_count)
                     _stg_i32(dst_addr + Int64(4), out_ring)
         else:
-            smem = cutlass.memory.SmemAllocator()
-            su = smem.allocate_tensor(
-                Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
-            )
-            sk = smem.allocate_tensor(
-                Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
-            )
-            sd = smem.allocate_tensor(
-                Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
-            )
-            sw = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=32)
-            su_base = _smem_addr(su)
-            sk_base = _smem_addr(sk)
-            sd_base = _smem_addr(sd)
-            sw_base = _smem_addr(sw)
-
             end_prog64 = program64 - publishers
             layer64 = end_prog64 // Int64(self.heads)
             head64 = end_prog64 % Int64(self.heads)
@@ -1077,70 +1267,36 @@ class retained_batched_commit:
                             0
                         ):
                             is_ended = Int32(1)
-                wmask = _vote_ballot(is_ended)
-                if lane_id == Int32(0):
-                    _sts_i32(sw_base + warp_id * Int32(4), wmask)
-                cute.arch.sync_threads()
-
-                any_ended = Int32(0)
-                for w in cutlass.range_constexpr(8):
-                    any_ended = any_ended | _lds_i32(sw_base + Int32(w * 4))
+                # Hardware CTA reduction skips 0%-ended chunks with zero SMEM traffic.
+                any_ended = _bar_red_or(is_ended)
 
                 if any_ended != Int32(0):
+                    wmask = _vote_ballot(is_ended)
+                    if lane_id == Int32(0):
+                        _sts_i32(sw_base + warp_id * Int32(4), wmask)
+                    cute.arch.sync_threads()
                     # Descriptor and group loads execute strictly on ended chunks so the
                     # 0%-ended steady path touches only stop flags.
+                    desc_base = _ptr_to_i64(descriptors)
+                    groups_base = _ptr_to_i64(groups)
+                    reads_base = _ptr_to_i64(reads)
+                    writes_base = _ptr_to_i64(writes)
+                    acc_base = _ptr_to_i64(accepted)
+                    starts_base = _ptr_to_i64(starts)
+                    rslots_base = _ptr_to_i64(record_slots)
+                    snap_base = _ptr_to_i64(snapshot)
                     layer_desc = desc_base + layer64 * Int64(_DESCRIPTOR_COLUMNS * 8)
                     group = _load_idx(groups_base, layer64, self.group_bytes)
                     group_valid = (group >= Int64(0)) & (group < group_count)
                     pages = _ldg_u64(layer_desc + Int64(_PAGES * 8))
-                    u_layer_base = _ptr_to_i64(correction) + (
-                        layer64 * u_s1 + head64 * u_s2
-                    ) * Int64(4)
-                    k_layer_base = _ptr_to_i64(retained_key) + (
-                        layer64 * k_s1 + head64 * k_s2
-                    ) * Int64(4)
-                    d_layer_base = _ptr_to_i64(retained_decay) + (
-                        layer64 * d_s1 + head64 * d_s2
-                    ) * Int64(4)
-                    u_t_bytes = u_s3 * Int64(4)
-                    k_t_bytes = k_s3 * Int64(4)
-                    d_t_bytes = d_s3 * Int64(4)
 
-                    qkv_ring_ptr = _ldg_u64(layer_desc + Int64(_QKV_RING * 8))
-                    conv_ptr = _ldg_u64(layer_desc + Int64(_CONV * 8))
-                    qkv_ring_row_stride = _ldg_u64(
-                        layer_desc + Int64(_QKV_RING_ROW_STRIDE * 8)
-                    )
-                    qkv_ring_slot_stride = _ldg_u64(
-                        layer_desc + Int64(_QKV_RING_SLOT_STRIDE * 8)
-                    )
-                    conv_page_stride = _ldg_u64(
-                        layer_desc + Int64(_CONV_PAGE_STRIDE * 8)
-                    )
-                    conv_ch_stride = _ldg_u64(
-                        layer_desc + Int64(_CONV_CHANNEL_STRIDE * 8)
-                    )
-                    conv_tap_stride = _ldg_u64(layer_desc + Int64(_CONV_TAP_STRIDE * 8))
-                    state_ptr = _ldg_u64(layer_desc + Int64(_STATE * 8))
-                    state_page_stride = _ldg_u64(
-                        layer_desc + Int64(_STATE_PAGE_STRIDE * 8)
-                    )
-                    state_head_stride = _ldg_u64(
-                        layer_desc + Int64(_STATE_HEAD_STRIDE * 8)
-                    )
-                    state_val_stride = _ldg_u64(
-                        layer_desc + Int64(_STATE_VALUE_STRIDE * 8)
-                    )
-                    state_key_stride = _ldg_u64(
-                        layer_desc + Int64(_STATE_KEY_STRIDE * 8)
-                    )
-
-                    for w in cutlass.range_constexpr(8):
-                        mask = _lds_i32(sw_base + Int32(w * 4))
+                    w = Int32(0)
+                    while w < Int32(4):
+                        mask = _lds_i32(sw_base + w * Int32(4))
                         while mask != Int32(0):
                             bit = _ctz32(mask)
                             mask = mask & (mask - Int32(1))
-                            row64 = first64 + Int64(w * 32) + Int64(bit)
+                            row64 = first64 + Int64(w * Int32(32) + bit)
 
                             source = Int64(0)
                             target = Int64(0)
@@ -1206,6 +1362,25 @@ class retained_batched_commit:
                                 )
 
                                 # Materialize the 3 conv taps for this head's 3*DIM channel slice.
+                                qkv_ring_ptr = _ldg_u64(
+                                    layer_desc + Int64(_QKV_RING * 8)
+                                )
+                                conv_ptr = _ldg_u64(layer_desc + Int64(_CONV * 8))
+                                qkv_ring_row_stride = _ldg_u64(
+                                    layer_desc + Int64(_QKV_RING_ROW_STRIDE * 8)
+                                )
+                                qkv_ring_slot_stride = _ldg_u64(
+                                    layer_desc + Int64(_QKV_RING_SLOT_STRIDE * 8)
+                                )
+                                conv_page_stride = _ldg_u64(
+                                    layer_desc + Int64(_CONV_PAGE_STRIDE * 8)
+                                )
+                                conv_ch_stride = _ldg_u64(
+                                    layer_desc + Int64(_CONV_CHANNEL_STRIDE * 8)
+                                )
+                                conv_tap_stride = _ldg_u64(
+                                    layer_desc + Int64(_CONV_TAP_STRIDE * 8)
+                                )
                                 last = head32 + take32
                                 r0 = (
                                     Int64(_ring_row(last - Int32(3), ring_rows))
@@ -1232,7 +1407,7 @@ class retained_batched_commit:
                                 ch_per_head = const_expr(3 * _DIM)
                                 ch_base64 = head64 * Int64(ch_per_head)
                                 for c_off in cutlass.range_constexpr(
-                                    0, ch_per_head, _THREADS
+                                    0, ch_per_head, self.threads
                                 ):
                                     c_local = Int32(c_off) + tid
                                     if c_local < Int32(ch_per_head):
@@ -1275,6 +1450,19 @@ class retained_batched_commit:
                                 if (fold_count > Int32(0)) & (
                                     fold_count <= Int32(self.capacity)
                                 ):
+                                    state_ptr = _ldg_u64(layer_desc + Int64(_STATE * 8))
+                                    state_page_stride = _ldg_u64(
+                                        layer_desc + Int64(_STATE_PAGE_STRIDE * 8)
+                                    )
+                                    state_head_stride = _ldg_u64(
+                                        layer_desc + Int64(_STATE_HEAD_STRIDE * 8)
+                                    )
+                                    state_val_stride = _ldg_u64(
+                                        layer_desc + Int64(_STATE_VALUE_STRIDE * 8)
+                                    )
+                                    state_key_stride = _ldg_u64(
+                                        layer_desc + Int64(_STATE_KEY_STRIDE * 8)
+                                    )
                                     head_byte = state_ptr + (
                                         target * state_page_stride
                                         + head64 * state_head_stride
@@ -1288,21 +1476,42 @@ class retained_batched_commit:
                                         head_byte,
                                         state_val_stride,
                                         state_key_stride,
-                                        u_layer_base + record_slot * u_s0 * Int64(4),
-                                        k_layer_base + record_slot * k_s0 * Int64(4),
-                                        d_layer_base + record_slot * d_s0 * Int64(4),
-                                        u_t_bytes,
-                                        k_t_bytes,
-                                        d_t_bytes,
+                                        _ptr_to_i64(correction)
+                                        + (
+                                            record_slot * u_s0
+                                            + layer64 * u_s1
+                                            + head64 * u_s2
+                                        )
+                                        * Int64(4),
+                                        _ptr_to_i64(retained_key)
+                                        + (
+                                            record_slot * k_s0
+                                            + layer64 * k_s1
+                                            + head64 * k_s2
+                                        )
+                                        * Int64(4),
+                                        _ptr_to_i64(retained_decay)
+                                        + (
+                                            record_slot * d_s0
+                                            + layer64 * d_s1
+                                            + head64 * d_s2
+                                        )
+                                        * Int64(4),
+                                        u_s3 * Int64(4),
+                                        k_s3 * Int64(4),
+                                        d_s3 * Int64(4),
                                         fold_count,
                                         self.capacity,
                                         self.state_bytes,
+                                        self.threads,
+                                        allow_zero_copy=False,
                                     )
                                     cute.arch.sync_threads()
+                        w = w + Int32(1)
+                    if first64 + Int64(self.threads) < batch:
+                        cute.arch.sync_threads()
 
-                first64 = first64 + Int64(_THREADS)
-                if first64 < batch:
-                    cute.arch.sync_threads()
+                first64 = first64 + Int64(self.threads)
 
 
 @lru_cache(maxsize=64)
