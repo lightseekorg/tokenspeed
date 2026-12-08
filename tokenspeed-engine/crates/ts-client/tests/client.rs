@@ -468,6 +468,63 @@ async fn abort_engine_silent_retirement_releases_admission_when_the_drain_expire
     drop(stream);
     assert_eq!(client.in_flight(), [0]);
     assert!(!client.abort_engine("r").await.unwrap());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), engines[0].received.recv())
+            .await
+            .is_err(),
+        "dropping an already-aborted stream must not send another wire abort"
+    );
+}
+
+#[tokio::test]
+async fn abort_engine_unsent_abort_is_retried_when_the_stream_drops() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    for interrupted in [false, true] {
+        let (client, mut engines) = connect_silent(1).await;
+        let mut stream = client.generate(request("r", None)).await.unwrap();
+        next(&mut stream).await.unwrap().unwrap();
+        assert!(matches!(
+            engines[0].next_received().await,
+            EngineRequest::Add(_)
+        ));
+        engines[0].pause_input(true).await;
+        // Real socket backpressure prevents the abort send from completing.
+        let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+            input_ids: Some(vec![i32::MAX; 1_000_000]),
+            ..request("blocker", None)
+        }));
+        assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut abort = Box::pin(client.abort_engine("r"));
+        assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        if interrupted {
+            drop(abort);
+        } else {
+            assert!(matches!(abort.await, Err(Error::SendTimeout { .. })));
+        }
+        assert_eq!(client.in_flight(), [2]);
+        drop(stream);
+        assert_eq!(client.in_flight(), [1]);
+        drop(blocker);
+        assert_eq!(client.in_flight(), [0]);
+        engines[0].pause_input(false).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if engines[0].next_received().await == EngineRequest::Abort(vec!["r".into()]) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stream drop must abort a request whose abort send did not complete");
+    }
 }
 
 #[tokio::test]
@@ -565,54 +622,70 @@ async fn a_finish_during_abort_send_preserves_a_later_local_owner() {
         task::Poll,
     };
 
-    let (client, engines) = connect_silent(2).await;
-    let mut old = client.generate(request("r", None)).await.unwrap();
-    next(&mut old).await.unwrap().unwrap();
-    engines[0].pause_input(true).await;
-    let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
-        data_parallel_rank: Some(0),
-        input_ids: Some(vec![i32::MAX; 1_000_000]),
-        ..request("blocker", None)
-    }));
-    assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
-        .await
-        .is_pending());
-    let mut abort = Box::pin(client.abort("r"));
-    assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
-        .await
-        .is_pending());
+    for retain_stream in [false, true] {
+        let (client, mut engines) = connect_silent(2).await;
+        let mut old = client.generate(request("r", None)).await.unwrap();
+        next(&mut old).await.unwrap().unwrap();
+        engines[0].pause_input(true).await;
+        let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+            data_parallel_rank: Some(0),
+            input_ids: Some(vec![i32::MAX; 1_000_000]),
+            ..request("blocker", None)
+        }));
+        assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut abort = Box::pin(async {
+            if retain_stream {
+                client.abort_engine("r").await
+            } else {
+                client.abort("r").await
+            }
+        });
+        assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+            .await
+            .is_pending());
 
-    // Output completion wins while the abort send waits.
-    engines[0].output("r", 2, Some("length")).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while client.in_flight()[0] != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    // Deliberate reuse tests local cleanup only. Put the replacement on a
-    // different engine so the old wire abort cannot name its remote owner.
-    let mut replacement = Box::pin(client.generate(TokenizedGenerateReqInput {
-        data_parallel_rank: Some(1),
-        ..request("r", None)
-    }));
-    let first_poll = poll_fn(|cx| Poll::Ready(replacement.as_mut().poll(cx))).await;
-    assert_eq!(client.in_flight(), [1, 1]);
-    drop(old); // The abort still keeps the old sender alive.
-    assert_eq!(client.in_flight(), [1, 1]);
-    drop(blocker);
-    engines[0].pause_input(false).await;
-    assert!(abort.await.unwrap());
-    let mut later = match first_poll {
-        Poll::Ready(result) => result.unwrap(),
-        Poll::Pending => replacement.await.unwrap(),
-    };
-    assert_eq!(next(&mut later).await.unwrap().unwrap().output_ids, [1001]);
-    assert_eq!(client.in_flight(), [0, 1]);
-    engines[1].output("r", 2, Some("length")).await;
-    assert_eq!(collect(later).await[0].output_ids, [1002]);
-    assert_eq!(client.in_flight(), [0, 0]);
+        // Output completion wins while the abort send waits.
+        engines[0].output("r", 2, Some("length")).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.in_flight()[0] != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Deliberate reuse tests local cleanup only. Put the replacement on a
+        // different engine so the old wire abort cannot name its remote owner.
+        let mut replacement = Box::pin(client.generate(TokenizedGenerateReqInput {
+            data_parallel_rank: Some(1),
+            ..request("r", None)
+        }));
+        let first_poll = poll_fn(|cx| Poll::Ready(replacement.as_mut().poll(cx))).await;
+        assert_eq!(client.in_flight(), [1, 1]);
+        drop(old); // The abort still keeps the old sender alive.
+        assert_eq!(client.in_flight(), [1, 1]);
+        drop(blocker);
+        engines[0].pause_input(false).await;
+        assert!(abort.await.unwrap());
+        let mut later = match first_poll {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => replacement.await.unwrap(),
+        };
+        assert_eq!(next(&mut later).await.unwrap().unwrap().output_ids, [1001]);
+        assert_eq!(client.in_flight(), [0, 1]);
+        assert!(matches!(
+            engines[1].next_received().await,
+            EngineRequest::Add(_)
+        ));
+        drop(later);
+        assert_eq!(client.in_flight(), [0, 0]);
+        assert_eq!(
+            engines[1].next_received().await,
+            EngineRequest::Abort(vec!["r".into()]),
+            "the old send must not mark the replacement admission as already aborted"
+        );
+    }
 }
 
 #[tokio::test]
