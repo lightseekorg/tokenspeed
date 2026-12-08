@@ -35,7 +35,7 @@ import torch
 
 from tokenspeed.runtime.utils import torch_memory_saver_adapter as adapter
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class CpuMemorySaver:

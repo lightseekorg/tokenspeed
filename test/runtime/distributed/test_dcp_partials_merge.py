@@ -46,6 +46,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the value tail is an NVIDIA NVLink path",
+    exclusive_group="process-groups",
 )
 
 _HEADS, _LATENT, _ROWS = 12, 512, 64
