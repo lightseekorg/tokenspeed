@@ -492,12 +492,14 @@ def test_decode_exact_activation_matches_a8w4_bits_gfx1250(case: Case) -> None:
 
 
 # On K-plane gate/up weights the routed and route-free decode gate/up kernels
-# load a K tile's planes together and write the bits of N-major weights.
+# load a K tile's planes together and write the bits of N-major weights, also
+# from two in-place slots whose planes are padded more sparsely.
 @pytest.mark.parametrize("exact", [False, True], ids=["approximate", "exact"])
 @pytest.mark.parametrize(
     "case",
     [
         Case(12, 16, 3584, 384, 16, "situ", False, False),
+        Case(16, 16, 3584, 384, 16, "situ", False, True),
         Case(6, 32, 2048, 768, 8, "situ", True, True),
     ],
     ids=str,
@@ -537,7 +539,9 @@ def test_decode_kplane_gate_up_matches_nmajor_bits_gfx1250(
             exact_activation=exact,
         )
 
-    def route_free(w: torch.Tensor, block_k: int) -> torch.Tensor:
+    def route_free(
+        w: torch.Tensor, block_k: int, num_buffers: int = 3, x_in_place: bool = False
+    ) -> torch.Tensor:
         return warp_pipelined.launch_gluon_moe_decode_routes_gate_up_gfx1250(
             layer.hidden_states,
             w,
@@ -549,12 +553,15 @@ def test_decode_kplane_gate_up_matches_nmajor_bits_gfx1250(
             activation=_activation(case),
             exact_activation=exact,
             block_k=block_k,
-            num_buffers=3,
+            num_buffers=num_buffers,
+            x_in_place=x_in_place,
         )
 
     pairs = [(routed(w13), routed(planes))]
     for block_k in (256, 512):
         pairs.append((route_free(w13, block_k), route_free(planes, block_k)))
+    if case.tokens > 8:
+        pairs.append((route_free(w13, 256), route_free(planes, 256, 2, True)))
     torch.cuda.synchronize()
     for nmajor, kplane in pairs:
         assert torch.count_nonzero(nmajor.view(torch.uint8)).item() > 0
