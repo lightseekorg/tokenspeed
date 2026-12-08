@@ -325,6 +325,56 @@ def test_kimi3_gfx1250_large_m_mla_qkv_gate_matches(
     )
 
 
+# Where the two GEMMs run one kernel family unsplit (768-1920 rows the dense
+# kernel, 2689-3072 the large-M kernel's own tiles), auto runs one GEMM over
+# the packed weight, returned as views of it, with the two GEMMs' bits; the
+# rows past each edge keep the two GEMMs.
+@pytest.mark.parametrize(
+    "num_tokens,packed",
+    [
+        (767, False),
+        (768, True),
+        (1024, True),
+        (1025, True),
+        (1536, True),
+        (1920, True),
+        (1921, False),
+        (2688, False),
+        (2689, True),
+        (3072, True),
+        (3073, False),
+    ],
+)
+def test_kimi3_gfx1250_mla_qkv_gate_packed_keeps_split_bits(
+    num_tokens: int, packed: bool
+) -> None:
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(3648 + num_tokens)
+    hidden_states = torch.randn(
+        num_tokens,
+        7168,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    weight = torch.randn(
+        3648,
+        7168,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+
+    automatic = kernel_kimi3_mla_qkv_gate_projection(hidden_states, weight, 2112)
+    split = kernel_kimi3_mla_qkv_gate_projection(
+        hidden_states, weight, 2112, solution="gluon_largem_gfx1250"
+    )
+    assert automatic.packed is None
+    assert (automatic.qkv.stride(0) == 3648) == packed
+    assert torch.equal(automatic.qkv, split.qkv)
+    assert torch.equal(automatic.gate, split.gate)
+
+
 def test_kimi3_gfx1250_large_m_mla_query_matches() -> None:
     generator = torch.Generator(device="cuda")
     generator.manual_seed(3400)

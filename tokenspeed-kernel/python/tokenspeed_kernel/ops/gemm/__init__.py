@@ -3426,12 +3426,16 @@ if _platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         use_gluon_largem_gfx1250,
+        use_gluon_mla_qkv_gate_packed_gfx1250,
         use_gluon_wmma_dense_gfx1250,
     )
 
 else:
 
     def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
+        return False
+
+    def use_gluon_mla_qkv_gate_packed_gfx1250(m: int, k: int, n: int) -> bool:
         return False
 
     def use_gluon_wmma_dense_gfx1250(m: int, k: int, n: int) -> bool:
@@ -3804,6 +3808,7 @@ def kimi3_mla_qkv_gate_projection(
         "split",
         "gluon_wmma_gfx1250",
         "gluon_largem_gfx1250",
+        "gluon_largem_packed_gfx1250",
     }:
         raise ValueError(f"unknown Kimi K3 MLA projection solution {solution!r}")
     if solution == "auto":
@@ -3836,17 +3841,28 @@ def kimi3_mla_qkv_gate_projection(
                 output_width - qkv_width,
             )
         )
+        # Where one GEMM over the packed weight stores the two GEMMs' bits, it
+        # replaces them and still returns the split (callers gather only QKV).
+        gfx1250_packed = (
+            gfx1250_largem
+            and qkv_width == 2112
+            and use_gluon_mla_qkv_gate_packed_gfx1250(m, input_width, output_width)
+        )
         solution = (
             "gluon_wmma_gfx1250"
             if gfx1250_tdm
             else (
-                "gluon_largem_gfx1250"
-                if gfx1250_largem
+                "gluon_largem_packed_gfx1250"
+                if gfx1250_packed
                 else (
-                    "fused"
-                    if m <= _KIMI3_MLA_FUSED_MAX_M
-                    or _use_mv(hidden_states, weight, None)
-                    else "split"
+                    "gluon_largem_gfx1250"
+                    if gfx1250_largem
+                    else (
+                        "fused"
+                        if m <= _KIMI3_MLA_FUSED_MAX_M
+                        or _use_mv(hidden_states, weight, None)
+                        else "split"
+                    )
                 )
             )
         )
@@ -3882,6 +3898,29 @@ def kimi3_mla_qkv_gate_projection(
         packed = mv(hidden_states, weight)
         qkv, gate = packed.split((qkv_width, output_width - qkv_width), dim=-1)
         return Kimi3MLAQKVGateProjection(qkv=qkv, gate=gate, packed=packed)
+
+    if solution == "gluon_largem_packed_gfx1250":
+        if not (
+            Platform.get().is_cdna5
+            and qkv_width == 2112
+            and hidden_states.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and weight.is_contiguous()
+            and use_gluon_mla_qkv_gate_packed_gfx1250(m, input_width, output_width)
+        ):
+            raise ValueError(
+                "Kimi K3 gfx1250 MLA packed projection requires contiguous BF16 "
+                "A [M,7168] for M in 768-1920 or 2689-3072, weight [3648,7168], "
+                "and qkv_width=2112"
+            )
+        from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+            gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250,
+        )
+
+        packed = gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250(hidden_states, weight)
+        qkv, gate = packed.split((qkv_width, output_width - qkv_width), dim=-1)
+        return Kimi3MLAQKVGateProjection(qkv=qkv, gate=gate, packed=None)
 
     if solution == "gluon_largem_gfx1250":
         if not (

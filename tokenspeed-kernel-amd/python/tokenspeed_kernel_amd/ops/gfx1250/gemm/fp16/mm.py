@@ -198,6 +198,16 @@ _LARGEM_MAX_M = {(7168, 1536): 4095}
 # From this K the 128 x 64 dense tiles, where one wave of them covers the
 # output, beat the large-M kernel's 128 x 128 tiles; shorter K loses to them.
 _LARGEM_DENSE_MIN_K = 1024
+# The K3 MLA [qkv_a | gate] weight (2112 + 1536 rows) runs as one GEMM where
+# the large-M dispatch runs both halves unsplit on one kernel family, which the
+# packed GEMM then runs too, so it stores their bits: the dense kernel at
+# 768-1920 rows (the gate half splits K through 640 rows; the qkv half leaves
+# dense tiles at 1921), the large-M kernel's own tiles at 2689-3072 (the gate
+# half's dense tiles end at 2688; from 3328 rows two GEMMs are faster).
+# 1024 rows 71.2 -> 35.2 us, 1536 93.4 -> 76.3, 3072 110.0 -> 105.4.
+_MLA_QKV_GATE_PACKED_SHAPE = (7168, 3648)
+_MLA_QKV_GATE_PACKED_DENSE_ROWS = (768, 1920)
+_MLA_QKV_GATE_PACKED_LARGEM_ROWS = (2689, 3072)
 
 
 def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
@@ -207,6 +217,19 @@ def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
         m >= _LARGEM_MIN_M
         and (k, n) in _LARGEM_SHAPES
         and m <= _LARGEM_MAX_M.get((k, n), m)
+    )
+
+
+def use_gluon_mla_qkv_gate_packed_gfx1250(m: int, k: int, n: int) -> bool:
+    """Return whether one CDNA5 GEMM over the K3 MLA packed QKV-a/gate weight
+    stores what ``gluon_mm_a16w16_largem_gfx1250`` stores for its halves."""
+
+    return (k, n) == _MLA_QKV_GATE_PACKED_SHAPE and any(
+        lo <= m <= hi
+        for lo, hi in (
+            _MLA_QKV_GATE_PACKED_DENSE_ROWS,
+            _MLA_QKV_GATE_PACKED_LARGEM_ROWS,
+        )
     )
 
 
@@ -3047,6 +3070,69 @@ def gluon_mm_a16w16_largem_gfx1250(
     return out
 
 
+def gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250(
+    A: torch.Tensor, B: torch.Tensor
+) -> torch.Tensor:
+    """Project K3 MLA QKV-a and gate rows with one GEMM over the packed weight.
+
+    At the rows ``use_gluon_mla_qkv_gate_packed_gfx1250`` admits, the output
+    equals ``gluon_mm_a16w16_largem_gfx1250`` over ``B[:2112]`` and
+    ``B[2112:]``, side by side.
+    """
+
+    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
+        raise ValueError("gfx1250 MLA packed projection expects A [M,K], B [N,K]")
+    m, k = map(int, A.shape)
+    n = int(B.shape[0])
+    if not use_gluon_mla_qkv_gate_packed_gfx1250(m, k, n):
+        raise ValueError(
+            "gfx1250 MLA packed projection requires B [3648,7168] and M in "
+            f"{_MLA_QKV_GATE_PACKED_DENSE_ROWS} or "
+            f"{_MLA_QKV_GATE_PACKED_LARGEM_ROWS}, got M={m} N={n} K={k}"
+        )
+    if (
+        A.dtype != torch.bfloat16
+        or B.dtype != torch.bfloat16
+        or not A.is_cuda
+        or A.device != B.device
+        or not A.is_contiguous()
+        or not B.is_contiguous()
+    ):
+        raise ValueError(
+            "gfx1250 MLA packed projection requires contiguous GPU BF16 inputs"
+        )
+    out = A.new_empty((m, n))
+    if m >= _MLA_QKV_GATE_PACKED_LARGEM_ROWS[0]:
+        _launch_largem_tiles(A, B, out)
+    elif triton.cdiv(m, 128) * triton.cdiv(n, 128) <= _NUM_CUS:
+        _launch_wmma_tdm_dense_tiles(
+            A,
+            B,
+            out,
+            block_m=128,
+            block_n=128,
+            block_k=128,
+            warp_bases=_WARP_BASES_4,
+            split_k=1,
+            num_buffers=4,
+            num_xcds=_LARGEM_NUM_XCDS,
+            partitioned=k >= _DENSE_MID_M_PARTITIONED_MIN_K,
+        )
+    else:
+        _launch_wmma_tdm_dense_tiles(
+            A,
+            B,
+            out,
+            block_m=128,
+            block_n=64,
+            block_k=128,
+            num_buffers=4,
+            warp_bases=_WARP_BASES_8,
+            split_k=1,
+        )
+    return out
+
+
 def _largem_warp_pipeline_cluster(m: int, n: int) -> tuple[int, int] | None:
     """Return the warp pipeline kernel's CTA cluster for an ``[m, n]`` output,
     or None when the other large-M kernels should run it."""
@@ -3188,7 +3274,13 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
             partitioned=k >= _DENSE_MID_M_PARTITIONED_MIN_K,
         )
         return
+    _launch_largem_tiles(A, B, out)
 
+
+def _launch_largem_tiles(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
+    """Store ``A @ B.T`` with the large-M kernel's 128- or 256-row tiles."""
+    m, k = A.shape
+    n = B.shape[0]
     if m >= _LARGEM_WIDE_M and n >= _LARGEM_WIDE_N:
         block_m, block_n = 256, 256
         warp_bases, num_warps = _WARP_BASES_8, 8
@@ -3499,12 +3591,14 @@ def gluon_grouped_mm_a16w16_gfx1250(
 
 __all__ = [
     "use_gluon_largem_gfx1250",
+    "use_gluon_mla_qkv_gate_packed_gfx1250",
     "use_gluon_mm_a16w16_gfx1250",
     "supports_gluon_grouped_mm_a16w16_fp8_gfx1250",
     "gluon_grouped_mm_a16w16_gfx1250",
     "use_gluon_wmma_dense_gfx1250",
     "gluon_mm_a16w16_gfx1250",
     "gluon_mm_a16w16_largem_gfx1250",
+    "gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250",
     "gluon_wmma_tdm_dense_gfx1250",
     "gluon_wmma_tdm_kda_qkvfab_gfx1250",
     "gluon_wmma_tdm_mla_qkv_gate_gfx1250",
