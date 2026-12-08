@@ -1017,7 +1017,11 @@ class FlashInferSamplingBackend(SamplingBackend):
                 self.write_synthetic_outputs(
                     candidates,
                     self.sample_synthetic_targets(
-                        target_probs, synthetic_lengths, final_coins
+                        target_probs,
+                        synthetic_lengths,
+                        pool_indices,
+                        self._seed_pool,
+                        sampling_info.valid_cache_lengths,
                     ),
                     synthetic_lengths,
                     predict,

@@ -2,9 +2,12 @@
 
 An opt-in request can retain head and tail scores from the target model's
 original full-vocabulary logits. The launch configuration fixes the head width
-with `--full-vocab-top-k K` and explicitly selects the block-sum-exp provider with
-`--full-vocab-top-k-solution SOLUTION`. Output logprobs and a blockwise logprob
-order are required. Pipeline parallelism, sharded sampling, synthetic acceptance,
+with `--full-vocab-top-k K`. The kernel registry selects a batch-invariant
+block-sum-exp provider by capability and priority, honoring the standard
+`TOKENSPEED_KERNEL_OVERRIDE_SAMPLING_BLOCK_SUMEXP` override. The former
+`--full-vocab-top-k-solution` launch argument has been removed; remove it from
+existing launch commands. Output logprobs and a blockwise logprob order are
+required. Pipeline parallelism, sharded sampling, synthetic acceptance,
 and synthetic harness output tokens are rejected. Adaptive DSPARK is also rejected
 at startup: its packed target-query rows do not preserve the fixed-width mapping
 used to align binary scores with accepted tokens. Non-adaptive DSPARK and adaptive
@@ -116,16 +119,28 @@ Only integer histogram update order changes; thresholds, gather order, small
 sorts, and floating-point reductions retain their existing operations.
 It is limited to SM90, contiguous FP32 large-vocabulary rows, and tensors whose
 byte offsets fit below 2^31; other inputs retain the Torch implementation.
-Build its optional library **before serving** with the installed Torch ABI:
+The wheel includes the CUDA source, header, and license. Selecting the CUDA leaf
+activates its implementation through the registry during eager startup warmup,
+before CUDA graph capture. Extend warmup scores the target forward's logits too:
+prefill-only workers otherwise never sample during startup. Scoring temporaries
+are discarded before warming the draft model. Torch's extension loader compiles
+into its writable per-user cache (or `TORCH_EXTENSIONS_DIR`) and serializes concurrent builders.
+The library name includes Torch/CUDA versions and source hashes; subsequent
+processes reuse the matching build. Neither package files nor `site-packages`
+need to be writable. The build requires a CUDA toolkit, a C++ compiler, and Ninja.
+A cold load during graph capture is rejected; compilation failures propagate.
+Unsupported Torch versions retain the portable leaves. With full-vocabulary
+output disabled, its leaves are not selected and no scoring build is triggered.
+
+An optional image-build prewarm uses the same loader:
 
 ```bash
-TORCH_CUDA_ARCH_LIST=9.0 python -m tokenspeed_kernel.thirdparty.cuda.full_vocab_scoring
+python -m tokenspeed_kernel.thirdparty.cuda.full_vocab_scoring
 ```
 
-The library identity includes the Torch/CUDA version and source hashes. Missing,
-stale, or unsupported builds do not register the specialized leaf. The forward
-never invokes the compiler. Provider selection remains inside the kernel registry;
-eager and graph execution use the same scoring and row-mask contract.
+To reuse this cache at runtime, make the same extension cache accessible to the
+serving user. Provider selection remains inside the kernel registry; eager and
+graph execution use the same scoring and row-mask contract.
 
 ### Memory footprint
 

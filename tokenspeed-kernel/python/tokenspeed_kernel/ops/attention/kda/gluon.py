@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
@@ -42,12 +44,22 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
+    from tokenspeed_kernel.ops.attention.kda import KdaPrefillCapacity
+
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.decode import (
         kda_retained_verify_fuses_output_norm_gfx950 as _verify_fuses_norm_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.decode import (
         launch_gluon_kda_retained_verify_gfx950 as _retained_verify_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
+        PrefillCapacity as _PrefillCapacity,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
+        PrefillCheckpoints as _PrefillCheckpoints,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
         PrefillConv as _PrefillConv,
@@ -77,17 +89,43 @@ if current_platform().is_amd:
             "dense",
             {torch.float16, torch.bfloat16},
         ),
-        traits={"prefill_conv": frozenset({True})},
+        traits={
+            "prefill_conv": frozenset({True}),
+            # Every kernel reads the live bounds on device.
+            "prefill_capacity": frozenset({True}),
+            "state_checkpoints": frozenset({True}),
+        },
         priority=Priority.SPECIALIZED,
     )
     def gluon_kda_paged_prefill_gfx950(
-        *, conv: KdaPrefillConv | None = None, **kwargs
+        *,
+        capacity: KdaPrefillCapacity | None,
+        state_checkpoints: GdnStateCheckpoints | None,
+        conv: KdaPrefillConv | None = None,
+        **kwargs,
     ) -> KdaPrefillResult:
         """Run specialized gfx950 KDA prefill with V-major state."""
         if conv is not None:
             conv = _PrefillConv(conv.weight, conv.states, conv.blocks, conv.has_history)
+        if capacity is not None:
+            capacity = _PrefillCapacity(capacity.token_capacity, capacity.num_sequences)
+            # The launch is sized by the capacity alone.
+            kwargs["cu_seqlens_cpu"] = None
+        checkpoints = (
+            None
+            if state_checkpoints is None
+            else _PrefillCheckpoints(
+                state_checkpoints.every_n_tokens,
+                state_checkpoints.states,
+                state_checkpoints.cu_starts,
+            )
+        )
         output, final_state = _kda_prefill_impl(
-            **kwargs, conv=conv, warm_variants=is_warming_up()
+            **kwargs,
+            capacity=capacity,
+            checkpoints=checkpoints,
+            conv=conv,
+            warm_variants=is_warming_up(),
         )
         return KdaPrefillResult(out=output, final_state=final_state)
 

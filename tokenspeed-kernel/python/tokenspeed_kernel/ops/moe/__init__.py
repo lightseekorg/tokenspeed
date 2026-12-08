@@ -1620,6 +1620,7 @@ def _fused_router_topk(
         score_function,
         override,
         solution,
+        renormalize=renormalize,
     )
     ShapeCapture.get().record(
         "moe", "router_topk", kernel.name, hidden_states.dtype, fused_traits
@@ -1659,6 +1660,8 @@ def _router_topk_kernel(
     score_function: str,
     override: str | None = None,
     solution: str | None = None,
+    *,
+    renormalize: bool,
 ):
     traits = {
         "tokens": int(hidden_states.shape[0]),
@@ -1666,6 +1669,15 @@ def _router_topk_kernel(
         "hidden": int(hidden_states.shape[1]),
         "top_k": int(top_k),
         "routing_kind": routing_kind,
+        "renormalize": renormalize,
+        "mega_gate_geometry": (
+            hidden_states.shape[0] <= (1 << 20)
+            and 0 < hidden_states.shape[1]
+            and hidden_states.shape[1] % 128 == 0
+            and 0 < gate_weight.shape[0] <= 512
+            and gate_weight.shape[0] % 4 == 0
+            and top_k <= 32
+        ),
         "score_function": score_function,
     }
     kernel = select_kernel(

@@ -18,28 +18,4 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Optional CUDA artifacts must not make ordinary startup depend on a valid build."""
-
-import importlib.util
-import shutil
-from pathlib import Path
-
-import pytest
-from tokenspeed_kernel.thirdparty.cuda import full_vocab_scoring as scoring
-
-
-@pytest.mark.parametrize("manifest", ["{", "null", "[]", "{}", "\udcff"])
-def test_invalid_optional_manifest_is_unavailable(tmp_path, manifest):
-    source = Path(scoring.__file__)
-    copied = tmp_path / source.name
-    shutil.copyfile(source, copied)
-    spec = importlib.util.spec_from_file_location("optional_scoring_artifact", copied)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    library = module._library()
-    library.parent.mkdir(parents=True)
-    library.touch()
-    library.with_suffix(".json").write_bytes(
-        manifest.encode("utf-8", errors="surrogateescape")
-    )
-    assert not module.available()
+"""Vendored portable Triton helpers."""
