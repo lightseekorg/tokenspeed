@@ -461,32 +461,74 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
 
 
 @pytest.mark.parametrize(
-    "vendor,arch,minimum",
+    "vendor,arch,backend,accepted",
     [
-        ("nvidia", (9, 0), 100),
-        ("nvidia", (10, 0), 100),
-        ("amd", (9, 5), 95),
-        ("amd", (9, 4), None),
-        ("amd", (12, 5), None),
+        ("amd", (9, 5), "auto", True),
+        ("amd", (9, 5), "aiter_mxfp8", True),
+        ("amd", (9, 4), "auto", False),
+        ("amd", (12, 5), "auto", False),
+        ("amd", (9, 5), "flashinfer_trtllm", False),
+        ("nvidia", (9, 0), "aiter_mxfp8", False),
+        ("nvidia", (10, 0), "aiter_mxfp8", False),
     ],
 )
-def test_mxfp8_nvfp4_hardware_admission(monkeypatch, vendor, arch, minimum):
+def test_mxfp8_nvfp4_provider_hardware_admission(
+    monkeypatch, tmp_path, vendor, arch, backend, accepted
+):
     from dataclasses import replace
 
-    from tokenspeed_kernel.platform import ArchVersion, current_platform
+    from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
+    from tokenspeed_kernel.selection import NoKernelFoundError
 
-    from tokenspeed.runtime.layers.quantization import mxfp8_nvfp4
+    from tokenspeed.runtime.configs.load_config import LoadConfig
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+    from tokenspeed.runtime.model_loader.loader import _get_quantization_config
 
-    # Only hardware discovery is substituted; use the real quantization config.
-    platform = replace(
-        current_platform(), vendor=vendor, arch_version=ArchVersion(*arch)
+    # Install the provider even for rejection cases so missing dependencies
+    # cannot hide a broken hardware restriction. No expert kernels are run.
+    pytest.importorskip("aiter")
+    config = _tiny_config()
+    config.text_config.intermediate_size = 256
+    config.quantization_config = {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [1, 32],
+        "moe_quant_algo": "NVFP4",
+        "moe_quant_format": "nvfp4-pack-quantized",
+        "group_size": 16,
+    }
+    config.save_pretrained(tmp_path)
+    args = ServerArgs(model=str(tmp_path), device="cpu", dtype="bfloat16")
+    model_config = ModelConfig(
+        model_path=str(tmp_path),
+        model_override_args="{}",
+        dtype="bfloat16",
+        server_args=args,
     )
-    monkeypatch.setattr(mxfp8_nvfp4, "current_platform", lambda: platform)
-    if minimum is None:
-        with pytest.raises(ValueError, match="requires gfx950"):
-            mxfp8_nvfp4.Mxfp8Nvfp4Config.get_min_capability()
-    else:
-        assert mxfp8_nvfp4.Mxfp8Nvfp4Config.get_min_capability() == minimum
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_utils.MoeBackend(backend))
+    original = current_platform()
+    registry = KernelRegistry.get()
+    try:
+        # Substitute only hardware discovery. Exercise the real loader,
+        # model constructor and registry, with meta tensors instead of weights.
+        Platform.override(
+            replace(original, vendor=vendor, arch_version=ArchVersion(*arch))
+        )
+        registry.clear_cache()
+        quant_config = _get_quantization_config(model_config, LoadConfig())
+        if accepted:
+            model = _build_model(monkeypatch, quant_config=quant_config, config=config)
+            assert model.model.layers[3].mlp.experts.plan["apply_kernel_name"] == (
+                "aiter_mxfp8_precomputed_moe_apply"
+            )
+        else:
+            with pytest.raises(NoKernelFoundError, match="moe.*apply"):
+                _build_model(monkeypatch, quant_config=quant_config, config=config)
+    finally:
+        Platform.override(original)
+        registry.clear_cache()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required for norm/RoPE")

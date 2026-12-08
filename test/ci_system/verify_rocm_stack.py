@@ -3,9 +3,7 @@
 
 import importlib
 import importlib.metadata
-import importlib.util
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -112,58 +110,7 @@ def _verify_mooncake(requirements_path: str) -> list[str]:
     return errors
 
 
-def configure_rocm_runtime(torch_lib: Path, runtime_dir: Path) -> str:
-    """Resolve versioned HIP/HSA names to the libraries shipped with Torch.
-
-    Source-built extensions request SONAMEs, while ROCm Torch wheels can ship
-    only unversioned filenames. Without aliases the loader can bring in a
-    second runtime from the system SDK before Torch is imported. Environments
-    using a unified SDK (including TheRock) need no aliases when Torch bundles
-    neither library. Return the library search path for a new subprocess.
-    """
-    libraries = [torch_lib / name for name in ("libamdhip64.so", "libhsa-runtime64.so")]
-    if not any(library.is_file() for library in libraries):
-        return ""
-    aliases: dict[str, Path] = {}
-    for library in libraries:
-        dynamic = subprocess.run(
-            ["readelf", "-d", str(library)],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        match = re.search(r"\(SONAME\).*\[([^]]+)\]", dynamic)
-        if (
-            match is None
-            or re.fullmatch(rf"{re.escape(library.name)}\.[0-9]+", match[1]) is None
-        ):
-            raise ValueError(f"{library}: expected a versioned HIP/HSA SONAME")
-        # Use the actual ABI major, never an alias to a different HIP version.
-        aliases[library.name] = library.resolve()
-        aliases[match[1]] = library.resolve()
-    aliases["torch"] = torch_lib.resolve()
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    for name, target in aliases.items():
-        alias = runtime_dir / name
-        if alias.is_symlink() and alias.resolve() == target:
-            continue
-        alias.symlink_to(target)
-    return f"{runtime_dir}:{runtime_dir / 'torch'}"
-
-
-def _installed_rocm_runtime(runtime_dir: Path) -> str:
-    spec = importlib.util.find_spec("torch")
-    if spec is None or spec.origin is None:
-        raise RuntimeError(
-            "Torch must be installed before configuring the ROCm runtime"
-        )
-    return configure_rocm_runtime(Path(spec.origin).parent / "lib", runtime_dir)
-
-
 def main(argv: list[str]) -> int:
-    if len(argv) == 3 and argv[1] == "runtime":
-        print(_installed_rocm_runtime(Path(argv[2])))
-        return 0
     if len(argv) == 4 and argv[1] == "mi450-sdk":
         errors = _verify_mi450_sdk(argv[2], argv[3])
     elif len(argv) == 5 and argv[1] == "torch":
@@ -175,8 +122,7 @@ def main(argv: list[str]) -> int:
             "usage: verify_rocm_stack.py mi450-sdk <uv-version> <rocm-version>\n"
             "   or: verify_rocm_stack.py torch <torch-version> "
             "<torchvision-version> <device-requirement>\n"
-            "   or: verify_rocm_stack.py mooncake <rocm-thirdparty.txt>\n"
-            "   or: verify_rocm_stack.py runtime <alias-directory>",
+            "   or: verify_rocm_stack.py mooncake <rocm-thirdparty.txt>",
             file=sys.stderr,
         )
         return 2

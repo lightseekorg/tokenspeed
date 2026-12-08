@@ -15,7 +15,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import warnings
 from pathlib import Path
@@ -2062,38 +2061,11 @@ def execute_task(
             stop_server(server_process)
         server_process = None
 
-    rocm_runtime_dir: tempfile.TemporaryDirectory | None = None
-
     def _run_task_stages() -> None:
-        nonlocal rocm_runtime_dir, server_process, server_log_path
+        nonlocal server_process, server_log_path
         nonlocal eval_score_check, eval_accept_rate, stages_run, command_results
-        runtime_prepared = False
         for stage_name, stage_payload in stages:
             stages_run.append(stage_name)
-            if (
-                is_amd_runner(runner)
-                and not external_server
-                and not runtime_prepared
-                and stage_name != "install"
-            ):
-                # Install stages may replace Torch. Resolve its runtime only
-                # afterwards, and pass the path to all test/server subprocesses.
-                if rocm_runtime_dir is None:
-                    rocm_runtime_dir = tempfile.TemporaryDirectory(prefix="ts-rocm-")
-                runtime_result = shell_run(
-                    "python3 test/ci_system/verify_rocm_stack.py runtime "
-                    f"{shlex.quote(rocm_runtime_dir.name)}",
-                    env=runner_env,
-                    cwd=repo_root,
-                    dry_run=dry_run,
-                )
-                library_path = runtime_result["output"].strip()
-                if library_path:
-                    inherited = runner_env.get("LD_LIBRARY_PATH", "")
-                    runner_env["LD_LIBRARY_PATH"] = (
-                        f"{library_path}:{inherited}" if inherited else library_path
-                    )
-                runtime_prepared = True
             if stage_name == "server":
                 ready = dict(stage_payload["ready"])
                 server_command = stage_payload["command"]
@@ -2238,8 +2210,6 @@ def execute_task(
             cleanup_runner(runner_env, repo_root, dry_run, pgm)
         if enable_perf_diagnostics:
             run_perf_diagnostics("after cleanup", runner_env, repo_root, dry_run)
-        if rocm_runtime_dir is not None:
-            rocm_runtime_dir.cleanup()
 
     if error is None:
         try:

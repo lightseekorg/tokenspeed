@@ -32,7 +32,6 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
-from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
@@ -48,6 +47,10 @@ _EXPERT_GLOBAL_SCALE_NAMES = {
 
 class Mxfp8Nvfp4Config(Mxfp8Config):
     """MXFP8 config whose routed experts resolve to NVFP4.
+
+    Inherit MXFP8's common loader baseline. The selected expert kernel owns
+    hardware eligibility and NVFP4 weight preparation; checkpoint storage
+    alone does not require native NVFP4 arithmetic.
 
     Args:
         activation_scheme: MXFP8 activation quantization scheme.
@@ -77,17 +80,6 @@ class Mxfp8Nvfp4Config(Mxfp8Config):
     @classmethod
     def get_name(cls) -> str:
         return "mxfp8_nvfp4"
-
-    @classmethod
-    def get_min_capability(cls) -> int:
-        platform = current_platform()
-        if platform.is_amd:
-            if not platform.is_cdna4:
-                raise ValueError("MXFP8/NVFP4 execution on AMD requires gfx950")
-            # NVFP4 is checkpoint storage here. The selected AMD expert provider
-            # converts it to MXFP8 at load time; dense projections remain MXFP8.
-            return 95
-        return 100  # Native NVFP4 execution requires Blackwell.
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Mxfp8Nvfp4Config:

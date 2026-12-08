@@ -19,6 +19,9 @@ Before you start, complete the following preparations:
 
 For checkpoints that declare `quant_method: mxfp8` with
 `moe_quant_algo: NVFP4`, TokenSpeed automatically selects `mxfp8_nvfp4`.
+The configuration uses the common MXFP8 loader baseline; the kernel registry
+checks the selected expert provider's hardware and operation requirements
+during model construction, before checkpoint weights are loaded.
 On Blackwell, projections use MXFP8 and routed experts use NVFP4. On AMD
 gfx950, the optional `aiter_mxfp8` provider converts stored NVFP4 experts to
 MXFP8 once at load time.
