@@ -201,3 +201,152 @@ def test_mooncake_accepts_the_kernel_rocm_pin(tmp_path):
     result = run_checker(tmp_path, "mooncake", str(KERNEL_ROCM_REQUIREMENTS))
 
     assert result.returncode == 0, result.stderr
+
+
+def build_shared_library(path: Path, soname: str, value: int) -> None:
+    subprocess.run(
+        [
+            "cc",
+            "-shared",
+            "-fPIC",
+            "-x",
+            "c",
+            "-",
+            f"-Wl,-soname,{soname}",
+            "-o",
+            str(path),
+        ],
+        input=f"int runtime_version(void) {{ return {value}; }}\n",
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize("hip_major", [6, 7])
+def test_rocm_runtime_aliases_load_the_bundled_objects(tmp_path, hip_major):
+    from verify_rocm_stack import configure_rocm_runtime
+
+    torch_lib = tmp_path / "torch-lib"
+    torch_lib.mkdir()
+    system_lib = tmp_path / "system-lib"
+    system_lib.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    names = [("libamdhip64.so", str(hip_major)), ("libhsa-runtime64.so", "1")]
+    for name, major in names:
+        build_shared_library(torch_lib / name, f"{name}.{major}", 42)
+        build_shared_library(system_lib / f"{name}.{major}", f"{name}.{major}", 99)
+    library_path = configure_rocm_runtime(torch_lib, runtime_dir)
+    # Repeated setup must preserve the aliases; a versioned load and Torch's
+    # absolute load must refer to the same object, not the system's second copy.
+    assert configure_rocm_runtime(torch_lib, runtime_dir) == library_path
+    for name, major in names:
+        script = (
+            "import ctypes\n"
+            f"versioned = ctypes.CDLL('{name}.{major}')\n"
+            f"bundled = ctypes.CDLL({str(torch_lib / name)!r})\n"
+            "assert versioned.runtime_version() == 42\n"
+            "assert versioned._handle == bundled._handle\n"
+        )
+        subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "LD_LIBRARY_PATH": f"{library_path}:{system_lib}"},
+            check=True,
+        )
+    other_major = 6 if hip_major == 7 else 7
+    assert not (runtime_dir / f"libamdhip64.so.{other_major}").exists()
+
+
+def test_rocm_runtime_leaves_unified_sdk_environment_unchanged(tmp_path):
+    from verify_rocm_stack import configure_rocm_runtime
+
+    runtime_dir = tmp_path / "runtime"
+    assert configure_rocm_runtime(tmp_path / "torch-lib", runtime_dir) == ""
+    assert not runtime_dir.exists()
+
+
+def test_rocm_runtime_rejects_incomplete_bundle(tmp_path):
+    from verify_rocm_stack import configure_rocm_runtime
+
+    torch_lib = tmp_path / "torch-lib"
+    torch_lib.mkdir()
+    build_shared_library(torch_lib / "libamdhip64.so", "libamdhip64.so.7", 42)
+    with pytest.raises(subprocess.CalledProcessError):
+        configure_rocm_runtime(torch_lib, tmp_path / "runtime")
+
+
+def test_rocm_runtime_rejects_unexpected_soname(tmp_path):
+    from verify_rocm_stack import configure_rocm_runtime
+
+    torch_lib = tmp_path / "torch-lib"
+    torch_lib.mkdir()
+    build_shared_library(torch_lib / "libamdhip64.so", "libwrong.so.7", 42)
+    with pytest.raises(ValueError, match="expected a versioned HIP/HSA SONAME"):
+        configure_rocm_runtime(torch_lib, tmp_path / "runtime")
+
+
+@pytest.mark.parametrize("ut_exit_code", [0, 1])
+@pytest.mark.parametrize("runner", ["amd-mi35x-1gpu-test", "b200-1gpu"])
+def test_pipeline_configures_runtime_after_install_and_cleans_up(
+    tmp_path, ut_exit_code, runner
+):
+    import json
+    import shutil
+
+    import pipeline
+    import yaml
+
+    helper = tmp_path / "test/ci_system/verify_rocm_stack.py"
+    helper.parent.mkdir(parents=True)
+    shutil.copyfile(CHECKER, helper)
+    bundle = tmp_path / "bundle"
+    prepared = tmp_path / "prepared"
+    (prepared / "torch/lib").mkdir(parents=True)
+    (prepared / "torch/__init__.py").touch()
+    for name, major in [("libamdhip64.so", "7"), ("libhsa-runtime64.so", "1")]:
+        build_shared_library(prepared / "torch/lib" / name, f"{name}.{major}", 42)
+    # The install stage creates Torch; configuring its runtime before that
+    # stage or only exporting from the install subprocess cannot pass this test.
+    inherited = str(tmp_path / "inherited")
+    load_checks = (
+        "assert ctypes.CDLL('libamdhip64.so.7').runtime_version() == 42\n"
+        "assert ctypes.CDLL('libhsa-runtime64.so.1').runtime_version() == 42\n"
+        if runner.startswith("amd-")
+        else f"assert os.environ['LD_LIBRARY_PATH'] == {inherited!r}\n"
+    )
+    (tmp_path / "check_runtime.py").write_text(
+        "import ctypes, os, pathlib, sys\n"
+        "pathlib.Path('library-path.txt').write_text(os.environ['LD_LIBRARY_PATH'])\n"
+        f"{load_checks}"
+        f"sys.exit({ut_exit_code})\n"
+    )
+    task = {
+        "api_version": "ci.tokenspeed.io/v1",
+        "name": "rocm-runtime",
+        "type": "ut",
+        "workflow_stage": "unit-test",
+        "triggers": ["manual"],
+        "runner": {"labels": [runner]},
+        "env": {
+            "PYTHONPATH": str(bundle),
+            "SLURM_JOB_ID": tmp_path.name,
+            "LD_LIBRARY_PATH": inherited,
+        },
+        "install": ["cp -r prepared bundle"],
+        "ut": {"commands": ["python3 check_runtime.py"]},
+    }
+    (tmp_path / "task.yaml").write_text(yaml.safe_dump(task))
+    result_json = tmp_path / "result.json"
+    result = pipeline.execute_task(
+        config="task.yaml",
+        runner=runner,
+        work_dir=str(tmp_path),
+        dry_run=False,
+        print_plan=False,
+        result_json=str(result_json),
+        setup_mode="slurm",
+    )
+    assert result == ut_exit_code, result_json.read_text()
+    assert json.loads(result_json.read_text())["ok"] == (ut_exit_code == 0)
+    library_path = (tmp_path / "library-path.txt").read_text()
+    assert not Path(library_path.split(":")[0]).exists()
