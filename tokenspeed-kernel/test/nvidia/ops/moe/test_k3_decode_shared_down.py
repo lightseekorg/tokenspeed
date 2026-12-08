@@ -54,8 +54,10 @@ def _randn(*shape: int, std: float, seed: int) -> torch.Tensor:
 
 
 def _push(h: torch.Tensor, maps: torch.Tensor, ctas: int) -> torch.Tensor:
-    """Every peer's RS mailbox after ``SharedDown`` on ``ctas`` CTAs pushed ``h``'s
-    down rows (unwritten slots stay NaN)."""
+    """Push ``h``'s down rows on ``ctas`` CTAs and return every peer's mailbox.
+
+    Unwritten mailbox slots stay NaN.
+    """
     import cutlass
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common import host
     from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe import shared, tail_runtime
