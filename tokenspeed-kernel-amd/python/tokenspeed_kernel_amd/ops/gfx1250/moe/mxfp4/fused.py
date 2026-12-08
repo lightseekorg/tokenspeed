@@ -1764,6 +1764,188 @@ def gluon_mxfp_combine(
     return out
 
 
+def _has_prefill_weight_launch(w: Any) -> bool:
+    """Whether ``matmul`` takes ``w`` as it is: an FP4 expert weight with
+    unit K stride, which :class:`_PrefillWeightLaunch` describes."""
+    return (
+        isinstance(w, torch.Tensor)
+        and w.dtype == torch.uint8
+        and w.ndim == 3
+        and w.stride(-2) == 1
+    )
+
+
+class _PrefillWeightLaunch:
+    """The weight's part of ``matmul``'s launch with a preshuffled scale.
+
+    ``matmul`` wraps the weight and its scale anew on every call, and a host
+    building a prefill MoE layer's launches that way takes longer than the GPU
+    runs them. This part is built by the same steps once, kept on the weight
+    tensor, and holds no reference to the weight.
+    """
+
+    def __init__(self, w: torch.Tensor, w_scale: torch.Tensor | Tensor) -> None:
+        b = wrap_torch_tensor(w, dtype=FP4)
+        self.w_scale = w_scale
+        self.strides = tuple(_canonicalize_storage(b.storage, 3).data.stride())
+        self.k = int(w.shape[-2]) * 2
+        self.n = int(w.shape[-1])
+        self.kplane_rows = int(getattr(w, "kplane_rows", 0))
+        self.kplane_bytes = int(getattr(w, "kplane_bytes", 0))
+        scale = _as_tensor(w_scale)
+        scale.storage.data = scale.storage.data.view(torch.uint8)
+        scale.dtype = torch.uint8
+        self.scale = _mark_scale_preshuffled(scale, True)
+        scale_strides = tuple(scale.stride())
+        self.scale_strides = (0,) * (3 - len(scale_strides)) + scale_strides
+        self.swizzle = scale.storage.layout.name
+        self.upcast = should_upcast_indices(b)
+
+
+def _prefill_weight_launch(
+    w: torch.Tensor, w_scale: torch.Tensor | Tensor
+) -> _PrefillWeightLaunch:
+    launch = getattr(w, "_gfx1250_prefill_launch", None)
+    if launch is None or launch.w_scale is not w_scale:
+        launch = _PrefillWeightLaunch(w, w_scale)
+        w._gfx1250_prefill_launch = launch
+    return launch
+
+
+def _launch_prefill_matmul(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor | Tensor,
+    a_ragged_metadata: RaggedTensorMetadata,
+    *,
+    gather_indx: torch.Tensor | None = None,
+    scatter_indx: torch.Tensor | None = None,
+    fused_activation: FusedActivation | None = None,
+    x_global_scale: torch.Tensor | float | None,
+    y_global_scale: torch.Tensor | float | None = None,
+    out_dtype: torch.dtype | None,
+    block_m: int | None,
+    block_n: int,
+    block_k: int,
+    num_warps: int,
+    num_buffers: int,
+    xcd_swizzle: int,
+    group_m: int = 8,
+) -> torch.Tensor:
+    """The launch ``matmul`` makes for a ragged prefill GEMM of a 2-D ``x``
+    with an FP4 ``w`` (see :func:`_has_prefill_weight_launch`), a preshuffled
+    ``w_scale``, no bias and the baseline schedule. Only the arguments that
+    change per call are built here, so the host spends a few microseconds
+    where ``matmul`` and its wrappers spend tens."""
+    weight = _prefill_weight_launch(w, w_scale)
+    (
+        do_swiglu,
+        swiglu_alpha,
+        swiglu_limit,
+        swiglu_beta,
+        do_situ,
+        situ_beta,
+        situ_linear_beta,
+        activation_reduction_n,
+    ) = _activation_config(fused_activation)
+    gather_indx = _index_tensor(gather_indx, "src_indx")
+    scatter_indx = _index_tensor(scatter_indx, "dst_indx")
+    M = int(x.shape[-2] if gather_indx is None else gather_indx.shape[0])
+    K = int(x.shape[-1])
+    N = weight.n
+    if K != weight.k:
+        raise ValueError(f"K mismatch: activation K={K} vs weight K={weight.k}")
+    if weight.kplane_rows and (
+        weight.kplane_rows != N
+        or weight.kplane_bytes != block_k // 2
+        or K % block_k
+        or N % block_n
+    ):
+        raise ValueError(
+            f"K-plane weights with {weight.kplane_bytes}-byte planes of "
+            f"{weight.kplane_rows} rows need block_k covering one plane and whole "
+            f"K and N tiles; got N={N}, K={K}, block_n={block_n}, block_k={block_k}"
+        )
+    n_slices = a_ragged_metadata.n_slices
+    if block_m is None:
+        block_m = _resolve_block_m(False, M, n_slices)
+    if out_dtype is None:
+        out_dtype = x.dtype if x.dtype.is_floating_point else torch.bfloat16
+    y_rows = int(scatter_indx.shape[0] if scatter_indx is not None else M)
+    out_base = torch.empty(
+        (1, y_rows, N // activation_reduction_n), device=x.device, dtype=out_dtype
+    )
+    out_matmul = out_base[None, :, :, :]
+    grid_m = a_ragged_metadata.n_blocks(n_slices, M, block_m)
+    grid_n = triton.cdiv(N, block_n)
+    index_bits = select_tdm_index_width_bits(
+        gather_input_rows=None if gather_indx is None else int(x.shape[-2]),
+        scatter_writeback_rows=None if scatter_indx is None else y_rows,
+    )
+    _matmul[(grid_m * grid_n,)](
+        out_base,
+        *out_matmul.stride(),
+        _as_scalar_scale(y_global_scale, "y_global_scale", x.device),
+        None,
+        None,
+        _as_scalar_scale(x_global_scale, "x_global_scale", x.device),
+        x,
+        0,
+        *x.stride(),
+        None,
+        None,
+        None,
+        None,
+        w,
+        *weight.strides,
+        True,
+        weight.scale,
+        *weight.scale_strides,
+        None,
+        None,
+        M,
+        N,
+        K,
+        K,
+        gather_indx,
+        scatter_indx,
+        None if scatter_indx is None else scatter_indx.shape[0],
+        "M",
+        *ragged_metadata_fields(a_ragged_metadata, block_m),
+        *(None,) * 6,
+        1,
+        grid_m,
+        grid_n,
+        do_swiglu,
+        swiglu_alpha,
+        swiglu_limit,
+        swiglu_beta,
+        do_situ,
+        situ_beta,
+        situ_linear_beta,
+        activation_reduction_n,
+        n_slices,
+        block_m,
+        block_n,
+        block_k,
+        group_m,
+        xcd_swizzle,
+        SWIZZLE_MX_SCALE=weight.swizzle,
+        EVEN_K=(K % block_k == 0),
+        UPCAST_INDICES=weight.upcast or should_upcast_indices(x, out_matmul),
+        INDEX_TYPE=gl.int16 if index_bits == 16 else gl.int32,
+        NUM_BUFFERS=num_buffers,
+        SCALE_BLOCK=32,
+        SCHEDULE="baseline",
+        PINGPONG=False,
+        NUM_WARPS=num_warps,
+        PARTIAL_TDM=False,
+        W_KPLANE_ROWS=weight.kplane_rows,
+        num_warps=num_warps,
+    )
+    return out_base[0]
+
+
 @triton.jit
 def _fp8_quantize_kernel(
     x_ptr,
@@ -3724,6 +3906,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             f"'swiglu', or 'situ', got {activation!r}"
         )
     gate_up_block_m = down_block_m = block_m
+    cached_weight_launch = False
     if decode:
         gate_up_tiles = decode_tile_config(int(hidden_states.shape[-1]))
         # The down projection reduces over the activation's half of W13's N.
@@ -3766,6 +3949,19 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                         down_block_m = 32
                     if topk_ids.numel() < small_gate_up_rows * num_experts:
                         gate_up_block_m = 32
+                # These shapes launch their prefill GEMMs from the weights'
+                # cached part of the launch. Kimi K3 TP8 MoE layer, host time
+                # per eager call through matmul vs cached: 2048 tokens 317 vs
+                # 215 us, 8192 322 vs 217; back-to-back eager layers, which
+                # the host bounds below about 4096 tokens: 2048 323 vs 230.
+                cached_weight_launch = (
+                    block_m is None
+                    and not partial_tdm
+                    and w13_bias is None
+                    and w2_bias is None
+                    and _has_prefill_weight_launch(w13_weight)
+                    and _has_prefill_weight_launch(w2_weight)
+                )
         else:
             gate_up_tiles = _PREFILL_MXFP4_ACTIVATION_GATE_UP_TILES
             down_tiles = _PREFILL_MXFP4_ACTIVATION_DOWN_TILES
@@ -3844,6 +4040,20 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 decode=decode,
                 exact_activation=exact_wp_gate_up,
             )
+        elif cached_weight_launch:
+            intermediate = _launch_prefill_matmul(
+                x_fp8,
+                w13_weight,
+                w13_mx_scale,
+                ragged_metadata,
+                gather_indx=gather_indx,
+                fused_activation=fused_activation,
+                x_global_scale=w13_weight.act_scale,
+                y_global_scale=w2_weight.act_scale,
+                out_dtype=torch.float8_e4m3fn,
+                block_m=gate_up_block_m,
+                **gate_up_tiles,
+            )
         else:
             intermediate = gluon_mxfp_ragged_matmul(
                 x_fp8,
@@ -3873,6 +4083,18 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             x_global_scale=w2_weight.act_scale,
             out_dtype=out_dtype,
             decode=decode,
+        )
+    elif cached_weight_launch:
+        flat = _launch_prefill_matmul(
+            intermediate,
+            w2_weight,
+            w2_mx_scale,
+            ragged_metadata,
+            scatter_indx=scatter_indx,
+            x_global_scale=w2_weight.act_scale,
+            out_dtype=out_dtype,
+            block_m=down_block_m,
+            **down_tiles,
         )
     else:
         flat = gluon_mxfp_combine(

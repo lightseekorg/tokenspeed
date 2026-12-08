@@ -667,6 +667,92 @@ def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
     torch.testing.assert_close(updated, default, atol=0, rtol=0)
 
 
+def _record_matmul_launches(patch: pytest.MonkeyPatch) -> list:
+    launches: list = []
+    kernel = fused._matmul
+
+    class RecordingKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled = kernel[grid](*args, **kwargs)
+                launches.append((grid, args, kwargs, compiled))
+                return compiled
+
+            return launch
+
+    patch.setattr(fused, "_matmul", RecordingKernel())
+    return launches
+
+
+def _launch_signature(launches: list) -> list:
+    """The launches with each buffer named by its dtype and first use, so runs
+    passing the same buffers in the same places compare equal."""
+    buffers: dict[int, int] = {}
+
+    def name(arg):
+        if not hasattr(arg, "data_ptr"):
+            return arg
+        return str(arg.dtype), buffers.setdefault(arg.data_ptr(), len(buffers))
+
+    return [
+        (
+            grid,
+            [name(arg) for arg in args],
+            {key: name(arg) for key, arg in kwargs.items()},
+            compiled,
+        )
+        for grid, args, kwargs, compiled in launches
+    ]
+
+
+# The shapes in _PREFILL_FP8_SHAPE_TILES launch their prefill GEMMs from the
+# weights' cached part of the launch instead of through matmul: the same
+# compiled kernels with the same arguments.
+@pytest.mark.parametrize("num_tokens", [32, 65])
+def test_kimi_k3_tp_situ_cached_prefill_launch_matches_matmul_gfx1250(
+    monkeypatch: pytest.MonkeyPatch,
+    num_tokens: int,
+) -> None:
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(
+        num_tokens
+    )
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    original_matmul = fused.matmul
+
+    def apply(shape_tiles: dict) -> tuple[torch.Tensor, int, list]:
+        matmuls: list = []
+
+        def counting_matmul(*args, **kwargs):
+            matmuls.append(kwargs["block_m"])
+            return original_matmul(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fused, "_PREFILL_FP8_SHAPE_TILES", shape_tiles)
+            patch.setattr(fused, "matmul", counting_matmul)
+            launches = _record_matmul_launches(patch)
+            out = kernel_moe_apply(
+                plan,
+                hidden_states,
+                module,
+                router_logits,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+            ).clone()
+        return out, len(matmuls), _launch_signature(launches)
+
+    generic, generic_matmuls, generic_launches = apply({})
+    cached, cached_matmuls, cached_launches = apply(
+        {(16, 3584, 384, 16, True): ({}, {}, 0, 0)}
+    )
+    torch.cuda.synchronize()
+    assert (generic_matmuls, cached_matmuls) == (2, 0)
+    assert len(cached_launches) == 2
+    assert cached_launches == generic_launches
+    assert torch.count_nonzero(generic).item() > 0
+    torch.testing.assert_close(cached, generic, atol=0, rtol=0)
+
+
 # Up to 20 routed rows per expert the SiTU apply runs the decode GEMMs, which
 # write the bits of the prefill GEMMs.
 def test_kimi_k3_tp_situ_decode_cut_matches_prefill_gfx1250(
