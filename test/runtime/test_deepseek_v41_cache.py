@@ -5861,9 +5861,9 @@ def _run_swa_prefill_layer0(
     swa,
     meta,
     *,
-    swa_rope_cache=None,
-    swa_norm_weight=None,
-    swa_norm_eps=0.0,
+    swa_rope_cache,
+    swa_norm_weight,
+    swa_norm_eps,
 ):
     """Run layer-0 SWA prefill forward_v41 for direct vs. indirect parity."""
     return backend.forward_v41(
@@ -5886,83 +5886,111 @@ def _run_swa_prefill_layer0(
     )
 
 
+# Exactly representable in BF16 and far outside the quantized key range, so a
+# workspace row still holding it was not written by the forward.
+_PREFILL_WORKSPACE_SENTINEL = 2.0**14
+
+
+def _sorted_rows(rows):
+    raw = rows.contiguous().view(torch.uint8).reshape(rows.shape[0], -1).cpu()
+    return sorted(row.numpy().tobytes() for row in raw)
+
+
+def _assert_prefill_workspace_holds(backend, expected):
+    """Assert the forward wrote exactly ``expected`` key rows, in any order.
+
+    The caller fills the workspace with the sentinel before the forward.
+    """
+    workspace = backend._prefill_kv
+    written = workspace[workspace.ne(_PREFILL_WORKSPACE_SENTINEL).any(dim=1)]
+    assert written.shape[0] == expected.shape[0]
+    assert _sorted_rows(written) == _sorted_rows(expected)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_prefill_direct_prefix_and_current_match_indirect_gathering():
     """Single-batch prefix/current direct writes match indirect gather."""
     backend = _backend("cuda", 2)
     tables = _tables("cuda")
     torch.manual_seed(71)
+    fmt = backend.swa_format
+
+    def stored(rows):
+        # Keys as the cache stores and attention reads them.
+        return dsv41.cache_unpack(dsv41.cache_pack(rows, fmt, None), fmt, None)
 
     # First populate caches with initial chunk [9, 5] (no prefixes).
     init_meta = _extend(backend, tables, [9, 5], [0, 0], [0, 0], [17, 11])
     q_init = torch.randn(14, 2, 512, device="cuda", dtype=torch.bfloat16)
     swa_init = torch.randn(14, 512, device="cuda", dtype=torch.bfloat16)
-    plan_init = backend._swa_query_plan(
-        init_meta.positions,
-        init_meta.request_indices,
-        ForwardMode.EXTEND,
-        query_shard=None,
+    _run_swa_prefill_layer0(
+        backend,
+        q_init,
+        swa_init,
+        init_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
     )
-    layout_init = backend._prefill_layout(plan_init, -1, ForwardMode.EXTEND)
-    assert plan_init.prefix_slots.numel() == 0
-    assert len(layout_init.batches) == 1
-    assert layout_init.batches[0].direct_current == (14, 0, 14)
-
-    _run_swa_prefill_layer0(backend, q_init, swa_init, init_meta)
 
     # Continue both requests with prefixes [9, 5] and new lengths [8, 6].
     cont_meta = _extend(backend, tables, [8, 6], [9, 5], [0, 0], _final([8, 6], [9, 5]))
     q_cont = torch.randn(14, 2, 512, device="cuda", dtype=torch.bfloat16)
     swa_cont = torch.randn(14, 512, device="cuda", dtype=torch.bfloat16)
-    plan_cont = backend._swa_query_plan(
-        cont_meta.positions,
-        cont_meta.request_indices,
-        ForwardMode.EXTEND,
-        query_shard=None,
-    )
-    layout_cont = backend._prefill_layout(plan_cont, -1, ForwardMode.EXTEND)
-    assert len(layout_cont.batches) == 1
-    assert len(layout_cont.batches[0].prefix_spans) == 2
-    assert layout_cont.batches[0].direct_current is None
+    stored_init, stored_cont = stored(swa_init), stored(swa_cont)
 
-    # Compare direct prefix gather against forced multi-batch indirect gather.
+    # Compare the single-batch direct prefix gather against a forced
+    # multi-batch indirect gather.
     saved_swa = backend.cache_pool.swa(0).clone()
     orig_rows = backend._prefill_kv_rows
     assert orig_rows >= 28
     backend._prefill_layouts.clear()
-    direct_out = _run_swa_prefill_layer0(backend, q_cont, swa_cont, cont_meta)
-    # Each request's old prefix lands in its workspace span, read from the
-    # cache before this step's rows were scattered.
-    for prefix_slots, dst_start, dst_stop in layout_cont.batches[0].prefix_spans:
-        torch.testing.assert_close(
-            backend._prefill_kv[dst_start:dst_stop],
-            dsv41.cache_gather(saved_swa, prefix_slots, backend.swa_format, None),
-            rtol=0,
-            atol=0,
-        )
+    backend._prefill_kv.fill_(_PREFILL_WORKSPACE_SENTINEL)
+    direct_out = _run_swa_prefill_layer0(
+        backend,
+        q_cont,
+        swa_cont,
+        cont_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+    )
+    # The workspace holds every request's old prefix keys, read from the cache
+    # before this step's rows were scattered, plus this step's keys.
+    _assert_prefill_workspace_holds(backend, torch.cat((stored_init, stored_cont)))
 
     backend.cache_pool.swa(0).copy_(saved_swa)
     backend._prefill_layouts.clear()
     backend._prefill_kv_rows = 20  # Forces 2 batches -> generic indirect gather.
-    indirect_out = _run_swa_prefill_layer0(backend, q_cont, swa_cont, cont_meta)
+    indirect_out = _run_swa_prefill_layer0(
+        backend,
+        q_cont,
+        swa_cont,
+        cont_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+    )
     torch.testing.assert_close(direct_out, indirect_out, rtol=0, atol=0)
 
-    # Single-request continuation enables BOTH direct_prefix and direct_current.
+    # A single-request continuation reads its prefix and writes its current
+    # keys straight into the workspace.
     backend.cache_pool.swa(0).copy_(saved_swa)
     backend._prefill_layouts.clear()
     backend._prefill_kv_rows = orig_rows
     single_meta = _extend(backend, tables, [8], [9], [0], [17])
-    plan_single = backend._swa_query_plan(
-        single_meta.positions,
-        single_meta.request_indices,
-        ForwardMode.EXTEND,
-        query_shard=None,
-    )
-    layout_single = backend._prefill_layout(plan_single, -1, ForwardMode.EXTEND)
-    assert len(layout_single.batches[0].prefix_spans) == 1
-    assert layout_single.batches[0].direct_current == (8, 9, 17)
+    backend._prefill_kv.fill_(_PREFILL_WORKSPACE_SENTINEL)
     direct_single = _run_swa_prefill_layer0(
-        backend, q_cont[:8], swa_cont[:8], single_meta
+        backend,
+        q_cont[:8],
+        swa_cont[:8],
+        single_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+    )
+    _assert_prefill_workspace_holds(
+        backend, torch.cat((stored_init[:9], stored_cont[:8]))
     )
     torch.testing.assert_close(direct_single, indirect_out[:8], rtol=0, atol=0)
 

@@ -1906,7 +1906,9 @@ class DeepseekV41Attention(nn.Module):
         weights remain available for distributed attention and the indexer.
 
         Refresh existing buffers in place after weight updates: captured graphs
-        retain them. Q's latent norm and the indexer's projections stay canonical.
+        retain them. On ratio-1 layers this also refreshes the fused copy of
+        compressor.wkv and indexer.weights_proj; Q's latent norm and the
+        indexer's other projections stay canonical.
         """
         self.prepare_wkv_weights_proj()
         if (
