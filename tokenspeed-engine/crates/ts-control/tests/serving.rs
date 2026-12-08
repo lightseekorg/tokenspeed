@@ -152,13 +152,7 @@ enum Tiers {
 /// shard, so the Device keeps 512 usable Full blocks (64 on
 /// `HostL2WriteBackForcedRetraction`) and a tier with Host pages 1024, the
 /// counts the tests' numbers rely on.
-fn new_scheduler(
-    tiers: Tiers,
-    role: Role,
-    kv_shard_count: usize,
-    enable_kv_cache_events: bool,
-    setup: &Setup,
-) -> Scheduler {
+fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup) -> Scheduler {
     interpreter();
     let device_pages = setup.device_pages.unwrap_or(513);
     let resident_requests = setup.resident_requests.unwrap_or(8);
@@ -221,7 +215,7 @@ fn new_scheduler(
     } else {
         "False"
     };
-    let kv_events = if enable_kv_cache_events {
+    let kv_events = if setup.enable_kv_cache_events {
         "True"
     } else {
         "False"
@@ -2096,6 +2090,8 @@ struct Setup {
     kv_events_endpoint: Option<String>,
     /// Optional ROUTER replay endpoint paired with `kv_events_endpoint`.
     kv_events_replay_endpoint: Option<String>,
+    /// Derived per-rank `SchedulerConfig.enable_kv_cache_events` toggle.
+    enable_kv_cache_events: bool,
 }
 
 type SharedScheduler = Arc<parking_lot::Mutex<Scheduler>>;
@@ -2213,7 +2209,7 @@ fn run_rank<F: Frontend>(
         layout,
         tiers,
         mut config,
-        setup,
+        mut setup,
         mesh_listener,
         addresses,
         scheduler_observer,
@@ -2222,6 +2218,9 @@ fn run_rank<F: Frontend>(
     let (world, tp_size, num_engines) = layout.sizes();
     let mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
     let tp_first = rank / tp_size * tp_size;
+    let kv_events_active = setup.kv_events_endpoint.is_some() && rank == tp_first;
+    config.kv_events = kv_events_active;
+    setup.enable_kv_cache_events = kv_events_active;
     let replica = Group::new(1, (tp_first..tp_first + tp_size).collect(), rank).unwrap();
     let dp = (num_engines > 1).then(|| Group::new(0, (0..world).collect(), rank).unwrap());
     let role = setup.pd.as_ref().map_or(Role::Plain, |pd| pd.role);
@@ -2234,13 +2233,10 @@ fn run_rank<F: Frontend>(
     } else {
         tiers
     };
-    let kv_events_active = setup.kv_events_endpoint.is_some() && rank == tp_first;
-    config.kv_events = kv_events_active;
     let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
         tiers,
         role,
         kv_shard_count,
-        kv_events_active,
         &setup,
     )));
     let Setup {
@@ -12197,7 +12193,6 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
         Tiers::DeviceOnly,
         Role::Plain,
         1,
-        false,
         &setup,
     )));
     let listener = Listener::bind("127.0.0.1").unwrap();

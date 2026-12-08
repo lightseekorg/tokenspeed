@@ -871,13 +871,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         ranks: Ranks,
         subsystems: Subsystems,
     ) -> Self {
+        if let Some(delay) = &config.prefill_delay {
+            tracing::info!(?delay, "prefill delay gate on");
+        }
         assert!(
             subsystems.kv_events.is_none() || config.kv_events,
             "a KV event publisher requires LoopConfig.kv_events = true"
         );
-        if let Some(delay) = &config.prefill_delay {
-            tracing::info!(?delay, "prefill delay gate on");
-        }
         let epd_gate = config
             .epd_admission
             .filter(|_| outputs.role() == crate::output::Role::Decode)
