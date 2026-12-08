@@ -2288,10 +2288,41 @@ bool Scheduler::prefillAllowed(const Request& request, const PlanBuild& build) c
             (request.Is<fsm::Prefilling>() || !build.options.apply_prefill_watermark || belowPrefillWatermark()));
 }
 
+// Count a prefill formation before the resident takes its chunk, even when
+// that chunk leaves no budget for newcomers. A closed gate does not age them.
+void Scheduler::ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates,
+                                   bool new_prompts_sealed) {
+    if (build.Full(config_.max_batch_size) || build.token_budget <= 0 || lone_requests_.ActedInPlan()) {
+        return;
+    }
+    auto waiting = std::views::filter(candidates, [&build](const Request* request) {
+        return request->Is<fsm::Submitted>() && !build.Scheduled(*request);
+    });
+    if (waiting.empty()) {
+        return;
+    }
+    const bool newcomers_can_run =
+        !new_prompts_sealed && req_pool_allocator_.AvailableSlots() > 0 && prefillAllowed(*waiting.front(), build);
+    if (!newcomers_can_run && !std::ranges::any_of(candidates, [&build](const Request* request) {
+            return request->Is<fsm::Prefilling>() && !build.Scheduled(*request);
+        })) {
+        return;
+    }
+    for (Request* request : waiting) {
+        auto& age = request->GetIf<fsm::Submitted>()->admission.short_prefill_age;
+        if (age < std::numeric_limits<std::int64_t>::max()) {
+            ++age;
+        }
+    }
+}
+
 void Scheduler::scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build,
                                          std::span<Request* const> candidates, bool new_prompts_sealed,
                                          std::int32_t decode_reserve) {
     ProfileSpan profile_span{"Scheduler::scheduleLocalPrefillWork"};
+    if (config_.short_prefill_aging == ShortPrefillAging::kWaitRounds) {
+        ageWaitingPrefills(build, candidates, new_prompts_sealed);
+    }
     PrefillContext context{*this, feedback, build, candidates, new_prompts_sealed, decode_reserve};
     prefill_policy_->Schedule(context);
 }
