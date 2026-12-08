@@ -3826,7 +3826,7 @@ def kimi3_mla_qkv_gate_projection(
             and hidden_states.is_contiguous()
             and weight.is_contiguous()
         )
-        gfx1250_largem = (
+        gfx1250_bf16 = (
             Platform.get().is_cdna5
             and hidden_states.is_cuda
             and weight.is_cuda
@@ -3834,6 +3834,9 @@ def kimi3_mla_qkv_gate_projection(
             and weight.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
             and weight.is_contiguous()
+        )
+        gfx1250_largem = (
+            gfx1250_bf16
             and use_gluon_largem_gfx1250(m, hidden_states.shape[1], qkv_width)
             and use_gluon_largem_gfx1250(
                 m,
@@ -3841,10 +3844,10 @@ def kimi3_mla_qkv_gate_projection(
                 output_width - qkv_width,
             )
         )
-        # Where one GEMM over the packed weight stores the two GEMMs' bits, it
-        # replaces them and still returns the split (callers gather only QKV).
+        # Where one GEMM over the packed weight is faster, it replaces the two
+        # and still returns the split (callers gather only QKV).
         gfx1250_packed = (
-            gfx1250_largem
+            gfx1250_bf16
             and qkv_width == 2112
             and use_gluon_mla_qkv_gate_packed_gfx1250(m, input_width, output_width)
         )
@@ -3911,8 +3914,8 @@ def kimi3_mla_qkv_gate_projection(
         ):
             raise ValueError(
                 "Kimi K3 gfx1250 MLA packed projection requires contiguous BF16 "
-                "A [M,7168] for M in 768-1920 or 2689-3072, weight [3648,7168], "
-                "and qkv_width=2112"
+                "A [M,7168] at the rows use_gluon_mla_qkv_gate_packed_gfx1250 "
+                "admits, weight [3648,7168], and qkv_width=2112"
             )
         from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
             gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250,
