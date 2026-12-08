@@ -18,24 +18,23 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Stream order of the DeepSeek V4 MoE shared expert, without a GPU.
+"""Stream placement of the DeepSeek V4 MoE shared expert, on one GPU.
 
 Under Gluon Petit the shared expert is issued on the auxiliary stream before
 Petit in every forward, eager and captured (HIP graphs included), and main
-joins it once, after Petit and before the routed + shared sum. Other backends
-fork only under capture, after the routed experts, and a HIP capture keeps
-that branch on the capturing stream.
+joins it before the routed + shared sum. Other backends fork only under
+capture, after the routed experts, and a HIP capture keeps that branch on the
+capturing stream.
 
-The MoE layer and its ``StreamFork`` are the real ones. A recorder stands in
-for CUDA streams and events and logs every event record and wait, every
-stream switch, and the stream each step runs on; the router, routed experts
-and shared expert stand in for kernels and weights.
+The MoE layer, its ``StreamFork``, the streams, events and graphs are real. The
+router, routed experts and shared expert stand in for kernels and weights;
+each logs the stream it runs on. The shared expert sleeps on the device before
+it writes, so a sum that does not wait for it reads unwritten rows.
 """
 
 import os
 import sys
-from contextlib import contextmanager
-from types import SimpleNamespace
+from dataclasses import dataclass, field
 
 import pytest
 import torch
@@ -48,68 +47,39 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.distributed import Mapping
+from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
 from tokenspeed.runtime.layers.moe.utils import MoeBackend
 from tokenspeed.runtime.models import deepseek_v41_moe
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
-from tokenspeed.runtime.utils import cuda_stream
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
 _EXPERTS = 8
-_EVENTS = ("fork", "join", "checkpoint")  # StreamFork's creation order
+_SHARED_SLEEP_CYCLES = 1 << 24
 
 
-@pytest.fixture
-def recorder(monkeypatch):
-    """Fake streams and events; ``calls`` logs what each stream would run."""
-    calls = []
-    current = ["main"]
-    events = []
+@dataclass
+class _Trace:
+    """The stand-ins' calls in issue order: (name, stream it ran on)."""
 
-    class Event:
-        def __init__(self):
-            self.name = _EVENTS[len(events) % len(_EVENTS)]
-            events.append(self)
+    calls: list[tuple[str, torch.cuda.Stream]] = field(default_factory=list)
 
-        def record(self, stream):
-            calls.append(("record", self.name, stream))
+    def log(self, name: str) -> None:
+        self.calls.append((name, torch.cuda.current_stream()))
 
-        def wait(self, stream):
-            calls.append(("wait", self.name, stream))
+    def stream_of(self, name: str) -> torch.cuda.Stream:
+        (stream,) = [stream for call, stream in self.calls if call == name]
+        return stream
 
-    @contextmanager
-    def stream(s):
-        current.append(s)
-        calls.append(("enter", s))
-        try:
-            yield
-        finally:
-            current.pop()
-            calls.append(("exit", s))
-
-    def capture(hip, capturing):
-        monkeypatch.setattr(cuda_stream.torch.version, "hip", hip)
-        monkeypatch.setattr(
-            cuda_stream.torch.cuda, "is_current_stream_capturing", lambda: capturing
-        )
-        monkeypatch.setattr(deepseek_v41_moe, "get_is_capture_mode", lambda: capturing)
-
-    monkeypatch.setattr(cuda_stream.torch.cuda, "Event", Event)
-    monkeypatch.setattr(cuda_stream.torch.cuda, "current_stream", lambda: current[-1])
-    monkeypatch.setattr(cuda_stream.torch.cuda, "stream", stream)
-    real_add = torch.add
-
-    def add(*args, **kwargs):
-        calls.append(("sum", current[-1]))
-        return real_add(*args, **kwargs)
-
-    monkeypatch.setattr(deepseek_v41_moe.torch, "add", add)
-    capture(None, False)
-    return SimpleNamespace(calls=calls, current=current, capture=capture)
+    def order(self) -> list[str]:
+        return [call for call, _ in self.calls]
 
 
-def _moe(rec, monkeypatch, backend: MoeBackend) -> DeepseekV4MoE:
-    """A DeepSeek V4 MoE layer (EP4, rank 1) on the auxiliary stream "aux"."""
-    log = rec.calls
+def _moe(
+    monkeypatch, backend: MoeBackend, trace: _Trace, aux: torch.cuda.Stream
+) -> DeepseekV4MoE:
+    """A DeepSeek V4 MoE layer (EP4, rank 1) whose auxiliary stream is aux."""
 
     class Gate(nn.Module):
         def __init__(self, config, layer_index, hash_indices_dtype):
@@ -125,8 +95,12 @@ def _moe(rec, monkeypatch, backend: MoeBackend) -> DeepseekV4MoE:
             pass
 
         def __call__(self, hidden_states, router_logits, **kwargs):
-            log.append(("topk", rec.current[-1]))
-            return SimpleNamespace(topk_ids=None)
+            rows = hidden_states.shape[0]
+            return StandardTopKOutput(
+                topk_weights=hidden_states.new_ones(rows, 2, dtype=torch.float32),
+                topk_ids=hidden_states.new_zeros(rows, 2, dtype=torch.int32),
+                router_logits=router_logits,
+            )
 
     class RoutedExperts:
         topk_weights_dtype = torch.float32
@@ -136,12 +110,13 @@ def _moe(rec, monkeypatch, backend: MoeBackend) -> DeepseekV4MoE:
             pass
 
         def __call__(self, *, hidden_states, **kwargs):
-            log.append(("routed", rec.current[-1]))
+            trace.log("routed")
             return hidden_states + 1
 
     class SharedExpert(nn.Module):
         def forward(self, hidden_states):
-            log.append(("shared", rec.current[-1]))
+            trace.log("shared")
+            torch.cuda._sleep(_SHARED_SLEEP_CYCLES)
             return hidden_states + 3
 
     monkeypatch.setattr(deepseek_v41_moe, "get_moe_backend", lambda: backend)
@@ -174,72 +149,56 @@ def _moe(rec, monkeypatch, backend: MoeBackend) -> DeepseekV4MoE:
         hidden_act="silu",
         norm_topk_prob=True,
     )
-    moe = DeepseekV4MoE(config, mapping, None, 0, "model.layers.0.ffn", "aux")
+    moe = DeepseekV4MoE(config, mapping, None, 0, "model.layers.0.ffn", aux)
     moe.shared_experts = SharedExpert()
     return moe
 
 
-def _forward(moe: DeepseekV4MoE, rows: int = 2):
-    hidden_states = torch.ones(rows, 3)
-    out = moe.forward(hidden_states, torch.arange(rows), 4 * rows, rows)
-    return hidden_states, out
+def _run(moe: DeepseekV4MoE, monkeypatch, captured: bool, rows: int = 4096):
+    """Run the layer eagerly or replay one captured graph of it.
+
+    Returns the main stream of the forward, its input and its output.
+    """
+    monkeypatch.setattr(deepseek_v41_moe, "get_is_capture_mode", lambda: captured)
+    hidden_states = torch.randn(rows, 64, device="cuda")
+    input_ids = torch.arange(rows, device="cuda")
+    if not captured:
+        main = torch.cuda.current_stream()
+        out = moe.forward(hidden_states, input_ids, 4 * rows, rows)
+        torch.cuda.synchronize()
+        return main, hidden_states, out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        main = torch.cuda.current_stream()
+        out = moe.forward(hidden_states, input_ids, 4 * rows, rows)
+    hidden_states.copy_(torch.randn_like(hidden_states))
+    graph.replay()
+    torch.cuda.synchronize()
+    return main, hidden_states, out
 
 
-_CASES = [(None, False), ("7.0", False), (None, True), ("7.0", True)]
-_IDS = ["eager", "eager-hip", "cuda-graph", "hip-graph"]
-
-# One stream, routed experts first: what a fork that is not enabled runs.
-_SERIAL = [("topk", "main"), ("routed", "main"), ("shared", "main"), ("sum", "main")]
-
-
-@pytest.mark.parametrize("hip, capturing", _CASES, ids=_IDS)
-def test_petit_forks_the_shared_expert_before_petit(
-    recorder, monkeypatch, hip, capturing
-):
-    recorder.capture(hip, capturing)
-    moe = _moe(recorder, monkeypatch, MoeBackend.GLUON_PETIT)
-    hidden_states, out = _forward(moe)
-    # The fork is recorded on main before Petit, the shared expert runs on
-    # aux, Petit on main, and main waits for the branch once: after Petit and
-    # before the sum.
-    assert recorder.calls == [
-        ("topk", "main"),
-        ("record", "fork", "main"),
-        ("enter", "aux"),
-        ("wait", "fork", "aux"),
-        ("shared", "aux"),
-        ("record", "join", "aux"),
-        ("exit", "aux"),
-        ("routed", "main"),
-        ("wait", "join", "main"),
-        ("sum", "main"),
-    ]
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
+def test_petit_issues_the_shared_expert_on_aux_before_petit(monkeypatch, captured):
+    trace, aux = _Trace(), torch.cuda.Stream()
+    moe = _moe(monkeypatch, MoeBackend.GLUON_PETIT, trace, aux)
+    main, hidden_states, out = _run(moe, monkeypatch, captured)
+    assert trace.order() == ["shared", "routed"]
+    assert trace.stream_of("shared") == aux
+    assert trace.stream_of("routed") == main
     torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
 
 
-@pytest.mark.parametrize("hip, capturing", _CASES, ids=_IDS)
-def test_other_backends_fork_after_the_routed_experts_under_capture(
-    recorder, monkeypatch, hip, capturing
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
+def test_other_backends_fork_after_the_routed_experts_under_cuda_capture(
+    monkeypatch, captured
 ):
-    recorder.capture(hip, capturing)
-    moe = _moe(recorder, monkeypatch, MoeBackend.TRITON)
-    hidden_states, out = _forward(moe)
-    if capturing and hip is None:
-        assert recorder.calls == [
-            ("topk", "main"),
-            ("record", "fork", "main"),
-            ("routed", "main"),
-            ("enter", "aux"),
-            ("wait", "fork", "aux"),
-            ("shared", "aux"),
-            ("record", "join", "aux"),
-            ("exit", "aux"),
-            ("wait", "join", "main"),
-            ("sum", "main"),
-        ]
-    else:
-        # Eager forwards do not fork; a HIP capture keeps the branch on main.
-        assert recorder.calls == _SERIAL
+    trace, aux = _Trace(), torch.cuda.Stream()
+    moe = _moe(monkeypatch, MoeBackend.TRITON, trace, aux)
+    main, hidden_states, out = _run(moe, monkeypatch, captured)
+    forked = captured and torch.version.hip is None
+    assert trace.order() == ["routed", "shared"]
+    assert trace.stream_of("shared") == (aux if forked else main)
+    assert trace.stream_of("routed") == main
     torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
 
 
