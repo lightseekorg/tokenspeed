@@ -26,7 +26,7 @@ import contextlib
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from threading import Lock
 from typing import NamedTuple
 
@@ -220,6 +220,23 @@ _FP8_ROWS_PREFILL_TILES = {32: (128, 2048)}
 # most work per program first: a launch takes the first whose grid gives every
 # CU the two programs _BF16_PREFILL_WAVES_PER_EU keeps resident, else the last.
 _MXFP4_PREFILL_TILES = {32: ((16, 64, 2048, 4), (16, 64, 1024, 4), (8, 128, 1024, 3))}
+# KPool plan prefill scorer (gluon_kpool_prefill_topk_fp8_plan_gfx950): a
+# program shares each 64-key tile across 8 query rows (256 BF16 MFMA rows)
+# and scans column chunks of up to 1024 staged key rows.
+_KPOOL_PLAN_ROWS = 8
+_KPOOL_PLAN_BLOCK_N = 64
+_KPOOL_PLAN_CHUNK_N = 1024
+_KPOOL_PLAN_NUM_STAGES = 3
+_KPOOL_PLAN_NUM_WARPS = 4
+_KPOOL_PLAN_WAVES_PER_EU = 2
+# Launch cost model (_kpool_plan_layout), in 64-key tile scan times, fit to
+# MI355X timings: a program's start-up (row metadata and query loads) and a
+# chunk's set-up (slot and scale staging, pipeline fill) take fixed times,
+# and a CU running two programs at once (waves_per_eu=2) finishes them in 85%
+# of their serial time.
+_KPOOL_PLAN_PROGRAM_OVERHEAD_TILES = 12
+_KPOOL_PLAN_CHUNK_OVERHEAD_TILES = 1
+_KPOOL_PLAN_SHARED_CU_PERCENT = 85
 _FP8_ROWS_DECODE_NUM_STAGES = 2
 # Slots and stages a decode program takes per pass over a balanced run.
 _FP8_ROWS_DECODE_RUN_CHUNK_N = 512
@@ -6194,6 +6211,52 @@ def gluon_dsa_kpool_prefill_logits_gfx950(
     return out, row_ends_out
 
 
+# A pure function of a few launch sizes; memoized so every prefill layer of a
+# batch reuses the first layer's choice.
+@lru_cache(maxsize=4096)
+def _kpool_plan_layout(
+    row_blocks: int, cols: int, compute_units: int
+) -> tuple[int, int]:
+    """Chunk width and column splits of a KPool plan scorer launch.
+
+    Chunk widths are power-of-two multiples of the 64-key tile up to the
+    1024 staged key rows. A launch of ``row_blocks * splits`` programs puts
+    ``cdiv(programs, compute_units)`` on each CU, and a program scans
+    ``cdiv(chunks, splits)`` chunks of ``chunk_cols`` of the ``cols`` columns,
+    costed by the ``_KPOOL_PLAN_*`` model. Narrow chunks let a few row blocks
+    over a short window occupy every CU; wide chunks amortize the set-up over
+    long windows. Take the layout of the fewest modeled tile times: the
+    widest chunks, then the fewest splits, on ties.
+    """
+    best = None
+    chunk_cols = _KPOOL_PLAN_CHUNK_N
+    while chunk_cols >= _KPOOL_PLAN_BLOCK_N:
+        chunks = triton.cdiv(cols, chunk_cols)
+        chunk_time = (
+            chunk_cols // _KPOOL_PLAN_BLOCK_N + _KPOOL_PLAN_CHUNK_OVERHEAD_TILES
+        )
+        splits = 1
+        while splits <= chunks:
+            program_chunks = triton.cdiv(chunks, splits)
+            programs = row_blocks * splits
+            program_time = (
+                _KPOOL_PLAN_PROGRAM_OVERHEAD_TILES + program_chunks * chunk_time
+            )
+            percent = _KPOOL_PLAN_SHARED_CU_PERCENT if programs > compute_units else 100
+            time = triton.cdiv(programs, compute_units) * program_time * percent
+            if best is None or time < best[0]:
+                best = (time, chunk_cols, splits)
+            # Split counts short of the next one that gives each program fewer
+            # chunks only add programs.
+            splits = (
+                triton.cdiv(chunks, program_chunks - 1)
+                if program_chunks > 1
+                else chunks + 1
+            )
+        chunk_cols //= 2
+    return best[1], best[2]
+
+
 def gluon_dsa_kpool_prefill_plan_logits_gfx950(
     q: torch.Tensor,
     pooled_k_cache: torch.Tensor,
@@ -6216,7 +6279,9 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
     ``pool_workspace_slots`` stores physical pooled-cache rows in request-local
     logical order. ``row_starts`` and ``row_ends`` select the visible prefix for
     every query row. Output columns remain request-local pool ids beginning at
-    ``pool_offset``.
+    ``pool_offset``; ``out`` rows may be any stride apart (a window of a wider
+    logits buffer) and only each row's first ``row_ends_out`` columns are
+    written. See ``gluon_kpool_prefill_topk_fp8_plan_gfx950``.
     """
     pool_size = int(pool_size)
     page_size = int(page_size)
@@ -6312,12 +6377,13 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
         out.shape != expected_logits
         or out.dtype != torch.float32
         or out.device != q.device
-        or not out.is_contiguous()
+        or out.stride(1) != 1
+        or (tokens > 1 and out.stride(0) < window_cols)
     ):
         raise ValueError(
-            "out must be contiguous FP32 on q.device with shape "
+            "out must be FP32 rows of contiguous columns on q.device with shape "
             f"{expected_logits}, got shape={tuple(out.shape)}, dtype={out.dtype}, "
-            f"device={out.device}, contiguous={out.is_contiguous()}"
+            f"device={out.device}, strides={out.stride()}"
         )
     if row_ends_out is None:
         row_ends_out = torch.empty((tokens,), dtype=torch.int32, device=q.device)
@@ -6330,46 +6396,65 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
         raise ValueError("row_ends_out must be contiguous int32 on q.device")
     if tokens == 0:
         return out, row_ends_out
-    if pool_workspace_slots.numel() and pooled_k_cache.shape[0] == 0:
+    workspace_rows = int(pool_workspace_slots.numel())
+    if workspace_rows and pooled_k_cache.shape[0] == 0:
         raise ValueError("a nonempty prefill plan requires pooled cache pages")
+    # The query and workspace-slot loads take 32-bit buffer offsets.
+    if tokens * q.stride(0) * q.element_size() >= 2**31:
+        raise ValueError("KPool plan scorer requires fewer than 2**30 query elements")
+    if workspace_rows * pool_workspace_slots.element_size() >= 2**31:
+        raise ValueError("KPool plan scorer requires fewer than 2**28 workspace rows")
 
-    block_n = 128
-    num_warps = 4
-    gluon_kpool_prefill_topk_fp8_plan_gfx950[(tokens, 1)](
+    # No row's window extends past the workspace, so chunks and splits divide
+    # only the columns some row can reach.
+    scored_cols = max(min(window_cols, workspace_rows - pool_offset), 1)
+    row_blocks = triton.cdiv(tokens, _KPOOL_PLAN_ROWS)
+    device_index = q.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    chunk_cols, splits = _kpool_plan_layout(
+        row_blocks, scored_cols, _device_compute_units(device_index)
+    )
+    gluon_kpool_prefill_topk_fp8_plan_gfx950[(row_blocks, splits)](
         q,
         weights,
         pooled_k_cache.view(torch.float8_e4m3fn),
         pooled_k_cache.view(torch.float32),
-        weights,
         pool_workspace_slots,
         row_starts,
         row_ends,
         out,
         row_ends_out,
+        tokens,
         q.stride(0),
         q.stride(1),
         q.stride(2),
         weights.stride(0),
         weights.stride(1),
-        weights.stride(0),
-        weights.stride(1),
         out.stride(0),
         float(softmax_scale),
-        int(pool_workspace_slots.numel()),
+        workspace_rows,
         pool_offset,
+        scored_cols,
+        chunk_cols,
         PAGE_SIZE=page_size,
         PAGE_STRIDE_BYTES=cache_page_stride_bytes,
-        POOL_SIZE=pool_size,
-        NUM_HEADS=q.shape[1],
         HEAD_DIM=q.shape[2],
-        BLOCK_N=block_n,
-        WINDOW_COLS=window_cols,
-        NUM_WARPS=num_warps,
+        ROWS=_KPOOL_PLAN_ROWS,
+        BLOCK_N=_KPOOL_PLAN_BLOCK_N,
+        CHUNK_N=_KPOOL_PLAN_CHUNK_N,
+        WARPS_M=_KPOOL_PLAN_NUM_WARPS,
+        NUM_STAGES=_KPOOL_PLAN_NUM_STAGES,
         ORDERED_HEAD_FOLD=ordered_head_fold,
-        USE_BUFFER_LOAD=pooled_k_cache.untyped_storage().nbytes() < 2**31,
-        USE_BUFFER_STORE=out.nbytes < 2**31,
-        num_warps=num_warps,
-        waves_per_eu=4,
+        # Buffer loads take 32-bit byte offsets from the view's first page.
+        USE_BUFFER_LOAD=(pooled_k_cache.shape[0] - 1) * cache_page_stride_bytes
+        + compact_page_bytes
+        < 2**31,
+        USE_BUFFER_STORE=((tokens - 1) * out.stride(0) + window_cols)
+        * out.element_size()
+        < 2**31,
+        num_warps=_KPOOL_PLAN_NUM_WARPS,
+        waves_per_eu=_KPOOL_PLAN_WAVES_PER_EU,
     )
     return out, row_ends_out
 

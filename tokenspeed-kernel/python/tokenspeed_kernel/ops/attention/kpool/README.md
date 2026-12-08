@@ -16,20 +16,28 @@ The GLM-5.3-Flash specialization has fixed geometry:
 ## Prefill selection
 
 The hybrid Gluon implementation keeps one orchestration path across AMD
-architectures. The architecture backend supplies three stages:
+architectures. The architecture backend supplies two stages: scoring through
+either the request page table or the precomputed physical-slot plan, and the
+architecture's top-k over logical columns.
 
-1. Score a bounded pool window through either the request page table or the
-   precomputed physical-slot plan.
-2. Select logical columns with the architecture's radix top-k for long or
-   merged windows.
-3. Reuse the portable Triton payload gather, deterministic short-window sort,
-   and pool-to-FlatKV expansion.
+Every query row's pools are scored in one window and selected once, so no
+per-window selections are merged. Rows of at most 2048 pools fold signed head
+contributions in logical head order and take the portable deterministic sort,
+which keeps ascending pool ids for equal scores. Longer rows take the scorer's
+tree head reduction and the architecture's top-k (on GFX950 the sampled
+one-pass selector once the window reaches 65536 columns); a Gluon emit pass
+turns the selected columns into pool ids and drops ranks past a row's
+selection and pools with non-finite scores. Pool-to-FlatKV expansion stays
+portable Triton. The window spans the batch's longest prefix rounded up to
+one of four widths per power of two, which bounds the compiled variants of
+the width-specialized stages while wasting at most a quarter of the logits
+columns; the scorer writes, and the selection reads, only each row's own
+pools. The portable path's `chunk_pools` does not apply.
 
-GFX950 uses Wave64 MFMA scoring and its logical radix selector. GFX1250 uses
-Wave32 WMMA-v3 scoring and its existing Wave32 radix selector. Short
-single-window rows of at most 2048 pools fold signed head contributions in
-logical head order before deterministic sorting, preserving stable pool IDs
-for equal scores.
+GFX950 scores a block of query rows per program, sharing each gathered key
+tile across them (tokenspeed-kernel-amd `ops/README.md`, "gfx950 KPool
+prefill scoring"). GFX1250 uses Wave32 WMMA-v3 scoring and its Wave32 radix
+selector.
 
 Production prefill supplies `pool_workspace_slots`, `row_starts`, and
 `row_ends`. These tensors preserve request-local logical pool order while
@@ -37,9 +45,9 @@ addressing physical cache rows directly. The eager-only compatibility path
 reconstructs request IDs and causal lengths and scores through the index page
 table.
 
-Scoring workspaces use row tiling under `max_logits_bytes`. The cap includes
-the persistent sort or radix intermediates as well as logits; one row remains
-legal when its workspace exceeds the cap.
+Query rows are tiled, in even tiles, under `max_logits_bytes`. The cap includes
+the persistent sort or selection buffers as well as the logits; one row
+remains legal when its workspace exceeds the cap.
 
 ## Decode selection
 

@@ -263,6 +263,10 @@ def test_shifted_mhc_unsupported_returns_none(monkeypatch, case):
         monkeypatch.setattr(
             impl,
             "platform",
-            SimpleNamespace(is_nvidia=True, arch_version=SimpleNamespace(major=9)),
+            SimpleNamespace(
+                is_nvidia=True,
+                is_ascend_950=False,
+                arch_version=SimpleNamespace(major=9),
+            ),
         )
     assert try_mhc_shifted_post_pre_norm(**args) is None

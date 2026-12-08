@@ -910,7 +910,10 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
     executor._active_positions_override = None
     executor._active_multimodal_context = None
-    executor.prefill_graph = SimpleNamespace(select_buckets=lambda ctx, mm: None)
+    executor.prefill_graph = SimpleNamespace(
+        select_buckets=lambda ctx, mm: None,
+        eager_padded_rows=lambda ctx, mm, kwargs: None,
+    )
     ctx = SimpleNamespace(
         input_num_tokens=num_tokens, forward_mode=mode, bs=1, query_shard=None
     )

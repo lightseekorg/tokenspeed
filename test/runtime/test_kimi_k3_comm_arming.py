@@ -170,7 +170,15 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
 @pytest.mark.parametrize("pp_size", [1, 2])
 @pytest.mark.parametrize(
     "max_rows,tail_rows",
-    [(39, 0), (40, 40), (47, 40), (511, 504), (8192, 8192), (16384, 8192)],
+    [
+        (39, 0),
+        (40, 40),
+        (47, 40),
+        (511, 504),
+        (8192, 8192),
+        (16384, 16384),
+        (32768, 16384),
+    ],
 )
 def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
     monkeypatch, pp_size, max_rows, tail_rows
@@ -205,7 +213,7 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
     prepare.assert_called_once_with(
         group=group,
         staged_max_numel=min(max_rows * 7168, 512 * 1024 // torch.bfloat16.itemsize),
-        producer_direct_max_numel=min(max_rows, 8192) * (7168 + 3584),
+        producer_direct_max_numel=min(max_rows, 16384) * (7168 + 3584),
         attnres_max_numel=16 * 7168,
         attnres_max_rows=16,
         enable_lamport=True,
@@ -570,8 +578,8 @@ def test_arming_declines_unsupported_collectives(monkeypatch, multicast, shape_o
         (15, False),
         (16, True),
         (37, True),
-        (8192, True),
-        (8193, False),
+        (16384, True),
+        (16385, False),
     ],
 )
 def test_attention_producer_window(monkeypatch, rows, eligible):
@@ -630,8 +638,8 @@ def test_attention_producer_window(monkeypatch, rows, eligible):
         (192, True, False),
         (200, True, True),
         (201, True, False),
-        (8192, True, True),
-        (8200, True, False),
+        (16384, True, True),
+        (16392, True, False),
         (512, False, False),
     ],
 )
