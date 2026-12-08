@@ -241,7 +241,8 @@ def _launch_mix_epilogue(
         and hidden_size == 2560
         and normalized.dtype in (torch.bfloat16, torch.float16)
         and current_platform().is_nvidia
-        and current_platform().arch_version == ArchVersion(10, 7)
+        and current_platform().arch_version
+        in (ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7))
     ):
         # Amortize CTA overhead without slowing the short-row path.
         block_rows, block = 4, 512
