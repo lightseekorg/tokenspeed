@@ -938,9 +938,14 @@ class ModelExecutor:
         self._graph_support = graph_support
         self.device_module = torch.get_device_module(self.device)
         if self._pp_is_last_stage:
-            prepare_logits_communication(self.model_runner.model)
+            prepare_logits_communication(
+                self.model_runner.model, max_tokens=max_bs * config.output_length
+            )
             if self._draft_model_runner is not None:
-                prepare_logits_communication(self._draft_model_runner.model)
+                prepare_logits_communication(
+                    self._draft_model_runner.model,
+                    max_tokens=max_bs * config.output_length,
+                )
             if self.drafter is not None:
                 self.drafter.prepare_communication()
         self._build_graph_owners()

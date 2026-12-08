@@ -2119,6 +2119,8 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     Args:
         sparse: Bind DFlash2 (sparse q) instead of base DFLASH (dense rows).
     """
+    from tokenspeed_kernel.ops.sampling import sample_synthetic_targets
+
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
     from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
@@ -2212,7 +2214,35 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         draft_q.slot[3, :] = 1
     else:
         assert states.draft_probs is not None and sampler is not None
-        retained = [states.draft_probs, sampler._offsets_pool, sampler._gumbel_out]
+        retained = [states.draft_probs, sampler._gumbel_out]
+        with saver.named_region("runtime_states"):
+            logits = torch.randn((max_bs, vocab), device="cuda")
+            slots = torch.arange(1, max_bs + 1, device="cuda")
+            buffers.req_pool_indices_buf[:max_bs].copy_(slots)
+            buffers.state_write_req_pool_indices_buf[:max_bs].copy_(slots)
+            synthetic_probs = logits.softmax(-1)[:, None, :].expand(-1, width, -1)
+            synthetic_lengths = torch.full(
+                (max_bs,), width, device="cuda", dtype=torch.int32
+            )
+            synthetic_frontiers = torch.zeros(
+                pool + 1, device="cuda", dtype=torch.int32
+            )
+        synthetic_tokens = sample_synthetic_targets(
+            synthetic_probs, synthetic_lengths, slots, pools.seed, synthetic_frontiers
+        ).cpu()
+        sampled = sampler.propose(logits, step=0).cpu()
+        workspace = sampler._sample_workspace
+        retained.extend(
+            [
+                logits,
+                workspace.partial_stats,
+                workspace.partial_ids,
+                workspace.normalizers,
+                synthetic_probs,
+                synthetic_lengths,
+                synthetic_frontiers,
+            ]
+        )
         # Persistent contents, not just addresses: a recorded row must come back.
         states.draft_probs[3, 1, :] = torch.arange(vocab, device="cuda") / vocab
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
@@ -2232,6 +2262,21 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         for tensor, pointer, reference in snapshots:
             assert tensor.data_ptr() == pointer
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+        if not sparse:
+            torch.testing.assert_close(sampler.propose(logits, step=0).cpu(), sampled)
+            for rows in (1, 3, max_bs):
+                torch.testing.assert_close(
+                    sample_synthetic_targets(
+                        synthetic_probs[:rows],
+                        synthetic_lengths[:rows],
+                        slots[:rows],
+                        pools.seed,
+                        synthetic_frontiers,
+                    ).cpu(),
+                    synthetic_tokens[:rows],
+                    rtol=0,
+                    atol=0,
+                )
 
 
 @pytest.mark.skipif(
