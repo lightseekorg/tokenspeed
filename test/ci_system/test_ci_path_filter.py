@@ -105,6 +105,7 @@ def test_shared_paths_require_every_group(path):
         "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/_triton.py",
         "tokenspeed-kernel-amd/pyproject.toml",
         "tokenspeed-kernel/python/requirements/rocm.txt",
+        "tokenspeed-kernel/python/requirements/rocm-aiter.txt",
         "tokenspeed-kernel/benchmarks/amd/unknown.json",
         "test/ci_system/install_deps_rocm.sh",
         "test/ci_system/install_kernel_deps_rocm.sh",

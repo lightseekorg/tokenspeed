@@ -67,6 +67,7 @@ VENDOR_PATHS = {
         "tokenspeed-kernel-amd",
         "tokenspeed-kernel/benchmarks/amd",
         "tokenspeed-kernel/python/requirements/rocm.txt",
+        "tokenspeed-kernel/python/requirements/rocm-aiter.txt",
         "tokenspeed-kernel/python/requirements/rocm-thirdparty.txt",
         "tokenspeed-kernel/test/amd",
     ),
