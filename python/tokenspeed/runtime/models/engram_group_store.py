@@ -86,7 +86,21 @@ def parse_store_address(address: str) -> tuple[str, int]:
 
 
 def tcp_store_address(store: str) -> tuple[str, int] | None:
-    """Return (hostname, port) of a ``tcp://`` store, None for a directory."""
+    """Return (hostname, port) for a ``tcp://`` store or None for a directory.
+
+    Args:
+        store: ``--engram-group-store`` value, either ``tcp://HOST:PORT`` (or
+            ``tcp://[IPV6]:PORT``) for a TCP store or a directory path.
+
+    Returns:
+        The ``(hostname, port)`` tuple with brackets stripped for IPv6 when
+        ``store`` starts with ``tcp://``, or ``None`` for a directory value.
+
+    Raises:
+        ValueError: ``store`` starts with ``tcp://`` and its remainder is not
+            a valid ``HOST:PORT`` or bracketed IPv6 address with a port from 1
+            through 65535.
+    """
     if not store.startswith(TCP_STORE_SCHEME):
         return None
     return parse_store_address(store.removeprefix(TCP_STORE_SCHEME))
@@ -96,8 +110,8 @@ def open_engram_group_store(store: str, timeout: timedelta) -> torch.distributed
     """Open the store an ``--engram-group-store`` value names.
 
     Args:
-        store: ``tcp://HOST:PORT`` of a running store server, or a fresh
-            directory visible to every member.
+        store: ``tcp://HOST:PORT`` (or ``tcp://[IPV6]:PORT``) of a running
+            store server, or a fresh directory visible to every member.
         timeout: How long a TCP member retries reaching the server, and the
             limit of its blocking store operations. A directory store keeps
             the FileStore default.
@@ -106,8 +120,9 @@ def open_engram_group_store(store: str, timeout: timedelta) -> torch.distributed
         The store, shared with every other member of the group.
 
     Raises:
-        ValueError: The TCP server was not started by serve_engram_group_store,
-            or the directory holds files other than the group's store.
+        ValueError: ``store`` is a malformed ``tcp://`` address, the TCP
+            server was not started by ``serve_engram_group_store``, or the
+            directory holds files other than the group's store.
     """
     address = tcp_store_address(store)
     if address is not None:
@@ -148,10 +163,10 @@ def join_engram_group(
     full: it belongs to another launch or is stale.
 
     Args:
-        store: ``--engram-group-store`` value (see open_engram_group_store).
+        store: ``--engram-group-store`` value (see ``open_engram_group_store``).
         size: Total GPU processes in the group.
         host: Whether the shards live in host NUMA memory rather than HBM.
-        timeout: Passed to open_engram_group_store.
+        timeout: Passed to ``open_engram_group_store``.
 
     Returns:
         The open store and this member's rank in [0, size).
@@ -232,7 +247,11 @@ def main(argv: list[str] | None = None) -> None:
     """Serve a group store at ``--serve HOST:PORT`` until SIGINT or SIGTERM.
 
     Args:
-        argv: Command-line arguments; None reads ``sys.argv``.
+        argv: Command-line arguments; ``None`` reads ``sys.argv``.
+
+    Raises:
+        ValueError: The ``--serve`` value is not a valid ``HOST:PORT`` or
+            bracketed IPv6 address with a port from 1 through 65535.
     """
     parser = argparse.ArgumentParser(
         prog="python -m tokenspeed.runtime.models.engram_group_store",
