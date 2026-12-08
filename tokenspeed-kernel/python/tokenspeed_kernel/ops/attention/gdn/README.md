@@ -423,6 +423,8 @@ adds each saved outer product weighted by the decays after it. Verify
 applies these updates to the current query and key products, then the WY
 solve writes the next candidates into the same arena. The caller reserves
 a full window and publishes the accepted count after every layer completes.
+A negative checkpoint index marks a padded row with zero verify output.
+Only live rows write candidate records.
 
 On the Blackwell chain kernel, the first 16 history records share the
 normalized Q/K blocks read for the checkpoint products. Subsequent tiles

@@ -662,7 +662,8 @@ def triton_gdn_decode_step(
         "h0_row_stride",
         "record_slot_stride",
         "record_slot_count",
-    ]
+    ],
+    do_not_specialize_on_alignment=["a", "b"],
 )
 def _gdn_tree_verify_chunked_kernel(
     A_log,
@@ -917,6 +918,8 @@ def _gdn_tree_verify_chunked_kernel(
             mask=live_slot & valid & (i_v == 0),
         )
     b_o = qh + tl.dot(decay * qk, u, input_precision=DOT_PRECISION)
+    if HAS_RETAINED:
+        b_o = tl.where(idx >= 0, b_o, 0.0)
     tl.store(
         o + ((i_n * T + nodes[:, None]) * HV + i_hv) * V + o_v[None, :],
         b_o.to(o.dtype.element_ty),

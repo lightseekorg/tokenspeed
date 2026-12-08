@@ -288,11 +288,13 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     if state_dtype == torch.float32:
         torch.testing.assert_close(base[1], reference[0], atol=6e-6, rtol=2e-4)
     else:
-        # The wide BF16 case can round to an adjacent state value after replay.
-        state_rtol = 2**-7 if batch_size > 2 and state_dtype == torch.bfloat16 else 6e-3
-        torch.testing.assert_close(
-            base[1], reference[0].to(state_dtype), atol=1e-4, rtol=state_rtol
-        )
+        actual = base[1]
+        expected = reference[0].to(state_dtype)
+        if state_dtype == torch.bfloat16:
+            # Replay can round to either adjacent BF16 value at a midpoint.
+            neighbor = torch.nextafter(expected, actual)
+            expected = torch.where(actual == neighbor, neighbor, expected)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=6e-3)
     torch.testing.assert_close(base[2:], before[2:], atol=0, rtol=0)
 
 
