@@ -849,6 +849,33 @@ def test_row_groups_select_each_group_as_its_own_call(monkeypatch, first_rows):
         assert hints[::2] == [(112,), (88, 112, 166), (112,), (64,)]
 
 
+@pytest.mark.parametrize("history", [400000, 20000])
+def test_small_request_groups_share_where_the_saving_pays_for_the_gather(history):
+    """Request groups under the TP split's 384 rows are shared out too, in
+    the call's one selection all-gather, where the scoring the split saves
+    is at least 1.5x the gather at a pessimistic rate: four 256-row groups
+    over 400k-token histories (each rank 32 rows of each, 8.4 MB gathered);
+    over 20k-token ones every rank still selects them whole."""
+    layer = _layer()
+    layer.prefill_topk_tp_split = True
+    layer.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=8, tp_rank=1))
+    bounds = [0, 256, 512, 768, 1024]
+    row_groups = [slice(a, b) for a, b in zip(bounds, bounds[1:])]
+    lens = history + torch.arange(1024, dtype=torch.int64) % 256 + 1
+    groups = layer._plan_prefill_topk_row_groups(
+        row_groups, lens, 2048, torch.device("cpu")
+    )
+    if history > 100000:
+        assert groups.runs == (("shared", slice(0, 1024)),)
+        assert groups.per_rank == 4 * 32
+        assert groups.mine.tolist() == [
+            row for start in bounds[:-1] for row in range(start + 32, start + 64)
+        ]
+    else:
+        assert groups.runs == (("whole", slice(0, 1024)),)
+        assert groups.mine is None
+
+
 @pytest.mark.parametrize(
     ("prefixes", "first_rows"),
     [([4], None), ([0, 0, 0], None), ([9, 0, 0], None), ([0, 5, 0], (3, 7))],

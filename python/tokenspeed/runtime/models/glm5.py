@@ -128,6 +128,15 @@ _INDEXER_PREFILL_MAX_LOGITS_MB_ARG = "deepseek_v4_indexer_prefill_max_logits_mb"
 # Fewer rows: the all-gather costs more than split scoring saves (TP8 50K, MI350X).
 _PREFILL_TOPK_TP_SPLIT_MIN_ROWS = 384
 _PREFILL_TOPK_ROW_ALIGN = 16
+# A joined KVP history call (gfx1250's mxfp4 plane) shares out its request
+# groups under _PREFILL_TOPK_TP_SPLIT_MIN_ROWS rows too where the scoring that
+# saves, at the 3.0-3.3 ps per row and candidate key the split saves on
+# MI455X, is 1.5x their selection all-gather at a pessimistic 25 GB/s across
+# trays plus 50 us (the latency only where the call gathers nothing else).
+_PREFILL_TOPK_SCORE_US_PER_KEY = 3.0e-6
+_PREFILL_TOPK_GATHER_BYTES_PER_US = 25e3
+_PREFILL_TOPK_GATHER_LATENCY_US = 50.0
+_PREFILL_TOPK_SMALL_SPLIT_MARGIN = 1.5
 # Below this many rows every rank merges every KVP prefill row: the row-owner merge's two extra collectives cost more.
 _KVP_PREFILL_ROW_OWNER_MIN_ROWS = 1024
 
@@ -1384,38 +1393,57 @@ class GlmDsaSparseAttentionMixin:
         topk: int,
         device: torch.device,
         request_first_rows: tuple[int, ...] | None = None,
+        index_bytes: int = 4,
     ) -> PrefillTopkRowGroups:
         """How :meth:`_select_prefill_topk_rows` selects each range of
         ``row_groups`` (consecutive row ranges, together every row) as its
         own call would: by every candidate where no row has more than
         ``topk``, whole on every rank below the TP split, else each rank its
-        share. Host values only, equal on every rank; ``request_first_rows``
-        where another request's rows begin."""
+        share; ranges below the split are shared too where the scoring that
+        saves pays for their ``index_bytes``-wide selection all-gather (see
+        ``_PREFILL_TOPK_SMALL_SPLIT_MARGIN``). Host values only, equal on
+        every rank; ``request_first_rows`` where another request's rows
+        begin."""
         tp_size = self.mapping.attn.tp_size
         align = _PREFILL_TOPK_ROW_ALIGN
-        runs: list[tuple[str, slice]] = []
-        shared: list[slice] = []
+        split = self.prefill_topk_tp_split and tp_size > 1
+
+        def share(rows: slice) -> int:
+            return -(-(rows.stop - rows.start) // (tp_size * align)) * align
+
+        kinds = []
         for rows in row_groups:
             if int(candidate_lens_cpu[rows].max()) <= topk:
-                kind = "every"
-            elif (
-                self.prefill_topk_tp_split
-                and tp_size > 1
-                and rows.stop - rows.start >= _PREFILL_TOPK_TP_SPLIT_MIN_ROWS
-            ):
-                kind = "shared"
-                shared.append(rows)
+                kinds.append("every")
+            elif split and rows.stop - rows.start >= _PREFILL_TOPK_TP_SPLIT_MIN_ROWS:
+                kinds.append("shared")
             else:
-                kind = "whole"
+                kinds.append("whole")
+        small = [rows for rows, kind in zip(row_groups, kinds) if kind == "whole"]
+        if split and small:
+            saved_us = (
+                _PREFILL_TOPK_SCORE_US_PER_KEY
+                * sum(int(candidate_lens_cpu[rows].sum()) for rows in small)
+                * (tp_size - 1)
+                / tp_size
+            )
+            gather_us = tp_size * sum(share(rows) for rows in small) * (
+                topk * index_bytes + 4
+            ) / _PREFILL_TOPK_GATHER_BYTES_PER_US + (
+                0.0 if "shared" in kinds else _PREFILL_TOPK_GATHER_LATENCY_US
+            )
+            if saved_us >= _PREFILL_TOPK_SMALL_SPLIT_MARGIN * gather_us:
+                kinds = ["shared" if kind == "whole" else kind for kind in kinds]
+        runs: list[tuple[str, slice]] = []
+        for rows, kind in zip(row_groups, kinds):
             if runs and runs[-1][0] == kind:
                 runs[-1] = (kind, slice(runs[-1][1].start, rows.stop))
             else:
                 runs.append((kind, rows))
+        shared = [rows for rows, kind in zip(row_groups, kinds) if kind == "shared"]
         if not shared:
             return PrefillTopkRowGroups(runs=tuple(runs))
-        shares = [
-            -(-(rows.stop - rows.start) // (tp_size * align)) * align for rows in shared
-        ]
+        shares = [share(rows) for rows in shared]
         per_rank = sum(shares)
         # Rank k's rows, its share of each shared range in range order.
         spans = [
@@ -1756,6 +1784,7 @@ class GlmDsaSparseAttentionMixin:
                     topk,
                     row_starts.device,
                     request_first_rows=first_rows,
+                    index_bytes=2 if plan.index_slots.numel() < 0xFFFF else 4,
                 )
             else:
                 groups = None
