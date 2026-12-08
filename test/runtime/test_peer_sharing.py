@@ -563,6 +563,74 @@ def test_gpu_peer_saver_accepts_a_target_only_updater():
         args.validate_model_update_options()
 
 
+def test_remappable_peer_layout_is_independent_of_checkpoint_location(tmp_path):
+    from types import SimpleNamespace
+
+    from transformers import Qwen3Config
+
+    from tokenspeed.runtime.cache.l3.factory import cache_layout_deployment_id
+    from tokenspeed.runtime.execution.weight_loader import loaded_peer_checkpoint_id
+    from tokenspeed.runtime.model_loader.loader import LoadedCheckpointSource
+
+    args = _peer_args(
+        served_model_name="qwen",
+        weight_version="1",
+        enable_memory_saver=True,
+        extra_server_args={},
+        model_loader_extra_config={},
+    )
+    config = Qwen3Config()
+    model = SimpleNamespace(
+        hf_config=config,
+        model_override_args={},
+        dtype="bfloat16",
+        quantization=None,
+        revision=None,
+        runtime_config=None,
+    )
+    groups = (CacheGroupLayout("full", 1, (CacheField("k", 0, 0, 16, 16),)),)
+
+    def layout(path, *, for_peer=True):
+        args.model = model.model_path = str(path)
+        return cache_layout_deployment_id(
+            args,
+            model,
+            None,
+            cache_layout=SimpleNamespace(groups=groups),
+            checkpoint_granularities=(),
+            group_shard_counts=(1,),
+            attention_backend_name="mha",
+            draft_attention_backend_name="",
+            world_cpu_group=None,
+            for_peer=for_peer,
+        )
+
+    def semantic(path):
+        abi = remappable_peer_state_abi(
+            None, ordinary_layout=layout(path), target_config=config, draft_config=None
+        )
+        abi["target_checkpoint"] = loaded_peer_checkpoint_id(
+            [LoadedCheckpointSource(str(path))], args, "safetensors"
+        )
+        return peer_semantic_id(args.served_model_name, None, args.weight_version, abi)
+
+    reader, holder = tmp_path / "reader", tmp_path / "holder"
+    for path in (reader, holder):
+        config.save_pretrained(path)
+        (path / "model.safetensors").write_bytes(b"same weights")
+    accepted = semantic(reader)
+    assert semantic(holder) == accepted
+    args.disable_tf32 = not args.disable_tf32
+    assert semantic(holder) != accepted
+    args.disable_tf32 = not args.disable_tf32
+    (holder / "model.safetensors").write_bytes(b"other weights")
+    assert semantic(holder) != accepted
+    (holder / "model.safetensors").write_bytes(b"same weights")
+    assert layout(reader, for_peer=False) != layout(holder, for_peer=False)
+    args.enable_memory_saver = False
+    assert layout(reader) != layout(holder)
+
+
 def test_remappable_recipe_identifies_only_the_loaded_models():
     from transformers import Qwen3Config
 

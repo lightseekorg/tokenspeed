@@ -30,6 +30,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.execution.model_update import (
+    MODEL_UPDATER_REQUIRED,
     ModelUpdateAdapter,
     model_update_adapter_for,
 )
@@ -577,10 +578,7 @@ class ModelRunner:
             ``(ok, message)`` for the control plane.
         """
         if self.model_update is None:
-            return False, (
-                "update_weights_from_mooncake requires the server to start with "
-                "--model-update-config (target runner only)"
-            )
+            return False, MODEL_UPDATER_REQUIRED
         device_module = torch.get_device_module(self.device)
         remappable_peer = (
             self.server_args.enable_memory_saver

@@ -628,16 +628,22 @@ which moves the namespace, as it does for L3.
 With `--enable-memory-saver`, single-member unified, Prefill and Decode
 replicas (attention TP1/KVP1) can share KV using local cache tiers and an
 explicit weight version. Readers land in Host memory. Ordinary target-only KV
-requires identical layouts. A custom state recipe supplies its ABI and, when
+requires identical layouts. Workers with the same served model name may keep
+identical checkpoints in different local directories. A custom state recipe supplies its ABI and, when
 present, the retained DFlash draft's weight identity and layout.
 On Ascend, CPU-backed target weights preserve reusable Device KV across a same-checkpoint sleep.
 Disk reloads require released KV, a complete flushed load and an agreed version.
 Publish the complete checkpoint before starting a load and keep its files stable
-until the load returns. Later loads may reuse the directory. Weights can change
+until the load returns. Each load fingerprints the local checkpoint contents,
+including paths under the Hugging Face snapshot cache. Run:ai object-store
+loads use the versions of the selected shards, including indexed subdirectories.
+Later loads may reuse the directory. Weights can change
 on reload, but each worker keeps the model configuration it started with. Peers
 must agree on that configuration, including settings such as RoPE, to reuse KV.
 A CPU-backed peer whose model cannot validate a complete replacement refuses
-the update before flushing its cache. It can resume with its resident weights.
+the update before flushing its cache. A WeightStore request also requires a
+configured Model Updater. After either refusal the peer can resume with its
+resident weights.
 The worker retains the identity of its loaded checkpoint across remaps, including
 when a WeightStore updater is configured. A dummy bootstrap uses a private
 identity. Only a complete, replica-wide WeightStore commit moves a worker into

@@ -1391,6 +1391,7 @@ class DeviceHandle:
             UpdateWeightsFromDistributedReqInput,
             UpdateWeightsFromMooncakeReqInput,
         )
+        from tokenspeed.runtime.execution.model_update import MODEL_UPDATER_REQUIRED
         from tokenspeed.runtime.models.base.weight_update import (
             complete_weight_update_names,
         )
@@ -1416,6 +1417,11 @@ class DeviceHandle:
                     "Peer expert weights are immutable for this model; "
                     "restart to change the checkpoint",
                 )
+        if (
+            type(req) is UpdateWeightsFromMooncakeReqInput
+            and self._executor.model_runner.model_update is None
+        ):
+            return False, MODEL_UPDATER_REQUIRED
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
@@ -2589,9 +2595,11 @@ def build_device_side(
         from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
         state_abi = attention.peer_state_abi
+        model_namespace = server_args.served_model_name
         if server_args.enable_memory_saver:
             from tokenspeed.runtime.cache.peer import remappable_peer_state_abi
 
+            model_namespace = model_namespace or server_args.model
             state_abi = remappable_peer_state_abi(
                 state_abi,
                 ordinary_layout=(
@@ -2610,7 +2618,7 @@ def build_device_side(
             if target.peer_checkpoint_id is not None:
                 abi = {**abi, "target_checkpoint": target.peer_checkpoint_id}
             return peer_semantic_id(
-                server_args.served_model_name,
+                model_namespace,
                 model_config.revision,
                 version,
                 abi,

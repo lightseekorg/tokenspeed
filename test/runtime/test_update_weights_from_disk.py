@@ -163,6 +163,7 @@ def _runner(model: torch.nn.Module, booted_from: Path) -> ModelRunner:
     runner = ModelRunner.__new__(ModelRunner)
     runner.model = model
     runner.device = "cpu"
+    runner.model_update = None
     runner.gpu_id = 0
     runner.checkpoint_load_group = None
     # Resident weights (no peer sharing), so disk reloads are allowed.
@@ -414,6 +415,7 @@ def test_cpu_backed_peer_refuses_unsupported_load_before_invalidating_weights(
     handle, runner, state = _saver_handle(
         model, tmp_path, "cpu_backup", monkeypatch, device="cpu"
     )
+    runner.model_update = mock.Mock()
     runner.server_args.model_update_draft_weights = "retain"
     req = (
         UpdateWeightFromDiskReqInput(model_path=str(tmp_path))
@@ -434,6 +436,25 @@ def test_cpu_backed_peer_refuses_unsupported_load_before_invalidating_weights(
     assert state.local_update_success is None
 
 
+def test_disk_backed_peer_without_updater_can_resume_after_sdk_refusal(
+    tmp_path, monkeypatch
+):
+    model = make_qwen3_model(tied=True)
+    handle, runner, state = _saver_handle(
+        model, tmp_path, "cpu_backup", monkeypatch, device="cpu"
+    )
+    runner.server_args.peer_prefix_port = 7100
+    handle._rebuild_peer_geometry = lambda version: None
+    req = UpdateWeightsFromMooncakeReqInput(
+        version=2, weight_version="2", flush_cache=True
+    )
+    ready, message = handle.check_weight_update(req)
+    assert not ready and "--model-update-config" in message
+    assert handle.update_weights(req) == (False, message)
+    handle.before_kv_resume()
+    state.require_usable()
+
+
 def test_cpu_backed_peer_checks_only_models_the_load_replaces(tmp_path, monkeypatch):
     model = make_qwen3_model(tied=True)
     handle, runner, _ = _saver_handle(
@@ -448,6 +469,7 @@ def test_cpu_backed_peer_checks_only_models_the_load_replaces(tmp_path, monkeypa
     sdk = UpdateWeightsFromMooncakeReqInput(
         version=2, weight_version=None, flush_cache=True
     )
+    runner.model_update = mock.Mock()
     runner.server_args.model_update_draft_weights = "retain"
     assert handle.check_weight_update(sdk)[0]
     runner.server_args.model_update_draft_weights = "refresh"
@@ -470,7 +492,10 @@ def test_peer_disk_load_uses_one_resolved_checkpoint(
     )
     runner.server_args.peer_prefix_port = 7100
     handle._rebuild_peer_geometry = lambda version: None
-    folder = tmp_path / "snapshot"
+    repo = tmp_path / "models--org--model"
+    (repo / "refs").mkdir(parents=True)
+    folder = repo / "snapshots" / ("a" * 40)
+    folder.parent.mkdir()
     weights = (
         source
         if complete
@@ -510,6 +535,7 @@ def test_peer_disk_load_uses_one_resolved_checkpoint(
         updated = {name: tensor * 2 for name, tensor in source.items()}
         save_file(updated, str(folder / "model.safetensors"))
         assert runner.peer_checkpoint_id == first_id
+        req.model_path = str(folder)
         ok, message = handle.update_weights(req)
         assert ok, message
         handle.commit_weight_update(True)

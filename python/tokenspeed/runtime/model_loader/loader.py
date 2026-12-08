@@ -247,12 +247,20 @@ def _load_kv_cache_scales(model: nn.Module, scales: dict[str, torch.Tensor]) -> 
     model.load_kv_cache_scales(scales)
 
 
+@dataclasses.dataclass(frozen=True)
+class LoadedCheckpointSource:
+    """One resolved checkpoint and the object names selected for a remote stream."""
+
+    path: str
+    remote_weight_names: tuple[str, ...] | None = None
+
+
 class BaseModelLoader(ABC):
     """Base class for model loaders."""
 
     def __init__(self, load_config: LoadConfig) -> None:
         self.load_config = load_config
-        self.checkpoint_sources: list[str] = []
+        self.checkpoint_sources: list[LoadedCheckpointSource] = []
 
     @abstractmethod
     def download_model(self, model_config: ModelConfig) -> None:
@@ -491,7 +499,7 @@ class DefaultModelLoader(BaseModelLoader):
             source.fall_back_to_pt,
             source.weight_files,
         )
-        self.checkpoint_sources.append(hf_folder)
+        self.checkpoint_sources.append(LoadedCheckpointSource(hf_folder))
         hf_weights_files.sort()
         # Filtered models can consume different shard lists on different ranks.
         # Keep their independent prefetch rather than assign reads to absent peers.
@@ -790,7 +798,7 @@ class ExtensibleModelLoader:
         self.ext_yaml = load_config.ext_yaml
 
     @property
-    def checkpoint_sources(self) -> list[str]:
+    def checkpoint_sources(self) -> list[LoadedCheckpointSource]:
         return self.base_lm_loader.checkpoint_sources
 
     @property
@@ -984,7 +992,7 @@ class ShardedStateLoader(BaseModelLoader):
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
-        self.checkpoint_sources = [local_model_path]
+        self.checkpoint_sources = [LoadedCheckpointSource(local_model_path)]
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -1207,20 +1215,20 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
             concurrency=self.concurrency,
             memory_limit=self.memory_limit,
         )
-        self.checkpoint_sources.append(
-            source.model_or_path
-            if is_object_store_uri(source.model_or_path)
-            else hf_folder
-        )
+        if is_object_store_uri(source.model_or_path):
+            root = source.model_or_path.rstrip("/")
+            names = tuple(uri.removeprefix(root + "/") for uri in hf_weights_files)
+            loaded_source = LoadedCheckpointSource(root, names)
+            local_files = ()
+        else:
+            loaded_source = LoadedCheckpointSource(hf_folder)
+            local_files = tuple(hf_weights_files)
+        self.checkpoint_sources.append(loaded_source)
         return _PreparedWeights(
             weights=(
                 (source.prefix + name, tensor) for name, tensor in weights_iterator
             ),
-            safetensors_files=(
-                ()
-                if is_object_store_uri(source.model_or_path)
-                else tuple(hf_weights_files)
-            ),
+            safetensors_files=local_files,
             prefix=source.prefix,
         )
 

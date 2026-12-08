@@ -220,6 +220,7 @@ def checkpoint_id(
     model_loader_extra_config: dict,
     ext_yaml: str,
     fresh_fingerprint: bool,
+    remote_weight_names: tuple[str, ...] | None = None,
 ) -> str:
     """Return an immutable identity for the loaded checkpoint bytes.
 
@@ -290,13 +291,15 @@ def checkpoint_id(
         )
         normalized_uri = model_path.rstrip("/")
         return _checkpoint_id_with_load_format(
-            "objstore-" + object_fingerprint(normalized_uri, fmt, extra_json),
+            "objstore-"
+            + object_fingerprint(normalized_uri, fmt, extra_json, remote_weight_names),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
         )
     if os.path.isdir(model_path):
-        snapshot = _snapshot_commit_hash(model_path)
+        # An explicit local snapshot can be edited between completed peer loads.
+        snapshot = None if fresh_fingerprint else _snapshot_commit_hash(model_path)
         if snapshot is not None:
             return _checkpoint_id_with_load_format(
                 snapshot,
@@ -886,7 +889,10 @@ def _list_object_store_versions(uri: str) -> tuple[tuple[str, str], ...]:
 
 
 def _hash_object_store_checkpoint(
-    normalized_uri: str, load_format: str, extra_config_json: str
+    normalized_uri: str,
+    load_format: str,
+    extra_config_json: str,
+    remote_weight_names: tuple[str, ...] | None = None,
 ) -> str:
     """Hash remote version tokens for metadata, custom code, and selected weights."""
     extra_config = json.loads(extra_config_json)
@@ -898,13 +904,20 @@ def _hash_object_store_checkpoint(
             raise ValueError(
                 f"Remote object {rel!r} under {normalized_uri!r} has no version token"
             )
-    top_level_names = tuple(rel for rel, _ in entries if "/" not in rel)
-    if load_format == "sharded_state":
+    if remote_weight_names is not None:
+        selected_weights = frozenset(remote_weight_names)
+        missing = selected_weights.difference(rel for rel, _ in entries)
+        if missing:
+            raise ValueError(
+                f"Missing loaded weight objects under {normalized_uri!r}: {sorted(missing)}"
+            )
+    elif load_format == "sharded_state":
         match_glob = _sharded_state_match_glob(_sharded_state_pattern(extra_config))
         selected_weights = frozenset(
             rel for rel, _ in entries if fnmatch.fnmatch(rel, match_glob)
         )
     else:
+        top_level_names = tuple(rel for rel, _ in entries if "/" not in rel)
         selected_weights = _selected_weight_names(
             top_level_names, load_format=load_format
         )

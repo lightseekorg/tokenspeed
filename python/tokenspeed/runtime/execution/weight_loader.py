@@ -36,6 +36,7 @@ from tokenspeed.runtime.model_loader.loader import (
     CheckpointShapeProvider,
     DefaultModelLoader,
     DummyModelLoader,
+    LoadedCheckpointSource,
 )
 from tokenspeed.runtime.model_loader.weight_utils import (
     require_unit_kv_scale_file,
@@ -63,7 +64,7 @@ class LoadedModel:
 
 
 def loaded_peer_checkpoint_id(
-    sources: list[str], server_args: ServerArgs, load_format: str
+    sources: list[LoadedCheckpointSource], server_args: ServerArgs, load_format: str
 ) -> str:
     """Identify the files this load consumed; a dummy load has no shared identity."""
     from tokenspeed.runtime.cache.l3.identity import checkpoint_id
@@ -72,15 +73,16 @@ def loaded_peer_checkpoint_id(
         return secrets.token_hex(32)
     ids = [
         checkpoint_id(
-            path,
+            source.path,
             hf_config=None,
             revision="",
             load_format=load_format,
             model_loader_extra_config=server_args.model_loader_extra_config,
             ext_yaml=str(server_args.ext_yaml or ""),
             fresh_fingerprint=True,
+            remote_weight_names=source.remote_weight_names,
         )
-        for path in sources
+        for source in sources
     ]
     return (
         ids[0]

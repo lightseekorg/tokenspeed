@@ -20,6 +20,7 @@
 
 """Startup checkpoint metadata remains usable after the source is removed."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -28,7 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
@@ -354,3 +355,79 @@ def test_pt_reload_discards_the_previous_checkpoint_shapes(tmp_path, monkeypatch
         assert ok, message
         assert torch.equal(runner.model.weight, expected["weight"].reshape(3, 4).T)
         assert torch.equal(runner.model.bias, expected["bias"])
+
+
+@pytest.mark.parametrize("secondary", [False, True])
+def test_remappable_runai_peer_identifies_streamed_objects(
+    tmp_path, monkeypatch, secondary
+):
+    from tokenspeed.runtime.cache.l3 import identity
+    from tokenspeed.runtime.model_loader import object_store
+
+    bucket = "gs://test/"
+    source = bucket + "target"
+    bias_source = bucket + "other" if secondary else source
+    weight = "model.safetensors"
+    bias = "layers/bias.safetensors"
+    index = "model.safetensors.index.json"
+
+    def local(uri):
+        return tmp_path / uri.removeprefix(bucket)
+
+    local(bias_source + "/layers").mkdir(parents=True)
+    local(source).mkdir(exist_ok=True)
+    weight_map = {"weight": weight}
+    if secondary:
+        (local(bias_source) / index).write_text(
+            json.dumps({"weight_map": {"bias": bias}})
+        )
+    else:
+        weight_map["bias"] = bias
+    (local(source) / index).write_text(json.dumps({"weight_map": weight_map}))
+    save_file({"weight": torch.ones(3, 4)}, local(source) / weight)
+    bias_path = local(bias_source) / bias
+    save_file({"bias": torch.ones(4)}, bias_path)
+
+    # Only the object store and transport are substituted. Run:ai resolves the
+    # actual index files and the model consumes the safetensors that it selects.
+    def versions(uri):
+        root = local(uri)
+        return sorted(
+            (p.relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in root.rglob("*")
+            if p.is_file()
+        )
+
+    def stream(uris, **kwargs):
+        for uri in uris:
+            yield from load_file(local(uri)).items()
+
+    monkeypatch.setattr(
+        object_store, "sync_object_store_metadata", lambda uri, **kw: str(local(uri))
+    )
+    monkeypatch.setattr(identity, "_list_object_store_versions", versions)
+    monkeypatch.setattr(loader_module, "runai_streamer_weights_iterator", stream)
+
+    class Model(_CheckpointLinear):
+        secondary_weights = (
+            [loader_module.DefaultModelLoader.Source(bias_source, None, None)]
+            if secondary
+            else []
+        )
+
+    def load():
+        runner = _startup_runner(source, "runai_streamer", Model, monkeypatch)
+        runner.server_args.enable_memory_saver = True
+        runner.server_args.peer_prefix_port = 7100
+        runner.server_args.weight_memory_policy = "cpu_backup"
+        runner.load_model()
+        return runner
+
+    first = load()
+    save_file({"bias": torch.full((4,), 2.0)}, bias_path)
+    second = load()
+    torch.testing.assert_close(second.model.bias, first.model.bias * 2)
+    assert first.peer_checkpoint_id != second.peer_checkpoint_id
+    # A top-level shard outside the index does not supply these weights.
+    save_file({"bias": torch.zeros(4)}, local(source) / "unused.safetensors")
+    assert load().peer_checkpoint_id == second.peer_checkpoint_id
