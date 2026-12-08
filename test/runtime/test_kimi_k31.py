@@ -3612,6 +3612,40 @@ def test_an_owned_decode_round_writes_its_query_where_the_score_gather_sends_it(
         assert torch.equal(got, expected), name
 
 
+@requires_gpu
+@pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
+def test_an_owned_decode_round_projects_its_values_as_it_merges(
+    monkeypatch, spec_width, requests
+) -> None:
+    """On CDNA5 an owned (KVP) decode round merges the records it receives
+    and projects the merged latents through ``w_vc`` in one launch
+    (``gluon_dcp_combine_project``), bit for bit the round that merges and
+    then projects."""
+    from tokenspeed.runtime.layers.attention.dcp import comm as dcp_comm
+
+    if not current_platform().is_cdna5:
+        pytest.skip("the gfx1250 DCP combine projects as it merges")
+    _, _, _, decode = _owned_mxfp4_kvp2_round(monkeypatch, spec_width, requests)
+    launches = []
+    combine_project = dcp_comm.gluon_dcp_combine_project
+
+    def counted(*args, **kwargs):
+        launches.append(True)
+        return combine_project(*args, **kwargs)
+
+    monkeypatch.setattr(dcp_comm, "gluon_dcp_combine_project", counted)
+    projected = decode()
+    assert launches
+    launches.clear()
+    monkeypatch.setattr(
+        dcp_comm, "gluon_dcp_combine_project_supported", lambda *args: False
+    )
+    separate = decode()
+    assert not launches
+    for name, expected, got in zip(_OWNED_ROUND_RESULTS, separate, projected):
+        assert torch.equal(got, expected), name
+
+
 @pytest.mark.parametrize(
     "case",
     [

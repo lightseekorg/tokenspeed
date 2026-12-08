@@ -38,7 +38,11 @@ from tokenspeed_kernel.ops.attention.mla.cute_dsl import (
     DcpValueTail,
     create_dcp_value_tail,
 )
-from tokenspeed_kernel.ops.attention.mla.gluon import create_gluon_dcp_value_tail
+from tokenspeed_kernel.ops.attention.mla.gluon import (
+    create_gluon_dcp_value_tail,
+    gluon_dcp_combine_project,
+    gluon_dcp_combine_project_supported,
+)
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -387,15 +391,21 @@ def combine_attention_records(
         )
         if combined is not None:
             return combined
-    received = torch.empty_like(records)
-    all_to_all_single(received.flatten(), records.flatten(), group)
     return combine_dcp_attention_partials(
-        received,
+        _received_records(records, group),
         head_dim=head_dim,
         partial_dtype=partial_dtype,
         output_dtype=output_dtype,
         sink=sink,
     )
+
+
+def _received_records(records: torch.Tensor, group: tuple[int, ...]) -> torch.Tensor:
+    """The records every rank of ``group`` sends this rank (row ``r`` of
+    each rank's ``records`` goes to rank ``r``), by an even all-to-all."""
+    received = torch.empty_like(records)
+    all_to_all_single(received.flatten(), records.flatten(), group)
+    return received
 
 
 def _lent_records(
@@ -610,7 +620,10 @@ def combine_project_attention_records(
 
     A group whose prepared value tail projects before it merges serves the
     records in one launch (``GluonDcpValueTail.project_records``); otherwise
-    the combine and ``mla_project_value`` run in turn.
+    the records are exchanged as :func:`combine_attention_records` exchanges
+    them, and the combine and ``mla_project_value`` run in turn, or in one
+    launch on received records ``gluon_dcp_combine_project`` takes, bit for
+    bit the two.
 
     Args:
         records: Contiguous int32
@@ -641,14 +654,28 @@ def combine_project_attention_records(
         return tail.project_records(
             records, projection.group_weight, projection.gate, projection.out
         )
-    latent = combine_attention_records(
+    latent = try_combine_records(
         records,
-        group=group,
+        group,
         head_dim=head_dim,
         partial_dtype=torch.bfloat16,
         output_dtype=torch.bfloat16,
-        sink=None,
     )
+    if latent is None:
+        received = _received_records(records, group)
+        if head_dim == 512 and gluon_dcp_combine_project_supported(
+            received, projection.weight, projection.gate, projection.out
+        ):
+            return gluon_dcp_combine_project(
+                received, projection.weight, gate=projection.gate, out=projection.out
+            )
+        latent = combine_dcp_attention_partials(
+            received,
+            head_dim=head_dim,
+            partial_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            sink=None,
+        )
     return mla_project_value(
         latent, projection.weight, gate=projection.gate, out=projection.out
     )

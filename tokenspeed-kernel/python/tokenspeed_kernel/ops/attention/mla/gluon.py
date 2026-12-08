@@ -1334,3 +1334,40 @@ def create_gluon_dcp_value_tail(
         heads=heads,
         max_rows=rows,
     )
+
+
+def gluon_dcp_combine_project_supported(
+    records: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor | None,
+    out: torch.Tensor,
+) -> bool:
+    """Whether :func:`gluon_dcp_combine_project` serves these operands: on
+    CDNA5, received BF16 records of 512-wide latents, a k-major ``[heads,
+    512, 128]`` weight and contiguous BF16 output rows. Host values only."""
+    if not current_platform().is_cdna5:
+        return False
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.dcp_combine_project import (
+        gluon_dcp_combine_project_supported_gfx1250,
+    )
+
+    return gluon_dcp_combine_project_supported_gfx1250(records, weight, gate, out)
+
+
+def gluon_dcp_combine_project(
+    records: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    gate: torch.Tensor | None,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``mla_project_value`` of the BF16 rows ``combine_dcp_attention_partials``
+    merges from ``records`` (BF16 partials, no sink) in one launch, bit for
+    bit the grouped gfx1250 projection that ``mla_project_value`` runs on
+    them; for operands :func:`gluon_dcp_combine_project_supported` takes.
+    Returns ``out``."""
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.dcp_combine_project import (
+        launch_gluon_dcp_combine_project_gfx1250,
+    )
+
+    return launch_gluon_dcp_combine_project_gfx1250(records, weight, gate=gate, out=out)
