@@ -30,7 +30,10 @@ def test_state_helpers_use_shared_implementations():
     from tokenspeed.runtime.layers.attention.backends.state import checkpoint, mamba
 
     assert mamba._prepare_cache_prefill_state_inputs is prepare_prefill_state_inputs
-    assert mamba.compute_state_block_indices is checkpoint.compute_state_block_indices
+    assert (
+        mamba.compute_group_state_block_indices
+        is checkpoint.compute_group_state_block_indices
+    )
 
 
 class _ContractPool:
