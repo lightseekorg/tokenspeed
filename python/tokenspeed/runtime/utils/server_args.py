@@ -54,6 +54,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
+from tokenspeed.runtime.models.engram_group_store import tcp_store_address
 from tokenspeed.runtime.moe.dispatch_algorithm import (
     EP_DISPATCH_ALGORITHMS,
     STATIC_EP_DISPATCH_ALGORITHMS,
@@ -3865,8 +3866,6 @@ class ServerArgs:
                     "Ascend Engram shards use the device process group and NPU HBM"
                 )
         if self.engram_group_store is not None:
-            from tokenspeed.runtime.models.engram_group_store import tcp_store_address
-
             # Reject malformed tcp://HOST:PORT before the model starts loading.
             tcp_store_address(self.engram_group_store)
         if self.engram_group_size < self.mapping.world_size:

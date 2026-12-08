@@ -187,9 +187,10 @@ To share the tables, follow these steps:
    ```
 
    Replace `10.0.0.1:29600` with a bindable address and free port on the store
-   host, and pass the same `HOST:PORT` in each instance's `--engram-group-store`
-   flag. Skip this step if all instances share a file system and will use a
-   fresh directory instead.
+   host, and pass `tcp://HOST:PORT` in each instance's `--engram-group-store`
+   flag, replacing `HOST` and `PORT` with the store server's address and port.
+   Skip this step if all instances share a file system and will use a fresh
+   directory instead.
 2. Start every instance with the same checkpoint, revision, Engram table
    layout, `--engram-group-size` (the total number of participating GPUs), and
    `--engram-group-store` (either a fresh shared directory or `tcp://HOST:PORT`
