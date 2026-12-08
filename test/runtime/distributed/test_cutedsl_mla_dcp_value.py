@@ -266,8 +266,10 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
 
 
 def _setup(rank: int, world_size: int, rendezvous: str) -> None:
-    """Join the process group at ``rendezvous`` as one rank of a KVP 2 group
-    and prepare the communication backend."""
+    """Join the process group at ``rendezvous`` as one rank of a KVP group.
+
+    It also prepares the communication backend.
+    """
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     # Runtime imports may initialize CUDA, so select the rank's device first.
