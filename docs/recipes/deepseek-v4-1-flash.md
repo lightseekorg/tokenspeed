@@ -183,17 +183,21 @@ Choose one of the following rendezvous methods. Both methods use the same
 
 Use this option when all participating hosts share a file system.
 
-Start every instance with the same checkpoint, revision, Engram table layout,
-`--engram-group-size` (the total number of participating GPUs), and
-`--engram-group-store` set to a fresh directory on the shared file system.
+To share through a shared file system, do the following:
 
-For example, two separately launched two-GPU instances both take
-`--engram-group-size 4 --engram-group-store /shared/run-42/engram`. Replace
-`/shared/run-42/engram` with a fresh directory on your shared file system.
+- Start every instance with the same checkpoint, revision, Engram table
+  layout, `--engram-group-size` (the total number of participating GPUs), and
+  `--engram-group-store` set to a fresh directory on the shared file system.
+
+  For example, two separately launched two-GPU instances both take
+  `--engram-group-size 4 --engram-group-store /shared/run-42/engram`. Replace
+  `/shared/run-42/engram` with a fresh directory on your shared file system.
 
 ### Option 2: Share via a TCP store server
 
 Use this option when the participating hosts do not share a file system.
+
+To share through a TCP store server, do the following:
 
 1. For each group launch, start a fresh TCP store server on the store host
    before starting the instances, and keep it running until all instances have
