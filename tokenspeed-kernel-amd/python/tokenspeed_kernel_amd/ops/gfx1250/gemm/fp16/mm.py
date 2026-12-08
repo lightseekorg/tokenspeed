@@ -131,6 +131,18 @@ _DENSE_MID_M_NARROW_N = 2304
 # 160-511 rows (MLA qkv_a 288 rows 19.0 -> 17.8 us, latent up 15.7 -> 15.2 us).
 # The 1536-deep ones measured 6-10% slower.
 _DENSE_MID_M_PARTITIONED_MIN_K = 3584
+# The same K3.1 TP8 decode projections read partitioned LDS on the rule's
+# 64-row tiles of 64 or more columns through 192 rows, and through 128 rows
+# on 64 x 64 tiles; the K tiles and the unsplit sum stay, so every output
+# keeps its bits (cold weights, MI455X: o_proj 72/96/128/192 rows
+# 5.41/5.59/5.95/6.41 -> 4.23/4.41/4.68/5.94 us, latent up
+# 9.63/9.72/9.93/10.73 -> 7.49/7.59/8.09/10.09, q_b/wq_b
+# 5.31/5.45/5.81/6.24 -> 4.17/4.86/5.02/5.79, shared down
+# 4.28/4.43/4.68/4.94 -> 3.44/3.58/3.70/4.47, qkvfab 72/96 rows
+# 12.96/13.28 -> 12.78/12.85).
+_DENSE_MID_M_PARTITIONED_WEIGHTS = _DENSE_M32_WEIGHTS
+_DENSE_MID_M_PARTITIONED_MAX_M = 192
+_DENSE_MID_M_NARROW_TILE_MAX_M = 128
 # This package runs on gfx1250, and that part has 256 CUs.
 _NUM_CUS = 256
 _REDUCE_BLOCK_N = 512
@@ -1116,9 +1128,19 @@ def _launch_dense_mid_m(
     out: torch.Tensor,
     split_k: int | None = None,
 ) -> None:
-    block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(
-        A.shape[0], A.shape[1], B.shape[0]
-    )
+    m, k = A.shape
+    n = B.shape[0]
+    block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(m, k, n)
+    partitioned = block_m == 128 and k >= _DENSE_MID_M_PARTITIONED_MIN_K
+    if (
+        (n, k) in _DENSE_MID_M_PARTITIONED_WEIGHTS
+        and m <= _DENSE_MID_M_PARTITIONED_MAX_M
+        and block_m == 64
+        and block_n >= 64
+    ):
+        partitioned = True
+        if m <= _DENSE_MID_M_NARROW_TILE_MAX_M:
+            block_n, warp_bases = 64, _WARP_BASES_4
     _launch_wmma_tdm_dense_tiles(
         A,
         B,
@@ -1133,7 +1155,7 @@ def _launch_dense_mid_m(
         # weights at 96-288 rows: 1.06-1.44x on 17 of 21 K3.1 projection cases
         # (qkvfab 288 rows 33.4 -> 23.2 us), at most 3% slower on the others.
         num_xcds=_LARGEM_NUM_XCDS,
-        partitioned=block_m == 128 and A.shape[1] >= _DENSE_MID_M_PARTITIONED_MIN_K,
+        partitioned=partitioned,
     )
 
 
