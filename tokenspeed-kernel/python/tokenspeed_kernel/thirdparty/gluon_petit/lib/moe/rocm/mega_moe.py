@@ -166,15 +166,16 @@ class MegaMoESolutionAdapter:
 
     def GetWorkspaceInfo(self, rank):
         W, C = self.Workspace, self.Config
+        # Heap offsets are 64-bit; the local area's helpers count from its start.
         return MegaMoEWorkspaceInfo(
-            W.XGpuBarrierRecordBytes(),
-            W.RankSymBufferBase(),
-            W.RankSymBufferSlotBytes(),
-            W.LocalOffsetBase(),
+            W.kXGpuBarrierRecordBytes,
+            W.kRankSymBufferBase,
+            W.kSlotStride,
+            W.kLocalOffsetBase,
             W.kLocalBytes,
-            W.InputTokensOffset(),
-            W.InputTokenTopKExpertIDOffset(),
-            W.InputTokenTopKExpertWeightOffset(),
+            W.kLocalOffsetBase + W.InputTokensOffset(),
+            W.kLocalOffsetBase + W.InputTokenTopKExpertIDOffset(),
+            W.kLocalOffsetBase + W.InputTokenTopKExpertWeightOffset(),
             C.kInputTokenBytes,
             C.kMaxTokensPerRank,
             C.kNumRanks,
@@ -273,8 +274,9 @@ def _MegaMoESolution(solution_id):
     """Return the adapter for a registered solution at its encoded token capacity.
 
     The registry holds solutions without a capacity. Returns None for an
-    unregistered solution or one that encodes no capacity; raises ValueError
-    when the capacity's workspace exceeds 32-bit offsets.
+    unregistered solution or one that encodes no capacity; raises
+    MegaMoEWorkspaceTooLarge when an area the capacity's workspace addresses
+    through one buffer resource reaches 2^32 bytes.
     """
     solution = FusedMoESolutionId.FromRepr(solution_id)
     registered = solution.WithMaxTokensPerRank(0).Repr() in _MegaMoESolutions()
