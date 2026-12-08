@@ -404,7 +404,7 @@ class Glm53FlashVision(nn.Module):
 # ===----------------------------------------------------------------------=== #
 
 
-@dataclass
+@dataclass(frozen=True)
 class Glm53FlashIndexerOutput:
     query: torch.Tensor
     key: torch.Tensor
@@ -690,8 +690,8 @@ class Glm53FlashKDA(nn.Module):
             dim=-1,
         )
         output_gate = self.g_b_proj(g_a)[0]
-        if not ctx.forward_mode.is_decode():
-            mixed_qkv = mixed_qkv.contiguous()
+        # The KDA backend reads q, k and v as strided views of the projection
+        # rows in every mode, so no packed copy is made.
         conv_versions = (
             self.q_conv1d_weight._version,
             self.k_conv1d_weight._version,
@@ -929,7 +929,6 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         absorb_mla_kv_b_proj(self)
         self._absorbed_kv_b_version = self.kv_b_proj.weight._version
 
-    @break_point
     def forward(
         self,
         positions: torch.Tensor,
@@ -939,33 +938,24 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         hidden_fp8: GroupFp8Rows | None,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
-        """``hidden_fp8``: ``hidden_states`` as the mHC pre-mapping quantized
+        """Sparse MLA attention with a narrow prefill-graph break.
+
+        The token-shaped projections stay in the captured prefill graph: the
+        fused q_a/kv_a projection and its pre-attention communication, the
+        q/kv norms, an indexer layer's query, key, weight and gate
+        projections, ``q_b_proj`` and ``o_proj``. Everything that reads the
+        live batch -- the KPool plan and writes, the data-dependent top-k and
+        the sparse cores -- runs in the eager break
+        :meth:`_sparse_attention`; outside a capture it is a direct call.
+
+        ``hidden_fp8``: ``hidden_states`` as the mHC pre-mapping quantized
         them for ``fused_qkv_a_proj_with_mqa`` (``takes_group_fp8_rows``), or
         None; the indexer reads the BF16 rows. ``out``: optional ``[tokens,
         hidden]`` destination of the output projection, such as
-        producer-direct all-reduce memory."""
+        producer-direct all-reduce memory.
+        """
         if hidden_states.shape[0] == 0:
             return hidden_states
-        # The paged side is a CacheGroupRouter whose sole leaf is the DSA
-        # backend; the router forwards the single-group DSA surface (KPool
-        # runtime, page tables, metadata). The hybrid target wraps it behind
-        # its KDA sibling, the MTP draft (no KDA layers) hands it over bare.
-        if isinstance(ctx.attn_backend, HybridLinearAttnBackend):
-            dsa_backend = ctx.attn_backend.full_attn_backend
-        else:
-            dsa_backend = ctx.attn_backend
-        # Fails fast on a non-DSA leaf (no KPool runtime to require).
-        kpool_runtime = dsa_backend.require_kpool_runtime()
-        # The forward's shared top-k: an indexer layer publishes, "shared"
-        # layers (and the MTP head reusing the target's) consume.
-        shared_topk = dsa_backend.sparse_topk
-        kpool_runtime.ensure_prefill_plan(
-            ctx,
-            dsa_backend,
-            self.attn_mqa.layer_id,
-            token_capacity=hidden_states.shape[0],
-        )
-        ctx = replace(ctx, attn_backend=dsa_backend)
         # This projection returns its output tensor, not an (output, bias) pair.
         if hidden_fp8 is not None:
             qkv = self.fused_qkv_a_proj_with_mqa(
@@ -1001,6 +991,70 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
                     else (q_norm_fp8.codes, q_norm_fp8.scales)
                 ),
             )
+        # An indexer layer projects every forward. A layer sharing another's
+        # selection (an MTP head) projects in the break, only when that
+        # selection is missing.
+        indexer_output = (
+            None
+            if self.skip_indexer_topk
+            else self.indexer(
+                comm_manager.pre_attn_comm(hidden_states, ctx), q_norm, positions
+            )
+        )
+        q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
+        attn_output = self._sparse_attention(
+            positions,
+            hidden_states,
+            q_norm,
+            q,
+            latent_cache,
+            indexer_output,
+            ctx,
+            comm_manager,
+        )
+        if ctx.draft_narrowing is not None:
+            attn_output = attn_output.index_select(0, ctx.gather_ids)
+        output, _ = self.o_proj(attn_output, out=out)
+        return output
+
+    @break_point
+    def _sparse_attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        q_norm: torch.Tensor,
+        q: torch.Tensor,
+        latent_cache: torch.Tensor,
+        indexer_output: Glm53FlashIndexerOutput | None,
+        ctx: ForwardContext,
+        comm_manager: CommManager,
+    ) -> torch.Tensor:
+        """The eager break: KPool planning and writes, top-k and sparse cores.
+
+        These read the live ``ctx``, so they stay here; anything moved out of
+        the break must be token-shaped and read no backend metadata.
+        ``indexer_output`` is None for a layer sharing another's selection.
+        """
+        # The paged side is a CacheGroupRouter whose sole leaf is the DSA
+        # backend; the router forwards the single-group DSA surface (KPool
+        # runtime, page tables, metadata). The hybrid target wraps it behind
+        # its KDA sibling, the MTP draft (no KDA layers) hands it over bare.
+        if isinstance(ctx.attn_backend, HybridLinearAttnBackend):
+            dsa_backend = ctx.attn_backend.full_attn_backend
+        else:
+            dsa_backend = ctx.attn_backend
+        # Fails fast on a non-DSA leaf (no KPool runtime to require).
+        kpool_runtime = dsa_backend.require_kpool_runtime()
+        # The forward's shared top-k: an indexer layer publishes, "shared"
+        # layers (and the MTP head reusing the target's) consume.
+        shared_topk = dsa_backend.sparse_topk
+        kpool_runtime.ensure_prefill_plan(
+            ctx,
+            dsa_backend,
+            self.attn_mqa.layer_id,
+            token_capacity=hidden_states.shape[0],
+        )
+        ctx = replace(ctx, attn_backend=dsa_backend)
 
         logical_num_tokens = q_norm.shape[0]
         if ctx.num_extends > 0:
@@ -1053,8 +1107,10 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
             )
         )
         if should_compute_indexer:
-            hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
-            indexer_output = self.indexer(hidden_states, q_norm, positions)
+            if indexer_output is None:
+                indexer_output = self.indexer(
+                    comm_manager.pre_attn_comm(hidden_states, ctx), q_norm, positions
+                )
             if num_prefill_tokens > 0:
                 kpool_runtime.write_prefill(
                     key=indexer_output.key,
@@ -1088,7 +1144,6 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
                     logical_num_tokens=logical_num_tokens,
                 )
 
-        q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
         attn_output = torch.empty(
             q.size(0),
             self.num_local_heads * self.v_head_dim,
@@ -1149,11 +1204,7 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
                 topk_indices=topk_indices,
                 topk_lens=topk_lens,
             )
-
-        if ctx.draft_narrowing is not None:
-            attn_output = attn_output.index_select(0, ctx.gather_ids)
-        output, _ = self.o_proj(attn_output, out=out)
-        return output
+        return attn_output
 
     def _compute_decode_topk_indices_portable(
         self,

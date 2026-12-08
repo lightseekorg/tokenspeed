@@ -3129,12 +3129,24 @@ state layout of the decode pool.
   convolution by rounding; windows are bit-identical.
 - `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty. The
   initial and final states are FP32 `[N, H, V, K]`.
-- `cu_seqlens_cpu`, the host copy of the bounds, lets the chunk schedule be
-  planned on the host without a device read-back. The plan is reused by
-  tensor identity across the layers of a forward. Without it, `cu_seqlens`
-  is read back on each call.
-- Token, sequence, chunk and time-group counts are runtime values. Row
-  blocks and warp counts come from a fixed menu.
+- Every kernel reads the live bounds from `cu_seqlens` on device: each
+  prepare program finds its chunk's sequence by walking the bounds, and a
+  program past the live chunks exits. gfx950 sizes its launch either from
+  `cu_seqlens_cpu`, the host copy of the bounds (an exact launch, no device
+  read-back), or from a `PrefillCapacity` (the `prefill_capacity` trait):
+  `ceil(T / 64) + N - 1` prepare programs and a walk planned as if one
+  sequence held all `T` rows, so one captured launch serves any live
+  lengths within `T` rows and `N` slots. Rows past the live tokens must be
+  zero.
+- On gfx950, `PrefillCheckpoints` (the `state_checkpoints` trait, reported by
+  `kda_paged_prefill_stores_state_checkpoints`) makes the walk also store
+  the state after every whole multiple of `every` tokens of each sequence,
+  `every` a multiple of the 64-token chunk, at row `starts[i] + j` of a
+  `[rows, H, V, K]` FP32 or BF16 buffer: the in-forward State checkpoints,
+  without a second scan. A time-split walk stores from the group that walks
+  the chunk. The returned output and final state are unchanged.
+- Token, sequence, chunk, time-group and checkpoint counts are runtime
+  values. Row blocks and warp counts come from a fixed menu.
 
 #### Algorithm
 

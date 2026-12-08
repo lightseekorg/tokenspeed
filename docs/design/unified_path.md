@@ -221,6 +221,12 @@ the prepared state matching `logits.dtype`, with the portable packed-key
 all-reduce prepared as the fallback for any other dtype. They never construct,
 rendezvous or allocate communication state.
 
+The same startup pass prepares the vocabulary-to-request exchange for shared
+attention-DP heads, sized by the per-rank decode token capacity. Draft and
+target heads reuse the backend-owned exchange for a shared vocabulary width.
+Prepared even BF16 exchanges write caller-owned full-vocabulary rows directly,
+without a separate receive-layout copy; other layouts keep the generic collective.
+
 ### Ascend context-parallel decode
 
 Ascend DSA context-parallel decode uses one prepared communicator for fused
@@ -1069,16 +1075,18 @@ one replay decision on every rank that runs the round's collectives: no
 attention DP, no pipeline. Tensor- and expert-parallel ranks run the same
 round, so they replay alike.
 
-A block drafter (DFlash, DSpark) over an MLA draft writes the round's draft
-context K/V eagerly, as its rows follow the round's tokens, and replays the
-block draft: the block forward and the proposal sampling, recorded per
-request count. The block rows of an MLA draft are decode rows whatever the
-round, so before a replay the host stages the block-end lengths and positions
-and refreshes the draft decode metadata over the graph's fixed buffers
-(`for_graph_replay`), as the decode graph's refresh does; the graph fills the
-block-end lengths in place, and the attention stays at its breaks. A round
-replays under the same conditions as Eagle's decode steps: a pure extend at a
-captured count, no attention DP, query shard or pipeline.
+A block drafter (DFlash, DSpark) writes the round's draft context K/V
+eagerly, as its rows follow the round's tokens, and replays the block draft:
+the block forward and the proposal sampling, recorded per request count. The
+block forward reads the draft's decode metadata whatever the round (an MLA
+draft's block rows are decode rows; an MHA draft's block decode ignores the
+extend count), so before a replay the host stages the block-end lengths and
+positions and refreshes the draft decode metadata over the graph's fixed
+buffers (`for_graph_replay`), as the decode graph's refresh does; the graph
+fills the block-end lengths in place, and the attention stays at its breaks.
+The capture, the staging and the eager block draft use the same extend
+count. A round replays under the same conditions as Eagle's decode steps: a
+pure extend at a captured count, no attention DP, query shard or pipeline.
 
 A one-layer draft whose rows meet only at attention (the MTP heads of Qwen3.5
 and Qwen4-Exp, each a `SplitExtendDraft`) splits its extend rounds. A row's
@@ -2090,6 +2098,12 @@ limits. GVR selection shares attention's runtime-managed workspace and process
 PDL setting, and warms its fixed tile width across all three row tiers on the
 first call so later eager batches and graph replay reuse the prepared plans.
 
+Whole-row sampled proposals use tiled statistics, a row reduction, and a
+direct FP32 `q` write to the request pool. DSpark's Markov bias is added
+inside these kernels, preserving activation rounding and the existing RNG
+stream. The verifier keeps its recorded-probability contract; scratch is
+allocated with sampled-drafting state before serving.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
@@ -2342,10 +2356,12 @@ and each live checkpoint's scratch row, token index and block. An unused
 slot keeps an in-range token index and block `-1`, which the masked writers
 of the conv window and the recurrent state skip. The stored states are the scan's own, so the checkpoint
 blocks match eager bit for bit; the cost is the extra scratch writes and the
-shared scratch. A backend without the flag, and every other family, keeps such
-a forward on its live metadata at the eager break. There KDA, whose scan
-kernels store no interior state, scans each checkpointed row's tokens before
-its checkpoint a second time and stores that scan's final state.
+shared scratch. KDA does the same where its prefill kernel stores interior
+states (`kda_paged_prefill_stores_state_checkpoints`; the gfx950 Gluon scan),
+its eager forwards included. A backend without the flag, and every other
+family, keeps such a forward on its live metadata at the eager break. There a
+KDA scan kernel that stores no interior state scans each checkpointed row's
+tokens before its checkpoint a second time and stores that scan's final state.
 
 Qwen4-Exp's composite passes these seams to its attention child, so its GDN
 layers run inline; PLE and the QSA indexer keep their breaks over their own
