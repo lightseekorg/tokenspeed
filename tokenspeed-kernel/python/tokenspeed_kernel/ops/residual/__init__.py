@@ -393,6 +393,7 @@ def select_gated_residual_mix_kernel(
     """
     from tokenspeed_kernel.ops.residual.cute_dsl import (
         prefill_up_mix_min_rows,
+        supports_up_mix,
         supports_up_mix_shape,
     )
     from tokenspeed_kernel.ops.residual.cute_fused import (
@@ -406,7 +407,8 @@ def select_gated_residual_mix_kernel(
 
     traits = {
         "prefill_up_mix": (
-            supports_up_mix_shape(hc_count, hidden_size, lowrank)
+            supports_up_mix(flat.device)
+            and supports_up_mix_shape(hc_count, hidden_size, lowrank)
             and rows >= prefill_up_mix_min_rows(hidden_size)
             and packed_up_weight is not None
             and packed_up_weight.data_ptr() % 16 == 0

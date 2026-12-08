@@ -134,6 +134,8 @@ if _AVAILABLE:
             "dense",
             {torch.bfloat16, torch.float16},
         ),
+        # prefill_up_mix enforces exact capability and (hidden_size, lowrank)
+        # pairing; registration traits stay coarse for registry filtering.
         traits={
             "prefill_up_mix": frozenset({True}),
             "hc_count": frozenset({4}),
@@ -191,7 +193,7 @@ if _AVAILABLE:
             capacity = _cluster_capacity(normalized.device.index, stream)
             enable_pdl = pdl_enabled()
             capability = torch.cuda.get_device_capability(normalized.device)
-            # SM100/SM103 limit dynamic SMEM to 228 KiB: 3 stages use ~224 KiB,
+            # SM100/SM103 limit dynamic SMEM to 227 KiB: 3 stages use ~224 KiB,
             # while 5 stages need ~288 KiB.
             num_ab_stage = 5 if capability == (10, 7) else 3
             gpu_arch = f"sm_{capability[0]}{capability[1]}a"

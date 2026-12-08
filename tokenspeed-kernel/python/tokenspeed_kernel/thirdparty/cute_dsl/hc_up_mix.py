@@ -123,7 +123,7 @@ class HcUpMixKernel:
     Adapted from CUTLASS dense_gemm_persistent.py (CuTe DSL 4.8).
     Two independent X slots (~128 KiB) plus ``num_ab_stage`` A/B stages
     (32 KiB each) use ~288 KiB per CTA at 5 stages (SM107) and ~224 KiB at
-    3 stages (SM100/SM103, fitting their 228 KiB dynamic SMEM cap). Four
+    3 stages (SM100/SM103, fitting their 227 KiB dynamic SMEM limit). Four
     epilogue warps consume two accumulator slots, alongside one MMA warp and
     independent A/B and X TMA warps. Packing groups 64 columns from each branch
     so every GEMM tile produces complete four-branch Mix outputs.
