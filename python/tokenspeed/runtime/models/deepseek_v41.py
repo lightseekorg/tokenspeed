@@ -94,6 +94,7 @@ from tokenspeed_kernel.ops.gemm import (
     grouped_fp8_projection_quantize_fp8,
     has_grouped_fp8_projection,
     mm,
+    plan_fp8_projection,
     prepare_fp8_projection,
     prepare_grouped_fp8_projection,
     prepare_mxfp8_weight_scales,
@@ -103,6 +104,7 @@ from tokenspeed_kernel.ops.gemm import (
 )
 from tokenspeed_kernel.ops.moe import deep_gemm, moe_topk
 from tokenspeed_kernel.ops.quantization import (
+    plan_rmsnorm_quantize_fp8_group32,
     quantize_fp8,
     rmsnorm_quantize_fp8_group32,
     silu_and_mul_quantize_fp8_group32,
@@ -116,7 +118,7 @@ from tokenspeed_kernel.ops.residual import (
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.selection import NoKernelFoundError
+from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
 from torch import nn
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -300,6 +302,8 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
         # the power-of-two scales in once -- both exact in BF16 -- and run the
         # BF16 GEMM. Costs the FP8 weight size again.
         self.load_as_bf16 = current_platform().is_hopper
+        # Planned with projection_weight_scales: the kernel those scales serve.
+        self.fp8_projection_plan: KernelPlan | None = None
 
     def create_weights(
         self,
@@ -396,10 +400,18 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
         cached = self.projection_weight_scales
         if cached is None:
             self.projection_weight_scales = prepared
-            return
-        if prepared is None or prepared.shape != cached.shape:
-            raise ValueError("DeepGEMM projection weight scales changed layout")
-        cached.copy_(prepared)
+        else:
+            if prepared is None or prepared.shape != cached.shape:
+                raise ValueError("DeepGEMM projection weight scales changed layout")
+            cached.copy_(prepared)
+        if self.projection_weight_scales is not None:
+            self.fp8_projection_plan = plan_fp8_projection(
+                mode="fp8_projection",
+                output_dim=layer.weight.shape[0],
+                input_dim=layer.weight.shape[1],
+                device=layer.weight.device,
+                scale_dtype=self.projection_weight_scales.dtype,
+            )
 
     def _uses_int16_projection(self, x, block_scale, bias, output_dtype):
         scales = self.projection_weight_scales
@@ -441,6 +453,7 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
             layer.weight,
             self.projection_weight_scales,
             out.view(-1, layer.weight.shape[0]) if out is not None else None,
+            plan=self.fp8_projection_plan,
         )
         return (
             out
@@ -499,6 +512,7 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
                     layer.weight,
                     self.projection_weight_scales,
                     None,
+                    plan=self.fp8_projection_plan,
                 )
             if self.prepared_weight_scales is not None:
                 return mm(
@@ -1626,6 +1640,13 @@ class DeepseekV41Attention(nn.Module):
         self.register_buffer("joint_q_weight", None, persistent=False)
         self.register_buffer("joint_q_scales", None, persistent=False)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config, self.compress_ratio)
+        # Kernels chosen once the loaded weights are final, so the per-call
+        # dispatch skips the registry; None selects at the call.
+        self._q_norm_quant_plan: KernelPlan | None = None
+        self._wo_a_grouped_plan: KernelPlan | None = None
+        self._wo_a_grouped_fp8_plan: KernelPlan | None = None
+        self._wo_b_fp8_plan: KernelPlan | None = None
+        self._fused_q_fp8_plan: KernelPlan | None = None
 
     def prepare_joint_query(self):
         """Main and index Q consume the same normalized latent on unpartitioned rows."""
@@ -1702,8 +1723,22 @@ class DeepseekV41Attention(nn.Module):
         """Derive the FP8 kernels' wo_a and wo_b scales from the loaded ones.
 
         Call once the loaded weights are final; later calls refresh the scales
-        in place, so captured graphs keep reading the same buffers.
+        in place, so captured graphs keep reading the same buffers. Also plans
+        Q's latent norm-quantize and the FP8 output projections.
         """
+        if (
+            self.wq_b.weight.is_cuda
+            and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
+            and (
+                current_platform().is_nvidia
+                or current_platform().is_cdna4
+                or current_platform().is_cdna5
+            )
+        ):
+            # The attention quantizes Q's BF16 latent rows through Triton.
+            self._q_norm_quant_plan = plan_rmsnorm_quantize_fp8_group32(
+                torch.bfloat16, solution="triton"
+            )
         if not self.wo_a_fp8:
             return
         prepared = prepare_grouped_fp8_projection(
@@ -1715,6 +1750,13 @@ class DeepseekV41Attention(nn.Module):
             self.wo_a_scales = prepared
         else:
             self.wo_a_scales.copy_(prepared)
+        self._wo_a_grouped_plan = plan_fp8_projection(
+            mode="grouped_fp8_projection",
+            output_dim=self.o_lora_rank,
+            input_dim=self.wo_a.weight.shape[1],
+            device=self.wo_a.weight.device,
+            scale_dtype=self.wo_a_scales.dtype,
+        )
         if self.wo_b_fp8 is False:
             return
         prepared = None
@@ -1735,6 +1777,21 @@ class DeepseekV41Attention(nn.Module):
             self.wo_b_scales = prepared
         else:
             self.wo_b_scales.copy_(prepared)
+        if self.wo_b_fp8:
+            self._wo_a_grouped_fp8_plan = plan_fp8_projection(
+                mode="grouped_fp8_projection_fp8",
+                output_dim=self.o_lora_rank,
+                input_dim=self.wo_a.weight.shape[1],
+                device=self.wo_a.weight.device,
+                scale_dtype=self.wo_a_scales.dtype,
+            )
+            self._wo_b_fp8_plan = plan_fp8_projection(
+                mode="fp8_projection",
+                output_dim=self.wo_b.weight.shape[0],
+                input_dim=self.wo_b.weight.shape[1],
+                device=self.wo_b.weight.device,
+                scale_dtype=self.wo_b_scales.dtype,
+            )
 
     def warmup_output_projections(self, max_tokens: int) -> None:
         """Compile the FP8 wo_a/wo_b kernels for every count up to max_tokens."""
@@ -1793,6 +1850,14 @@ class DeepseekV41Attention(nn.Module):
             raise ValueError("V4.1 fused Q projection scales changed layout")
         else:
             self.fused_q_projection_scales.copy_(projection_scales)
+        if self.fused_q_projection_scales is not None:
+            self._fused_q_fp8_plan = plan_fp8_projection(
+                mode="fp8_projection",
+                output_dim=query.shape[0],
+                input_dim=query.shape[1],
+                device=query.device,
+                scale_dtype=self.fused_q_projection_scales.dtype,
+            )
         if self.fused_q_weight is None:
             self.fused_q_weight, self.fused_q_scales = query, query_scales
             self.fused_wo_a_weight, self.fused_wo_a_scales = output, output_scales
@@ -2025,6 +2090,7 @@ class DeepseekV41Attention(nn.Module):
                 self.fused_q_weight,
                 self.fused_q_projection_scales,
                 None,
+                plan=self._fused_q_fp8_plan,
             )
         return mm(
             q_input,
@@ -2046,6 +2112,7 @@ class DeepseekV41Attention(nn.Module):
             scale_layout=self._q_scale_layout(None, True),
             override=None,
             solution="triton",
+            plan=self._q_norm_quant_plan,
         )
         q = self._project_fused_q(codes, scales, qr.dtype).unflatten(
             -1, (self.n_local_heads, self.head_dim)
@@ -2273,6 +2340,7 @@ class DeepseekV41Attention(nn.Module):
                 scale_layout=self._q_scale_layout(rows.keep_rows, fused_decode),
                 override=None,
                 solution="triton",
+                plan=self._q_norm_quant_plan,
             )
         else:
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
@@ -2658,12 +2726,19 @@ class DeepseekV41Attention(nn.Module):
         if self.wo_b_fp8:
             # wo_a writes wo_b's FP8 input and scales.
             codes, scales = grouped_fp8_projection_quantize_fp8(
-                codes, scales, weight, weight_scales
+                codes, scales, weight, weight_scales, plan=self._wo_a_grouped_fp8_plan
             )
             return fp8_projection(
-                codes, scales, self.wo_b.weight, self.wo_b_scales, target
+                codes,
+                scales,
+                self.wo_b.weight,
+                self.wo_b_scales,
+                target,
+                plan=self._wo_b_fp8_plan,
             )
-        out = grouped_fp8_projection(codes, scales, weight, weight_scales, None)
+        out = grouped_fp8_projection(
+            codes, scales, weight, weight_scales, None, plan=self._wo_a_grouped_plan
+        )
         out, _ = self.wo_b(out.flatten(1), scale=None, out=target)
         return out
 

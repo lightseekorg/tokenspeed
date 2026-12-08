@@ -3769,3 +3769,92 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if cacheable:
                 self._index_geometry[key] = geometry
         return geometry
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile the cache reads and index selections that dummy extends miss.
+
+        Those extends carry no prefix, and top-k covers their whole history,
+        so they never gather old SWA or global rows nor score an index. Each
+        read here addresses invalid slots or zeroed scratch pages shaped like
+        the owner's index field, so the cache and request state stay as they
+        are. Selection runs with the arguments select_global passes.
+        """
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        if torch.device(self.device).type != "cuda":
+            return
+        device = self.device
+        invalid_slots = torch.full((1,), -1, dtype=torch.int64, device=device)
+        dsv41.cache_gather(self.cache_pool.swa(0), invalid_slots, self.swa_format, None)
+        owner = next((owner for owner in self.spec.kv_owners if owner >= 0), None)
+        if owner is None:
+            return
+        dsv41.cache_gather(
+            self.cache_pool.global_kv(owner),
+            invalid_slots,
+            self.global_format,
+            torch.empty((1, V41_HEAD_DIM), dtype=torch.bfloat16, device=device),
+        )
+
+        # Scoring reads two zeroed pages with the index field's strides: the
+        # scorer chooses its sparse path from the page stride.
+        index_cache = self.cache_pool.index_k(owner)
+        scratch_cache = torch.zeros(
+            2 * index_cache.stride(0), dtype=torch.uint8, device=device
+        ).as_strided((2, *index_cache.shape[1:]), index_cache.stride())
+        # 65 candidate blocks of 8 rows: 520 visible rows in a 9-page table.
+        table = torch.zeros((1, 9), dtype=torch.int32, device=device)
+        visible_lens = torch.full((1,), 520, dtype=torch.int32, device=device)
+        candidates = torch.arange(65, dtype=torch.int32, device=device).unsqueeze(0)
+        positions = torch.full((1,), 1023, dtype=torch.int64, device=device)
+        index_heads = self.spec.index_n_heads
+        index_q = dsv41.IndexQueryInput(
+            values=torch.zeros(
+                (1, index_heads, 128), dtype=torch.bfloat16, device=device
+            ),
+            positions=positions,
+            cos_sin_cache=torch.zeros((1024, 64), dtype=torch.float32, device=device),
+            weight_scale=1.0,
+        )
+        weights = torch.zeros((1, index_heads), dtype=torch.bfloat16, device=device)
+        slots = dsv41.SelectionSlots(
+            out=torch.empty(
+                (1, self.spec.index_topk), dtype=torch.int32, device=device
+            ),
+            positions=positions,
+            requests=torch.zeros((1,), dtype=torch.int64, device=device),
+            table=table,
+            ratio=self.spec.compress_ratios[owner],
+            pages=2,
+        )
+        # (candidates, candidate capacity, metadata, slots): sparse Reindex,
+        # dense prefill Full sourcing candidates, paged decode Full. Long
+        # histories source the full candidate capacity.
+        for blocks, capacity, metadata, selection_slots in (
+            (candidates, 0, None, slots),
+            (
+                None,
+                self.spec.candidate_topk,
+                dsv41.new_index_metadata(table, visible_lens, None, history_rows=(1,)),
+                None,
+            ),
+            (None, self.spec.candidate_topk, None, slots),
+        ):
+            dsv41.index_topk(
+                index_q,
+                weights,
+                scratch_cache,
+                table,
+                visible_lens,
+                blocks,
+                self.spec.index_topk,
+                capacity,
+                self.spec.candidate_block_size,
+                1,
+                256,
+                None,
+                None,
+                None,
+                index_metadata=metadata,
+                slots=selection_slots,
+            )
