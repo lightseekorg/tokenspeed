@@ -728,6 +728,8 @@ pub(crate) struct Ring {
     #[cfg(test)]
     copy_completions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
+    ring_fd_registered: std::sync::Arc<AtomicBool>,
+    #[cfg(test)]
     request_range: Option<Box<TestRequestRange>>,
     #[cfg(test)]
     on_completion: Option<Box<TestCompletion>>,
@@ -764,10 +766,182 @@ type TestUnregister = dyn FnMut(&IoUring) -> io::Result<()> + Send;
 type TestShortIoProbe = dyn FnMut(Chunk, usize) -> Result<(), IoError> + Send;
 
 struct RingTeardown<'a> {
+    io_ring: Option<IoUring>,
     ring: Option<Ring>,
     requests: Requests,
     shared: &'a Arc<Shared>,
     completed: bool,
+}
+
+enum ActiveRing<'a> {
+    Split {
+        submitter: io_uring::Submitter<'a>,
+        sq: io_uring::squeue::SubmissionQueue<'a>,
+        cq: io_uring::cqueue::CompletionQueue<'a>,
+        ring_fd_registered: bool,
+    },
+    #[cfg(test)]
+    Raw(&'a mut IoUring),
+}
+
+impl<'a> ActiveRing<'a> {
+    fn new(io_ring: &'a mut IoUring, #[cfg(test)] use_raw: bool) -> Self {
+        #[cfg(test)]
+        if use_raw {
+            return Self::Raw(io_ring);
+        }
+        let (mut submitter, sq, cq) = io_ring.split();
+        let ring_fd_registered = match retry_eintr(|| submitter.register_ring_fd()) {
+            Ok(()) => true,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+                ) =>
+            {
+                false
+            }
+            Err(error) => {
+                tracing::debug!(%error, "io_uring register_ring_fd unavailable; using raw ring fd");
+                false
+            }
+        };
+        Self::Split {
+            submitter,
+            sq,
+            cq,
+            ring_fd_registered,
+        }
+    }
+
+    #[cfg(test)]
+    fn ring_fd_registered(&self) -> bool {
+        matches!(
+            self,
+            Self::Split {
+                ring_fd_registered: true,
+                ..
+            }
+        )
+    }
+
+    fn sq_space(&mut self, wake_poll_armed: bool) -> usize {
+        let avail = match self {
+            Self::Split { sq, .. } => {
+                sq.sync();
+                sq.capacity().saturating_sub(sq.len())
+            }
+            #[cfg(test)]
+            Self::Raw(ring) => {
+                let submission = ring.submission();
+                submission.capacity().saturating_sub(submission.len())
+            }
+        };
+        if wake_poll_armed {
+            avail
+        } else {
+            avail.saturating_sub(1)
+        }
+    }
+
+    fn with_submission(&mut self, f: impl FnOnce(&mut io_uring::squeue::SubmissionQueue<'_>)) {
+        match self {
+            Self::Split { sq, .. } => {
+                f(sq);
+                sq.sync();
+            }
+            #[cfg(test)]
+            Self::Raw(ring) => {
+                let mut submission = ring.submission();
+                f(&mut submission);
+            }
+        }
+    }
+
+    fn submit_and_wait(
+        &mut self,
+        #[cfg(test)] wait: &mut Option<Box<TestWait>>,
+        #[cfg(test)] batch_size: &mut usize,
+    ) -> io::Result<usize> {
+        match self {
+            Self::Split {
+                submitter, sq, cq, ..
+            } => {
+                cq.sync();
+                // Skip the kernel doorbell when no new SQEs are queued and CQEs are ready.
+                if sq.is_empty() && !io_uring::cqueue::CompletionQueue::is_empty(cq) {
+                    return Ok(0);
+                }
+                submitter.submit_and_wait(1)
+            }
+            #[cfg(test)]
+            Self::Raw(ring) => {
+                if let Some(wait) = wait {
+                    return wait(ring, batch_size);
+                }
+                if ring.submission().is_empty()
+                    && !io_uring::cqueue::CompletionQueue::is_empty(&ring.completion())
+                {
+                    return Ok(0);
+                }
+                ring.submit_and_wait(1)
+            }
+        }
+    }
+
+    fn refresh_sq_head(&mut self, sq_tail: u64, sq_head: &mut u64) -> bool {
+        match self {
+            Self::Split { sq, .. } => {
+                sq.sync();
+                *sq_head = sq_tail - sq.len() as u64;
+                !sq.is_empty()
+            }
+            #[cfg(test)]
+            Self::Raw(ring) => {
+                let submission = ring.submission();
+                *sq_head = sq_tail - submission.len() as u64;
+                !submission.is_empty()
+            }
+        }
+    }
+
+    fn reap_completions(&mut self, #[cfg(test)] batch_size: usize) -> Vec<(u64, i32)> {
+        match self {
+            Self::Split { cq, .. } => {
+                cq.sync();
+                #[cfg(test)]
+                let completions: Vec<_> = cq
+                    .by_ref()
+                    .take(batch_size)
+                    .map(|c| (c.user_data(), c.result()))
+                    .collect();
+                #[cfg(not(test))]
+                let completions: Vec<_> =
+                    cq.by_ref().map(|c| (c.user_data(), c.result())).collect();
+                cq.sync();
+                completions
+            }
+            #[cfg(test)]
+            Self::Raw(ring) => ring
+                .completion()
+                .take(batch_size)
+                .map(|c| (c.user_data(), c.result()))
+                .collect(),
+        }
+    }
+}
+
+impl Drop for ActiveRing<'_> {
+    fn drop(&mut self) {
+        if let Self::Split {
+            submitter,
+            ring_fd_registered: true,
+            ..
+        } = self
+        {
+            let _ = retry_eintr(|| submitter.unregister_ring_fd());
+        }
+    }
 }
 
 struct SliceOutcome {
@@ -789,7 +963,7 @@ struct Requests {
     ready: VecDeque<(usize, InFlight)>,
     admitted_ready: VecDeque<(usize, InFlight)>,
     to_prepare: VecDeque<InFlight>,
-    to_issue: Vec<InFlight>,
+    to_issue: VecDeque<InFlight>,
     outcomes: Vec<(Chunk, usize, usize, Result<(), IoError>)>,
     prepared_outcomes: Vec<(Chunk, usize, Result<(), IoError>)>,
     slice_outcomes: Vec<SliceOutcome>,
@@ -975,6 +1149,9 @@ impl Drop for RingTeardown<'_> {
         let Some(mut ring) = self.ring.take() else {
             return;
         };
+        if let Some(io_ring) = self.io_ring.take() {
+            ring.ring = Some(io_ring);
+        }
         if !self.completed {
             // Stop new job admission and mark the backend broken before
             // joining CopyPool workers, while keeping active-copy retirement
@@ -1230,6 +1407,8 @@ impl Ring {
             #[cfg(test)]
             copy_completions: Default::default(),
             #[cfg(test)]
+            ring_fd_registered: Default::default(),
+            #[cfg(test)]
             request_range: None,
             #[cfg(test)]
             on_completion: None,
@@ -1259,11 +1438,6 @@ impl Ring {
         !submission.is_empty()
     }
 
-    fn enable_ring(&mut self) -> io::Result<()> {
-        let ring = self.ring.as_ref().expect("ring open");
-        retry_eintr(|| ring.submitter().register_enable_rings())
-    }
-
     fn unregister_buffers(&mut self) -> io::Result<()> {
         let Some(ring) = self.ring.as_ref() else {
             return Ok(());
@@ -1275,10 +1449,12 @@ impl Ring {
         retry_eintr(|| ring.submitter().unregister_buffers())
     }
 
-    pub(crate) fn run(self, shared: &Arc<Shared>) {
+    pub(crate) fn run(mut self, shared: &Arc<Shared>) {
         let depth = self.depth;
+        let io_ring = self.ring.take();
         let callback_panic = {
             let mut teardown = RingTeardown {
+                io_ring,
                 ring: Some(self),
                 requests: Requests {
                     free: (0..depth).rev().collect(),
@@ -1290,7 +1466,7 @@ impl Ring {
                     ready: VecDeque::with_capacity(depth),
                     admitted_ready: VecDeque::with_capacity(depth),
                     to_prepare: VecDeque::with_capacity(depth),
-                    to_issue: Vec::with_capacity(depth),
+                    to_issue: VecDeque::with_capacity(depth),
                     outcomes: Vec::with_capacity(depth),
                     prepared_outcomes: Vec::with_capacity(depth),
                     slice_outcomes: Vec::with_capacity(depth),
@@ -1300,8 +1476,9 @@ impl Ring {
                 shared,
                 completed: false,
             };
+            let io_ring = teardown.io_ring.as_mut().expect("the worker owns its ring");
             let ring = teardown.ring.as_mut().expect("the worker owns its ring");
-            match ring.run_worker(shared, &mut teardown.requests) {
+            match ring.run_worker(io_ring, shared, &mut teardown.requests) {
                 Ok(None) => {
                     teardown.completed = true;
                     None
@@ -1536,17 +1713,30 @@ impl Ring {
         eventfd: RawFd,
         allow_submit: bool,
     ) -> io::Result<()> {
+        let mut io_ring = self.ring.take().expect("ring open");
+        let res = self.retire_wake_poll_on(&mut io_ring, shared, eventfd, allow_submit);
+        self.ring = Some(io_ring);
+        res
+    }
+
+    fn retire_wake_poll_on(
+        &mut self,
+        io_ring: &mut IoUring,
+        shared: &Shared,
+        eventfd: RawFd,
+        allow_submit: bool,
+    ) -> io::Result<()> {
         let mut signalled = false;
         let mut retries = 0usize;
         while self.wake_poll_armed {
-            if self.reap_completions_for_wake(eventfd)? {
+            if self.reap_completions_for_wake(io_ring, eventfd)? {
                 return Ok(());
             }
             if !signalled {
                 // Signal the level-triggered eventfd so the armed PollAdd fires
                 // and retires before IORING_UNREGISTER_BUFFERS (Linux 5.10).
                 if let Err(error) = shared.try_wake_force() {
-                    if self.reap_completions_for_wake(eventfd)? {
+                    if self.reap_completions_for_wake(io_ring, eventfd)? {
                         return Ok(());
                     }
                     return Err(error);
@@ -1554,13 +1744,13 @@ impl Ring {
                 signalled = true;
             }
             let wait = if allow_submit {
-                self.submit_and_wait()
+                self.submit_and_wait_on(io_ring)
             } else {
-                self.wait_for_events_without_submit()
+                wait_for_events_without_submit_on(io_ring)
             };
             match wait {
                 Ok(_) => {
-                    if self.reap_completions_for_wake(eventfd)? {
+                    if self.reap_completions_for_wake(io_ring, eventfd)? {
                         return Ok(());
                     }
                     retries += 1;
@@ -1580,20 +1770,12 @@ impl Ring {
         Ok(())
     }
 
-    fn wait_for_events_without_submit(&self) -> io::Result<usize> {
-        const IORING_ENTER_GETEVENTS: u32 = 1;
-        let ring = self.ring.as_ref().expect("ring open");
-        // SAFETY: to_submit == 0 instructs io_uring_enter not to consume any
-        // unconsumed SQEs from the SQ ring, only to wait for the already-armed
-        // PollAdd CQE on the signalled eventfd.
-        unsafe {
-            ring.submitter()
-                .enter::<libc::sigset_t>(0, 1, IORING_ENTER_GETEVENTS, None)
-        }
-    }
-
-    fn reap_completions_for_wake(&mut self, eventfd: RawFd) -> io::Result<bool> {
-        for (user_data, result) in self.reap_completions() {
+    fn reap_completions_for_wake(
+        &mut self,
+        io_ring: &mut IoUring,
+        eventfd: RawFd,
+    ) -> io::Result<bool> {
+        for (user_data, result) in self.reap_completions_on(io_ring) {
             if user_data == WAKE_UP {
                 self.wake_poll_armed = false;
                 self.wake_poll_sq_sequence = None;
@@ -1609,11 +1791,12 @@ impl Ring {
 
     fn run_worker(
         &mut self,
+        io_ring: &mut IoUring,
         shared: &Arc<Shared>,
         requests: &mut Requests,
     ) -> io::Result<Option<Box<dyn std::any::Any + Send>>> {
         if self.r_disabled {
-            self.enable_ring()?;
+            retry_eintr(|| io_ring.submitter().register_enable_rings())?;
             self.r_disabled = false;
         }
         self.ensure_copy_pool(shared)?;
@@ -1622,6 +1805,14 @@ impl Ring {
             .as_ref()
             .expect("the io_uring backend wakes through an eventfd")
             .as_raw_fd();
+        let mut active = ActiveRing::new(
+            io_ring,
+            #[cfg(test)]
+            self.wait.is_some(),
+        );
+        #[cfg(test)]
+        self.ring_fd_registered
+            .store(active.ring_fd_registered(), Ordering::Release);
         let mut submit_retry = SubmitRetry::default();
         loop {
             // Clear before checking either producer queue (`copies` or `queues`).
@@ -1634,15 +1825,7 @@ impl Ring {
             if let Some(payload) = self.flush_outcomes(shared, requests, false) {
                 return Ok(Some(payload));
             }
-            let sq_space = {
-                let submission = self.ring.as_mut().expect("ring open").submission();
-                let avail = submission.capacity().saturating_sub(submission.len());
-                if self.wake_poll_armed {
-                    avail
-                } else {
-                    avail.saturating_sub(1)
-                }
-            };
+            let sq_space = active.sq_space(self.wake_poll_armed);
             // Cap async bounce-write slot reservation to half the ring so reads
             // always retain free slots even when `write_queue_depth == queue_depth`.
             let prepare_cap = if self.copies.is_some() {
@@ -1696,7 +1879,7 @@ impl Ring {
                     }
                     let mut inflight = requests.retries.pop_front().expect("front retry");
                     inflight.route = self.buffers.piece_routes[usize::from(inflight.chunk.piece)];
-                    requests.to_issue.push(inflight);
+                    requests.to_issue.push_back(inflight);
                 }
 
                 loop {
@@ -1732,7 +1915,7 @@ impl Ring {
                             break;
                         };
                         let route = self.buffers.piece_routes[usize::from(chunk.piece)];
-                        requests.to_issue.push(InFlight::direct(chunk, route));
+                        requests.to_issue.push_back(InFlight::direct(chunk, route));
                         continue;
                     }
                     match queues.next_for_ring(shared.limits, prepare_cap, |piece| {
@@ -1755,7 +1938,7 @@ impl Ring {
                                         chunk.file_offset + done as u64,
                                     );
                             }
-                            requests.to_issue.push(inflight);
+                            requests.to_issue.push_back(inflight);
                         }
                         Some(RingWork::PrepareBounceWrite {
                             chunk,
@@ -1795,8 +1978,9 @@ impl Ring {
                 return Ok(Some(payload));
             }
             if stop {
+                drop(active);
                 if self.wake_poll_armed {
-                    self.retire_wake_poll(shared, eventfd, true)?;
+                    self.retire_wake_poll_on(io_ring, shared, eventfd, true)?;
                 }
                 return Ok(None);
             }
@@ -1904,8 +2088,7 @@ impl Ring {
                     continue;
                 }
             }
-            {
-                let mut submission = self.ring.as_mut().expect("ring open").submission();
+            active.with_submission(|submission| {
                 if !self.wake_poll_armed && !closing && !submission.is_full() {
                     // POLLIN is level-triggered. Never arm a new wake poll once
                     // closing is observed: Linux 5.10 buffer unregistration
@@ -1943,14 +2126,17 @@ impl Ring {
                     push_sqe(slot, inflight, address, remaining);
                 }
                 for (address, remaining) in staged_addresses {
-                    let inflight = requests.to_issue.remove(0);
+                    let inflight = requests
+                        .to_issue
+                        .pop_front()
+                        .expect("to_issue staged for submission");
                     let slot = requests
                         .free
                         .pop()
                         .expect("free slot reserved for to_issue");
                     push_sqe(slot, inflight, address, remaining);
                 }
-            }
+            });
             if !self.wake_poll_armed && requests.kernel_inflight == 0 {
                 if requests.copy_inflight > 0 {
                     let Some(done) = self
@@ -1966,12 +2152,17 @@ impl Ring {
             }
             let sq_head_before = self.sq_head;
             self.has_submitted = true;
-            let enter = self.submit_and_wait();
-            let has_pending_sqes = self.refresh_sq_head();
+            let enter = active.submit_and_wait(
+                #[cfg(test)]
+                &mut self.wait,
+                #[cfg(test)]
+                &mut self.completion_batch_size,
+            );
+            let has_pending_sqes = active.refresh_sq_head(self.sq_tail, &mut self.sq_head);
             #[cfg(test)]
-            let mut completions = self.reap_completions();
+            let mut completions = active.reap_completions(self.completion_batch_size);
             #[cfg(not(test))]
-            let completions = self.reap_completions();
+            let completions = active.reap_completions();
             #[cfg(test)]
             completions.extend(self.injected_completion.take());
             let progressed = self.sq_head != sq_head_before || !completions.is_empty();
@@ -2185,8 +2376,8 @@ impl Ring {
         copy_result
     }
 
-    fn reap_completions(&mut self) -> Vec<(u64, i32)> {
-        let completions = self.ring.as_mut().expect("ring open").completion();
+    fn reap_completions_on(&mut self, io_ring: &mut IoUring) -> Vec<(u64, i32)> {
+        let completions = io_ring.completion();
         #[cfg(test)]
         let completions = completions.take(self.completion_batch_size);
         completions
@@ -2194,18 +2385,28 @@ impl Ring {
             .collect()
     }
 
-    fn submit_and_wait(&mut self) -> io::Result<usize> {
+    fn submit_and_wait_on(&mut self, io_ring: &mut IoUring) -> io::Result<usize> {
         #[cfg(test)]
         if let Some(wait) = &mut self.wait {
-            let ring = self.ring.as_ref().expect("ring open");
-            return wait(ring, &mut self.completion_batch_size);
+            return wait(io_ring, &mut self.completion_batch_size);
         }
-        let ring = self.ring.as_mut().expect("ring open");
         // Skip the kernel doorbell when no new SQEs are queued and CQEs are ready.
-        if ring.submission().is_empty() && !ring.completion().is_empty() {
+        if io_ring.submission().is_empty() && !io_ring.completion().is_empty() {
             return Ok(0);
         }
-        ring.submit_and_wait(1)
+        io_ring.submit_and_wait(1)
+    }
+}
+
+fn wait_for_events_without_submit_on(io_ring: &IoUring) -> io::Result<usize> {
+    const IORING_ENTER_GETEVENTS: u32 = 1;
+    // SAFETY: to_submit == 0 instructs io_uring_enter not to consume any
+    // unconsumed SQEs from the SQ ring, only to wait for the already-armed
+    // PollAdd CQE on the signalled eventfd.
+    unsafe {
+        io_ring
+            .submitter()
+            .enter::<libc::sigset_t>(0, 1, IORING_ENTER_GETEVENTS, None)
     }
 }
 
@@ -2239,9 +2440,9 @@ fn drain_eventfd(fd: RawFd) -> io::Result<()> {
 
 fn request(fd: RawFd, inflight: InFlight, address: usize, remaining: usize) -> squeue::Entry {
     let chunk = inflight.chunk;
+    let fd = types::Fd(fd);
     let len = u32::try_from(remaining).expect("requests are at most 1 GiB");
     let file_offset = chunk.file_offset + inflight.done as u64;
-    let fd = types::Fd(fd);
     match (chunk.direction, inflight.route.fixed_index()) {
         (Direction::Read, Some(index)) => {
             opcode::ReadFixed::new(fd, address as *mut u8, len, index)
@@ -6595,5 +6796,76 @@ mod tests {
         let err = executor.close(TEST_TIMEOUT).unwrap_err();
         assert_eq!(err, CloseError::BackendBreakdown);
         assert!(err.is_memory_safe_to_unmap());
+    }
+
+    fn kernel_supports_register_ring_fd() -> bool {
+        let mut probe_ring = IoUring::new(2).expect("probe io_uring");
+        let (mut submitter, _sq, _cq) = probe_ring.split();
+        match retry_eintr(|| submitter.register_ring_fd()) {
+            Ok(()) => {
+                let _ = retry_eintr(|| submitter.unregister_ring_fd());
+                true
+            }
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(
+                        libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES
+                    )
+                ) =>
+            {
+                false
+            }
+            Err(error) => panic!("unexpected register_ring_fd probe error: {error}"),
+        }
+    }
+
+    #[test]
+    fn split_ring_and_registered_ring_fd_round_trip() {
+        let mut fx = BounceFixture::new("split-ring-fd", 4 * ALIGNMENT, 4 * ALIGNMENT);
+        let ring = match Ring::new(&fx.file, &fx.pieces, 4, 2 * ALIGNMENT) {
+            Ok(ring) => ring,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                return;
+            }
+            Err(error) => panic!("Ring::new failed unexpectedly: {error}"),
+        };
+        let ring_fd_registered = ring.ring_fd_registered.clone();
+        let (shared, executor, _file_lifetime) =
+            start_ring_executor(fx.file, fx.pieces, ring, 4, 2, 2 * ALIGNMENT);
+        let pattern: Vec<u8> = (0..2 * ALIGNMENT).map(|i| (i % 251) as u8).collect();
+        fx.memory.write_at(0, &pattern);
+        let base = fx.memory.address();
+        let (w_tx, w_rx) = mpsc::channel();
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Write,
+                    ios: vec![make_io(0, base, 2 * ALIGNMENT)],
+                },
+                move |report| w_tx.send(report).unwrap(),
+            )
+            .unwrap();
+        // `start_ring_executor` has no pacer thread; release the write chunk directly.
+        shared.queues.lock().release_write();
+        shared.wake();
+        let write_rep = w_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(write_rep.outcome, Ok(()));
+        let read_rep = submit_wait(
+            &executor,
+            Job {
+                direction: Direction::Read,
+                ios: vec![make_io(0, base + 2 * ALIGNMENT, 2 * ALIGNMENT)],
+            },
+        );
+        assert_eq!(read_rep.outcome, Ok(()));
+        assert_eq!(read_mem(&fx.memory, 2 * ALIGNMENT, 2 * ALIGNMENT), pattern);
+        // Verify worker registration matches independent kernel support probe
+        // (true on Linux >= 5.18, false with fallback on older kernels).
+        assert_eq!(
+            ring_fd_registered.load(Ordering::Acquire),
+            kernel_supports_register_ring_fd(),
+        );
+        assert_eq!(executor.close(TEST_TIMEOUT), Ok(()));
     }
 }

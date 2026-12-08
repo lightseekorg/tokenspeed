@@ -455,13 +455,99 @@ impl DiskTier {
     /// Returns whether the plan had any.
     pub fn submit(&mut self, plan: &ExecutionPlan) -> Result<bool, DiskError> {
         let ops = plan.disk_ops();
-        for op in &ops {
-            self.submit_operation(op)?;
-        }
+        self.submit_operations(&ops)?;
         Ok(!ops.is_empty())
     }
 
-    fn submit_operation(&mut self, op: &DiskOpView) -> Result<(), DiskError> {
+    fn submit_operations(&mut self, ops: &[DiskOpView]) -> Result<(), DiskError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if ops.len() == 1 {
+            return self.submit_operation(&ops[0]);
+        }
+        // Validate every operation in the batch first so a malformed operation
+        // does not leave partial agreement registrations behind.
+        let mut prepared = Vec::with_capacity(ops.len());
+        for op in ops {
+            prepared.push(self.prepare_operation(op)?);
+        }
+        // Register every operation atomically before staging completions or
+        // submitting jobs, so any registration error rolls back cleanly.
+        let mut registered_ops = Vec::with_capacity(prepared.len());
+        for prep in &prepared {
+            if let Err(error) = self.agreement.register(prep.op_id, prep.row_count) {
+                for op_id in registered_ops {
+                    self.agreement.unregister(op_id);
+                }
+                return Err(error);
+            }
+            registered_ops.push(prep.op_id);
+        }
+        let degraded = self.executor.degraded();
+        let mut immediate = Vec::new();
+        let mut pending_meta = Vec::with_capacity(prepared.len());
+        let mut jobs = Vec::with_capacity(prepared.len());
+        for prep in prepared {
+            if degraded {
+                immediate.push(completion_without_io(prep.op_id, prep.row_count, false));
+                continue;
+            }
+            if prep.ios.is_empty() {
+                immediate.push(completion_without_io(prep.op_id, prep.row_count, true));
+                continue;
+            }
+            let callback = self.make_completion_callback(
+                prep.op_id,
+                prep.row_count,
+                prep.name,
+                prep.lanes,
+                prep.ios.len(),
+                prep.ios.iter().map(|io| io.len).sum(),
+                prep.owned_rows,
+            );
+            pending_meta.push((prep.op_id, prep.row_count));
+            jobs.push((
+                Job {
+                    direction: prep.direction,
+                    ios: prep.ios,
+                },
+                callback,
+            ));
+        }
+        if !jobs.is_empty() {
+            match self.executor.submit_batch(jobs) {
+                Ok(job_ids) => {
+                    for ((op_id, _), job_id) in pending_meta.into_iter().zip(job_ids) {
+                        self.jobs.insert(op_id, job_id);
+                    }
+                }
+                Err(SubmitError::Closed) => {
+                    self.executor.degrade();
+                    // The executor was already closed: fail all operations in
+                    // the batch without I/O consistently.
+                    for completion in &mut immediate {
+                        completion.done.success = false;
+                    }
+                    for (op_id, row_count) in pending_meta {
+                        immediate.push(completion_without_io(op_id, row_count, false));
+                    }
+                }
+                Err(error) => {
+                    for op_id in registered_ops {
+                        self.agreement.unregister(op_id);
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        if !immediate.is_empty() {
+            self.finished.lock().extend(immediate);
+        }
+        Ok(())
+    }
+
+    fn prepare_operation(&self, op: &DiskOpView) -> Result<PreparedDiskOp, DiskError> {
         // On a profile timeline: each operation from submission to report,
         // with the wait before its first request reached the kernel.
         static READS: Lanes = Lanes::new("Disk read");
@@ -504,78 +590,116 @@ impl DiskTier {
                 }
             }
         }
-        self.agreement.register(op_id, row_count)?;
-        if self.executor.degraded() {
-            self.finish_without_io(op_id, row_count, false);
-            return Ok(());
-        }
-        if ios.is_empty() {
-            self.finish_without_io(op_id, row_count, true);
-            return Ok(());
-        }
+        Ok(PreparedDiskOp {
+            op_id,
+            row_count,
+            direction,
+            name,
+            lanes,
+            ios,
+            owned_rows,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_completion_callback(
+        &self,
+        op_id: u64,
+        row_count: usize,
+        name: &'static str,
+        lanes: &'static Lanes,
+        rows: usize,
+        bytes: usize,
+        owned_rows: Vec<usize>,
+    ) -> impl FnOnce(JobReport) + Send + 'static {
         let lane = lanes.hold();
         let begin_ns = profile::now_ns();
-        let rows = ios.len();
-        let bytes: usize = ios.iter().map(|io| io.len).sum();
         let finished = self.finished.clone();
         let job_metrics = self.job_metrics.clone();
-        let submitted = self
-            .executor
-            .submit(Job { direction, ios }, move |report: JobReport| {
-                let succeeded = report.outcome.is_ok();
-                if let Err(error) = &report.outcome {
-                    tracing::warn!(op_id, %error, "Disk operation failed");
-                }
-                if let Some(metrics) = &job_metrics {
-                    metrics.observe(name, succeeded, report.queued, report.elapsed);
-                }
-                if let Some(lane) = lane {
-                    let end_ns = profile::now_ns();
-                    if let Some(queued) = report.queued {
-                        let queued_ns = i64::try_from(queued.as_nanos()).unwrap_or(i64::MAX);
-                        lane.record(
-                            profile::HOST,
-                            "queued".into(),
-                            begin_ns,
-                            begin_ns.saturating_add(queued_ns).min(end_ns),
-                        );
-                    }
-                    let outcome = if succeeded { "" } else { ", failed" };
+        move |report: JobReport| {
+            let succeeded = report.outcome.is_ok();
+            if let Err(error) = &report.outcome {
+                tracing::warn!(op_id, %error, "Disk operation failed");
+            }
+            if let Some(metrics) = &job_metrics {
+                metrics.observe(name, succeeded, report.queued, report.elapsed);
+            }
+            if let Some(lane) = lane {
+                let end_ns = profile::now_ns();
+                if let Some(queued) = report.queued {
+                    let queued_ns = i64::try_from(queued.as_nanos()).unwrap_or(i64::MAX);
                     lane.record(
                         profile::HOST,
-                        format!(
-                            "Disk {name} op {op_id}: {rows} blocks, {:.1} MiB{outcome}",
-                            bytes as f64 / (1 << 20) as f64
-                        )
-                        .into(),
+                        "queued".into(),
                         begin_ns,
-                        end_ns,
+                        begin_ns.saturating_add(queued_ns).min(end_ns),
                     );
                 }
-                let failed_rows = owned_rows
-                    .into_iter()
-                    .zip(report.rows)
-                    .filter_map(|(row, outcome)| (outcome == RowOutcome::Failed).then_some(row))
-                    .collect();
-                finished.lock().push(Completion {
-                    row_count,
-                    done: DiskDoneView {
-                        op_id,
-                        success: succeeded,
-                        failed_rows,
-                    },
-                });
+                let outcome = if succeeded { "" } else { ", failed" };
+                lane.record(
+                    profile::HOST,
+                    format!(
+                        "Disk {name} op {op_id}: {rows} blocks, {:.1} MiB{outcome}",
+                        bytes as f64 / (1 << 20) as f64
+                    )
+                    .into(),
+                    begin_ns,
+                    end_ns,
+                );
+            }
+            let failed_rows = owned_rows
+                .into_iter()
+                .zip(report.rows)
+                .filter_map(|(row, outcome)| (outcome == RowOutcome::Failed).then_some(row))
+                .collect();
+            finished.lock().push(Completion {
+                row_count,
+                done: DiskDoneView {
+                    op_id,
+                    success: succeeded,
+                    failed_rows,
+                },
             });
+        }
+    }
+
+    fn submit_operation(&mut self, op: &DiskOpView) -> Result<(), DiskError> {
+        let prep = self.prepare_operation(op)?;
+        self.agreement.register(prep.op_id, prep.row_count)?;
+        if self.executor.degraded() {
+            self.finish_without_io(prep.op_id, prep.row_count, false);
+            return Ok(());
+        }
+        if prep.ios.is_empty() {
+            self.finish_without_io(prep.op_id, prep.row_count, true);
+            return Ok(());
+        }
+        let callback = self.make_completion_callback(
+            prep.op_id,
+            prep.row_count,
+            prep.name,
+            prep.lanes,
+            prep.ios.len(),
+            prep.ios.iter().map(|io| io.len).sum(),
+            prep.owned_rows,
+        );
+        let submitted = self.executor.submit(
+            Job {
+                direction: prep.direction,
+                ios: prep.ios,
+            },
+            callback,
+        );
         match submitted {
             Ok(job) => {
-                self.jobs.insert(op_id, job);
+                self.jobs.insert(prep.op_id, job);
             }
             Err(SubmitError::Closed) => {
                 self.executor.degrade();
-                self.finish_without_io(op_id, row_count, false);
+                self.finish_without_io(prep.op_id, prep.row_count, false);
             }
             Err(error) => {
-                self.agreement.unregister(op_id);
+                self.agreement.unregister(prep.op_id);
                 return Err(error.into());
             }
         }
@@ -583,14 +707,9 @@ impl DiskTier {
     }
 
     fn finish_without_io(&self, op_id: u64, row_count: usize, success: bool) {
-        self.finished.lock().push(Completion {
-            row_count,
-            done: DiskDoneView {
-                op_id,
-                success,
-                failed_rows: Vec::new(),
-            },
-        });
+        self.finished
+            .lock()
+            .push(completion_without_io(op_id, row_count, success));
     }
 
     /// This round's report: the clock and operations that retired or lost
@@ -751,6 +870,27 @@ pub fn scheduler_stats(stats: DiskStatsView) -> DiskSchedulerStats {
         dropped_cleanings: stats.dropped_cleanings as f64,
         wait_timeouts: stats.wait_timeouts as f64,
         ready_expirations: stats.ready_expirations as f64,
+    }
+}
+
+struct PreparedDiskOp {
+    op_id: u64,
+    row_count: usize,
+    direction: Direction,
+    name: &'static str,
+    lanes: &'static Lanes,
+    ios: Vec<Io>,
+    owned_rows: Vec<usize>,
+}
+
+fn completion_without_io(op_id: u64, row_count: usize, success: bool) -> Completion {
+    Completion {
+        row_count,
+        done: DiskDoneView {
+            op_id,
+            success,
+            failed_rows: Vec::new(),
+        },
     }
 }
 
@@ -1248,6 +1388,198 @@ mod tests {
                 [done(op_id, false, &[])]
             );
         }
+    }
+
+    #[test]
+    fn submit_operations_batches_multiple_ops_and_handles_closed_executor() {
+        use std::thread;
+
+        let (mut tier, _file, _host) = sharded_tier(0);
+        // `sharded_tier(0)` has owner_rank = 1, shard_count = 2, num_lcm_blocks = 2,
+        // so virtual blocks 2 and 4 belong to this rank (local blocks 1 and 2).
+        let ops = [
+            DiskOpView {
+                op_id: 10,
+                kind: DiskOpKind::Write,
+                group_ids: vec![0],
+                host_blocks: vec![2],
+                disk_blocks: vec![2],
+            },
+            DiskOpView {
+                op_id: 11,
+                kind: DiskOpKind::Write,
+                group_ids: vec![0],
+                host_blocks: vec![4],
+                disk_blocks: vec![4],
+            },
+        ];
+        tier.submit_operations(&ops).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let local = Report::decode(&tier.report(), 8).unwrap();
+            seen.extend(local.finished.into_iter().map(|c| c.done));
+            if seen.len() < 2 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        seen.sort_by_key(|d| d.op_id);
+        assert_eq!(seen, [done(10, true, &[]), done(11, true, &[])]);
+
+        // After closing the executor, a multi-op batch fails cleanly for every op.
+        tier.close(Duration::from_secs(5)).unwrap();
+        let closed_ops = [
+            DiskOpView {
+                op_id: 12,
+                kind: DiskOpKind::Read,
+                group_ids: vec![0],
+                host_blocks: vec![2],
+                disk_blocks: vec![2],
+            },
+            DiskOpView {
+                op_id: 13,
+                kind: DiskOpKind::Read,
+                group_ids: vec![0],
+                host_blocks: vec![4],
+                disk_blocks: vec![4],
+            },
+        ];
+        tier.submit_operations(&closed_ops).unwrap();
+        let local = Report::decode(&tier.report(), 8).unwrap();
+        assert!(local.degraded);
+        let mut failed: Vec<_> = local.finished.into_iter().map(|c| c.done).collect();
+        failed.sort_by_key(|d| d.op_id);
+        assert_eq!(failed, [done(12, false, &[]), done(13, false, &[])]);
+    }
+
+    #[test]
+    fn submit_operations_rolls_back_zero_owned_row_ops_on_registration_error() {
+        let (mut tier, _file, _host) = sharded_tier(0);
+        // Virtual block 1 belongs to rank 0 (zero owned rows on owner_rank = 1),
+        // while virtual block 2 belongs to this rank. Reusing op_id = 20 fails
+        // agreement registration on the second op and must roll back both
+        // `agreement` and staged immediate completions.
+        let unowned_op = DiskOpView {
+            op_id: 20,
+            kind: DiskOpKind::Write,
+            group_ids: vec![0],
+            host_blocks: vec![1],
+            disk_blocks: vec![1],
+        };
+        let duplicate_op = DiskOpView {
+            op_id: 20,
+            kind: DiskOpKind::Write,
+            group_ids: vec![0],
+            host_blocks: vec![2],
+            disk_blocks: vec![2],
+        };
+        assert!(matches!(
+            tier.submit_operations(&[unowned_op.clone(), duplicate_op]),
+            Err(DiskError::Protocol(_))
+        ));
+        assert!(tier.agreement.operations.is_empty());
+        assert!(tier.finished.lock().is_empty());
+        let local = Report::decode(&tier.report(), 8).unwrap();
+        assert!(local.finished.is_empty());
+
+        // `op_id = 20` is clean in `agreement` and can now be submitted normally.
+        tier.submit_operation(&unowned_op).unwrap();
+        let local = Report::decode(&tier.report(), 8).unwrap();
+        assert_eq!(
+            local
+                .finished
+                .into_iter()
+                .map(|c| c.done)
+                .collect::<Vec<_>>(),
+            [done(20, true, &[])]
+        );
+        // Also verify a closed executor fails a mixed batch (unowned + owned) consistently.
+        tier.close(Duration::from_secs(5)).unwrap();
+        let mixed_closed = [
+            DiskOpView {
+                op_id: 21,
+                kind: DiskOpKind::Read,
+                group_ids: vec![0],
+                host_blocks: vec![1],
+                disk_blocks: vec![1],
+            },
+            DiskOpView {
+                op_id: 22,
+                kind: DiskOpKind::Read,
+                group_ids: vec![0],
+                host_blocks: vec![2],
+                disk_blocks: vec![2],
+            },
+        ];
+        tier.submit_operations(&mixed_closed).unwrap();
+        let local = Report::decode(&tier.report(), 8).unwrap();
+        assert!(local.degraded);
+        let mut failed: Vec<_> = local.finished.into_iter().map(|c| c.done).collect();
+        failed.sort_by_key(|d| d.op_id);
+        assert_eq!(failed, [done(21, false, &[]), done(22, false, &[])]);
+    }
+
+    #[test]
+    fn submit_operations_rolls_back_staged_completions_on_executor_validation_error() {
+        use std::thread;
+
+        let (mut tier, _file, _host) = sharded_tier(0);
+        // Op 30 has zero owned rows on owner_rank = 1, so `submit_operations`
+        // stages its immediate completion before invoking `executor.submit_batch`.
+        // Op 31 has an owned row; pointing `tier.host.base` outside the registered
+        // Host range makes `executor.submit_batch` fail after staging.
+        let unowned_op = DiskOpView {
+            op_id: 30,
+            kind: DiskOpKind::Write,
+            group_ids: vec![0],
+            host_blocks: vec![1],
+            disk_blocks: vec![1],
+        };
+        let owned_op = DiskOpView {
+            op_id: 31,
+            kind: DiskOpKind::Write,
+            group_ids: vec![0],
+            host_blocks: vec![2],
+            disk_blocks: vec![2],
+        };
+
+        let original_base = tier.host.base;
+        tier.host.base = original_base + tier.host.len;
+        let err = tier
+            .submit_operations(&[unowned_op.clone(), owned_op.clone()])
+            .unwrap_err();
+        tier.host.base = original_base;
+
+        assert!(
+            matches!(
+                err,
+                DiskError::Submit(ts_disk::SubmitError::Unregistered(_))
+            ),
+            "unexpected error: {err:?}"
+        );
+        // No staged completion may escape and both op IDs must be unregistered.
+        assert!(tier.agreement.operations.is_empty());
+        assert!(tier.jobs.is_empty());
+        assert!(tier.finished.lock().is_empty());
+        let local = Report::decode(&tier.report(), 8).unwrap();
+        assert!(local.finished.is_empty());
+
+        // Both op IDs can be submitted again once the Host range is valid.
+        tier.submit_operations(&[unowned_op, owned_op]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let local = Report::decode(&tier.report(), 8).unwrap();
+            seen.extend(local.finished.into_iter().map(|c| c.done));
+            if seen.len() < 2 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        seen.sort_by_key(|d| d.op_id);
+        assert_eq!(seen, [done(30, true, &[]), done(31, true, &[])]);
     }
 
     #[test]
