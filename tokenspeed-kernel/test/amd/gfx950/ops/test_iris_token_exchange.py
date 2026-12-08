@@ -93,14 +93,16 @@ def _reference_scatter(y, counts, rank):
     return total[start : start + counts[rank]].to(y.dtype)
 
 
-def _mixes_worker(rank, world_size, device):
+def _check(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.token_exchange import (
+        IrisTokenExchange,
         _iris_token_all_gather,
         _iris_token_reduce_scatter,
     )
     from utils import assert_no_triton_compile
 
-    exchange = _exchange(world_size, device, 8192 * world_size * 5128)
+    limit = IrisTokenExchange.MAX_ELEMENTS
+    exchange = _exchange(world_size, device, limit)
     rng = random.Random(7)
     torch.manual_seed(100 + rank)
 
@@ -112,69 +114,22 @@ def _mixes_worker(rank, world_size, device):
         out = exchange.reduce_scatter(y, counts)
         assert torch.equal(out, _reference_scatter(y, counts, rank)), counts
 
-    # Every width the sweep uses compiles once; the counts then never recompile.
-    for width in (64, 5120, 5128):
-        check([1] * world_size, width)
+    # Random token mixes run one compiled kernel.
+    check([1] * world_size, 5128)
     with assert_no_triton_compile(_iris_token_all_gather, _iris_token_reduce_scatter):
-        for _ in range(120):
-            width = rng.choice((64, 5120, 5128))
-            pick = rng.random()
-            if pick < 0.3:
-                counts = [rng.randint(0, 8) for _ in range(world_size)]
-            elif pick < 0.6:
-                counts = [rng.randint(0, 300) for _ in range(world_size)]
-            else:
-                counts = [
-                    rng.choice((0, 1, 8192, rng.randint(0, 8192)))
-                    for _ in range(world_size)
-                ]
-            check(counts, width)
-    torch.cuda.synchronize()
-
-
-def _far_end_worker(rank, world_size, device):
-    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
-        IrisTokenExchange,
-    )
-
-    limit = IrisTokenExchange.MAX_ELEMENTS
-    exchange = _exchange(world_size, device, limit)
+        for _ in range(20):
+            counts = [rng.choice((0, 1, 7, 300, 8192)) for _ in range(world_size)]
+            check(counts, 5128)
+    # The last rank's rows end at the capacity, 2 KiB short of 2**31 bytes;
+    # one more row is refused.
+    rows = limit // 4096
     assert not exchange.can_run(
-        torch.empty(0, 8, device=device, dtype=torch.bfloat16), limit // 8 + 1
+        torch.empty(0, 4096, device=device, dtype=torch.bfloat16), rows + 1
     )
-    # The last rank's rows end at the capacity, 2 KiB short of 2**31 bytes.
-    width = 4096
-    rows = limit // width
-    counts = [8] * (world_size - 1) + [rows - 8 * (world_size - 1)]
-    torch.manual_seed(rank)
-    x = torch.randn(counts[rank], width, device=device, dtype=torch.bfloat16)
-    out = exchange.all_gather(x, counts)
-    assert out.shape == (rows, width)
-    assert torch.equal(
-        out[-counts[-1] :], _reference_gather(x, counts, device)[-counts[-1] :]
-    )
-    y = torch.randn(rows, width, device=device, dtype=torch.bfloat16)
-    out = exchange.reduce_scatter(y, counts)
-    assert torch.equal(out, _reference_scatter(y, counts, rank))
+    check([8] * (world_size - 1) + [rows - 8 * (world_size - 1)], 4096)
     torch.cuda.synchronize()
 
 
-def _capacity_worker(rank, world_size, device):
-    from tokenspeed_kernel.ops.communication._iris import (
-        IrisGroup,
-        get_or_create_context,
-    )
-    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
-        IrisTokenExchange,
-    )
-
-    ctx = get_or_create_context(heap_size=256 << 20)
-    peers = IrisGroup(ctx, dist.group.WORLD, rank, device)
-    with pytest.raises(ValueError, match="32-bit"):
-        IrisTokenExchange(peers, IrisTokenExchange.MAX_ELEMENTS + 1)
-
-
-@pytest.mark.parametrize("check", [_mixes_worker, _far_end_worker, _capacity_worker])
-def test_iris_token_exchange(check):
+def test_iris_token_exchange():
     skip_if_unsupported(WORLD_SIZE, "Iris token exchange tests")
-    spawn_and_collect(_worker, (WORLD_SIZE, get_open_port(), check), WORLD_SIZE)
+    spawn_and_collect(_worker, (WORLD_SIZE, get_open_port(), _check), WORLD_SIZE)

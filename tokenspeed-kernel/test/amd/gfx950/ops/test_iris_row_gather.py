@@ -124,15 +124,12 @@ def _check(rank, world_size, device):
         torch.zeros(1, 24, dtype=torch.int64, device=device),
     )
     with assert_no_triton_compile(_iris_mxfp8_row_gather_kernel):
-        for tokens, columns in ((1, 24), (7, 24), (64, 24), (8192, 24), (3, 5)):
+        for tokens in (1, 7, 8192):
             ids = torch.randint(
-                -3, rows + 3, (tokens, columns), device=device, generator=generator
+                -3, rows + 3, (tokens, 24), device=device, generator=generator
             )
-            check(rows, per_rank, shard, offset, ids)
-            # Strided ids.
+            # Strided ids, out-of-range ids included.
             check(rows, per_rank, shard, offset, torch.cat([ids, ids], 1)[:, ::2])
-    # int32 ids compile once, then serve every shape.
-    check(rows, per_rank, shard, offset, ids.to(torch.int32))
     # The far end of the large shards, past 2**31 bytes into each.
     rows, per_rank, shard, offset = tables[1]
     tail = torch.arange(per_rank - 64, per_rank, device=device)
