@@ -1375,7 +1375,7 @@ class RowShardedEngramEmbedding(nn.Module):
         if self.iris is not None:
             if not self._mxfp8_canonical:
                 raise RuntimeError(
-                    "Iris Engram shards are read after their in-place canonicalization"
+                    "Iris Engram shards were read before their in-place canonicalization"
                 )
             return iris_mxfp8_row_gather(
                 self.iris.bases,

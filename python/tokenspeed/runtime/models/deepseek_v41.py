@@ -1159,10 +1159,12 @@ def _v41_token_exchange(
 def reserve_v41_all_reduce_heap(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> None:
-    """Reserve the Iris heap for V4.1's all-reduce states.
+    """Reserve the Iris heap for V4.1's all-reduce and token-exchange states.
 
     These are the states that prepare_v41_all_reduce_buffers creates with the
-    same arguments. The heap does not grow once created, and its creator
+    same arguments. Under attention DP the MoE token exchange also reserves
+    its scratch: the most rows one forward gathers over the MoE group times
+    the hidden width plus 8, capped at IrisTokenExchange.MAX_ELEMENTS. The heap does not grow once created, and its creator
     sizes it for one state only, so every group's staged buffers are reserved
     up front, before anything (the decode monokernel) creates it. Groups with
     a state already, as at the DSpark draft's call, reserve nothing.
@@ -1214,9 +1216,13 @@ def reserve_v41_all_reduce_heap(
 def prepare_v41_all_reduce_buffers(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> bool:
-    """Size the gfx950 Iris all-reduces for V4.1's largest forward.
+    """Size the gfx950 Iris all-reduces and token exchange for V4.1's largest
+    forward.
 
-    The capacities come from _v41_all_reduce_capacities. Call
+    The all-reduce capacities come from _v41_all_reduce_capacities, the token
+    exchange capacity from _v41_token_exchange (attention DP only); the
+    prepared token exchange then serves the MoE all-gather and
+    reduce-scatter. Call
     reserve_v41_all_reduce_heap first. Collective: every rank decides alike,
     before cache sizing and graph capture. The target and the DSpark draft
     share the groups; the second call finds the states large enough.
@@ -1229,7 +1235,7 @@ def prepare_v41_all_reduce_buffers(
         max_num_tokens: Most rows (tokens) one forward carries.
 
     Returns:
-        Whether a group was prepared.
+        Whether a group's all-reduce or token exchange was prepared.
     """
     capacities = _v41_all_reduce_capacities(
         mapping, hidden_size, engram_width, max_num_tokens
