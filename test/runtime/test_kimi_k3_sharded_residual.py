@@ -512,7 +512,6 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     )
     rejected = [
         stream(1016),
-        stream(8200),
         stream(2048, pp_size=2),
         stream(2048, attn={"dp_size": 2}),
         stream(2048, attn={"tp_size": 4}),
@@ -520,15 +519,48 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
         stream(2048, moe={"tp_ep_group": ("other",)}),
     ]
     if cdna4:
-        # The Iris mix takes 1024 rows and needs equal shares.
+        # The Iris mix takes 1024 to 16384 rows and needs equal shares.
         assert stream(1024).first_row == 512
-        rejected.append(stream(2052))
+        assert stream(16384).first_row == 8192
+        rejected += [stream(2052), stream(16392)]
     else:
         # The row junction follows the staged all-reduce from 1025 rows, in any split.
         uneven = stream(8113)
         assert (uneven.first_row, uneven.owned_rows) == (4060, 1015)
-        rejected += [stream(1024), stream(2048, junction_rows=None)]
+        rejected += [stream(1024), stream(8200), stream(2048, junction_rows=None)]
     assert all(rejected_stream is None for rejected_stream in rejected)
+
+
+def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
+    """The prefill row tile is the Iris MoE tail's KDA projection tile, capped
+    at the rows that tail was prepared for; without it any row count serves."""
+    group = ("tp",)
+    attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=2, tp_group=group)
+    moe = SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group)
+    tail = SimpleNamespace(
+        sharded=SimpleNamespace(
+            NEXT_PROJECTION_ROW_TILE=4096,
+            output=torch.empty((16384, 7168), device="meta"),
+        )
+    )
+
+    def row_tile(states, **changes):
+        mapping = SimpleNamespace(
+            pp_size=1,
+            attn=SimpleNamespace(**{**vars(attn), **changes.get("attn", {})}),
+            moe=SimpleNamespace(**{**vars(moe), **changes.get("moe", {})}),
+        )
+        return kimi_k3.KimiLinearModel.prefill_row_tile(
+            SimpleNamespace(mapping=mapping, iris_states=states)
+        )
+
+    assert row_tile({group: tail}) == (4096, 16384)
+    # No Iris state (off gfx950), or one without the row-sharded MoE tail.
+    assert row_tile({}) is None
+    assert row_tile({group: SimpleNamespace(sharded=None)}) is None
+    # A MoE that refuses owned rows never takes the row-sharded tail.
+    assert row_tile({group: tail}, attn={"dp_size": 2}) is None
+    assert row_tile({group: tail}, moe={"ep_size": 8}) is None
 
 
 @pytest.mark.parametrize("moe_ep_size", (1, 2))
