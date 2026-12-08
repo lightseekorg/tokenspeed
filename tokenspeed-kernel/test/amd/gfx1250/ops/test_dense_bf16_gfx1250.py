@@ -28,8 +28,10 @@ if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _DENSE_M16_XCD_WEIGHTS,
     _DENSE_M32_WEIGHTS,
     _WARP_BASES_8,
+    _dense_m16_launch,
     _dense_m16_tiles,
     _dense_m64_tiles,
     _dense_mid_m_tiles,
@@ -230,6 +232,36 @@ def test_dense_m16_rows_match_torch(m, n, k):
     gluon_wmma_tdm_dense_gfx1250(a, b, out=out, split_k=None)
     torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
     assert torch.isnan(storage[:, n:]).all()
+
+
+@pytest.mark.parametrize("n,k", sorted(_DENSE_M16_XCD_WEIGHTS))
+@pytest.mark.parametrize("m", [1, 8, 16])
+def test_dense_m16_xcd_order_keeps_the_bits(m, n, k):
+    """The XCD-contiguous order of these 16-row tiles moves programs, not
+    sums: the outputs keep the round-robin order's bits."""
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    if (n, k) == (6288, 7168):
+        block_n, block_k, warp_bases, split_k = _dense_m16_tiles(k, n)
+        num_buffers = 8
+    else:
+        block_n, block_k, warp_bases, split_k, num_buffers = _dense_m16_launch(k, n)
+    round_robin = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    _launch_wmma_tdm_dense_tiles(
+        a,
+        b,
+        round_robin,
+        block_m=16,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=split_k,
+        num_buffers=num_buffers,
+    )
+    assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), round_robin)
+    if (n, k) == (6288, 7168):
+        assert torch.equal(gluon_wmma_tdm_kda_qkvfab_gfx1250(a, b), round_robin)
 
 
 # K3.1 TP8 shared gate/up, MLA qkv_a and DSA projections on split 16 x 64 and
