@@ -20,6 +20,7 @@ The `tokenspeed-kernel` package acknowledges and thanks:
 
 - `NVIDIA/TensorRT-LLM`
 - `triton-lang/triton`
+- `deepseek-ai/DeepInfer`
 - `deepseek-ai/DeepEP`
 - `deepseek-ai/DeepGEMM`
 - `Dao-AILab/flash-attention`

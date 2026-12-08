@@ -88,9 +88,18 @@ Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
 request's keys once per batch and passes its own K range for each query.
 On Ascend, optional DeepSelect reads BF16 logits up to the query's exclusive
-end and returns its picks in ascending index order. Only holes in visible
-pages need masking. The adapter keeps that order when it removes masked picks,
-pads the tail with `-1` and writes the valid count. Without
+end and returns its picks in ascending index order. Dense prefill over aligned
+page-planar keys packs valid pages in logical order. The per-query K range
+excludes holes, including a hole containing the causal boundary. DeepSelect
+reads that same range. Its output writer restores logical token IDs by page.
+Candidate selection requires the original block coordinates. On a
+candidate-producing layer, a single vector kernel
+masks those holes for token selection and reduces each eight visible token
+scores to a block score. It propagates NaNs and pins the latest block only
+when its maximum exceeds negative infinity. The adapter keeps that order when it removes masked picks,
+pads the tail with `-1` and writes the valid count. When a prefill window
+is narrower than the configured row or block top-k, DeepSelect requests at
+most the score width. The writer still fills the caller's full capacity. Without
 DeepSelect the Torch selector also needs the unused tail masked. Sparse
 Reindex scores only candidate blocks and maps its picks back to logical IDs.
 Hopper and portable scorers retain per-request windows. Cache planning uses
@@ -105,6 +114,35 @@ and without a candidate pool at each pool block width, Dense Reindex, and BF16
 native sparse Reindex with and without unscored short rows. A launch with slots
 also compiles the slot-free variants and both compression ratios.
 
+Ascend 950 prefill passes the pre-RoPE index query and its frequency table to
+the scorer. TileKernels rotates its interleaved tail and casts to per-32
+MXFP4 directly in the dense MQA input format. The keys share the existing
+index-norm/RoPE and global-RoPE page writers. Slot resolution applies page
+bounds, causal limits and the prefix replay floor on device. Owners with the
+same compression ratio share workspace addressing; cached KV contents still
+belong to one owner. Unsharded global FP4 history is read from its actual
+page table. One launch loads all requests in a workspace batch. Each request
+supplies its table row, destination start and row count. The Ascend SIMD
+kernel reads the FP4 value plane and E4M3 scale plane separately, writes
+BF16 directly into the workspace, and zeroes missing pages. A strided
+Triton implementation handles fields with padding inside a page.
+
+In dense Ascend prefill, the DeepSelect finishing kernel also writes the
+global field's physical slots for reuse layers. It resolves the original
+logical rows against the global table and applies the per-query causal
+bound, including when the index and global fields have different page IDs.
+The candidate-producing layer copies each dense index page in 32-bit words
+and keeps the original row and block coordinates across missing pages.
+Each query's causal end bounds the row and block selections. Unaligned or
+byte-strided index fields retain the layout-aware gather.
+For native sparse prefill, candidate blocks are deduplicated and compacted
+before MQA. The last block may end partway through a page. DeepSelect
+receives the exact valid row count; its finishing kernel restores selected
+rows to their original logical positions. A live pool that fits top-k is
+returned in full without using its scores. The fused FlashMLA prefill kernel
+can read the main Q view straight from a joint main/index projection when
+each token's heads are contiguous.
+
 ## Device verification budget selector (`select_verify_budget`)
 
 `dsv41.select_verify_budget` evaluates `VerifyBudgetPolicy` directly on GPU for a
@@ -118,3 +156,47 @@ FP32, and writes `(selected_q, min_ctx, max_ctx)` as three `int32` scalars witho
 per-step host score transfers. Runtime batch size, context advance, and profile
 dimensions stay unspecialized (`do_not_specialize`), while `latest_scores` slot
 indexing uses 64-bit offsets.
+
+On Ascend 950, pure prefill with local attention and 64 or 128 query heads
+(eight per output group) can consume the BF16 workspace and selected rows
+with fused FlashMLA. It rotates the canonical Q and returns inverse-rotated
+FP8 output with two per-32 scale exponents per int16 for the grouped output
+projection. SWA and global cache fields keep their page-planar layout.
+
+For current SWA rows, the Ascend prefill path gathers the retained prefix
+before reusing its sliding-window slots. It normalizes BF16 rows, rotates
+the tail using the shared position table, and encodes each row in the page's
+KV and scale planes. Attention reads BF16 values restored from those same
+codes. When all current rows fit in a single workspace batch, the fused
+writer uses the batch's source and destination row maps to fill the existing
+workspace directly. The other batches gather from restored rows in source
+order.
+
+The Ascend prefill Q up-projection shares the canonical per-32 exponent
+bytes with the indexer when their projections share the same latent input.
+For supported shapes, one TileKernels launch computes the reciprocal RMS,
+applies the norm weight, rounds to BF16, and writes E4M3 values and exponents.
+
+For each unsharded prefill batch, `prefill_workspace_rows` expands compact
+scheduler spans in one launch into SWA prefix and current-row maps, query
+windows and per-ratio global history bases. SWA rows are relative to the
+segment after the owner's global history, so owners with different compression
+ratios reuse the maps when their request grouping agrees. A different batch
+split gets its own maps. A CED decoder tail starts at its first retained row.
+Sharded prefill computes request-local windows for its local rows with
+`prefill_swa_indices`; free query subsets resolve their actual source rows.
+
+Ascend 950 prefill builds workspace indices in one launch. Query rows and
+candidate columns tile independently so wide selections fit vector-core
+local memory. A logical row or physical slot below zero produces a masked
+history index. Valid history indices include the per-request workspace base.
+When fused FlashMLA also needs RoPE positions, the first column tile gathers
+the same query rows and writes contiguous int32 positions with padding mapped
+to zero.
+
+For a mapped prefill workspace, Ascend processes several SWA rows per vector
+tile. The same kernel computes the FP32 reciprocal RMS, applies the norm
+weight and RoPE, encodes the retained cache rows, and writes restored BF16
+values to the attention workspace. Each row keeps its own cache slot and
+workspace target. Both SWA formats retain their rounding boundaries. The
+FP32 reduction order can change values close to a rounding boundary.

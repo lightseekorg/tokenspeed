@@ -409,8 +409,10 @@ BF16-rounded result with packed scales in that same layout, which
 `fp8_projection` (a dense E4M3 GEMM, `prepare_fp8_projection` for its weight
 scales) reads directly, so no quantization kernel runs between the two.
 
-On Ascend 950, DeepGEMM-Ascend reads the grouped and dense weight scales as
-int16 views of the canonical UE8M0 bytes. After inverse RoPE, CANN quantizes
+On Ascend 950, preparation exposes the canonical UE8M0 bytes as int16
+pairs. V4.1 stores MN-major copies for its grouped and dense output GEMMs
+at weight load and refreshes them in place after weight updates. After
+inverse RoPE, CANN quantizes
 32-channel activation blocks. The grouped FP8 einsum writes E4M3 output and
 int16 scales directly to the dense FP8 GEMM. The dense projection returns
 BF16. The two projections share the scale layout through
