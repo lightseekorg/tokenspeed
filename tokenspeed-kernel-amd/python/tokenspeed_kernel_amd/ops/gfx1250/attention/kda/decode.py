@@ -50,8 +50,11 @@ def _kda_value_splits(batch: int) -> int:
     CDNA wave would; splitting the panels wider keeps small batches from
     leaving most of the 256 CUs idle. Beyond 16 rows the grid already fills
     the device and splitting only duplicates the convolution and gate work.
+    From two requests the verify norms its output, and a head's norm waits
+    for the last of its splits: two requests take four rather than eight
+    (2 x 8 rows 7.1 -> 6.9 us).
     """
-    return max(1, min(8, 16 // triton.next_power_of_2(batch)))
+    return max(1, min(8 if batch == 1 else 4, 16 // triton.next_power_of_2(batch)))
 
 
 def _kda_verify_panel_rows(value_splits: int) -> int:
