@@ -45,6 +45,9 @@ if current_platform().is_amd:
         launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_rope_inplace_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_selected_attention_gfx950 as _dsv41_selected_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
@@ -298,4 +301,46 @@ if current_platform().is_amd:
             select_rows=select_rows_gfx1250,
             select_blocks=index_block_select,
             legacy_tiles=True,
+        )
+
+    _GFX950 = CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    )
+    _ROPE_SIGNATURES = frozenset(
+        format_signature(values=dense_tensor_format(t))
+        for t in (torch.bfloat16, torch.float16)
+    )
+
+    @register_kernel(
+        "attention",
+        "dsv41_rope_inplace",
+        name="gluon_dsv41_rope_inplace_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_ROPE_SIGNATURES,
+        traits={},
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_rope_inplace_gfx950(values, positions, cache):
+        return launch_gluon_dsv41_rope_inplace_gfx950(
+            values, positions, cache, None, 1.0
+        )
+
+    @register_kernel(
+        "attention",
+        "dsv41_rope_weights_inplace",
+        name="gluon_dsv41_rope_weights_inplace_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_ROPE_SIGNATURES,
+        traits={},
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_rope_weights_inplace_gfx950(
+        values, positions, cache, weights, weight_scale
+    ):
+        return launch_gluon_dsv41_rope_inplace_gfx950(
+            values, positions, cache, weights, weight_scale
         )
