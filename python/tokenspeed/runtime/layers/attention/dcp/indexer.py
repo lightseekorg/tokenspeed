@@ -358,6 +358,7 @@ def build_dcp_index_metadata(
     page_size: int,
     columns: int | None = None,
     index_k_format: str | None = None,
+    scan_causal: bool = False,
 ) -> DCPIndexMetadata:
     """Resolve owned pages once for every indexer layer of a forward.
 
@@ -369,7 +370,8 @@ def build_dcp_index_metadata(
     tiles cover proportionally more rows. Pages that would exceed
     ``_MAX_FORWARD_PAGES_BYTES`` are not planned here; :func:`select_dsa_topk`
     plans each tile's at the same width. ``None`` plans the table's width
-    (decode's static width).
+    (decode's static width), compacting each row only up to its causal
+    length with ``scan_causal`` (``plan_dsa_index_candidates``).
     """
     local_table = _local_index_table(page_table, placement, page_size)
     query_requests = query_requests.contiguous()
@@ -400,6 +402,7 @@ def build_dcp_index_metadata(
             columns=columns,
             index_k_format=index_k_format,
             logits_dtype=logits_dtype,
+            scan_causal=scan_causal and columns is None,
         )
     return DCPIndexMetadata(
         page_table,

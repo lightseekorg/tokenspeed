@@ -998,6 +998,9 @@ class GlmDsaSparseAttentionMixin:
                     page_size=page_size,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                     logits_dtype=self.indexer_logits_dtype,
+                    # The decode table spans --max-model-len, far past the
+                    # history a row holds.
+                    scan_causal=current_platform().is_cdna5,
                 )
             if (
                 self.owned_decode_topk

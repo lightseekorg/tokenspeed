@@ -1542,6 +1542,7 @@ def plan_dsa_index_candidates(
     solution: str | None = None,
     columns: int | None = None,
     index_k_format: str | None = None,
+    scan_causal: bool = False,
 ) -> DSAIndexCandidatePages | None:
     """Compact owned pages once for rows scored by several candidate calls.
 
@@ -1558,7 +1559,9 @@ def plan_dsa_index_candidates(
     instead of the table's width, and the leaf's logits shrink with them.
     The caller passes an upper bound of every row's owned pages; a row past
     it keeps its first ``columns`` pages, scores only those, and reports the
-    rest in the result's ``overflow``. ``None`` plans the table's width.
+    rest in the result's ``overflow``. ``None`` plans the table's width,
+    reading each row up to its causal length only with ``scan_causal``
+    (:func:`compact_index_pages`); the planned pages are the same.
     """
     _check_index_candidate_inputs(
         q, weights, index_k_cache, local_page_table, query_requests, causal_lens
@@ -1587,6 +1590,7 @@ def plan_dsa_index_candidates(
             query_requests.contiguous(),
             causal_lens.contiguous(),
             page_size,
+            scan_causal=scan_causal,
         )
         return DSAIndexCandidatePages(kernel.name, pages, positions, lengths)
     overflow = torch.empty(

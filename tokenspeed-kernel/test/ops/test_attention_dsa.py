@@ -1309,6 +1309,37 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
         )
 
 
+@pytest.mark.parametrize("cols", [1, 7, 1023, 1024, 1025, 3381, 16386])
+def test_causal_scan_compaction_stores_the_full_width_compaction(device, cols):
+    """``scan_causal`` stores the full-width compaction's pages, positions and
+    lengths bit for bit while reading each row only up to its causal length:
+    absent pages, invalid requests, empty and partial last pages, and causal
+    lengths past the table included."""
+    from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
+        compact_index_pages,
+    )
+
+    page = 64
+    g = torch.Generator().manual_seed(cols)
+    table = torch.randint(1, 1 << 20, (6, cols), generator=g, dtype=torch.int32)
+    table[torch.rand(6, cols, generator=g) < 0.6] = 0
+    table[0, ::3] = -1
+    requests = torch.randint(0, 6, (16,), generator=g, dtype=torch.int32)
+    causal = torch.randint(0, cols * page + 1, (16,), generator=g, dtype=torch.int32)
+    for row, (request, length) in enumerate(
+        [(-1, cols * page), (9, page), (2, 0), (3, 1), (4, page + 1)]
+    ):
+        requests[row], causal[row] = request, length
+    requests[-1], causal[-1] = 5, cols * page + 1000
+    table, requests, causal = (t.to(device) for t in (table, requests, causal))
+
+    full = compact_index_pages(table, requests, causal, page)
+    scanned = compact_index_pages(table, requests, causal, page, scan_causal=True)
+    for actual, expected in zip(scanned, full, strict=True):
+        assert actual.shape == expected.shape
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_gather_index_candidates_matches_tensor_reference(device):
     from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
         gather_index_candidates,
