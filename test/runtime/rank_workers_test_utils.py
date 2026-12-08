@@ -29,6 +29,7 @@ collective.
 """
 
 import gc
+import pickle
 import queue
 import time
 import traceback
@@ -89,6 +90,8 @@ class RankWorkers:
     def run(self, world_size: int, case: Callable, *args: Any) -> None:
         if self.processes and len(self.processes) != world_size:
             self.close()
+        # Pickle here: the queue's feeder thread drops what fails to pickle.
+        pickle.dumps((case, args))
         if not self.processes:
             self._start(world_size)
         for inbox in self.inboxes:

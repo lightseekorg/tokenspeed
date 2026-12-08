@@ -94,7 +94,6 @@ def _reset_epochs(state):
     dist.barrier()
 
 
-@torch.no_grad()
 def _setup(rank, world_size, rendezvous):
     torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -107,6 +106,7 @@ def _setup(rank, world_size, rendezvous):
     )
 
 
+@torch.no_grad()
 def _case(rank, kind):
     from tokenspeed.runtime.distributed.mapping import DenseLayerMapping
     from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config

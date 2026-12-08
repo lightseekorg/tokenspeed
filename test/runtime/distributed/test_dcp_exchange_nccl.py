@@ -260,14 +260,18 @@ def _row_owner_case(rank):
     group = tuple(range(degree))
     coordination = process_group_manager.get_process_group("gloo", group)
     graph = None
+    # Synthetic candidates replace the scorer so the exchange runs on any GPU.
+    active = torch.ones((), dtype=torch.int32, device=device)
+    # Ranks outlive the case, so the stand-in is patched in only for it.
+    scorer = mock.patch.object(
+        indexer, "dsa_index_candidates", partial(_owner_scorer, rank, degree, active)
+    )
+    scorer.start()
     try:
         backend = AutoBackend()
         # PyNccl has no all-to-all: the exchange goes through torch.distributed.
         backend.configure(use_pynccl=False)
         set_global_backend(backend)
-        # Synthetic candidates replace the scorer so the exchange runs on any GPU.
-        active = torch.ones((), dtype=torch.int32, device=device)
-        indexer.dsa_index_candidates = partial(_owner_scorer, rank, degree, active)
         placement = CachePlacement(64, _OWNER_COLUMNS + 1, group, rank)
         table = torch.arange(1, _OWNER_COLUMNS + 1, dtype=torch.int32, device=device)
         table = table.unsqueeze(0)
@@ -343,6 +347,7 @@ def _row_owner_case(rank):
         torch.cuda.synchronize()
         dist.barrier(group=coordination)
     finally:
+        scorer.stop()
         # NCCL shutdown waits for communicators retained by captured graphs.
         if graph is not None:
             graph.reset()
@@ -830,7 +835,8 @@ def _decode_records_case(rank):
         launches.append(tuple(kwargs["q"].shape))
         return records_core(**kwargs)
 
-    dsa.dsa_decode_dcp_records = counted_records_core
+    # Ranks outlive the case, so the counting core is patched in only for it.
+    patched = mock.patch.object(dsa, "dsa_decode_dcp_records", counted_records_core)
     cache = _records_cache(degree, rank, device)
     pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
     layer = SimpleNamespace(
@@ -841,7 +847,7 @@ def _decode_records_case(rank):
         scaling=192**-0.5,
         logit_cap=0.0,
     )
-    with context:
+    with patched, context:
         # Every launch reaches the records core. It rounds the FP8
         # probabilities as the token-major decode does only where its dense
         # core fills the grid in one split (128 requests' rows); rows split

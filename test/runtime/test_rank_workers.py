@@ -21,6 +21,7 @@
 """Rank processes kept across cases, on two CPU ranks over gloo."""
 
 import os
+import pickle
 import sys
 import time
 from pathlib import Path
@@ -98,6 +99,22 @@ def test_cases_run_on_every_rank_and_reuse_the_ranks(workers, tmp_path):
         rank: pid for rank, (pid, _) in after.items()
     }
     assert workers.starts == 1
+
+
+def test_an_unpicklable_case_argument_fails_before_reaching_the_ranks(
+    workers, tmp_path
+):
+    workers.run(2, _sleep, 0)
+
+    out = tmp_path / "out"
+    out.mkdir()
+
+    with pytest.raises((pickle.PicklingError, AttributeError)):
+        workers.run(2, _sleep, lambda: 0)
+    workers.run(2, _record, str(out), 0)
+
+    assert workers.starts == 1
+    assert [total for _, total in _recorded(out).values()] == [1, 1]
 
 
 def test_another_world_size_starts_new_ranks(workers, tmp_path):
