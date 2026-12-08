@@ -181,7 +181,7 @@ PADDED = ((4, 3), (8, 5), (16, 8), (20, 15), (32, 24), (40, 25), (64, 40), (64, 
 
 def test_rows_past_the_live_count_take_no_expert(experts_weights, monkeypatch):
     """Rows past the live count are not routed: their output rows stay unwritten,
-    and the live rows' do not depend on the ids those rows hold, eagerly and in a
+    and the live rows do not depend on the ids those rows hold, eagerly and in a
     CUDA graph whose live count changes in place between replays."""
     batches = sorted({b for b, _ in PADDED})
     engine, outputs = _engine(experts_weights, batches, monkeypatch, scheduled=True)
