@@ -12,6 +12,8 @@ import dataclasses
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -1408,6 +1410,59 @@ def test_breakable_graph_storage_growth_survives_memory_release(case):
             # Their process-global BLAS workspace has no graph-buffer owner.
             env={**os.environ, "CUBLAS_WORKSPACE_CONFIG": ":0:0"},
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capture_survives_event_queries_on_another_thread():
+    """Keep breakable capture valid while another thread queries CUDA events.
+
+    Mirrors the pinned Host allocator's background thread
+    (``pinned_use_background_threads``) polling CUDA events during capture.
+    """
+    x = torch.randn(64, 32, device="cuda")
+    out = torch.empty_like(x)
+
+    @break_point
+    def halve(t):
+        return t * 0.5
+
+    def forward():
+        out.copy_(halve(x + 1.0) - 2.0)
+
+    forward()
+    event = torch.cuda.Event()
+    event.record()
+    torch.cuda.synchronize()
+    stop = threading.Event()
+    queries = []
+
+    def poll():
+        while not stop.is_set():
+            queries.append(event.query())
+
+    poller = threading.Thread(target=poll)
+    poller.start()
+    try:
+        while not queries:
+            time.sleep(0.001)
+        cap = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
+        with cap:
+            for _ in range(8):
+                forward()
+                # Hold each segment open while the poller queries.
+                time.sleep(0.002)
+    finally:
+        stop.set()
+        poller.join()
+    assert cap.num_segments > 1
+    x.normal_()
+    expected = (x + 1.0) * 0.5 - 2.0
+    out.zero_()
+    cap.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
