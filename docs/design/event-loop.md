@@ -2079,9 +2079,12 @@ far inside the three seconds the frontend considers a report fresh.
 Token counts are independent of allocator occupancy. `num_resident_tokens`
 sums prompt plus committed output tokens over the output processor's live
 requests. `num_waiting_uncached_tokens` sums waiting prompts less the cache
-hit observed by their last admission probe, plus unscheduled local prefill
-tokens. Before the first probe a waiting prompt counts in full; reporting
-does not trigger a probe, and admission always rechecks cache residency.
+hit observed by cache lookup or admission, plus unscheduled local prefill
+tokens. Without shared L2, a local-prefill request's submission probes its
+local cache prefix once. With shared L2, the existing Device probe and the pool's
+answer update the estimate before admission; only a usable checkpoint hit
+counts, never KV coverage without its state. Reporting does not trigger a
+probe or claim cache pages, and admission always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 
