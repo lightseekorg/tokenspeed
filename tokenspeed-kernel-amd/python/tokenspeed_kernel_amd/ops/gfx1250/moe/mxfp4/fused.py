@@ -3673,8 +3673,11 @@ def _launch_decode_routes_down(
 # programs per CU instead of three, so at 9-12 tokens, where every program
 # that computes is then resident, three slots won again (9 26.98 -> 23.73,
 # 10 28.40 -> 25.19, 11 29.45 -> 26.44, 12 30.38 -> 27.34, with the routes
-# taken last to first); from 13 tokens (32.61 against 31.09) and at 16 the
-# separate E4M3 tile stayed faster.
+# taken last to first); from 13 tokens (32.61 against 31.09) the separate
+# E4M3 tile stayed faster. At 16 tokens two slots ran five programs per CU,
+# which left some of the 1266 computing programs a second wave; two in-place
+# slots with their W padded every 512 bytes run six per CU, all 1536 programs
+# at once (35.6 -> 33.8 us; three slots before).
 # Key: (experts, hidden, intermediate per partition, top-k, SiTU activation,
 # K-plane gate/up weights); entries (first tokens, last tokens, gate/up K
 # tile, ring slots, down N tiles, E4M3 cast in place).
@@ -3694,7 +3697,7 @@ _ROUTE_FREE_DECODE: dict[
         (9, 10, 256, 3, 2, True),
         (11, 12, 256, 3, 4, True),
         (13, 15, 256, 2, 4, False),
-        (16, 16, 256, 3, 4, False),
+        (16, 16, 256, 2, 4, True),
     ),
 }
 

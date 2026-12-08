@@ -777,6 +777,10 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
     y = torch.empty(
         (tokens * top_k, n // 2), device=x.device, dtype=torch.float8_e4m3fn
     )
+    # MI455X allocates LDS in 2 KB granules, so six programs fit a CU only
+    # within 53248 B: two in-place slots of K-plane W padded every 512 bytes
+    # take 52760 B, every 256 bytes 53784 B (five per CU).
+    w_pad_interval = 512 if kplane_rows and x_in_place and num_buffers == 2 else 256
     gluon_moe_decode_routes_gate_up_gfx1250[(tokens * top_k * triton.cdiv(n, 128),)](
         y,
         y.stride(0),
@@ -811,6 +815,7 @@ def launch_gluon_moe_decode_routes_gate_up_gfx1250(
         X_ROWS=8 if tokens <= 8 else 16,
         X_IN_PLACE=x_in_place,
         W_KPLANE_ROWS=kplane_rows,
+        W_PAD_INTERVAL=w_pad_interval,
         num_warps=8,
     )
     return y

@@ -275,16 +275,19 @@ def _load_k_sub(pgm, slot, k_idx: gl.constexpr, W_PLANES: gl.constexpr = 0):
 
 
 @gluon.constexpr_function
-def _kplane_w_layout(block_n, w_planes):
+def _kplane_w_layout(block_n, w_planes, pad_interval=256):
     """LDS layout of one ring slot of K-plane W: each plane keeps the padded
-    ``[block_n, 64]``-byte image of the decode down GEMM's K-plane tiles."""
+    ``[block_n, 64]``-byte image of the decode down GEMM's K-plane tiles,
+    16 bytes of padding every ``pad_interval`` bytes."""
     return gl.PaddedSharedLayout.with_identity_for(
-        [[256, 16]], [w_planes, block_n * 64], [1, 0]
+        [[pad_interval, 16]], [w_planes, block_n * 64], [1, 0]
     )
 
 
 @gluon.jit
-def _kplane_w_descriptor(cfg, w_tile, K, plane_stride):
+def _kplane_w_descriptor(
+    cfg, w_tile, K, plane_stride, PAD_INTERVAL: gl.constexpr = 256
+):
     """W of one N tile in 64-byte K planes, from ``w_tile``, its first row
     in the first plane. The tile's rows of a plane are one contiguous run, so
     K tile t is runs ``t * W_PLANES ..`` of ``[K // 128, BLOCK_N * 64]``,
@@ -295,7 +298,7 @@ def _kplane_w_descriptor(cfg, w_tile, K, plane_stride):
         shape=(K // 128, cfg.BLOCK_N * 64),
         strides=(plane_stride, 1),
         block_shape=(W_PLANES, cfg.BLOCK_N * 64),
-        layout=_kplane_w_layout(cfg.BLOCK_N, W_PLANES),
+        layout=_kplane_w_layout(cfg.BLOCK_N, W_PLANES, PAD_INTERVAL),
     )
 
 
@@ -1168,6 +1171,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     X_ROWS: gl.constexpr = 16,
     X_IN_PLACE: gl.constexpr = False,
     W_KPLANE_ROWS: gl.constexpr = 0,
+    W_PAD_INTERVAL: gl.constexpr = 256,
 ):
     """Gate/up GEMM of up to X_ROWS (8 or 16) tokens straight from their
     top-k ids.
@@ -1185,7 +1189,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     from rather than to a separate tile. With W_KPLANE_ROWS, W is stored one
     128-wide K step per plane of that many rows (kplane_mxfp4_weight_gfx1250
     with 64-byte planes), and each K tile loads its BLOCK_K // 128 planes as
-    one 3-D TDM tile.
+    one 3-D TDM tile, padded in LDS every W_PAD_INTERVAL bytes.
     """
     NUM_WARPS: gl.constexpr = 8
     BLOCK_M: gl.constexpr = 16
@@ -1236,11 +1240,13 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     W_PLANES: gl.constexpr = BLOCK_K // 128 if W_KPLANE_ROWS else 0
     if W_KPLANE_ROWS:
         gl.static_assert(N % BLOCK_N == 0)
-        w_desc = _kplane_w_descriptor(cfg, w_tile, K, W_KPLANE_ROWS * stride_w_n)
+        w_desc = _kplane_w_descriptor(
+            cfg, w_tile, K, W_KPLANE_ROWS * stride_w_n, W_PAD_INTERVAL
+        )
         w_buffer = gl.allocate_shared_memory(
             W.dtype.element_ty,
             [NB, W_PLANES, BLOCK_N * 64],
-            _kplane_w_layout(BLOCK_N, W_PLANES),
+            _kplane_w_layout(BLOCK_N, W_PLANES, W_PAD_INTERVAL),
         )
     else:
         w_desc = tdm.make_tensor_descriptor(

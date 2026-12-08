@@ -493,11 +493,20 @@ def test_kimi_k3_tp_situ_streamed_decode_weights_match_gfx1250(
 
 
 # The K3 TP8 gate/up weights are stored in K planes; every path over them (the
-# routed decode gate/up, the route-free one with 512- and 256-wide K tiles,
-# prefill) writes the bits of the same weights in N-major rows.
+# routed decode gate/up, the route-free one with 512- and 256-wide K tiles and
+# two or three slots, prefill) writes the bits of the same weights in N-major
+# rows.
 @pytest.mark.parametrize(
     "num_tokens, route_free",
-    [(4, False), (12, False), (4, True), (12, True), (48, False), (300, False)],
+    [
+        (4, False),
+        (12, False),
+        (4, True),
+        (12, True),
+        (16, True),
+        (48, False),
+        (300, False),
+    ],
 )
 def test_kimi_k3_tp_situ_kplane_gate_up_matches_nmajor_gfx1250(
     monkeypatch: pytest.MonkeyPatch, num_tokens: int, route_free: bool
@@ -513,7 +522,11 @@ def test_kimi_k3_tp_situ_kplane_gate_up_matches_nmajor_gfx1250(
         monkeypatch.setitem(
             fused._ROUTE_FREE_DECODE,
             (16, 3584, 384, 16, True, True),
-            ((1, 4, 512, 3, 1, False), (5, 16, 256, 3, 4, True)),
+            (
+                (1, 4, 512, 3, 1, False),
+                (5, 15, 256, 3, 4, True),
+                (16, 16, 256, 2, 4, True),
+            ),
         )
 
     def apply() -> torch.Tensor:
