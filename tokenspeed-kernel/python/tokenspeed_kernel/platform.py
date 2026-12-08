@@ -198,6 +198,10 @@ class PlatformInfo:
         return self.vendor == "ascend"
 
     @property
+    def is_ascend_950(self) -> bool:
+        return self.is_npu and self.device_name.startswith("Ascend950")
+
+    @property
     def is_cdna4(self) -> bool:
         return self.is_amd and self.arch_version == ArchVersion(9, 5)
 
@@ -238,6 +242,11 @@ class PlatformInfo:
         """Register host memory that GPU kernels will directly dereference."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
             return
+        if self.is_ascend_950:
+            from tokenspeed_kernel_npu import host_memory
+
+            host_memory.register(tensor)
+            return
         status = torch.cuda.cudart().cudaHostRegister(
             tensor.data_ptr(), tensor.numel() * tensor.element_size(), 0
         )
@@ -248,6 +257,11 @@ class PlatformInfo:
         """Release a host registration while its backing tensor is still alive."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
             return
+        if self.is_ascend_950:
+            from tokenspeed_kernel_npu import host_memory
+
+            host_memory.unregister(tensor)
+            return
         status = torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
         if int(status) != 0:
             raise RuntimeError(f"cudaHostUnregister failed with {status!s}")
@@ -255,6 +269,10 @@ class PlatformInfo:
     def device_visible_data_ptr(self, tensor: torch.Tensor) -> int:
         """Return a pointer value that is valid to dereference from GPU kernels."""
         ptr = tensor.data_ptr()
+        if self.is_ascend_950 and tensor.device.type == "cpu" and tensor.numel():
+            from tokenspeed_kernel_npu import host_memory
+
+            return host_memory.device_pointer(tensor)
         if self.is_amd and tensor.device.type == "cpu" and tensor.numel() > 0:
             return _hip_host_get_device_pointer(ptr)
         return ptr

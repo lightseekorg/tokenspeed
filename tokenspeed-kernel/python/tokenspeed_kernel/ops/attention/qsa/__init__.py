@@ -428,6 +428,7 @@ def qsa_block_prefill_if_supported(
     max_seq_len: int,
     scale: float,
     out: torch.Tensor,
+    host_seq_lens: tuple[int, ...] | None = None,
 ) -> torch.Tensor | None:
     """Attend to logical QSA blocks when the grouped FP8 prefill layout fits.
 
@@ -438,21 +439,26 @@ def qsa_block_prefill_if_supported(
         metadata: Logical selection and host/device cumulative query lengths.
         max_seq_len: Maximum visible KV length from the host forward metadata.
         scale: Softmax scale.
-        out: Contiguous BF16 destination matching q.
+        out: Contiguous BF16 destination matching q. Packed row-tile attention
+            requires disjoint storage from Q/K/V.
+        host_seq_lens: Visible KV lengths in request order, mirroring
+            ``metadata.seq_lens``. Optional for kernels reading the cache
+            directly. Packed row-tile attention requires exact lengths.
 
     Returns:
         The filled destination, or None when grouped prefill is unavailable.
     """
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_qsa_byte_union,
+        cute_dsl_qsa_byte_union_prefill,
     )
 
-    # The registry uses the process platform. A serving rank with a different
-    # architecture than its input device cannot select this grouped kernel.
-    if not qsa_prefill_reads_fp8_cache(q.shape[1], k_cache.shape[1]):
-        return None
-    pages = -(-max_seq_len // metadata.page_size)
-    if not can_use_cute_dsl_qsa_byte_union(q, k_cache, v_cache, metadata, pages):
+    if (
+        not qsa_prefill_reads_fp8_cache(q.shape[1], k_cache.shape[1])
+        or q.dtype != torch.bfloat16
+        or k_cache.dtype != torch.float8_e4m3fn
+        or v_cache.dtype != k_cache.dtype
+    ):
         return None
     kernel = select_kernel(
         "attention",
@@ -460,7 +466,8 @@ def qsa_block_prefill_if_supported(
         _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache),
     )
     offsets = metadata.query_start_loc
-    return kernel(
+    pages = -(-max_seq_len // metadata.page_size)
+    args = (
         q,
         k_cache,
         v_cache,
@@ -468,12 +475,33 @@ def qsa_block_prefill_if_supported(
         metadata.query_positions,
         metadata.block_table[: len(offsets) - 1, :pages],
         metadata.cu_query_lens,
-        extend_lens=tuple(end - begin for begin, end in pairwise(offsets)),
-        page_size=metadata.page_size,
-        scale=scale,
-        enable_pdl=pdl_enabled(),
-        out=out,
     )
+    kwargs = {
+        "extend_lens": tuple(end - begin for begin, end in pairwise(offsets)),
+        "page_size": metadata.page_size,
+        "scale": scale,
+        "out": out,
+    }
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if "qsa_host_kv_lengths" in spec.features:
+        if metadata.block_size == 4 and host_seq_lens is not None:
+            if (
+                len(host_seq_lens) + 1 != len(offsets)
+                or max(host_seq_lens, default=0) != max_seq_len
+            ):
+                raise ValueError(
+                    "QSA host KV lengths must match the request count and maximum"
+                )
+            result = kernel(
+                *args, seq_lens=metadata.seq_lens, host_seq_lens=host_seq_lens, **kwargs
+            )
+            if result is not None:
+                return result
+        # This batch cannot be packed. The direct-cache provider needs no host lengths.
+        kernel = cute_dsl_qsa_byte_union_prefill
+    if not can_use_cute_dsl_qsa_byte_union(q, k_cache, v_cache, metadata, pages):
+        return None
+    return kernel(*args, enable_pdl=pdl_enabled(), **kwargs)
 
 
 def qsa_bf16_scratch_pages(seq_lens: Iterable[int], page_size: int) -> int:

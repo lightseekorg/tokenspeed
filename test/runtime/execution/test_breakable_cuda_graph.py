@@ -34,6 +34,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
     break_point,
     current_forward_ctx,
     current_valid_rows,
+    eager_padded_forward,
     is_breakable_capture_active,
     scrub_padding_tail,
     slice_to_real_tokens,
@@ -951,6 +952,101 @@ class TestBreakPointAndAmbientCtx:
         torch.cuda.synchronize()
         expected = torch.relu(new_x @ self.w0) @ self.w1
         torch.testing.assert_close(captured, expected, rtol=1e-4, atol=1e-4)
+
+
+class TestEagerPaddedForward:
+    """An eager forward over padded rows, under the padded-replay contract (no GPU)."""
+
+    def test_breaks_see_the_real_rows_and_land_at_the_padded_ones(self):
+        seen = []
+
+        @break_point
+        def attention(x):
+            seen.append((current_valid_rows(), x.shape[0]))
+            (real,) = slice_to_real_tokens(current_valid_rows(), x)
+            return real * 2
+
+        x = torch.arange(8.0).view(8, 1)
+        assert current_valid_rows() is None
+        with eager_padded_forward(5, 8):
+            out = attention(x)
+        assert current_valid_rows() is None
+        assert seen == [(5, 8)]
+        torch.testing.assert_close(out[:5], x[:5] * 2)
+        torch.testing.assert_close(out[5:], torch.zeros(3, 1))
+
+    def test_padded_outputs_get_their_tail_zeroed(self):
+        @break_point
+        def attention(x):
+            return x + 1
+
+        with eager_padded_forward(6, 8):
+            out = attention(torch.ones(8, 2))
+        torch.testing.assert_close(out[:6], torch.full((6, 2), 2.0))
+        torch.testing.assert_close(out[6:], torch.zeros(2, 2))
+
+    def test_only_the_outermost_break_lands(self):
+        """Nested breaks are plain calls, as inside a replayed break."""
+        inner_rows = []
+
+        @break_point
+        def inner(x):
+            return x[: current_valid_rows()] + 1
+
+        @break_point
+        def outer(x):
+            y = inner(x)
+            inner_rows.append(y.shape[0])
+            return y
+
+        with eager_padded_forward(3, 4):
+            out = outer(torch.zeros(4, 1))
+        assert inner_rows == [3]
+        torch.testing.assert_close(out, torch.tensor([[1.0], [1.0], [1.0], [0.0]]))
+
+    def test_tuple_outputs_land_leaf_by_leaf(self):
+        @break_point
+        def attention(x):
+            real = x[: current_valid_rows()]
+            return (real * 2, None), real.sum(), x.new_ones(3, 1)
+
+        with eager_padded_forward(2, 4):
+            (doubled, missing), total, other = attention(torch.ones(4, 1))
+        torch.testing.assert_close(doubled, torch.tensor([[2.0], [2.0], [0.0], [0.0]]))
+        assert missing is None
+        # Scalars and leaves of other row counts pass through unchanged.
+        torch.testing.assert_close(total, torch.tensor(2.0))
+        torch.testing.assert_close(other, torch.ones(3, 1))
+
+    def test_rejects_rows_outside_the_padding_and_nesting(self):
+        for valid_rows in (0, 9):
+            with pytest.raises(ValueError, match="outside"):
+                with eager_padded_forward(valid_rows, 8):
+                    pass
+        with eager_padded_forward(4, 8):
+            with pytest.raises(RuntimeError, match="cannot nest"):
+                with eager_padded_forward(4, 8):
+                    pass
+            assert current_valid_rows() == 4
+
+    def test_a_failed_forward_leaves_breaks_direct_calls(self):
+        @break_point
+        def failing(x):
+            raise RuntimeError("break failed")
+
+        @break_point
+        def identity(x):
+            return x
+
+        with pytest.raises(RuntimeError, match="break failed"):
+            with eager_padded_forward(2, 4):
+                failing(torch.zeros(4, 1))
+        assert current_valid_rows() is None
+        x = torch.ones(3, 1)
+        assert identity(x) is x
+        with eager_padded_forward(2, 4):
+            landed = identity(torch.ones(2, 1))
+        torch.testing.assert_close(landed, torch.tensor([[1.0], [1.0], [0.0], [0.0]]))
 
 
 class TestPrefillTokenBuckets:
