@@ -607,7 +607,12 @@ TEST(DiskTierTest, APeerListingNamesEachPageFromTheFastestTierHoldingIt) {
         EXPECT_EQ(answer.pages[static_cast<std::size_t>(slot)].tier, slot < 2 ? CacheTier::kHost : CacheTier::kDisk);
     }
     EXPECT_EQ(answer.pages[2].block_id, write.disk_blocks[2]) << "a Disk page names its Disk block";
+    ASSERT_GT(answer.pages[2].slot_gen, 0u);
+    EXPECT_NE(answer.pages[2].slot_gen, answer.pages[3].slot_gen);
     EXPECT_TRUE(PeerExports::Matches(cache.coordinator, lookup, answer.num_tokens, answer.pages));
+    auto stale = answer.pages;
+    --stale[2].slot_gen;
+    EXPECT_FALSE(PeerExports::Matches(cache.coordinator, lookup, answer.num_tokens, stale));
 
     // The hard pin holds the Disk blocks too, until the release.
     PeerExports exports{PeerConfig{.name = "holder",

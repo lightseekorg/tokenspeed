@@ -422,6 +422,7 @@ impl Attempt {
                                     endpoint: src.members[i].geometry.push.clone()?,
                                     session: local_member.geometry.session.clone(),
                                     holder_incarnation: k.holder.incarnation,
+                                    holder_epoch: k.holder.epoch,
                                     offer_id: o.id,
                                     items,
                                 })
@@ -442,7 +443,7 @@ impl Attempt {
             Some(p) if p.is_empty() => 1,
             Some(_) => 2,
         };
-        self.submit_until = std::time::Instant::now() + super::v1::SUBMIT_WINDOW;
+        self.submit_until = std::time::Instant::now() + o.submit_window();
         self.votes = vec![None; local.members.len()];
         self.phase = Phase::Planning;
         self.fetch = Some(f);
@@ -647,7 +648,7 @@ impl Attempt {
         }
         self.granted = true;
         self.phase = Phase::Reading;
-        self.deadline = now.saturating_add(30_000_000);
+        self.deadline = now.saturating_add(o.submit_window().as_micros() as i64);
         None
     }
     pub fn ack(&mut self, k: &Key, id: u64, d: Disposition, c: Closure, round: &mut PeerRound) {
@@ -889,6 +890,7 @@ mod verification {
             id: 7,
             end: 128,
             manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
         };
         let mut a = Attempt::new(lookup);
         a.votes = vec![None; 8];
