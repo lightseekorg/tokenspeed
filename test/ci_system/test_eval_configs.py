@@ -456,7 +456,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
             assert task["score_threshold"] == 0.90
         elif is_recipe:
             assert task["perf_threshold"] == 0.95
-            assert task["perf_reference"] == {32: [32.0, 11750]}
+            assert task["perf_reference"] == {32: [38.0, 13900]}
         else:
             assert "perf_reference" not in task
             assert "perf_threshold" not in task
