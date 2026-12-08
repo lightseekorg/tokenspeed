@@ -430,8 +430,15 @@ hashes (for `BlockStored`, `block_hashes` forms a linear `parent -> child`
 chain whose first block's parent is `parent_hash`, and `token_ids` is the
 concatenated token list across those blocks).
 
-With attention data parallelism, each attention DP rank publishes on an offset
-port from the configured endpoint.
+Only each replica's leader (attention-TP rank 0 on the first pipeline stage)
+with a publishing backend (`None` or `"zmq"`) records, drains, and publishes KV
+cache events; non-leader TP/PP ranks and `"null"` skip scheduler-side recording
+and draining. Active publishers require a model layout with at least one
+continuous Full/history cache group (State-only and SWA-only layouts are
+rejected symmetrically across all ranks). With attention data parallelism, each
+attention DP leader offsets its port from the configured `endpoint` (and
+`replay_endpoint`, when set), so both endpoints must use TCP (`tcp://...`)
+whenever `data_parallel_size > 1`.
 
 By default, the publisher coalesces single-round `BlockStored` linear
 `parent -> child` chains and contiguous same-medium `BlockRemoved` runs into

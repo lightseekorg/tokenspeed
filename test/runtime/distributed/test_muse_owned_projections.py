@@ -52,6 +52,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="Muse Spark projects owned rows this way on NVIDIA only",
+    exclusive_group="process-groups",
 )
 
 _HIDDEN, _MAX_ROWS = 256, 8192

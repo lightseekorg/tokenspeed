@@ -51,6 +51,7 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
     AttnKind,
     Cache,
     CacheGroupConfig,
+    CacheTransferPolicy,
     ExecutionEvent,
     ForwardEvent,
     RequestSpec,
@@ -69,8 +70,10 @@ from tokenspeed.runtime.engine.rust_host import (  # noqa: E402
     HostBootstrap,
     HostDataPlane,
     host_in_flight_depth,
+    resolve_rank_kv_events,
     rust_host_refusals,
     start_rust_host,
+    validate_kv_events_cache_groups,
 )
 from tokenspeed.runtime.engine.scheduler_utils import (  # noqa: E402
     resolve_in_flight_depth,
@@ -147,6 +150,505 @@ def test_unsupported_subsystems_are_named():
         kv_events_config='{"enable_kv_cache_events": true, "publisher": "custom"}',
     )
     assert rust_host_refusals(custom) == ["the KV event publisher 'custom'"]
+
+
+@pytest.mark.parametrize(
+    "config_cli, attn_tp_rank, has_pp, pp_rank, expected_enabled",
+    [
+        (None, 0, False, 0, False),
+        ("", 0, False, 0, False),
+        ('{"enable_kv_cache_events": false, "publisher": "zmq"}', 0, False, 0, False),
+        ('{"enable_kv_cache_events": true}', 0, False, 0, True),
+        ('{"enable_kv_cache_events": true}', 1, False, 0, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 0, False, 0, True),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 3, False, 0, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 0, True, 0, True),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 1, True, 0, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 0, True, 1, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 1, True, 1, False),
+        ('{"enable_kv_cache_events": true, "publisher": "null"}', 0, False, 0, False),
+    ],
+)
+def test_resolve_rank_kv_events_enables_only_publishing_replica_leader(
+    config_cli, attn_tp_rank, has_pp, pp_rank, expected_enabled
+):
+    enabled, publisher = resolve_rank_kv_events(
+        config_cli,
+        attn_tp_rank=attn_tp_rank,
+        has_pp=has_pp,
+        pp_rank=pp_rank,
+    )
+    assert enabled is expected_enabled
+    if expected_enabled:
+        assert publisher is not None
+        assert publisher.enable_kv_cache_events is True
+    else:
+        assert publisher is None
+
+
+def test_resolve_rank_kv_events_tracks_dp_and_pp_mappings():
+    cfg = '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'
+
+    dp_tp_leaders = []
+    for rank in range(4):
+        dp_tp = ServerArgs(
+            model="x",
+            attn_tp_size=2,
+            data_parallel_size=2,
+            dist_init_addr="127.0.0.1:4000",
+            kv_events_config=cfg,
+        )
+        dp_tp.mapping.rank = rank
+        enabled, publisher = resolve_rank_kv_events(
+            dp_tp.kv_events_config,
+            attn_tp_rank=dp_tp.mapping.attn.tp_rank,
+            has_pp=dp_tp.mapping.has_pp,
+            pp_rank=dp_tp.mapping.pp_rank,
+        )
+        assert enabled is (publisher is not None)
+        if enabled:
+            dp_tp_leaders.append((rank, dp_tp.mapping.attn.dp_rank))
+    assert dp_tp_leaders == [(0, 0), (2, 1)]
+
+    pp_tp_leaders = []
+    for rank in range(4):
+        pp_tp = ServerArgs(
+            model="x",
+            attn_tp_size=2,
+            pipeline_parallel_size=2,
+            disaggregation_mode="prefill",
+            kv_events_config=cfg,
+        )
+        pp_tp.mapping.rank = rank
+        enabled, publisher = resolve_rank_kv_events(
+            pp_tp.kv_events_config,
+            attn_tp_rank=pp_tp.mapping.attn.tp_rank,
+            has_pp=pp_tp.mapping.has_pp,
+            pp_rank=pp_tp.mapping.pp_rank,
+        )
+        assert enabled is (publisher is not None)
+        if enabled:
+            pp_tp_leaders.append(rank)
+    assert pp_tp_leaders == [0]
+
+
+@pytest.mark.parametrize(
+    "bad_cli",
+    [
+        "{not-valid-json",
+        "   ",
+        '{"enable_kv_cache_events": true, "publisher": "custom"}',
+        '{"enable_kv_cache_events": true, "buffer_steps": -1}',
+        '{"enable_kv_cache_events": true, "max_queue_size": -1}',
+        '{"enable_kv_cache_events": true, "publisher": "zmq", "buffer_steps": -1}',
+        '{"enable_kv_cache_events": true, "publisher": "zmq", "max_queue_size": -1}',
+    ],
+)
+def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_cli):
+    with pytest.raises(ValueError):
+        resolve_rank_kv_events(
+            bad_cli,
+            attn_tp_rank=1,
+            has_pp=True,
+            pp_rank=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "config_cli, expected_leader_enabled",
+    [
+        (
+            '{"enable_kv_cache_events": true, "publisher": "null", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+            False,
+        ),
+        (
+            '{"enable_kv_cache_events": false, "publisher": "zmq", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+            False,
+        ),
+        (
+            '{"enable_kv_cache_events": true, "publisher": "zmq", "hwm": -1}',
+            True,
+        ),
+        (
+            '{"enable_kv_cache_events": true, "hwm": -1}',
+            True,
+        ),
+    ],
+)
+def test_kv_events_config_allows_legacy_unused_fields(
+    config_cli, expected_leader_enabled
+):
+    assert rust_host_refusals(ServerArgs(model="x", kv_events_config=config_cli)) == []
+    enabled, publisher = resolve_rank_kv_events(
+        config_cli, attn_tp_rank=0, has_pp=False, pp_rank=0
+    )
+    assert enabled is expected_leader_enabled
+    assert (publisher is not None) is expected_leader_enabled
+    follower_enabled, follower_publisher = resolve_rank_kv_events(
+        config_cli, attn_tp_rank=1, has_pp=False, pp_rank=0
+    )
+    assert follower_enabled is False
+    assert follower_publisher is None
+
+
+def test_kv_events_refusals_preserves_unknown_publisher_with_unused_fields():
+    custom = ServerArgs(
+        model="x",
+        kv_events_config='{"enable_kv_cache_events": true, "publisher": "custom", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+    )
+    assert rust_host_refusals(custom) == ["the KV event publisher 'custom'"]
+
+
+def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
+    from types import SimpleNamespace
+
+    class _FakeModelConfig:
+        context_len = 256
+        vocab_size = 1024
+        hidden_size = 64
+        dtype = torch.bfloat16
+        is_multimodal_active = False
+        requires_request_token_history = False
+        hf_eos_token_id = (2,)
+        hf_config = SimpleNamespace(
+            model_type="llama", architectures=["LlamaForCausalLM"]
+        )
+        hf_text_config = SimpleNamespace()
+        model_profile = None
+
+        def __init__(self):
+            self.tokenizer_kwargs = {}
+
+    class _FakeGeometry:
+        prefix_granularity = 16
+        num_device_pages = 33
+        num_usable_pages = 32
+        token_capacity = 512
+
+    fake_specs = SimpleNamespace(
+        cache_geometry=_FakeGeometry(),
+        cache_groups=tuple(cache_groups),
+        num_host_pages=0,
+        num_snapshot_pages=1,
+        host_group_packing=(),
+        max_retracted_requests=0,
+        multimodal_encoder_dtype=None,
+        cache_storage={},
+        supports_prompt_logprobs=False,
+        probe_prefill_tokens=1,
+        expert_rebalance=None,
+        draft_expert_rebalance=None,
+        requires_forward_coordination=False,
+        spec_num_steps=0,
+        cache_state_group_ids=(),
+        uses_eager_grammar=False,
+        host_cache_block_bytes=0,
+        cache_observation_capacity=0,
+    )
+    fake_device = SimpleNamespace(
+        specs=fake_specs,
+        handle=SimpleNamespace(),
+        transfer=None,
+        host_cache=None,
+        peer_geometry=None,
+        peer_deployment_id=None,
+        shared_l2_client_config=None,
+        encoder_model_facts=None,
+    )
+
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.configure_logger", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.install_jit_compile_check", lambda: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.maybe_warm_cupti_for_graph_capture",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.load_model_config",
+        lambda *a, **k: _FakeModelConfig(),
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.get_tokenizer",
+        lambda *a, **k: SimpleNamespace(eos_token_id=2),
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.build_device_side",
+        lambda *a, **k: fake_device,
+    )
+    if scheduler_cls is not None:
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.l3_settings", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.memory_regions", lambda *a, **k: []
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.build_epd_receive",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.HostDataPlane",
+            lambda *a, **k: SimpleNamespace(),
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.Scheduler", scheduler_cls
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.pg_manager",
+            SimpleNamespace(get_process_group=lambda *a, **k: None),
+        )
+
+
+@pytest.mark.parametrize(
+    "server_kwargs, rank, expected_enabled",
+    [
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            0,
+            True,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            1,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            0,
+            True,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            1,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            2,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            3,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "data_parallel_size": 2,
+                "dist_init_addr": "127.0.0.1:4000",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            2,
+            True,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "data_parallel_size": 2,
+                "dist_init_addr": "127.0.0.1:4000",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            3,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "null"}',
+            },
+            0,
+            False,
+        ),
+    ],
+)
+def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
+    monkeypatch, server_kwargs, rank, expected_enabled
+):
+    args = ServerArgs(model="fake", enable_memory_saver=False, **server_kwargs)
+    args.mapping.rank = rank
+    port_args = PortArgs.init_new(args)
+
+    captured: dict[str, object] = {}
+
+    class _FakeScheduler:
+        def __init__(self, cfg):
+            captured["scheduler_cfg"] = cfg
+
+        def max_single_request_tokens(self):
+            return 256
+
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(
+            CacheGroupConfig(
+                group_id="full_attention",
+                block_granularity=16,
+                total_pages=33,
+                attn_kind=AttnKind.Full,
+            ),
+        ),
+        scheduler_cls=_FakeScheduler,
+    )
+
+    host = HostBootstrap(
+        args,
+        port_args,
+        None,
+        None,
+        None,
+        None,
+        peer_outbox=None,
+        shared_l2_handle=None,
+        replica_memory_transitions=False,
+    )
+    assert captured["scheduler_cfg"].enable_kv_cache_events is expected_enabled
+    assert host.config.kv_events is expected_enabled
+    assert (host.config.kv_events_publisher is not None) is expected_enabled
+
+
+def test_validate_kv_events_cache_groups_rejects_non_full_layouts():
+    full = CacheGroupConfig(
+        group_id="full_attention",
+        block_granularity=16,
+        total_pages=33,
+        attn_kind=AttnKind.Full,
+    )
+    state = CacheGroupConfig(
+        group_id="state",
+        block_granularity=0,
+        total_pages=33,
+        attn_kind=AttnKind.State,
+    )
+    swa = CacheGroupConfig(
+        group_id="swa",
+        block_granularity=16,
+        total_pages=33,
+        attn_kind=AttnKind.SlidingWindow,
+        sliding_window_tokens=16,
+    )
+    zmq_cfg = '{"enable_kv_cache_events": true, "publisher": "zmq"}'
+    default_pub_cfg = '{"enable_kv_cache_events": true}'
+    null_cfg = '{"enable_kv_cache_events": true, "publisher": "null"}'
+    custom_cfg = '{"enable_kv_cache_events": true, "publisher": "custom"}'
+    off_cfg = '{"enable_kv_cache_events": false, "publisher": "zmq"}'
+
+    for bad_groups in ([state], [swa], [state, swa]):
+        for cfg in (zmq_cfg, default_pub_cfg):
+            with pytest.raises(ValueError, match="continuous Full/history cache group"):
+                validate_kv_events_cache_groups(cfg, bad_groups)
+        # Non-publishing configs do not enable C++ KV events on any rank.
+        validate_kv_events_cache_groups(null_cfg, bad_groups)
+        validate_kv_events_cache_groups(off_cfg, bad_groups)
+        validate_kv_events_cache_groups(None, bad_groups)
+        with pytest.raises(ValueError, match="Unsupported KV event publisher"):
+            validate_kv_events_cache_groups(custom_cfg, bad_groups)
+
+    # Empty cache_groups is deferred to C++ capacity validation on every rank.
+    validate_kv_events_cache_groups(zmq_cfg, [])
+    # Layouts with at least one Full group remain valid.
+    validate_kv_events_cache_groups(zmq_cfg, [full])
+    validate_kv_events_cache_groups(zmq_cfg, [full, state, swa])
+
+
+@pytest.mark.parametrize(
+    "server_kwargs, rank",
+    [
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            0,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            1,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            2,
+        ),
+    ],
+)
+def test_bootstrap_rejects_non_full_cache_groups_symmetrically_on_followers(
+    monkeypatch, server_kwargs, rank
+):
+    args = ServerArgs(
+        model="fake",
+        enable_memory_saver=False,
+        enable_kvstore=False,
+        **server_kwargs,
+    )
+    args.mapping.rank = rank
+    port_args = PortArgs.init_new(args)
+
+    state_kwargs = {
+        "group_id": "state",
+        "block_granularity": 0,
+        "total_pages": 33,
+        "attn_kind": AttnKind.State,
+    }
+    if server_kwargs.get("disaggregation_mode") == "prefill":
+        state_kwargs["transfer_policy"] = CacheTransferPolicy.LatestSnapshot
+
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(CacheGroupConfig(**state_kwargs),),
+    )
+
+    with pytest.raises(ValueError, match="continuous Full/history cache group"):
+        HostBootstrap(
+            args,
+            port_args,
+            None,
+            None,
+            None,
+            None,
+            peer_outbox=None,
+            shared_l2_handle=None,
+            replica_memory_transitions=False,
+        )
 
 
 def test_the_subsystems_ported_to_the_host_are_served():

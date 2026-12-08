@@ -373,7 +373,7 @@ class TestCLIConfigCompat:
             sa.resolve_memory_and_scheduling()
 
         assert (sa.max_prefill_tokens) == (8192)
-        assert (sa.chunked_prefill_size) == (8192)
+        assert (sa.chunked_prefill_size) is None
         assert not (sa.enable_mixed_batch)
 
     def test_constrained_decoding_is_internal_and_defaults_to_none(self):

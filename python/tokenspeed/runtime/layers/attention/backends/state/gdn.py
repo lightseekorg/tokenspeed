@@ -27,11 +27,13 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnPendingReplay,
+    GdnRetainedReplay,
     gdn_chunk_prefill_capturable,
     gdn_chunk_prefill_stores_state_checkpoints,
     gdn_chunk_prefill_supports_state_pages,
     gdn_decode_supports,
     gdn_pending_replay_supported,
+    gdn_retained_replay_supported,
     gdn_tree_verify_needs_node_states,
     gdn_verify_fuses_output_norm,
 )
@@ -109,6 +111,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._writes_state_checkpoints_in_forward = writes_state_checkpoints_in_forward
 
         self._defer_recurrent_state = defer_recurrent_state
+        self._history_capacity = linear_attn.gdn_history_capacity
         self._pending_state: GdnPendingState | None = None
         self._pending_slot_count = RequestSlotLayout(
             config.max_resident_requests
@@ -233,47 +236,72 @@ class GdnAttnBackend(CapacityPrefillBackend):
         return pack_gdn_projection(mixed_qkv, a, b)
 
     def _ensure_verify_scratch(self, bs: int, draft_token_num: int) -> None:
-        super()._ensure_verify_scratch(bs, draft_token_num)
-        replay = self._gdn_replay
         if (
             not self._defer_recurrent_state
-            or replay is None
+            or not self.replay_ssm
             or self.draft_tree
             or self.is_draft
-            or draft_token_num != 4
-            or not gdn_pending_replay_supported(
-                self.dtype, geometry=replay.geometry, state_dtype=replay.state_dtype
-            )
         ):
+            super()._ensure_verify_scratch(bs, draft_token_num)
             return
         if self._pending_state is not None:
-            if self._pending_state.capacity < bs:
+            if (
+                self._pending_state.capacity < bs
+                or self._pending_state.verify_width != draft_token_num
+            ):
                 raise RuntimeError(
                     "deferred GDN workspace must be sized before capture"
                 )
             return
+        with self._verify_workspace_region():
+            super()._ensure_verify_scratch(bs, draft_token_num)
+            self._allocate_pending_state(draft_token_num)
+
+    def _allocate_pending_state(self, draft_token_num: int) -> None:
+        replay = self._gdn_replay
+        if self._history_capacity is None:
+            if draft_token_num != 4 or not gdn_pending_replay_supported(
+                self.dtype, geometry=replay.geometry, state_dtype=replay.state_dtype
+            ):
+                return
+        elif (
+            self._history_capacity < draft_token_num
+            or not gdn_retained_replay_supported(
+                self.dtype, state_dtype=replay.state_dtype, verify_width=draft_token_num
+            )
+        ):
+            raise ValueError(
+                "unsupported GDN retained history capacity, verify width or dtype"
+            )
         from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
             GdnPendingState,
         )
 
         tables = self._verify_copy_tables_get()
-        self._pending_state = GdnPendingState(
+        pending = GdnPendingState(
             replay.payload,
             replay.parameters,
             slot_count=self._pending_slot_count,
+            verify_width=draft_token_num,
+            history_capacity=self._history_capacity,
             geometry=replay.geometry,
+            state_dtype=replay.state_dtype,
             state_addresses=tables["ssm_comp"],
             state_row_strides=tables["ssm_element_stride"],
             rows_aligned=tables["ssm_rows_aligned"],
             group_indices=tables["group_sel"],
         )
-        replay.payload = self._pending_state.payload[0]
-        self._pending_state.warmup()
+        pending.warmup()
+        if self._history_capacity is None:
+            replay.payload = pending.payload[0]
+        self._pending_state = pending
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         size = super().preallocate_verify_workspace(max_bs, draft_token_num)
         if self._pending_state is not None:
-            size += self._pending_state.nbytes - self._gdn_replay.payload.nbytes
+            size += self._pending_state.nbytes
+            if self._history_capacity is None:
+                size -= self._gdn_replay.payload.nbytes
         return size
 
     def _deferred_verify_metadata(
@@ -339,6 +367,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         pending = self._pending_state
         if pending is not None and pending.enabled:
+            if pending.retained_records is not None:
+                return None
             return BankedConvReplayPayload(
                 payload, av, bv, pending.bank, pending.payload.stride(0)
             )
@@ -346,10 +376,21 @@ class GdnAttnBackend(CapacityPrefillBackend):
 
     def _pending_replay_descriptor(
         self, layer_id: int, batch: int
-    ) -> GdnPendingReplay | None:
+    ) -> GdnPendingReplay | GdnRetainedReplay | None:
         pending = self._pending_state
         if pending is not None and pending.enabled:
-            return pending.descriptor(self._gdn_replay.layer_ids.index(layer_id), batch)
+            # Banked chain convolution waits for the snapshot and old state
+            # before releasing its dependent. The packed view is a host view
+            # of the convolution output, so it introduces no new producer.
+            return pending.descriptor(
+                self._gdn_replay.layer_ids.index(layer_id),
+                batch,
+                after_convolution=(
+                    self.replay_ssm
+                    and self._verify_conv_writes_rows
+                    and self.tree_verify is None
+                ),
+            )
         return None
 
     def _replay_commit(self, payload, parameters, **tables) -> None:

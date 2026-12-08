@@ -21,9 +21,17 @@
 //! The two-thread contract, against a Python stand-in for `HostDataPlane`
 //! that records which thread made each call.
 
-use std::{ffi::CString, sync::Once, time::Duration};
+use std::{
+    ffi::CString,
+    sync::{Mutex, Once},
+    time::Duration,
+};
 
-use pyo3::types::PyDict;
+use crate::disk_settings;
+use pyo3::{
+    exceptions::{PyModuleNotFoundError, PyRuntimeError, PyValueError},
+    types::{PyDict, PyModule},
+};
 use ts_scheduler::{ForwardBatchView, Scheduler};
 
 use super::*;
@@ -68,6 +76,344 @@ pub(crate) fn interpreter() {
                 .call_method1("insert", (0, package_dir))
                 .unwrap();
         });
+    });
+}
+
+// Hold the mutex outside Python attachment so waiting never holds the GIL.
+static TORCH_IMPORT_LOCK: Mutex<()> = Mutex::new(());
+
+struct TorchModuleOverride<'py> {
+    modules: Bound<'py, PyDict>,
+    previous: Option<Bound<'py, PyAny>>,
+}
+
+impl<'py> TorchModuleOverride<'py> {
+    fn install(py: Python<'py>, module: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let modules = py
+            .import("sys")?
+            .getattr("modules")?
+            .cast_into::<PyDict>()?;
+        let previous = modules.get_item("torch")?;
+        modules.set_item("torch", module)?;
+        Ok(Self { modules, previous })
+    }
+}
+
+impl Drop for TorchModuleOverride<'_> {
+    fn drop(&mut self) {
+        let result = match &self.previous {
+            Some(module) => self.modules.set_item("torch", module),
+            None => self.modules.del_item("torch"),
+        };
+        if let Err(error) = result {
+            error.write_unraisable(self.modules.py(), Some(self.modules.as_any()));
+        }
+    }
+}
+
+fn torch_storage_stub(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    let module = PyModule::new(py, "torch")?;
+    py.run(
+        cr#"
+import ctypes
+
+strided = object()
+
+class UntypedStorage:
+    def __init__(self, nbytes):
+        self.buffer = (ctypes.c_uint8 * nbytes)()
+
+    def data_ptr(self):
+        return ctypes.addressof(self.buffer)
+
+    def nbytes(self):
+        return ctypes.sizeof(self.buffer)
+
+class Device:
+    def __init__(self, type):
+        self.type = type
+
+class Tensor:
+    def __init__(self, storage, *, device='cpu', layout=strided,
+                 contiguous=True, negative=False, conjugate=False, offset=0, numel=None):
+        self.storage = storage
+        self.device = Device(device)
+        self.layout = layout
+        self.contiguous = contiguous
+        self.negative = negative
+        self.conjugate = conjugate
+        self.offset = offset
+        self.elements = storage.nbytes() // self.element_size() if numel is None else numel
+
+    def is_contiguous(self):
+        return self.contiguous
+
+    def is_neg(self):
+        return self.negative
+
+    def is_conj(self):
+        return self.conjugate
+
+    def data_ptr(self):
+        return self.storage.data_ptr() + self.offset
+
+    def numel(self):
+        return self.elements
+
+    def element_size(self):
+        return 4
+
+    def set_(self, other):
+        self.storage = other.storage
+        return self
+
+    def untyped_storage(self):
+        return self.storage
+"#,
+        Some(&module.dict()),
+        None,
+    )?;
+    Ok(module)
+}
+
+fn validate_disk_settings_with_torch(py: Python<'_>) -> PyResult<()> {
+    let torch_override = match py.import("torch") {
+        Ok(_) => None,
+        Err(error) if error.is_instance_of::<PyModuleNotFoundError>(py) => Some(
+            TorchModuleOverride::install(py, torch_storage_stub(py)?.as_any())?,
+        ),
+        Err(error) => return Err(error),
+    };
+    validate_disk_settings(py, torch_override.is_some())?;
+    let tensor_module = if torch_override.is_some() {
+        "ctypes storage"
+    } else {
+        "PyTorch"
+    };
+    eprintln!("Validated Host tensor storage with {tensor_module}");
+    Ok(())
+}
+
+fn validate_disk_settings(py: Python<'_>, using_stub: bool) -> PyResult<()> {
+    let fixtures = PyDict::new(py);
+    fixtures.set_item("using_stub", using_stub)?;
+    fixtures.set_item(
+        "runtime_path",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../../python"),
+    )?;
+    py.run(
+        cr#"
+from dataclasses import replace
+import sys
+import torch
+
+sys.path.insert(0, runtime_path)
+try:
+    from tokenspeed.runtime.cache.disk import DiskSettings
+finally:
+    sys.path.remove(runtime_path)
+
+def host_tensor():
+    if using_stub:
+        return torch.Tensor(torch.UntypedStorage(32))
+    return torch.zeros((2, 4), dtype=torch.float32)
+
+def disk_config():
+    owner = host_tensor()
+    nbytes = owner.numel() * owner.element_size()
+    return DiskSettings(
+        file='disk.bin', file_bytes=4096, backend='psync', queue_depth=1,
+        write_queue_depth=1, max_io_bytes=4096, write_bytes_per_second=4096,
+        host_buffer=owner.data_ptr(), host_buffer_bytes=nbytes, host_owner=owner,
+        groups=((1, nbytes, 1),), lcm_block_bytes=nbytes, num_host_lcm_blocks=1,
+        num_disk_lcm_blocks=1, owner_rank=0, tp_rank=0, max_operations=1,
+        push_ring_bytes=0,
+    )
+
+def invalid_configs(settings):
+    owner = settings.host_owner
+    if using_stub:
+        storage = owner.untyped_storage()
+        non_cpu = torch.Tensor(storage, device='meta')
+        non_strided = torch.Tensor(storage, layout=object())
+        non_contiguous = torch.Tensor(storage, contiguous=False)
+        negative = torch.Tensor(storage, negative=True)
+        conjugate = torch.Tensor(storage, conjugate=True)
+    else:
+        non_cpu = owner.to('meta')
+        non_strided = owner.to_sparse()
+        non_contiguous = owner.transpose(0, 1)
+        negative = owner._neg_view()
+        conjugate = owner.view(torch.complex64).conj()
+    return (
+        ('non-tensor', replace(settings, host_owner=object())),
+        ('non-CPU', replace(settings, host_owner=non_cpu, host_buffer=non_cpu.data_ptr())),
+        ('non-strided', replace(settings, host_owner=non_strided)),
+        ('non-contiguous', replace(settings, host_owner=non_contiguous)),
+        ('negative', replace(settings, host_owner=negative)),
+        ('conjugate', replace(settings, host_owner=conjugate)),
+        ('address', replace(settings, host_buffer=settings.host_buffer + 1)),
+        ('byte size', replace(settings, host_buffer_bytes=settings.host_buffer_bytes - 1)),
+    )
+
+def storage_configs(settings):
+    owner = settings.host_owner
+    if using_stub:
+        view = torch.Tensor(owner.untyped_storage(), offset=16, numel=4)
+        undersized = torch.UntypedStorage(8)
+    else:
+        view = owner[1:]
+        undersized = torch.UntypedStorage(8)
+    nbytes = view.numel() * view.element_size()
+    valid = replace(settings, host_owner=view, host_buffer=view.data_ptr(), host_buffer_bytes=nbytes)
+
+    class StorageTensor(torch.Tensor):
+        def untyped_storage(self):
+            return self.reported_storage
+
+    class ShortenedStorage:
+        def nbytes(self):
+            return nbytes
+
+        def data_ptr(self):
+            return owner.data_ptr()
+
+    def with_storage(storage):
+        tensor = (StorageTensor(owner.untyped_storage(), offset=16, numel=4)
+                  if using_stub else view.as_subclass(StorageTensor))
+        tensor.reported_storage = storage
+        return replace(valid, host_owner=tensor)
+
+    return valid, with_storage(undersized), with_storage(ShortenedStorage())
+
+inspection_error = RuntimeError('contiguity inspection failed')
+
+class InspectionErrorTensor(torch.Tensor):
+    def is_contiguous(self):
+        raise inspection_error
+
+def inspection_config(settings):
+    if using_stub:
+        owner = InspectionErrorTensor(settings.host_owner.untyped_storage())
+    else:
+        owner = settings.host_owner.as_subclass(InspectionErrorTensor)
+    return replace(settings, host_owner=owner)
+"#,
+        Some(&fixtures),
+        None,
+    )?;
+    let settings = fixtures.get_item("disk_config")?.unwrap().call0()?;
+    let address = settings.getattr("host_buffer")?.extract::<usize>()?;
+    let byte_count = settings.getattr("host_buffer_bytes")?.extract::<usize>()?;
+    let valid = disk_settings(&settings)?.unwrap();
+    assert_eq!((valid.host.base, valid.host.len), (address, byte_count));
+
+    let invalid_configs = fixtures
+        .get_item("invalid_configs")?
+        .unwrap()
+        .call1((&settings,))?;
+    for case in invalid_configs.try_iter()? {
+        let (name, invalid): (String, Bound<'_, PyAny>) = case?.extract()?;
+        let Err(error) = disk_settings(&invalid) else {
+            panic!("invalid Host storage was accepted for {name}");
+        };
+        assert!(error.is_instance_of::<PyValueError>(py), "{name}: {error}");
+        assert!(
+            error.to_string().contains("host_owner must be a contiguous CPU tensor matching host_buffer and host_buffer_bytes"),
+            "{name}: {error}"
+        );
+    }
+    drop(invalid_configs);
+
+    let (valid_slice, undersized, out_of_bounds): (
+        Bound<'_, PyAny>,
+        Bound<'_, PyAny>,
+        Bound<'_, PyAny>,
+    ) = fixtures
+        .get_item("storage_configs")?
+        .unwrap()
+        .call1((&settings,))?
+        .extract()?;
+    assert!(disk_settings(&valid_slice)?.is_some());
+    for (settings, message) in [
+        (
+            undersized,
+            "host_owner storage is smaller than host_buffer_bytes",
+        ),
+        (
+            out_of_bounds,
+            "host_buffer byte range must lie within host_owner storage",
+        ),
+    ] {
+        let Err(error) = disk_settings(&settings) else {
+            panic!("invalid Host storage passed validation: {message}");
+        };
+        assert!(error.is_instance_of::<PyValueError>(py), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    drop(valid_slice);
+
+    let inspection_error = fixtures.get_item("inspection_error")?.unwrap();
+    let inspection_config = fixtures
+        .get_item("inspection_config")?
+        .unwrap()
+        .call1((&settings,))?;
+    let Err(error) = disk_settings(&inspection_config) else {
+        panic!("a tensor with a contiguity inspection error was accepted");
+    };
+    assert!(error.is_instance_of::<PyRuntimeError>(py), "{error}");
+    assert!(error.value(py).is(&inspection_error));
+    // The exception traceback retains the tensor inspected by is_contiguous().
+    inspection_error.setattr("__traceback__", py.None())?;
+    drop(error);
+    drop(inspection_config);
+
+    let owner = settings.getattr("host_owner")?;
+    let storage = owner.call_method0("untyped_storage")?;
+    let weak = py.import("weakref")?.call_method1("ref", (&storage,))?;
+    let replacement = fixtures.get_item("host_tensor")?.unwrap().call0()?;
+    owner.call_method1("set_", (&replacement,))?;
+    assert_ne!(owner.call_method0("data_ptr")?.extract::<usize>()?, address);
+    drop(settings);
+    drop(owner);
+    drop(storage);
+    let gc = py.import("gc")?;
+    gc.call_method0("collect")?;
+    let retained = weak.call0()?;
+    assert!(!retained.is_none());
+    assert_eq!(
+        retained.call_method0("data_ptr")?.extract::<usize>()?,
+        address
+    );
+    drop(retained);
+    drop(valid);
+    gc.call_method0("collect")?;
+    assert!(weak.call0()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn disk_settings_validates_host_tensor_storage() {
+    interpreter();
+    let _imports = TORCH_IMPORT_LOCK.lock().unwrap();
+    Python::attach(|py| {
+        validate_disk_settings_with_torch(py)
+            .unwrap_or_else(|error| panic!("{}", describe(py, &error)));
+    });
+}
+
+#[test]
+fn disk_settings_validates_host_tensor_storage_without_torch() {
+    interpreter();
+    let _imports = TORCH_IMPORT_LOCK.lock().unwrap();
+    Python::attach(|py| {
+        let _blocked = TorchModuleOverride::install(py, py.None().bind(py)).unwrap();
+        let error = py
+            .import("torch")
+            .expect_err("torch import should be blocked");
+        assert!(error.is_instance_of::<PyModuleNotFoundError>(py), "{error}");
+        validate_disk_settings_with_torch(py)
+            .unwrap_or_else(|error| panic!("{}", describe(py, &error)));
     });
 }
 

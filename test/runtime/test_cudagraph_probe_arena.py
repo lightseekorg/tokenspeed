@@ -515,6 +515,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         memory_reserved=lambda: 0,
         memory_allocated=lambda: 0,
         mem_get_info=lambda gpu: reads.append(gpu) or (free[0], 1 << 40),
+        memory_snapshot=lambda: [],
     )
     monkeypatch.setattr(torch, "get_device_module", lambda _device: driver)
     monkeypatch.setattr(

@@ -204,6 +204,12 @@ def _test_verify_dp_matches_today(
     full_logits = _make_logits(bs, n, vocab, dtype=dtype, device=device, seed=2024)
     candidates = _make_candidates(bs, n, vocab, device=device, seed=2024)
     req_pool_indices = torch.arange(bs, dtype=torch.int64, device=device)
+    valid_cache_lengths = (
+        torch.arange(
+            backend.config.max_req_pool_size + 1, dtype=torch.int32, device=device
+        )
+        * 17
+    )
     draft_probs = None
     if method != "standard":
         generator = torch.Generator(device=device).manual_seed(79)
@@ -217,12 +223,14 @@ def _test_verify_dp_matches_today(
     sampling_info_full_batch = SamplingBatchInfo(
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
+        valid_cache_lengths=valid_cache_lengths,
         draft_probs=draft_probs,
         device=str(device),
     )
     sampling_info_dp = SamplingBatchInfo(
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
+        valid_cache_lengths=valid_cache_lengths,
         draft_probs=draft_probs,
         device=str(device),
     )
