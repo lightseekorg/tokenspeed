@@ -284,6 +284,9 @@ Decode Ready separates KV landing from decode execution. Compatible decode
 replicas use their native request slots and KV storage as bounded buffering
 between prefill production and decode consumption. Development and testing
 are ongoing; the protocol and supported configurations are not yet final.
+Use matched frontend and engine builds throughout a pool. This draft preserves
+current main’s wire prefix and is not wire-compatible with earlier Ready draft
+snapshots; mixed-version rolling upgrades are not supported.
 
 ![Decode Ready architecture](../design/assets/decode-ready-architecture.png)
 

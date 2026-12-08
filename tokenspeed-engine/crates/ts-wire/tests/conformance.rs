@@ -1054,6 +1054,13 @@ fn output_without_request_timing_preserves_the_existing_load_tail() {
     let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
         panic!("output messages must be arrays");
     };
+    // First strip the Ready extension: current main ends at full-vocab top-k.
+    assert_eq!(fields.pop(), Some(Value::Nil));
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
+    let current_main: BatchTokenIDOutSlim =
+        decode_frames(&encode_frames(&Value::Array(fields.clone()))).unwrap();
+    assert_eq!(current_main, expected);
+    // Older producers also omit timing and full-vocabulary rows.
     assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.last(), Some(&Value::from(3_000_000_000_i64)));
