@@ -1954,7 +1954,12 @@ traces'; from 16 rows the single kernel is faster.
   workgroup a row; at 96 rows the split loses at 100K and wins at 250K, and
   from 128 it is slower.
 - A per-stream workspace holds each row's histogram and counters and is back
-  to zero after every call, so graph replays reuse it.
+  to zero after every call, so graph replays reuse it. Eager launches
+  allocate it inside the region the runtime registers with
+  `tokenspeed_kernel.workspace` (`set_topk_workspace_region`, forwarded by
+  `add_state_region_setter`), so a memory release leaves no ordinary
+  allocator segment behind; a graph keeps the workspaces it captured, and a
+  capture that finds none zeroes its own inside the graph.
 
 #### Two kernels (1-11 rows)
 
