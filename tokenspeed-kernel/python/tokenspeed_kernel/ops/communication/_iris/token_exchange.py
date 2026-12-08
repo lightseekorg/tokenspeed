@@ -230,6 +230,14 @@ class IrisTokenExchange:
     in one stream order.
     """
 
+    # The kernels keep element offsets (row * width + column) in int32, and
+    # the buffer loads and stores take 32-bit byte offsets into descriptors
+    # of at most 2**31 - 1 bytes: a 16-byte access ending at 2**31 already
+    # falls outside. Two bytes an element bound the scratch, the output and
+    # every row offset to just under 2**30 elements. Exchanges past it keep
+    # their fallback (can_run).
+    MAX_ELEMENTS = (1 << 30) - 1024
+
     @staticmethod
     def supported(world_size: int) -> bool:
         return 2 <= world_size <= _MAX_WORLD_SIZE
@@ -246,6 +254,11 @@ class IrisTokenExchange:
         world_size = peers.world_size
         if not self.supported(world_size):
             raise ValueError(f"unsupported Iris token exchange: world={world_size}")
+        if not 0 < max_elements <= self.MAX_ELEMENTS:
+            raise ValueError(
+                f"Iris token exchange capacity {max_elements} is outside "
+                f"(0, {self.MAX_ELEMENTS}]: its buffer offsets are 32-bit"
+            )
         self.peers = peers
         self.max_elements = max_elements
         self.scratch = peers.ctx.zeros((max_elements,), dtype=torch.bfloat16)

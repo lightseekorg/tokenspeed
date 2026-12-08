@@ -1145,7 +1145,15 @@ def _v41_token_exchange(
         moe.tp_ep_group
     ):
         return None
-    return moe.tp_ep_group, max_num_tokens * moe.tp_ep_size * (hidden_size + 8)
+    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
+        IrisTokenExchange,
+    )
+
+    # Larger exchanges, past the kernels' 32-bit offsets, keep RCCL.
+    return moe.tp_ep_group, min(
+        max_num_tokens * moe.tp_ep_size * (hidden_size + 8),
+        IrisTokenExchange.MAX_ELEMENTS,
+    )
 
 
 def reserve_v41_all_reduce_heap(
