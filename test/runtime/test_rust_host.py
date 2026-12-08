@@ -240,7 +240,8 @@ def test_resolve_rank_kv_events_tracks_dp_and_pp_mappings():
         '{"enable_kv_cache_events": true, "publisher": "custom"}',
         '{"enable_kv_cache_events": true, "buffer_steps": -1}',
         '{"enable_kv_cache_events": true, "max_queue_size": -1}',
-        '{"enable_kv_cache_events": true, "hwm": -1}',
+        '{"enable_kv_cache_events": true, "publisher": "zmq", "buffer_steps": -1}',
+        '{"enable_kv_cache_events": true, "publisher": "zmq", "max_queue_size": -1}',
     ],
 )
 def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_cli):
@@ -251,6 +252,51 @@ def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_
             has_pp=True,
             pp_rank=1,
         )
+
+
+@pytest.mark.parametrize(
+    "config_cli, expected_leader_enabled",
+    [
+        (
+            '{"enable_kv_cache_events": true, "publisher": "null", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+            False,
+        ),
+        (
+            '{"enable_kv_cache_events": false, "publisher": "zmq", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+            False,
+        ),
+        (
+            '{"enable_kv_cache_events": true, "publisher": "zmq", "hwm": -1}',
+            True,
+        ),
+        (
+            '{"enable_kv_cache_events": true, "hwm": -1}',
+            True,
+        ),
+    ],
+)
+def test_kv_events_config_allows_legacy_unused_fields(
+    config_cli, expected_leader_enabled
+):
+    assert rust_host_refusals(ServerArgs(model="x", kv_events_config=config_cli)) == []
+    enabled, publisher = resolve_rank_kv_events(
+        config_cli, attn_tp_rank=0, has_pp=False, pp_rank=0
+    )
+    assert enabled is expected_leader_enabled
+    assert (publisher is not None) is expected_leader_enabled
+    follower_enabled, follower_publisher = resolve_rank_kv_events(
+        config_cli, attn_tp_rank=1, has_pp=False, pp_rank=0
+    )
+    assert follower_enabled is False
+    assert follower_publisher is None
+
+
+def test_kv_events_refusals_preserves_unknown_publisher_with_unused_fields():
+    custom = ServerArgs(
+        model="x",
+        kv_events_config='{"enable_kv_cache_events": true, "publisher": "custom", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+    )
+    assert rust_host_refusals(custom) == ["the KV event publisher 'custom'"]
 
 
 def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):

@@ -34,7 +34,7 @@ decodes it with msgspec; the publisher's encoding matches them byte for byte.
 from typing import Any
 
 import msgspec
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, model_validator
 
 
 class EventBatch(
@@ -104,17 +104,17 @@ class KVEventsConfig(BaseModel):
     """The zmq endpoint to use for replaying kv events.
     """
 
-    buffer_steps: int = Field(default=10_000, ge=0)
+    buffer_steps: int = 10_000
     """The number of steps to cache for replay endpoint. Will only save
     events from the last N steps for the replay endpoint.
     """
 
-    hwm: int = Field(default=100_000, ge=0)
+    hwm: int = 100_000
     """The zmq high water mark for the event publisher. After queueing N events,
     events will start dropping if the consumer is not keeping up.
     """
 
-    max_queue_size: int = Field(default=100_000, ge=0)
+    max_queue_size: int = 100_000
     """The maximum number of events to queue while waiting for publishing.
     """
 
@@ -125,6 +125,16 @@ class KVEventsConfig(BaseModel):
 
     enable_kv_cache_events: bool = False
     """Whether to publish scheduler KV cache mutation events."""
+
+    @model_validator(mode="after")
+    def _validate_active_publisher_fields(self) -> "KVEventsConfig":
+        """Range-check only fields actually consumed by an active publisher."""
+        if self.enable_kv_cache_events and self.publisher in (None, "zmq"):
+            if self.buffer_steps < 0:
+                raise ValueError("buffer_steps must be >= 0")
+            if self.max_queue_size < 0:
+                raise ValueError("max_queue_size must be >= 0")
+        return self
 
     @classmethod
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":
