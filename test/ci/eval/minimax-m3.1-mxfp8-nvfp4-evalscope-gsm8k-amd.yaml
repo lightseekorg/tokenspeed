@@ -55,6 +55,7 @@ eval:
   install:
     - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.11.1'
   command: >-
+    HF_HUB_CACHE=${RUNNER_TEMP:-/tmp}/hf-eval-cache/hub
     HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
     /tmp/evalscope-perf/bin/evalscope eval
     --model MiniMaxAI/MiniMax-M3.1-Flash
