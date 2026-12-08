@@ -235,6 +235,8 @@ independently. Restart the whole group with a fresh store to replace a worker
 or reload weights: a store that has admitted a full group rejects later
 workers.
 
+### Ascend 950 sharing
+
 On Ascend 950 with DeepEP-Ascend, a single-node V4.1 engine can publish
 Engram row shards across its HCCL process group. For an eight-NPU engine,
 pass `--engram-group-size 8`. Each rank loads its checkpoint rows and
