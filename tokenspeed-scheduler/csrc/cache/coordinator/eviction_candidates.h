@@ -285,7 +285,7 @@ public:
                         continue;
                     }
                     const auto& parent_entry = entries_by_group[group_id][static_cast<std::size_t>(lcm_block_id)];
-                    if (parent_entry.count == occupied) {
+                    if (parent_entry.count == occupied && parent_entry.pinned_count == 0) {
                         heap_.push_back(Parent{.newest_access_epoch = parent_entry.newest_access_epoch,
                                                .lcm_block_id = lcm_block_id,
                                                .group_id = group_id});
