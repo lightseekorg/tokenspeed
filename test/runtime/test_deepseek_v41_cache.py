@@ -2079,7 +2079,6 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
-        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=bucket,
         enable_speculative_sampling=False,
         query_shard_size=1,
