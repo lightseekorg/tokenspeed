@@ -574,6 +574,47 @@ def test_kimi_k3_tp_situ_prefill_shape_tiles_match_default_gfx1250(
     torch.testing.assert_close(updated, default, atol=0, rtol=0)
 
 
+# Up to 20 routed rows per expert the SiTU apply runs the decode GEMMs, which
+# write the bits of the prefill GEMMs.
+def test_kimi_k3_tp_situ_decode_cut_matches_prefill_gfx1250(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tokenspeed_kernel.ops.moe.gluon as moe_gluon
+
+    module, _, hidden_states, topk_weights, topk_ids, router_logits = _make_case(20)
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    original_matmul = fused.matmul
+
+    def apply() -> tuple[torch.Tensor, list[bool]]:
+        decodes: list[bool] = []
+
+        def recording_matmul(*args, **kwargs):
+            decodes.append(kwargs.get("decode", False))
+            return original_matmul(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fused, "matmul", recording_matmul)
+            out = kernel_moe_apply(
+                plan,
+                hidden_states,
+                module,
+                router_logits,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+            ).clone()
+        return out, decodes
+
+    decode, decode_paths = apply()
+    monkeypatch.setattr(moe_gluon, "_GFX1250_SITU_DECODE_MAX_AVERAGE_BPE", 16)
+    prefill, prefill_paths = apply()
+    torch.cuda.synchronize()
+    assert decode_paths == [True, True]
+    assert prefill_paths == [False, False]
+    assert torch.count_nonzero(prefill).item() > 0
+    torch.testing.assert_close(decode, prefill, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("scaled", [False, True], ids=["unscaled", "scaled"])
 @pytest.mark.parametrize("num_tokens", [4, 64])
 def test_gfx1250_small_route_fp8_quantize_matches_standalone(

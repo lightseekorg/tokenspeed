@@ -1689,6 +1689,11 @@ if platform.is_amd:
 
 _ROUTE_DIRECT_DECODE_MAX_TOKENS = 16
 _GFX1250_DECODE_MAX_AVERAGE_BPE = 16
+# The A8W4 SiTU MoE (Kimi K3) keeps the decode kernels up to 20 routed rows per
+# expert, where they measured faster than the prefill kernels and write the
+# same bits. K3 TP8 layer, us prefill vs decode: 1024 tokens (18 rows per
+# expert) 170.9 vs 166.2, 1152 (21) 175.5 vs 174.8, 1280 (23) 179.7 vs 183.2.
+_GFX1250_SITU_DECODE_MAX_AVERAGE_BPE = 20
 _warmed_a4w4_ep_families: set[tuple] = set()
 
 
@@ -1716,12 +1721,13 @@ def _select_gfx950_grouped_block_m(
     return 128
 
 
-def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
+def _use_gfx1250_moe_decode(
+    num_routed_rows: int,
+    num_experts: int,
+    max_average_bpe: int = _GFX1250_DECODE_MAX_AVERAGE_BPE,
+) -> bool:
     # Compare the average batch per expert without a division or device sync.
-    return (
-        0 < num_routed_rows
-        and num_routed_rows <= _GFX1250_DECODE_MAX_AVERAGE_BPE * num_experts
-    )
+    return 0 < num_routed_rows and num_routed_rows <= max_average_bpe * num_experts
 
 
 if platform.is_amd:
@@ -2873,7 +2879,9 @@ if platform.is_amd:
         w13_pc = w.w13_precision_config
         w2_pc = w.w2_precision_config
         decode = _use_gfx1250_moe_decode(
-            topk_ids.numel(), w.w13_weight_triton_tensor.shape[0]
+            topk_ids.numel(),
+            w.w13_weight_triton_tensor.shape[0],
+            _GFX1250_SITU_DECODE_MAX_AVERAGE_BPE,
         )
 
         return fused_mxfp_gfx1250.gluon_mxfp_precomputed_mxfp4_fused_moe(
