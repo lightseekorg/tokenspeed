@@ -45,9 +45,11 @@ def _ordinary_bytes() -> int:
 def _check_workspace_survives_release() -> None:
     """Release and resume the GVR workspace the runtime's region allocates."""
     import tokenspeed_kernel.workspace as workspace
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.sampling import vocab_shard_topk
     from tokenspeed_kernel.ops.tuning import kernel_warmup
-    from tokenspeed_kernel.platform import pdl_enabled
+    from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
@@ -67,8 +69,58 @@ def _check_workspace_survives_release() -> None:
         out = torch.empty(len(lengths), topk, dtype=torch.int32, device="cuda")
         row_starts = torch.zeros_like(seq_lens)
         prefill_out = torch.empty_like(out)
+        # Exercises GVR's shared workspace through the vocabulary selection path.
+        shard = torch.randn(
+            64, 25256, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        pairs = torch.empty((64, 32), device="cuda")
+        expected_ids = shard.argsort(dim=1, descending=True, stable=True)[:, :16].cpu()
+
+    if current_platform().arch_version in (
+        ArchVersion(10, 0),
+        ArchVersion(10, 3),
+        ArchVersion(10, 7),
+    ):
+        selected = select_kernel(
+            "sampling",
+            "vocab_shard_topk",
+            format_signature(logits=dense_tensor_format(shard.dtype)),
+            traits={
+                "n": shard.shape[1],
+                "k": 16,
+                "softcap": False,
+                "softcap_form": None,
+                "vocab_mask": False,
+                "values_out": False,
+                "halo_out": False,
+            },
+        )
+        assert selected.name == "cute_dsl_gvr_vocab_shard_topk"
+
+    def select_vocab() -> None:
+        vocab_shard_topk(
+            shard,
+            16,
+            None,
+            0,
+            pairs,
+            softcap=None,
+            softcap_form=None,
+            vocab_mask=None,
+            values_out=None,
+            halo_out=None,
+        )
+        assert torch.equal(pairs[:, 16:].long().cpu(), expected_ids)
+
+    # First touch comes from vocabulary selection before DSA is imported, so
+    # lazy workspace registration via add_state_region_setter is exercised too.
+    with kernel_warmup(enabled=True):
+        select_vocab()
+
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
 
     def select() -> torch.Tensor:
+        select_vocab()
         # Rows [0, length) select the same keys as the decode rows.
         cute_dsl.gvr_prefill_topk(
             logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out

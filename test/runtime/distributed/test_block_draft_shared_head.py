@@ -29,7 +29,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-register_cuda_ci(est_time=90, suite="runtime-2gpu")
+register_cuda_ci(est_time=90, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _worker(rank, rendezvous, runtime_kind):

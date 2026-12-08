@@ -163,6 +163,71 @@ def assert_no_cute_compile() -> Iterator[None]:
     )
 
 
+def assert_kpool_selections_match(
+    got: tuple[torch.Tensor, torch.Tensor],
+    want: tuple[torch.Tensor, torch.Tensor],
+    *,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    keys: torch.Tensor,
+    index_table: torch.Tensor,
+    kv_table: torch.Tensor,
+    req_ids: list[int],
+    causal_lens: list[int],
+    softmax_scale: float,
+    pool_size: int,
+    index_page_size: int,
+    kv_page_size: int,
+    topk_pools: int,
+) -> None:
+    """Assert two KPool selections of the same rows agree, but for pools tied
+    at a row's threshold.
+
+    Both are ``(FlatKV slots, counts)``; a row's slots are compared as a set,
+    as the radix selectors emit them in no fixed order. The scorers round a
+    row's FP32 scores with its place in a tile, so pools whose scores tie the
+    row's ``topk_pools``-th within rounding may swap: every pool in one
+    selection but not the other must score within 1e-5 of that threshold in
+    the reference (``kpool_scores``). ``keys`` are the dequantized index rows
+    (``page * index_page_size + row``); ``req_ids`` and ``causal_lens`` give
+    each row's request and visible tokens.
+    """
+    from tokenspeed_kernel.numerics.torch.attention.kpool import kpool_scores
+
+    got_slots, got_lens = got
+    want_slots, want_lens = want
+    assert torch.equal(got_lens, want_lens)
+    for row, count in enumerate(got_lens.tolist()):
+        got_set = set(got_slots[row, :count].tolist())
+        want_set = set(want_slots[row, :count].tolist())
+        if got_set == want_set:
+            continue
+        request = req_ids[row]
+        columns = {page: col for col, page in enumerate(kv_table[request].tolist())}
+
+        def pool_of(slot: int) -> int:
+            column = columns[slot // kv_page_size]
+            return (column * kv_page_size + slot % kv_page_size) // pool_size
+
+        swapped = {pool_of(slot) for slot in got_set ^ want_set}
+        num_pools = causal_lens[row] // pool_size
+        pools = torch.arange(num_pools, device=keys.device)
+        pages = index_table[request, pools // index_page_size].to(torch.int64)
+        scores = kpool_scores(
+            q[row],
+            keys[pages * index_page_size + pools % index_page_size],
+            weights[row],
+            softmax_scale,
+            apply_relu=True,
+        )
+        threshold = float(scores.sort(descending=True).values[topk_pools - 1])
+        for pool in swapped:
+            assert abs(float(scores[pool]) - threshold) <= 1e-5 * abs(threshold), (
+                f"row {row} swaps pool {pool} scoring {float(scores[pool])} "
+                f"away from its threshold {threshold}"
+            )
+
+
 def move_pages_past_int32(
     caches: tuple[torch.Tensor, ...], page_table: torch.Tensor
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:

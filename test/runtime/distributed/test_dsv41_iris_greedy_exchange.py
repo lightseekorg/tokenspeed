@@ -46,7 +46,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=120, suite="runtime-4gpu")
+register_cuda_ci(est_time=120, suite="runtime-4gpu", exclusive_group="process-groups")
 
 # DSv4.1-Flash at TP4: 129280 / 4 columns a rank, 127 candidate tiles (odd).
 _VOCAB = 129280

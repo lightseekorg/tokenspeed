@@ -31,6 +31,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 # ``test/`` (for ``ci_system``) and the repo root (for ``test.runtime.*``).
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
@@ -2544,6 +2546,107 @@ def _k31_attention_stack(
     return attention, comm, router, pool
 
 
+@requires_gpu
+@pytest.mark.parametrize("tokens", (5, 20))
+@pytest.mark.parametrize("heads", (12, 96))
+def test_mxfp4_decode_write_preserves_direct_fp8_query(
+    monkeypatch, tokens: int, heads: int
+) -> None:
+    if not current_platform().is_blackwell:
+        pytest.skip("direct FP8 query projection requires Blackwell")
+    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+        index_k_layernorm_scatter_and_pack_query,
+    )
+
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.attention.configs.dsa import index_k_row_bytes
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 8192)
+    torch.manual_seed(13)
+    attention, _, router, pool = _k31_attention_stack(
+        kv_cache_dtype=torch.float8_e4m3fn,
+        spec_width=5,
+        heads=heads,
+        index_topk=2048,
+        kvp_size=1,
+        kvp_rank=0,
+    )
+    packed = torch.zeros(
+        (tokens, heads * 192 + 4096), device="cuda", dtype=torch.bfloat16
+    )
+    q = packed[:, : heads * 192]
+    q_heads = q.view(tokens, heads, 192)
+    q_heads[..., 0] = 1
+    q_heads[..., 1] = 2**-10
+    q_heads[..., 128:] = torch.randn(tokens, heads, 64, device="cuda")
+    with torch.no_grad():
+        attention.w_kc.zero_()
+        attention.w_kc[:, 0, :] = 1.0625
+        attention.w_kc[:, 1, :] = 1
+    latent = torch.randn(tokens, 576, device="cuda", dtype=torch.bfloat16)
+    slots = torch.arange(128, 128 + tokens, device="cuda", dtype=torch.int64)
+    ctx = ForwardContext(
+        attn_backend=router,
+        token_to_kv_pool=pool,
+        bs=tokens // 5,
+        num_extends=0,
+        input_num_tokens=tokens,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, tokens // 5, 5),
+    )
+    index_cache = torch.zeros(
+        (512, index_k_row_bytes(128, "mxfp4")), device="cuda", dtype=torch.uint8
+    )
+    keys = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
+    index_query = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
+    norm_weight = torch.ones(128, device="cuda")
+    norm_bias = torch.zeros(128, device="cuda")
+
+    def write_index(cache, **kwargs):
+        return index_k_layernorm_scatter_and_pack_query(
+            cache,
+            keys,
+            norm_weight,
+            norm_bias,
+            slots,
+            index_query,
+            eps=1e-6,
+            page_size=64,
+            write_mask=None,
+            **kwargs,
+        )
+
+    reference_cache = torch.zeros_like(index_cache)
+    expected_index = write_index(reference_cache)
+
+    def run():
+        query, write, _ = attention._index_launch_prologue(q, latent, ctx, slots)
+        return query, write_index(index_cache, **write)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        query, actual_index = run()
+    graph.replay()
+
+    # 1.0625 + 2^-10 rounds directly to FP8 1.125; a BF16 intermediate gives 1.0.
+    assert torch.all(query[..., :512].float() == 1.125)
+    assert torch.equal(
+        query[..., 512:].view(torch.uint8),
+        q_heads[..., 128:].to(torch.float8_e4m3fn).view(torch.uint8),
+    )
+    assert torch.equal(
+        pool.get_key_buffer(3).view(torch.uint8)[slots, 0],
+        latent.to(torch.float8_e4m3fn).view(torch.uint8),
+    )
+    assert torch.equal(index_cache, reference_cache)
+    for actual, expected in zip(actual_index, expected_index):
+        assert torch.equal(actual, expected)
+
+
 def _dense_gated_mla(attention, hidden: torch.Tensor, heads: int) -> torch.Tensor:
     """FP32 K3 MLA (no rotation, sigmoid output gate) over every causal key:
     what sparse MLA must equal while the history fits in index_topk."""
@@ -3923,7 +4026,9 @@ def _capture_padded_prefill(router, pool, forward):
     positions = torch.arange(_PADDED_BUCKET, device="cuda")
     hidden = torch.randn(_PADDED_BUCKET, 256, device="cuda", dtype=torch.bfloat16)
     dummy = _extend_ctx(router, pool, [3], [0], [_PADDED_BUCKET], [1])
-    capture = BreakableCapture()
+    capture = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     # Warm up where the capture runs: on the capture stream, behind this one's writes.
     capture.stream.wait_stream(torch.cuda.current_stream())
     with torch.no_grad():
