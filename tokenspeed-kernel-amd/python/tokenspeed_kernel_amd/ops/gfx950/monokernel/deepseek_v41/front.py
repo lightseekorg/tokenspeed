@@ -238,6 +238,8 @@ def qkv_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.con
     sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
     cm = gl.arange(0, 16, gl.SliceLayout(1, mfma))[:, None]
     cn = cb * QKV_COLUMNS + gl.arange(0, QKV_COLUMNS, gl.SliceLayout(0, mfma))[None, :]
+    # The rows' offsets are int32 buffer offsets: the launch's rows bound them.
+    gl.static_assert(R * H < 2**31, "the rows' input offsets must fit int32")
     for t in gl.static_range((R + 15) // 16):
         rows = t * 16 + sam
         a_smem, s_smem = _stage_rows(
@@ -310,8 +312,9 @@ def qn_stage(mb, row, ops, EPS: gl.constexpr, STAGE: gl.constexpr):
     inv = gl.rsqrt(gl.sum(gl.sum(x * x, axis=1), axis=0) / Q_RANK + EPS)
     normalized = (x * inv * w).to(gl.bfloat16).to(gl.float32)
     codes, exponent = moe_input._quantize_e4m3(normalized)
-    gl.store(ops.qc_out + row * Q_RANK + col, codes, mask=live)
-    gl.store(ops.qs_out + row * G + g, exponent.to(gl.uint8), mask=g < G)
+    row64 = row.to(gl.int64)
+    gl.store(ops.qc_out + row64 * Q_RANK + col, codes, mask=live)
+    gl.store(ops.qs_out + row64 * G + g, exponent.to(gl.uint8), mask=g < G)
     words = mx.pack_bytes(codes)  # [GP, 8]
     wl: gl.constexpr = gl.BlockedLayout([1, 2], [16, 4], [gl.num_warps(), 1], [1, 0])
     words = gl.convert_layout(words, wl)
@@ -500,7 +503,7 @@ def wqb_stage(mb, task, ops, wts, STAGE: gl.constexpr):
             (d - (HEAD_DIM - ROPE_DIM)) // 2,
             (d >= HEAD_DIM - ROPE_DIM) & (r < R),
         )
-        out = ops.q_out + r * QC + col
+        out = ops.q_out + r.to(gl.int64) * QC + col
         gl.store(out, lo.to(gl.bfloat16), mask=r < R)
         gl.store(out + 1, hi.to(gl.bfloat16), mask=r < R)
     mb.stamp(STAGE, trace.END)
@@ -551,6 +554,11 @@ def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
     """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
+    # The packed query's offsets are int32 buffer offsets: the launch's rows
+    # bound them.
+    gl.static_assert(
+        R * IQ_HEADS * IQ_DIM < 2**31, "the packed query's offsets must fit int32"
+    )
     RP: gl.constexpr = triton.next_power_of_2(R)
     NW: gl.constexpr = gl.num_warps()
     mfma: gl.constexpr = shared._mfma_layout(NW)
@@ -607,7 +615,7 @@ def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
         cdna4.buffer_store(
             packed.to(gl.uint8),
             iops.q_out,
-            (unit * (IQ_DIM // 2) + group * (COLUMNS // 2) + p).to(gl.int32),
+            unit * (IQ_DIM // 2) + group * (COLUMNS // 2) + p,
             mask=live,
             cache=".wt",
         )
@@ -615,7 +623,7 @@ def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
         cdna4.buffer_store(
             exponent.to(gl.uint8),
             iops.s_out,
-            ((er * IQ_HEADS + head) * 4 + group).to(gl.int32),
+            (er * IQ_HEADS + head) * 4 + group,
             mask=er < R,
             cache=".wt",
         )
@@ -640,6 +648,8 @@ def iqw_stage(
         # The launch's entry writes the input (``entry.py``'s exa).
         entry.wait_input(mb, 0, H // entry.XA_COLUMNS)
     CACHE: gl.constexpr = ".cv" if ENTRY else ""
+    # The rows' offsets are int32 buffer offsets: the launch's rows bound them.
+    gl.static_assert(R * H < 2**31, "the rows' input offsets must fit int32")
     acc = gl.zeros([RP], gl.float32, gl.SliceLayout(1, layout))
     for k0 in range(0, H, IQ_K):
         w = gl.load(iops.wp + task * H + k0 + k).to(gl.float32)
@@ -654,8 +664,6 @@ def iqw_stage(
     mb.stamp(STAGE, trace.READY)
     weight = acc.to(gl.bfloat16).to(gl.float32)
     weight = (weight * iops.SCALE).to(gl.bfloat16).to(gl.float32)
-    cdna4.buffer_store(
-        weight, iops.w_out, (r * IQ_HEADS + task).to(gl.int32), mask=r < R, cache=".wt"
-    )
+    cdna4.buffer_store(weight, iops.w_out, r * IQ_HEADS + task, mask=r < R, cache=".wt")
     mb.raise_flag("iqf", IQ_HEADS * IQ_DIM // COLUMNS + task)
     mb.stamp(STAGE, trace.END)

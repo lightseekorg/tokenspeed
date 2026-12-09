@@ -610,3 +610,149 @@ def test_kv_source_front_matches_regular_compressor(ratio, rows):
     assert (slots >= 0).any()
     assert torch.equal(glb, want_glb)
     assert torch.equal(idx, want_idx)
+
+
+@pytest.mark.parametrize("spread", ["far", "span"])
+def test_kv_source_selection_reads_index_pages_past_2gib(spread):
+    """Check a KV source's selection over an index cache past 2 GiB.
+
+    A KV source's front scores its index keys past the caches, with int32
+    buffer offsets from a 64-bit base, the tile's lowest live byte. With
+    ``far`` every page of the rows is one of the cache's last pages, past
+    2 GiB (the rebased buffer loads); with ``span`` each row's first page is
+    also near the start, so a tile's live bytes span more than 2 GiB (the
+    volatile loads). The selection must match the regular one over the same
+    keys.
+    """
+    rows, ratio = 2, 2
+    g = torch.Generator().manual_seed(97)
+    vis = 20000
+    W = (vis + 63) // 64 + 8
+    P = 2**31 // (64 * 68) + rows * W + 16
+    far = P - 1 - torch.randperm(rows * W + 8, generator=g)[: rows * W]
+    table = far.view(rows, W).int()
+    if spread == "span":
+        table[:, 0] = 1 + torch.arange(rows, dtype=torch.int32)
+    table = table.cuda()
+    positions = (torch.randint(vis // 2, vis, (rows,), generator=g) * ratio).cuda()
+    requests = torch.arange(rows, dtype=torch.int64, device="cuda")
+    active = positions % 2 == 1
+    pair_positions = torch.where(active, positions - 1, -1)
+    TP = 4 * rows + 8
+    tail_slots = (torch.randperm(2 * TP - 2, generator=g)[: 2 * rows] + 2).cuda()
+    read_slots = torch.where(active, tail_slots[:rows], -1)
+    write_slots = torch.where(~active, tail_slots[rows:], -1)
+    previous = torch.full((rows,), -1, dtype=torch.int64, device="cuda")
+    tail = torch.randn(TP, 2, 2, 512, generator=g).cuda()
+    glb = torch.zeros(P, 64, 288, dtype=torch.uint8, device="cuda")
+    idx = torch.zeros(P, 64, 68, dtype=torch.uint8, device="cuda")
+    # The rows' pages: random MXFP4 keys, exponents near 1.
+    used = table.flatten().long()
+    keys = torch.randint(
+        0, 256, (used.numel(), 64 * 68), generator=g, dtype=torch.uint8
+    )
+    keys[:, 64 * 64 :] = torch.randint(
+        122, 130, (used.numel(), 256), generator=g, dtype=torch.uint8
+    )
+    idx.view(P, 64 * 68)[used] = keys.cuda()
+    w = (torch.randn(512 * ratio, H, generator=g) / 64).bfloat16().cuda()
+    norm = (1 + torch.randn(512, generator=g) / 8).bfloat16().cuda()
+    wk = (torch.randn(128, 512, generator=g) / 16).bfloat16().cuda()
+    k_norm = (1 + torch.randn(128, generator=g) / 8).bfloat16().cuda()
+    f = _Front(rows, g, positions)
+    x, weights, out = _index_query(f, g)
+    i32 = {"dtype": torch.int32, "device": "cuda"}
+    sel_table, visible = dsv41.selection_table(positions, requests, table, ratio)
+    select = IndexSelection(
+        kind="full",
+        cache=idx,
+        table=sel_table,
+        visible=visible,
+        candidates=None,
+        slot_table=table,
+        ratio=ratio,
+        slot_pages=P,
+        positions=positions,
+        requests=requests,
+        rows_out=torch.full((rows, 512), -7, **i32),
+        lens_out=torch.full((rows,), -7, **i32),
+        slots_out=torch.full((rows, 512), -7, **i32),
+        blocks_out=torch.empty((rows, 0), **i32),
+        block_lens=torch.empty(rows, **i32),
+        group=1,
+    )
+    write = CompressorWrite(
+        active=active,
+        pair_positions=pair_positions,
+        pair_requests=requests.clone(),
+        previous=previous,
+        read_slots=read_slots,
+        write_slots=write_slots,
+        tail=tail,
+        positions=positions,
+        requests=requests,
+        table=table,
+        pages=P,
+        glb=glb,
+        idx=idx,
+    )
+
+    class Packed:
+        compress = (w, norm, wk, k_norm)
+        compress_dims = (ratio, EPS, EPS)
+
+    scale = 128**-0.5 * 32**-0.5
+    iq, iqs, iqw = out
+    f.launch(
+        layer.front_plan(FLASH_TP4, rows, 1, "full", ratio, False, False),
+        index_ops=(x, *weights, iq, iqs.view(torch.uint8), iqw),
+        select=monokernel_gluon._select_ops(select, out, rows),
+        compress=monokernel_gluon._compress_ops(Packed, write, x, rows),
+        iq_scale=scale,
+        compress_dims=(ratio, EPS, EPS),
+    )
+    # The regular selection over the same keys, in a cache of only the
+    # rows' pages (the selection's rows and slots do not depend on where
+    # the pages are).
+    pages = torch.unique(used)
+    small = torch.zeros(pages.numel() + 1, 64, 68, dtype=torch.uint8, device="cuda")
+    small[1:] = idx[pages]
+    remap = torch.zeros(P, dtype=torch.int32, device="cuda")
+    remap[pages] = torch.arange(1, pages.numel() + 1, **i32)
+    small_table, _ = dsv41.selection_table(
+        positions, requests, remap[table.long()], ratio
+    )
+    want = (
+        torch.empty((rows, 512), **i32),
+        torch.empty(rows, **i32),
+        torch.empty((rows, 0), **i32),
+        torch.empty(rows, **i32),
+    )
+    want_slots = torch.empty((rows, 512), **i32)
+    dsv41.index_topk(
+        PreparedIndexQuery(iq, iqs),
+        iqw,
+        small,
+        small_table,
+        visible,
+        None,
+        512,
+        0,
+        8,
+        rows,
+        256,
+        None,
+        want,
+        None,
+        None,
+        slots=SelectionSlots(want_slots, positions, requests, table, ratio, P),
+    )
+    assert torch.equal(select.lens_out, want[1])
+    for r in range(rows):
+        n = int(want[1][r])
+        assert set(select.rows_out[r, :n].tolist()) == set(want[0][r, :n].tolist())
+    got_slots = dict(
+        zip(select.rows_out.flatten().tolist(), select.slots_out.flatten().tolist())
+    )
+    want_by_row = dict(zip(want[0].flatten().tolist(), want_slots.flatten().tolist()))
+    assert all(want_by_row[k] == v for k, v in got_slots.items() if k >= 0)
