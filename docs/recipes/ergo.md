@@ -44,8 +44,28 @@ embedding and vocabulary head. It projects the residual after target layers
 1, 16, 31, 46 and 61 into the context for five causal GQA layers with a
 32,768-token window. A rank-256 Markov head conditions each proposal on the
 previous token. Fixed-width verification uses all eight proposals.
+
+In the default numerical mode, one-row target decoding and nine-row target
+verification can produce different logits at the same token prefix. This
+can change the candidate set for top-k sampling. Compare runs at the same
+batch layout, prefix-cache state, and verification width when investigating
+individual token scores.
 When serving the full 1,048,576-token context, both target and draft rotary
 tables also cover the positions visited by speculative lookahead at the limit.
+
+## Serving at the context limit
+
+For a near-limit request on eight B200 GPUs, use the following values in
+place of the 16K example's length, capacity, batch and prefill settings.
+
+```shell
+--max-model-len 1048576 --max-total-tokens 1310720 \
+--max-num-seqs 8 --chunked-prefill-size 8192
+```
+
+With both the target alone and DSpark, a 1,048,567-token prompt with an
+eight-token output budget retrieved a key from the start of the prompt and
+terminated on the turn-stop token. A repeated request reused 1,048,512 tokens.
 
 ## GSM8K validation
 
