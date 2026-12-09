@@ -160,8 +160,9 @@ def load_model_config(
                 f"context is {draft_of.context_len} tokens."
             )
         config.context_len = draft_of.context_len
-        hf_config.dflash_target_context_len = draft_of.context_len
     if draft_of is not None:
+        if server_args.speculative_algorithm in ("DFLASH", "DSPARK"):
+            config.hf_config.dflash_target_context_len = draft_of.context_len
         # Declared on every draft's config (a draft has no config class that
         # declares it). Only a draft with decode monokernels of a target they
         # serve takes them (DRAFT_MONOKERNEL_TARGETS), and packs every piece

@@ -46,6 +46,8 @@ from tokenspeed_kernel.traits import COMBINE_ORDERS
 __all__ = [
     "try_router_gemm_nvfp4",
     "bf16_moe_routes",
+    "relu2_moe_routes",
+    "expert_norm_combine",
     "bf16_moe_routes_warmup",
     "gather_moe_routes",
     "moe_finalize_add_shared",
@@ -2090,6 +2092,134 @@ def _log_fp32_correction_bias_fallback(kernel_name: str) -> None:
         f"MoE kernel {kernel_name} cannot add the correction bias in FP32 while "
         "routing; layers that need it plan precomputed top-k"
     )
+
+
+def relu2_moe_routes(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_start: int,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    up_scale: torch.Tensor | None,
+    down_scale: torch.Tensor | None,
+    *,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return the unweighted squared-ReLU MLP result for every route.
+
+    Args:
+        x: Contiguous BF16 input [tokens, hidden].
+        topk_ids: Global expert IDs [tokens, top_k].
+        expert_start: First global expert owned on this EP rank.
+        up, down: Local BF16 weights [expert, input, output] or MXFP4
+            weights [expert, output, input / 2] with two elements per byte.
+        up_scale, down_scale: E8M0 bytes for each 32 input elements of MXFP4
+            weights. Both are absent for BF16.
+        output_dtype: BF16 for complete projections or FP32 for a TP reduction.
+
+    Returns:
+        Contiguous [tokens * top_k, hidden] projections. Nonlocal rows are zero.
+    """
+    if x.ndim != 2 or topk_ids.ndim != 2 or topk_ids.size(0) != x.size(0):
+        raise ValueError("Expected x [tokens, hidden] and topk_ids [tokens, top_k]")
+    if up.ndim != 3 or down.ndim != 3:
+        raise ValueError("Expert projection weights must be rank-three")
+    experts = up.size(0)
+    intermediate = up.size(1) if up_scale is not None else up.size(2)
+    hidden = x.size(1)
+    if experts < 1 or intermediate < 1 or hidden < 1 or topk_ids.size(1) < 1:
+        raise ValueError("Expert, model, and top-k dimensions must be positive")
+    if (up_scale is None) != (down_scale is None):
+        raise ValueError("Both MXFP4 projections require scales")
+    if up_scale is None:
+        up_shape = (experts, hidden, intermediate)
+        down_shape = (experts, intermediate, hidden)
+    else:
+        up_shape = (experts, intermediate, hidden // 2)
+        down_shape = (experts, hidden, intermediate // 2)
+    if up.shape != up_shape or down.shape != down_shape:
+        raise ValueError("Incompatible expert projection shapes")
+    if up_scale is not None and (
+        hidden % 32
+        or intermediate % 32
+        or up_scale.shape != (experts, intermediate, hidden // 32)
+        or down_scale.shape != (experts, hidden, intermediate // 32)
+    ):
+        raise ValueError("MXFP4 projections require one scale per 32 input elements")
+    dtype = torch.uint8 if up_scale is not None else torch.bfloat16
+    for weight in (up, down, up_scale, down_scale):
+        if weight is not None and (
+            weight.dtype != dtype
+            or not weight.is_contiguous()
+            or weight.device != x.device
+        ):
+            raise ValueError(
+                f"Expert weights and scales must be contiguous {dtype} tensors on {x.device}"
+            )
+    if (
+        not x.is_contiguous()
+        or topk_ids.device != x.device
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError(
+            "Expert routes require contiguous input and same-device integer expert IDs"
+        )
+    if output_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("Expert projections must return BF16 or FP32")
+    kernel = select_kernel(
+        "moe", "relu2_routes", dense_format_signature(("x",), (x.dtype,))
+    )
+    return kernel(
+        x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+    )
+
+
+def expert_norm_combine(
+    routes: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    scale: torch.Tensor,
+    expert_start: int,
+    eps: float,
+) -> torch.Tensor:
+    """Return the FP32 weighted sum of independently RMS-normalized expert rows.
+
+    Args:
+        routes: Local down projections [tokens * top_k, hidden].
+        ids, weights: Global expert IDs and routing weights [tokens, top_k].
+        scale: Per-expert FP32 RMSNorm weights [local_experts, hidden].
+        expert_start: First global expert owned by this rank.
+        eps: Additive variance epsilon for RMS normalization.
+
+    Returns:
+        FP32 [tokens, hidden] sum for the local experts.
+    """
+    if (
+        ids.ndim != 2
+        or ids.shape != weights.shape
+        or scale.ndim != 2
+        or routes.shape != (ids.numel(), scale.size(1))
+    ):
+        raise ValueError("Incompatible expert norm or routing shapes")
+    if (
+        ids.dtype not in (torch.int32, torch.int64)
+        or scale.dtype != torch.float32
+        or weights.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        raise TypeError(
+            "Expected integer IDs, float32 scales and BF16/FP32 route weights"
+        )
+    if not all(
+        t.device == routes.device and t.is_contiguous()
+        for t in (routes, ids, weights, scale)
+    ):
+        raise ValueError(
+            "Routed normalization requires contiguous tensors on the same device"
+        )
+    kernel = select_kernel(
+        "moe", "expert_norm_combine", dense_format_signature(("x",), (routes.dtype,))
+    )
+    return kernel(routes, ids, weights, scale, expert_start, eps)
 
 
 def bf16_moe_routes(

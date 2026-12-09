@@ -1436,8 +1436,10 @@ the verify width. The target's model config supplies the context when
 `--max-model-len` is omitted. For DeepSeek YaRN, the draft can cover up to the
 native table size (`ceil(original_max_position_embeddings * factor)`)
 regardless of its declared `max_position_embeddings`. Startup fails if the
-resolved target context exceeds that capacity. Other DFlash drafts use their
-declared context.
+resolved target context exceeds that capacity. With default RoPE, DFlash and
+DSpark keep the declared table and extend it when the target's context plus
+speculative lookahead reaches past its last row. The additional rows use the
+same frequencies and allow a final block to finish at the advertised limit.
 
 ### Sampling positions are independent of the KV frontier
 

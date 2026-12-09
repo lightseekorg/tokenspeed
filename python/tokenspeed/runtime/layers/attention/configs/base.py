@@ -70,16 +70,22 @@ def is_block_drafter(speculative_algorithm: str | None, is_draft: bool) -> bool:
 def block_draft_is_causal(hf_config) -> bool:
     """Whether a block draft's queries attend causally within their block.
 
-    Only an explicit declaration makes a block causal: ``is_causal``, else
-    ``dflash_config.causal`` (Kimi-K3.1's DSpark draft). A draft declaring
-    neither (Kimi-K3 DSpark) attends the whole block; ``sliding_attention``
-    layers only bound how far back a query reads.
+    ``is_causal`` and ``dflash_config.causal`` take precedence. The GQA
+    DSpark export used by Ergo omits both and declares sliding attention
+    throughout; its proposal rows attend causally. Legacy drafts without a
+    mask declaration attend the whole block.
     """
     is_causal = getattr(hf_config, "is_causal", None)
     if is_causal is not None:
         return bool(is_causal)
     dflash_config = getattr(hf_config, "dflash_config", None) or {}
-    return bool(dflash_config.get("causal", False))
+    if dflash_config.get("causal") is not None:
+        return bool(dflash_config["causal"])
+    return (
+        dflash_config.get("projector_type") == "dspark"
+        and dflash_config.get("attention_mode") == "gqa"
+        and set(getattr(hf_config, "layer_types", None) or ()) == {"sliding_attention"}
+    )
 
 
 def resolve_cache_layer_types(

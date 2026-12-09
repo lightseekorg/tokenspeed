@@ -60,6 +60,7 @@ from tokenspeed.runtime.layers.paged_attention import (
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import (
     Phi3LongRoPEScaledRotaryEmbedding,
+    RopeScaling,
     RotaryEmbedding,
     deepseek_yarn_native_positions,
     get_rope,
@@ -182,14 +183,31 @@ class DFlashAttention(nn.Module):
         else:
             rope_theta = float(getattr(config, "rope_theta", 1000000))
             rope_scaling = getattr(config, "rope_scaling", None)
+        target_context = getattr(config, "dflash_target_context_len", None)
+        max_position = int(getattr(config, "max_position_embeddings", 32768))
+        verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
+        if (
+            target_context is not None
+            and target_context <= max_position
+            and verify_width
+            and (
+                rope_scaling is None
+                or RopeScaling.type_from_dict(rope_scaling) == "default"
+            )
+        ):
+            # Default RoPE has fixed frequencies. Extend the table for draft
+            # queries past the last admitted position when serving to its limit.
+            max_position = max(
+                max_position, spec_rope_positions(target_context, verify_width)
+            )
         self.rotary_emb = get_rope(
             self.head_dim,
             rotary_dim=self.head_dim,
-            max_position=int(getattr(config, "max_position_embeddings", 32768)),
+            max_position=max_position,
             base=rope_theta,
             rope_scaling=rope_scaling,
             cache_position_count=_draft_rope_cache_positions(
-                rope_scaling, getattr(config, "dflash_target_context_len", None)
+                rope_scaling, target_context
             ),
         )
 
@@ -676,8 +694,10 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             hidden_states = self.fc.weight.new_empty((0, int(self.config.hidden_size)))
             residual = None
         else:
-            hidden_states = input_embeds
-            residual = self._zeroed_residual(input_embeds)
+            # The shared target embedding can be FP32 (Ergo) while the draft
+            # decoder and its residual stream use BF16.
+            hidden_states = input_embeds.to(self.norm.weight.dtype)
+            residual = self._zeroed_residual(hidden_states)
 
         hidden_states = self.run_decoder(positions, hidden_states, residual, ctx)
 

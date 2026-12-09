@@ -72,6 +72,7 @@ from tokenspeed.runtime.configs import (
 )
 from tokenspeed.runtime.configs.beam_config import BeamConfig
 from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
+from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.nemotron_omni_config import NemotronHOmniConfig
@@ -91,6 +92,7 @@ logger = logging.getLogger(__name__)
 _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     BeamConfig.model_type: BeamConfig,
     Dots3NoteConfig.model_type: Dots3NoteConfig,
+    ErgoConfig.model_type: ErgoConfig,
     Qwen3Config.model_type: Qwen3Config,
     Qwen3MoeConfig.model_type: Qwen3MoeConfig,
     Qwen3ASRConfig.model_type: Qwen3ASRConfig,

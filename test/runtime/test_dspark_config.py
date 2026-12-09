@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 from unittest import mock
 
@@ -61,6 +62,9 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
     resolve_draft_query_width,
     validate_block_widths,
 )
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
 
 # --------------------------------------------------------------------------
 # Draft query width and cache dtype
@@ -529,6 +533,39 @@ def test_qwen3_dspark_arch_is_rewritten_to_the_entry_class(tmp_path) -> None:
     path = _write_config(tmp_path, architectures=["Qwen3DSparkModel"])
     config = get_config(path, trust_remote_code=False, is_draft_worker=True)
     assert config.architectures[0] == "DSparkDraftModel"
+
+
+@pytest.mark.parametrize(
+    ("layer_types", "draft_config", "causal"),
+    [
+        (
+            ["sliding_attention"] * 2,
+            {"projector_type": "dspark", "attention_mode": "gqa"},
+            True,
+        ),
+        (
+            ["sliding_attention"] * 2,
+            {"projector_type": "dspark", "attention_mode": "gqa", "causal": False},
+            False,
+        ),
+        (["sliding_attention"] * 2, {}, False),
+        (["full_attention", "sliding_attention"], {}, False),
+        (["full_attention"] * 2, {}, False),
+    ],
+)
+def test_native_dspark_block_mask_from_checkpoint(
+    tmp_path, layer_types, draft_config, causal
+):
+    path = _write_config(
+        tmp_path,
+        architectures=["DSparkDraftModel"],
+        layer_types=layer_types,
+        sliding_window=32768,
+        use_sliding_window=True,
+        dflash_config=draft_config,
+    )
+    config = get_config(path, trust_remote_code=False, is_draft_worker=True)
+    assert block_draft_is_causal(config) is causal
 
 
 def test_dspark_archs_are_never_suffixed_with_nextn(tmp_path) -> None:

@@ -121,13 +121,10 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
         # earlier forward will have grown the block by then.
         self._workspace_pool.allocate(((self._workspace_nbytes,), torch.uint8))
 
-        # DFLASH draft: the drafter predicts a whole block of spec_num_tokens
-        # per decode forward and needs non-causal (block-diffusion) attention.
-        # Instead of a non-causal mask, materialize one single-query decode
-        # metadata entry per block position (block_decode_expansion), all
-        # sharing the SAME block-end seq_len, so each block position attends
-        # over the whole block; target verify and plain decode are untouched.
+        # A causal draft packs the whole query block into one decode entry.
+        # Bidirectional blocks expand to one entry per row at the block end.
         self.draft_block_decode = bool(config.draft_block_decode)
+        self.draft_block_causal = bool(config.draft_block_causal)
 
         # trtllm-gen's multi-CTA KV mode keeps one completion counter per
         # (request, q head). Without a counter buffer FlashInfer zero-fills a
@@ -274,26 +271,22 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
             self._cu_seqlens_by_bs[key] = cu
         return cu
 
+    @property
+    def block_decode_expansion(self) -> int:
+        return 1 if self.draft_block_causal else super().block_decode_expansion
+
     def _decode_views(self, bs: int) -> TRTLLMMHAMetadata:
-        """Single-token decode slot views (block decode: one per block
-        position)."""
+        """Decode slot views shared by eager execution and graph replay."""
         metadata = self._decode_views_by_bs.get(bs)
         if metadata is None:
-            if self.block_decode_active:
-                expanded_bs = bs * self.block_decode_expansion
-                metadata = TRTLLMMHAMetadata(
-                    cache_seqlens_int32=self.seq_lens_buf[:expanded_bs],
-                    max_seq_len_q=1,
-                    cu_seqlens_q=self._uniform_cu_seqlens(expanded_bs, 1),
-                    page_table=self.page_table_buf[:expanded_bs],
-                )
-            else:
-                metadata = TRTLLMMHAMetadata(
-                    cache_seqlens_int32=self.seq_lens_buf[:bs],
-                    max_seq_len_q=1,
-                    cu_seqlens_q=self._uniform_cu_seqlens(bs, 1),
-                    page_table=self.page_table_buf[:bs],
-                )
+            entries = bs * self.block_decode_expansion
+            query_width = self.spec_num_tokens if self.draft_block_causal else 1
+            metadata = TRTLLMMHAMetadata(
+                cache_seqlens_int32=self.seq_lens_buf[:entries],
+                max_seq_len_q=query_width,
+                cu_seqlens_q=self._uniform_cu_seqlens(entries, query_width),
+                page_table=self.page_table_buf[:entries],
+            )
             self._decode_views_by_bs[bs] = metadata
         return metadata
 
@@ -326,10 +319,10 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
             # DFLASH draft block: replicate the page table to each request's
             # block positions. Under replay the seq_lens are re-derived
             # in-graph; eager (and the capture seeding) fills them here.
-            spec = self.spec_num_tokens
-            self.page_table_buf[: bs * spec].view(bs, spec, self.max_num_pages).copy_(
-                page_table[:bs, None, :]
-            )
+            expansion = self.block_decode_expansion
+            self.page_table_buf[: bs * expansion].view(
+                bs, expansion, self.max_num_pages
+            ).copy_(page_table[:bs, None, :])
             if not for_graph_replay or actual_bs == 0:
                 self.fill_block_decode_seq_lens(bs, seq_lens)
             self.forward_decode_metadata = self._decode_views(bs)
@@ -455,10 +448,8 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
                 q, layer, token_to_kv_pool, lanes, sinks=kwargs.get("sinks")
             )
         if self.block_decode_active:
-            # DFLASH draft block: metadata is expanded to bs*spec_num_tokens
-            # single-query entries, so use the decode slot directly. Inferring
-            # q_len_per_req from q.shape[0]//bs would be spec_num_tokens and
-            # wrongly pick the verify slot.
+            # The draft's decode slot describes its query packing and holds the
+            # block-end lengths refreshed in-graph for this round.
             metadata = self.forward_decode_metadata
         else:
             # Multi-token decode (q_len > 1) reads the verify slot's

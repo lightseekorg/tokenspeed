@@ -28,3 +28,21 @@ class AttentionArch(IntEnum):
     MHA = auto()
     DSA = auto()
     MSA = auto()
+
+
+def balanced_sliding_cache_groups(layer_types: list[str]) -> list[str]:
+    """Size sliding cache groups to the full-attention group to avoid empty slab rows."""
+    sliding = layer_types.count("sliding_attention")
+    full = len(layer_types) - sliding
+    subgroups = -(-sliding // full) if full else 1
+    if subgroups <= 1:
+        return list(layer_types)
+    labels: list[str] = []
+    rank = 0
+    for kind in layer_types:
+        if kind == "sliding_attention":
+            labels.append(f"sliding_attention_{rank % subgroups}")
+            rank += 1
+        else:
+            labels.append(kind)
+    return labels

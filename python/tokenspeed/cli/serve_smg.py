@@ -38,8 +38,8 @@ zmq`` or Dynamo binds the msgpack ZMQ sockets and this engine dials in at
 ``tcp://127.0.0.1:30500``).
 
 Model-family defaults (``_args_with_default_model_parsers``) pick the
-reasoning and tool-call parsers from the model. Muse Spark Open also gets the
-gateway's Symphony parser (``--parser symphony``) and the engine's xgrammar
+reasoning and tool-call parsers from the model. Muse Spark Open and Ergo also
+get the gateway's Symphony parser (``--parser symphony``) and the engine's xgrammar
 backend (``--grammar-backend xgrammar``), so forced tool calls and JSON answers
 work out of the box; an explicit flag always wins, and the xgrammar default
 steps aside when the engine argv selects tree drafting, which rejects every
@@ -97,10 +97,6 @@ INKLING2_TOOL_CALL_PARSER = "inkling2"
 INKLING_ATTENTION_BACKEND = "fa4"
 KIMI_K3_REASONING_PARSER = "kimi_k3"
 KIMI_K3_TOOL_CALL_PARSER = "kimi_k3"
-MUSE_SPARK_REASONING_PARSER = "muse"
-MUSE_SPARK_TOOL_CALL_PARSER = "muse"
-MUSE_SPARK_GATEWAY_PARSER = "symphony"
-MUSE_SPARK_GRAMMAR_BACKEND = "xgrammar"
 DEFAULT_SMG_LOG_LEVEL = "warn"
 # smg routing policy for ``ts serve``. Distinct from DEFAULT_REASONING_PARSER,
 # which happens to share the "passthrough" string but configures an unrelated
@@ -560,6 +556,17 @@ def _is_muse_spark_model(model_id: str | None) -> bool:
     )
 
 
+def _is_ergo_model(model_id: str | None) -> bool:
+    if not model_id:
+        return False
+    if os.path.isdir(model_id):
+        config = _load_model_config(model_id)
+        return config.get("model_type") == "ergo" or "ErgoForCausalLM" in (
+            config.get("architectures") or []
+        )
+    return model_id.lower() in {"amazon-fmr/ergo", "amazon-fmr/ergo-bf16"}
+
+
 def _args_select_tree_drafting(engine_args: list[str]) -> bool:
     """Whether the engine argv drafts a tree (``--speculative-eagle-topk`` != 1).
 
@@ -594,10 +601,9 @@ def _args_with_default_model_parsers(
     also keep smg off the checkpoint's ``response_template``, whose repeated
     text fields smg does not compile.
 
-    Muse Spark Open needs two more defaults. smg reads its ``muse`` parser
-    table only under the Symphony parser, so the gateway gets ``--parser
-    symphony``. Symphony constrains forced tool calls and JSON answers with
-    xgrammar structural tags, which the engine's default grammar backend
+    Muse Spark Open and Ergo select a named Symphony table. The gateway gets
+    ``--parser symphony``. Symphony constrains forced tool calls and JSON answers
+    with xgrammar structural tags, which the engine's default grammar backend
     (``none``) rejects, so the engine gets ``--grammar-backend xgrammar``. As
     with the parser names, an explicit operator flag wins. The xgrammar
     default also steps aside when the engine argv selects tree drafting
@@ -611,21 +617,28 @@ def _args_with_default_model_parsers(
     engine_result = list(engine_args)
     gateway_result = list(gateway_args)
 
-    if _is_muse_spark_model(model_id):
+    if _is_ergo_model(model_id):
+        symphony_table = "ergo"
+    elif _is_muse_spark_model(model_id):
+        symphony_table = "muse"
+    else:
+        symphony_table = None
+
+    if symphony_table is not None:
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
         ):
-            engine_result.extend(["--reasoning-parser", MUSE_SPARK_REASONING_PARSER])
-            gateway_result.extend(["--reasoning-parser", MUSE_SPARK_REASONING_PARSER])
+            engine_result.extend(["--reasoning-parser", symphony_table])
+            gateway_result.extend(["--reasoning-parser", symphony_table])
         if "--tool-call-parser" not in gateway_result:
-            gateway_result.extend(["--tool-call-parser", MUSE_SPARK_TOOL_CALL_PARSER])
+            gateway_result.extend(["--tool-call-parser", symphony_table])
         if "--parser" not in gateway_result:
-            gateway_result.extend(["--parser", MUSE_SPARK_GATEWAY_PARSER])
+            gateway_result.extend(["--parser", "symphony"])
         if "--grammar-backend" not in engine_result and not _args_select_tree_drafting(
             engine_result
         ):
-            engine_result.extend(["--grammar-backend", MUSE_SPARK_GRAMMAR_BACKEND])
+            engine_result.extend(["--grammar-backend", "xgrammar"])
 
     elif _is_deepseek_v41_model(model_id):
         if (
