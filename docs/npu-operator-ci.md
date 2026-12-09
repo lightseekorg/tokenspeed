@@ -85,7 +85,7 @@ The `tests/` directory contains the registered operator scripts. Each `<operator
 
 ### CI phase order
 
-Before invoking the pipeline, the shared workflow validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
+Before invoking the pipeline, the NPU task workflow validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
 
 The task runs exactly two sequential commands:
 
@@ -96,7 +96,7 @@ Accuracy tests for all operators finish before performance tests begin. The exec
 
 Performance reuses the directory only after accuracy succeeds. Both commands retain the existing Linux, ARM64, SHA, and clean-checkout checks and cache preparation in `run_step.sh`. The runner image supplies the environment, and the scheduler owns the exclusive NPU allocation.
 
-The shared workflow checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
+The NPU task workflow checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
 
 ### Test coverage and performance measurements
 
@@ -132,7 +132,7 @@ Test subprocesses run in private process groups. Completion, nonzero exit, timeo
 
 ### Cleanup behavior
 
-The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the shared workflow. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
+The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the NPU task workflow. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
 
 ## Runner deployment contract and evidence locations
 
@@ -150,7 +150,7 @@ The scheduler retains the NPU allocation for the lifetime of the ephemeral runne
 
 ### Evidence locations
 
-The shared workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
+The NPU task workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
 
 | Location | Contents |
 | --- | --- |

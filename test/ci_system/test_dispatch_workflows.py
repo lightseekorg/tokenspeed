@@ -1342,18 +1342,20 @@ def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
 
 
 @pytest.mark.parametrize(
-    ("workflow_stage", "task_type"),
+    ("workflow_name", "workflow_stage", "task_type"),
     [
-        ("unit-test", "ut"),
-        ("kernel-benchmark", "perf"),
-        ("model-test", "eval"),
-        ("model-test", "perf"),
+        ("run-ci-task-matrix.yml", "unit-test", "ut"),
+        ("run-ci-task-matrix.yml", "kernel-benchmark", "perf"),
+        ("run-ci-task-matrix.yml", "model-test", "eval"),
+        ("run-ci-task-matrix.yml", "model-test", "perf"),
+        ("ci-run-npu.yml", "model-test", "eval"),
+        ("ci-run-npu.yml", "model-test", "perf"),
     ],
 )
 def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
-    tmp_path, workflow_stage, task_type
+    tmp_path, workflow_name, workflow_stage, task_type
 ):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows" / workflow_name)
     steps = workflow["jobs"]["test"]["steps"]
     setup = next(step for step in steps if step["name"] == "Set work directory")
     cleanup = next(step for step in steps if step["name"] == "Cleanup work directory")
@@ -1364,12 +1366,9 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     persistent_hf_home.mkdir()
     sentinel = shared_cache / "another-job"
     sentinel.touch()
-    cache_variables = (
-        "UV_CACHE_DIR",
-        "TRITON_CACHE_DIR",
-        "MIOPEN_USER_DB_PATH",
-        "MIOPEN_CUSTOM_CACHE_DIR",
-    )
+    cache_variables = ("UV_CACHE_DIR", "TRITON_CACHE_DIR")
+    if workflow_name == "run-ci-task-matrix.yml":
+        cache_variables += ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR")
     isolated_variables = tuple(
         variable
         for variable in cache_variables
@@ -1389,17 +1388,21 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
             "matrix.type": task_type,
         }.items():
             script = script.replace("${{ " + expression + " }}", value)
+        # ci-run-npu.yml takes its work directory from the runner check step.
+        npu_work = tmp_path / f"npu-run-{attempt}"
         subprocess.run(
             ["bash", "-c", script],
             env={
                 **os.environ,
                 "GITHUB_ENV": str(env_file),
                 "HF_HOME": str(persistent_hf_home),
+                "NPU_CI_WORK": str(npu_work),
                 **{variable: str(shared_cache) for variable in cache_variables},
             },
             check=True,
         )
         job_env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+        job_env["NPU_CI_WORK"] = str(npu_work)
         assert "MIOPEN_SYSTEM_DB_PATH" not in job_env
         assert "MIOPEN_FIND_MODE" not in job_env
         assert "MIOPEN_FIND_ENFORCE" not in job_env
@@ -1427,7 +1430,11 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     assert all(first[variable] != second[variable] for variable in isolated_variables)
     script = cleanup["run"].replace("${{ env.WORK_DIR }}", first["WORK_DIR"])
     script = script.replace("${{ matrix.runner }}", "model-runner")
-    subprocess.run(["bash", "-c", script], check=True)
+    subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "NPU_CI_WORK": first["NPU_CI_WORK"]},
+        check=True,
+    )
     for variable in isolated_variables:
         assert not Path(first[variable]).exists()
         assert (Path(second[variable]) / "download").exists()

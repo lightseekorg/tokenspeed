@@ -21,9 +21,6 @@ on:
         required: false
         default: 60
         type: number
-    secrets:
-      HF_TOKEN:
-        required: false
 
 env:
   PIP_BREAK_SYSTEM_PACKAGES: 1
@@ -43,9 +40,6 @@ jobs:
       # Set only for tasks that select their tests from a pull request's changes.
       TOKENSPEED_CI_CHANGED_PATHS: ${{ matrix.changed_paths || '' }}
       MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
-      # Authenticate model downloads so cold runners do not hit anonymous
-      # Hugging Face rate limits while starting `ts serve`.
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
       # Cross-repository PRs cannot receive repository secrets.
       TOKENSPEED_CI_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
@@ -120,16 +114,9 @@ jobs:
           echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
           # Correctness jobs must be able to compile on full shared volumes.
           # Performance jobs retain their established warm kernel cache.
-          # AMD kernel unit tests keep the shared warm cache to speed up CI.
-          use_job_triton_cache=false
-          case "${{ matrix.type }}:${{ matrix.runner }}:${{ matrix.name }}" in
-            eval:*) use_job_triton_cache=true ;;
-            ut:amd-*:*tokenspeed-kernel*) ;;
-            ut:*) use_job_triton_cache=true ;;
+          case "${{ matrix.type }}" in
+            eval|ut) echo "TRITON_CACHE_DIR=$work_dir/.triton-cache" >> "$GITHUB_ENV" ;;
           esac
-          if [ "$use_job_triton_cache" = true ]; then
-            echo "TRITON_CACHE_DIR=$work_dir/.triton-cache" >> "$GITHUB_ENV"
-          fi
           # Keep project dependencies job-local, but reuse EvalScope downloads
           # from the model cache when the runner provides one.
           if [ "${{ matrix.workflow_stage }}" = "model-test" ]; then
@@ -141,10 +128,6 @@ jobs:
               echo "EVALSCOPE_UV_CACHE_DIR=$evalscope_uv_cache_dir" >> "$GITHUB_ENV"
             fi
             echo "UV_CACHE_DIR=$work_dir/.uv-cache" >> "$GITHUB_ENV"
-            # MIOpen's writable SQLite databases also need job-local storage.
-            mkdir -p "$work_dir/.miopen-db" "$work_dir/.miopen-kernels"
-            echo "MIOPEN_USER_DB_PATH=$work_dir/.miopen-db" >> "$GITHUB_ENV"
-            echo "MIOPEN_CUSTOM_CACHE_DIR=$work_dir/.miopen-kernels" >> "$GITHUB_ENV"
           fi
 
       - name: Identify NPU engine cache
