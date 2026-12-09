@@ -42,6 +42,9 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
     )
+    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
+        IrisTokenExchange,
+    )
     from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
 
 logger = logging.getLogger(__file__)
@@ -163,7 +166,7 @@ def iris_token_exchange_heap_bytes(max_elements: int, world_size: int) -> int:
 
 def create_iris_token_exchange(
     group: dist.ProcessGroup, rank: int, device: torch.device, max_elements: int
-):
+) -> "IrisTokenExchange":
     """Prepare a group's token-aware BF16 all-gather and reduce-scatter.
 
     The heap must exist, with ``iris_token_exchange_heap_bytes`` reserved.
