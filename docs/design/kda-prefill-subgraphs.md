@@ -10,13 +10,17 @@ with the surrounding model operations. Fixed-capacity buffers let a capture
 handle different input lengths: the graph keeps the same addresses and launch
 shapes, while metadata supplies the live request boundaries and state pages.
 
-The feature is on by default for supported prefill batches on the
-`cutedsl_kda` and `cudnn` backends when prefill graphs are on. It uses the existing
-prefill computation and the scheduler-owned two-slot state table.
-Both backends use FlashInfer and consume strided Q/K/V views from convolution
-output. The CuTe scan plans once per forward from the live device boundaries, and
-every layer reads that plan; its scratch is owned by the forward's metadata,
-the invocation, or the captured graph pool.
+The feature is on by default for supported prefill batches when prefill graphs
+are on and the selected prefill kernel plans its launch from capacity alone
+(the `prefill_capacity` trait): the `cutedsl_kda` and `cudnn` backends on
+NVIDIA and the gfx950 Gluon kernel on AMD. It uses the existing prefill
+computation and the scheduler-owned two-slot state table.
+The NVIDIA backends use FlashInfer and consume strided Q/K/V views from
+convolution output. The CuTe scan plans once per forward from the live device
+boundaries, and every layer reads that plan; its scratch is owned by the
+forward's metadata, the invocation, or the captured graph pool. The gfx950
+kernel finds each chunk's sequence from the live device boundaries in its
+prepare kernel and needs no plan.
 
 ## How it works
 
@@ -160,6 +164,14 @@ metadata remain resident per configuration.
 Merged KDA capture applies to pure prefill batches with a fitting request capacity
 and token bucket. Live counts, lengths, and prefix hits can vary within that
 configuration.
+
+A forward writing in-forward State checkpoints
+(`--enable-state-checkpoint-in-forward`) runs inline too where the prefill
+kernel stores them from inside its scan at the pool's prefix granularity (the
+`state_checkpoints` trait; gfx950): the captured scan stores a state at every
+prefix page into a scratch every shape shares, and fixed checkpoint slots pick
+the forward's, as for GDN. Elsewhere such a forward keeps its KDA layers at the
+eager breaks, where a second scan computes each checkpoint.
 
 - Mixed prefill/decode batches and request counts above captured capacity retain the
   ordinary outer graph, with attention breaks.

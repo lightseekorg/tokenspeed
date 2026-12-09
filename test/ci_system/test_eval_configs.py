@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 from collections import Counter
 from pathlib import Path
@@ -156,7 +157,7 @@ def test_evalscope_configs_use_expected_dataset_sources():
                 "dataset_hub", "huggingface"
             ), path
             dataset_args = json.loads(flag_value(tokens, "--dataset-args"))
-        expected_dataset_args = {dataset: expected["dataset_args"]}
+        expected_dataset_args = {dataset: dict(expected["dataset_args"])}
         if path.name in MUSE_SPARK_AIME26_CONFIGS.values():
             expected_dataset_args = {
                 dataset: {
@@ -164,6 +165,12 @@ def test_evalscope_configs_use_expected_dataset_sources():
                     "prompt_template": MUSE_SPARK_AIME26_PROMPT,
                 }
             }
+        if path.name == "qwen3-0.6b-evalscope-gsm8k-npu.yaml":
+            expected_dataset_args[dataset][
+                "dataset_revision"
+            ] = "740312add88f781978c0658806c59bc2815b9866"
+            assert "HF_HUB_OFFLINE=1" in tokens, path
+            assert "HF_DATASETS_OFFLINE=1" in tokens, path
         assert dataset_args == expected_dataset_args, path
 
     expected_counts = Counter(
@@ -387,22 +394,25 @@ def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
 
 
 def kimi_k31_amd_doc_recipe() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    text = (REPO_ROOT / "docs" / "recipes" / "kimi-k3-1-pro.md").read_text(
+    # The recipe page renders its launch commands from the builder's data file.
+    text = (REPO_ROOT / "docs" / ".vitepress" / "theme" / "recipes.ts").read_text(
         encoding="utf-8"
     )
-    section = text.split("## Serve on AMD GPUs\n", 1)[1]
-    section = section.split("\n## ", 1)[0].split("\n### ", 1)[0]
-    blocks = section.split("```bash\n")
-    assert len(blocks) == 2, "expected one bash block in the Kimi-K3.1 AMD recipe"
-    tokens = shlex.split(blocks[1].split("```", 1)[0].replace("\\\n", " "))
-    env = {}
-    while "=" in tokens[0] and not tokens[0].startswith("-"):
-        key, value = tokens.pop(0).split("=", 1)
-        env[key] = value
-    assert tokens[:2] == ["tokenspeed", "serve"]
-    model = tokens[2]
-    flags = serve_flags(tokens[3:])
-    flags["--model"] = (model,)
+    recipe = text.split('    id: "kimi-k3-1-pro",\n', 1)[1]
+    variant = recipe.split('        id: "mi355x",\n', 1)[1].split("\n      }", 1)[0]
+
+    def strings(field: str) -> list[str]:
+        values = re.search(rf"^ {{8}}{field}: \[(.*?)\]", variant, re.M | re.S)
+        assert values is not None, f"no {field} in the Kimi-K3.1 MI355X recipe"
+        return re.findall(r'"([^"]*)"', values.group(1))
+
+    bin_match = re.search(r'^ {8}bin: "([^"]*)"', variant, re.M)
+    model_match = re.search(r'^ {8}model: "([^"]*)"', variant, re.M)
+    assert bin_match is not None and model_match is not None
+    assert bin_match.group(1) == "tokenspeed serve"
+    env = dict(item.split("=", 1) for item in strings("env"))
+    flags = serve_flags(shlex.split(" ".join(strings("args"))))
+    flags["--model"] = (model_match.group(1),)
     return env, flags
 
 
@@ -446,7 +456,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
             assert task["score_threshold"] == 0.90
         elif is_recipe:
             assert task["perf_threshold"] == 0.95
-            assert task["perf_reference"] == {32: [32.0, 11750]}
+            assert task["perf_reference"] == {32: [38.0, 13900]}
         else:
             assert "perf_reference" not in task
             assert "perf_threshold" not in task

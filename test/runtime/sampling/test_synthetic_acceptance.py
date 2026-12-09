@@ -169,7 +169,11 @@ def test_synthetic_targets_follow_the_target_row_at_the_cutoff():
     probs[2, 2] = torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])  # greedy one-hot
     lengths = torch.tensor([1, 2, 3], dtype=torch.int32)
     tokens = SamplingBackend.sample_synthetic_targets(
-        probs.repeat(reps, 1, 1), lengths.repeat(reps), torch.rand(3 * reps)
+        probs.repeat(reps, 1, 1),
+        lengths.repeat(reps),
+        torch.arange(3 * reps),
+        torch.arange(3 * reps, dtype=torch.int64),
+        torch.zeros(3 * reps, dtype=torch.int32),
     ).view(reps, 3)
     for row in range(3):
         expected = probs[row, lengths[row] - 1]
@@ -178,13 +182,20 @@ def test_synthetic_targets_follow_the_target_row_at_the_cutoff():
         torch.testing.assert_close(observed, expected, atol=0.01, rtol=0.0)
 
 
-def test_synthetic_target_coin_extremes_stay_on_the_support():
-    probs = torch.tensor([[[0.0, 0.25, 0.0, 0.75, 0.0, 0.0]]]).repeat(2, 1, 1)
-    eps = torch.finfo(torch.float32).eps
-    tokens = SamplingBackend.sample_synthetic_targets(
-        probs, torch.tensor([1, 1]), torch.tensor([eps, 1.0 - eps])
+def test_synthetic_targets_stay_on_the_support_and_repeat_by_position():
+    probs = torch.tensor([[[0.0, 0.25, 0.0, 0.75, 0.0, 0.0]]]).repeat(100, 1, 1)
+    inputs = (
+        probs,
+        torch.ones(100, dtype=torch.int32),
+        torch.arange(100),
+        torch.arange(100, dtype=torch.int64),
+        torch.arange(100, dtype=torch.int32),
     )
-    assert tokens.tolist() == [1, 3]
+    tokens = SamplingBackend.sample_synthetic_targets(*inputs)
+    assert set(tokens.tolist()) == {1, 3}
+    torch.testing.assert_close(
+        tokens, SamplingBackend.sample_synthetic_targets(*inputs)
+    )
 
 
 def test_disabled_preparation_leaves_synthetic_buffers_unallocated():
@@ -365,6 +376,7 @@ def test_sampled_draft_synthetic_verify_and_cuda_graph_replay(monkeypatch, al):
 
     info = SamplingBatchInfo(
         req_pool_indices=torch.arange(2, 6, dtype=torch.int64, device="cuda"),
+        valid_cache_lengths=torch.zeros(pool + 1, dtype=torch.int32, device="cuda"),
         draft_probs=torch.softmax(
             torch.randn(pool + 1, width, vocab, device="cuda"), -1
         ),

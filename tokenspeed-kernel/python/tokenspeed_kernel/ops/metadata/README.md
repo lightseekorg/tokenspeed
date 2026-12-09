@@ -85,3 +85,14 @@ keeping page holes and padded requests zero. Positions and physical-slot
 arithmetic use int64; destinations retain their existing integer dtypes and
 storage addresses. Query width changes the columns gathered for each row and
 does not introduce per-request Python work.
+
+# Engram seed validation
+
+When Engram rebuilds a slot's accepted history, its device cache length must
+equal the snapshot position or be one token ahead. An existing accepted tail
+can be used at any position. The same Triton kernel on CUDA, ROCm and Ascend
+checks that condition while reading the three lookbacks and computes the hash
+IDs. Ascend uses unsigned integer remainder for the hash. GPUs use a
+precomputed reciprocal and a high multiply. Both implement exact integer
+modulo. An uncovered seed raises a device error which may surface at a later
+synchronization and invalidate the device context.

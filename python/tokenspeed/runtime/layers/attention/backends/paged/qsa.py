@@ -32,6 +32,8 @@ from tokenspeed_kernel.ops.attention.qsa import (
     QSAWorkspace,
     qsa_sparse_attention,
 )
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.registry import KernelRegistry
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_valid_rows,
@@ -55,6 +57,7 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -76,6 +79,7 @@ class QSAAttnBackend(MHAAttnBackend):
     # Its sparse decode does not take the call sites that read
     # --enable-draft-forward-batch-invariant; only the dense fallback does.
     supports_draft_forward_batch_invariance: bool = False
+    _fp8_query: bool = False
 
     @classmethod
     def resolve_kernel_page_size(
@@ -97,6 +101,21 @@ class QSAAttnBackend(MHAAttnBackend):
         )
         self._metadata_capacity_rows = 0
         self._qsa_workspace = QSAWorkspace()
+        self._fp8_query = (
+            envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY.get() and not self.is_draft
+        )
+        if self._fp8_query:
+            if self.dtype is not torch.bfloat16:
+                raise ValueError("QSA FP8 queries require BF16 activations")
+            if self.kv_cache_dtype is not torch.float8_e4m3fn or self.is_mxfp8:
+                raise ValueError("QSA FP8 queries require E4M3 FP8 KV cache")
+            # Init-time capability probe so unsupported GPUs fail at startup,
+            # not at the first sparse attention dispatch.
+            primts = KernelRegistry.get().get_by_name(
+                "flashinfer_prims_qsa_sparse_attention"
+            )
+            if primts is None or not primts.capability.satisfied_by(current_platform()):
+                raise ValueError("QSA FP8 queries require PrimTS on SM100 or SM103")
         # The target's BF16 copy of large FP8 prefill calls, allocated from
         # the plan the cache recipe reserved (preallocate_bf16_scratch).
         self._bf16_scratch: QSABf16PrefillScratch | None = None
@@ -337,6 +356,9 @@ class QSAAttnBackend(MHAAttnBackend):
             k_scale = v_scale = 1.0
         else:
             k_scale = v_scale = None
+        fp8_query = self._fp8_query and sparse_metadata is not None
+        if fp8_query:
+            q = q.to(torch.float8_e4m3fn)
         output = qsa_sparse_attention(
             q,
             k_cache,
@@ -350,6 +372,7 @@ class QSAAttnBackend(MHAAttnBackend):
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
+            q_scale=1.0 if fp8_query else None,
         )
         return output.reshape(q.shape[0], -1)
 

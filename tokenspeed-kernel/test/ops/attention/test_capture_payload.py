@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Retained verification preserves original QKV and projection storage."""
+"""Retained verification keeps pre-convolution rows in the ring and projection storage."""
 
 from __future__ import annotations
 
@@ -33,31 +33,21 @@ if not torch.cuda.is_available():
 @pytest.mark.parametrize("batch,width", [(1, 1), (4, 4), (8, 1)])
 @pytest.mark.parametrize("strided", [False, True])
 def test_retained_capture_matches_original_rows(batch, width, strided):
+    """Each request's window lands in its slot's ring after the seeded taps."""
     case = make_case(batch, width, strided=strided, ragged=True)
     original = case["raw"].clone()
     expected = reference(case)
     output = verify(case)
-    torch.testing.assert_close(case["records"].original_qkv, original, atol=0, rtol=0)
+    records = case["records"]
+    ring, starts = records.qkv_ring.rows, records.query_start_loc.tolist()
+    for row, page in enumerate(case["reads"].tolist()):
+        slot = int(records.history.record_slots[row])
+        begin, end = starts[row], starts[row + 1]
+        if page <= 0:
+            continue
+        torch.testing.assert_close(ring[slot, :3].T, case["conv"][page], atol=0, rtol=0)
+        torch.testing.assert_close(
+            ring[slot, 3 : 3 + end - begin], original[begin:end], atol=0, rtol=0
+        )
     torch.testing.assert_close(case["raw"], original, atol=0, rtol=0)
-    torch.testing.assert_close(output[0].float(), expected[0], atol=2e-4, rtol=1e-2)
-
-
-def test_retained_capture_rejects_overlapping_projection_storage():
-    from dataclasses import replace
-
-    case = make_case(2, 4)
-    case["records"] = replace(case["records"], original_qkv=case["raw"])
-    before = case["raw"].clone()
-    with pytest.raises(ValueError, match="overlap|separate"):
-        verify(case)
-    torch.testing.assert_close(case["raw"], before, atol=0, rtol=0)
-
-
-def test_retained_verify_can_leave_original_qkv_with_caller():
-    from dataclasses import replace
-
-    case = make_case(2, 4)
-    case["records"] = replace(case["records"], original_qkv=None)
-    expected = reference(case)
-    output = verify(case)
     torch.testing.assert_close(output[0].float(), expected[0], atol=2e-4, rtol=1e-2)
