@@ -55,6 +55,13 @@ from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
 
 class ErgoRMSNorm(nn.Module):
+    """Normalize the final dimension and apply its learned gain in FP32.
+
+    Attributes:
+        weight: FP32 gain per channel.
+        eps: Term added to the mean square before taking its reciprocal root.
+    """
+
     def __init__(self, size: int, eps: float):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(size, dtype=torch.float32))
@@ -65,6 +72,14 @@ class ErgoRMSNorm(nn.Module):
 
 
 class ErgoResidualGate(nn.Module):
+    """Mix a normalized branch with the FP32 residual, independently per channel.
+
+    Attributes:
+        scale: Learned logits. Their sigmoid weights the branch, and the
+            complementary coefficient ``sqrt(1 - sigmoid(scale)**2)`` weights
+            the incoming residual.
+    """
+
     def __init__(self, hidden_size: int):
         super().__init__()
         self.scale = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
@@ -77,6 +92,12 @@ class ErgoResidualGate(nn.Module):
 
 
 class ErgoRotaryEmbedding(RotaryEmbedding):
+    """Build interleaved RoPE from FP32 frequencies using FP64 position angles.
+
+    Attributes:
+        cos_sin_cache: FP32 cosine and sine table shared by the sliding layers.
+    """
+
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         # At one million positions the FP32 angle loses phase. The checkpoint
         # defines its frequencies in FP32, then forms angles and trig in FP64.
@@ -89,6 +110,17 @@ class ErgoRotaryEmbedding(RotaryEmbedding):
 
 
 class ErgoAttention(nn.Module):
+    """Apply grouped-query attention with head-wise Q/K normalization.
+
+    Attributes:
+        wqkv: Tensor-parallel fused query, key and value projection.
+        q_size, kv_size: Widths of the local query and each local KV projection.
+        q_norm, k_norm: Per-head gains applied before any rotary embedding.
+        attn: Paged attention with interleaved RoPE for sliding layers or
+            full-history attention without position embeddings for global layers.
+        wo: Output projection reduced across the attention TP group.
+    """
+
     def __init__(
         self,
         config: ErgoConfig,
@@ -164,6 +196,14 @@ class ErgoAttention(nn.Module):
 
 
 class ErgoMLP(nn.Module):
+    """Squared-ReLU feed-forward network used by dense blocks and shared experts.
+
+    Attributes:
+        up: Projects into this rank's intermediate channels.
+        down: Projects the squared activations back to the hidden width and
+            reduces the TP partials.
+    """
+
     def __init__(
         self, hidden_size: int, intermediate_size: int, mapping: Mapping, prefix: str
     ):
@@ -189,6 +229,14 @@ class ErgoMLP(nn.Module):
 
 
 class ErgoMoE(nn.Module):
+    """Combine a shared expert with the normalized, weighted routed experts.
+
+    Attributes:
+        shared: Squared-ReLU expert applied to every token.
+        shared_norm: RMSNorm applied to the complete shared-expert output.
+        routed: Sigmoid top-k router and routed experts with per-expert output gains.
+    """
+
     def __init__(
         self, config: ErgoConfig, mapping: Mapping, prefix: str, *, mxfp4: bool
     ):
@@ -208,6 +256,16 @@ class ErgoMoE(nn.Module):
 
 
 class ErgoDecoderLayer(nn.Module):
+    """Run BF16 attention and feed-forward branches against an FP32 residual.
+
+    Attributes:
+        attention, feed_forward: GQA followed by a dense MLP or an expert block.
+        attention_norm, ffn_norm: FP32 input norms for the two branches.
+        post_attention_norm, post_ffn_norm: Branch output norms before gating.
+        post_attention_residual, post_ffn_residual: Gates that update the
+            residual after each branch.
+    """
+
     def __init__(
         self,
         config: ErgoConfig,
@@ -249,6 +307,23 @@ class ErgoDecoderLayer(nn.Module):
 
 
 class ErgoModel(nn.Module):
+    """Ergo decoder backbone with full-width, output-normalized sigmoid top-k experts.
+
+    A single pipeline stage holds complete token rows and the full KV history
+    for each local head. Dense TP and joint MoE TP/EP widths must divide the
+    attention TP width so their reductions operate on the same token rows.
+    The projections use BF16. The routed expert weights can also be loaded
+    from the checkpoint's packed MXFP4 representation.
+
+    Attributes:
+        embed_tokens: Vocabulary-sharded FP32 embedding that starts the residual.
+        layers: Dense and MoE decoder layers in checkpoint order.
+        norm: Final FP32 normalization before casting to the vocabulary head dtype.
+        rope_positions: Capacity of the table allocated once for the sliding
+            layers, including speculative lookahead, or None for an all-global stack.
+        layers_to_capture: Residual capture positions configured by the draft model.
+    """
+
     def __init__(self, config: ErgoConfig, mapping: Mapping, quant_config, prefix: str):
         super().__init__()
         if mapping.pp_size != 1 or mapping.attn.has_kvp or mapping.attn.has_head_tp:
@@ -354,6 +429,8 @@ class ErgoModel(nn.Module):
 
 
 class ErgoLogitsProcessor(LogitsProcessor):
+    """Project hidden states with the BF16 vocabulary head into FP32 logits."""
+
     def _project_logits(self, hidden_states, lm_head, embedding_bias):
         return mm(
             hidden_states.to(lm_head.weight.dtype),
@@ -367,6 +444,16 @@ class ErgoLogitsProcessor(LogitsProcessor):
 
 
 class ErgoForCausalLM(BaseCausalLM):
+    """Load Amazon-format checkpoints and serve Ergo with optional draft captures.
+
+    Attributes:
+        model: Decoder backbone whose FP32 embedding and BF16 residual taps
+            are available to the drafter.
+        lm_head: Vocabulary projection shared with the drafter.
+        logits_processor: Selects scoring rows and returns FP32 logits.
+        rope_positions: Addressable rotary positions for startup validation.
+    """
+
     model_cls = ErgoModel
     logits_processor_cls = ErgoLogitsProcessor
     supports_aux_capture = True

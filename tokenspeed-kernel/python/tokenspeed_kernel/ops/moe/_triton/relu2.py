@@ -115,9 +115,34 @@ def _route_projection(
     priority=Priority.PORTABLE,
 )
 def triton_relu2_moe_routes(
-    x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
-):
-    """Compute unweighted route outputs with the checkpoint's rounding at the activation."""
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_start: int,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    up_scale: torch.Tensor | None,
+    down_scale: torch.Tensor | None,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Compute unweighted squared-ReLU projections for the selected expert routes.
+
+    E is the number of experts owned by this rank, H the hidden width, and I
+    the intermediate width of its tensor-parallel shard.
+
+    Args:
+        x: Contiguous BF16 input of shape [tokens, H].
+        topk_ids: Global expert IDs of shape [tokens, top_k], in route order.
+        expert_start: Global ID of the first of the E consecutive local experts.
+        up: BF16 weights [E, H, I] or packed MXFP4 bytes [E, I, H / 2].
+        down: BF16 weights [E, I, H] or packed MXFP4 bytes [E, H, I / 2].
+        up_scale: E8M0 scale bytes [E, I, H / 32] for MXFP4, or None for BF16.
+        down_scale: E8M0 scale bytes [E, H, I / 32] for MXFP4, or None for BF16.
+        output_dtype: BF16 for complete projections or FP32 for TP partials.
+
+    Returns:
+        Contiguous [tokens * top_k, H] projections in flattened route order.
+        Rows for experts owned by another rank are zero-filled.
+    """
     routes = topk_ids.numel()
     hidden = x.size(1)
     local_experts = up.size(0)
@@ -210,8 +235,29 @@ def _expert_norm_combine(
     signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float32}),
     priority=Priority.PORTABLE,
 )
-def triton_expert_norm_combine(routes, ids, weights, scale, expert_start, eps):
-    """RMS-normalize each local expert before the weighted full-precision sum."""
+def triton_expert_norm_combine(
+    routes: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    scale: torch.Tensor,
+    expert_start: int,
+    eps: float,
+) -> torch.Tensor:
+    """Normalize complete expert outputs and sum their weighted contributions.
+
+    Args:
+        routes: Contiguous BF16 or FP32 down projections [tokens * top_k, hidden].
+            Completed FP32 TP sums round to BF16 before normalization.
+        ids: Global int32 or int64 expert IDs [tokens, top_k].
+        weights: BF16 or FP32 routing coefficients [tokens, top_k].
+        scale: FP32 RMSNorm gains [experts, hidden]. Row zero corresponds to
+            expert_start; IDs outside this table contribute zero.
+        expert_start: First global expert ID represented in scale.
+        eps: Term added to each route's mean square before normalization.
+
+    Returns:
+        FP32 [tokens, hidden] weighted sum over the experts represented on this rank.
+    """
     hidden = scale.size(1)
     outputs = torch.empty(
         (ids.size(0), hidden), dtype=torch.float32, device=routes.device

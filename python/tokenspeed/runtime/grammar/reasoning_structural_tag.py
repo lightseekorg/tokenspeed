@@ -201,7 +201,8 @@ def structural_tag_for_reasoning_response(
     ``prompt_opens_reasoning`` says whether the prompt ends inside an open
     reasoning block. If it does, the reply continues that block (xgrammar's
     ``"enabled"`` mode). If not, the reply may open the block itself or
-    answer directly (``"auto"``).
+    answer directly (``"auto"``). Ergo's thinking-off prompt already contains both
+    reasoning markers, so its reply starts directly in the content format.
 
     Returns ``None`` if ``reasoning_parser`` has no supported layout —
     the caller should leave the user's constraint unchanged in that case.

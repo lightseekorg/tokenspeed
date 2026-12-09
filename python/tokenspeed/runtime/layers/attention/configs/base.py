@@ -70,22 +70,18 @@ def is_block_drafter(speculative_algorithm: str | None, is_draft: bool) -> bool:
 def block_draft_is_causal(hf_config) -> bool:
     """Whether a block draft's queries attend causally within their block.
 
-    ``is_causal`` and ``dflash_config.causal`` take precedence. The GQA
-    DSpark export used by Ergo omits both and declares sliding attention
-    throughout; its proposal rows attend causally. Legacy drafts without a
-    mask declaration attend the whole block.
+    The checkpoint loader supplies the declaration for native DSpark. Legacy
+    block drafters without a declaration attend the whole proposal block.
     """
-    is_causal = getattr(hf_config, "is_causal", None)
-    if is_causal is not None:
-        return bool(is_causal)
-    dflash_config = getattr(hf_config, "dflash_config", None) or {}
-    if dflash_config.get("causal") is not None:
-        return bool(dflash_config["causal"])
-    return (
-        dflash_config.get("projector_type") == "dspark"
-        and dflash_config.get("attention_mode") == "gqa"
-        and set(getattr(hf_config, "layer_types", None) or ()) == {"sliding_attention"}
-    )
+    causal = getattr(hf_config, "is_causal", None)
+    if causal is None:
+        causal = (getattr(hf_config, "dflash_config", None) or {}).get("causal")
+    native_dspark = getattr(hf_config, "architectures", None) == ["DSparkDraftModel"]
+    if native_dspark and not isinstance(causal, bool):
+        raise ValueError(
+            "DSpark requires is_causal or dflash_config.causal to explicitly declare a boolean block mask."
+        )
+    return bool(causal)
 
 
 def resolve_cache_layer_types(

@@ -91,18 +91,17 @@ def test_relu2_routes_and_per_expert_norm(packed):
 
 
 def test_relu2_expert_weight_offsets_above_int32():
-    experts, hidden, intermediate = 129, 4096, 4096
-    if torch.cuda.mem_get_info()[0] < 11 << 30:
-        pytest.skip("FP16 weight address-space test needs 9 GB of device memory")
-    # Only the last expert is read. Its first element is at offset 2^31.
-    up = torch.empty(experts, intermediate, hidden, dtype=torch.bfloat16, device="cuda")
-    down = torch.empty_like(up)
-    for weight in (up, down):
-        weight[-1].zero_()
-        weight[-1].diagonal().fill_(1)
-    x = torch.full((1, hidden), 0.5, device="cuda", dtype=torch.bfloat16)
+    experts, width = 129, 4096
+    weight_bytes = experts * width * width * torch.bfloat16.itemsize
+    if torch.cuda.mem_get_info()[0] < weight_bytes + (1 << 30):
+        pytest.skip("Large expert offset requires a 4 GiB BF16 weight plus headroom")
+    # Both projections read the same square identity at element offset 2^31.
+    weight = torch.empty(experts, width, width, dtype=torch.bfloat16, device="cuda")
+    weight[-1].zero_()
+    weight[-1].diagonal().fill_(1)
+    x = torch.full((1, width), 0.5, device="cuda", dtype=torch.bfloat16)
     ids = torch.full((1, 1), experts - 1, device="cuda", dtype=torch.int32)
     actual = relu2_moe_routes(
-        x, ids, 0, up, down, None, None, output_dtype=torch.float32
+        x, ids, 0, weight, weight, None, None, output_dtype=torch.float32
     )
     torch.testing.assert_close(actual, x.float().square(), rtol=0, atol=0)

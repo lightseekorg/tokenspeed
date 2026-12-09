@@ -8,7 +8,7 @@ Per-op notes for `ops/moe/`.
 rounds the up projection to BF16 before squaring its positive part. Weights
 may be BF16 or packed E2M1 with an E8M0 scale per 32 input values. The
 Triton kernel decodes packed weights tile by tile. The output has one row per
-selected route and zero rows for experts owned by other EP ranks.
+selected route, with zero-filled rows for experts owned by other EP ranks.
 
 Ergo uses `expert_norm_combine` to apply each expert's FP32 RMSNorm scale
 to its complete down projection. Normalized rows round to BF16 before the

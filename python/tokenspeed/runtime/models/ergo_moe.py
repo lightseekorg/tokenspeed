@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+"""Load sharded Ergo expert weights and combine normalized squared-ReLU expert outputs."""
+
 from __future__ import annotations
 
 from functools import partial
@@ -39,6 +41,13 @@ def _load_gate(param: nn.Parameter, loaded: torch.Tensor) -> None:
 
 
 class ErgoExpertNorm(nn.Module):
+    """Hold the per-expert channel gains for RMS-normalizing down projections.
+
+    Attributes:
+        scale: FP32 ``[expert, hidden]`` gains for the expert rows normalized
+            on this rank.
+    """
+
     def __init__(self, num_experts: int, hidden_size: int):
         super().__init__()
         self.scale = nn.Parameter(
@@ -48,7 +57,18 @@ class ErgoExpertNorm(nn.Module):
 
 
 class ErgoRoutedExperts(nn.Module):
-    """Ergo's sigmoid router and normalized squared-ReLU experts."""
+    """Route tokens through sharded squared-ReLU experts and sum their outputs.
+
+    Attributes:
+        gate_kernel, router_bias: Router projection and expert-selection bias.
+            Routing weights come from the uncorrected sigmoid scores.
+        expert_start, local_experts: First global ID and count of the experts
+            whose projection weights reside on this rank.
+        up_proj, down_proj: Local expert projections in checkpoint layout.
+        up_proj_scale, down_proj_scale: Packed MXFP4 block scales, or None for BF16.
+        expert_output_norm: Channel gains applied after the complete down
+            projection and before the weighted sum.
+    """
 
     def __init__(self, config: ErgoConfig, mapping: Mapping, *, mxfp4: bool):
         super().__init__()

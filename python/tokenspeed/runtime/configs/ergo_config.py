@@ -20,12 +20,28 @@
 
 """Amazon Ergo checkpoint configuration and cache geometry."""
 
+from typing import Any
+
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.attention import balanced_sliding_cache_groups
 
 
 class ErgoConfig(PretrainedConfig):
+    """Attention and cache geometry of an Amazon Ergo checkpoint.
+
+    Attributes:
+        num_hidden_layers: Total number of decoder layers.
+        global_attention_every_n_layers: Positive interval between full-attention
+            layers, counted from one.
+        local_attention_window: Positive number of visible tokens in a sliding
+            layer, including the current token. Also exposed as ``sliding_window``.
+        rope_theta: Rotary frequency base for sliding attention.
+        layer_types: Full attention at each interval and sliding attention elsewhere.
+        cache_layer_types: Cache group labels. A mixed stack splits its sliding
+            layers round-robin when they outnumber the full-attention layers.
+    """
+
     model_type = "ergo"
     has_no_defaults_at_init = True
 
@@ -36,7 +52,7 @@ class ErgoConfig(PretrainedConfig):
         global_attention_every_n_layers: int,
         local_attention_window: int,
         rope_theta: float,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         if global_attention_every_n_layers < 1 or local_attention_window < 1:

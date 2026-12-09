@@ -46,6 +46,7 @@ from tokenspeed.runtime.layers.moe.utils import (
 from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
+from tokenspeed.runtime.utils.hf_transformers_utils import normalize_ergo_dspark_mask
 from tokenspeed.runtime.utils.server_args import (
     PortArgs,
     ServerArgs,
@@ -161,6 +162,8 @@ def load_model_config(
             )
         config.context_len = draft_of.context_len
     if draft_of is not None:
+        if server_args.speculative_algorithm == "DSPARK":
+            normalize_ergo_dspark_mask(draft_of.hf_config, config.hf_config)
         if server_args.speculative_algorithm in ("DFLASH", "DSPARK"):
             config.hf_config.dflash_target_context_len = draft_of.context_len
         # Declared on every draft's config (a draft has no config class that

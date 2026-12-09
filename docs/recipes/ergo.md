@@ -50,10 +50,11 @@ verification can produce different logits at the same token prefix. This
 can change the candidate set for top-k sampling. Compare runs at the same
 batch layout, prefix-cache state, and verification width when investigating
 individual token scores.
-When serving the full 1,048,576-token context, both target and draft rotary
-tables also cover the positions visited by speculative lookahead at the limit.
 
 ## Serving at the context limit
+
+When serving the full 1,048,576-token context, both target and draft rotary
+tables also cover the positions visited by speculative lookahead at the limit.
 
 For a near-limit request on eight B200 GPUs, use the following values in
 place of the 16K example's length, capacity, batch and prefill settings.
@@ -71,7 +72,7 @@ terminated on the turn-stop token. A repeated request reused 1,048,512 tokens.
 
 On eight B200 GPUs, the MXFP4 target answered 1,263 of 1,319 GSM8K test
 questions correctly (95.75%). Attaching DSpark gave 1,272 correct (96.44%).
-SGLang served the same MXFP4 checkpoint and scored 1,267 (96.06%).
+An independent SGLang reference run scored 1,267 (96.06%) on the same MXFP4 checkpoint.
 All three runs used identical prompt token IDs, four examples per prompt,
 greedy decoding, thinking disabled, and a 1,024-token output cap.
 
