@@ -25,7 +25,9 @@ and its three encodings.
   partials (``sp``), summed in task order.
 * xq, 40 tasks of 128 columns (every row): ``x = bf16(y rs w)``
   (``mhc_apply_pre``'s norm), stored under one flag a task as plain words:
-  BF16 ``x`` (the router's input), MXFP4 (the routed experts' input:
+  BF16 ``x`` (no stage reads it since the router computes its own from
+  ``y``: the kernel tests check the norm through it), MXFP4 (the routed
+  experts' input:
   TokenSpeed's activation quantizer, ``mx.quantize_mxfp4``) and group-32
   E4M3 with UE8M0 exponents (the shared expert's input:
   ``gluon_quantize_fp8_group32_ue8m0_gfx950``'s rounding, the V4.1

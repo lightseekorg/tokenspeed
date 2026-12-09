@@ -63,6 +63,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     dims,
     moe_input,
+    seam,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
@@ -119,9 +120,10 @@ def regions(hidden: int, inter: int) -> tuple[tuple[str, int], ...]:
         # A flag an up task, sized for the narrowest tasks: every plan lays
         # the scratch out alike.
         ("hflag", dims.TOP_K * up_blocks(inter, 1)),
-        ("mpart", 4 * hidden // 4),  # [source rank][H / 2 words] (words)
+        # [source rank][H / 2 words] (words)
+        ("mpart", int(seam.MAX_WORLD) * hidden // 4),
         # [source rank][64 columns]: a down task raises one flag a 64 columns.
-        ("mflag", 4 * (hidden // int(DOWN_N))),
+        ("mflag", int(seam.MAX_WORLD) * (hidden // int(DOWN_N))),
     )
 
 
@@ -256,6 +258,30 @@ def up_rows(rows):
 
 
 @gluon.jit
+def _pick_units(mb, R: gl.constexpr, M: gl.constexpr):
+    """The launch's picks (row-major, route-minor) as units of ``M`` picks
+    of one expert: ``(p, ep, rank, lead, earlier)``, the pick indices, their
+    experts (padding picks -1 - p, matching nothing), each pick's rank among
+    its expert's picks, whether it leads a unit, and the pick order (``q <
+    p``). :func:`_expert_picks` and :func:`live_rounds` both count units
+    from it, so they agree on them."""
+    P: gl.constexpr = R * TOP_K
+    PP: gl.constexpr = triton.next_power_of_2(P)
+    NW: gl.constexpr = gl.num_warps()
+    l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
+    p = gl.arange(0, PP, gl.SliceLayout(1, l2))
+    q = gl.arange(0, PP, gl.SliceLayout(0, l2))
+    got = mb.poll("rt", mb.row_offset(gl.minimum(p // TOP_K, R - 1)) + p % TOP_K)
+    ep = gl.where(p < P, got, -1 - p)
+    eq = gl.convert_layout(ep, gl.SliceLayout(0, l2))
+    same = ep[:, None] == eq[None, :]
+    earlier = q[None, :] < p[:, None]
+    rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
+    lead = (rank % M == 0) & (p < P)
+    return p, ep, rank, lead, earlier
+
+
+@gluon.jit
 def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
     """Unit ``u`` of the launch's experts, in leading-pick order (picks
     row-major, route-minor): ``(active, expert, rows, routes, live)``, the
@@ -266,15 +292,7 @@ def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
     PP: gl.constexpr = triton.next_power_of_2(P)
     NW: gl.constexpr = gl.num_warps()
     l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
-    p = gl.arange(0, PP, gl.SliceLayout(1, l2))
-    q = gl.arange(0, PP, gl.SliceLayout(0, l2))
-    got = mb.poll("rt", mb.row_offset(gl.minimum(p // TOP_K, R - 1)) + p % TOP_K)
-    ep = gl.where(p < P, got, -1 - p)  # padding picks match nothing
-    eq = gl.convert_layout(ep, gl.SliceLayout(0, l2))
-    same = ep[:, None] == eq[None, :]
-    earlier = q[None, :] < p[:, None]
-    rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
-    lead = (rank % M == 0) & (p < P)
+    _, ep, rank, lead, earlier = _pick_units(mb, R, M)
     fq = gl.convert_layout(lead.to(gl.int32), gl.SliceLayout(0, l2))
     unit = gl.sum(gl.where(earlier, fq[None, :], 0), axis=1)
     active = u < gl.sum(lead.to(gl.int32), axis=0)
@@ -300,20 +318,9 @@ def live_rounds(mb, task, NB: gl.constexpr):
     a live unit."""
     R: gl.constexpr = schedule.rows(mb.plan)
     M: gl.constexpr = up_rows(R)
-    P: gl.constexpr = R * TOP_K
-    PP: gl.constexpr = triton.next_power_of_2(P)
     G: gl.constexpr = schedule.grid(mb.plan)
-    NW: gl.constexpr = gl.num_warps()
-    l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
-    p = gl.arange(0, PP, gl.SliceLayout(1, l2))
-    q = gl.arange(0, PP, gl.SliceLayout(0, l2))
-    got = mb.poll("rt", mb.row_offset(gl.minimum(p // TOP_K, R - 1)) + p % TOP_K)
-    ep = gl.where(p < P, got, -1 - p)
-    eq = gl.convert_layout(ep, gl.SliceLayout(0, l2))
-    same = ep[:, None] == eq[None, :]
-    earlier = q[None, :] < p[:, None]
-    rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
-    units = gl.sum(((rank % M == 0) & (p < P)).to(gl.int32), axis=0)
+    _, _, _, lead, _ = _pick_units(mb, R, M)
+    units = gl.sum(lead.to(gl.int32), axis=0)
     return gl.maximum(units * NB - task + G - 1, 0) // G
 
 

@@ -56,10 +56,23 @@ def _arena(rows, fmt, pad):
     return cache
 
 
+# A global width of 0: a layer that attends only its window (the runtime's
+# placeholder global operands: one page, no slots).
 @pytest.mark.parametrize(
-    "rows,world", [(1, 4), (6, 4), (12, 4), (24, 4), (48, 4), (6, 2)]
+    "rows,world,glb_w",
+    [
+        (1, 4, 512),
+        (6, 4, 512),
+        (12, 4, 512),
+        (24, 4, 512),
+        (48, 4, 512),
+        (6, 2, 512),
+        (1, 4, 0),
+        (6, 4, 0),
+        (24, 4, 0),
+    ],
 )
-def test_attention_core_matches_regular_kernels(rows, world):
+def test_attention_core_matches_regular_kernels(rows, world, glb_w):
     g = torch.Generator().manual_seed(7 + rows)
     heads = core.local_heads(world)
     swa = _arena(torch.randn(512, 512, generator=g).bfloat16().cuda(), "swa", 512)
@@ -71,6 +84,8 @@ def test_attention_core_matches_regular_kernels(rows, world):
     glb_lens = torch.randint(0, 513, (rows,), generator=g)
     swa_lens[:2] = 128
     glb_lens[:2] = 512
+    if glb_w == 0:
+        glb_lens.zero_()
     swa_lens, glb_lens = swa_lens.int().cuda(), glb_lens.int().cuda()
     q = torch.randn(rows, heads, 512, generator=g).bfloat16().cuda()
     sink = torch.linspace(-3, 3, heads).cuda()
@@ -96,9 +111,12 @@ def test_attention_core_matches_regular_kernels(rows, world):
         cos_sin,
     )
     dims = Dims(hidden=5120, inter=2304 // world, world=world)
-    plan = layer.ffn_plan(dims, rows, 1, False, True, (128, 512), False).only(
+    plan = layer.ffn_plan(dims, rows, 1, False, True, (128, glb_w), False).only(
         ("att", "atc")
     )
+    if glb_w == 0:
+        glb = torch.zeros(1, 64, 288, dtype=torch.uint8, device="cuda")
+        glb_slots = torch.empty(rows, 0, dtype=torch.int32, device="cuda")
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     dummy = torch.zeros(1, device="cuda")
     layer.launch_gluon_deepseek_v41_ffn_gfx950(
@@ -131,7 +149,7 @@ def test_attention_core_matches_regular_kernels(rows, world):
             positions,
             cos_sin,
             128,
-            512,
+            glb_w,
             scale,
         ),
     )

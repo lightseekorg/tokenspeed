@@ -80,6 +80,10 @@ COLUMNS = gl.constexpr(32)  # columns of a seam task
 # Partial sums a seam task puts a row: y^2, the 24 mixes, then res'^2.
 SP = gl.constexpr(2 + MIXES)
 SINKHORN_ITERS = gl.constexpr(20)
+# Source ranks the peer regions hold (``layer.ffn_plan`` serves no larger
+# group) and 16-row tiles of a launch at most (48 rows).
+MAX_WORLD = gl.constexpr(4)
+MAX_TILES = gl.constexpr(3)
 
 
 def tasks(hidden: int) -> int:
@@ -91,10 +95,10 @@ def regions(hidden: int) -> tuple[tuple[str, int], ...]:
     t = tasks(hidden)
     return (
         # [source rank][H / 2] BF16 partial words a row, a tagged pair each
-        ("apart", 4 * hidden // 2),
+        ("apart", int(MAX_WORLD) * hidden // 2),
         # row 0: flag of rank r's task t at r * tasks + t (a launch from the
-        # attention output: of 16-row tile i at i * 4 tasks + ..)
-        ("aflag", 4 * t * 3),
+        # attention output: of 16-row tile i at i * MAX_WORLD * tasks + ..)
+        ("aflag", int(MAX_WORLD) * t * int(MAX_TILES)),
         ("yw", hidden // 4),  # y as BF16 words a row
         ("yflag", t),  # row 0: a flag a seam task
         ("yp", hidden // 2),  # y as BF16 words a row, a tagged pair each (the router's)
@@ -354,7 +358,7 @@ def seam_stage(
         TP: gl.constexpr = triton.next_power_of_2(TL * W)
         fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
         f = gl.minimum(gl.arange(0, TP, fl), TL * W - 1)
-        mb.poll_flags("aflag", f // W * (4 * T) + f % W * T + task)
+        mb.poll_flags("aflag", f // W * (MAX_WORLD * T) + f % W * T + task)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     wl: gl.constexpr = _words_layout(gl.num_warps())

@@ -57,6 +57,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         layer as _dsv41_layer,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        seam as _dsv41_seam,
+    )
 
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
@@ -474,6 +477,22 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             and select.slot_table.stride(1) == 1,
             "the selection's geometry",
         )
+        # The kernel addresses the index cache with int32 byte offsets (its
+        # buffer loads past the caches): a larger cache would wrap them.
+        _require(cache.numel() < 2**31, "an index cache under 2 GiB")
+        # The selection picks index.TOPK rows a query row.
+        topk = int(_dsv41_index.TOPK)
+        _require(
+            select.rows_out.dtype == torch.int32
+            and select.rows_out.shape == (rows, topk)
+            and select.rows_out.is_contiguous()
+            and select.slots_out.dtype == torch.int32
+            and select.slots_out.shape == (rows, topk)
+            and select.slots_out.is_contiguous()
+            and select.lens_out.dtype == torch.int32
+            and select.lens_out.shape == (rows,),
+            "the selection's outputs",
+        )
         device = iq.device
         f32 = {"dtype": torch.float32, "device": device}
         i32 = {"dtype": torch.int32, "device": device}
@@ -687,6 +706,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 "produce" if weights.index is not None else None,
                 weights.compress_dims[0],
                 weights.entry is not None,
+                False,
             ).scratch_pairs
         return weights, plan.scratch_pairs, front_pairs
 
@@ -817,7 +837,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         select: Any,
         compress: Any,
         entry: tuple | None,
-        mixes: tuple | None = None,
+        mixes: tuple | None,
     ) -> None:
         """Launch one layer's attention front for one decode step on this
         rank: the rotated query to q_out, its normed latent's E4M3 codes and
@@ -853,6 +873,21 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         select_ops, select_dims = None, (-1, 1)
         compress_ops = None
         entry_ops = None
+        if mixes is not None:
+            hc_scale, hc_base, pre_out, post_out, comb_out, mix_part = mixes
+            f32 = (hc_scale, hc_base, pre_out, post_out, comb_out, mix_part)
+            # fmx reads the join partials [rows, H / 32 seam tasks, SP].
+            parts = rows * (weights.dims.hidden // 32) * int(_dsv41_seam.SP)
+            _require(
+                all(t.dtype == torch.float32 and t.is_contiguous() for t in f32)
+                and hc_scale.shape == (3,)
+                and hc_base.shape == (24,)
+                and pre_out.shape == (rows, 4)
+                and post_out.shape == (rows, 4)
+                and comb_out.shape == (rows, 4, 4)
+                and mix_part.numel() >= parts,
+                "the attention mixes' operands",
+            )
         if entry is not None:
             res, pre_in, pre_out, post_out, comb_out, x_out = entry
             H = weights.dims.hidden
@@ -1089,7 +1124,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         select: str | None,
         select_shapes: tuple[int, ...],
         entered: bool,
-        mixes: bool = False,
+        mixes: bool,
     ) -> None:
         """Compile the attention front for rows token rows without running it.
 

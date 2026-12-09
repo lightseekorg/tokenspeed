@@ -183,6 +183,11 @@ def ffn_plan(
         )
     if core_widths is not None and not proj:
         raise ValueError("the attention core feeds the output projections")
+    if dims.world > int(seam.MAX_WORLD):
+        raise ValueError(
+            f"the FFN launch's peer regions hold {int(seam.MAX_WORLD)} ranks, "
+            f"got {dims.world}"
+        )
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(
             f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}"
@@ -215,8 +220,11 @@ def ffn_plan(
             seam.stages(bases("aput", "seam", "mix"), rows, H)
             + moe_input.stages(bases("nrm", "xq"), rows, H)
             + router.stages(
-                # Up to SPLIT_ROWS rows the router tasks fit CTAs 16..75,
-                # free from the wob tasks on (the seam's run past them).
+                # Up to SPLIT_ROWS rows the router tasks run on CTAs 16..75:
+                # past the seam's wrapped tasks on CTAs 0..15 (160 from base
+                # 112). Some of these CTAs hold wob tasks too, but a CTA runs
+                # its wob task before its router task, so they are free by
+                # the time the seam's y pairs land.
                 (
                     {**bases("router", "topk"), "router": 16}
                     if rows <= int(router.SPLIT_ROWS)
@@ -640,7 +648,7 @@ def front_plan(
     select: str | None,
     compress_ratio: int,
     entered: bool,
-    mixes: bool = False,
+    mixes: bool,
 ) -> Plan:
     """The attention front's plan for ``rows`` token rows of requests of
     ``chain`` tokens; for an index source (``select`` one of ``SELECTS``)
@@ -859,7 +867,7 @@ def launch_gluon_deepseek_v41_front_gfx950(
     select_dims: tuple[int, int],
     compress_dims: tuple[int, float, float],
     trace_buf: torch.Tensor | None,
-    mix_ops: tuple | None = None,
+    mix_ops: tuple | None,
 ) -> None:
     """Run one attention front launch of ``plan`` on this rank.
 

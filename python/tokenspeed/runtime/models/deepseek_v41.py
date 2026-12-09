@@ -2524,8 +2524,10 @@ class V41HCJoined:
     pre: torch.Tensor
     post: torch.Tensor
     comb: torch.Tensor
-    # The streams' mean, the layer's DSpark input tap.
-    tap: torch.Tensor
+    # The streams' mean, the layer's DSpark input tap; None after an Engram
+    # write (the launch's tap is pre-Engram): the consumer takes the mean of
+    # the completed residual.
+    tap: torch.Tensor | None
 
     def finish(self, residual: torch.Tensor) -> torch.Tensor:
         return residual
@@ -2939,7 +2941,15 @@ class DeepseekV41DecoderLayer(nn.Module):
                         joined.codes,
                         joined.scales,
                         (joined.pre, joined.post, joined.comb),
-                        joined.tap if capture_input else None,
+                        (
+                            (
+                                joined.tap
+                                if joined.tap is not None
+                                else hidden_states.mean(dim=1)
+                            )
+                            if capture_input
+                            else None
+                        ),
                     )
 
             elif pending_post is None and self.monokernel.enters(self.layer_id):
@@ -2997,6 +3007,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         if join:
             residual2, pre2, post2, comb2, x2, codes, scales, tap = joined
+            if self.monokernel.engram_joins(self.layer_id):
+                # The launch's join stores the tap before its Engram write.
+                tap = None
             joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2, tap)
             return residual2, ffn_pre, joined, captured
         return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured

@@ -25,16 +25,18 @@ rank (``aput``'s output), as TokenSpeed's gfx950 decode path computes it
 ``woa``'s codes bit for bit, ``wob``'s sums within the GEMM's rounding
 (another order).
 
-* woa, ``groups x (1024 / 32)`` tasks: ``wo_a`` for 32 of a group's output
-  columns for every row: the grouped decode GEMM's 4 K splits (1024 values)
+* woa, ``groups x (1024 / 32)`` tasks times :func:`row_tiles`: ``wo_a`` for
+  32 of a group's output columns of one 16-row tile: the grouped decode
+  GEMM's 4 K splits (1024 values)
   on four warp groups, one BF16 MFMA chain each in K order, added in split
   order through LDS, rounded to BF16 and quantized to group-32 E4M3 with a
   UE8M0 exponent (the GEMM's quantizing epilogue), stored as words under one
   flag a task (``wow``, ``woqf``).
-* wob, ``H / 64`` tasks: ``wo_b`` for 64 output columns for every row
-  (``shared.py``'s scaled E4M3 chain), rounded to BF16, to every
-  rank's ``apart`` under ``aflag`` (a flag a 32 columns) as aput puts the
-  partial.
+* wob, ``H / wob_columns`` tasks (32 columns up to 8 rows, else 64) times
+  :func:`row_tiles`: ``wo_b`` for those output columns of one 16-row tile
+  (``shared.py``'s scaled E4M3 chain), rounded to BF16, to every rank's
+  ``apart`` under ``aflag`` (a flag a 32 columns, a set a tile) as aput
+  puts the partial.
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ def wob_n(rows):
 
 # 16-row tiles of a launch at most (48 rows): past 16 rows a woa or wob task
 # takes one tile of its columns, so the tiles run on CTAs side by side.
-MAX_TILES = gl.constexpr(3)
+MAX_TILES = seam.MAX_TILES
 
 
 def row_tiles(rows: int) -> int:
@@ -297,9 +299,10 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
         for p in gl.static_range(W):
             mb.store_words_peer("apart", p, index, words, mask=(wr < R)[:, None])
     if R > seam.PAIR_ROWS:
-        # Tile t's flags at t * 4 T .. (seam.py).
+        # Tile t's flags at t * MAX_WORLD T .. (seam.py).
         for j in gl.static_range(N // COLUMNS):
             mb.raise_flag_peers(
-                "aflag", tile * (4 * T) + RANK * T + c * (N // COLUMNS) + j
+                "aflag",
+                tile * (seam.MAX_WORLD * T) + RANK * T + c * (N // COLUMNS) + j,
             )
     mb.stamp(STAGE, trace.END)

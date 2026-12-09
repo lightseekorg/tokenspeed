@@ -143,14 +143,6 @@ class DeepseekV41Monokernel:
         config = self.model.config
         self.layers = []
         layers = self.model.layers
-        # A launch before an Engram layer writes its Engram first (the
-        # TP-sharded table's rows, all-reduced through the mailbox).
-        self._engram_joining = {
-            i for i in range(len(layers) - 1) if layers[i + 1].engram is not None
-        }
-        # Every launch can end with the next boundary; the last layer's with
-        # the model's final norm (its x the model's output).
-        self._joining = set(range(len(layers)))
         # Layers whose attention runs as the front launch and the FFN launch
         # from the rotated query: a BF16 wo_a, and an indexer that reads the
         # front's q latent codes. The attention core reads a whole local KV
@@ -171,14 +163,30 @@ class DeepseekV41Monokernel:
             for i in self._fronted
             if layers[i].attn.indexer is not None
         }
-        # Fronted layers that attend only their SWA window (no global cache).
-        # Fronted layers no launch computes the input of (the first layer, the
-        # layers after an Engram write): their front starts from the residual.
-        # A launch ends with the next boundary only before a fronted layer
-        # (whose front computes the boundary's mixes) or as the last.
-        self._joining = {
-            i for i in self._joining if i + 1 == len(layers) or i + 1 in self._fronted
+        # A fronted launch before an Engram layer writes its Engram first (the
+        # TP-sharded table's rows, all-reduced through the mailbox). Before
+        # any other Engram layer the model applies the Engram itself.
+        self._engram_joining = {
+            i
+            for i in self._fronted
+            if i + 1 < len(layers) and layers[i + 1].engram is not None
         }
+        # A launch ends with the next boundary only before a fronted layer
+        # (whose front computes the boundary's mixes) that no model-side
+        # Engram precedes, or as the last (with the model's final norm, its
+        # x the model's output).
+        self._joining = {
+            i
+            for i in range(len(layers))
+            if i + 1 == len(layers)
+            or (
+                i + 1 in self._fronted
+                and (layers[i + 1].engram is None or i in self._engram_joining)
+            )
+        }
+        # Fronted layers no launch computes the input of (the first layer, a
+        # layer after a launch that does not end with its boundary): their
+        # front starts from the residual.
         self._entered = {
             i for i in self._fronted if i == 0 or i - 1 not in self._joining
         }
@@ -189,6 +197,7 @@ class DeepseekV41Monokernel:
             for i in self._fronted
             if i not in self._entered and i - 1 not in self._engram_joining
         }
+        # Fronted layers that attend only their SWA window (no global cache).
         self._window_only = {
             i for i in self._fronted if layers[i].attn.compress_ratio == 0
         }
@@ -445,7 +454,7 @@ class DeepseekV41Monokernel:
                         engram_tail=False,
                     )
             # The launches before an Engram layer: their own core widths.
-            for i in sorted(self._engram_joining & self._fronted):
+            for i in sorted(self._engram_joining):
                 deepseek_v41_ffn_compile(
                     self.layers[i],
                     r,
@@ -578,7 +587,7 @@ class DeepseekV41Monokernel:
         select,
         compress,
         entry: tuple[torch.Tensor, torch.Tensor] | None,
-        mixes: tuple[torch.Tensor, ...] | None = None,
+        mixes: tuple[torch.Tensor, ...] | None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Launch layer ``layer_id``'s attention front (a layer that
         :meth:`fronts`) from its input's E4M3 codes and scales, or with
@@ -598,6 +607,9 @@ class DeepseekV41Monokernel:
             entered = tuple(t[:rows] for t in self.entry_outputs)
             x, codes, scales = entered[3:]
         rows = codes.shape[0]
+        # The q latent's codes and exponents feed no later stage (wqb and iqb
+        # read them from the front's mailbox): they are the q norm's only
+        # observable output, which the front's kernel test checks.
         q, qc, qs = (t[:rows] for t in self.front_outputs)
         index = None
         if layer_id in self._indexed:

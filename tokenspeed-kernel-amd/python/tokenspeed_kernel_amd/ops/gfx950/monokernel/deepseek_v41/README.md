@@ -95,8 +95,8 @@ One launch has 256 CTAs of 8 warps. The stages, in plan order:
 | `aput` | `seam.py` | 160 | This rank's partial of 32 columns to every rank: up to 8 rows as tagged pairs, past them as plain words under a flag a task. |
 | `seam` | `seam.py` | 160 | The ranks' partials folded in rank order; the attention post (`mhc_post`'s FMA order); the FFN input's collapse `y` (rounded to BF16, as `mhc_apply_pre`; up to 16 rows also as tagged pairs for the router); partial sums of `y^2`, the 24 mixes and the streams' squares. |
 | `nrm` | `moe_input.py` | 1 a row | The FFN norm's scale. |
-| `xq` | `moe_input.py` | 40 | The MoE input `bf16(y rs w)` as BF16, MXFP4 and group-32 E4M3, as words under a flag a task. |
 | `router` | `router.py` | 60 up to 16 rows, else 240 | The gate times `bf16(y w)` from the seam's `y` (the norm scale applies in `topk`): up to 16 rows 32 experts over a 1024-wide K slice, the K split over the waves; past them 16 experts over a 512-wide slice, one BF16 MFMA chain from zero. |
+| `xq` | `moe_input.py` | 40 | The MoE input `bf16(y rs w)` as BF16 (no stage reads it: the kernel tests check the norm through it), MXFP4 and group-32 E4M3, as words under a flag a task. |
 | `shu` | `shared.py` | 180 at TP4, 360 at TP2 (two rounds) | 32 of the shared expert's gate / up columns over one of the regular MXFP8 GEMM's 5 K splits. |
 | `topk` | `router.py` | 1 a row | The slices summed in order times nrm's scale, sqrt-softplus scores, top 6 with the bias, renormalized x 1.5. |
 | `sha` | `shared.py` | 18 | The splits summed in order, SwiGLU (limit 10), group-32 E4M3. |

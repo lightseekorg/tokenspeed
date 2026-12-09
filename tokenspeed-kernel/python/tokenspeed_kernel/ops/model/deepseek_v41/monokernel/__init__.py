@@ -309,7 +309,8 @@ def deepseek_v41_ffn_decode(
             the launch starts from the rotated query (attn_part): the query
             BF16 ``[rows, heads, 512]``, the layer's SWA cache, the window's
             int32 slots ``[rows, 128]`` and lengths, the global cache, the
-            int32 top-k slots ``[rows, 512]`` and lengths, the FP32 sink,
+            int32 top-k slots ``[rows, 512]`` (``[rows, 0]`` for a layer
+            that attends only its window) and lengths, the FP32 sink,
             the positions, the FP32 inverse RoPE table ``[positions, 64]``
             and the softmax scale.
         tail_outputs: None, or (for a layer packed with ``tail``) the next
@@ -410,7 +411,7 @@ def deepseek_v41_front_decode(
     select: IndexSelection | None,
     compress: CompressorWrite | None,
     entry: tuple | None,
-    mixes: tuple[torch.Tensor, ...] | None = None,
+    mixes: tuple[torch.Tensor, ...] | None,
 ) -> None:
     """One decode step of a packed layer's attention front: wq_a_wkv, the q
     and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
@@ -427,7 +428,8 @@ def deepseek_v41_front_decode(
         swa: The layer's page-planar SWA cache, uint8 ``[pages, 64, 528]``.
         q_out: BF16 ``[rows, heads, 512]``: the rotated query.
         qc_out, qs_out: The normed q latent's E4M3 codes ``[rows, 1280]``
-            and uint8 exponents ``[rows, 40]`` (the indexer's input).
+            and uint8 exponents ``[rows, 40]`` (no later stage reads them:
+            the q norm's observable output).
         scratch: int64 mailbox pairs, at least ``layer.front_pairs``.
         step: int32 ``[1]`` device step counter.
         layer_index: The layer's launch slot, below 64.
@@ -483,7 +485,7 @@ def deepseek_v41_front_compile(
     select: str | None,
     select_shapes: tuple[int, ...],
     entered: bool,
-    mixes: bool = False,
+    mixes: bool,
 ) -> None:
     """Compile the attention front for ``rows`` rows without running it.
 
