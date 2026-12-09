@@ -69,7 +69,7 @@ import math
 import os
 import tempfile
 import time
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, Sequence
 
 import torch
 
@@ -90,7 +90,8 @@ logger = logging.getLogger(__name__)
 TUNED_CONFIG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
 
 # (op, params) of each GEMM whose tuned solution this process replays: the
-# loaded section's rows and the online-tuned GEMMs.
+# loaded section's rows and the online-tuned GEMMs, except those whose
+# solution is TunableOp's "Default".
 _replayed: frozenset[tuple[str, str]] = frozenset()
 _replay_listeners: list[Callable[[], None]] = []
 
@@ -106,7 +107,8 @@ def replays_hipblaslt_tuned_solution(op: str, params: str) -> bool:
 
     Returns:
         True when ``load_hipblaslt_tuned_solutions`` loaded a section that
-        lists the GEMM, or ``hipblaslt_online_tuning`` tuned it.
+        lists the GEMM, or ``hipblaslt_online_tuning`` tuned it, with a
+        solution other than ``Default`` (the untuned default solution).
     """
     return (op, params) in _replayed
 
@@ -132,8 +134,18 @@ def _set_replayed(gemms: frozenset[tuple[str, str]]) -> None:
         callback()
 
 
-def _add_replayed(gemms: Iterable[tuple[str, str]]) -> None:
-    _set_replayed(_replayed | frozenset(gemms))
+def _add_replayed(results: Iterable[Sequence[str]]) -> None:
+    # (op, params, solution, ...) TunableOp results or file rows. TunableOp
+    # records "Default" when no candidate beat the default solution; the GEMM
+    # then runs it, untuned, so it is not counted as replayed.
+    _set_replayed(
+        _replayed
+        | frozenset(
+            (op, params)
+            for op, params, solution, *_ in results
+            if solution != "Default"
+        )
+    )
 
 
 def _disable_tunable() -> None:
@@ -341,7 +353,7 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
         )
         _disable_tunable()
         return False
-    _add_replayed(tuple(row.split(",")[:2]) for row in rows)
+    _add_replayed(row.split(",") for row in rows)
     logger.info(
         f"Loaded {len(tunable.get_results())} tuned BLAS solutions (TunableOp) "
         f"from {path}"
@@ -391,7 +403,7 @@ def hipblaslt_online_tuning(cold_bytes: int = 512 * 2**20) -> Iterator[None]:
         torch.cuda.synchronize()
         tunable.tuning_enable(False)
         tunable.set_rotating_buffer_size(rotating_mb)
-        _add_replayed((op, params) for op, params, *_ in tunable.get_results())
+        _add_replayed(tunable.get_results())
         logger.info(
             f"Tuned {len(tunable.get_results()) - loaded} BLAS solutions "
             f"(TunableOp) online in {time.perf_counter() - tic:.1f}s"
