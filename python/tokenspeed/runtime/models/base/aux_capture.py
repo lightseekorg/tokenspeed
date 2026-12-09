@@ -259,8 +259,14 @@ class AuxCaptureCausalLMMixin:
         capture_layers = [
             val + 1 if val + 1 < num_layers else num_layers + 1 for val in layer_ids
         ]
+        # Only the last layer takes the final-norm clamp: ids past it name no
+        # layer, and would otherwise alias the last layer's tap.
         self._refuse_untappable(
-            layer_ids, capture_layers, "DFLASH", allow_negative=False
+            layer_ids,
+            capture_layers,
+            "DFLASH",
+            allow_negative=False,
+            max_id=num_layers - 1,
         )
         capture_layers.sort()
         self.capture_aux_hidden_states = True
@@ -276,15 +282,19 @@ class AuxCaptureCausalLMMixin:
         algorithm: str,
         *,
         allow_negative: bool,
+        max_id: int | None = None,
     ) -> None:
         """Raise for the target layer ids whose capture index the forward
-        produces no tap for (and for negative ids unless ``allow_negative``).
+        produces no tap for (and for negative ids unless ``allow_negative``,
+        and ids above ``max_id`` when given).
         """
         tappable = self.model.capture_indices()
         invalid = [
             val
             for val, capture_idx in zip(layer_ids, capture_layers)
-            if capture_idx not in tappable or (val < 0 and not allow_negative)
+            if capture_idx not in tappable
+            or (val < 0 and not allow_negative)
+            or (max_id is not None and val > max_id)
         ]
         if not invalid:
             return
