@@ -35,7 +35,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-2gpu")
+register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 @pytest.mark.parametrize("rank", range(8))
@@ -73,11 +73,15 @@ def test_all_reduce_groups_keep_narrow_dense_groups_after_attention(rank):
 
 
 def _check_all_reduce_startup(rank, world_size, device, group):
+    from tokenspeed_kernel.ops.communication.iris import iris_all_reduce_max_bytes
+
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_runtime
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     global_server_args_dict["force_deterministic_rsag"] = False
+    # Past the group's Iris window, which a model-prepared state stays below.
+    large_numel = iris_all_reduce_max_bytes(world_size) // 2 + 1024
     expected_sum = world_size * (world_size + 1) // 2
     for model_prepared in (False, True):
         backend = AutoBackend()
@@ -98,7 +102,9 @@ def _check_all_reduce_startup(rank, world_size, device, group):
             assert state.producer_direct_max_numel == 16384
 
         # A large warmup takes RCCL; a short prefix hit later selects Iris.
-        large = torch.full((300 * 1024,), rank + 1, dtype=torch.bfloat16, device=device)
+        large = torch.full(
+            (large_numel,), rank + 1, dtype=torch.bfloat16, device=device
+        )
         assert not backend.iris.can_run(large, group)
         torch.testing.assert_close(
             backend.all_reduce(large, group),

@@ -89,7 +89,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 )
 from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
 
-register_cuda_ci(est_time=20, suite="runtime-2gpu")
+register_cuda_ci(est_time=20, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _execute(handle, plan, planned):
@@ -338,16 +338,11 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         assert warms == [("autotune", 0)]
 
 
-def _peer(trace=None):
-    """A P-role transfer peer the handle will recognize by type."""
+def _peer():
+    """A P-role transfer peer the handle will recognize by type (no execute())."""
 
     class _Peer:
         mode = "prefill"
-
-        def execute(self, op, *, landing_fences, fence_device=None) -> None:
-            del landing_fences, fence_device
-            if trace is not None:
-                trace.append(("send", op))
 
     return _Peer()
 
@@ -1176,15 +1171,21 @@ def test_an_unrecognized_transfer_peer_is_refused():
         _handle(
             [], kv_transfer=SimpleNamespace(), fence_l2_transfers_before_forward=False
         )
+    with pytest.raises(TypeError, match="decode kv_transfer must implement execute"):
+        _handle(
+            [],
+            kv_transfer=SimpleNamespace(mode="decode"),
+            fence_l2_transfers_before_forward=False,
+        )
 
 
-def test_the_remote_decode_keeps_the_forward_order():
-    """The send walks KV-pool device memory the forwards wrote: it follows
-    them in the forward thread's order, not by the loop's scheduling
-    rules."""
+def test_remote_decode_does_not_publish_through_device_handle():
+    """Completed prefill KV has already passed its completion fence; remote
+    decodes publish on the control thread off the forward queue, so
+    ``DeviceHandle.execute`` launches only forwards."""
     trace: list = []
     handle = _handle(
-        trace, kv_transfer=_peer(trace), fence_l2_transfers_before_forward=False
+        trace, kv_transfer=_peer(), fence_l2_transfers_before_forward=False
     )
 
     chunk = _planned(num_extends=1, label="CHUNK")
@@ -1193,10 +1194,7 @@ def test_the_remote_decode_keeps_the_forward_order():
     _execute(handle, _plan(), chunk)
     _execute(handle, _plan(remote_decode=remote_decode), None)
 
-    # The send follows the forwards whose KV it reads (the scheduler emits a
-    # remote decode only after its final chunk's result landed), handed over
-    # without waiting, like the forwards themselves.
-    assert trace == ["forward", ("send", remote_decode)]
+    assert trace == ["forward"]
 
 
 def _decode_peer(trace, *, captured_fences=None):

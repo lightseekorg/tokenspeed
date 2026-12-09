@@ -7,8 +7,8 @@ multimodal), quantization, and the KV cache write. Models describe which steps a
 `PagedAttention` layer. They never apply its per-head norm, rotate, quantize, or
 write its new K/V rows themselves. An MLA model still normalizes its latent
 and projects its absorbed query before the prologue; a GLM DSA decode round
-may fold that absorption into the Triton solution's launch
-(`mla_absorb_rope_set_kv_buffer`; see the [prologue solutions](#solutions)
+or prefill chunk may fold that absorption into the Triton solution's write
+(`attention.mla_absorb_prologue`; see the [prologue solutions](#solutions)
 section on this page). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
@@ -17,6 +17,8 @@ For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
 can write the query prefix directly from FP32 accumulation to FP8. The same
 MLA prologue entry completes its activation-dtype tail and writes latent KV
 directly in one row-parallel launch, without an intermediate key tensor.
+DSA decode can complete the same tail and KV write in its fused index-K
+write/query-packing launch, leaving the prepared FP8 prefix untouched.
 
 ## One entry per attention shape
 
@@ -455,18 +457,27 @@ solutions by kernel and coverage:
 | `triton` | one launch that also assembles the query | absorbed, dense cache, full write; on NVIDIA up to 32768 token-heads (past that the composite is faster), on AMD any size (faster at every size measured) |
 | `composite` | `embedding.rope` or `embedding.rope_mla`, then the latent store | everything on AMD and NVIDIA; Ascend BF16 native absorbed and expanded writes; its latent store needs `kv_lora_rank` a multiple of 256 below 512 written rows and a power of two above (every in-tree MLA model uses 512); the only solution of the store-less form (`cache=None`, trait `store=False`), whose returned latent `latent_store(latent, kv_lora_rank=, cache=)` writes into a native cache |
 
-A GLM DSA decode round (`GlmDsaSparseAttentionMixin._absorbing_decode_prologue`)
-runs the `triton` MLA solution's write with the query absorption in the same
-launch, `mla_absorb_rope_set_kv_buffer`: absorption tiles first, then the
-solution's per-token programs, compiled with its options, so the RoPE part
-and the latent rows are its bytes. The absorbed part sums each output as one
-MFMA chain over K, which a GEMM library need not do, so a row may differ from
-the standalone `bmm`'s by one BF16 step before the FP8 store; bitwise
-numerics (an `absorption_kernel_plan`) keep the two launches. It serves the
-rows `mla_absorb_prologue_folds` admits (BF16 decode rounds of up to 1024
-rows on gfx950, MTP verify rounds included) wherever the `triton` solution
-is selected, and otherwise hands the rows to the ordinary absorption and
-prologue.
+A GLM DSA decode round or prefill chunk
+(`GlmDsaSparseAttentionMixin._absorbing_prologue`) runs the `triton` MLA
+solution's write with the query absorption written straight into the
+attention query, through its own operator, `("attention",
+"mla_absorb_prologue")` (`mla_absorb_prologue` in the MLA family). Like the
+preceding prologue operators, it is one registered operator whose solutions
+the registry selects by the row count and the absorption's shape
+(`tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/mla/README.md`
+lists them).
+
+Every solution writes the RoPE part and the latent rows as the `triton`
+solution's bytes, so the prologue's write contract holds, and none writes a
+BF16 absorbed query and reads it back. The absorbed part sums each output in
+K order, which a GEMM library need not do, so a row may differ from the
+standalone `bmm`'s by one BF16 step before the FP8 store;
+bitwise numerics (an `absorption_kernel_plan`) keep the two launches. The
+model takes the operator wherever the `triton` MLA prologue solution is
+selected and `mla_absorb_prologue_folds` finds a kernel for the rows, and
+otherwise hands the rows to the ordinary absorption and prologue. A prefill
+chunk that writes fewer latent rows than it runs (`cache_num_tokens`) keeps
+the ordinary path.
 
 <a id="adding-a-fused-kernel"></a>
 ## Add a fused kernel
@@ -690,9 +701,10 @@ write slots at fixed addresses. The encoder also refreshes global write slots
 and compressor coordinates. Padding has no cache slots, but projecting a padded
 bucket can change the rounding of the compressor's FP32 reduction. The old SWA
 prefix can outgrow the token bucket, so a device descriptor supplies the current
-slot and workspace addresses. During capture the eager break uploads it
-synchronously from pageable memory to avoid a pinned-allocator event query in
-the next graph segment. Replay uploads it asynchronously from pinned memory.
+slot and workspace addresses. During capture the eager breaks upload it, and
+the prefill plan metadata they build, synchronously from pageable memory to
+avoid a pinned-allocator event query in the next graph segment. Replay uploads
+them asynchronously from pinned memory.
 
 Encoder layers snapshot the old SWA prefix before current writes can reuse
 its slots. CED decoder prefill starts its SWA window at the first retained

@@ -34,10 +34,16 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3, kimi_k3_comm  # noqa: E402
 
 _ROWS = 16
 _HIDDEN = 4
+
+
+def _extend_ctx() -> SimpleNamespace:
+    return SimpleNamespace(forward_mode=ForwardMode.EXTEND)
 
 
 def _peer_rows(rank: int) -> torch.Tensor:
@@ -127,7 +133,7 @@ def _moe_layer(comm, moe, *, writes_block):
         self_attention_res_norm=norm,
         input_layernorm=norm,
         self_attn=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
-        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1)),
+        mapping=Mapping(rank=0, world_size=8, attn_tp_size=8),
         mlp_res_proj=SimpleNamespace(weight=weight),
         mlp_res_norm=norm,
         post_attention_layernorm=norm,
@@ -176,7 +182,7 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
         kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
     ):
         prefix, history = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream, None
+            layer, torch.empty(0), residual, _extend_ctx(), blocks, stream, None
         )
 
     assert layer.self_attn.call_args.kwargs["hidden_states"] is activation
@@ -226,7 +232,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
         mock.patch.object(kimi_k3, "_apply_attn_res", return_value=mlp_input) as mix,
     ):
         prefix, _ = kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
-            layer, torch.empty(0), residual, SimpleNamespace(), blocks, stream, None
+            layer, torch.empty(0), residual, _extend_ctx(), blocks, stream, None
         )
 
     everyone = torch.cat([_peer_rows(q) for q in range(8)])
@@ -511,7 +517,6 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     )
     rejected = [
         stream(1016),
-        stream(8200),
         stream(2048, pp_size=2),
         stream(2048, attn={"dp_size": 2}),
         stream(2048, attn={"tp_size": 4}),
@@ -519,15 +524,139 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
         stream(2048, moe={"tp_ep_group": ("other",)}),
     ]
     if cdna4:
-        # The Iris mix takes 1024 rows and needs equal shares.
+        # The Iris mix takes 1024 to 16384 rows and needs equal shares.
         assert stream(1024).first_row == 512
-        rejected.append(stream(2052))
+        assert stream(16384).first_row == 8192
+        rejected += [stream(2052), stream(16392)]
     else:
         # The row junction follows the staged all-reduce from 1025 rows, in any split.
         uneven = stream(8113)
         assert (uneven.first_row, uneven.owned_rows) == (4060, 1015)
-        rejected += [stream(1024), stream(2048, junction_rows=None)]
+        rejected += [stream(1024), stream(8200), stream(2048, junction_rows=None)]
     assert all(rejected_stream is None for rejected_stream in rejected)
+
+
+def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
+    """The prefill row tile is the Iris MoE tail's KDA projection tile, capped
+    at the rows that tail was prepared for; without it any row count serves."""
+    group = ("tp",)
+    attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=2, tp_group=group)
+    moe = SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group)
+    tail = SimpleNamespace(
+        sharded=SimpleNamespace(
+            NEXT_PROJECTION_ROW_TILE=4096,
+            output=torch.empty((16384, 7168), device="meta"),
+        )
+    )
+
+    def row_tile(states, **changes):
+        mapping = SimpleNamespace(
+            pp_size=1,
+            attn=SimpleNamespace(**{**vars(attn), **changes.get("attn", {})}),
+            moe=SimpleNamespace(**{**vars(moe), **changes.get("moe", {})}),
+        )
+        return kimi_k3.KimiLinearModel.prefill_row_tile(
+            SimpleNamespace(mapping=mapping, iris_states=states)
+        )
+
+    assert row_tile({group: tail}) == (4096, 16384)
+    # No Iris state (off gfx950), or one without the row-sharded MoE tail.
+    assert row_tile({}) is None
+    assert row_tile({group: SimpleNamespace(sharded=None)}) is None
+    # A MoE that refuses owned rows never takes the row-sharded tail.
+    assert row_tile({group: tail}, attn={"dp_size": 2}) is None
+    assert row_tile({group: tail}, moe={"ep_size": 8}) is None
+
+
+@pytest.mark.parametrize("moe_ep_size", (1, 2))
+def test_only_a_tp8_moe_takes_the_rows_the_attention_junction_keeps(
+    monkeypatch, moe_ep_size
+):
+    """Under MoE EP the layer reduces every row, since that MoE refuses owned rows."""
+    from tokenspeed.runtime.layers.dense import UnquantizedLinearMethod
+
+    rows, rank = 2047, 3
+    first_row, owned_rows = kimi_k3_comm.AttnResRowJunction.owned_rows(rows, rank)
+    launches = []
+
+    class RecordingRowJunction(kimi_k3_comm.AttnResRowJunction):
+        """The real ``serves`` and row split; the kernel launch only records itself."""
+
+        def __init__(self):
+            self.hidden_size, self.max_rows, self.rank = _HIDDEN, 8192, rank
+
+        def __call__(self, partial, *args, scatter_columns):
+            launches.append(scatter_columns)
+            return torch.zeros_like(partial)
+
+    staging = torch.zeros((rows, _HIDDEN), dtype=torch.bfloat16)
+    monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "staged_projection", ("tp", 8192))
+    monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "row_junction", RecordingRowJunction())
+    monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "attnres_junction", None)
+    monkeypatch.setattr(
+        kimi_k3_comm, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+    )
+    monkeypatch.setattr(
+        kimi_k3_comm, "multimem_view", lambda count, hidden, group: staging[:count]
+    )
+    monkeypatch.setattr(
+        kimi_k3_comm, "multimem_multicast_address", lambda partial, group: 0
+    )
+    # Every rank stages the same partial, so the switch sums eight of it.
+    monkeypatch.setattr(
+        kimi_k3_comm,
+        "multimem_all_reduce_staged",
+        lambda partial, group: partial.mul_(8),
+    )
+    mapping = Mapping(
+        rank=rank,
+        world_size=8,
+        attn_tp_size=8,
+        moe_tp_size=8 // moe_ep_size,
+        moe_ep_size=moe_ep_size,
+    )
+    comm = kimi_k3_comm.K3AttnComm.__new__(kimi_k3_comm.K3AttnComm)
+    comm.mapping, comm.hidden_size, comm.iris_state = mapping, _HIDDEN, None
+    moe = mock.Mock(spec=kimi_k3.KimiLinearMoE, return_value=torch.empty(0))
+    moe.native_latent_moe = None
+    layer = _moe_layer(comm, moe, writes_block=False)
+    layer.mapping = mapping
+    layer.self_attn = mock.Mock(
+        side_effect=lambda **kwargs: kwargs["projection_out"].fill_(1)
+    )
+    layer.self_attn.o_proj = SimpleNamespace(
+        quant_method=UnquantizedLinearMethod(),
+        weight=torch.empty((_HIDDEN, 2), dtype=torch.bfloat16),
+        bias=None,
+        reduce_results=False,
+        input_is_parallel=True,
+    )
+    layer._next_attn_mix = None
+    layer._next_attention_bank = functools.partial(
+        kimi_k3.KimiLinearDecoderLayer._next_attention_bank, layer
+    )
+    residual = torch.randn((rows, _HIDDEN), dtype=torch.bfloat16)
+    original = residual.clone()
+    blocks = torch.randn((4, rows, _HIDDEN), dtype=torch.bfloat16)
+
+    kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
+        layer, torch.empty(0), residual, _extend_ctx(), blocks, None, None
+    )
+
+    mlp_input, prefix = moe.call_args.args
+    if moe_ep_size == 1:
+        # The junction keeps this rank's rows and stores their columns for the MoE.
+        assert launches == [True]
+        assert moe.call_args.kwargs["prefix_is_sharded"] is True
+        assert prefix.shape == (owned_rows, _HIDDEN)
+        assert prefix.data_ptr() == residual[first_row].data_ptr()
+        return
+    assert launches == []
+    assert moe.call_args.kwargs["prefix_is_sharded"] is False
+    # Every row of the residual, plus the attention output summed over the ranks.
+    assert prefix is residual
+    torch.testing.assert_close(prefix, original + 8)
+    assert mlp_input.shape == (rows, _HIDDEN)
 
 
 def test_mla_offers_its_bf16_qkv_a_rows_for_precomputation():
@@ -653,7 +782,7 @@ def test_kda_layer_takes_the_precomputed_projection():
             layer,
             torch.empty(0),
             _peer_rows(1),
-            SimpleNamespace(),
+            _extend_ctx(),
             blocks,
             stream,
             None,

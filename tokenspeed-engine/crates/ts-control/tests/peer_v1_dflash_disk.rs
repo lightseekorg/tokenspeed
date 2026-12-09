@@ -234,7 +234,7 @@ fn make_scheduler(
     with_disk: bool,
     versioned_shards: bool,
     min_clean_tokens: i32,
-    max_write_host_blocks: usize,
+    max_blocks_per_operation: usize,
 ) -> Scheduler {
     interpreter();
     let draft_packing = 2usize;
@@ -254,14 +254,16 @@ fn make_scheduler(
              cfg.host_group_packing = [{draft_packing}, {width}, 1]\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.num_disk_pages = {disk_pages}\n\
-             cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation=64,\n\
-                                             max_host_blocks={max_host_blocks}, max_write_host_blocks={max_write_host_blocks},\n\
+             cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation={max_blocks_per_op},\n\
+                                             max_host_blocks={max_host_blocks}, max_write_host_blocks={write_host_blocks},\n\
                                              max_queued_cleanings=256, min_prefetch_tokens=1,\n\
                                              wait_timeout_us=10_000_000, ready_timeout_us=10_000_000,\n\
                                              min_clean_tokens={min_clean_tokens}, require_reuse_for_cleaning=False)",
             host_pages = HOST_LCM_BLOCKS + 1,
             disk_pages = DISK_LCM_BLOCKS + 1,
-            max_host_blocks = (8 * width).max(max_write_host_blocks),
+            max_blocks_per_op = max_blocks_per_operation,
+            max_host_blocks = HOST_LCM_BLOCKS * width.max(draft_packing),
+            write_host_blocks = HOST_LCM_BLOCKS * width.max(draft_packing),
         )
     } else {
         format!(
@@ -422,7 +424,12 @@ struct RankState {
     host_base: u64,
     scheduler: Arc<Mutex<Scheduler>>,
     peer: Peer,
-    disk: Option<(DiskTier, Memory, ScratchFile, HostLayout)>,
+    disk: Option<(
+        DiskTier,
+        Arc<parking_lot::Mutex<Memory>>,
+        ScratchFile,
+        HostLayout,
+    )>,
     acks: Vec<CacheEvent>,
     in_flight: HashMap<u64, DiskOpView>,
 }
@@ -474,7 +481,7 @@ impl DflashReplica {
         arena: &Arena,
         semantic: [u8; 32],
         min_clean_tokens: i32,
-        max_write_host_blocks: usize,
+        max_blocks_per_operation: usize,
     ) -> Self {
         let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
@@ -514,7 +521,9 @@ impl DflashReplica {
                     rank
                 )));
                 let lcm_bytes = 2 * BLOCK_BYTES;
-                let host = Memory::map(HOST_LCM_BLOCKS * lcm_bytes).unwrap();
+                let host = Arc::new(parking_lot::Mutex::new(
+                    Memory::map(HOST_LCM_BLOCKS * lcm_bytes).unwrap(),
+                ));
                 let h_layout = host_layout(HOST_LCM_BLOCKS, width, rank);
                 let d_layout = host_layout(DISK_LCM_BLOCKS, width, rank);
                 let tier = DiskTier::start(
@@ -528,10 +537,14 @@ impl DflashReplica {
                             max_io_bytes: 1 << 20,
                             write_bytes_per_second: 1 << 30,
                         },
-                        host: HostBuffer {
-                            base: host.address(),
-                            len: host.size(),
+                        host: {
+                            let host = host.lock();
+                            HostBuffer {
+                                base: host.address(),
+                                len: host.size(),
+                            }
                         },
+                        host_owner: host.clone(),
                         host_layout: h_layout.clone(),
                         disk_layout: d_layout.clone(),
                         max_operations: 4,
@@ -648,7 +661,7 @@ impl DflashReplica {
                 with_disk,
                 versioned_shards,
                 min_clean_tokens,
-                max_write_host_blocks,
+                max_blocks_per_operation,
             )));
             let pusher: Arc<dyn PagePusher> = push;
             let peer = Peer::start(
@@ -747,7 +760,7 @@ impl DflashReplica {
                                 .owned_range(op.group_ids[row], op.host_blocks[row])
                                 .unwrap()
                             {
-                                host.write_at(range.offset, &vec![0u8; range.size]);
+                                host.lock().write_at(range.offset, &vec![0u8; range.size]);
                             }
                         }
                     }
@@ -841,7 +854,7 @@ impl DflashReplica {
                                         *b = tag.wrapping_add(((k * 3) & 0x7f) as u8);
                                     }
                                 }
-                                host.write_at(range.offset, &page);
+                                host.lock().write_at(range.offset, &page);
                                 self.on_disk.insert((r.rank, group, dblk), page);
                             }
                         }
@@ -911,12 +924,10 @@ impl DflashReplica {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.round();
-            let stats = self.ranks[0].scheduler.lock().disk_stats();
             let busy = self
                 .ranks
                 .iter()
-                .any(|r| !r.in_flight.is_empty() || !r.acks.is_empty())
-                || stats.queued_cleanings > 0;
+                .any(|r| !r.in_flight.is_empty() || !r.acks.is_empty());
             if !busy {
                 return;
             }
@@ -1085,7 +1096,7 @@ fn tp8_dflash_disk_to_tp8_full_and_partial_prefix() {
         &arena,
         semantic,
         0,
-        16,
+        64,
     );
     let mut reader = DflashReplica::start(
         8,
@@ -1097,7 +1108,7 @@ fn tp8_dflash_disk_to_tp8_full_and_partial_prefix() {
         &arena,
         semantic,
         0,
-        16,
+        64,
     );
 
     // 6 full pages = 24 tokens -> 12 draft blocks (0..12).
@@ -1142,7 +1153,7 @@ fn tp8_dflash_disk_to_tp8_full_and_partial_prefix() {
         &arena,
         semantic,
         0,
-        16,
+        64,
     );
     let local_part: Vec<i32> = prefix[..(2 * PAGE) as usize].to_vec();
     reader2.run_to_finish("local-prefix-8", local_part);
@@ -1192,7 +1203,7 @@ fn tp1_dflash_disk_to_tp8_cross_layout_head_slicing() {
         &arena,
         semantic,
         0,
-        16,
+        64,
     );
     let mut reader = DflashReplica::start(
         8,
@@ -1204,7 +1215,7 @@ fn tp1_dflash_disk_to_tp8_cross_layout_head_slicing() {
         &arena,
         semantic,
         0,
-        16,
+        64,
     );
 
     let prefix: Vec<i32> = (1..=6 * PAGE).collect();
@@ -1240,7 +1251,7 @@ fn dflash_disk_cleaning_climbs_through_partial_on_disk_ancestor() {
     // Regression check for `DiskTransferManager::StartCleaning` (DiskTransferManager::StartCleaning):
     // Boundary node P0 has 2 Draft SWA blocks + 1 Full block = 3 dirty blocks on Host.
     // With `min_clean_tokens = 2 * PAGE` (8 tokens, so P0 at 4 tokens fails standalone admission)
-    // and `max_write_host_blocks = 1` (truncating P0 mid-node after writing only its first block,
+    // and `max_blocks_per_operation = 1` (truncating P0 mid-node after writing only its first block,
     // which flips `P0->OnDisk() == true`!), when the chain climbs again from P5, the loop
     // `above->OnHost() && !above->OnDisk()` STOPS BEFORE P0, stranding P0's remaining dirty
     // blocks (`full[0]` or `draft[0]` sink) on Host until Host eviction drops them forever!
@@ -1256,7 +1267,7 @@ fn dflash_disk_cleaning_climbs_through_partial_on_disk_ancestor() {
         &arena,
         semantic,
         2 * PAGE, // min_clean_tokens = 8 -> P0 (4 tokens) fails branch admission on its own!
-        1,        // max_write_host_blocks = 1 -> truncates P0 (3 dirty blocks) after 1 block!
+        1,        // max_blocks_per_operation = 1 -> truncates P0 (3 dirty blocks) after 1 block!
     );
     let mut reader = DflashReplica::start(
         8,
@@ -1268,7 +1279,7 @@ fn dflash_disk_cleaning_climbs_through_partial_on_disk_ancestor() {
         &arena,
         semantic,
         0,
-        16,
+        64,
     );
 
     let prefix: Vec<i32> = (1..=6 * PAGE).collect();

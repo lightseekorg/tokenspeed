@@ -26,7 +26,7 @@ import re
 from collections.abc import Iterable
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 import torch.distributed as dist
@@ -51,7 +51,6 @@ from tokenspeed_kernel.ops.layernorm import (
 )
 from tokenspeed_kernel.ops.moe import (
     FUSED_ROUTING_MAX_TOKENS,
-    PreparedNvfp4Routing,
     gather_moe_routes,
     moe_sigmoid_bias_topk_routing,
     moe_sorted_gate_up,
@@ -134,7 +133,11 @@ from tokenspeed.runtime.layers.quantization.utils import (
 )
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    BaseCausalLM,
+    BaseTransformerModel,
+    RoutedExpertShape,
+)
 from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.muse_spark_audio import MuseSparkAudioTower
 from tokenspeed.runtime.models.muse_spark_monokernel import (
@@ -1750,6 +1753,13 @@ class MuseSparkRouter(PreparedFP32RouterGEMV):
         )
 
 
+class _PreparedExpertRouting(Protocol):
+    """A selected expert kernel's buffers for Muse's fused top-k router."""
+
+    @property
+    def routing(self) -> object: ...
+
+
 class MuseSparkMoE(nn.Module):
     """Sharded SwiGLU experts with per-route post normalization.
 
@@ -1925,8 +1935,8 @@ class MuseSparkMoE(nn.Module):
         self.uses_petit = self.experts.plan["a2a_backend"] == "gluon_petit"
         if self.uses_petit and not self.exchanges_rank_local_rows:
             raise ValueError("Muse Spark runs Gluon Petit only under attention DP")
-        # Decode-sized batches route in the top-k kernel; each token count keeps its own GEMM workspace.
-        self.prepared_routing: dict[int, PreparedNvfp4Routing] = {}
+        # The fused decode router reuses the selected backend's per-layer metadata.
+        self.prepared_routing: dict[int, _PreparedExpertRouting | None] = {}
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -2158,7 +2168,7 @@ class MuseSparkMoE(nn.Module):
         router_logits: torch.Tensor | None,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
-        prepared: PreparedNvfp4Routing | None,
+        prepared: _PreparedExpertRouting | None,
         owned_rows: bool,
         *,
         payload: str,
@@ -2198,6 +2208,7 @@ class MuseSparkMoE(nn.Module):
             x_quantized=compressed_quantized,
             routing_prepared=prepared,
             deferred_out=deferred_out,
+            routing_staged=False,
         )
         if deferred_out is not None:
             assert gemm2_out.data_ptr() == deferred_out.data_ptr()
@@ -2432,17 +2443,22 @@ class MuseSparkMoE(nn.Module):
             or torch.cuda.is_current_stream_capturing()
         ):
             return
-        self.prepared_routing[tokens] = prepare_nvfp4_routing(
-            self.experts,
-            compressed_quantized,
-            topk_ids,
-            topk_weights,
-            None,
-            pdl_enabled(),
-        )
+        if self.experts.plan.get("prepare_routing") is None:
+            self.prepared_routing[tokens] = prepare_nvfp4_routing(
+                self.experts,
+                compressed_quantized,
+                topk_ids,
+                topk_weights,
+                None,
+                pdl_enabled(),
+            )
+        else:
+            self.prepared_routing[tokens] = cast(
+                _PreparedExpertRouting | None, self.experts.prepare_routing(tokens)
+            )
 
     def _select_experts(
-        self, router_logits: torch.Tensor, prepared: PreparedNvfp4Routing | None
+        self, router_logits: torch.Tensor, prepared: _PreparedExpertRouting | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Top-k route weights and ids; with prepared GEMMs the same launch fills their routing."""
         if prepared is not None:
@@ -2711,6 +2727,7 @@ class MuseSparkMoE(nn.Module):
             num_global_tokens=rows,
             max_num_tokens_per_gpu=rows,
             do_finalize=False,
+            routing_staged=False,
         )
         if route_map is None:
             # Map-less routes are in token order with every row defined.
@@ -2773,6 +2790,7 @@ class MuseSparkMoE(nn.Module):
                 num_global_tokens=sum(counts),
                 max_num_tokens_per_gpu=max(counts),
                 do_finalize=False,
+                routing_staged=False,
             )
             if not rows:
                 return hidden_states.new_empty((0, output_size))
@@ -4253,6 +4271,17 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             num_layers=config.num_hidden_layers,
             num_logical_experts=config.num_local_experts,
             num_groups=None,
+        )
+
+    @classmethod
+    def get_routed_expert_shape(cls, config: MuseSparkConfig) -> RoutedExpertShape:
+        """Muse Spark's routed-expert shape, at its MoE-specific hidden and
+        intermediate widths (``moe_hidden_size``, ``moe_intermediate_size``)."""
+        return RoutedExpertShape(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.moe_hidden_size,
+            intermediate_size=config.moe_intermediate_size,
         )
 
     def get_input_embeddings(self) -> nn.Module:

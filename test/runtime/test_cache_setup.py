@@ -109,6 +109,8 @@ def test_glm_workspace_budget_includes_kda_and_shared_kpool_tails(width):
     recipe.probe_batch_rows = 4
     recipe.server_args.disable_kda_prefill_graph = True
     recipe.server_args.kda_backend = "auto"
+    # ServerArgs' property, which the KDA backend construction reads.
+    recipe.server_args.writes_state_checkpoints_in_forward = False
     linear = config.component(LinearAttnConfig)
     num_layers = recipe.model_config.num_attention_layers
     model = SimpleNamespace(

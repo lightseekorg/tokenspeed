@@ -23,6 +23,8 @@
 import logging
 import os
 import re
+import socket
+import time
 from abc import ABC
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
@@ -32,7 +34,80 @@ from typing import ClassVar
 
 import torch
 
+from tokenspeed.runtime.utils.pinned_host_observation import (
+    emit_host_observation,
+    pinned_host_observation,
+)
+
 logger = logging.getLogger(__name__)
+
+
+def memory_pool_observation(savers):
+    """Read allocator capacities by owner/policy; these bytes are not host RSS.
+
+    Saver pools are created lazily. Inspecting them must not create a CUDA
+    context or allocate a missing pool. Graph-private pools are not represented
+    in the saver registry and are excluded explicitly from this observation.
+    """
+    owners = []
+    for owner, saver in savers.items():
+        impl = saver._impl
+        pools = []
+        if impl is not None:
+            try:
+                registered = tuple(impl._mem_pools.items())
+            except AttributeError:
+                # ROCm pins 0.0.9.post1: its single pool mixes tags and policies.
+                # Inspect the existing pool without initializing the saver.
+                registered = ((None, impl._primary_mem_pool),)
+            for key, pool in registered:
+                tag, backup, disk_backup, backend, device = (
+                    (None, None, None, None, None) if key is None else key
+                )
+                segments = pool.snapshot()
+                pools.append(
+                    dict(
+                        scope="owner" if key is None else "tag_policy",
+                        tag=tag,
+                        cpu_backup=backup,
+                        disk_backup=disk_backup,
+                        cpu_backup_backend=backend,
+                        device=(
+                            str(device) if isinstance(device, torch.device) else device
+                        ),
+                        pool_id=list(pool.id),
+                        segment_count=len(segments),
+                        segment_bytes=sum(s["total_size"] for s in segments),
+                        allocated_bytes=sum(s["allocated_size"] for s in segments),
+                        active_bytes=sum(s["active_size"] for s in segments),
+                    )
+                )
+        owners.append(dict(owner=owner, initialized=impl is not None, pools=pools))
+    return owners
+
+
+def _trace_memory_pools(stage, tag):
+    if os.environ.get("TOKENSPEED_MEMORY_SAVER_TRACE") != "1":
+        return
+    row = dict(
+        event="memory_saver_pools",
+        stage=stage,
+        tag=tag,
+        pid=os.getpid(),
+        host=socket.gethostname(),
+        wall_time_ns=time.time_ns(),
+        torch_pinned_host_allocator=pinned_host_observation(),
+    )
+    try:
+        row["owners"] = memory_pool_observation(
+            dict(primary=_primary_memory_saver, **_buffer_memory_savers)
+        )
+    except Exception as error:
+        # Diagnostic failure must not prevent releasing memory. Emit an explicit
+        # error, never a zero-byte capacity that could hide missing observation.
+        row["error"] = f"{type(error).__name__}: {error}"
+    emit_host_observation(logger, "TOKENSPEED_MEMORY_SAVER", row)
+
 
 _allocator_lock = RLock()
 _allocator_env = (
@@ -252,6 +327,33 @@ class TorchMemorySaverAdapter(ABC):
         """
         raise NotImplementedError
 
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one warmed-up breakable segment on its existing stream.
+
+        The real saver uses its public graph API to tag private-pool storage.
+        The no-op owner needs no allocator setup or per-segment synchronization.
+
+        Args:
+            graph: CUDA graph object receiving the captured segment.
+            pool: Optional private graph memory pool handle.
+            stream: CUDA stream on which the segment is captured.
+            tag: Memory-saver region tag for private-pool storage.
+            capture_error_mode: CUDA stream capture error mode passed to the
+                capture API (for example ``"thread_local"``).
+
+        Returns:
+            A context manager bracketing segment capture.
+        """
+        raise NotImplementedError
+
     def pause(self, tag: str | None = None):
         raise NotImplementedError
 
@@ -274,8 +376,9 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
             return
         token = _active_buffer_pool.set(pool)
         try:
-            with _non_expandable_allocation(), pool.region(
-                tag="weights", enable_cpu_backup=True
+            with (
+                _non_expandable_allocation(),
+                pool.region(tag="weights", enable_cpu_backup=True),
             ):
                 yield
         finally:
@@ -296,8 +399,16 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
             yield
 
     @contextmanager
-    def cuda_graph(self, graph, *, pool, stream, tag: str):
-        """Back up graph RNG state before capturing discardable graph buffers."""
+    def _capture_cuda_graph(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Back up graph RNG state before capturing discardable buffers."""
         # PyTorch creates seed/offset storage when the generator is first
         # registered, before graph capture enters its private allocator pool.
         with self.named_region("runtime_states"):
@@ -306,22 +417,65 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
             )
         # Requires the library's preload hook mode, which configure_subprocess
         # sets up for the scheduler processes.
-        with _non_expandable_allocation(), _primary_memory_saver.cuda_graph(
-            cuda_graph=graph,
-            pool=pool,
-            stream=stream,
-            tag=tag,
-            enable_cpu_backup=False,
+        with (
+            _non_expandable_allocation(),
+            _primary_memory_saver.cuda_graph(
+                cuda_graph=graph,
+                pool=pool,
+                stream=stream,
+                capture_error_mode=capture_error_mode,
+                tag=tag,
+                enable_cpu_backup=False,
+            ),
         ):
             yield
 
+    def cuda_graph(self, graph, *, pool, stream, tag: str):
+        """Capture a CUDA graph in the discardable region ``tag``."""
+        # Whole-step decode and drafter captures keep "global" mode for
+        # stricter cross-thread error detection; breakable prefill segments use
+        # capture_segment() with an explicit capture_error_mode (such as
+        # "thread_local") so pinned host-allocator background threads do not
+        # invalidate an open segment.
+        return self._capture_cuda_graph(
+            graph,
+            pool=pool,
+            stream=stream,
+            tag=tag,
+            capture_error_mode="global",
+        )
+
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one breakable segment in the discardable region ``tag``."""
+        return self._capture_cuda_graph(
+            graph,
+            pool=pool,
+            stream=stream,
+            tag=tag,
+            capture_error_mode=capture_error_mode,
+        )
+
     def pause(self, tag: str | None = None):
+        _trace_memory_pools("before_pause", tag)
         with _non_expandable_allocation():
-            return _primary_memory_saver.pause(tag=tag)
+            result = _primary_memory_saver.pause(tag=tag)
+        _trace_memory_pools("after_pause", tag)
+        return result
 
     def resume(self, tag: str | None = None):
+        _trace_memory_pools("before_resume", tag)
         with _non_expandable_allocation():
-            return _primary_memory_saver.resume(tag=tag)
+            result = _primary_memory_saver.resume(tag=tag)
+        _trace_memory_pools("after_resume", tag)
+        return result
 
 
 class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
@@ -342,6 +496,26 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
 
     def cuda_graph(self, graph, *, pool, stream, tag: str):
         return torch.cuda.graph(graph, pool=pool, stream=stream)
+
+    @contextmanager
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one warmed-up breakable segment directly on ``stream``."""
+        # BreakableCapture already collected garbage and ordered this stream
+        # after warmup. Do not repeat torch.cuda.graph's device sync/cache trim.
+        with torch.cuda.stream(stream):
+            graph.capture_begin(pool=pool, capture_error_mode=capture_error_mode)
+            try:
+                yield
+            finally:
+                graph.capture_end()
 
     def pause(self, tag: str | None = None):
         pass

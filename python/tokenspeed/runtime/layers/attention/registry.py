@@ -104,6 +104,8 @@ logger = logging.getLogger(__name__)
 _ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
+    import torch
+
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -913,6 +915,7 @@ def _kda_linear_attn_backend(
         config.component(SoftmaxAttnConfig),
         enable_prefill_graph=not server_args.disable_kda_prefill_graph,
         kda_backend=resolve_kda_backend(server_args.kda_backend.strip().lower()),
+        writes_state_checkpoints_in_forward=server_args.writes_state_checkpoints_in_forward,
     )
 
 
@@ -1262,7 +1265,10 @@ def _prepare_fixed_workspaces(
 
 # ---------- public API ----------
 def _narrow_spec_for_pp(
-    spec: CachePoolSpec, ownership: CacheLayerOwnership
+    spec: CachePoolSpec,
+    ownership: CacheLayerOwnership,
+    *,
+    device: torch.device | str | None = None,
 ) -> CachePoolSpec:
     """Chunk-pipeline stage: physically allocate only this stage's layers'
     planes. The logical geometry (parents, packing, page math) stays the
@@ -1280,7 +1286,7 @@ def _narrow_spec_for_pp(
         spec,
         memory_plan=memory_plan,
         storage_plan=plan_cache_storage(
-            memory_plan, spec.cache_group_specs, offload=offload
+            memory_plan, spec.cache_group_specs, offload=offload, device=device
         ),
     )
 
@@ -1607,7 +1613,7 @@ def create_attn_components(
     logical_plan = None
     if server_args.mapping.has_pp:
         logical_plan = spec.memory_plan
-        spec = _narrow_spec_for_pp(spec, layer_ownership)
+        spec = _narrow_spec_for_pp(spec, layer_ownership, device=config.device)
         target_spec = dataclasses.replace(target_spec, memory_plan=spec.memory_plan)
         if draft_view_spec is not None:
             draft_view_spec = dataclasses.replace(
