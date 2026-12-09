@@ -37,38 +37,100 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pipeline:
-    # test/ci/npu/manifest.json selects the operator tests.
+  plan:
+    # test/ci/npu/manifest.json selects the operator tests, and plan.py's NPU
+    # model paths select the model tests.
     # Fork pull_request runs do not receive repository configuration variables.
     if: |
       (github.repository == 'lightseekorg/tokenspeed' ||
        (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
         vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
       github.event.deleted != true
-    uses: ./.github/workflows/ci-pipeline.yml
-    with:
-      runner_group: npu
-      stages: unit-test
-      executor: npu
-      selector: npu-manifest
-    secrets: inherit
+    runs-on: ubuntu-latest
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: 1
+    outputs:
+      install_tokenspeed_mla_from_source: ${{ steps.plan.outputs.install_tokenspeed_mla_from_source }}
+      unit_test_matrix: ${{ steps.plan.outputs.unit_test_matrix }}
+      unit_test_has_tasks: ${{ steps.plan.outputs.unit_test_has_tasks }}
+      model_test_matrix: ${{ steps.plan.outputs.model_test_matrix }}
+      model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
+      - name: Install plan dependency
+        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+        # index, which strict pip>=22 refuses to parse. Retry a few times.
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Test the NPU change selection
+        run: python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py
+
+      - name: Plan tasks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 test/ci_system/plan.py --runner-group npu --stages unit-test model-test
+          --selector npu --model-multi-node exclude
+
+  unit-test:
+    needs: plan
+    if: needs.plan.outputs.unit_test_has_tasks == 'true'
+    uses: ./.github/workflows/ci-run-npu.yml
+    with:
+      matrix: ${{ needs.plan.outputs.unit_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+      checkout_ref: ${{ github.sha }}
+      timeout_minutes: 60
+
+  model-test:
+    needs: [plan, unit-test]
+    if: |
+      !cancelled() &&
+      needs.plan.outputs.model_test_has_tasks == 'true' &&
+      (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true')
+    uses: ./.github/workflows/ci-run-npu.yml
+    with:
+      matrix: ${{ needs.plan.outputs.model_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+      checkout_ref: ${{ github.sha }}
+
+  # The default-branch ruleset requires a check named `finish`. A stage that
+  # has tasks must succeed; a stage without tasks may only be skipped.
   finish:
     if: |
       always() &&
-      (github.repository == 'lightseekorg/tokenspeed' ||
-       (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
-        vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
-      github.event.deleted != true
-    needs: pipeline
+      ((github.repository == 'lightseekorg/tokenspeed' ||
+         (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
+          vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
+        github.event.deleted != true)
+    needs: [plan, unit-test, model-test]
     runs-on: ubuntu-latest
     steps:
       - name: Finish
         env:
-          PIPELINE_RESULT: ${{ needs.pipeline.result }}
+          PLAN: ${{ needs.plan.result }}
+          UNIT_TEST: ${{ needs.plan.outputs.unit_test_has_tasks }}:${{ needs.unit-test.result }}
+          MODEL_TEST: ${{ needs.plan.outputs.model_test_has_tasks }}:${{ needs.model-test.result }}
         run: |
-          if [[ "$PIPELINE_RESULT" != "success" && "$PIPELINE_RESULT" != "skipped" ]]; then
-            echo "PR Test did not finish successfully: pipeline result=$PIPELINE_RESULT"
+          if [[ "$PLAN" != success && "$PLAN" != skipped ]]; then
+            echo "plan did not finish successfully: result=$PLAN"
             exit 1
           fi
+          for stage in UNIT_TEST MODEL_TEST; do
+            expected=${!stage%%:*}
+            result=${!stage#*:}
+            if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then
+              echo "$stage did not finish successfully: has_tasks=$expected result=$result"
+              exit 1
+            fi
+          done
           echo "PR Test finished."

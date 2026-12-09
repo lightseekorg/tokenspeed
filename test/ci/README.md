@@ -455,16 +455,17 @@ not enter default CI matrices.
 
 Each vendor PR workflow starts with a job that classifies the changed files
 with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
-matrix jobs when nothing requires that runner group. The per-commit test
-workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
-`NVIDIA GB300 Nightly Tests`, call the shared
-`.github/workflows/ci-pipeline.yml`, whose `plan` job runs
-`test/ci_system/plan.py --runner-group <group>`; those two have their own
-`scan` job. The pipeline's stage jobs run the tasks
-on ARC runner pods (`ci-run-arc.yml`), Ascend NPU runners
-(`ci-run-npu.yml`), or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
-The Ascend workflows select with their own NPU manifest instead of the rules
-below. The first matching rule decides (`ci_path_filter.py` holds the full
+matrix jobs when nothing requires that runner group. Each per-commit test
+workflow, except the disabled `NVIDIA ARM Tests` and the scheduled
+`NVIDIA GB300 Nightly Tests` (which have their own `scan` job), defines its
+own jobs: a `plan` job that runs
+`test/ci_system/plan.py --runner-group <group>`, one job per stage (such as
+`unit-test` and `model-test`), and a `finish` job. A `model-test` job waits for
+the workflow's unit tests. The stage jobs run the tasks on ARC runner pods
+(`ci-run-arc.yml`), Ascend NPU runners (`ci-run-npu.yml`), or the GB200 and
+GB300 Slurm clusters (`ci-run-slurm.yml`). `Ascend NPU Tests` selects its
+operator tests with the NPU manifest and its model tests with plan.py's NPU
+model paths instead of the rules below. The first matching rule decides (`ci_path_filter.py` holds the full
 lists):
 
 - Markdown files require no runner group.
@@ -852,9 +853,10 @@ thresholds.
 
 It runs automatically for relevant pushes to `main` and non-draft,
 same-repository pull requests. Manual dispatch selects the `manual` trigger.
-The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The shared
-pipeline does not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS` to its Slurm
-executor, so the Kubernetes `gb200` exclusion does not disable these tasks. Closing a PR cancels its run.
+The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The GB200 and
+GB300 workflows do not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS`, so the
+Kubernetes `gb200` exclusion does not disable these tasks. Their model tests
+wait for their unit tests. Closing a PR cancels its run.
 The approved-PR and latest-main retry workflows also cover this workflow.
 
 `Slurm Dispatch` includes `slurm-gb200-4gpu` in its default bulk runners.

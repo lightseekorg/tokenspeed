@@ -16,7 +16,6 @@ on:
       - "tokenspeed-scheduler/**"
       - "test/**"
       - ".github/workflows/nvidia-b200-tests.yml"
-      - ".github/workflows/ci-pipeline.yml"
       - ".github/workflows/ci-run-arc.yml"
       - ".github/workflows/run-ut-pack.yml"
       - ".github/workflows/run-slurm-ut-pack.yml"
@@ -55,42 +54,157 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pipeline:
+  plan:
     # Run for pull requests, or for push/manual events in the official
     # repository or a repository whose full name matches TOKENSPEED_CI_REPOSITORY.
     if: |
       github.event_name == 'pull_request' ||
       github.repository == 'lightseekorg/tokenspeed' ||
       github.repository == vars.TOKENSPEED_CI_REPOSITORY
-    uses: ./.github/workflows/ci-pipeline.yml
+    runs-on: ubuntu-latest
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: 1
+    outputs:
+      install_tokenspeed_mla_from_source: ${{ steps.plan.outputs.install_tokenspeed_mla_from_source }}
+      unit_test_matrix: ${{ steps.plan.outputs.unit_test_matrix }}
+      unit_test_has_tasks: ${{ steps.plan.outputs.unit_test_has_tasks }}
+      gb200_unit_test_matrix: ${{ steps.plan.outputs.gb200_unit_test_matrix }}
+      gb200_unit_test_has_tasks: ${{ steps.plan.outputs.gb200_unit_test_has_tasks }}
+      model_test_matrix: ${{ steps.plan.outputs.model_test_matrix }}
+      model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install plan dependency
+        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+        # index, which strict pip>=22 refuses to parse. Retry a few times.
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Check idle Slurm dispatchers
+        id: dispatchers
+        if: >-
+          (vars.TOKENSPEED_CI_UT_PACK_GB300_FALLBACK != 'false' || vars.TOKENSPEED_CI_UT_PACK_B200_FALLBACK == 'true') &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.TOKENSPEED_CI_RUNNER_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Read runner availability before jobs enter either dispatcher queue.
+          # Keep the runner-read token out of checked-out Python code.
+          [ -n "$GH_TOKEN" ] || exit 1
+          timeout 30 gh api "orgs/$GITHUB_REPOSITORY_OWNER/actions/runners?per_page=100" \
+            --paginate --jq '.runners[] | select(.status == "online" and .busy == false) | .labels[].name' \
+            > "$RUNNER_TEMP/idle-dispatcher-labels"
+          for cluster in gb200 gb300; do
+            label=slurm-dispatch
+            [ "$cluster" != gb300 ] || label=slurm-dispatch-gb300
+            count=$(grep -cx "$label" "$RUNNER_TEMP/idle-dispatcher-labels" || true)
+            echo "$cluster=$count" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Plan tasks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: h100,b300,${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+          TOKENSPEED_B200_RUNNER_LABEL: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL || 'b200v2' }}
+          # Fork code retains the existing ARC route; it cannot reach Slurm.
+          UT_1GPU_BACKEND: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.ut_1gpu_backend != 'repository' && inputs.ut_1gpu_backend || vars.TOKENSPEED_CI_1GPU_UT_BACKEND || 'b200') || 'b200' }}
+          UT_2GPU_BACKEND: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.ut_2gpu_backend != 'repository' && inputs.ut_2gpu_backend || vars.TOKENSPEED_CI_2GPU_UT_BACKEND || 'b200') || 'b200' }}
+          GB200_DISPATCHERS: ${{ steps.dispatchers.outputs.gb200 || '0' }}
+          GB300_DISPATCHERS: ${{ vars.TOKENSPEED_CI_UT_PACK_GB300_FALLBACK != 'false' && steps.dispatchers.outputs.gb300 || '0' }}
+          B200_FALLBACK: ${{ vars.TOKENSPEED_CI_UT_PACK_B200_FALLBACK == 'true' }}
+        run: >-
+          python3 test/ci_system/plan.py --runner-group nvidia-x86 --stages unit-test model-test
+          --selector path-filter --model-multi-node exclude
+          --ut-backend-1gpu "$UT_1GPU_BACKEND" --ut-backend-2gpu "$UT_2GPU_BACKEND"
+          --gb200-dispatchers "$GB200_DISPATCHERS" --gb300-dispatchers "$GB300_DISPATCHERS"
+          --b200-fallback "$B200_FALLBACK"
+
+  unit-test:
+    needs: plan
+    if: needs.plan.outputs.unit_test_has_tasks == 'true'
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
-      runner_group: nvidia-x86
-      stages: unit-test model-test
+      matrix: ${{ needs.plan.outputs.unit_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
       b200_runner_label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL || 'b200v2' }}
-      excluded_runner_labels: h100,b300
-      model_timeout_minutes: 120
-      # Fork code retains the existing ARC route; it cannot reach Slurm.
-      ut_1gpu_backend: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.ut_1gpu_backend != 'repository' && inputs.ut_1gpu_backend || vars.TOKENSPEED_CI_1GPU_UT_BACKEND || 'b200') || 'b200' }}
-      ut_2gpu_backend: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.ut_2gpu_backend != 'repository' && inputs.ut_2gpu_backend || vars.TOKENSPEED_CI_2GPU_UT_BACKEND || 'b200') || 'b200' }}
     secrets: inherit
 
+  packed-unit-test:
+    name: ${{ matrix.name }} (packed UT)
+    needs: plan
+    if: |
+      needs.plan.outputs.gb200_unit_test_has_tasks == 'true' &&
+      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.gb200_unit_test_matrix || '{"include":[]}') }}
+    uses: ./.github/workflows/run-ut-pack.yml
+    with:
+      name: ${{ matrix.name }}
+      tasks: ${{ toJSON(matrix.tasks) }}
+      try_gb200: ${{ matrix.try_gb200 }}
+      try_gb300: ${{ matrix.try_gb300 }}
+      try_b200: ${{ matrix.try_b200 }}
+      b200_matrix: ${{ toJSON(matrix.b200_matrix) }}
+      b200_runner_label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL || 'b200v2' }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+  model-test:
+    needs: [plan, unit-test, packed-unit-test]
+    if: |
+      !cancelled() &&
+      needs.plan.outputs.model_test_has_tasks == 'true' &&
+      (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true') &&
+      (needs.packed-unit-test.result == 'success' || needs.plan.outputs.gb200_unit_test_has_tasks != 'true')
+    uses: ./.github/workflows/ci-run-arc.yml
+    with:
+      matrix: ${{ needs.plan.outputs.model_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+      b200_runner_label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL || 'b200v2' }}
+      timeout_minutes: 120
+    secrets: inherit
+
+  # The default-branch ruleset requires a check named `finish`. A stage that
+  # has tasks must succeed; a stage without tasks may only be skipped.
   finish:
     if: |
       always() &&
-      (
-        github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' ||
         github.repository == 'lightseekorg/tokenspeed' ||
-        github.repository == vars.TOKENSPEED_CI_REPOSITORY
-      )
-    needs: pipeline
+        github.repository == vars.TOKENSPEED_CI_REPOSITORY)
+    needs: [plan, unit-test, packed-unit-test, model-test]
     runs-on: ubuntu-latest
     steps:
       - name: Finish
         env:
-          PIPELINE_RESULT: ${{ needs.pipeline.result }}
+          PLAN: ${{ needs.plan.result }}
+          UNIT_TEST: ${{ needs.plan.outputs.unit_test_has_tasks }}:${{ needs.unit-test.result }}
+          PACKED_UNIT_TEST: ${{ needs.plan.outputs.gb200_unit_test_has_tasks }}:${{ needs.packed-unit-test.result }}
+          MODEL_TEST: ${{ needs.plan.outputs.model_test_has_tasks }}:${{ needs.model-test.result }}
         run: |
-          if [[ "$PIPELINE_RESULT" != "success" && "$PIPELINE_RESULT" != "skipped" ]]; then
-            echo "PR Test did not finish successfully: pipeline result=$PIPELINE_RESULT"
+          if [[ "$PLAN" != success && "$PLAN" != skipped ]]; then
+            echo "plan did not finish successfully: result=$PLAN"
             exit 1
           fi
+          for stage in UNIT_TEST PACKED_UNIT_TEST MODEL_TEST; do
+            expected=${!stage%%:*}
+            result=${!stage#*:}
+            if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then
+              echo "$stage did not finish successfully: has_tasks=$expected result=$result"
+              exit 1
+            fi
+          done
           echo "PR Test finished."

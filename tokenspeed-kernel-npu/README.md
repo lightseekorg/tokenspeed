@@ -144,7 +144,7 @@ The automated [operator CI](../docs/npu-operator-ci.md) currently selects
 performance is recorded without a latency threshold. It is not the full pytest
 suite above.
 
-The separate [model workflow](../.github/workflows/ascend-npu-model-tests.yml)
+The `model-test` job of the same [workflow](../.github/workflows/ascend-npu-tests.yml)
 runs [Qwen3-0.6B GSM8K](../test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml):
 one NPU, BF16, eager prefill and decode, greedy sampling, and a pre-staged local
 checkpoint. It evaluates 100 examples with thinking disabled, four concurrent
