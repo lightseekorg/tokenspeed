@@ -111,9 +111,9 @@ by side on a busy host.
 
 The Ergo accuracy tasks evaluate all 1,319 questions in the GSM8K test split
 using four examples, greedy non-thinking generation and a 1,024-token output
-limit. MXFP4 with DSpark runs on eight B200s for model changes. The target-only
-task is available by manual dispatch. For BF16, Slurm Dispatch runs the target
-with or without DSpark on four nodes with four GB200 GPUs each. Select the
+limit. Both MXFP4 tasks run by manual dispatch on eight B200s. For BF16, Slurm
+Dispatch runs the target with or without DSpark on four nodes with four GB200
+GPUs each. Select the
 `slurm` trigger and the `slurm-gb200-4node-4gpu` runner. Each task saves the
 predictions, per-question reviews and score under
 `.ci-artifacts/published/evalscope-results`.
