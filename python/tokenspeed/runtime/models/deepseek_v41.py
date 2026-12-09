@@ -2169,6 +2169,16 @@ class DeepseekV41Attention(nn.Module):
         the encoder has already written.
         """
         backend = ctx.attn_backend
+        if decoder_view is not None and backend.prefill_stage is None:
+            return self._forward_split_prefill(
+                positions,
+                hidden_states,
+                ctx,
+                reduce_output,
+                hidden_codes,
+                hidden_scales,
+                decoder_source=True,
+            )
         if decoder_view is not None or (
             self.fused_q_weight is not None
             and isinstance(backend, DeepseekV41AttentionBackend)
@@ -2190,6 +2200,7 @@ class DeepseekV41Attention(nn.Module):
                 reduce_output,
                 hidden_codes,
                 hidden_scales,
+                decoder_source=False,
             )
 
         # An unprepared CED source narrows between the stage graphs. Other
@@ -2383,33 +2394,50 @@ class DeepseekV41Attention(nn.Module):
     def _splits_prefill_attention(self, ctx: ForwardContext, hidden) -> bool:
         """Whether a prefill capture keeps only this layer's attention core eager.
 
-        Without the fused prefill stage (attention TP above 1), the whole
-        attention would otherwise run as one eager break.
+        Without the fused prefill stage (for example under attention TP
+        above 1), the whole attention would otherwise run as one eager break.
         """
-        backend = ctx.attn_backend
-        platform = current_platform()
         return (
             is_breakable_capture_active()
             and ctx.forward_mode.is_extend_or_mixed()
             and ctx.query_shard is None
             and not self._uses_fused_attention(ctx)
             and self.layer_id != self.ced_decoder_start
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape[0] > 0
+            and self.split_prefill_supported(ctx.attn_backend)
+        )
+
+    def split_prefill_supported(self, backend) -> bool:
+        """Whether _forward_split_prefill serves this layer on ``backend``."""
+        platform = current_platform()
+        return (
+            self.fused_q_weight is None
             and self.mapping.attn.kvp_size == 1
             and isinstance(backend, DeepseekV41AttentionBackend)
             and len(backend.spec.indexer_query_group) == 1
             and len(backend.spec.attention_query_group) == 1
-            and hidden.is_cuda
-            and hidden.dtype == torch.bfloat16
-            and hidden.shape[0] > 0
             and (self.head_dim, self.rotary_emb.dim) == (512, 64)
             and (platform.is_cdna4 or platform.is_cdna5)
             and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
         )
 
     def _forward_split_prefill(
-        self, positions, hidden, ctx, reduce_output, hidden_codes, hidden_scales
+        self,
+        positions,
+        hidden,
+        ctx,
+        reduce_output,
+        hidden_codes,
+        hidden_scales,
+        decoder_source,
     ):
-        """Capture the token-local projections around an eager attention core."""
+        """Capture the token-local projections around an eager attention core.
+
+        ``decoder_source`` runs the CED source on the decoder's retained rows;
+        the encoder already wrote its global KV.
+        """
         qkv = self._project_qkv(hidden, hidden_codes, hidden_scales)
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
         indexer = self.indexer
@@ -2444,15 +2472,39 @@ class DeepseekV41Attention(nn.Module):
                 precomputed_weights=None,
             )
         out = self._prefill_attention_core(
-            hidden, q, swa, index_q, index_weights, ctx
+            hidden, q, swa, index_q, index_weights, ctx, decoder_source
         )
         return self._project_output(out, positions, reduce_output)
 
     @break_point
-    def _prefill_attention_core(self, hidden, q, swa, index_q, index_weights, ctx):
+    def _write_source_kv(self, hidden, ctx):
+        """Write the CED source's global KV for every live encoder row."""
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        meta = backend.query_metadata(mode)
+        live = meta.positions.numel()
+        if mode.is_idle() or live == 0:
+            return
+        self._write_global_kv(
+            hidden[:live],
+            meta.positions,
+            meta.request_indices,
+            backend,
+            mode,
+            key_rows=None,
+            precomputed_latent=None,
+        )
+
+    @break_point
+    def _prefill_attention_core(
+        self, hidden, q, swa, index_q, index_weights, ctx, decoder_source
+    ):
         """Write the live rows' cache entries, then select and attend."""
         backend, mode = ctx.attn_backend, ctx.forward_mode
-        meta = _row_plan(self.layer_id, self.ced_decoder_start, ctx).source
+        meta = (
+            backend.decoder_view().metadata
+            if decoder_source
+            else _row_plan(self.layer_id, self.ced_decoder_start, ctx).source
+        )
         positions, requests = meta.positions, meta.request_indices
         live = positions.numel()
         hidden, q, swa, index_q, index_weights = slice_to_real_tokens(
@@ -2460,15 +2512,16 @@ class DeepseekV41Attention(nn.Module):
         )
         if mode.is_idle() or live == 0:
             return q[:0]
-        self._write_global_kv(
-            hidden,
-            positions,
-            requests,
-            backend,
-            mode,
-            key_rows=None,
-            precomputed_latent=None,
-        )
+        if not decoder_source:
+            self._write_global_kv(
+                hidden,
+                positions,
+                requests,
+                backend,
+                mode,
+                key_rows=None,
+                precomputed_latent=None,
+            )
         if index_q is not None and not backend.indexer_needs_scores(
             self.layer_id, positions, requests, mode
         ):
@@ -2548,6 +2601,9 @@ class DeepseekV41Attention(nn.Module):
     def write_prefill_kv(self, hidden, ctx):
         """Publish live global and index K using the encoder stage's write slots."""
         stage = ctx.attn_backend.prefill_stage
+        if stage is None:
+            self._write_source_kv(hidden, ctx)
+            return
         self._write_global_kv(
             hidden,
             stage.positions[: hidden.shape[0]],
@@ -4651,19 +4707,28 @@ class DeepseekV41Model(nn.Module):
     def _decoder_starts_at_source(self, ctx: ForwardContext) -> bool:
         """Encoder and decoder must agree on this entry regardless of bucket size."""
         backend = ctx.attn_backend
-        if (
-            not isinstance(backend, DeepseekV41AttentionBackend)
-            or backend.prefill_stage is None
-            or self.ced_decoder_start == len(self.layers)
-        ):
+        if not isinstance(
+            backend, DeepseekV41AttentionBackend
+        ) or self.ced_decoder_start == len(self.layers):
             return False
         source = self.layers[self.ced_decoder_start]
+        if source.engram is not None or source.attn.compress_ratio != 1:
+            return False
+        if backend.prefill_stage is not None:
+            return (
+                source.attn.fused_q_weight is not None
+                and self.mapping.attn.tp_size == 1
+                and self.mapping.dense.tp_size == self.mapping.moe.tp_size == 1
+            )
+        # Attention TP: the decoder graph runs the source on the retained rows
+        # through the split prefill attention.
         return (
-            source.engram is None
-            and source.attn.fused_q_weight is not None
-            and source.attn.compress_ratio == 1
-            and self.mapping.attn.tp_size == 1
-            and self.mapping.dense.tp_size == self.mapping.moe.tp_size == 1
+            not global_server_args_dict["disable_prefill_graph"]
+            and ctx.forward_mode.is_extend_or_mixed()
+            and ctx.query_shard is None
+            and not self.mapping.attn.has_dp
+            and self.mapping.attn.tp_size > 1
+            and source.attn.split_prefill_supported(backend)
         )
 
     def encoder_forward(
