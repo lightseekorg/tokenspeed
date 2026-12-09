@@ -508,19 +508,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     MONOKERNEL_ATTENTION_LAYER_CLS = Qwen4ExpMonokernelAttentionDecoderLayer
     MONOKERNEL_LINEAR_LAYER_CLS = Qwen4ExpMonokernelLinearDecoderLayer
 
-    def decoder_layer_cls(self, layer_type: str) -> type:
-        if not self._decode_monokernel():
-            return super().decoder_layer_cls(layer_type)
-        return {
-            "attention": self.MONOKERNEL_ATTENTION_LAYER_CLS,
-            "linear_attention": self.MONOKERNEL_LINEAR_LAYER_CLS,
-        }[layer_type]
-
-    def _decode_monokernel(self) -> bool:
-        """Whether the layers are the monokernel classes
-        (``--decode-monokernel``)."""
-        return self.config.decode_monokernel
-
     def __init__(
         self,
         config: Qwen4ExpTextConfig,

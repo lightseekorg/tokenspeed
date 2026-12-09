@@ -90,9 +90,15 @@ from tokenspeed.runtime.model_loader.weight_utils import (
 from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
 from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
+from tokenspeed.runtime.models.monokernel import MonokernelState
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeMLP,
     Qwen3_5MoeSparseMoeBlock,
+)
+from tokenspeed.runtime.models.qwen3_5_monokernel import (
+    AttentionMonokernelLayer,
+    DeltaMonokernelLayer,
+    enable_decode_monokernels,
 )
 from tokenspeed.runtime.models.qwen3_vision import Qwen3VLMoeVisionModel
 from tokenspeed.runtime.models.utils import validate_attention_partition
@@ -1160,20 +1166,47 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         )
 
 
+class Qwen3_5MonokernelLinearDecoderLayer(
+    DeltaMonokernelLayer, Qwen3_5LinearDecoderLayer
+):
+    """Qwen3.5 GDN layer whose decode steps run as its monokernel's launches."""
+
+
+class Qwen3_5MonokernelAttentionDecoderLayer(
+    AttentionMonokernelLayer, Qwen3_5AttentionDecoderLayer
+):
+    """Qwen3.5 attention layer whose decode steps run as its monokernel's
+    launches."""
+
+
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
 
     ATTENTION_LAYER_CLS: type = Qwen3_5AttentionDecoderLayer
     LINEAR_LAYER_CLS: type = Qwen3_5LinearDecoderLayer
+    # The layer classes with --decode-monokernel.
+    MONOKERNEL_ATTENTION_LAYER_CLS: type = Qwen3_5MonokernelAttentionDecoderLayer
+    MONOKERNEL_LINEAR_LAYER_CLS: type = Qwen3_5MonokernelLinearDecoderLayer
 
     def decoder_layer_cls(self, layer_type: str) -> type:
         """The decoder layer class that ``make_layers`` builds for a layer of
         ``layer_type`` (an entry of ``config.layers_block_type``). A model
-        overrides it to build another implementation of the layer."""
+        overrides the class attributes to build another implementation of
+        the layer."""
+        if self._decode_monokernel():
+            return {
+                "attention": self.MONOKERNEL_ATTENTION_LAYER_CLS,
+                "linear_attention": self.MONOKERNEL_LINEAR_LAYER_CLS,
+            }[layer_type]
         return {
             "attention": self.ATTENTION_LAYER_CLS,
             "linear_attention": self.LINEAR_LAYER_CLS,
         }[layer_type]
+
+    def _decode_monokernel(self) -> bool:
+        """Whether the layers are the monokernel classes
+        (``--decode-monokernel``)."""
+        return self.config.decode_monokernel
 
     def __init__(
         self,
@@ -1233,6 +1266,9 @@ class Qwen3_5ForCausalLM(nn.Module):
 
         # Final normalization
         self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # The state that the monokernel layers share, set after loading by
+        # enable_decode_monokernels. None with the regular layers.
+        self.monokernel_state: MonokernelState | None = None
 
         # For DFLASH speculative decoding: set of layer indices whose
         # *input* hidden states are captured. Populated by
@@ -1271,6 +1307,8 @@ class Qwen3_5ForCausalLM(nn.Module):
             residual = None
 
         aux_hidden_states = [] if self.layers_to_capture else None
+        if self.monokernel_state is not None:
+            self.monokernel_state.start_step()
 
         # Pass through decoder layers
         for layer_idx in range(len(self.layers)):
@@ -1304,6 +1342,8 @@ class Qwen3_5ForCausalLM(nn.Module):
                     residual + input_deepstack_embeds[:, sep : sep + self.hidden_size]
                 )
 
+        if self.monokernel_state is not None:
+            self.monokernel_state.finish_step()
         # Apply final normalization with optional allreduce fusion
         hidden_states, _ = layer.comm_manager.final_norm(
             hidden_states, residual, ctx, self.norm
@@ -1585,6 +1625,9 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
         self, weights: Iterable[tuple[str, torch.Tensor]], **kwargs: Any
     ) -> set[str]:
         return super().load_weights(self._rename_checkpoint_weights(weights), **kwargs)
+
+    def post_quant_warmup(self) -> None:
+        enable_decode_monokernels(self.model)
 
     def _rename_checkpoint_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]

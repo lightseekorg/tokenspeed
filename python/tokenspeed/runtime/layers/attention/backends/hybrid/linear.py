@@ -211,6 +211,11 @@ class HybridLinearAttnBackend(AttentionBackend):
     def reads_fp8_kv_scales(self, layer):
         return self._backend_for_layer(layer.layer_id).reads_fp8_kv_scales(layer)
 
+    def decode_kv_view(self, layer, token_to_kv_pool):
+        return self._backend_for_layer(layer.layer_id).decode_kv_view(
+            layer, token_to_kv_pool
+        )
+
     def query_dtype(self, layer, forward_mode, activation):
         return self._backend_for_layer(layer.layer_id).query_dtype(
             layer, forward_mode, activation
