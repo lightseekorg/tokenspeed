@@ -39,6 +39,7 @@ from tokenspeed.runtime.execution.types import (
     StopCriteria,
 )
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+from tokenspeed.runtime.utils import is_pin_memory_available
 
 
 def _stacked_view(tables: Sequence[torch.Tensor]) -> torch.Tensor | None:
@@ -377,7 +378,9 @@ class RuntimeStates:
         device_tokens = torch.tensor(
             list(itertools.chain.from_iterable(seeds.tokens)),
             dtype=torch.int32,
-            pin_memory=torch.device(self.device).type != "cpu",
+            pin_memory=(
+                torch.device(self.device).type != "cpu" and is_pin_memory_available()
+            ),
         ).to(self.device, non_blocking=True)
         offset = 0
         draft = self.draft_request_token_history_ids
@@ -511,7 +514,7 @@ class RuntimeStates:
         ]
         if not changed:
             return None
-        pin = torch.device(self.device).type == "cuda"
+        pin = torch.device(self.device).type != "cpu" and is_pin_memory_available()
         slots = torch.tensor(
             [request_pool_indices[i] for i in changed],
             dtype=torch.int64,

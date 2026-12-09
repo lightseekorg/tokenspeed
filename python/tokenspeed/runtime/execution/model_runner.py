@@ -769,6 +769,8 @@ class ModelRunner:
                     peer_checkpoint_id = loaded_peer_checkpoint_id(
                         loader.checkpoint_sources, self.server_args, load_format
                     )
+                if self.mapping.moe_weight_sharing_size is not None and rejected:
+                    raise ValueError(non_unit_kv_scale_message(rejected))
             if consumed == 0:
                 return False, (
                     f"no checkpoint tensors found at {model_path!r}; "
