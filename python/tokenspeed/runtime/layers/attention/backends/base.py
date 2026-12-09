@@ -212,6 +212,12 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def replay_retirement_enabled(self) -> bool:
+        """Whether the host must order request-exit replay before cache reuse."""
+        return any(
+            backend.replay_retirement_enabled() for backend in self.child_backends()
+        )
+
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
     ) -> None:

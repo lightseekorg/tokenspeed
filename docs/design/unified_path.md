@@ -3138,8 +3138,9 @@ reserved write extent. The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
-`--enable-deferred-gdn-state` opts NVIDIA BF16 K128/V128 chain T4 verify into
-accepted recurrent replay at the next layer's WY read. Convolution still
+`--enable-deferred-gdn-state` enables single-round replay for NVIDIA BF16
+K128/V128 chain T4 verify when no history capacity is set. The next verify's
+WY read replays the accepted update. Convolution still
 commits during acceptance. Token and KV frontiers advance normally; pending
 recurrent state is a separate fact, never an artificially shortened frontier.
 
@@ -3175,6 +3176,8 @@ that would remove the opportunity to share the next WY state read. The runtime
 retires replay before consumers use the live state
 ([Deferred recurrent state](scheduler.md#deferred-recurrent-state)).
 
+Both replay modes advertise request-exit writeback through the backend so
+the host retires pending records before cache reuse.
 At a request exit, the device looks up the affected slots in the same records
 to select replay for writeback. The pinned slot
 uploads remain alive through the completion event. All metadata stages,
@@ -3183,7 +3186,7 @@ before serving. Pipeline-parallel execution commits immediately.
 
 ### Retained GDN history
 
-`--gdn-history-capacity` extends deferred replay across verify rounds. The
+`--linear-attn-history-capacity` selects replay across verify rounds. The
 same slot and page ownership checks select each row's accepted prefix.
 Each verify layer applies that prefix to the current query and key products
 of the dense checkpoint and appends its candidates in FP32. Acceptance

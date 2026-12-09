@@ -2133,7 +2133,7 @@ class HostBootstrap:
                 replica_memory_transitions=replica_memory_transitions,
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
-                defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                defer_recurrent_state=device.specs.replay_retirement_enabled,
                 draft_layer_offset=(
                     specs.expert_rebalance.num_layers
                     if specs.draft_expert_rebalance is not None

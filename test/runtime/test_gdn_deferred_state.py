@@ -306,8 +306,12 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot(history_capacity):
     assert pending.records[3, 2].item() == 4
 
 
-@pytest.mark.parametrize("history_capacity", [None, 9])
-def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
+@pytest.mark.parametrize(
+    "single_round, history_capacity", [(True, None), (False, 9), (True, 9)]
+)
+def test_deferred_workspace_budget_matches_owned_storage(
+    single_round, history_capacity
+):
     from dataclasses import replace
     from test.runtime.test_gdn_state_paging import _mamba_config_pair
 
@@ -322,7 +326,7 @@ def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
     )
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    deferred = case(True, history_capacity)
+    deferred = case(single_round, history_capacity)
     pending = deferred.backend._pending_state
     metadata = deferred_gdn_metadata_bytes(
         layers=1, capacity=2, slot_count=pending.records.shape[0]
@@ -343,14 +347,18 @@ def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
         replay_ssm=True,
         draft_tree=False,
     )
-    linear = replace(config.component(LinearAttnConfig), num_v_heads=4)
+    linear = replace(
+        config.component(LinearAttnConfig),
+        num_v_heads=4,
+        history_capacity=history_capacity,
+    )
     spec = replace(spec, cache_layer_types=("linear_attention", "full_attention"))
     config = replace(config, components=(spec, linear), max_resident_requests=8)
     assert pending.records.shape[0] == 10  # eight resident slots plus two reserved
     args = ServerArgs(
         model="unused",
-        enable_deferred_gdn_state=True,
-        gdn_history_capacity=history_capacity,
+        enable_deferred_gdn_state=single_round,
+        linear_attn_history_capacity=history_capacity,
         mamba_ssm_dtype="bfloat16",
         speculative_algorithm="MTP" if history_capacity is not None else None,
         speculative_num_steps=3,
@@ -485,7 +493,7 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     scheduler.advance(decode_results.add_event(finish).add_event(abort))
     assert scheduler.active_lcm_blocks() == 0
 
-    value, reference = case(True, history_capacity), case(False)
+    value, reference = case(history_capacity is None, history_capacity), case(False)
     request_slots = decode.forward[0].request_pool_indices
     slots = torch.tensor(request_slots, device="cuda", dtype=torch.int32)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
@@ -522,7 +530,9 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     executor = Executor(value.backend, torch.cuda.Stream(), torch.cuda.current_stream())
     executor.execution_stream.wait_stream(executor.default_stream)
     handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
-    plane = _data_plane(handle, defer_recurrent_state=True)
+    plane = _data_plane(
+        handle, defer_recurrent_state=value.backend.replay_retirement_enabled()
+    )
     rids = [request.request_id for request in requests]
     plane.admit(
         [
