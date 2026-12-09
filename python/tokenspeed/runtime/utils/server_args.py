@@ -54,6 +54,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
+from tokenspeed.runtime.models.engram_group_store import tcp_store_address
 from tokenspeed.runtime.moe.dispatch_algorithm import (
     EP_DISPATCH_ALGORITHMS,
     STATIC_EP_DISPATCH_ALGORITHMS,
@@ -3864,6 +3865,9 @@ class ServerArgs:
                 raise ValueError(
                     "Ascend Engram shards use the device process group and NPU HBM"
                 )
+        if self.engram_group_store is not None:
+            # Reject malformed tcp://HOST:PORT before the model starts loading.
+            tcp_store_address(self.engram_group_store)
         if self.engram_group_size < self.mapping.world_size:
             raise ValueError(
                 "Engram group size must include all GPUs of the participating engines"
@@ -3874,9 +3878,13 @@ class ServerArgs:
             raise ValueError(
                 "Engram group shards are immutable and stay mapped while peers serve"
             )
-        if self.load_format not in ("auto", "safetensors", "dummy"):
+        # Apart from dummy weights, each format loads only this rank's Engram
+        # table rows: the safetensors paths use get_slice, and runai_streamer
+        # range-reads those rows from object-store checkpoints.
+        if self.load_format not in ("auto", "safetensors", "runai_streamer", "dummy"):
             raise ValueError(
-                "Engram group shards require safetensors, auto or dummy loading"
+                "Engram group shards require safetensors, auto, runai_streamer "
+                "or dummy loading"
             )
         if (
             self.engram_host_table_layout != "auto"
@@ -5597,7 +5605,10 @@ class ServerArgs:
         parser.add_argument(
             "--engram-group-store",
             default=ServerArgs.engram_group_store,
-            help="Fresh shared directory for the Engram group startup rendezvous.",
+            help="Startup rendezvous of the Engram group, fresh for each launch: "
+            "tcp://HOST:PORT of a store served by `python -m "
+            "tokenspeed.runtime.models.engram_group_store --serve HOST:PORT`, or "
+            "a directory on a filesystem every worker sees.",
         )
         parser.add_argument(
             "--engram-host-table-dir",

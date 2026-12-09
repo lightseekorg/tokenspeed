@@ -77,7 +77,6 @@ import time
 import weakref
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 from typing import TypeAlias
 
 import numpy as np
@@ -115,6 +114,7 @@ from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.models.engram_group_store import join_engram_group
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -717,7 +717,10 @@ class EngramGroup:
 
     Args:
         size: Total GPU processes in all participating engines.
-        store_path: A fresh directory visible to every process in this deployment.
+        store: Startup store, fresh for each launch: ``tcp://HOST:PORT`` of a
+            server started with ``python -m
+            tokenspeed.runtime.models.engram_group_store --serve HOST:PORT``,
+            or a directory visible to every process.
         device: Local CUDA device that reads the mapped rows.
         host: Allocate each shard in its local host NUMA node when true, HBM otherwise.
         timeout: Maximum wait for peers at one startup stage.
@@ -726,7 +729,7 @@ class EngramGroup:
     def __init__(
         self,
         size: int,
-        store_path: str,
+        store: str,
         device: torch.device,
         *,
         host: bool,
@@ -745,26 +748,7 @@ class EngramGroup:
         self.timeout = timeout
         # Retain the exporting tables until every peer has finished mapping and loading.
         self._loading_tables: list[torch.Tensor] = []
-        directory = Path(store_path)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        store_file = directory / "store"
-        if any(entry != store_file for entry in directory.iterdir()):
-            raise ValueError("Use a fresh, empty directory for each Engram group")
-        self.store = torch.distributed.FileStore(str(store_file), -1)
-        spec = json.dumps([size, host]).encode()
-        registered = self.store.compare_set("spec", b"", spec)
-        if registered != spec:
-            message = "Engram settings differ between peers (size or placement)"
-            # Wake members still waiting for a slot. An extra caller arriving
-            # after the group filled must not abort that group's weight load.
-            if self.store.add("next_rank", 0) < json.loads(registered)[0]:
-                self.store.compare_set("failure", b"", message.encode())
-            raise ValueError(message)
-        self.rank = self.store.add("next_rank", 1) - 1
-        if self.rank >= size:
-            raise RuntimeError(
-                "Engram group is full or stale. Use a fresh store path for each launch"
-            )
+        self.store, self.rank = join_engram_group(store, size, host, timeout)
         try:
             if not fabric_allocation_supported(self.device.index):
                 raise RuntimeError(
