@@ -603,7 +603,8 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
         partial = counters = C
     fp32_scales = A_scales.dtype == torch.float32
     # K128 FP8 operands need more per-wave state than one or two waves hold;
-    # distribute a full 64-square tile over four waves.
+    # distribute a full 64-square tile over four waves. The tuned configs
+    # already list the warps they run; this covers heuristic ones.
     if block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
         warps_m, warps_n = 2, 2
     gluon_mm_mxfp8_decode_gfx950[(num_tiles * split_k,)](
@@ -686,7 +687,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         32: (32, 32, 128, 2, 2, 6, 1, 8),
         64: (16, 64, 128, 1, 2, 6, 1, 8),
         128: (32, 64, 128, 1, 4, 6, 1, 8),
-        256: (64, 64, 128, 2, 1, 3, 1, 8),
+        256: (64, 64, 128, 2, 2, 3, 1, 8),
         512: (128, 64, 128, 4, 2, 4, 1, 8),
     },
     (1792, 5120): {
@@ -702,7 +703,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
         32: (16, 32, 256, 1, 2, 4, 1, 8),
         64: (32, 32, 256, 2, 1, 4, 1, 8),
         128: (64, 32, 256, 2, 1, 4, 1, 8),
-        256: (64, 64, 256, 1, 2, 4, 1, 8),
+        256: (64, 64, 256, 2, 2, 4, 1, 8),
         512: (128, 64, 256, 4, 1, 3, 1, 8),
     },
     (1536, 5120): {
