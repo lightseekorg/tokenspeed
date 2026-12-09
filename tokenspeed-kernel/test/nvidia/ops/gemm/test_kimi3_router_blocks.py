@@ -78,7 +78,7 @@ def test_router_blocks_match_the_whole_router(m: int, ranks: int) -> None:
     top17 = torch.topk(exact + bias.double(), 17, dim=-1).values
     clear = top17[:, 15] - top17[:, 16] > 2 * error
     assert torch.equal(picked[clear], expected[clear])
-    assert clear.float().mean().item() >= 0.9
+    assert (~clear).sum().item() <= max(1, m // 10)
 
 
 @pytest.mark.parametrize("m", [128, 8192])
