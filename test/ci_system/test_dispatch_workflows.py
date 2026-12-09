@@ -138,6 +138,9 @@ def test_amd_workflow_builds_architecture_matrices(
         sorted(paths),
         False,
         REPO_ROOT,
+        None,
+        None,
+        "exclude",
     )
     full = group in full_groups
     imports = group in import_groups
@@ -485,6 +488,33 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
         assert sorted(parts) == [(i, size) for i in range(size)], label
 
 
+@pytest.mark.parametrize(
+    ("event_name", "event", "raises"),
+    [
+        ("workflow_dispatch", {"inputs": {"trigger": "manual"}}, True),
+        ("pull_request", {"pull_request": {"number": 1, "draft": True}}, False),
+    ],
+)
+def test_plan_fails_when_an_external_selection_finds_no_task(event_name, event, raises):
+    arguments = (
+        "npu",
+        ["kernel-benchmark"],
+        event_name,
+        event,
+        [],
+        False,
+        REPO_ROOT,
+        None,
+        True,
+        "exclude",
+    )
+    if raises:
+        with pytest.raises(ValueError, match="has no task"):
+            plan.plan(*arguments)
+    else:
+        assert plan.plan(*arguments)["kernel_benchmark_has_tasks"] == "false"
+
+
 def test_amd_kernel_benchmarks_run_in_their_own_workflow():
     # AMD Tests keeps unit and model tests; the benchmark lives in a separate
     # workflow so it starts alongside unit tests and completes on its own.
@@ -525,6 +555,10 @@ def test_amd_kernel_benchmarks_run_in_their_own_workflow():
         "amd-mi450-tests.yml",
         "amd-kernel-benchmark.yml",
         "nvidia-b200-tests.yml",
+        "nvidia-gb200-tests.yml",
+        "nvidia-gb300-tests.yml",
+        "ascend-npu-tests.yml",
+        "ascend-npu-model-tests.yml",
     ],
 )
 @pytest.mark.parametrize(
@@ -556,17 +590,23 @@ def test_pipeline_finish_follows_the_pipeline_result(tmp_path, name, result, pas
         "amd-mi450-tests.yml",
         "amd-kernel-benchmark.yml",
         "nvidia-b200-tests.yml",
+        "nvidia-gb200-tests.yml",
+        "nvidia-gb300-tests.yml",
+        "ascend-npu-tests.yml",
+        "ascend-npu-model-tests.yml",
     ],
 )
 def test_pipeline_outputs_match_plan(monkeypatch, name):
     caller = load_yaml(REPO_ROOT / ".github/workflows" / name)["jobs"]["pipeline"]
-    stages = caller["with"]["stages"].split()
+    inputs = caller["with"]
+    stages = inputs["stages"].split()
+    executor = inputs.get("executor", "arc")
     routing = None
-    if "ut_1gpu_backend" in caller["with"]:
+    if "ut_1gpu_backend" in inputs:
         routing = plan.UnitTestRouting("gb200", "gb200", "b200v2", 1, 0, False)
     monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
     values = plan.plan(
-        caller["with"]["runner_group"],
+        inputs["runner_group"],
         stages,
         "workflow_dispatch",
         {"inputs": {"trigger": "manual"}},
@@ -574,6 +614,8 @@ def test_pipeline_outputs_match_plan(monkeypatch, name):
         False,
         REPO_ROOT,
         routing,
+        None if inputs.get("selector", "path-filter") == "path-filter" else True,
+        inputs.get("model_multi_node", "exclude"),
     )
     shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
     for key in values:
@@ -581,12 +623,16 @@ def test_pipeline_outputs_match_plan(monkeypatch, name):
     for key in (
         key[: -len("_has_tasks")] for key in values if key.endswith("_has_tasks")
     ):
-        job = shared[key.replace("_", "-")]
+        job_name = key.replace("_", "-")
+        if executor == "npu":
+            job_name = f"npu-{job_name}"
+        job = shared[job_name]
+        assert f"inputs.executor == '{executor}'" in job["if"]
         assert f"needs.plan.outputs.{key}_has_tasks == 'true'" in job["if"]
         assert f"needs.plan.outputs.{key}_matrix" in json.dumps(job)
         verify = shared["verify"]["steps"][0]["env"]
         assert f"needs.plan.outputs.{key}_has_tasks" in verify[key.upper()]
-        assert f"needs.{key.replace('_', '-')}.result" in verify[key.upper()]
+        assert f"needs.{job_name}.result" in verify[key.upper()]
 
 
 def test_kernel_benchmark_task_uses_shared_ci_contract():
@@ -1130,54 +1176,54 @@ def test_gb300_slurm_nightly_matrix_selects_all_nightly_kimi_k3_tasks(monkeypatc
 def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
     workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-gb300-tests.yml")
     triggers = workflow.get("on") or workflow.get(True)
-    submit = workflow["jobs"]["submit"]
-    scan_steps = workflow["jobs"]["scan"]["steps"]
-    gate = next(
-        step for step in scan_steps if step.get("name") == "Check trusted source"
-    )
-    matrix_step = next(step for step in scan_steps if step.get("id") == "matrix")
+    pipeline = workflow["jobs"]["pipeline"]
+    shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
+    executor = load_yaml(REPO_ROOT / ".github/workflows/ci-run-slurm.yml")["jobs"][
+        "submit"
+    ]
     submit_script = next(
         step["run"]
-        for step in submit["steps"]
-        if step.get("name") == "Submit and wait for GB300 Slurm task"
+        for step in executor["steps"]
+        if step.get("name") == "Submit and wait for Slurm task"
     )
     checkout = next(
-        step for step in submit["steps"] if step.get("name") == "Checkout dispatcher"
+        step for step in executor["steps"] if step.get("name") == "Checkout dispatcher"
     )
 
     assert set(triggers) == {"push", "pull_request"}
-    assert submit["name"] == "${{ matrix.name }}"
-    assert submit["runs-on"] == "slurm-dispatch-gb300"
+    assert pipeline["with"] == {
+        "runner_group": "nvidia-gb300-slurm",
+        "stages": "unit-test model-test",
+        "executor": "slurm",
+        "model_multi_node": "only",
+    }
+    assert "vars.TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED == 'true'" in (
+        pipeline["if"]
+    )
+    assert "github.repository == 'lightseekorg/tokenspeed'" in pipeline["if"]
+    assert "github.event_name == 'pull_request'" not in pipeline["if"]
+    assert executor["name"] == "${{ matrix.name }}"
+    assert "slurm-dispatch-gb300" in executor["runs-on"]
     assert '--runner "$RUNNER"' in submit_script
     assert "--runner-alias" not in submit_script
     assert '--source-pr "$PR_NUMBER"' in submit_script
     assert '--pr "$PR_NUMBER"' not in submit_script
-    assert "secrets.HF_TOKEN" not in str(submit)
+    assert "secrets.HF_TOKEN" not in str(executor)
     assert "unset HF_TOKEN HUGGING_FACE_HUB_TOKEN" in submit_script
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["fetch-depth"] == 0
     assert checkout["with"]["persist-credentials"] is False
-    assert "github.repository == 'lightseekorg/tokenspeed'" in gate["env"]["ALLOWED"]
-    assert "github.event.pull_request.draft == false" in gate["env"]["ALLOWED"]
     assert (
         "github.event.pull_request.head.repo.full_name == github.repository"
-        in gate["env"]["ALLOWED"]
+        in shared["slurm"]["if"]
     )
-    assert gate["env"]["ENABLED"] == (
-        "${{ vars.TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED == 'true' }}"
+    assert "secrets" not in shared["slurm"]
+    plan_env = next(
+        step for step in shared["plan"]["steps"] if step.get("id") == "plan"
+    )["env"]
+    assert (
+        "inputs.executor != 'slurm'" in plan_env["TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS"]
     )
-    assert "needs.scan.outputs.enabled == 'true'" in submit["if"]
-    assert "TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS" not in matrix_step.get("env", {})
-    assert "--multi-node only" in matrix_step["run"]
-
-    cancel_workflow = load_yaml(
-        REPO_ROOT / ".github/workflows/cancel-pr-tests-on-close.yml"
-    )
-    cancel_groups = {
-        item["group"]
-        for item in cancel_workflow["jobs"]["cancel"]["strategy"]["matrix"]["include"]
-    }
-    assert "gb300-slurm-per-commit" in cancel_groups
 
 
 def test_gb300_slurm_per_commit_matrix_excludes_nightly_tp8_tasks(monkeypatch):
@@ -1426,18 +1472,21 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
 
 
 def test_gb300_per_commit_forwards_the_tokenspeed_mla_override():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-gb300-tests.yml")
+    shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
+    executor = load_yaml(REPO_ROOT / ".github/workflows/ci-run-slurm.yml")["jobs"][
+        "submit"
+    ]
     step = next(
         step
-        for step in workflow["jobs"]["submit"]["steps"]
-        if step.get("name") == "Submit and wait for GB300 Slurm task"
+        for step in executor["steps"]
+        if step.get("name") == "Submit and wait for Slurm task"
     )
 
-    assert workflow["jobs"]["scan"]["outputs"][
-        "install_tokenspeed_mla_from_source"
-    ] == ("${{ steps.changes.outputs.install_tokenspeed_mla_from_source }}")
+    assert shared["slurm"]["with"]["install_tokenspeed_mla_from_source"] == (
+        "${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}"
+    )
     assert step["env"]["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"] == (
-        "${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}"
+        "${{ inputs.install_tokenspeed_mla_from_source }}"
     )
 
 
@@ -1618,6 +1667,9 @@ def test_mi450_sim_uses_stock_mirage_and_triton_compatible_libhip_path():
         "amd-mi450-tests.yml",
         "amd-kernel-benchmark.yml",
         "nvidia-b200-tests.yml",
+        "nvidia-gb200-tests.yml",
+        "nvidia-gb300-tests.yml",
+        "ascend-npu-tests.yml",
     ],
 )
 def test_pipeline_workflows_report_finish_for_every_pull_request(name):
