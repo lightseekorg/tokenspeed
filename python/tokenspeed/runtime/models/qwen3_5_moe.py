@@ -422,6 +422,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=True,
+                routing_staged=False,
             )
         if shared_output is not None:
             fused_gate_sigmoid_mul_add(
@@ -528,6 +529,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not fuse_finalize,
                 x_quantized=x_quantized,
+                routing_staged=False,
             )
 
         if shared_output is not None:
@@ -605,6 +607,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             low_latency=use_deepep_low_latency(ctx, self.mapping.attn.dp_size),
             overlap_fn=overlap_fn,
+            routing_staged=False,
         )
 
         if shared_output is not None:

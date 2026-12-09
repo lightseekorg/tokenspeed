@@ -488,6 +488,7 @@ def test_distributed_petit_reference(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -676,6 +677,7 @@ def test_distributed_petit_deferred_routes(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -773,6 +775,7 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
             sums[step].copy_(routes.float().sum(-1))
 

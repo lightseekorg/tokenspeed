@@ -246,6 +246,7 @@ class MoEBlock(nn.Module):
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=False,
             routing_prepared=routing_prepared,
+            routing_staged=False,
         )
         if row_map is not None:
             raise RuntimeError(
@@ -305,6 +306,7 @@ class MoEBlock(nn.Module):
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not deferred,
                 routing_prepared=routing_prepared,
+                routing_staged=False,
             )
 
             shared_output = None

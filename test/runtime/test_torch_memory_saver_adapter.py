@@ -1839,14 +1839,14 @@ def _check_megamoe_buffers_on_cuda():
             ids.copy_(torch.arange(16, device="cuda", dtype=torch.int32).expand_as(ids))
             scores.fill_(1 / 16)
             routing = StandardTopKOutput(scores, ids, None)
-            expected = experts(x, routing, rows, rows).cpu()
+            expected = experts(x, routing, rows, rows, routing_staged=False).cpu()
             assert torch.isfinite(expected).all() and expected.abs().sum() > 0
             pointers = tuple(t.data_ptr() for t in (x, *buffers))
             graph = torch.cuda.CUDAGraph()
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-                output = experts(x, routing, rows, rows)
+                output = experts(x, routing, rows, rows, routing_staged=False)
             graph.replay()
             torch.cuda.synchronize()
             for _ in range(2):

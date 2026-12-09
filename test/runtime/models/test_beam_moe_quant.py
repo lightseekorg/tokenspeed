@@ -313,7 +313,16 @@ def test_ep8_rank_hands_global_routes_and_its_expert_offset_to_the_kernel(
     weights = torch.rand(3, 8, dtype=torch.float32)
     hidden = torch.zeros(3, 128, dtype=torch.bfloat16)
     routes = StandardTopKOutput(weights, ids, torch.zeros(3, 256))
-    assert layer(hidden, routes, num_global_tokens=3, max_num_tokens_per_gpu=3) is out
+    assert (
+        layer(
+            hidden,
+            routes,
+            num_global_tokens=3,
+            max_num_tokens_per_gpu=3,
+            routing_staged=False,
+        )
+        is out
+    )
     kwargs = launcher.call_args.kwargs
     # Global expert ids; the kernel keeps [160, 192) and skips the rest.
     assert (kwargs["local_expert_offset"], kwargs["local_num_experts"]) == (160, 32)

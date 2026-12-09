@@ -983,6 +983,7 @@ def test_public_prefill_strides_duplicates_empty_and_input_preservation(
         topk_ids=ids,
         topk_weights=weights,
         out=output,
+        routing_staged=False,
     )
     assert result is output
     for actual, expected in zip((x, ids, weights), saved, strict=True):
@@ -1071,6 +1072,7 @@ def test_public_prefill_reuses_compiled_handles_across_rows(
             topk_ids=ids,
             topk_weights=weights,
             out=output,
+            routing_staged=False,
         )
         assert result is output
         _assert_rms(result, _expert_math(x, raw, ids, weights, 2))
@@ -1125,6 +1127,7 @@ def test_public_prefill_graph_replay_changed_routes_and_values(m):
             topk_ids=ids,
             topk_weights=weights,
             out=routed_out,
+            routing_staged=False,
         )
 
     apply()
@@ -1411,6 +1414,7 @@ def test_public_a16_reuses_compiled_handles_across_rows(
                 topk_ids=ids,
                 topk_weights=weights,
                 out=output,
+                routing_staged=False,
             )
         called = calls["_stage2_a16w4_warp_gemv_combine"]
         assert len(called) == 1
@@ -1440,4 +1444,5 @@ def test_explicit_fp8_rejects_unclamped_and_unprepared_banks():
             torch.empty((1, 0), device="cuda"),
             topk_ids=ids,
             topk_weights=torch.ones_like(ids, dtype=torch.float32),
+            routing_staged=False,
         )

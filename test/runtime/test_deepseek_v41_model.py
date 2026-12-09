@@ -59,8 +59,14 @@ from tokenspeed_kernel.ops.gemm import (
     has_grouped_fp8_projection,
     mm,
 )
-from tokenspeed_kernel.ops.moe import moe_topk
+from tokenspeed_kernel.ops.moe import (
+    MEGA_GATE_MIN_TOKENS,
+    MegaMoEStagingBuffers,
+    mega_gate_warmup_token_counts,
+    moe_topk,
+)
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
+from tokenspeed_kernel.selection import NoKernelFoundError
 from torch import nn
 
 from tokenspeed.runtime.configs.load_config import LoadConfig
@@ -248,6 +254,19 @@ def _initialize(module):
                 param.copy_(torch.randn(param.shape, device=param.device) * 0.03)
 
 
+class _DenseFFNGate(nn.Module):
+    """Gate stub exposing the FFN weight for ``post_quant_warmup`` scans."""
+
+    def __init__(self, weight: torch.Tensor):
+        super().__init__()
+        self.register_parameter("bias_vl", None)
+        self._owner_weight = weight
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._owner_weight
+
+
 class _DenseFFN(nn.Module):
     """An explicit test double for isolating backbone order from expert kernels."""
 
@@ -260,8 +279,7 @@ class _DenseFFN(nn.Module):
         self.use_mega_moe = False
         self.owns_ep_communication = False
         self.use_gluon_petit = False
-        self.gate = nn.Module()
-        self.gate.register_parameter("bias_vl", None)
+        self.gate = _DenseFFNGate(self.weight)
 
     def forward(
         self,
@@ -272,9 +290,19 @@ class _DenseFFN(nn.Module):
         ctx,
         comm_manager,
         out=None,
+        staging=None,
     ):
-        assert out is None
+        assert out is None and staging is None
         return F.linear(F.silu(x.float()).to(x.dtype), self.weight)
+
+    def mega_moe_staging_buffers(self, num_tokens):
+        return None
+
+    def _fused_router_kwargs(self, image_mask):
+        return None
+
+    def warmup_router(self, max_tokens):
+        pass
 
 
 class _Backend:
@@ -692,7 +720,8 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
         )
         return x[:0]
 
-    def ffn(x, mask, total, maximum, *, ctx, comm_manager, out=None):
+    def ffn(x, mask, total, maximum, *, ctx, comm_manager, out=None, staging=None):
+        assert staging is None
         events.append("ffn")
         assert x.shape == (0, config.hidden_size) and mask.shape == (0,)
         assert (total, maximum) == (5, 5)
@@ -744,7 +773,9 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
     forbidden.assert_not_called()
     if owns_ep:
         with pytest.raises(ValueError, match="cannot defer its reduction"):
-            layer._forward_ffn(hidden[:, 0, :], image_mask, ctx, defer_reduce=True)
+            layer._forward_ffn(
+                hidden[:, 0, :], image_mask, ctx, defer_reduce=True, staging=None
+            )
 
 
 @pytest.fixture(params=[(1, 2), (2, 1)], ids=["moe-ep2", "moe-tp2"])
@@ -1043,7 +1074,7 @@ def test_ordinary_dp_gathers_image_mask_with_activations(
         return x + image_mask[:, None] * 8
 
     monkeypatch.setattr(layer.ffn, "forward", ffn)
-    actual = layer._forward_ffn(x, mask, ctx, defer_reduce=False)
+    actual = layer._forward_ffn(x, mask, ctx, defer_reduce=False, staging=None)
     torch.testing.assert_close(actual, x + expected_mask[:3, None] * 8)
 
 
@@ -1071,8 +1102,10 @@ def test_idle_model_calls_every_ep_layer_with_completed_empty_state(monkeypatch)
             ctx,
             comm_manager,
             out=None,
+            staging=None,
             layer_id=layer.layer_id,
         ):
+            assert staging is None
             calls.append(layer_id)
             assert x.shape == (0, config.hidden_size)
             assert (total, maximum) == (5, 5)
@@ -1139,8 +1172,10 @@ def test_cache_only_narrowing_handoff_has_no_pending_hc(monkeypatch, attention_d
             ctx,
             comm_manager,
             out=None,
+            staging=None,
             layer_id=layer.layer_id,
         ):
+            assert staging is None
             seen.append(layer_id)
             assert x.shape == (0, config.hidden_size)
             return x
@@ -1650,7 +1685,19 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         owns_ep_communication = mega_moe
         use_gluon_petit = False
 
-        def __call__(self, x, *args, **kwargs):
+        def __init__(self):
+            # Whether each staging-buffer request came during graph capture.
+            self.staging_requests = []
+
+        def mega_moe_staging_buffers(self, num_tokens):
+            self.staging_requests.append(
+                v41.is_breakable_capture_active()
+                or torch.cuda.is_current_stream_capturing()
+            )
+            return None
+
+        def __call__(self, x, *args, staging=None, **kwargs):
+            assert staging is None
             return x.tanh()
 
     def norm():
@@ -1727,6 +1774,8 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
     # The phase, not CUDA Graph state or row count, selects the HC preference.
     use_mega = not (mode.is_decode() and has_stream)
     assert calls.call_count == int(use_mega)
+    # The MegaMHC join asks the experts for their staging buffers.
+    assert layer.ffn.staging_requests == [False] * int(use_mega)
     assert scopes == [mode.is_decode() and has_stream, has_stream and not use_mega]
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
     scopes.clear()
@@ -1786,6 +1835,8 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
                 eager = _complete_layer(*args)
                 for got, ref in zip(captured[:2], eager[:2], strict=True):
                     torch.testing.assert_close(got, ref, atol=0.03, rtol=0.02)
+    # No forward asks for staging buffers while a graph captures it.
+    assert not any(layer.ffn.staging_requests)
 
 
 def _require_packed_mhc():
@@ -5518,7 +5569,9 @@ def _native_eplb_layer(monkeypatch, mapping, n):
     x = (torch.randn(16, 512, generator=rng) * 0.25).bfloat16().cuda()
 
     def forward():
-        return layer._forward_routed_experts(x, topk, 32, 16, do_finalize=True)
+        return layer._forward_routed_experts(
+            x, topk, 32, 16, do_finalize=True, x_quantized=None, routing_staged=False
+        )
 
     return forward, placement, tuple(weights.values())
 
@@ -5768,3 +5821,474 @@ def test_monokernel_launch_hands_on_its_outputs_in_order(join):
         assert isinstance(pending, v41.V41HCPost)
         got = (pending.x, pending.post, pending.comb)
         assert all(a is b for a, b in zip(got, (outputs[4], outputs[2], outputs[3])))
+
+
+class _FakeCudaTensor(torch.Tensor):
+    """A CPU tensor the fused-router admission takes for a CUDA one."""
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+class _RouterGate(nn.Module):
+    """The V4.1 gate's fields the routing reads, with a CUDA-looking weight."""
+
+    def __init__(self, experts, hidden, *, bias_vl, tid2eid):
+        super().__init__()
+        self.weight = torch.randn(experts, hidden, dtype=torch.bfloat16).as_subclass(
+            _FakeCudaTensor
+        )
+        self.e_score_correction_bias = torch.zeros(experts)
+        self.bias_vl = bias_vl
+        self.tid2eid = tid2eid
+
+    def forward(self, hidden_states):
+        return hidden_states.float() @ self.weight.float().t()
+
+
+class _RecordingExperts:
+    """Stands in for the MegaMoE experts, which need GPUs and an EP group."""
+
+    supports_precomputed_topk = True
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return kwargs["hidden_states"]
+
+
+def _router_moe(
+    *,
+    experts=4,
+    hidden=256,
+    top_k=2,
+    bias_vl=None,
+    tid2eid=None,
+    renormalize=True,
+):
+    moe = v41.DeepseekV41MoE.__new__(v41.DeepseekV41MoE)
+    nn.Module.__init__(moe)
+    moe.gate = _RouterGate(experts, hidden, bias_vl=bias_vl, tid2eid=tid2eid)
+    moe.experts = _RecordingExperts()
+    moe.topk = v4.DeepseekV4TopK(
+        top_k=top_k,
+        renormalize=renormalize,
+        correction_bias=moe.gate.e_score_correction_bias,
+        routed_scaling_factor=1.0,
+        hash_routing=tid2eid is not None,
+        weights_dtype=torch.float32,
+    )
+    moe.config = SimpleNamespace(
+        num_experts_per_tok=top_k,
+        norm_topk_prob=renormalize,
+        n_routed_experts=experts,
+    )
+    moe.use_mega_moe = True
+    moe.shared_expert_fused = True
+    moe.eplb_routing = None
+    moe.static_dispatch = None
+    return moe
+
+
+def _fake_moe_topk(calls, *, max_fused_rows=None):
+    """Routes row r to experts (2r, 2r + 1) mod 4; fused calls fill ``out``."""
+
+    def moe_topk(router_logits, top_k, *args, **kwargs):
+        calls.append((router_logits, kwargs))
+        rows = (
+            router_logits if router_logits is not None else kwargs["hidden_states"]
+        ).shape[0]
+        if (
+            router_logits is None
+            and max_fused_rows is not None
+            and rows > max_fused_rows
+        ):
+            raise NoKernelFoundError("no fused router serves this batch")
+        weights = torch.full((rows, top_k), 0.5)
+        ids = torch.arange(rows * top_k).view(rows, top_k) % 4
+        out = kwargs.get("out")
+        if out is not None:
+            out[0].copy_(weights)
+            out[1].copy_(ids)
+            return out
+        return weights, ids.to(kwargs.get("topk_indices_dtype", torch.int32))
+
+    return moe_topk
+
+
+def _cpu_staging(rows, hidden, top_k):
+    return MegaMoEStagingBuffers(
+        x=torch.empty(rows, hidden, dtype=torch.float8_e4m3fn),
+        x_sf=torch.empty(rows, hidden // 128, dtype=torch.int32),
+        shared_x_sf=torch.empty(rows, hidden // 128, dtype=torch.int32),
+        shared_block_m=64,
+        topk_weights=torch.empty(rows, top_k),
+        topk_idx=torch.empty(rows, top_k, dtype=torch.int64),
+    )
+
+
+def test_v41_fused_router_takes_image_bias_and_fills_staging_views(monkeypatch):
+    """Verify fused router image bias, staging views, and unfused fallbacks."""
+    calls = []
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
+    monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk(calls))
+    moe = _router_moe(bias_vl=torch.ones(4))
+    x = torch.randn(2, 256, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+
+    # Image rows select with bias_vl inside the fused router.
+    image_mask = torch.tensor([False, True])
+    moe._compute_topk_output(x, image_mask)
+    router_logits, kwargs = calls[-1]
+    assert router_logits is None and "out" not in kwargs
+    assert kwargs["image_bias"] is moe.gate.bias_vl
+    assert kwargs["image_token_mask"] is image_mask
+
+    # Staged routing is the staging buffers' views, filled by the router.
+    staging = _cpu_staging(2, 256, 2)
+    staged = moe._compute_staged_topk_output(x, None, staging.routing_out)
+    assert staged.topk_weights is staging.topk_weights
+    assert staged.topk_ids is staging.topk_idx
+    assert calls[-1][1]["topk_indices_dtype"] == torch.int64
+    assert "image_bias" not in calls[-1][1]
+
+    # Without a fused kernel nothing is staged; the router computes logits.
+    calls.clear()
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls, max_fused_rows=0))
+    assert moe._compute_staged_topk_output(x, None, staging.routing_out) is None
+    moe._compute_topk_output(x, None)
+    assert calls[-1][0] is not None and calls[-1][0].shape == (2, 4)
+
+    # Hash layers route through their table.
+    hashed = _router_moe(tid2eid=torch.zeros(8, 2, dtype=torch.int32))
+    assert hashed._fused_router_kwargs(None) is None
+
+    # Non-fused top-k (e.g. rl-bitwise / --router-topk torch) skips MegaGate.
+    with monkeypatch.context() as non_fused_ctx:
+        non_fused_ctx.setitem(global_server_args_dict, "router_topk", "torch")
+        assert _router_moe(renormalize=False)._fused_router_kwargs(None) is None
+
+
+@pytest.mark.parametrize("placement", ["none", "eplb", "static"])
+def test_v41_mega_moe_stages_routing_only_without_placement(monkeypatch, placement):
+    """Verify MegaMoE direct staging defers routing when placement is active.
+
+    MegaMHC's staged activations always reach MegaMoE; the fused router writes
+    its routing directly unless an expert placement maps the router's ids,
+    which EPLB staging or static dispatch then maps and counts.
+    """
+    from test.runtime.moe.test_expert_location_updater import _placement
+
+    from tokenspeed_kernel.ops.moe import EplbDispatch
+
+    from tokenspeed.runtime.layers.moe.topk import ExpertLocationDispatchInfo
+
+    calls = []
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
+    monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk(calls))
+    moe = _router_moe()
+    placed = _placement(torch.tensor([[0, 1, 2, 3, 0, 1]]), 0, (0, 0), local_rows=True)
+    placed.reserve_load_rows(16)
+    if placement == "eplb":
+        dispatch = EplbDispatch(
+            placed.logical_to_all_physical_map[0],
+            placed.logical_to_all_physical_map_num_valid[0],
+            placed.physical_load[0],
+            placed.load_rows.recording_enabled,
+        )
+        moe.eplb_routing = dispatch, placed.load_rows
+    elif placement == "static":
+        moe.static_dispatch = ExpertLocationDispatchInfo.init_new(
+            layer_id=0,
+            ep_dispatch_algorithm="static",
+            expert_location_metadata=placed,
+            all_to_all_ep=True,
+        )
+    rows = 3
+    staging = _cpu_staging(rows, 256, 2)
+    x = torch.randn(rows, 256, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+
+    ((router_logits, router_kwargs),) = calls
+    assert router_logits is None
+    ((experts_kwargs),) = moe.experts.calls
+    assert all(
+        a is b for a, b in zip(experts_kwargs["x_quantized"], staging.x_quantized)
+    )
+    topk = experts_kwargs["topk_output"]
+    logical = torch.arange(rows * 2).view(rows, 2) % 4
+    if placement == "none":
+        assert router_kwargs["out"][0] is staging.topk_weights
+        assert router_kwargs["out"][1] is staging.topk_idx
+        assert experts_kwargs["routing_staged"] is True
+        assert experts_kwargs["routing_prepared"] is None
+        assert topk.topk_ids is staging.topk_idx
+        assert topk.topk_weights is staging.topk_weights
+    else:
+        assert "out" not in router_kwargs
+        assert experts_kwargs["routing_staged"] is False
+        if placement == "eplb":
+            # Staging maps the logical ids and counts the routes.
+            routing_dispatch, record_rows = experts_kwargs["routing_prepared"]
+            assert routing_dispatch is dispatch
+            assert record_rows.shape == (rows,) and bool(record_rows.all())
+            assert torch.equal(topk.topk_ids.long(), logical)
+        else:
+            assert experts_kwargs["routing_prepared"] is None
+            physical = (
+                moe.static_dispatch.partial_logical_to_rank_dispatch_physical_map[
+                    logical
+                ].long()
+            )
+            assert torch.equal(topk.topk_ids.long(), physical)
+            counts = torch.bincount(physical.flatten(), minlength=6)
+            assert torch.equal(placed.physical_load[0], counts)
+
+    moe.shared_expert_fused = False
+    with pytest.raises(ValueError, match="fused shared expert"):
+        moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+
+
+def test_v41_hc_join_writes_mega_moe_staging_buffers(monkeypatch):
+    """Verify shifted HC join targets MegaMoE staging buffers and falls back."""
+    rows, hidden = 2, 256
+    residual = torch.randn(rows, 4, hidden, dtype=torch.bfloat16)
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    pre, post = torch.rand(rows, 4), torch.rand(rows, 4)
+    comb = torch.rand(rows, 4, 4)
+    staging = _cpu_staging(rows, hidden, 2)
+    joins = []
+
+    def quantized_join(*args, **kwargs):
+        joins.append(("fp8", kwargs))
+        return residual + 1, x, pre, post, comb, kwargs.get("y_fp8_out"), None
+
+    def bf16_join(*args, **kwargs):
+        joins.append(("bf16", kwargs))
+        return residual + 2, x, pre, post, comb
+
+    monkeypatch.setattr(
+        v41, "try_mhc_shifted_post_pre_norm_quantize_fp8", quantized_join
+    )
+    monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", bf16_join)
+
+    def join():
+        return v41._v41_hc_post_pre(
+            residual,
+            pre,
+            v41.V41HCPost(x, post, comb, None),
+            hc_weights=(torch.zeros(24, 4 * hidden), torch.ones(3), torch.zeros(24)),
+            packed_weight=None,
+            norm=v41.RMSNorm(hidden, eps=1e-5),
+            hc_norm_eps=1e-20,
+            hc_eps=1e-6,
+            sinkhorn_iters=1,
+            prefer_overlap=False,
+            quantize_fp8=False,
+            fp8_staging=staging,
+        )
+
+    new_residual, _, mixes, quantized = join()
+    kind, kwargs = joins[-1]
+    assert kind == "fp8"
+    assert kwargs["y_fp8_out"] is staging.x
+    assert kwargs["y_routed_sf_out"] is staging.x_sf
+    assert kwargs["y_shared_sf_out"] is staging.shared_x_sf
+    assert kwargs["shared_sf_block_m"] == staging.shared_block_m
+    assert all(a is b for a, b in zip(quantized, staging.x_quantized))
+    assert mixes is not None
+    torch.testing.assert_close(new_residual, residual + 1)
+
+    # A MegaMHC that cannot write the buffers leaves the FFN to stage itself.
+    monkeypatch.setattr(
+        v41, "try_mhc_shifted_post_pre_norm_quantize_fp8", lambda *a, **k: None
+    )
+    new_residual, _, _, quantized = join()
+    assert joins[-1][0] == "bf16" and quantized is None
+    torch.testing.assert_close(new_residual, residual + 2)
+
+
+def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
+    """Verify router and static load-recording warmup sweeps and dedup."""
+    calls = []
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
+    # The CPU test has no device to ask for its SM count.
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=148),
+    )
+    moe = _router_moe(experts=256, hidden=1024, bias_vl=torch.ones(256))
+    # Batches smaller than MEGA_GATE_MIN_TOKENS never invoke the fused router.
+    moe.warmup_router(MEGA_GATE_MIN_TOKENS - 1)
+    assert not calls
+
+    moe.warmup_router(4096)
+    counts = mega_gate_warmup_token_counts(
+        4096,
+        hidden=1024,
+        num_experts=256,
+        num_sms=148,
+        min_tokens=MEGA_GATE_MIN_TOKENS,
+    )
+    launched = [
+        (kwargs["hidden_states"].shape[0], "image_bias" in kwargs)
+        for _, kwargs in calls
+    ]
+    assert launched == [
+        *((tokens, False) for tokens in counts),
+        *((tokens, True) for tokens in counts),
+    ]
+
+    # Batches no fused kernel serves end the sweep; larger ones would too.
+    calls.clear()
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls, max_fused_rows=3000))
+    moe.warmup_router(4096)
+    served = [tokens for tokens in counts if tokens <= 3000]
+    if len(served) < len(counts):
+        first_unserved = counts[len(served)]
+        expected = [
+            *served,
+            first_unserved,
+            *served,
+            first_unserved,
+        ]
+    else:
+        expected = [*served, *served]
+    launched = [kwargs["hidden_states"].shape[0] for _, kwargs in calls]
+    assert launched == expected
+
+    # A platform without a fused router stops at the initial probe count.
+    calls.clear()
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls, max_fused_rows=0))
+    moe.warmup_router(4096)
+    assert [kwargs["hidden_states"].shape[0] for _, kwargs in calls] == [counts[0]]
+
+    # post_quant_warmup deduplicates identical CUDA routers and static load
+    # recording warmups, using fallback token limits.
+    from tokenspeed.runtime.moe.expert_load_rows import (
+        ExpertLoadRowMask,
+        LayerExpertLoad,
+    )
+
+    warm_calls = []
+    load_warm_calls = []
+    monkeypatch.setattr(
+        v41,
+        "kernel_record_expert_load",
+        lambda ids, mask, phys, *, recording_enabled=None, override, solution: (
+            load_warm_calls.append(
+                (ids.dtype, phys.dtype, recording_enabled is not None)
+            )
+        ),
+    )
+    row_mask = ExpertLoadRowMask(SimpleNamespace(rank=0, world_size=1), local_rows=True)
+    row_mask.recording_enabled = torch.zeros((), dtype=torch.bool)
+    fake_load = LayerExpertLoad(
+        torch.zeros(4, dtype=torch.int64).as_subclass(_FakeCudaTensor), row_mask
+    )
+
+    class _WarmupHost(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = None
+            first = _router_moe(experts=256, hidden=1024)
+            second = _router_moe(experts=256, hidden=1024)
+            first.static_dispatch = SimpleNamespace(load=fake_load)
+            second.static_dispatch = SimpleNamespace(load=fake_load)
+            cpu_router = _router_moe(experts=256, hidden=1024)
+            cpu_router.gate.weight = nn.Parameter(
+                torch.randn(256, 1024, dtype=torch.bfloat16)
+            )
+            for layer in (first, second, cpu_router):
+                layer.warmup = lambda: None
+                layer.warmup_router = lambda tokens, layer=layer: warm_calls.append(
+                    (layer, tokens)
+                )
+            self.layers = nn.ModuleList([first, second, cpu_router])
+
+        def post_load_weights(self):
+            return None
+
+    host = _WarmupHost()
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", None)
+    monkeypatch.setitem(global_server_args_dict, "max_prefill_tokens", 1024)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", 2048)
+    monkeypatch.setitem(global_server_args_dict, "max_cudagraph_capture_size", 16)
+    monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 16)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", None)
+    v41.DeepseekV41ForCausalLM.post_quant_warmup(host)
+    assert warm_calls == [(host.layers[0], 3072)]
+    assert load_warm_calls == [
+        (torch.int32, torch.int64, True),
+        (torch.int64, torch.int64, True),
+    ]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not current_platform().is_nvidia
+    or current_platform().arch_version.major != 10,
+    reason="requires an SM100-family GPU",
+)
+def test_v41_fused_router_matches_the_unfused_router(monkeypatch):
+    """Verify fused MegaGate matches unfused V4 routing at M >= min tokens."""
+    from tokenspeed_kernel.thirdparty.cuda.mega_gate import is_bf16_mega_gate_available
+
+    if not is_bf16_mega_gate_available():
+        pytest.skip("requires deep_gemm.bf16_mega_gate")
+    config = _loader_config()
+    config.hidden_size = 512
+    config.n_routed_experts = 8
+    config.num_experts_per_tok = 2
+    config.moe_intermediate_size = 128
+    torch.manual_seed(29)
+    tokens, experts = MEGA_GATE_MIN_TOKENS, config.n_routed_experts
+    hidden = (torch.randn(tokens, config.hidden_size, device="cuda") * 0.05).bfloat16()
+    gate_weight = (
+        torch.randn(experts, config.hidden_size, device="cuda") * 0.05
+    ).bfloat16()
+    gate_weight[:, :experts] += (
+        torch.eye(experts, device="cuda", dtype=torch.bfloat16) * 1.5
+    )
+    for row in range(tokens):
+        primary = row % experts
+        hidden[row, primary] = 2.0
+        hidden[row, (primary + 3) % experts] = 1.6
+    bias = torch.randn(experts, device="cuda", dtype=torch.float32) * 0.02
+    bias_vl = torch.randn(experts, device="cuda", dtype=torch.float32) * 0.02
+    image_mask = torch.arange(tokens, device="cuda") % 3 == 0
+
+    for module in (v41, v4, expert_module):
+        monkeypatch.setattr(module, "get_moe_backend", lambda: MoeBackend.TRITON)
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        moe = v41.DeepseekV41MoE(config, _mapping(0, 1, 1), _quant(), 0, "ffn", None)
+    with torch.no_grad():
+        moe.gate.weight.copy_(gate_weight)
+        moe.gate.e_score_correction_bias.copy_(bias)
+    moe.gate.bias_vl = nn.Parameter(bias_vl, requires_grad=False)
+
+    # Small batches below MEGA_GATE_MIN_TOKENS keep the unfused router.
+    small = moe._compute_topk_output(hidden[:12], None)
+    assert small.router_logits is not None
+
+    for mask in (None, image_mask):
+        fused = moe._compute_topk_output(hidden, mask)
+        assert fused.router_logits is None  # The fused router served the batch.
+        unfused = v4.DeepseekV4MoE._compute_topk_output(moe, hidden, mask)
+        fused_order = torch.argsort(fused.topk_ids, dim=-1)
+        unfused_order = torch.argsort(unfused.topk_ids, dim=-1)
+        torch.testing.assert_close(
+            fused.topk_ids.gather(1, fused_order).long(),
+            unfused.topk_ids.gather(1, unfused_order).long(),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            fused.topk_weights.gather(1, fused_order),
+            unfused.topk_weights.gather(1, unfused_order),
+            atol=2e-3,
+            rtol=2e-3,
+        )

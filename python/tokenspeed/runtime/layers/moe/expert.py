@@ -26,10 +26,16 @@ from dataclasses import replace
 
 import torch
 from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
+from tokenspeed_kernel.ops.moe import (
+    MegaMoEStagingBuffers,
+)
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import (
     moe_prepare_input_buffers as kernel_moe_prepare_input_buffers,
+)
+from tokenspeed_kernel.ops.moe import (
+    moe_prepare_mega_moe_staging_buffers as kernel_moe_prepare_mega_moe_staging_buffers,
 )
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
 from tokenspeed_kernel.ops.moe.flashinfer import (
@@ -762,6 +768,16 @@ class MoELayer(torch.nn.Module):
                 )
         return self._input_buffer_factory(num_tokens, max_tokens)
 
+    def mega_moe_staging_buffers(self, num_tokens: int) -> MegaMoEStagingBuffers | None:
+        """The planned MegaMoE launch's input views for ``num_tokens`` rows.
+
+        Producers that write them pass ``x_quantized`` and ``routing_staged``
+        to ``forward``. None when the kernel stages its inputs itself.
+        """
+        if not self._weights_processed:
+            raise RuntimeError("Process the MoE weights before staging their inputs")
+        return kernel_moe_prepare_mega_moe_staging_buffers(self.plan, self, num_tokens)
+
     @property
     def support_routing(self) -> bool:
         return self.plan["support_routing"]
@@ -912,12 +928,14 @@ class MoELayer(torch.nn.Module):
         shared_input: torch.Tensor | None = None,
         shared_weight: torch.Tensor | None = None,
         shared_out: torch.Tensor | None = None,
-        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        x_quantized: tuple[torch.Tensor, ...] | None = None,
         routing_prepared: object | None = None,
         deferred_out: torch.Tensor | None = None,
         valid_token_mask: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         defer_topk_reduce: bool = False,
+        *,
+        routing_staged: bool,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -937,9 +955,19 @@ class MoELayer(torch.nn.Module):
                 ``moe.utils.use_deepep_low_latency``.
             overlap_fn: Optional work to run inside an all-to-all EP dispatch
                 window; ignored by plans that own no dispatch legs.
+            shared_input: Optional activated shared-expert input shaped
+                ``[tokens, shared_size]``; must be supplied together with
+                ``shared_weight`` and ``shared_out``.
+            shared_weight: Optional shared-expert down-projection weight shaped
+                ``[output_size, shared_size]``; must be supplied together with
+                ``shared_input`` and ``shared_out``.
+            shared_out: Optional destination for the shared-expert down
+                projection shaped ``[tokens, output_size]``; must be supplied
+                together with ``shared_input`` and ``shared_weight``.
             x_quantized: ``hidden_states`` already quantized in the kernel's
                 activation format (for NVFP4: packed E2M1 rows and linear E4M3
-                block scales); the kernel then skips its own quantize.
+                block scales; for DeepGEMM MegaMoE its staging buffers'
+                ``x_quantized``); the kernel then skips its own quantize.
                 Only kernels advertising the format accept it.
             routing_prepared: Routing metadata for the selected apply kernel,
                 such as MegaMoE's EPLB tables and live-row mask.
@@ -953,6 +981,10 @@ class MoELayer(torch.nn.Module):
             defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
                 slot rows for the caller to reduce; requires
                 ``supports_defer_topk_reduce``.
+            routing_staged: Whether the top-k tensors are the staging buffers'
+                routing views filled by a fused router
+                (``mega_moe_staging_buffers``); requires ``x_quantized`` when
+                True.
 
         Returns:
             Finalized ``[tokens, hidden]`` hidden states, the
@@ -1010,6 +1042,7 @@ class MoELayer(torch.nn.Module):
                 valid_token_mask=valid_token_mask,
                 out=out,
                 defer_topk_reduce=defer_topk_reduce,
+                routing_staged=routing_staged,
             )
             output_scale = topk_output.output_scale
             if isinstance(output_scale, torch.Tensor):
@@ -1038,6 +1071,7 @@ class MoELayer(torch.nn.Module):
             valid_token_mask=valid_token_mask,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            routing_staged=routing_staged,
         )
         if not do_finalize and output[1] is None:
             # Some precomputed-route kernels (Triton MXFP4) return no route

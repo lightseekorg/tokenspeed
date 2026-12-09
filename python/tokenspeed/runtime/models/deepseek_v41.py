@@ -101,7 +101,14 @@ from tokenspeed_kernel.ops.gemm import (
     warmup_fp8_projection,
     warmup_fp8_projections,
 )
-from tokenspeed_kernel.ops.moe import deep_gemm, moe_topk
+from tokenspeed_kernel.ops.moe import (
+    MEGA_GATE_MIN_TOKENS,
+    MegaMoEStagingBuffers,
+    deep_gemm,
+    mega_gate_warmup_token_counts,
+    moe_topk,
+)
+from tokenspeed_kernel.ops.moe import record_expert_load as kernel_record_expert_load
 from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
     rmsnorm_quantize_fp8_group32,
@@ -846,12 +853,19 @@ def _decode_requests() -> int:
 def _max_forward_tokens() -> int:
     """The most tokens one forward carries, as execution/device.py sizes it."""
     args = global_server_args_dict
-    chunk = int(args["chunked_prefill_size"])
-    tokens = (
-        chunk
-        if chunk > 0
-        else int(args["max_prefill_tokens"]) + int(args["max_model_len"])
-    )
+    chunk_raw = args["chunked_prefill_size"]
+    chunk = 0 if chunk_raw is None else int(chunk_raw)
+    if chunk > 0:
+        tokens = chunk
+    else:
+        max_prefill = args["max_prefill_tokens"]
+        max_model_len = args["max_model_len"]
+        if max_prefill is None or max_model_len is None:
+            raise ValueError(
+                "V4.1 warmup requires chunked_prefill_size or both "
+                "max_prefill_tokens and max_model_len to be configured"
+            )
+        tokens = int(max_prefill) + int(max_model_len)
     return max(tokens, _decode_all_reduce_rows())
 
 
@@ -926,22 +940,28 @@ def _try_warmup_mega_mhc_step(
     *,
     run_fp8: bool,
     run_bf16: bool,
-) -> tuple[bool, bool]:
-    """Run one MegaMHC warmup token count for FP8 and BF16 join variants.
+    run_staged: bool,
+) -> tuple[bool, bool, bool]:
+    """Run one MegaMHC warmup token count for each join variant.
 
     Matches serving pairing: attention uses FP8-quantized output when
-    ``wq_a_wkv`` is FP8-quantized, while FFN uses BF16 output. Both variants
-    are warmed for every eligible layer key regardless of sublayer pairing.
+    ``wq_a_wkv`` is FP8-quantized, while FFN uses BF16 output, or writes FP8
+    straight into MegaMoE's staging buffers on uncaptured forwards. The FP8
+    and BF16 variants are warmed for every eligible layer key regardless of
+    sublayer pairing.
 
     Args:
         module: Decoder layer providing MegaMHC weights and norm parameters.
         inputs: Dummy ``(x, res, pre, post, comb)`` tensors for one batch size.
         run_fp8: Whether to launch the FP8-quantized MegaMHC kernel.
         run_bf16: Whether to launch the BF16 MegaMHC kernel.
+        run_staged: Whether to launch the FFN join that writes the layer's
+            MegaMoE staging buffers.
 
     Returns:
-        ``(fp8_ok, bf16_ok)`` indicating whether each enabled kernel executed
-        rather than returning ``None``.
+        ``(fp8_ok, bf16_ok, staged_ok)`` indicating whether each enabled
+        kernel executed rather than returning ``None`` (for the staged join,
+        also whether the batch fits the staging buffers).
     """
     x, res, pre, post, comb = inputs
     fp8_ok = (
@@ -982,20 +1002,45 @@ def _try_warmup_mega_mhc_step(
         )
         is not None
     )
-    return fp8_ok, bf16_ok
+    staging = module.ffn.mega_moe_staging_buffers(x.shape[0]) if run_staged else None
+    staged_ok = (
+        staging is not None
+        and try_mhc_shifted_post_pre_norm_quantize_fp8(
+            x,
+            res,
+            pre,
+            post,
+            comb,
+            module.hc_ffn_fn,
+            module.hc_ffn_scale,
+            module.hc_ffn_base,
+            module.norm_eps,
+            module.hc_eps,
+            module.hc_sinkhorn_iters,
+            module.ffn_norm.weight,
+            module.ffn_norm.variance_epsilon,
+            y_fp8_out=staging.x,
+            y_routed_sf_out=staging.x_sf,
+            y_shared_sf_out=staging.shared_x_sf,
+            shared_sf_block_m=staging.shared_block_m,
+        )
+        is not None
+    )
+    return fp8_ok, bf16_ok, staged_ok
 
 
 def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> None:
-    """Precompile MegaMHC BF16 and FP8-quantized shifted join kernels."""
+    """Precompile MegaMHC BF16, FP8, and staged shifted join kernels."""
     warm_counts = _mega_mhc_warmup_counts(max_tokens)
     if not warm_counts:
         return
     max_m = warm_counts[-1]
-    warmed: set[tuple[torch.device, int, int]] = set()
+    warmed: set[tuple[torch.device, int, int, bool]] = set()
     for module in layers:
         dev = module.hc_attn_fn.device
         hidden = module.attn_norm.weight.numel()
-        key = (dev, hidden, module.hc_sinkhorn_iters)
+        staged = module.ffn.mega_moe_staging_buffers(1) is not None
+        key = (dev, hidden, module.hc_sinkhorn_iters, staged)
         if key in warmed:
             continue
         warmed.add(key)
@@ -1003,8 +1048,8 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
             # Probe m=1 first so ineligible platforms skip the full warmup
             # buffer allocation and count sweep.
             probe = _alloc_mega_mhc_warmup_inputs(warm_counts[0], hidden, dev)
-            fp8_ok, bf16_ok = _try_warmup_mega_mhc_step(
-                module, probe, run_fp8=True, run_bf16=True
+            fp8_ok, bf16_ok, staged_ok = _try_warmup_mega_mhc_step(
+                module, probe, run_fp8=True, run_bf16=True, run_staged=staged
             )
             if not fp8_ok and not bf16_ok:
                 logger.debug(
@@ -1025,8 +1070,12 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
                     bufs[3][:m],
                     bufs[4][:m],
                 )
-                fp8_ok, bf16_ok = _try_warmup_mega_mhc_step(
-                    module, views, run_fp8=fp8_ok, run_bf16=bf16_ok
+                fp8_ok, bf16_ok, staged_ok = _try_warmup_mega_mhc_step(
+                    module,
+                    views,
+                    run_fp8=fp8_ok,
+                    run_bf16=bf16_ok,
+                    run_staged=staged_ok,
                 )
                 if not fp8_ok and not bf16_ok:
                     break
@@ -2761,34 +2810,148 @@ class DeepseekV41MoE(DeepseekV4MoE):
         )
         return logits, bias, None, None
 
-    def _compute_topk_output(self, hidden_states, image_mask):
-        gate, config = self.gate, self.topk.topk_config
+    def _fused_router_kwargs(
+        self, image_mask: torch.Tensor | None
+    ) -> dict[str, object] | None:
+        """``moe_topk``'s inputs for one fused router GEMM and top-k, or None.
+
+        None when no fused router can route this layer: non-fused top-k
+        selection, hash routing, simulated routing, or experts that route by
+        themselves. Image rows select with ``bias_vl`` instead of the
+        correction bias.
+        """
+        gate = self.gate
         if (
-            (hidden_states.is_cuda or hidden_states.device.type == "npu")
-            and (gate.bias_vl is None or image_mask is None)
-            and gate.tid2eid is None
-            and not self.topk.simulate_routing
-            and self.experts.supports_precomputed_topk
+            not (gate.weight.is_cuda or gate.weight.device.type == "npu")
+            or self.topk.topk_config.router_topk != "fused"
+            or gate.tid2eid is not None
+            or self.topk.simulate_routing
+            or not self.experts.supports_precomputed_topk
         ):
-            # moe_topk fuses the router GEMM when a kernel supports it.
+            return None
+        kwargs = {
+            "correction_bias": gate.e_score_correction_bias,
+            "topk_weights_dtype": self.topk.weights_dtype,
+            "gate_weight": gate.weight,
+        }
+        if gate.bias_vl is not None and image_mask is not None:
+            kwargs["image_bias"] = gate.bias_vl
+            kwargs["image_token_mask"] = image_mask
+        return kwargs
+
+    def _fused_topk_output(
+        self,
+        hidden_states: torch.Tensor,
+        image_mask: torch.Tensor | None,
+        out: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> StandardTopKOutput | None:
+        """Top-k from a fused router kernel, or None when none serves the batch.
+
+        ``out`` holds MegaMoE's routing views for the kernel to fill.
+        """
+        kwargs = (
+            self._fused_router_kwargs(image_mask)
+            if (hidden_states.is_cuda or hidden_states.device.type == "npu")
+            else None
+        )
+        if kwargs is None:
+            return None
+        if out is not None:
+            kwargs["out"] = out
+            kwargs["topk_indices_dtype"] = out[1].dtype
+        config = self.topk.topk_config
+        try:
+            topk_weights, topk_ids = moe_topk(
+                None,
+                config.top_k,
+                "sqrt_softplus",
+                "topk",
+                config.renormalize,
+                config.routed_scaling_factor,
+                hidden_states=hidden_states,
+                **kwargs,
+            )
+        except NoKernelFoundError:
+            return None
+        return StandardTopKOutput(topk_weights, topk_ids, None)
+
+    def _compute_topk_output(self, hidden_states, image_mask):
+        # moe_topk fuses the router GEMM when a kernel supports it.
+        topk_output = self._fused_topk_output(hidden_states, image_mask, None)
+        if topk_output is not None:
+            return topk_output
+        return super()._compute_topk_output(hidden_states, image_mask)
+
+    def _compute_staged_topk_output(self, hidden_states, image_mask, routing_out):
+        return self._fused_topk_output(hidden_states, image_mask, routing_out)
+
+    def warmup_router(self, max_tokens: int) -> None:
+        """Compile fused router configs up to ``max_tokens`` rows.
+
+        Sweeps token counts in ``MEGA_GATE_MIN_TOKENS..max_tokens`` on CUDA.
+        """
+        if (
+            max_tokens < MEGA_GATE_MIN_TOKENS
+            or not self.gate.weight.is_cuda
+            or self._fused_router_kwargs(None) is None
+        ):
+            return
+        weight = self.gate.weight
+        config = self.topk.topk_config
+
+        def route(hidden: torch.Tensor, image_mask: torch.Tensor | None) -> bool:
+            """Launch the fused router once and report whether a kernel ran."""
             try:
-                topk_weights, topk_ids = moe_topk(
+                moe_topk(
                     None,
                     config.top_k,
                     "sqrt_softplus",
                     "topk",
                     config.renormalize,
                     config.routed_scaling_factor,
-                    correction_bias=gate.e_score_correction_bias,
-                    topk_weights_dtype=self.topk.weights_dtype,
-                    hidden_states=hidden_states,
-                    gate_weight=gate.weight,
+                    hidden_states=hidden,
+                    **self._fused_router_kwargs(image_mask),
                 )
             except NoKernelFoundError:
-                pass
-            else:
-                return StandardTopKOutput(topk_weights, topk_ids, None)
-        return super()._compute_topk_output(hidden_states, image_mask)
+                return False
+            return True
+
+        token_counts = mega_gate_warmup_token_counts(
+            max_tokens,
+            hidden=weight.shape[1],
+            num_experts=weight.shape[0],
+            num_sms=torch.cuda.get_device_properties(
+                weight.device
+            ).multi_processor_count,
+            min_tokens=MEGA_GATE_MIN_TOKENS,
+        )
+        if not token_counts:
+            return
+        probe = torch.zeros(
+            (token_counts[0], weight.shape[1]), dtype=weight.dtype, device=weight.device
+        )
+        # A platform without a fused router skips the full sweep allocation.
+        if not route(probe, None):
+            return
+        if len(token_counts) == 1 and self.gate.bias_vl is None:
+            return
+        hidden = (
+            probe
+            if max(token_counts) == probe.shape[0]
+            else probe.new_zeros((max(token_counts), weight.shape[1]))
+        )
+        image_mask = torch.zeros(
+            hidden.shape[0], dtype=torch.bool, device=weight.device
+        )
+        for with_image in (False,) if self.gate.bias_vl is None else (False, True):
+            counts = token_counts[1:] if not with_image else token_counts
+            for tokens in counts:
+                # Ascending counts: once no fused router serves a batch,
+                # larger batches take the unfused router too.
+                if not route(
+                    hidden[:tokens], image_mask[:tokens] if with_image else None
+                ):
+                    break
 
 
 @dataclass(frozen=True)
@@ -2851,14 +3014,21 @@ def _v41_hc_post_pre(
     sinkhorn_iters: int,
     prefer_overlap: bool,
     quantize_fp8: bool,
+    fp8_staging: MegaMoEStagingBuffers | None,
 ):
     """Prepare a consumer with its own weights at either sublayer boundary.
 
-    Returns the completed residual, optional normalized input, optional
-    consumer coefficients, and the input's E4M3 codes and packed scales when
-    ``quantize_fp8`` asks for them and MegaMHC served the join (else None).
     Missing outputs are computed in the consumer's stream fork, preserving
     input/coefficient overlap on the local path.
+
+    Returns:
+        Tuple ``(residual, x, mixes, quantized)`` containing the completed
+        residual, optional normalized input, optional consumer coefficients,
+        and optional quantized outputs. When ``quantize_fp8`` is set and
+        MegaMHC serves the join, ``quantized`` is ``(codes, scales)``; with
+        ``fp8_staging`` (the FFN's MegaMoE staging buffers), MegaMHC writes
+        the codes and scales into those buffers and ``quantized`` is their
+        3-tuple ``x_quantized`` views. Otherwise ``quantized`` is ``None``.
     """
     if pending is None:
         return residual, None, None, None
@@ -2897,6 +3067,28 @@ def _v41_hc_post_pre(
             residual, x, pre, post, comb = shifted
             return residual, x, (pre, post, comb), None
     if not prefer_overlap:
+        if fp8_staging is not None:
+            # MegaMoE then skips staging the activations it would quantize.
+            shifted = try_mhc_shifted_post_pre_norm_quantize_fp8(
+                pending.x,
+                residual,
+                pre_mix,
+                pending.post,
+                pending.comb,
+                *hc_weights,
+                hc_norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm.weight,
+                norm.variance_epsilon,
+                y_fp8_out=fp8_staging.x,
+                y_routed_sf_out=fp8_staging.x_sf,
+                y_shared_sf_out=fp8_staging.shared_x_sf,
+                shared_sf_block_m=fp8_staging.shared_block_m,
+            )
+            if shifted is not None:
+                residual, x, pre, post, comb, *_ = shifted
+                return residual, x, (pre, post, comb), fp8_staging.x_quantized
         join = (
             try_mhc_shifted_post_pre_norm_quantize_fp8
             if quantize_fp8
@@ -3054,7 +3246,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                     captured = hidden_states[:, 0, :] if capture_input else None
                     return hidden_states, pre_mix, None, captured
             self._forward_ffn(
-                hidden_states[:, 0, :], image_mask, ctx, defer_reduce=False
+                hidden_states[:, 0, :],
+                image_mask,
+                ctx,
+                defer_reduce=False,
+                staging=None,
             )
             captured = hidden_states[:, 0, :] if capture_input else None
             return hidden_states, pre_mix, None, captured
@@ -3087,6 +3283,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                     None if image_mask is None else image_mask[:0],
                     ctx,
                     defer_reduce=False,
+                    staging=None,
                 )
             return residual[:0], pre_mix[:0], None, captured
         if self.monokernel is not None and self.monokernel.serves(
@@ -3132,7 +3329,24 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
             if image_mask is not None:
                 image_mask = image_mask.index_select(0, rows.keep_rows)
-        residual, x, ffn_mixes, _ = _v41_hc_post_pre(
+        ffn_packed_weight = (
+            self.hc_ffn_packed_weight
+            if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
+            else None
+        )
+        prefer_ffn_overlap = decode_hc and can_overlap
+        # A MegaMHC join can write the FFN's MegaMoE inputs directly, but only
+        # outside graph capture: a replay at a padded batch needs the staging
+        # kernel to mask its filler rows (mega_moe_live_requests).
+        ffn_staging = (
+            self.ffn.mega_moe_staging_buffers(residual.shape[0])
+            if ffn_packed_weight is None
+            and not prefer_ffn_overlap
+            and not is_breakable_capture_active()
+            and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
+            else None
+        )
+        residual, x, ffn_mixes, ffn_quantized = _v41_hc_post_pre(
             residual,
             attn_pre,
             V41HCPost(
@@ -3142,17 +3356,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.attn.mapping.attn.head_tp_group if defer_attn else None,
             ),
             hc_weights=(self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base),
-            packed_weight=(
-                self.hc_ffn_packed_weight
-                if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
-                else None
-            ),
+            packed_weight=ffn_packed_weight,
             norm=self.ffn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            prefer_overlap=decode_hc and can_overlap,
+            prefer_overlap=prefer_ffn_overlap,
             quantize_fp8=False,
+            fp8_staging=ffn_staging,
         )
         if x is None:
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
@@ -3190,7 +3401,13 @@ class DeepseekV41DecoderLayer(nn.Module):
                         self.hc_eps,
                         self.hc_sinkhorn_iters,
                     )
-            x = self._forward_ffn(x, image_mask, ctx, defer_reduce=defer_moe)
+            x = self._forward_ffn(
+                x,
+                image_mask,
+                ctx,
+                defer_reduce=defer_moe,
+                staging=None if ffn_quantized is None else ffn_staging,
+            )
             ffn_pre, post, comb = ffn_mixes
             if ffn_overlap:
                 for tensor in (ffn_pre, post, comb):
@@ -3296,6 +3513,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and attn_method.projection_weight_scales is not None
             and attn_method.projection_weight_scales.dtype
             in (torch.int16, torch.int32),
+            fp8_staging=None,
         )
         # The model applies Engram before entry. Taps read the completed stream
         # even when MegaMHC also prepared this attention's input and coefficients.
@@ -3376,11 +3594,20 @@ class DeepseekV41DecoderLayer(nn.Module):
             collective_global_num_tokens=None,
         )
 
-    def _forward_ffn(self, x, image_mask, ctx, *, defer_reduce: bool):
+    def _forward_ffn(
+        self,
+        x,
+        image_mask,
+        ctx,
+        *,
+        defer_reduce: bool,
+        staging: MegaMoEStagingBuffers | None,
+    ):
         """MoE output after its communication.
 
         With defer_reduce, the pending plain all-reduce over the MoE TPxEP
         group is left to the caller; admission guarantees one is required.
+        ``staging`` holds the MegaMoE inputs MegaMHC already wrote for ``x``.
         """
         ctx = self._ffn_context(ctx)
         # Fused EP returns this rank's rows, including an empty tensor on idle
@@ -3398,7 +3625,10 @@ class DeepseekV41DecoderLayer(nn.Module):
                 max(counts),
                 ctx=ctx if self.ffn.use_mega_moe else None,
                 comm_manager=self.comm_manager if self.ffn.use_mega_moe else None,
+                staging=staging,
             )
+        if staging is not None:
+            raise ValueError("Pre-staged MoE inputs require expert-owned communication")
         # DP ranks may mix image and text rows. Carry the routing mask in
         # the same gather as the activations; keep the wire width 16B aligned.
         gather_mask = (
@@ -5173,10 +5403,71 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         ]
         if attentions:
             _warmup_query_projections(attentions, _max_forward_tokens())
+        warmed_loads = set()
         for module in self.modules():
             if isinstance(module, DeepseekV4MoE):
                 module.warmup()
+                load = (
+                    None
+                    if module.static_dispatch is None
+                    else module.static_dispatch.load
+                )
+                if load is not None and load.physical_load.is_cuda:
+                    has_toggle = load.rows.recording_enabled is not None
+                    load_key = (
+                        load.physical_load.device,
+                        load.physical_load.dtype,
+                        has_toggle,
+                    )
+                    if load_key not in warmed_loads:
+                        device, load_dtype, _ = load_key
+                        dummy_mask = torch.zeros((1,), dtype=torch.bool, device=device)
+                        dummy_load = torch.zeros((1,), dtype=load_dtype, device=device)
+                        toggle = (
+                            torch.zeros((), dtype=torch.bool, device=device)
+                            if has_toggle
+                            else None
+                        )
+                        for id_dtype in (torch.int32, torch.int64):
+                            dummy_ids = torch.zeros(
+                                (1, module.topk.topk_config.top_k),
+                                dtype=id_dtype,
+                                device=device,
+                            )
+                            kernel_record_expert_load(
+                                dummy_ids,
+                                dummy_mask,
+                                dummy_load,
+                                recording_enabled=toggle,
+                                override=None,
+                                solution=None,
+                            )
+                        warmed_loads.add(load_key)
         max_tokens = _max_forward_tokens() if attentions else None
+        routers = [
+            module
+            for module in self.modules()
+            if isinstance(module, DeepseekV41MoE) and module.gate.weight.is_cuda
+        ]
+        if routers:
+            if max_tokens is None:
+                max_tokens = _max_forward_tokens()
+            warmed_routers = set()
+            for module in routers:
+                if module._fused_router_kwargs(None) is None:
+                    continue
+                router_key = (
+                    module.gate.weight.device,
+                    tuple(module.gate.weight.shape),
+                    module.gate.e_score_correction_bias is not None,
+                    module.gate.bias_vl is not None,
+                    module.topk.topk_config.top_k,
+                    module.topk.topk_config.renormalize,
+                    module.topk.topk_config.routed_scaling_factor,
+                )
+                if router_key not in warmed_routers:
+                    module.warmup_router(max_tokens)
+                    warmed_routers.add(router_key)
         compressors = [
             module
             for module in self.modules()

@@ -120,7 +120,10 @@ class _Experts(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         out: torch.Tensor | None,
+        *,
+        routing_staged: bool,
     ) -> torch.Tensor:
+        assert not routing_staged
         assert topk_output.topk_ids.shape == (hidden_states.shape[0], 1)
         assert num_global_tokens == hidden_states.shape[0]
         assert max_num_tokens_per_gpu == hidden_states.shape[0]

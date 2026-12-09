@@ -2202,6 +2202,7 @@ class MuseSparkMoE(nn.Module):
             x_quantized=compressed_quantized,
             routing_prepared=prepared,
             deferred_out=deferred_out,
+            routing_staged=False,
         )
         if deferred_out is not None:
             assert gemm2_out.data_ptr() == deferred_out.data_ptr()
@@ -2715,6 +2716,7 @@ class MuseSparkMoE(nn.Module):
             num_global_tokens=rows,
             max_num_tokens_per_gpu=rows,
             do_finalize=False,
+            routing_staged=False,
         )
         if route_map is None:
             # Map-less routes are in token order with every row defined.
@@ -2777,6 +2779,7 @@ class MuseSparkMoE(nn.Module):
                 num_global_tokens=sum(counts),
                 max_num_tokens_per_gpu=max(counts),
                 do_finalize=False,
+                routing_staged=False,
             )
             if not rows:
                 return hidden_states.new_empty((0, output_size))
