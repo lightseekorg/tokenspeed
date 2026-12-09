@@ -78,7 +78,12 @@ _MIN_SPLIT_TOKENS = 4 * MIN_SEGMENT_UNITS * SEGMENT_TOKENS
 
 
 def kda_segment_scan_splits(
-    cu_seqlens_cpu: torch.Tensor, *, heads: int, total_tokens: int, live: bool
+    cu_seqlens_cpu: torch.Tensor,
+    *,
+    heads: int,
+    total_tokens: int,
+    live: bool,
+    device: torch.device,
 ) -> bool:
     """Whether the segment scan, rather than the serial chain, scans a batch.
 
@@ -89,30 +94,38 @@ def kda_segment_scan_splits(
         live: Whether ``cu_seqlens_cpu`` holds this call's live lengths. A
             captured capacity shape replays other lengths, so it decides from
             the shape alone.
+        device: The scan's device.
 
     Returns:
         True when the plan has segment slots, the extent can split four ways
         and, with live lengths, the plan's greedy shortens the longest segment.
     """
-    sequences = cu_seqlens_cpu.numel() - 1
-    device = torch.device("cuda", torch.cuda.current_device())
-    slots = kda_segment_slots(sequences, heads, _sm_count(device))
+    slots = kda_segment_slots(cu_seqlens_cpu.numel() - 1, heads, _sm_count(device))
     if slots == 0 or total_tokens < _MIN_SPLIT_TOKENS:
         return False
-    if not live:
-        return True
-    # Host mirror of _kda_segment_plan's greedy.
-    units = (cu_seqlens_cpu.diff() + SEGMENT_TOKENS - 1) // SEGMENT_TOKENS
-    parts = torch.ones_like(units)
-    for _ in range(sequences + 1, slots - 1, 2):
-        size = (units + parts - 1) // parts
-        worth = ((units + parts) // (parts + 1) < size) & (
-            units >= (parts + 1) * MIN_SEGMENT_UNITS
-        )
-        if not worth.any():
+    return not live or _shortens_longest(tuple(cu_seqlens_cpu.tolist()), slots)
+
+
+@lru_cache(maxsize=1024)
+def _shortens_longest(boundaries: tuple[int, ...], slots: int) -> bool:
+    # Host mirror of _kda_segment_plan's greedy; cached as a forward's layers repeat it.
+    units = [
+        (end - start + SEGMENT_TOKENS - 1) // SEGMENT_TOKENS
+        for start, end in zip(boundaries, boundaries[1:])
+    ]
+    parts = [1] * len(units)
+    for _ in range(len(units) + 1, slots - 1, 2):
+        sizes = [-(-unit // part) for unit, part in zip(units, parts)]
+        worth = [
+            index
+            for index, (unit, part) in enumerate(zip(units, parts))
+            if -(-unit // (part + 1)) < sizes[index]
+            and unit >= (part + 1) * MIN_SEGMENT_UNITS
+        ]
+        if not worth:
             break
-        parts[torch.where(worth, size, 0).argmax()] += 1
-    return bool(((units + parts - 1) // parts).max() < units.max())
+        parts[max(worth, key=lambda index: (sizes[index], -index))] += 1
+    return max(-(-unit // part) for unit, part in zip(units, parts)) < max(units)
 
 
 def _qkv_fake(tokens, heads, dim: int):

@@ -156,6 +156,7 @@ def cutedsl_kda_nvidia_segment_paged_prefill(
         heads=q.shape[2],
         total_tokens=q.shape[1],
         live=capacity is None,
+        device=q.device,
     )
     return _nvidia_kda_prefill(
         cutedsl_kda_chunk_prefill,
