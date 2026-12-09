@@ -120,9 +120,10 @@ Prefill-only workers skip the decode record allocation.
   [retained GDN history](../design/unified_path.md#retained-gdn-history) for
   the replay settings.
 
-`--gdn-history-capacity` and `--kda-history-capacity` remain aliases for their
-respective model families. If the common option and the matching alias are
-both supplied, their values must agree.
+Use `--linear-attn-history-capacity` in launch configurations. The deprecated
+`--gdn-history-capacity` and `--kda-history-capacity` aliases apply to their
+respective model families. If both the common option and a matching alias
+are supplied, their values must agree.
 
 ## Prefill graph capacity and compatibility
 

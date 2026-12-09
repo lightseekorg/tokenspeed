@@ -27,6 +27,7 @@ import math
 import os
 import random
 import socket
+import warnings
 from collections.abc import Sequence
 from typing import Literal
 
@@ -3970,6 +3971,12 @@ class ServerArgs:
                 raise ValueError(
                     f"--{family}-history-capacity conflicts with --linear-attn-history-capacity"
                 )
+            warnings.warn(
+                f"--{family}-history-capacity is deprecated. "
+                "Use --linear-attn-history-capacity instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
             capacity = legacy_capacity
         if capacity is None:
             return None
@@ -5454,7 +5461,10 @@ class ServerArgs:
             help="FP32 decode records per history slot and GDN or KDA layer, "
             "including the full verify window. KDA defaults to 16.",
         )
-        parser.add_argument(
+        legacy_history_args = parser.add_argument_group(
+            "Deprecated linear-attention capacity options"
+        )
+        legacy_history_args.add_argument(
             "--kda-history-capacity",
             type=int,
             default=ServerArgs.kda_history_capacity,
@@ -6046,7 +6056,7 @@ class ServerArgs:
             default=ServerArgs.enable_deferred_gdn_state,
             help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
         )
-        parser.add_argument(
+        legacy_history_args.add_argument(
             "--gdn-history-capacity",
             type=int,
             default=ServerArgs.gdn_history_capacity,

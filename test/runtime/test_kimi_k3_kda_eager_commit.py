@@ -104,7 +104,7 @@ class _Harness:
                     conv_kernel_size=4,
                     layer_ids=tuple(sorted(self.pool.state_group_by_layer)),
                     tp_size=1,
-                    kda_history_capacity=history_capacity,
+                    history_capacity=history_capacity,
                 ),
             )
         config = AttnConfig(

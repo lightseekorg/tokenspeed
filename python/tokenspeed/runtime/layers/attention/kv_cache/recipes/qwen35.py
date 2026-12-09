@@ -75,7 +75,7 @@ class QwenGDNRecipe(CacheRecipe):
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
         if (
-            linear_attn.gdn_history_capacity is not None
+            linear_attn.history_capacity is not None
             and not self.replay_ssm
             and self.server_args.disaggregation_mode != "prefill"
         ):
@@ -419,7 +419,7 @@ class QwenGDNRecipe(CacheRecipe):
         )
         verify_width = int(self.server_args.speculative_num_draft_tokens)
         linear_attn = self.attn_config.component(LinearAttnConfig)
-        history_capacity = linear_attn.gdn_history_capacity
+        history_capacity = linear_attn.history_capacity
         rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize

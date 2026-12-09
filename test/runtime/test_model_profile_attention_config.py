@@ -24,6 +24,7 @@ import dataclasses
 import json
 import os
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -163,16 +164,20 @@ def test_history_capacity_reaches_the_target_linear_attention(
         ]
     server_args = prepare_server_args(args)
     server_args.mapping.rank = 0
-    target = _create_attn_config(server_args, model).component(LinearAttnConfig)
+    deprecation = (
+        pytest.warns(FutureWarning, match=f"{option} is deprecated")
+        if legacy
+        else nullcontext()
+    )
+    with deprecation:
+        target = _create_attn_config(server_args, model).component(LinearAttnConfig)
     draft = _create_attn_config(server_args, model, is_draft=True).component(
         LinearAttnConfig
     )
-    assert (target.gdn_history_capacity, target.kda_history_capacity) == (
-        (8, None) if backend == "gdn" else (None, 8)
-    )
-    assert (draft.gdn_history_capacity, draft.kda_history_capacity) == (None, None)
+    assert target.history_capacity == 8
+    assert draft.history_capacity is None
     default = _create_attn_config(base, model).component(LinearAttnConfig)
-    assert (default.gdn_history_capacity, default.kda_history_capacity) == (None, None)
+    assert default.history_capacity is None
 
 
 def test_history_capacity_prefill_worker_skips_retained_history(model_and_args):
@@ -187,7 +192,7 @@ def test_history_capacity_prefill_worker_skips_retained_history(model_and_args):
     args = prepare_server_args([*argv, "8"])
     args.mapping.rank = 0
     target = _create_attn_config(args, model).component(LinearAttnConfig)
-    assert (target.gdn_history_capacity, target.kda_history_capacity) == (None, None)
+    assert target.history_capacity is None
 
     args = prepare_server_args([*argv, "0"])
     args.mapping.rank = 0

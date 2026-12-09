@@ -81,7 +81,7 @@ def kda_state_fields(
 def kda_history_capacity(config: AttnConfig, draft_token_num: int) -> int:
     """Retained updates an execution slot keeps per layer, counting the verify window.
 
-    ``--linear-attn-history-capacity`` (``LinearAttnConfig.kda_history_capacity``)
+    ``--linear-attn-history-capacity`` (``LinearAttnConfig.history_capacity``)
     sets it; the default is ``KDA_DEFAULT_HISTORY_CAPACITY`` (16). It must be
     at least ``draft_token_num``, so a verify window wider than 16 needs the
     option. A smaller capacity shrinks the execution-slot workspace but folds
@@ -97,8 +97,8 @@ def kda_history_capacity(config: AttnConfig, draft_token_num: int) -> int:
     linear = config.component(LinearAttnConfig)
     capacity = (
         KDA_DEFAULT_HISTORY_CAPACITY
-        if linear is None or linear.kda_history_capacity is None
-        else linear.kda_history_capacity
+        if linear is None or linear.history_capacity is None
+        else linear.history_capacity
     )
     return validate_linear_attn_history_capacity(capacity, verify_width=draft_token_num)
 
