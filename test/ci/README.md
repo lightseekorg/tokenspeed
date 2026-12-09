@@ -455,9 +455,12 @@ not enter default CI matrices.
 
 Each vendor PR workflow starts with a job that classifies the changed files
 with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
-matrix jobs when nothing requires that runner group. The test workflows call
-the shared `.github/workflows/ci-pipeline.yml`, whose `plan` job runs
-`test/ci_system/plan.py --runner-group <group>`. Its stage jobs run the tasks
+matrix jobs when nothing requires that runner group. The per-commit test
+workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
+`NVIDIA GB300 Nightly Tests`, call the shared
+`.github/workflows/ci-pipeline.yml`, whose `plan` job runs
+`test/ci_system/plan.py --runner-group <group>`; those two have their own
+`scan` job. The pipeline's stage jobs run the tasks
 on ARC runner pods (`run-ci-task-matrix.yml`), Ascend NPU runners
 (`ci-run-npu.yml`) or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
 The Ascend workflows select with their own NPU manifest instead of the rules

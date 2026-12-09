@@ -228,7 +228,8 @@ def plan(
             jobs out of ``unit_test_matrix`` into ``gb200_unit_test_matrix``.
         run_tests: When set, decides whether the stages run instead of the
             changed-path classification, for groups that select their tasks
-            another way. ``import-check`` then never runs.
+            another way. ``import-check`` then never runs, and a selected stage
+            without a task raises ``ValueError``.
         model_multi_node: ``exclude`` or ``only`` multi-node Slurm tasks for
             ``model-test``; the other stages always exclude them.
 
@@ -242,6 +243,7 @@ def plan(
     """
     changed = set(paths)
     run_import_check = False
+    selected_elsewhere = run_tests is not None
     if run_tests is None:
         run_tests = full_tests or ci_path_filter.should_run(
             changed, runner_group, event_name, repo_root
@@ -287,6 +289,8 @@ def plan(
                 repo_root,
                 model_multi_node if stage == "model-test" else "exclude",
             )
+        if selected_elsewhere and enabled and not draft and not matrix["include"]:
+            raise ValueError(f"{runner_group} {stage} was selected but has no task")
         if slurm_prefix:
             slurm["include"] += [
                 entry

@@ -32,6 +32,7 @@ name: Ascend NPU Model Tests
       - "test/ci/eval/*-npu.yaml"
       - "test/ci_system/**"
       - ".github/workflows/ascend-npu-model-tests.yml"
+      - ".github/workflows/ci-pipeline.yml"
       - ".github/workflows/ci-run-npu.yml"
   pull_request:
     branches: [main]
