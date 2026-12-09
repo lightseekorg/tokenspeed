@@ -43,7 +43,7 @@ SHARED_DIRECTORIES = (
 SHARED_FILES = frozenset(
     {
         ".github/workflows/ci-pipeline.yml",
-        ".github/workflows/run-ci-task-matrix.yml",
+        ".github/workflows/ci-run-arc.yml",
     }
 )
 

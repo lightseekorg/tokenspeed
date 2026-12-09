@@ -1305,7 +1305,7 @@ def test_nvidia_arm_model_tests_allow_runner_wait_time():
 
 
 def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
     job = workflow["jobs"]["test"]
 
     assert job["runs-on"] == "${{ matrix.runner }}"
@@ -1332,7 +1332,7 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
 def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
     tmp_path, task_type, runner, task_name, job_local_triton_cache
 ):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
     setup = next(
         step
         for step in workflow["jobs"]["test"]["steps"]
@@ -1367,10 +1367,10 @@ def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
 @pytest.mark.parametrize(
     ("workflow_name", "workflow_stage", "task_type"),
     [
-        ("run-ci-task-matrix.yml", "unit-test", "ut"),
-        ("run-ci-task-matrix.yml", "kernel-benchmark", "perf"),
-        ("run-ci-task-matrix.yml", "model-test", "eval"),
-        ("run-ci-task-matrix.yml", "model-test", "perf"),
+        ("ci-run-arc.yml", "unit-test", "ut"),
+        ("ci-run-arc.yml", "kernel-benchmark", "perf"),
+        ("ci-run-arc.yml", "model-test", "eval"),
+        ("ci-run-arc.yml", "model-test", "perf"),
         ("ci-run-npu.yml", "model-test", "eval"),
         ("ci-run-npu.yml", "model-test", "perf"),
     ],
@@ -1390,7 +1390,7 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     sentinel = shared_cache / "another-job"
     sentinel.touch()
     cache_variables = ("UV_CACHE_DIR", "TRITON_CACHE_DIR")
-    if workflow_name == "run-ci-task-matrix.yml":
+    if workflow_name == "ci-run-arc.yml":
         cache_variables += ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR")
     isolated_variables = tuple(
         variable

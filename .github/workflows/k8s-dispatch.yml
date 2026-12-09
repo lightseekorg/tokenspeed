@@ -330,7 +330,7 @@ jobs:
   run:
     needs: scan
     if: needs.scan.outputs.has_tasks == 'true'
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
       matrix: ${{ needs.scan.outputs.matrix }}
       install_tokenspeed_mla_from_source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}

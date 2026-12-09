@@ -461,7 +461,7 @@ workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
 `.github/workflows/ci-pipeline.yml`, whose `plan` job runs
 `test/ci_system/plan.py --runner-group <group>`; those two have their own
 `scan` job. The pipeline's stage jobs run the tasks
-on ARC runner pods (`run-ci-task-matrix.yml`), Ascend NPU runners
+on ARC runner pods (`ci-run-arc.yml`), Ascend NPU runners
 (`ci-run-npu.yml`), or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
 The Ascend workflows select with their own NPU manifest instead of the rules
 below. The first matching rule decides (`ci_path_filter.py` holds the full
@@ -796,7 +796,7 @@ test is never rerun on another cluster. Reports retain the exact source SHA
 and effective GPU runner.
 
 B200 overflow expands each Slurm pack into independent tasks through
-`run-ci-task-matrix.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+`ci-run-arc.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
 Tasks keep their original selection, device count, source checkout and
 artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
 pack-level concurrency queue or separate 16-GPU borrowing limit; the runner
