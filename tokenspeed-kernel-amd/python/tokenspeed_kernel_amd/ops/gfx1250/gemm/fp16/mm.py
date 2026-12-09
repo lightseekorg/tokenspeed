@@ -209,6 +209,19 @@ _K31_C48_TILES = {
     (6400, 1536): (64, 128, _WARP_BASES_4, True),
     (7168, 768): (128, 128, _WARP_BASES_4, True),
 }
+# At c48's rows these projections, as (N, K), loop over their K tiles: the
+# step fetches each kernel's code cold, and unrolled they are 13-68 KB. The
+# latent up add3 and the 7168 x 1536 o-projections ran slower in the step
+# rolled, so they stay unrolled.
+_K31_C48_ROLLED_K_WEIGHTS = frozenset(
+    {
+        (6288, 7168),
+        (3808, 7168),
+        (6400, 1536),
+        (8448, 7168),
+        (7168, 4224),
+    }
+)
 _LARGEM_SHAPES = {
     (512, 3072),
     (768, 7168),
@@ -1250,6 +1263,14 @@ def _k31_c48_tiles(
     return _K31_C48_TILES.get((n, k)) if lo <= m <= hi else None
 
 
+def _dense_rolled_k(m: int, k: int, n: int) -> bool:
+    """Return whether this projection's mid-M tiles loop over their K tiles."""
+    lo, hi = _K31_C48_ROWS
+    return (n, k) in _DENSE_ROLLED_K_WEIGHTS or (
+        lo <= m <= hi and (n, k) in _K31_C48_ROLLED_K_WEIGHTS
+    )
+
+
 def _launch_dense_mid_m(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1288,7 +1309,7 @@ def _launch_dense_mid_m(
         # (qkvfab 288 rows 33.4 -> 23.2 us), at most 3% slower on the others.
         num_xcds=_LARGEM_NUM_XCDS,
         partitioned=partitioned,
-        rolled_k=(n, k) in _DENSE_ROLLED_K_WEIGHTS,
+        rolled_k=_dense_rolled_k(m, k, n),
     )
 
 
@@ -1413,6 +1434,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             num_buffers=_DENSE_BUFFERS,
             num_xcds=_LARGEM_NUM_XCDS,
             partitioned=partitioned,
+            rolled_k=_dense_rolled_k(m, k, n),
         )
         return out
     if _use_dense_mid_m_tiles(m):

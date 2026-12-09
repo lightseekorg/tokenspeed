@@ -31,6 +31,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _DENSE_M16_XCD_WEIGHTS,
     _DENSE_M32_WEIGHTS,
     _DENSE_ROLLED_K_WEIGHTS,
+    _K31_C48_ROLLED_K_WEIGHTS,
     _K31_C48_TILES,
     _WARP_BASES_4,
     _WARP_BASES_8,
@@ -39,6 +40,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _dense_m64_tiles,
     _dense_mid_m_tiles,
     _dense_num_buffers,
+    _dense_rolled_k,
     _k31_c48_tiles,
     _launch_wmma_tdm_dense_tiles,
     _wmma_tdm_dense_kernel,
@@ -499,6 +501,32 @@ def test_dense_rolled_k_rings_keep_the_bits(num_buffers, split_k):
         )
     assert torch.equal(outs[1], outs[0])
     torch.testing.assert_close(outs[0], a @ b.T, atol=1e-2, rtol=1e-2)
+
+
+# K3.1's c48 decode projections loop over their K tiles at c48's rows and
+# keep the bits of their unrolled tiles.
+@pytest.mark.parametrize("n,k", sorted(_K31_C48_ROLLED_K_WEIGHTS))
+@pytest.mark.parametrize("m", [257, 288])
+def test_dense_k31_c48_rolled_k_keeps_the_bits(monkeypatch, m, n, k):
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm
+
+    torch.manual_seed(m + n + k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    rolled = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None)
+    monkeypatch.setattr(mm, "_K31_C48_ROLLED_K_WEIGHTS", frozenset())
+    assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), rolled)
+    torch.testing.assert_close(rolled, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
+def test_dense_rolled_k_band():
+    for n, k in _K31_C48_ROLLED_K_WEIGHTS:
+        assert _dense_rolled_k(257, k, n) and _dense_rolled_k(288, k, n)
+        assert not _dense_rolled_k(256, k, n) and not _dense_rolled_k(289, k, n)
+    for n, k in _DENSE_ROLLED_K_WEIGHTS:
+        assert _dense_rolled_k(65, k, n) and _dense_rolled_k(288, k, n)
+    for n, k in ((7168, 3584), (7168, 1536), (7168, 768)):
+        assert not _dense_rolled_k(288, k, n)
 
 
 def test_dense_k31_c48_tiles_band():
