@@ -84,7 +84,7 @@
     },
     {
       "id": "glm53.attention.dsa_prefill/tp4-cold-prefill-float8",
-      "comparison_epoch": 1,
+      "comparison_epoch": 2,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
@@ -92,19 +92,43 @@
         "parameters": {
           "batch": 1,
           "prefix_tokens": 0,
-          "query_tokens_per_sequence": 8192
+          "query_tokens_per_sequence": 8192,
+          "selection": "overlapping"
         },
         "cold_cache": true,
         "seed": 6321
       },
       "policy": {
         "max_regression_relative": 0.05,
-        "max_regression_absolute_us": 50.0
+        "max_regression_absolute_us": 30.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_prefill/tp8-cold-prefill-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "model_profile": "glm53_tp8",
+          "local_attention_heads": 8,
+          "batch": 1,
+          "prefix_tokens": 0,
+          "query_tokens_per_sequence": 8192,
+          "selection": "overlapping"
+        },
+        "cold_cache": true,
+        "seed": 6324
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 30.0
       }
     },
     {
       "id": "glm53.attention.dsa_prefill/tp4-extend-float8",
-      "comparison_epoch": 1,
+      "comparison_epoch": 2,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
@@ -112,7 +136,8 @@
         "parameters": {
           "batch": 1,
           "prefix_tokens": 131072,
-          "query_tokens_per_sequence": [2048, 8192]
+          "query_tokens_per_sequence": [2048, 8192],
+          "selection": "overlapping"
         },
         "cold_cache": true,
         "seed": 6322
@@ -124,7 +149,7 @@
     },
     {
       "id": "glm53.attention.dsa_prefill/tp8-extend-float8",
-      "comparison_epoch": 1,
+      "comparison_epoch": 2,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
@@ -134,10 +159,76 @@
           "local_attention_heads": 8,
           "batch": 1,
           "prefix_tokens": 131072,
-          "query_tokens_per_sequence": 8192
+          "query_tokens_per_sequence": [2048, 8192],
+          "selection": "overlapping"
         },
         "cold_cache": true,
         "seed": 6323
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_prefill/tp4-append-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 30,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": 131072,
+          "query_tokens_per_sequence": [64, 256],
+          "selection": "overlapping"
+        },
+        "cold_cache": true,
+        "seed": 6325
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 3.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_prefill/tp8-append-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 30,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "model_profile": "glm53_tp8",
+          "local_attention_heads": 8,
+          "batch": 1,
+          "prefix_tokens": 131072,
+          "query_tokens_per_sequence": [64, 256],
+          "selection": "overlapping"
+        },
+        "cold_cache": true,
+        "seed": 6326
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 3.0
+      }
+    },
+    {
+      "id": "glm53.attention.dsa_prefill/tp4-extend-strided-float8",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": 131072,
+          "query_tokens_per_sequence": 8192,
+          "selection": "strided"
+        },
+        "cold_cache": true,
+        "seed": 6322
       },
       "policy": {
         "max_regression_relative": 0.05,

@@ -1713,7 +1713,7 @@ row), and walks the union of their selections in 128-key tiles:
 At GLM-5.3's prefill shape (8192 rows, top-2048, union of two rows 1.09
 times one row) the core with its build is faster than the one-row core at 16
 and at 8 heads over every prefix length measured. Rows that share almost no
-keys (the kernel benchmark's extend selections over a 131K-token prefix,
+keys (the kernel benchmark's strided extends over a 131K-token prefix,
 whose adjacent rows share 1-2% of their slots by chance) gain nothing from
 the union: there the build keeps the rows' entries (about 24 us at 16 heads,
 39 at 8, for 8192 rows) and the pair runs 2.4% and 4.0% slower than the
@@ -1954,7 +1954,12 @@ traces'; from 16 rows the single kernel is faster.
   workgroup a row; at 96 rows the split loses at 100K and wins at 250K, and
   from 128 it is slower.
 - A per-stream workspace holds each row's histogram and counters and is back
-  to zero after every call, so graph replays reuse it.
+  to zero after every call, so graph replays reuse it. Eager launches
+  allocate it inside the region the runtime registers with
+  `tokenspeed_kernel.workspace` (`set_topk_workspace_region`, forwarded by
+  `add_state_region_setter`), so a memory release leaves no ordinary
+  allocator segment behind; a graph keeps the workspaces it captured, and a
+  capture that finds none zeroes its own inside the graph.
 
 #### Two kernels (1-11 rows)
 

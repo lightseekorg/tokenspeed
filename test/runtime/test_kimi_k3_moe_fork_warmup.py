@@ -150,7 +150,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         # enum; only is_standard() is consulted on this path.
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
         gate=router,
-        topk=lambda hs, logits, output_format=None: (
+        topk=lambda hs, logits, output_format=None, num_token_non_padded=None: (
             torch.zeros(num_tokens, 1),
             torch.zeros(num_tokens, 1),
         ),

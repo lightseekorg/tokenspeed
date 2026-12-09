@@ -108,8 +108,10 @@ def test_deepep_routes_unique_rows_and_joins_attention_tp(
         max_num_tokens_per_gpu,
         do_finalize,
         low_latency,
-        overlap_fn
+        overlap_fn,
+        routing_staged,
     ):
+        assert not routing_staged
         events.append("dispatch")
         torch.testing.assert_close(hidden_states, source)
         expected_live = locations[start : start + len(source)] > 0
@@ -118,7 +120,8 @@ def test_deepep_routes_unique_rows_and_joins_attention_tp(
         events.append("combine")
         return source * 2 * expected_live[:, None]
 
-    def gather(rows, *, group, scattered_num_tokens):
+    def gather(rows, *, group, scattered_num_tokens, safe=True):
+        _ = safe
         assert group == (4, 5) and scattered_num_tokens == counts
         torch.testing.assert_close(rows, full_routed[start : start + len(source)])
         return full_routed
@@ -165,6 +168,7 @@ def test_deepep_routes_unique_rows_and_joins_attention_tp(
         max_num_tokens_per_gpu=num_tokens,
         ctx=ctx,
         prefix_is_sharded=False,
+        live_rows=torch.tensor([num_tokens], dtype=torch.int32),
     )
     assert events == ["dispatch", "combine"]
     torch.testing.assert_close(output, prefix + hidden * 6 + full_routed * 5)

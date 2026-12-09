@@ -426,3 +426,55 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs():
     finally:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
+    """Verify BF16, FP16, and FP32 stage-1 paths match reference softmax."""
+    rows, block, vocab, local_vocab, rank, pool_rows = 11, 3, 2100, 2176, 256, 16
+    (
+        base_logits,
+        embedding,
+        projection,
+        t_pool,
+        k_pool,
+        p_pool,
+        s_pool,
+        ws,
+    ) = _setup(
+        rows,
+        block,
+        vocab,
+        local_vocab,
+        rank,
+        pool_rows=pool_rows,
+        dtype=dtype,
+        seed=103,
+    )
+    t_pool.fill_(0.85)
+    k_pool[3] = 1
+    slots = torch.arange(rows, device="cuda", dtype=torch.int32)
+    anchors = torch.arange(rows, device="cuda", dtype=torch.int32) * 7 % vocab
+
+    probs = dspark_markov_softmax(
+        base_logits,
+        1,
+        anchors,
+        embedding,
+        projection,
+        slots,
+        t_pool,
+        k_pool,
+        p_pool,
+        s_pool,
+        ws,
+        vocab,
+        prepare_step_inputs=True,
+    )
+    emb = embedding[anchors.long()]
+    bias = emb.float() @ projection[:vocab].float().T
+    logits = base_logits[:, 1, :vocab].float() + bias
+    expected = torch.softmax(logits / 0.85, dim=-1, dtype=torch.float32)
+    expected[3] = 0.0
+    expected[3, int(torch.argmax(logits[3]).item())] = 1.0
+    torch.testing.assert_close(probs, expected, atol=2e-6, rtol=2e-6)

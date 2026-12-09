@@ -523,8 +523,26 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
+V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
+and scales, and its fused router the routes, straight into MegaMoE's buffer
+(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
+unpadded and see (1, 1); captured decode graphs and prefill graph segments
+stage through the kernel. Under expert placement the kernel still stages the
+routes, mapping and counting them. The fused router allocates its per-stream
+barrier at its first uncaptured launch on a stream, inside the persistent
+workspace region, so a capture must follow a warmup on its stream.
+
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
+
+Kimi K3 decode also routes no experts for a padded replay's filler rows. Its
+model reads the live row count on device from the KDA decode metadata: the
+last `query_start_loc` offset, which the padded refresh writes as live
+requests times the verify width. The TP8 decode chain's experts group and
+finalize only the leading live rows and publish zero partials for the rest;
+the layer path's biased-sigmoid top-k (`num_token_non_padded`) gives the rest
+ids -1 and weights 0, which the routing plan skips. Live rows keep their
+routes, their order and their weights.
 
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
@@ -3142,9 +3160,8 @@ replays defer acceptance again after an eager prefill.
 
 In the banked chain path, convolution waits for the snapshot and old
 state before signaling its successor. The deferred replay descriptor
-carries that ordering. The packed WY graph kernel can prepare those
-inputs while convolution runs and waits for current Q/K/V before reading
-them.
+carries that ordering. WY uses a completion dependency on the banked
+convolution; other pending callers retain PDL.
 
 Only an in-place live state may be deferred. A first decode or checkpoint
 rotation with distinct source/destination blocks commits immediately, as do

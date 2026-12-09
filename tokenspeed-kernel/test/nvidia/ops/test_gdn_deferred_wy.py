@@ -22,6 +22,7 @@
 
 import pytest
 import torch
+from cuda.bindings import driver as cu
 from test_gdn_wy_cute_dsl import make_case, recurrence, reference
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnConvolutionPendingReplay,
@@ -29,7 +30,8 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
 )
 from tokenspeed_kernel.ops.conv import causal_conv1d_update
-from utils import assert_no_cute_compile, move_pages_past_int32
+from tokenspeed_kernel.platform import pdl_enabled
+from utils import assert_no_cute_compile, cuda_graph_edges, move_pages_past_int32
 
 
 def accepted_state(case, counts):
@@ -318,8 +320,36 @@ def test_deferred_wy_graph_replays_both_payload_banks(batch, heads, vheads, pack
         torch.testing.assert_close(state, committed, rtol=8e-3, atol=5e-4)
 
 
-@pytest.mark.parametrize("batch", [32, 64])
-def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(batch):
+def _checked(result):
+    assert result[0] == cu.CUresult.CUDA_SUCCESS, result
+    return result[1:]
+
+
+def _graph_kernel_edges(graph):
+    """Return (source name, target name, dependency type) for each graph edge."""
+    sources, targets, edge_types = cuda_graph_edges(graph)
+    names = {}
+    for handle in dict.fromkeys(sources + targets):
+        node = cu.CUgraphNode(handle)
+        (kind,) = _checked(cu.cuGraphNodeGetType(node))
+        if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            (params,) = _checked(cu.cuGraphKernelNodeGetParams(node))
+            (name,) = _checked(cu.cuFuncGetName(params.func))
+            names[handle] = name.decode()
+    return [
+        (names.get(source, ""), names.get(target, ""), edge_type)
+        for source, target, edge_type in zip(sources, targets, edge_types)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("batch", "heads", "vheads"),
+    [(32, 8, 24), (64, 8, 24), (40, 16, 48), (48, 16, 48)],
+)
+def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(
+    batch, heads, vheads
+):
+    assert pdl_enabled()
     case = make_case(
         batch=batch,
         tokens=4,
@@ -327,8 +357,8 @@ def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(batch):
         state_dtype=torch.bfloat16,
         tree=False,
         strided=False,
-        heads=8,
-        vheads=24,
+        heads=heads,
+        vheads=vheads,
     )
     previous = dict(case, k=-case["k"], v=case["v"] + 0.125)
     counts = torch.arange(batch, device="cuda", dtype=torch.int32) % 5
@@ -343,7 +373,7 @@ def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(batch):
         payload.write_bank,
     )
 
-    widths = (8 * 128, 8 * 128, 24 * 128)
+    widths = (heads * 128, heads * 128, vheads * 128)
     mixed = torch.cat(tuple(case[name].flatten(2) for name in ("q", "k", "v")), dim=2)
     conv_output = torch.empty_like(mixed)
     width = mixed.shape[-1]
@@ -366,14 +396,25 @@ def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(batch):
 
     state = case["initial_state"]
     initial = state.clone()
+    initial_conv = conv_state.clone()
+    initial_payload = payload.payload.clone()
     indices = case["initial_state_indices"].long()
     step()
-    graph = torch.cuda.CUDAGraph()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
     with assert_no_cute_compile(), torch.cuda.graph(graph):
         actual = step()
+    edges = _graph_kernel_edges(graph)
+    convolution_dependencies = [
+        edge_type
+        for source, target, edge_type in edges
+        if "causal_conv1d" in source and "GdnDeferredWYKernel" in target
+    ]
+    assert convolution_dependencies == [0], edges
 
     for _ in range(2):
         state.copy_(initial)
+        conv_state.copy_(initial_conv)
+        payload.payload.copy_(initial_payload)
         counts.add_(1).remainder_(5)
         mixed.neg_()
         accepted = accepted_state(previous, counts)
@@ -383,6 +424,18 @@ def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(batch):
         expected = reference(dict(case, q=q, k=k, v=v, initial_state=expected_pool))
 
         graph.replay()
+        first_output = actual.clone()
+        first_state = state.clone()
+        first_conv = conv_state.clone()
+        first_payload = payload.payload.clone()
+        state.copy_(initial)
+        conv_state.copy_(initial_conv)
+        payload.payload.copy_(initial_payload)
+        graph.replay()
+        torch.testing.assert_close(actual, first_output, rtol=0, atol=0)
+        torch.testing.assert_close(state, first_state, rtol=0, atol=0)
+        torch.testing.assert_close(conv_state, first_conv, rtol=0, atol=0)
+        torch.testing.assert_close(payload.payload, first_payload, rtol=0, atol=0)
         torch.testing.assert_close(actual.double(), expected, rtol=8e-3, atol=5e-4)
         torch.testing.assert_close(
             state[indices], accepted.bfloat16(), rtol=8e-3, atol=5e-4

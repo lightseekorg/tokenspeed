@@ -5333,6 +5333,7 @@ def _moe_apply_unquant_trtllm() -> object:
         torch.nn.Module(),
         router_logits,
         do_finalize=False,
+        routing_staged=False,
     )
 
 
@@ -5390,7 +5391,9 @@ def _moe_apply_unquant_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_fp8_cutlass() -> object:
@@ -5417,7 +5420,9 @@ def _moe_apply_fp8_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_plan(
@@ -5458,7 +5463,9 @@ def _moe_apply_mxfp4_plan(
 def _moe_apply_mxfp4_invoke(plan: dict) -> object:
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_cutlass_w4a16() -> object:
@@ -5685,7 +5692,9 @@ def _moe_apply_fp8_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_nvfp4_trtllm() -> object:
@@ -5718,6 +5727,7 @@ def _moe_apply_nvfp4_trtllm() -> object:
         torch.nn.Module(),
         router_logits,
         do_finalize=False,
+        routing_staged=False,
     )
 
 
@@ -5745,7 +5755,9 @@ def _moe_apply_nvfp4_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_nvfp4_trtllm_routed() -> object:
@@ -5783,6 +5795,7 @@ def _moe_apply_nvfp4_trtllm_routed() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5814,7 +5827,9 @@ def _moe_apply_nvfp4_trtllm_unconstrained_routing() -> object:
     assert plan["support_routing"] is True
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_unquant_trtllm_routed() -> object:
@@ -5852,6 +5867,7 @@ def _moe_apply_unquant_trtllm_routed() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5882,7 +5898,9 @@ def _moe_apply_nvfp4_deepep_cutedsl() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_fp8_deepep_deep_gemm() -> object:
@@ -5923,6 +5941,7 @@ def _moe_apply_fp8_deepep_deep_gemm() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5950,7 +5969,9 @@ def _moe_apply_mxfp4_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_triton() -> object:
@@ -5987,6 +6008,7 @@ def _moe_apply_mxfp4_triton() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -6019,6 +6041,7 @@ def _moe_apply_fp8_block(ispp: int, apply: str, preprocessor: str | None) -> obj
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -6056,6 +6079,7 @@ def _moe_apply_unquant_triton() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -6082,7 +6106,9 @@ def _moe_apply_mxfp4_gluon() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxint4_trtllm() -> object:
@@ -6108,7 +6134,9 @@ def _moe_apply_mxint4_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_dynamic_tp() -> object:
@@ -6139,6 +6167,7 @@ def _moe_apply_mxfp4_dynamic_tp() -> object:
         x,
         torch.nn.Module(),
         router_logits,
+        routing_staged=False,
     )
 
 

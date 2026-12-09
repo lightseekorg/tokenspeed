@@ -515,21 +515,34 @@ def selected_attention_fp8(
     prefill_kv: torch.Tensor | None,
     prefill_indices: torch.Tensor | None,
     *,
+    positions_nonnegative: bool,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q RoPE, selected attention and inverse RoPE with FP8 output.
 
-    Q is unrotated BF16 [T,H,512] from the prepared Q weight; no extra Q norm
-    is applied. Cache/selection inputs follow ``selected_attention``. A BF16
-    workspace and its indices may replace paged inputs for draft decoding.
-    Returns E4M3 [T,groups,H/groups*512] and packed UE8M0 int32 scales for
-    ``grouped_fp8_projection`` with the prepared output weight. Both prepared
-    projections must be used together; this layout is not the ordinary output.
+    Args:
+        q: Unrotated BF16 [T, H, 512] query from the prepared Q weight.
+        swa_cache: Paged SWA cache, or None when ``prefill_kv`` is given.
+        swa_slots: Paged SWA slots [T, capacity], or None with workspace.
+        swa_lens: Paged SWA selection lengths [T], or None with workspace.
+        global_cache: Optional paged global cache, or None.
+        global_slots: Optional paged global slots [T, capacity], or None.
+        global_lens: Optional paged global lengths [T], or None.
+        attn_sink: Optional FP32 [H] attention sink logits.
+        softmax_scale: Attention softmax scale factor.
+        positions: Integer [T] token positions into ``cos_sin_cache``.
+        cos_sin_cache: FP32 [max_positions, 64] RoPE cosine/sine table.
+        num_groups: Output head group count (8 heads per group).
+        prefill_kv: Optional BF16 [rows, 1, 512] workspace replacing cache.
+        prefill_indices: Integer [T, capacity] rows into ``prefill_kv``.
+        positions_nonnegative: True when ``positions`` is already contiguous
+            int32 with nonnegative entries; otherwise clamped to zero first.
+        out: Optional writable ``(codes, scales)`` buffer from
+            ``allocate_fp8_output`` to populate instead of allocating.
 
-    When supplying out, pass writable codes/scales in allocate_fp8_output
-    layout on q.device, with one row per query and num_groups groups. A matching
-    row slice of a larger allocation can receive the copy. Omitting out returns
-    the kernel's tensors directly.
+    Returns:
+        Tuple of E4M3 codes ``[T, groups, H / groups * 512]`` and packed
+        UE8M0 int32 scales for ``grouped_fp8_projection`` (or ``out``).
     """
     result = _kernel("selected_attention_fp8", q)(
         q,
@@ -546,6 +559,7 @@ def selected_attention_fp8(
         num_groups,
         prefill_kv,
         prefill_indices,
+        positions_nonnegative=positions_nonnegative,
     )
     if out is not None:
         return scatter_attention_output_fp8(out, slice(None), result)

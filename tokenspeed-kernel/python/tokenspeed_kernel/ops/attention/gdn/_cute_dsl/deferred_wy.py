@@ -1611,7 +1611,9 @@ def launch_gdn_deferred_wy(
 
     capacity = pending.payload.shape[2] // tokens
     prepared_lengths = pending.steps.shape[0] == 1
-    pdl = pdl_enabled()
+    # The banked convolution and this replay kernel share the execution stream.
+    # Use a completion dependency on both sides of replay while other ops keep PDL.
+    pdl = pdl_enabled() and not isinstance(pending, GdnConvolutionPendingReplay)
     flat_checkpoint_tma = False
     out = q.new_empty((batch, 4, vheads, 128))
     state = from_dlpack(initial_state, assumed_align=16).mark_layout_dynamic(
