@@ -105,6 +105,7 @@ def _moe(
     class RoutedExperts:
         topk_weights_dtype = torch.float32
         supports_deferred_cuda_finalize = False
+        overlaps_shared_experts = backend is MoeBackend.GLUON_PETIT
 
         def __init__(self, **kwargs):
             pass

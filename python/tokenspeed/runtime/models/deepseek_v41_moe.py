@@ -835,19 +835,19 @@ class DeepseekV4MoE(nn.Module):
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None
-        # Gluon Petit: issue the shared expert on the auxiliary stream before
-        # the routed experts in every forward, eager and captured (HIP graphs
-        # included), so its GEMMs run while this rank waits for its peers in
-        # Petit's dispatch and combine. Petit requires dense TP1, so the branch
-        # has no collective, and it reads nothing Petit writes; the scope joins
-        # it once, after Petit and before the sum. Other backends fork under
-        # capture only, after the routed experts.
-        petit_fork = self.use_gluon_petit
+        # A routed-expert kernel that overlaps shared experts (Gluon Petit)
+        # leaves this rank waiting for its EP peers: issue the shared expert on
+        # the auxiliary stream before it in every forward, eager and captured
+        # (HIP graphs included). Such a kernel runs with dense TP1, so the
+        # branch has no collective, and it reads nothing the kernel writes; the
+        # scope joins it once, before the sum. Other kernels fork under capture
+        # only, after the routed experts.
+        early_fork = self.experts.overlaps_shared_experts
         with self.stream_fork.scope(
-            enable=petit_fork or get_is_capture_mode(),
-            fork_in_hip_graph=petit_fork,
+            enable=early_fork or get_is_capture_mode(),
+            fork_in_hip_graph=early_fork,
         ) as fork:
-            if petit_fork:
+            if early_fork:
                 with fork.branch():
                     shared = self._forward_shared_experts(
                         hidden_states, None, None, shared_x_quantized
@@ -863,7 +863,7 @@ class DeepseekV4MoE(nn.Module):
                     x_quantized=None,
                     routing_staged=False,
                 )
-            if not petit_fork:
+            if not early_fork:
                 with fork.branch():
                     shared = self._forward_shared_experts(
                         hidden_states, None, None, shared_x_quantized
