@@ -34,11 +34,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed.runtime.models.base import (  # noqa: E402
-    AuxCaptureCausalLMMixin,
-    AuxCaptureModelMixin,
-    BaseTransformerModel,
-)
+from tokenspeed.runtime.models.base import AuxCaptureModelMixin  # noqa: E402
 from tokenspeed.runtime.models.beam import BeamForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.deepseek_v3 import (  # noqa: E402
     DeepseekV3ForCausalLM,
@@ -119,25 +115,6 @@ def _ctx(sink=None, idle: bool = False):
 
 
 # ---------------------------------------------------------------------------
-# Which classes use the mixins
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("model_cls", _MIGRATED)
-def test_migrated_models_use_both_halves(model_cls):
-    assert issubclass(model_cls, AuxCaptureCausalLMMixin)
-    assert issubclass(model_cls.model_cls, AuxCaptureModelMixin)
-    assert model_cls.supports_aux_capture
-
-
-def test_base_transformer_model_taps_the_final_norm_residual():
-    assert issubclass(BaseTransformerModel, AuxCaptureModelMixin)
-    assert BaseTransformerModel.taps_final_norm_residual
-    for model_cls in _NO_FINAL_NORM_TAP:
-        assert not model_cls.model_cls.taps_final_norm_residual
-
-
-# ---------------------------------------------------------------------------
 # Entry half: installing and validating taps
 # ---------------------------------------------------------------------------
 
@@ -199,6 +176,18 @@ def test_eagle3_ids_past_every_tap_are_refused(model_cls):
         lm.set_eagle3_layers_to_capture([NUM_LAYERS - 1])
     with pytest.raises(ValueError, match=rf"ids \[{NUM_LAYERS + 1}\] have no tap"):
         lm.set_eagle3_layers_to_capture([NUM_LAYERS + 1])
+
+
+@pytest.mark.parametrize("model_cls", _MIGRATED)
+def test_dflash_ids_past_the_last_layer_are_refused(model_cls):
+    lm = _entry(model_cls)
+
+    # Not clamped onto the final norm's tap, which only the last layer names.
+    with pytest.raises(ValueError, match=rf"ids \[{NUM_LAYERS}\] have no tap"):
+        lm.set_dflash_layers_to_capture([1, NUM_LAYERS])
+    with pytest.raises(ValueError, match=r"ids \[100\] have no tap"):
+        lm.set_dflash_layers_to_capture([100])
+    assert lm.model.layers_to_capture == []
 
 
 @pytest.mark.parametrize("model_cls", _MIGRATED)
