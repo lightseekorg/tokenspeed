@@ -180,9 +180,12 @@ def test_history_capacity_reaches_the_target_linear_attention(
     assert default.history_capacity is None
 
 
-def test_history_capacity_prefill_worker_skips_retained_history(model_and_args):
+@pytest.mark.parametrize("backend", ["gdn", "kda"])
+def test_history_capacity_prefill_worker_skips_retained_history(
+    model_and_args, backend
+):
     model, base = model_and_args
-    model.model_profile = _profile(_custom_attention, linear_attention="kda")
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
     argv = [
         base.model,
         "--disaggregation-mode",
@@ -197,6 +200,36 @@ def test_history_capacity_prefill_worker_skips_retained_history(model_and_args):
     args = prepare_server_args([*argv, "0"])
     args.mapping.rank = 0
     with pytest.raises(ValueError, match="must fit int32"):
+        _create_attn_config(args, model)
+
+
+@pytest.mark.parametrize(
+    "option", ["--linear-attn-history-capacity", "--gdn-history-capacity"]
+)
+def test_gdn_history_capacity_reports_an_invalid_value_for_either_option(
+    model_and_args, option
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    with pytest.raises(
+        ValueError,
+        match=r"Linear-attention history capacity must fit int32.*4 tokens \(got 3\)",
+    ):
+        args = prepare_server_args(
+            [
+                base.model,
+                option,
+                "3",
+                "--enable-deferred-gdn-state",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ]
+        )
+        args.mapping.rank = 0
         _create_attn_config(args, model)
 
 

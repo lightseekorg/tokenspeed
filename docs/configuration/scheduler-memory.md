@@ -115,8 +115,9 @@ Prefill-only workers skip the decode record allocation.
 
 - KDA defaults to capacity 16. Wider verify windows require an explicit
   capacity.
-- GDN retained history uses ReplaySSM chain verification with 2–16 tokens,
-  one pipeline stage and a disabled decode monokernel. See
+- For a GDN retained-history launch, pass `--enable-deferred-gdn-state` and use
+  ReplaySSM chain verification with 2–16 tokens, one pipeline stage and a
+  disabled decode monokernel. See
   [retained GDN history](../design/unified_path.md#retained-gdn-history) for
   the replay settings.
 

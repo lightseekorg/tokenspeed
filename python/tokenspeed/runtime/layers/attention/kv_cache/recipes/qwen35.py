@@ -60,6 +60,7 @@ class QwenGDNRecipe(CacheRecipe):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
+        self._retained_replay_bytes: int | None = None
         if self.attn_config.kv_cache_mxfp8:
             raise RuntimeError(
                 "Qwen cache buffer does not yet support the MXFP8 interleaved "
@@ -74,14 +75,12 @@ class QwenGDNRecipe(CacheRecipe):
         # rather than as a side effect of sizing the workspace.
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
-        if (
-            linear_attn.history_capacity is not None
-            and not self.replay_ssm
-            and self.server_args.disaggregation_mode != "prefill"
-        ):
-            raise ValueError(
-                "retained GDN history requires supported ReplaySSM verification"
-            )
+        if linear_attn.history_capacity is not None:
+            if not self.replay_ssm:
+                raise ValueError(
+                    "retained GDN history requires supported ReplaySSM verification"
+                )
+            self._retained_replay_bytes = self._replay_payload_bytes()
 
     # ---- layer vocabulary ----
 
@@ -377,7 +376,10 @@ class QwenGDNRecipe(CacheRecipe):
             if field.field_id.endswith(self._verify_workspace_field_suffixes())
         )
         if self.replay_ssm:
-            return staged + self._replay_payload_bytes() + self._tree_state_bytes()
+            replay_bytes = self._retained_replay_bytes
+            if replay_bytes is None:
+                replay_bytes = self._replay_payload_bytes()
+            return staged + replay_bytes + self._tree_state_bytes()
         return staged
 
     def _verify_workspace_field_suffixes(self) -> tuple[str, ...]:
@@ -469,6 +471,10 @@ class QwenGDNRecipe(CacheRecipe):
             ):
                 return 2 * payload + parameters + metadata
         if history_capacity is not None:
+            if not self.server_args.enable_deferred_gdn_state:
+                raise ValueError(
+                    "GDN retained history requires --enable-deferred-gdn-state"
+                )
             raise ValueError(
                 "GDN history requires a supported deferred replay configuration"
             )

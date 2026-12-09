@@ -433,7 +433,7 @@ def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -
     """Return a capacity large enough for a full verify window and its int32 count."""
     if type(capacity) is not int or not verify_width <= capacity < (1 << 31):
         raise ValueError(
-            "--linear-attn-history-capacity must fit int32 and be at least "
+            "Linear-attention history capacity must fit int32 and be at least "
             f"the verify window of {verify_width} tokens (got {capacity!r})"
         )
     return capacity
@@ -3940,9 +3940,10 @@ class ServerArgs:
                 "all-reduce does not produce"
             )
 
-    def _validate_gdn_history_capacity(self, capacity: int) -> int:
-        width = self.speculative_num_draft_tokens or 1
-        if self.speculative_algorithm is None or width < 2:
+    def _validate_gdn_history_capacity(
+        self, capacity: int, *, verify_width: int
+    ) -> int:
+        if self.speculative_algorithm is None or verify_width < 2:
             raise ValueError("GDN history requires speculative verification")
         if (
             self.speculative_draft_tree
@@ -3952,7 +3953,9 @@ class ServerArgs:
             raise ValueError(
                 "GDN history requires chain verify with one pipeline stage and no monokernel"
             )
-        return validate_linear_attn_history_capacity(capacity, verify_width=width)
+        return validate_linear_attn_history_capacity(
+            capacity, verify_width=verify_width
+        )
 
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
@@ -3988,15 +3991,15 @@ class ServerArgs:
             validate_linear_attn_history_capacity(capacity, verify_width=1)
             return None
 
-        if backend == "gdn":
-            if not self.enable_replay_ssm:
-                raise ValueError("GDN history requires ReplaySSM")
-            return self._validate_gdn_history_capacity(capacity)
         width = (
             (self.speculative_num_draft_tokens or 1)
             if self.speculative_algorithm
             else 1
         )
+        if backend == "gdn":
+            if not self.enable_replay_ssm:
+                raise ValueError("GDN history requires ReplaySSM")
+            return self._validate_gdn_history_capacity(capacity, verify_width=width)
         return validate_linear_attn_history_capacity(capacity, verify_width=width)
 
     def validate(self):
@@ -4008,11 +4011,14 @@ class ServerArgs:
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.gdn_history_capacity is not None:
-            if not self.enable_deferred_gdn_state or not self.enable_replay_ssm:
+            if not self.enable_replay_ssm:
                 raise ValueError(
-                    "--gdn-history-capacity requires --enable-deferred-gdn-state and ReplaySSM"
+                    "--gdn-history-capacity requires ReplaySSM for speculative verification"
                 )
-            self._validate_gdn_history_capacity(self.gdn_history_capacity)
+            width = self.speculative_num_draft_tokens or 1
+            self._validate_gdn_history_capacity(
+                self.gdn_history_capacity, verify_width=width
+            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
