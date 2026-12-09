@@ -324,6 +324,17 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsv41_rope_inplace_gfx950(values, positions, cache):
+        """Rotate the RoPE tail of each row in place (interleaved pairs).
+
+        Args:
+            values: BF16/FP16 ``[T, D]`` or ``[T, H, D]`` rows; the last ``R``
+                columns, pairs interleaved, are rotated in place, where ``R``
+                is the cache width.
+            positions: ``[T]`` token positions; negative (padding) positions
+                use position 0.
+            cache: FP32 ``[P, R]`` table for positions below ``P``: cosine
+                then sine halves.
+        """
         return launch_gluon_dsv41_rope_inplace_gfx950(
             values, positions, cache, None, 1.0
         )
@@ -341,6 +352,20 @@ if current_platform().is_amd:
     def gluon_dsv41_rope_weights_inplace_gfx950(
         values, positions, cache, weights, weight_scale
     ):
+        """Rotate the RoPE tail of each row and scale its head weights, in place.
+
+        Args:
+            values: BF16/FP16 ``[T, D]`` or ``[T, H, D]`` rows; the last ``R``
+                columns, pairs interleaved, are rotated in place, where ``R``
+                is the cache width.
+            positions: ``[T]`` token positions; negative (padding) positions
+                use position 0.
+            cache: FP32 ``[P, R]`` table for positions below ``P``: cosine
+                then sine halves.
+            weights: ``[T, H]`` per-head weights (``H`` is 1 for 2-D
+                ``values``), multiplied in place by ``weight_scale``.
+            weight_scale: Scalar factor applied to every weight.
+        """
         return launch_gluon_dsv41_rope_inplace_gfx950(
             values, positions, cache, weights, weight_scale
         )

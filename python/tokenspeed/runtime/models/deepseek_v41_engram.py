@@ -1599,16 +1599,23 @@ class DeepseekV41Engram(nn.Module):
                 )
 
     def prepare_mxfp8_rows(self, *, sync: bool) -> bool:
-        """Canonicalize a GPU-registered host table in place for MXFP8 gathers.
+        """Canonicalize the Engram rows in place for MXFP8 gathers.
 
-        Skips canonicalization when CUDA is unavailable rather than falling
-        back to a slow host-CPU pass over full Engram tables (only the 2D CUDA
-        ``mxfp8_rows`` path consumes the canonicalized representation).
+        Two storages qualify: this rank's device-resident Iris shard, which
+        is always canonicalized because Iris gathers read it only that way,
+        and a GPU-registered host table. A host table is skipped when CUDA is
+        unavailable rather than falling back to a slow host-CPU pass over full
+        Engram tables (only the 2D CUDA ``mxfp8_rows`` path consumes the
+        canonicalized representation), and when the wkv projection does not
+        take FP8 input.
 
         Args:
             sync: Whether to run a distributed barrier after the shared-host
-                writer completes. Callers preparing multiple layers should pass
-                ``sync=False`` and synchronize once afterward.
+                writer completes. Iris shards and per-rank host tables never
+                synchronize here: peers read an Iris shard only after the
+                model publishes all shards once loading ends. Callers preparing
+                multiple layers should pass ``sync=False`` and synchronize once
+                afterward.
 
         Returns:
             True if the table is now considered canonical on this rank, False
