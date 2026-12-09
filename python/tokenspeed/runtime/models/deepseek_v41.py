@@ -159,6 +159,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     DeepseekV41AttentionBackend,
     V41CompressorPlan,
@@ -2409,7 +2410,7 @@ class DeepseekV41Attention(nn.Module):
             and self.split_prefill_supported(ctx.attn_backend)
         )
 
-    def split_prefill_supported(self, backend) -> bool:
+    def split_prefill_supported(self, backend: AttentionBackend) -> bool:
         """Whether _forward_split_prefill serves this layer on ``backend``."""
         platform = current_platform()
         return (
@@ -2599,7 +2600,11 @@ class DeepseekV41Attention(nn.Module):
         return out
 
     def write_prefill_kv(self, hidden, ctx):
-        """Publish live global and index K using the encoder stage's write slots."""
+        """Publish live global and index K for the CED source.
+
+        Uses the encoder stage's write slots, or the source-KV break when no
+        fused stage exists (attention TP).
+        """
         stage = ctx.attn_backend.prefill_stage
         if stage is None:
             self._write_source_kv(hidden, ctx)
