@@ -448,6 +448,36 @@ def test_dense_k31_c48_tiles_keep_the_bits(m, n, k):
         assert torch.equal(gluon_wmma_tdm_add3_gfx1250(a, b, prefix, shared), rule)
 
 
+# Through 128 rows the latent up's add3 takes the plain latent up's
+# partitioned, XCD-ordered 64 x 64 tiles, which split the output, not the K
+# sum, so they keep the bits of its unordered, unpartitioned rule tiles.
+@pytest.mark.parametrize("m", [65, 72, 96, 128, 129])
+def test_dense_add3_partitioned_tiles_keep_the_bits(m):
+    n, k = 7168, 3584
+    torch.manual_seed(m)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    prefix = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+    shared = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+    block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(m, k, n)
+    rule = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    _launch_wmma_tdm_dense_tiles(
+        a,
+        b,
+        rule,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=1,
+        num_buffers=num_buffers,
+        addends=(prefix, shared),
+    )
+    assert torch.equal(gluon_wmma_tdm_add3_gfx1250(a, b, prefix, shared), rule)
+    expected = (a @ b.T).to(torch.bfloat16) + prefix + shared
+    torch.testing.assert_close(rule, expected, atol=6e-2, rtol=2e-2)
+
+
 # The K3.1 TP8 DSpark draft fc loops over its K tiles past 64 rows, running
 # the unrolled tiles' WMMAs in the same order, so it keeps their bits.
 @pytest.mark.parametrize("n,k", sorted(_DENSE_ROLLED_K_WEIGHTS))

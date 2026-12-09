@@ -2582,6 +2582,13 @@ def gluon_wmma_tdm_add3_gfx1250(
         if c48 is not None:
             block_m, block_n, warp_bases, partitioned = c48
             num_buffers, num_xcds = _DENSE_BUFFERS, _LARGEM_NUM_XCDS
+        elif m <= _DENSE_MID_M_NARROW_TILE_MAX_M:
+            # Through 128 rows the latent up takes the partitioned 64 x 64
+            # tiles that _DENSE_MID_M_PARTITIONED_WEIGHTS gives its plain
+            # projection, XCD-ordered; the K tiles and unsplit sum stay, so
+            # every output keeps its bits.
+            block_n, warp_bases, partitioned = 64, _WARP_BASES_4, True
+            num_xcds = _LARGEM_NUM_XCDS
     elif _use_dense_m64_tile(m):
         block_m, warp_bases = 64, _WARP_BASES_4
     else:
