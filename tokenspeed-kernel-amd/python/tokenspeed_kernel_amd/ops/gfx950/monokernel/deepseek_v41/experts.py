@@ -261,79 +261,82 @@ def up_rows(rows):
 
 
 @gluon.jit
-def _pick_units(mb, R: gl.constexpr, M: gl.constexpr):
-    """Group the launch's picks into units of one expert.
+def pick_table(mb):
+    """Build the launch's units of picks once a CTA.
 
-    The launch's picks (row-major, route-minor) as units of ``M`` picks
-    of one expert: ``(p, ep, rank, lead, earlier)``, the pick indices, their
-    experts (padding picks -1 - p, matching nothing), each pick's rank among
-    its expert's picks, whether it leads a unit, and the pick order (``q <
-    p``). :func:`_expert_picks` and :func:`live_rounds` both count units
-    from it, so they agree on them.
-    """
-    P: gl.constexpr = R * TOP_K
-    PP: gl.constexpr = triton.next_power_of_2(P)
-    NW: gl.constexpr = gl.num_warps()
-    l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
-    p = gl.arange(0, PP, gl.SliceLayout(1, l2))
-    q = gl.arange(0, PP, gl.SliceLayout(0, l2))
-    got = mb.poll("rt", mb.row_offset(gl.minimum(p // TOP_K, R - 1)) + p % TOP_K)
-    ep = gl.where(p < P, got, -1 - p)
-    eq = gl.convert_layout(ep, gl.SliceLayout(0, l2))
-    same = ep[:, None] == eq[None, :]
-    earlier = q[None, :] < p[:, None]
-    rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
-    lead = (rank % M == 0) & (p < P)
-    return p, ep, rank, lead, earlier
-
-
-@gluon.jit
-def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
-    """Return unit ``u`` of the launch's experts.
-
-    Unit ``u`` of the launch's experts, in leading-pick order (picks
-    row-major, route-minor): ``(active, expert, rows, routes, live)``, the
-    last three ``[M]``. A unit is ``M`` consecutive picks of one expert (a row
-    picks an expert once), so an expert with more than ``M`` picks has a
-    unit for each ``M`` of them.
-    """
-    P: gl.constexpr = R * TOP_K
-    PP: gl.constexpr = triton.next_power_of_2(P)
-    NW: gl.constexpr = gl.num_warps()
-    l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
-    _, ep, rank, lead, earlier = _pick_units(mb, R, M)
-    fq = gl.convert_layout(lead.to(gl.int32), gl.SliceLayout(0, l2))
-    unit = gl.sum(gl.where(earlier, fq[None, :], 0), axis=1)
-    active = u < gl.sum(lead.to(gl.int32), axis=0)
-    mine = lead & (unit == u)
-    expert = gl.sum(gl.where(mine, ep, 0), axis=0)
-    first = gl.sum(gl.where(mine, rank, 0), axis=0)
-    lm: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [1, NW], [1, 0])
-    j = gl.arange(0, M, gl.SliceLayout(1, lm))[:, None]
-    pm = gl.arange(0, PP, gl.SliceLayout(0, lm))[None, :]
-    em = gl.convert_layout(ep, gl.SliceLayout(0, lm))[None, :]
-    rm = gl.convert_layout(rank, gl.SliceLayout(0, lm))[None, :]
-    sel = (em == expert) & (rm == first + j) & (pm < P)
-    rows = gl.sum(gl.where(sel, pm // TOP_K, 0), axis=1)
-    routes = gl.sum(gl.where(sel, pm % TOP_K, 0), axis=1)
-    live = gl.sum(gl.where(sel, 1, 0), axis=1) > 0
-    return active, wave_uniform_i32(expert), rows, routes, live
-
-
-@gluon.jit
-def live_rounds(mb, task, NB: gl.constexpr):
-    """Count a CTA's stage rounds that reach a live unit.
-
-    Rounds of a CTA's ``task, task + grid, ..`` of a stage of ``NB``
-    tasks a unit of the launch's experts (:func:`_expert_picks`) that reach
-    a live unit.
+    The launch's picks (row-major, route-minor) as units of ``M`` picks of
+    one expert (:func:`up_rows`), for all the CTA's up tasks: ``(code_smem,
+    expert_smem, units)``. Pick ``p``'s code is ``M u + j``: place ``j`` of
+    unit ``u`` (units in leading-pick order; an expert with more than ``M``
+    picks has a unit for each ``M`` of them), -1 past the picks; its expert
+    is ``expert_smem[p]``.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
     M: gl.constexpr = up_rows(R)
-    G: gl.constexpr = schedule.grid(mb.plan)
-    _, _, _, lead, _ = _pick_units(mb, R, M)
-    units = gl.sum(lead.to(gl.int32), axis=0)
-    return gl.maximum(units * NB - task + G - 1, 0) // G
+    P: gl.constexpr = R * TOP_K
+    PP: gl.constexpr = triton.next_power_of_2(P)
+    NW: gl.constexpr = gl.num_warps()
+    l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
+    cl: gl.constexpr = gl.SliceLayout(0, l2)
+    p = gl.arange(0, PP, gl.SliceLayout(1, l2))
+    q = gl.arange(0, PP, cl)
+    got = mb.poll("rt", mb.row_offset(gl.minimum(p // TOP_K, R - 1)) + p % TOP_K)
+    ep = gl.where(p < P, got, -1 - p)
+    eq = gl.convert_layout(ep, cl)
+    same = ep[:, None] == eq[None, :]
+    # A pick's rank among its expert's picks; a unit's lead has rank M i.
+    earlier = q[None, :] < p[:, None]
+    rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
+    lead = ((rank % M == 0) & (p < P)).to(gl.int32)
+    lq = gl.convert_layout(lead, cl)
+    # A lead's place among the leads, then a pick's unit: its unit's lead's.
+    first = gl.sum(gl.where(earlier, lq[None, :], 0), axis=1)
+    rq = gl.convert_layout(rank, cl)
+    fq = gl.convert_layout(first, cl)
+    mine = same & (lq[None, :] > 0) & (rq[None, :] == (rank - rank % M)[:, None])
+    unit = gl.sum(gl.where(mine, fq[None, :], 0), axis=1)
+    code = gl.where(p < P, unit * M + rank % M, -1)
+    sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    code_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
+    expert_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
+    code_smem.store(code)
+    expert_smem.store(ep)
+    gl.barrier()
+    return code_smem, expert_smem, gl.sum(lead, axis=0)
+
+
+@gluon.jit
+def _unit_picks(table, u, M: gl.constexpr):
+    """Return unit ``u`` of :func:`pick_table`.
+
+    Returns ``(active, expert, rows, routes, live)``, the last three
+    ``[M]``.
+    """
+    code_smem, expert_smem, units = table
+    PP: gl.constexpr = code_smem.shape[0]
+    NW: gl.constexpr = gl.num_warps()
+    lm: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [1, NW], [1, 0])
+    cl: gl.constexpr = gl.SliceLayout(0, lm)
+    code = code_smem.load(cl)
+    j = gl.arange(0, M, gl.SliceLayout(1, lm))[:, None]
+    pm = gl.arange(0, PP, cl)
+    sel = code[None, :] == u * M + j
+    rows = gl.sum(gl.where(sel, pm[None, :] // TOP_K, 0), axis=1)
+    routes = gl.sum(gl.where(sel, pm[None, :] % TOP_K, 0), axis=1)
+    live = gl.sum(gl.where(sel, 1, 0), axis=1) > 0
+    expert = gl.max(gl.where(code == u * M, expert_smem.load(cl), 0), axis=0)
+    return u < units, wave_uniform_i32(expert), rows, routes, live
+
+
+@gluon.jit
+def live_rounds(table, task, rounds, NB: gl.constexpr, G: gl.constexpr):
+    """Cut a CTA's stage rounds to those that reach a unit.
+
+    ``rounds`` cut to the rounds of a CTA's ``task, task + G, ..`` of a
+    stage of ``NB`` tasks a unit of :func:`pick_table` that reach a unit.
+    """
+    units = table[2]
+    return gl.minimum(rounds, gl.maximum(units * NB - task + G - 1, 0) // G)
 
 
 @gluon.jit
@@ -381,21 +384,29 @@ def _stage_rows(
 
 
 @gluon.jit
-def up_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of up."""
+def up_stage(
+    mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, table, STAGE: gl.constexpr
+):
+    """Run task ``task`` of up.
+
+    ``table`` is :func:`pick_table`'s past one row (None at one row).
+    """
     if schedule.rows(mb.plan) > 1:
-        _up_stage_slots(mb, task, ops, H, INTER, STAGE)
+        _up_stage_slots(mb, task, ops, H, INTER, table, STAGE)
     else:
         _up_stage_route(mb, task, ops, H, INTER, STAGE)
 
 
 @gluon.jit
 def _up_stage_slots(
-    mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.constexpr
+    mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, table, STAGE: gl.constexpr
 ):
-    """Task ``task`` of up past one row: unit ``task // NB`` of the launch's
-    experts, every row of the unit on its own MFMA row (each row the chain of
-    a route's task, bit for bit); no work past the last unit."""
+    """Run task ``task`` of up past one row.
+
+    The task runs unit ``task // NB`` of the launch's experts (``table``,
+    :func:`pick_table`), every row of the unit on its own MFMA row (each row
+    the chain of a route's task, bit for bit); no work past the last unit.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     M: gl.constexpr = up_rows(R)
@@ -403,7 +414,7 @@ def _up_stage_slots(
     NB: gl.constexpr = 2 * INTER // UP_N
     u = task // NB
     nb = task % NB
-    active, expert, rows, routes, live = _expert_picks(mb, u, R, M)
+    active, expert, rows, routes, live = _unit_picks(table, u, M)
     if active:
         layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(M, UP_N, KS, gl.num_warps())
         mfma: gl.constexpr = layouts[0]
