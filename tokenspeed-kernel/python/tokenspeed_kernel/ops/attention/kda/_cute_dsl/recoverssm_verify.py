@@ -589,7 +589,8 @@ class RecoverSsmVerify:
         capacity: int,
         bounded_gate: bool,
         factored: bool,
-        state_is_f32: bool = False,
+        *,
+        state_is_f32: bool,
     ) -> None:
         # The value channels' history sums split the CTA into THREADS / VT
         # groups of threads; history block b lands in key split b's partial.
@@ -926,22 +927,33 @@ class RecoverSsmVerify:
                 warp,
                 lane,
             )
-            if const_expr(self.use_tmem):
-                # early_history_loads excludes the TMEM path, so the records
-                # are always prefetched here.
+            if const_expr(not self.use_tmem):
+                self._load_base_tile(
+                    shared,
+                    retained,
+                    live_page,
+                    head,
+                    value_start,
+                    tidx,
+                    warp,
+                    lane,
+                    tmem_warp,
+                )
+            if const_expr(not self.early_history_loads):
                 self._prefetch_records(
                     retained, slot, head, value_start, count, warp, lane
                 )
-                gate_scale = _exp(_load(a_log, head).to(Float32))
-                gate_bias = Float32(0.0)
-                if tidx < K:
-                    gate_bias = _load(dt_bias, head * K + tidx).to(Float32)
-                if tidx < W:
-                    token = token_start + cutlass.min(tidx, valid_tokens - 1)
-                    raw_beta = _load(beta, token * beta_token_stride + head).to(Float32)
-                    shared.sums[self.sums.beta + tidx] = _div(
-                        Float32(1.0), Float32(1.0) + _exp(-raw_beta)
-                    )
+            gate_scale = _exp(_load(a_log, head).to(Float32))
+            gate_bias = Float32(0.0)
+            if tidx < K:
+                gate_bias = _load(dt_bias, head * K + tidx).to(Float32)
+            if tidx < W:
+                token = token_start + cutlass.min(tidx, valid_tokens - 1)
+                raw_beta = _load(beta, token * beta_token_stride + head).to(Float32)
+                shared.sums[self.sums.beta + tidx] = _div(
+                    Float32(1.0), Float32(1.0) + _exp(-raw_beta)
+                )
+            if const_expr(self.use_tmem):
                 self._load_base_tile(
                     shared,
                     retained,
@@ -953,33 +965,6 @@ class RecoverSsmVerify:
                     lane,
                     tmem_warp,
                 )
-            else:
-                self._load_base_tile(
-                    shared,
-                    retained,
-                    live_page,
-                    head,
-                    value_start,
-                    tidx,
-                    warp,
-                    lane,
-                    tmem_warp,
-                )
-                if const_expr(not self.early_history_loads):
-                    self._prefetch_records(
-                        retained, slot, head, value_start, count, warp, lane
-                    )
-
-                gate_scale = _exp(_load(a_log, head).to(Float32))
-                gate_bias = Float32(0.0)
-                if tidx < K:
-                    gate_bias = _load(dt_bias, head * K + tidx).to(Float32)
-                if tidx < W:
-                    token = token_start + cutlass.min(tidx, valid_tokens - 1)
-                    raw_beta = _load(beta, token * beta_token_stride + head).to(Float32)
-                    shared.sums[self.sums.beta + tidx] = _div(
-                        Float32(1.0), Float32(1.0) + _exp(-raw_beta)
-                    )
             cute.arch.mbarrier_wait(shared.token_barrier, 0)
             if const_expr(not self.early_history_loads):
                 count = applied_length(count, self.capacity - W)

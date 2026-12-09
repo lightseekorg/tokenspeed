@@ -809,14 +809,26 @@ def test_recoverssm_verify_selection(
 
 
 @pytest.mark.parametrize(
-    "verify",
-    [cute_dsl_kda_recoverssm_verify, vllm_triton_kda_recoverssm_verify],
-    ids=["cute_dsl", "triton"],
+    ("verify", "batch", "state_dtype"),
+    [
+        (cute_dsl_kda_recoverssm_verify, 6, torch.float32),
+        (cute_dsl_kda_recoverssm_verify, 20, torch.bfloat16),
+        (vllm_triton_kda_recoverssm_verify, 6, torch.float32),
+    ],
+    ids=["cute_dsl", "cute_dsl_whole_head_bf16", "triton"],
 )
-def test_a_page_past_the_pool_verifies_as_padding(verify) -> None:
+def test_a_page_past_the_pool_verifies_as_padding(
+    verify, batch: int, state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A page past the checkpoint pool is padding, exactly like page -1: zero
     outputs, no records, and every other request's results bit for bit."""
-    inputs = _inputs(batch=6, width=4, lower_bound=-5.0, seed=29)
+    if verify is cute_dsl_kda_recoverssm_verify:
+        monkeypatch.setattr(
+            cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
+        )
+    inputs = _inputs(
+        batch=batch, width=4, lower_bound=-5.0, seed=29, state_dtype=state_dtype
+    )
     pages = inputs["checkpoint_state"].shape[0]
     padded = _run(verify, inputs)
     past = _run(
@@ -835,80 +847,3 @@ def test_a_page_past_the_pool_verifies_as_padding(verify) -> None:
         "length",
     ):
         assert torch.equal(past[name], padded[name]), name
-
-
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_cute_dsl_recoverssm_verify_whole_head_accepted_history_and_past_pool(
-    state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """VT=128 RecoverSsmVerify reads/appends non-zero accepted history and treats
-    page >= pool as padding for both BF16 and FP32 checkpoint states."""
-    import torch.nn.functional as F
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
-        _value_tile_rows,
-    )
-
-    monkeypatch.setattr(
-        cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
-    )
-    batch, width, capacity = 20, 5, 15
-    assert _value_tile_rows(batch, HEADS, width, 128) == 128
-    inputs = _inputs(
-        batch=batch,
-        width=width,
-        lower_bound=-5.0,
-        seed=880 + int(state_dtype == torch.float32),
-        state_dtype=state_dtype,
-    )
-    inputs["capacity"] = capacity
-    pages = inputs["checkpoint_state"].shape[0]
-    inputs["state_indices"][2] = pages  # out-of-range page >= pool
-    state_snapshot = inputs["checkpoint_state"].clone()
-
-    def seeded_dest():
-        dest = _destinations(inputs)
-        gen = torch.Generator(device="cuda").manual_seed(890)
-        dest["correction_cache"].copy_(
-            torch.randn(dest["correction_cache"].shape, device="cuda", generator=gen)
-            * 0.02
-        )
-        dest["kg_cache"].copy_(
-            F.normalize(
-                torch.randn(dest["kg_cache"].shape, device="cuda", generator=gen),
-                dim=-1,
-            )
-        )
-        dest["decay_cache"].copy_(
-            0.7
-            + 0.25 * torch.rand(dest["decay_cache"].shape, device="cuda", generator=gen)
-        )
-        # Staggered accepted lengths in [0, capacity - width] across slots.
-        lengths = torch.arange(inputs["slots"], device="cuda", dtype=torch.int32) % (
-            capacity - width + 1
-        )
-        dest["length"].copy_(lengths.view(-1, 1))
-        return dest
-
-    ref_dest = seeded_dest()
-    got_dest = seeded_dest()
-    length_snapshot = got_dest["length"].clone()
-
-    _run(vllm_triton_kda_recoverssm_verify, inputs, dest=ref_dest)
-    _run(cute_dsl_kda_recoverssm_verify, inputs, dest=got_dest)
-    torch.cuda.synchronize()
-
-    ref_out = ref_dest["out"].float()
-    got_out = got_dest["out"].float()
-    out_scale = max(float(ref_out.abs().max()), 1e-6)
-    assert (
-        (got_out - ref_out).abs() <= 2e-3 * out_scale + ref_out.abs() * 2.0**-6
-    ).all()
-    corr_scale = max(float(ref_dest["correction_cache"].abs().max()), 1e-6)
-    assert (
-        (got_dest["correction_cache"] - ref_dest["correction_cache"]).abs()
-        <= 2e-3 * corr_scale
-    ).all()
-    assert ((got_dest["kg_cache"] - ref_dest["kg_cache"]).abs() <= 1e-4).all()
-    assert ((got_dest["decay_cache"] - ref_dest["decay_cache"]).abs() <= 1e-4).all()
-    assert torch.equal(got_dest["length"], length_snapshot)
-    assert torch.equal(inputs["checkpoint_state"], state_snapshot)

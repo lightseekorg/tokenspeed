@@ -243,18 +243,34 @@ _SPLIT_PRODUCER_CASES = [
     _SPLIT_PRODUCER_CASES,
 )
 def test_fused_window_matches_split_producers(
-    batch, window, lower_bound, state_dtype, history_length
+    batch, window, lower_bound, state_dtype, history_length, monkeypatch
 ):
     x = _inputs(batch, window, seed=batch * 31 + window, lower_bound=lower_bound)
     x["state_pool"] = x["state_pool"].to(state_dtype)
     capacity = window + history_length
     state, history = x["state_pool"].clone(), x["conv_states"].clone()
-    _assert_matches(
-        x,
-        _split(x, capacity, history_length=history_length),
-        run_fused(x, capacity, history_length=history_length),
-        capacity,
-    )
+    expected = _split(x, capacity, history_length=history_length)
+    serves = window_kernel.fused_verify_window_serves(batch, HEADS, window)
+    called = []
+    if serves:
+        orig_verify = window_kernel.fused_verify_window
+
+        def tracked_verify(*args, **kwargs):
+            called.append(True)
+            return orig_verify(*args, **kwargs)
+
+        monkeypatch.setattr(window_kernel, "fused_verify_window", tracked_verify)
+        if batch >= 17 and window <= 8:
+            assert (
+                window_kernel._window_value_tile_rows(
+                    batch, HEADS, window, x["state_pool"].device
+                )
+                == DIM
+            )
+    actual = run_fused(x, capacity, history_length=history_length)
+    if serves:
+        assert called
+    _assert_matches(x, expected, actual, capacity)
     assert torch.equal(x["state_pool"], state)
     assert torch.equal(x["conv_states"], history)
 

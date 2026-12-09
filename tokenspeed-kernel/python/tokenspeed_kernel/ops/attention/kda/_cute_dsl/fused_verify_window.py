@@ -284,7 +284,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
         copy_records: bool,
         enable_pdl: bool,
         compile_row_pitch: bool = False,
-        state_is_f32: bool = False,
+        *,
+        state_is_f32: bool,
     ) -> None:
         super().__init__(
             DIM,
@@ -1394,7 +1395,7 @@ def _compile(
         copy_records,
         enable_pdl,
         compile_row_pitch,
-        state_dtype == torch.float32,
+        state_is_f32=(state_dtype == torch.float32),
     )
     return cute.compile(
         kernel,
@@ -1455,6 +1456,7 @@ def _record_copy_smem(
         0,
         True,
         False,
+        state_is_f32=False,
     ).smem_bytes
 
 
