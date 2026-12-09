@@ -3160,9 +3160,8 @@ replays defer acceptance again after an eager prefill.
 
 In the banked chain path, convolution waits for the snapshot and old
 state before signaling its successor. The deferred replay descriptor
-carries that ordering. The packed WY graph kernel can prepare those
-inputs while convolution runs and waits for current Q/K/V before reading
-them.
+carries that ordering. WY uses a completion dependency on the banked
+convolution; other pending callers retain PDL.
 
 Only an in-place live state may be deferred. A first decode or checkpoint
 rotation with distinct source/destination blocks commits immediately, as do
