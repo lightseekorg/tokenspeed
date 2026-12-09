@@ -219,6 +219,16 @@ The provider also accepts linear NVFP4 activation codes and scales produced
 alongside BF16 router input. LoRA, clamped SwiGLU, and all-to-all EP require
 other providers.
 
+For SM107 layers that route from BF16 logits, `--moe-backend flashinfer_hybrid`
+uses native TRT-LLM below 1,024 input rows and CuTe FC1 with native grouped
+FC2 at or above 1,024. Both paths share one set of shuffled expert weights and
+support deferred finalize. The cutoff uses the rows presented to the layer,
+including padding in a captured CUDA graph. It was measured with 512 experts
+and top-10 routing. The crossover can vary with the expert load. Both paths
+honor the layer's `SigmoidRenorm` normalization setting. This provider has
+the same weight and activation requirements as the CuTe logits path above.
+For MTP models with FP8 draft experts, select `--draft-moe-backend flashinfer_trtllm`.
+
 ### TRT-LLM MXFP4 activation
 
 FlashInfer TRT-LLM MXFP4 defaults to standard SwiGLU (`silu(gate) * up`)
