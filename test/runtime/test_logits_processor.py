@@ -2338,3 +2338,54 @@ def test_packed_key_argmax_reduces_through_a_prepared_word_max(monkeypatch, redu
 
     ids = VocabParallelArgmax((0, 1), 8)(torch.zeros((2, 4)))
     assert ids.tolist() == ([107, 103] if reduced else [207, 203])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the K3 LM-head tiles take CUDA rows"
+)
+@pytest.mark.parametrize(
+    ("cdna5", "rows", "tiles"),
+    [
+        (True, 16, False),
+        (True, 17, True),
+        (True, 64, True),
+        (True, 65, False),
+        (False, 32, False),
+    ],
+)
+def test_cdna5_k3_lm_head_takes_the_dense_tiles_at_17_to_64_rows(
+    monkeypatch, cdna5, rows, tiles
+):
+    lm_head_tiles = pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.lm_head"
+    )
+    calls = []
+
+    def recorder(name):
+        def project(hidden, weight):
+            calls.append(name)
+            return hidden.new_zeros(hidden.shape[0], weight.shape[0])
+
+        return project
+
+    monkeypatch.setattr(lm_head_tiles, "gluon_lm_head_gfx1250", recorder("tiles"))
+    monkeypatch.setattr(logits_processor_module, "kernel_mm", recorder("kernel_mm"))
+    monkeypatch.setattr(
+        logits_processor_module,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=True, is_cdna5=cdna5, is_nvidia=False),
+    )
+    processor = LogitsProcessor(
+        config=SimpleNamespace(model_type="kimi_k3", vocab_size=163840),
+        attn_tp_size=1,
+        dp_lm_head_tp=False,
+    )
+    lm_head = SimpleNamespace(
+        weight=torch.zeros(20480, 7168, dtype=torch.bfloat16, device="cuda")
+    )
+    hidden = torch.zeros(rows, 7168, dtype=torch.float32, device="cuda")
+
+    logits = processor._project_logits(hidden, lm_head, None)
+
+    assert calls == ["tiles" if tiles else "kernel_mm"]
+    assert logits.shape == (rows, 20480)

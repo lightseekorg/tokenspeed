@@ -264,6 +264,23 @@ class LogitsMetadata:
         )
 
 
+def k3_lm_head_gfx1250(
+    hidden: torch.Tensor, weight: torch.Tensor
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None:
+    """CDNA5's GEMM for these rows of the K3 TP8 LM-head vocab shard (the
+    target's and the DSpark drafter's), or None for the caller's own."""
+    if not current_platform().is_cdna5:
+        return None
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.lm_head import (
+        gluon_lm_head_gfx1250,
+        lm_head_rows_supported,
+    )
+
+    if not lm_head_rows_supported(hidden, weight):
+        return None
+    return gluon_lm_head_gfx1250
+
+
 _FUSED_LM_HEAD_GEMM = None
 
 
@@ -1300,6 +1317,9 @@ class LogitsProcessor(nn.Module):
             )
         cast_hidden = hidden_states.to(lm_head.weight.dtype)
         if current_platform().is_amd:
+            k3_lm_head = k3_lm_head_gfx1250(cast_hidden, lm_head.weight)
+            if k3_lm_head is not None:
+                return k3_lm_head(cast_hidden, lm_head.weight)
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:
             return _lm_head_matmul(cast_hidden, lm_head.weight)

@@ -382,6 +382,41 @@ def test_cdna5_projects_decode_blocks_on_the_decode_gemv(rows, positions) -> Non
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not dspark_module.current_platform().is_cdna5,
+    reason="the K3 LM-head tile block projection is CDNA5's",
+)
+@pytest.mark.parametrize("rows, positions", [(8, 7), (8, 5), (12, 5)])
+def test_cdna5_projects_k3_decode_blocks_on_the_lm_head_tiles(rows, positions) -> None:
+    """From 17 to 64 rows (K3.1's C8, C16 and C24 blocks) a K3 TP8 vocab
+    shard's block projection is the target's LM-head GEMM, close to the FP32
+    product; every position still takes its own rows."""
+    lm_head_tiles = pytest.importorskip(
+        "tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.lm_head"
+    )
+    vocab, hidden = lm_head_tiles.K3_LM_HEAD_SHAPE
+    drafter = _drafter(spec_num_tokens=positions, vocab=vocab)
+    torch.manual_seed(5)
+    weight = (torch.randn(vocab, hidden, device="cuda") * 0.02).to(torch.bfloat16)
+    drafter.lm_head = _ShardedHead(weight, org_vocab_size=vocab)
+    draft_hidden = torch.randn(
+        rows, positions, hidden, device="cuda", dtype=torch.bfloat16
+    )
+
+    block = drafter._block_base_logits(draft_hidden, full_vocab=False)
+
+    flat = draft_hidden.reshape(rows * positions, hidden)
+    tiles = lm_head_tiles.gluon_lm_head_gfx1250(flat, weight)
+    assert torch.equal(block, tiles.view(rows, positions, vocab).transpose(0, 1))
+    reference = flat.float() @ weight.float().T
+    torch.testing.assert_close(
+        block.transpose(0, 1).reshape(rows * positions, vocab).float(),
+        reference,
+        atol=0.05,
+        rtol=0.02,
+    )
+
+
 def test_the_block_projection_keeps_an_empty_vocab_shard() -> None:
     drafter = _drafter(spec_num_tokens=4)
     drafter.lm_head = _ShardedHead(torch.randn(0, HIDDEN))

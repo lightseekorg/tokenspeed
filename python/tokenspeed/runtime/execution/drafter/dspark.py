@@ -52,7 +52,10 @@ from tokenspeed.runtime.execution.drafter._dspark_walk import (
 )
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+from tokenspeed.runtime.layers.logits_processor import (
+    LogitsMetadata,
+    k3_lm_head_gfx1250,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.dspark import VanillaMarkov
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
@@ -302,6 +305,9 @@ class DSpark(DFlash):
             # The decode GEMV the target's head takes at these rows; it sums K
             # in another order than hipBLASLt, so the logits differ in rounding.
             logits = mm(flat, weight)
+        elif (k3_lm_head := k3_lm_head_gfx1250(flat, weight)) is not None:
+            # The target's head GEMM at these rows; it too sums K otherwise.
+            logits = k3_lm_head(flat, weight)
         else:
             logits = torch.matmul(flat, weight.T)
         # The shared-head walk reads strided rows; the compact-row argmax
