@@ -264,6 +264,8 @@ def _metadata(rows, pool):
         (4096, None, True, "gluon_qsa_sparse_attention_prefill_gfx950"),
         (511, None, True, "gluon_qsa_sparse_attention_gfx950"),
         (4096, None, False, "gluon_qsa_sparse_attention_gfx950"),
+        (4096, 4, True, "gluon_qsa_sparse_attention_decode_gfx950"),
+        (4096, 1, True, "gluon_qsa_sparse_attention_gfx950"),
     ],
 )
 def test_prefill_groups_are_selected_for_prefill_rows(
