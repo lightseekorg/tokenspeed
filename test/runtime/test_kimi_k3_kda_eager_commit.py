@@ -94,7 +94,7 @@ class _Harness:
         )
         components = (spec,)
         if history_capacity is not None:
-            # --kda-history-capacity reaches the backend through this component.
+            # --linear-attn-history-capacity reaches the backend through this component.
             components += (
                 LinearAttnConfig(
                     num_k_heads=self.H,
