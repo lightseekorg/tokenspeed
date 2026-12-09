@@ -784,6 +784,47 @@ def gluon_deepseek_v41_front_gfx950(
     SELECT_DIMS: gl.constexpr,
     COMPRESS_DIMS: gl.constexpr,
 ):
+    """A decoder layer's attention front at decode, one CTA a grid slot
+    (``launch_gluon_deepseek_v41_front_gfx950`` launches it): with the plan's
+    stages, the attention mixes from the previous launch's join partials
+    (fmx), the entry from the residual streams (ent, exa, emx), the q and kv
+    projections and norms, the rotated query and the step's SWA records, and
+    for an index source the indexer's query, the KV compressor's rows and
+    the top-k selection.
+
+    Args:
+        scratch: int64 mailbox pairs, at least the plan's scratch_pairs.
+        step: int32 [1] device step counter (the launch tag's step).
+        layer: The layer slot of the launch tag.
+        front_ops: front.FrontOps's fields in order.
+        index_ops: front.IndexOps's fields in order when the plan projects
+            the indexer's query; a placeholder (unread) otherwise.
+        select_ops: index.SelectOps's fields but CAND and RATIO
+            (SELECT_DIMS) when the plan selects; a placeholder otherwise.
+        compress_ops: compress.CompressOps's fields but RATIO, EPS and K_EPS
+            (COMPRESS_DIMS) when the plan runs the compressor; a placeholder
+            otherwise.
+        entry_ops: entry.EntryOps's fields in order when the plan starts
+            from the residual streams; a placeholder otherwise.
+        mix_ops: seam.MixOps's fields in order when the plan computes the
+            attention mixes (fmx); a placeholder otherwise.
+        swa_page_stride: Bytes between pages of the SWA cache.
+        swa_pages: Pages of the SWA cache.
+        trace_buf: None, or int64 [grid, trace.EVENTS, num_warps] stage
+            timestamps.
+        PLAN: The plan key (front_plan(...).key): the stages, their tasks
+            and the mailbox layout.
+        Q_EPS: The q norm's epsilon.
+        KV_EPS: The kv norm's epsilon.
+        IQ_SCALE: The indexer's head weight scale; unread without the
+            indexer's query.
+        SELECT_DIMS: index.SelectOps's (CAND, RATIO): the candidate blocks
+            a Reindex row (-1 for a Full source) and the global cache's
+            ratio; unread without the selection.
+        COMPRESS_DIMS: compress.CompressOps's (RATIO, EPS, K_EPS): the
+            compressor's ratio, its norm's epsilon and the key norm's
+            epsilon; unread without the compressor.
+    """
     H: gl.constexpr = schedule.dims(PLAN).hidden
     G: gl.constexpr = schedule.grid(PLAN)
     table = trace.allocate(trace_buf)

@@ -73,7 +73,7 @@ launch's boundary takes its input from it; the others (the first layer, and
 the layers after an Engram write or a stage end) compute it with the
 regular mHC entry. A KV source's front also writes its compressed rows
 (the compressor, the index key and both cache packs), and an index source's
-projects its indexer's query and selects its top-k rows (the scores, the
+front also projects its indexer's query and selects its top-k rows (the scores, the
 radix selects, the candidate source's block select and the global slots),
 which the backend records as the layer's selection
 (`fused_compressor_write`, `fused_index_selection`). The attention

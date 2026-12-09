@@ -2541,7 +2541,7 @@ _MHC_FFN_MAX_ROWS = 336
 def _v41_hc_post_pre(
     residual,
     pre_mix,
-    pending: V41HCPost | None,
+    pending: V41HCPost | V41HCJoined | None,
     *,
     hc_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     packed_weight: torch.Tensor | None,
@@ -3132,7 +3132,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         ctx,
         rows: V41RowPlan,
         *,
-        pending_post: V41HCPost | None,
+        pending_post: V41HCPost | V41HCJoined | None,
         capture_input: bool,
         decoder_view: V41DecoderView | None,
         partial_output: bool,
@@ -3360,8 +3360,13 @@ class V41RowState:
     tensor per tap layer. The prefill graph allocates a zero state of a fixed
     row count as the decoder graph's input (``allocate_decoder_state``) and
     lands each forward's narrowed state into it (``land_into``).
-    Every stage completes its last HC post before handing this state off;
-    pending posts and communication never enter fixed graph input buffers.
+    Every stage completes its last HC post before handing this state off,
+    but in a decode monokernel step: there the last launch of a stage
+    computes the next stage's first attention boundary, and ``pending``
+    carries it (a V41HCJoined) unfinished to the next stage of the same
+    forward. Such a step narrows no rows and never lands into a fixed-row
+    state (``land_into`` rejects it), so pending posts, joined boundaries
+    and communication never enter fixed graph input buffers.
     """
 
     hidden: torch.Tensor
@@ -3434,6 +3439,8 @@ class V41RowState:
             raise ValueError(
                 f"V4.1 row state of {rows} rows exceeds the {dst.rows}-row target"
             )
+        if self.pending is not None:
+            raise ValueError("V4.1 joined boundaries do not land in a fixed state")
         if len(self.captured) != len(dst.captured):
             raise ValueError("V4.1 row states disagree on tap layout")
         pairs = tuple(zip(self._tensors(), dst._tensors(), strict=True))
@@ -3733,10 +3740,10 @@ class DeepseekV41Model(nn.Module):
         state: V41RowState,
         ctx: ForwardContext,
         captured: list[torch.Tensor],
-        pending_post: V41HCPost | None,
+        pending_post: V41HCPost | V41HCJoined | None,
         *,
         stage_end: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, V41HCPost | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, V41HCPost | V41HCJoined | None]:
         """Finish an incoming post before Engram; capture the input after it.
         A decode monokernel launch before an Engram layer writes the Engram
         itself and hands the layer its boundary."""
