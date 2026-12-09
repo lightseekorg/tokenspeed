@@ -92,7 +92,10 @@ the shared files. A pre-commit check requires it for runtime tests that call
 registering the same `exclusive_group` run one at a time, each next to other
 files; tests that start multi-process groups use `"process-groups"`, since two
 of them sharing the GPUs can cross rendezvous ports or time out a collective,
-and a pre-commit check requires it of them.
+and a pre-commit check requires it of them. Such files run their cases on
+ranks kept for the whole file (`RankWorkers` in
+`test/runtime/rank_workers_test_utils.py`): a new rank process spends seconds
+on imports and on compiling every kernel a case launches.
 `--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
 `CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
 that host packed tasks, whose CPUs and host memory carry them, and
@@ -302,7 +305,7 @@ A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
 and `changed_paths`), and each `CI-Extra-Changes: <path>` line in the description
 counts as a changed path, such as a kernel family directory whose tests should
-also run. The scan job reads both from the pull request
+also run. The scan or plan job reads both from the pull request
 (`test/ci_system/pr_test_scope.py`), so re-run the workflows after adding the
 label or editing the description.
 
@@ -450,10 +453,13 @@ not enter default CI matrices.
 
 ### Vendor path filtering
 
-Each vendor PR workflow starts with a `scan` job that classifies the changed
-files with `test/ci_system/ci_path_filter.py --runner-group <group>` and skips
-its GPU matrix jobs when nothing requires that runner group. The first
-matching rule decides (`ci_path_filter.py` holds the full lists):
+Each vendor PR workflow starts with a job that classifies the changed files
+with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
+matrix jobs when nothing requires that runner group. `AMD MI350 Tests` and
+`AMD MI450 Tests` call the shared `.github/workflows/ci-pipeline.yml`, whose
+`plan` job runs `test/ci_system/plan.py --runner-group <group>`; the other
+workflows have their own `scan` job. The first matching rule decides
+(`ci_path_filter.py` holds the full lists):
 
 - Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`

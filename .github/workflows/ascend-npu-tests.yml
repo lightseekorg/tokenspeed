@@ -99,7 +99,7 @@ jobs:
        vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true') &&
       needs.select.outputs.should_run == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    uses: ./.github/workflows/ci-run-npu.yml
     with:
       matrix: ${{ needs.select.outputs.matrix }}
       install_tokenspeed_mla_from_source: ${{ 'false' }}

@@ -373,7 +373,13 @@ def test_a8w4_moe_takes_the_fused_sort_bitwise(
     def apply(routes):
         module._situ_sorted_routes = routes
         return moe_apply(
-            plan, hidden, module, logits, topk_weights=weights, topk_ids=ids
+            plan,
+            hidden,
+            module,
+            logits,
+            topk_weights=weights,
+            topk_ids=ids,
+            routing_staged=False,
         )
 
     expected = apply(None).clone()

@@ -702,7 +702,12 @@ class TestAttnResTests:
                     _prepare_next_fallback_attnres_partial=mock.Mock(),
                     _next_fallback_attnres_partial_args=mock.Mock(return_value=None),
                 )
-                ctx = SimpleNamespace(forward_mode=mode)
+                metadata = SimpleNamespace(query_start_loc=torch.tensor([0, 4096]))
+                linear = SimpleNamespace(forward_metadata=metadata)
+                ctx = SimpleNamespace(
+                    forward_mode=mode,
+                    attn_backend=SimpleNamespace(linear_attn_backend=linear),
+                )
                 with mock.patch.object(
                     kimi_k3, "_apply_attn_res", return_value=hidden
                 ) as pre_mix:
@@ -731,6 +736,7 @@ class TestAttnResTests:
                         prefix_is_sharded=True,
                         next_mix=None,
                         attention_gather=None,
+                        live_rows=kimi_k3._decode_live_rows(ctx),
                     )
                 )
                 # At 4096 rows the MoE projects its own rows while the rest gather.
@@ -1239,7 +1245,10 @@ class TestAttnResTests:
             def branch(self):
                 yield
 
-        positions, hidden_states, ctx = object(), object(), object()
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+        positions, hidden_states = object(), object()
+        ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         block_residual = [object()]
         h = SimpleNamespace(shape=(16, _HIDDEN), is_cuda=True)
         prefix = torch.zeros(16, _HIDDEN, dtype=torch.bfloat16)

@@ -34,7 +34,11 @@ pool (see :meth:`capture`). At serving time
 the executor's target-forward dispatch is a simple
 three-way -- decode & captured replays the decode graph (one level up, since
 it captures the whole step), prefill & captured replays here (:meth:`select_buckets`
-/ :meth:`replay`), everything else runs the eager model forward.
+/ :meth:`replay`), everything else runs the eager model forward. With
+``--enable-eager-prefill-padding``, an eager pure extend of an inner model
+whose fast paths take whole row tiles (:class:`RowTiledPrefillModel`) runs
+here too, padded to the tile the way a bucket replay pads
+(:meth:`eager_padded_rows` / :meth:`run_eager_padded`).
 
 Ordinary captures keep attention at eager breaks (see
 :mod:`tokenspeed.runtime.execution.breakable_cuda_graph`) and reuse the
@@ -63,7 +67,7 @@ from __future__ import annotations
 import bisect
 import os
 import zlib
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
@@ -79,6 +83,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     HandoffSlot,
     active_forward,
+    eager_padded_forward,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.cudagraph_memory import (
@@ -361,6 +366,21 @@ class EncoderReplayState(Protocol):
     def encoder_replay_view(self) -> NarrowedRowState: ...
 
 
+@runtime_checkable
+class RowTiledPrefillModel(Protocol):
+    """An inner model whose prefill fast paths take only whole row tiles."""
+
+    def prefill_row_tile(self) -> tuple[int, int] | None:
+        """``(tile, max_rows)``, or None where no fast path needs whole tiles.
+
+        Under ``--enable-eager-prefill-padding``, an eager pure extend then runs
+        padded to the next multiple of ``tile`` rows, at most ``max_rows``,
+        which the model's prepared buffers hold; None refuses the flag. Asked
+        once, after the model's communication runtime is prepared.
+        """
+        ...
+
+
 def text_and_inner_model(
     model: torch.nn.Module | None,
 ) -> tuple[torch.nn.Module | None, torch.nn.Module | None]:
@@ -557,6 +577,31 @@ class PrefillGraph:
         # around its eager narrowing stage (module docstring); None means the
         # whole inner forward is one token-shaped capture.
         self._narrowing: NarrowingPrefillModel | None = narrowing_prefill_model(model)
+        # An eager pure extend runs padded to the inner model's row tile
+        # (eager_padded_rows), graphs on or off.
+        self._eager_row_tile: tuple[int, int] | None = (
+            self.inner_model.prefill_row_tile()
+            if config.enable_eager_prefill_padding
+            and isinstance(self.inner_model, RowTiledPrefillModel)
+            and self._narrowing is None
+            and self._compute_input_embeddings is not None
+            and model_runner.is_generation
+            and config.pp_size == 1
+            and self.dp_size == 1
+            and not config.model_is_mrope
+            else None
+        )
+        if config.enable_eager_prefill_padding and self._eager_row_tile is None:
+            raise ValueError(
+                "--enable-eager-prefill-padding applies only to a generation model "
+                "whose prefill fast paths take whole row tiles (Kimi-K3's TP8 Iris "
+                "MoE tail on gfx950), without PP, attention DP or mrope"
+            )
+        if self._eager_row_tile is not None:
+            tile, max_rows = self._eager_row_tile
+            logger.info(
+                f"Eager extends pad to multiples of {tile:d} rows up to {max_rows:d}"
+            )
 
         self.capture_buckets = get_prefill_token_buckets(config)
         self.disable = (
@@ -1647,6 +1692,89 @@ class PrefillGraph:
             hidden_states,
             self.text_model.lm_head,
             logits_metadata,
+            aux_hidden_states,
+        )
+
+    def eager_padded_rows(
+        self,
+        ctx: ForwardContext,
+        multimodal_context,
+        model_kwargs: Mapping[str, object],
+    ) -> int | None:
+        """Rows an eager pure extend runs padded to, or None to run it unpadded.
+
+        The next multiple of the inner model's row tile (RowTiledPrefillModel),
+        within its row cap, while the filler stays within the share a bucket
+        replay pads at most (``1 / PREFILL_BUCKET_STEP_DIVISOR``).
+        """
+        if self._eager_row_tile is None:
+            return None
+        tile, max_rows = self._eager_row_tile
+        rows = ctx.input_num_tokens
+        padded_rows = -(-rows // tile) * tile
+        if (
+            padded_rows == rows
+            or padded_rows > max_rows
+            or (padded_rows - rows) * PREFILL_BUCKET_STEP_DIVISOR > padded_rows
+            or ctx.num_extends != ctx.bs
+            or ctx.query_shard is not None
+            or ctx.draft_narrowing is not None
+            or multimodal_context is not None
+            or model_kwargs
+        ):
+            return None
+        return padded_rows
+
+    def run_eager_padded(
+        self,
+        ctx: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        padded_rows: int,
+    ):
+        """Run an eager extend over ``padded_rows`` rows, padded as a bucket replay is.
+
+        The filler rows get what a replay's scrubbed tail holds: zero
+        embeddings, input id 1 and position 0. Breaks narrow to the real rows
+        and land their outputs back at ``padded_rows`` with a zero tail
+        (:func:`eager_padded_forward`), so the filler stays zero through every
+        layer and writes no cache, and the logits tail sees the real rows only.
+        """
+        rows = ctx.input_num_tokens
+        tail = padded_rows - rows
+        input_embeds = self._compute_input_embeddings(
+            input_ids, ctx, request_token_history=None
+        )
+        ids, padded_positions, model_kwargs = self._encoder_inputs(
+            ctx,
+            torch.cat((input_ids, input_ids.new_ones(tail))),
+            torch.cat((positions, positions.new_zeros(tail))),
+            torch.cat(
+                (input_embeds, input_embeds.new_zeros(tail, input_embeds.shape[1]))
+            ),
+            {},
+        )
+        self.attn_backend.prepare_prefill_metadata(
+            padded_rows, ctx.bs, ctx.forward_mode, capture=False
+        )
+        with self._padded_to(ctx, padded_rows), eager_padded_forward(rows, padded_rows):
+            if self._expert_load_rows is not None:
+                self._expert_load_rows.mark_padded(
+                    padded_global_num_tokens=[padded_rows] * self.config.world_size,
+                    live_global_num_tokens=[rows] * self.config.world_size,
+                )
+            hidden_states, aux_hidden_states = self.inner_model(
+                ids, padded_positions, ctx, **model_kwargs
+            )
+            if self._expert_load_rows is not None:
+                self._expert_load_rows.clear()
+        if aux_hidden_states is not None:
+            aux_hidden_states = [hidden[:rows] for hidden in aux_hidden_states]
+        return self.text_model.logits_processor(
+            input_ids,
+            hidden_states[:rows],
+            self.text_model.lm_head,
+            LogitsMetadata.from_forward_context(ctx),
             aux_hidden_states,
         )
 

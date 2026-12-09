@@ -266,6 +266,54 @@ def test_graph_rng_storage_survives_sleep_before_graph_replay(
         assert temporary.item() == 41
 
 
+def test_capture_segment_uses_thread_local_mode_and_preserves_rng_storage(
+    memory, buffers, monkeypatch
+):
+    """Managed segment capture passes capture_error_mode and backs up RNG."""
+
+    class CudaGraph:
+        """Replace unavailable CUDA capture, retaining its RNG Tensor owners."""
+
+        def __init__(self):
+            self.seed = None
+            self.offset = None
+
+        def register_generator_state(self, generator):
+            self.seed = buffers.allocate(17)
+            self.offset = buffers.allocate(29)
+
+    observed_modes = []
+
+    @contextmanager
+    def capture(**kwargs):
+        assert not buffers.active
+        observed_modes.append(kwargs["capture_error_mode"])
+        yield
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "default_generators", (object(),))
+    monkeypatch.setattr(memory, "cuda_graph", capture, raising=False)
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    graph = CudaGraph()
+    with saver.capture_segment(
+        graph,
+        pool=None,
+        stream=None,
+        tag="cuda_graph",
+        capture_error_mode="thread_local",
+    ):
+        temporary = memory.allocate(41)
+    assert observed_modes == ["thread_local"]
+    tensors = (graph.seed, graph.offset)
+    addresses = [tensor.data_ptr() for tensor in tensors]
+    saver.pause(tag="weights")
+    assert all(tensor.item() == 0 for tensor in tensors)
+    saver.resume(tag="weights")
+    assert [tensor.data_ptr() for tensor in tensors] == addresses
+    assert [tensor.item() for tensor in tensors] == [17, 29]
+    assert temporary.item() == 41
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -1101,8 +1149,16 @@ def test_gdn_prefill_state_pages_survive_sleep_with_zero_ordinary_bytes():
     _run_with_cuda_memory_saver(_check_gdn_prefill_state_pages_on_cuda)
 
 
-@torch.inference_mode()
 def _check_gated_residual_workspace_on_cuda():
+    _check_gated_residual_workspace(2048, 256, (1, 33))
+
+
+def _check_wide_gated_residual_workspace_on_cuda():
+    _check_gated_residual_workspace(2560, 320, (289, 352, 447))
+
+
+@torch.inference_mode()
+def _check_gated_residual_workspace(h, r, row_counts):
     from tokenspeed_kernel.numerics.torch.residual import torch_hyperconnection_mix
     from tokenspeed_kernel.ops.residual import select_gated_residual_mix_kernel
 
@@ -1114,20 +1170,22 @@ def _check_gated_residual_workspace_on_cuda():
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     register_workspace_region(saver)
-    g, h, r = 4, 2048, 256
+    g = 4
     with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
         mixer = GatedResidualSimple(
             HyperConnectionConfig(hc_count=g, hidden_size=h, hc_lowrank=r)
         ).to(dtype=torch.bfloat16)
         mixer.process_weights_after_loading(mixer)
     with saver.named_region("executor_inputs"):
-        normalized = torch.randn(33, g * h, device="cuda", dtype=torch.bfloat16)
+        normalized = torch.randn(
+            max(row_counts), g * h, device="cuda", dtype=torch.bfloat16
+        )
     down, up = mixer.mix_inject_proj.weight, mixer.input_mix_weight_up.weight
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graphs = []
 
-    for rows in (1, 33):
+    for rows in row_counts:
         inputs = normalized[:rows]
         with torch.cuda.stream(stream):
             selected, _ = select_gated_residual_mix_kernel(
@@ -1179,6 +1237,18 @@ def test_gated_residual_workspace_survives_sleep_and_lazy_allocation():
     if not torch.cuda.is_available() or not supports_fused_hc(torch.device("cuda")):
         pytest.skip("requires supported Blackwell and CuTe DSL")
     _run_with_cuda_memory_saver(_check_gated_residual_workspace_on_cuda)
+
+
+def test_wide_gated_residual_graph_workspaces_survive_sleep():
+    from tokenspeed_kernel.ops.residual.cute_fused import supports_fused_hc
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires SM107")
+    if not supports_fused_hc(torch.device("cuda")):
+        pytest.skip("requires CuTe DSL and sufficient resident clusters")
+    _run_with_cuda_memory_saver(
+        _check_wide_gated_residual_workspace_on_cuda, timeout=180
+    )
 
 
 @torch.inference_mode()
@@ -1791,14 +1861,14 @@ def _check_megamoe_buffers_on_cuda():
             ids.copy_(torch.arange(16, device="cuda", dtype=torch.int32).expand_as(ids))
             scores.fill_(1 / 16)
             routing = StandardTopKOutput(scores, ids, None)
-            expected = experts(x, routing, rows, rows).cpu()
+            expected = experts(x, routing, rows, rows, routing_staged=False).cpu()
             assert torch.isfinite(expected).all() and expected.abs().sum() > 0
             pointers = tuple(t.data_ptr() for t in (x, *buffers))
             graph = torch.cuda.CUDAGraph()
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-                output = experts(x, routing, rows, rows)
+                output = experts(x, routing, rows, rows, routing_staged=False)
             graph.replay()
             torch.cuda.synchronize()
             for _ in range(2):

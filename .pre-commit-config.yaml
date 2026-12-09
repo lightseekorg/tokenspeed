@@ -79,6 +79,6 @@ repos:
       - id: runtime-tests-process-groups-exclusive
         name: runtime tests starting multi-process groups register exclusive_group
         language: pygrep
-        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_(gpu|group)=).*\b(init_process_group\(|mp\.spawn\(|multiprocessing\.spawn\(|start_processes\(|torch\.distributed\.run\b|torchrun\b)'
+        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_(gpu|group)=).*\b(init_process_group\(|RankWorkers\(|mp\.spawn\(|multiprocessing\.spawn\(|start_processes\(|torch\.distributed\.run\b|torchrun\b)'
         args: [--multiline]
         files: ^test/runtime/.*\.py$
