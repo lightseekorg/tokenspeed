@@ -1982,6 +1982,189 @@ def test_unused_decode_mhc_weights_skip_packing(monkeypatch, role, numerics, dty
     assert layer.hc_attn_packed_weight is layer.hc_ffn_packed_weight is None
 
 
+def _old_share_hc_residual(residual, fork, enabled):
+    """The record every HC fork made before eager forwards stopped making it."""
+    if enabled:
+        residual.record_stream(fork.aux_stream)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("capturing", [False, True])
+def test_hc_residual_is_recorded_on_the_aux_stream_only_under_capture(
+    monkeypatch, enabled, capturing
+):
+    """Captures keep the record their pools were probed with; eager joins."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    residual = Mock()
+    fork = SimpleNamespace(aux_stream=object())
+    v41._share_hc_residual(residual, fork, enabled)
+    if enabled and capturing:
+        residual.record_stream.assert_called_once_with(fork.aux_stream)
+    else:
+        residual.record_stream.assert_not_called()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
+    """Eager prefill layers free each HC residual on the main stream at once.
+
+    The aux stream's coefficient branch is slowed, so the host runs the whole
+    stack ahead of it, as a 32k prefill step does. Recording the residual on
+    the aux stream kept every freed one reserved (``active`` but not
+    ``allocated``) until the aux stream caught up; without it, the join's
+    stream order guards their reuse and nothing waits. The outputs are those
+    of the recorded path, bit for bit.
+    """
+    torch.manual_seed(41)
+    tokens, hidden, depth = 2048, 5120, 8
+    residual_bytes = tokens * 4 * hidden * 2
+    mapping = _mapping(0, 1, 1)
+    main = torch.cuda.Stream()
+
+    class Attention:
+        def __init__(self):
+            self.mapping = mapping
+            self.wq_a_wkv = SimpleNamespace(quant_method=None)
+
+        def __call__(
+            self,
+            positions,
+            x,
+            ctx,
+            reduce_output,
+            hidden_codes=None,
+            hidden_scales=None,
+            decoder_view=None,
+        ):
+            assert decoder_view is None
+            assert reduce_output and hidden_codes is None and hidden_scales is None
+            return x.sin()
+
+    class FFN:
+        use_mega_moe = False
+        owns_ep_communication = False
+        use_gluon_petit = False
+
+        def mega_moe_staging_buffers(self, num_tokens):
+            return None
+
+        def __call__(self, x, *args, staging=None, **kwargs):
+            assert staging is None
+            return x.tanh()
+
+    def norm():
+        return SimpleNamespace(
+            weight=torch.ones(hidden, device="cuda", dtype=torch.bfloat16),
+            variance_epsilon=1e-6,
+        )
+
+    def weight():
+        return torch.randn(24, 4 * hidden, device="cuda") * 0.03
+
+    class Layer(SimpleNamespace):
+        _attention_sublayer = DeepseekV41DecoderLayer._attention_sublayer
+        _forward_ffn = DeepseekV41DecoderLayer._forward_ffn
+        _ffn_context = DeepseekV41DecoderLayer._ffn_context
+
+    with torch.cuda.stream(main):
+        positions = torch.arange(tokens, device="cuda")
+        backend = _Backend(positions, torch.zeros_like(positions))
+        ctx = _ctx(backend, tokens, ForwardMode.EXTEND)
+        layer = Layer(
+            layer_id=0,
+            monokernel=None,
+            hc_attn_packed_weight=None,
+            hc_ffn_packed_weight=None,
+            ced_decoder_start=20,
+            norm_eps=1e-6,
+            hc_eps=1e-6,
+            hc_sinkhorn_iters=20,
+            hc_stream_fork=v41.StreamFork(torch.cuda.Stream()),
+            engram_prefetch_fork=v41.StreamFork(None),
+            attn=Attention(),
+            ffn=FFN(),
+            attn_norm=norm(),
+            ffn_norm=norm(),
+            hc_attn_fn=weight(),
+            hc_attn_scale=torch.ones(3, device="cuda"),
+            hc_attn_base=torch.zeros(24, device="cuda"),
+            hc_ffn_fn=weight(),
+            hc_ffn_scale=torch.ones(3, device="cuda"),
+            hc_ffn_base=torch.zeros(24, device="cuda"),
+            comm_manager=SimpleNamespace(
+                mapping=mapping,
+                pre_mlp_comm=lambda x, ctx: x,
+                get_num_tokens=lambda ctx: (tokens, tokens),
+                moe_output_all_reduced=lambda ctx: False,
+                post_mlp_comm=lambda x, r, ctx: (x, r),
+            ),
+        )
+        start = torch.randn(tokens, 4, hidden, device="cuda", dtype=torch.bfloat16)
+        start_pre = torch.rand(tokens, 4, device="cuda")
+    main.synchronize()
+
+    mixes = v41.v41_hc_mixes
+    branches = []
+
+    def slow_mixes(*args):
+        # Only the fork's branch runs on the aux stream; hold it back there.
+        if torch.cuda.current_stream() == layer.hc_stream_fork.aux_stream:
+            torch.cuda._sleep(50_000_000)
+            branches.append(1)
+        return mixes(*args)
+
+    monkeypatch.setattr(v41, "v41_hc_mixes", slow_mixes)
+
+    def run():
+        """The stack's outputs, and the most bytes pending free between layers."""
+        torch.cuda.synchronize()
+        branches.clear()
+        pending = []
+        with torch.cuda.stream(main):
+            residual, pre, post = start.clone(), start_pre.clone(), None
+            for _ in range(depth):
+                residual, pre, post, _, _ = DeepseekV41DecoderLayer.forward(
+                    layer,
+                    residual,
+                    pre,
+                    positions,
+                    None,
+                    ctx,
+                    pending_post=post,
+                    allow_ffn_reduce_fusion=False,
+                    capture_input=False,
+                    engram_prefetch=None,
+                )
+                stats = torch.cuda.memory_stats()
+                pending.append(
+                    stats["active_bytes.all.current"]
+                    - stats["allocated_bytes.all.current"]
+                )
+            out = post.finish(residual)
+        torch.cuda.synchronize()
+        # Prefill forks only the FFN's coefficients, on every layer.
+        assert len(branches) == depth
+        return (out, pre), max(pending)
+
+    expected, recorded_pending = run()
+    monkeypatch.setattr(v41, "_share_hc_residual", _old_share_hc_residual)
+    old, old_pending = run()
+    monkeypatch.undo()
+    monkeypatch.setattr(v41, "v41_hc_mixes", slow_mixes)
+    actual, actual_pending = run()
+    print(
+        f"residual {residual_bytes} B; pending free at most: old record "
+        f"{old_pending} B, eager join {recorded_pending} and {actual_pending} B"
+    )
+    # The recorded path holds the earlier layers' residuals for the aux stream.
+    assert old_pending >= (depth - 2) * residual_bytes
+    # Without it only the small coefficient tensors (read on main) can wait.
+    assert actual_pending < residual_bytes // 8
+    assert recorded_pending < residual_bytes // 8
+    for got, ref, first in zip(actual, old, expected, strict=True):
+        assert torch.equal(got, ref) and torch.equal(got, first)
+
+
 def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     config = _config()
