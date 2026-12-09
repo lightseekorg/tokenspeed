@@ -462,7 +462,7 @@ workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
 `test/ci_system/plan.py --runner-group <group>`; those two have their own
 `scan` job. The pipeline's stage jobs run the tasks
 on ARC runner pods (`run-ci-task-matrix.yml`), Ascend NPU runners
-(`ci-run-npu.yml`) or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
+(`ci-run-npu.yml`), or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
 The Ascend workflows select with their own NPU manifest instead of the rules
 below. The first matching rule decides (`ci_path_filter.py` holds the full
 lists):

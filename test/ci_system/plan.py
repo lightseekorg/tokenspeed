@@ -354,10 +354,10 @@ def main() -> None:
     parser.add_argument(
         "--selector",
         choices=("path-filter", "npu-manifest", "always"),
-        default="path-filter",
+        required=True,
     )
     parser.add_argument(
-        "--model-multi-node", choices=("exclude", "only"), default="exclude"
+        "--model-multi-node", choices=("exclude", "only"), required=True
     )
     args = parser.parse_args()
     unit_test_routing = None
