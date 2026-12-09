@@ -150,8 +150,11 @@ def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
 
 @pytest.mark.parametrize("heads", [64, 128])
 def test_compact_workspace_with_absent_rows_matches_gather_softmax(heads):
-    """The DSpark window workspace (width 133, not a whole 32-row tile) with -1
-    rows inside the width runs the gfx950 sparse prefill kernel."""
+    """Check sparse prefill with a compact workspace and absent rows.
+
+    The DSpark window workspace (width 133, not a whole 32-row tile) with -1
+    rows inside the width runs the gfx950 sparse prefill kernel.
+    """
     if not current_platform().is_cdna4:
         pytest.skip("gfx950 compact-workspace route")
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected

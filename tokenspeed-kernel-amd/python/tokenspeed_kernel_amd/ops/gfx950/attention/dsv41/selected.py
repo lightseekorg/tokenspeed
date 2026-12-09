@@ -41,9 +41,7 @@ import math
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse import (
-    gluon_dsv41_dense_prefill_sparse_gfx950,
-)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse
 
 __all__ = ["launch_gluon_dsv41_selected_attention_gfx950"]
 
@@ -971,7 +969,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             # Triton kernel, one program per head. Pad to whole 64-row tiles
             # past the lengths and mask the selection's -1 rows instead.
             padded = triton.cdiv(width, 64) * 64
-            return gluon_dsv41_dense_prefill_sparse_gfx950(
+            return dense_prefill_sparse.gluon_dsv41_dense_prefill_sparse_gfx950(
                 q=q.contiguous(),
                 kv=prefill_kv,
                 indices=F.pad(prefill_indices, (0, padded - width), value=-1),

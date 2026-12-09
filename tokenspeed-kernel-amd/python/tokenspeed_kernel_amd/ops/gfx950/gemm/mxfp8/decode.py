@@ -854,8 +854,11 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
     """Compute a decode-sized MXFP8 ``A @ B.T`` on gfx950.
 
     Args:
-        A: E4M3 activation ``[M, K]`` with M within the decode support and unit inner
-            stride. Native UE8M0 additionally requires 16-byte-aligned rows.
+        A: E4M3 activation ``[M, K]`` with unit inner stride and
+            ``1 <= M <= 256``; ``257 <= M <= 512`` only for ``(N, K)`` pairs
+            with a 512-row config (see
+            ``supports_gluon_mm_mxfp8_decode_gfx950``). Native UE8M0
+            additionally requires 16-byte-aligned rows.
         B: E4M3 weight ``[N, K]`` with the same value-stride contract;
             ``K`` must be a multiple of 32.
         A_scales: uint8 UE8M0 ``[M, K/32]`` with unit inner stride, or FP32

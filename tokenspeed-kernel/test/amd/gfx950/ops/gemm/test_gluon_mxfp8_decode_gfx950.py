@@ -32,14 +32,11 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
-    supports_gluon_mm_mxfp8_decode_gfx950,
-)
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
-    is_fp32_blockscale_decode_problem,
 )
 
 # Inputs dequantize exactly and both sides accumulate in FP32 before one BF16
@@ -112,15 +109,15 @@ def test_matches_dequantized_reference(m: int, n: int, k: int) -> None:
 
 
 def test_rows_past_256_need_a_512_bucket() -> None:
-    assert supports_gluon_mm_mxfp8_decode_gfx950(384, 1152, 5120)
-    assert supports_gluon_mm_mxfp8_decode_gfx950(512, 4096, 1280)
-    assert not supports_gluon_mm_mxfp8_decode_gfx950(513, 4096, 1280)
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(384, 1152, 5120)
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(512, 4096, 1280)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(513, 4096, 1280)
     # (8192, 1280) has no 512 bucket.
-    assert supports_gluon_mm_mxfp8_decode_gfx950(256, 8192, 1280)
-    assert not supports_gluon_mm_mxfp8_decode_gfx950(257, 8192, 1280)
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(256, 8192, 1280)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(257, 8192, 1280)
     # FP32 block scales keep the decode kernel at 256 rows or fewer.
-    assert is_fp32_blockscale_decode_problem(256, 4096, 1280)
-    assert not is_fp32_blockscale_decode_problem(257, 4096, 1280)
+    assert mm.is_fp32_blockscale_decode_problem(256, 4096, 1280)
+    assert not mm.is_fp32_blockscale_decode_problem(257, 4096, 1280)
 
 
 def test_writes_strided_out_deterministically() -> None:
