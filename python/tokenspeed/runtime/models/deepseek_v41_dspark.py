@@ -491,7 +491,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 selection,
                 request_indices,
             )
-            h, pre_mix, pending_post, _ = layer(
+            h, pre_mix, pending_post, _, _ = layer(
                 h,
                 pre_mix,
                 positions,
@@ -500,6 +500,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 pending_post=pending_post,
                 allow_ffn_reduce_fusion=stage + 1 < len(self.layers),
                 capture_input=False,
+                # The draft has no Engram layers.
+                engram_prefetch=None,
             )
         if pending_post is not None:
             h = pending_post.finish(h)
