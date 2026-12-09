@@ -1988,20 +1988,42 @@ def _old_share_hc_residual(residual, fork, enabled):
         residual.record_stream(fork.aux_stream)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("capturing", [False, True])
-def test_hc_residual_is_recorded_on_the_aux_stream_only_under_capture(
-    monkeypatch, enabled, capturing
-):
-    """Captures keep the record their pools were probed with; eager joins."""
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    residual = Mock()
-    fork = SimpleNamespace(aux_stream=object())
-    v41._share_hc_residual(residual, fork, enabled)
+@pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
+def test_hc_residual_waits_for_the_aux_stream_only_under_capture(enabled, capturing):
+    """A freed residual stays reserved for the aux stream only in a capture.
+
+    Captures keep the record their pools were probed with; an eager free is
+    reusable at once, the fork's join guarding the aux stream's read.
+    """
+    fork = v41.StreamFork(torch.cuda.Stream())
+    main = torch.cuda.Stream()
+    pending = []
+
+    def share_and_free():
+        residual = torch.zeros(1 << 20, device="cuda")
+        v41._share_hc_residual(residual, fork, enabled)
+        del residual
+        stats = torch.cuda.memory_stats()
+        pending.append(
+            stats["active_bytes.all.current"] - stats["allocated_bytes.all.current"]
+        )
+
+    torch.cuda.synchronize()
+    with torch.cuda.stream(main):
+        if capturing:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=main):
+                share_and_free()
+        else:
+            share_and_free()
+    torch.cuda.synchronize()
+    (bytes_pending,) = pending
     if enabled and capturing:
-        residual.record_stream.assert_called_once_with(fork.aux_stream)
+        assert bytes_pending >= 4 << 20
     else:
-        residual.record_stream.assert_not_called()
+        assert bytes_pending == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -2114,6 +2136,7 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
         return mixes(*args)
 
     monkeypatch.setattr(v41, "v41_hc_mixes", slow_mixes)
+    monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
 
     def run():
         """The stack's outputs, and the most bytes pending free between layers."""
@@ -2146,21 +2169,22 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
         assert len(branches) == depth
         return (out, pre), max(pending)
 
-    expected, recorded_pending = run()
+    expected, join_pending = run()
     monkeypatch.setattr(v41, "_share_hc_residual", _old_share_hc_residual)
     old, old_pending = run()
     monkeypatch.undo()
     monkeypatch.setattr(v41, "v41_hc_mixes", slow_mixes)
+    monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
     actual, actual_pending = run()
     print(
         f"residual {residual_bytes} B; pending free at most: old record "
-        f"{old_pending} B, eager join {recorded_pending} and {actual_pending} B"
+        f"{old_pending} B, eager join {join_pending} and {actual_pending} B"
     )
     # The recorded path holds the earlier layers' residuals for the aux stream.
     assert old_pending >= (depth - 2) * residual_bytes
     # Without it only the small coefficient tensors (read on main) can wait.
     assert actual_pending < residual_bytes // 8
-    assert recorded_pending < residual_bytes // 8
+    assert join_pending < residual_bytes // 8
     for got, ref, first in zip(actual, old, expected, strict=True):
         assert torch.equal(got, ref) and torch.equal(got, first)
 
