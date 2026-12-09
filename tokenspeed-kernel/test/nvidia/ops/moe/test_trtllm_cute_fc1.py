@@ -195,6 +195,7 @@ def apply(case, x, logits, *, finalize, routes=None, prepared=None):
         topk_weights=scores,
         do_finalize=finalize,
         routing_prepared=prepared,
+        routing_staged=False,
     )
 
 
@@ -284,6 +285,7 @@ def test_hybrid_graph_selects_fc1_from_physical_rows(raw_weights, pdl):
             "router_logits": logits,
             "x_quantized": packed,
             "do_finalize": False,
+            "routing_staged": False,
         }
         moe_apply(hybrid[0], **deferred)
         graph = torch.cuda.CUDAGraph()
@@ -487,9 +489,17 @@ def test_router_quantized_input_matches_plain_bf16(raw_weights, solution):
         is_sf_swizzled_layout=False,
         enable_pdl=pdl_enabled(),
     )
-    expected = moe_apply(selected, x, weights, logits, do_finalize=True)
+    expected = moe_apply(
+        selected, x, weights, logits, do_finalize=True, routing_staged=False
+    )
     actual = moe_apply(
-        selected, x, weights, logits, x_quantized=(codes, scales), do_finalize=True
+        selected,
+        x,
+        weights,
+        logits,
+        x_quantized=(codes, scales),
+        do_finalize=True,
+        routing_staged=False,
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     # The model can pass router-produced packed data alongside BF16 rows.
@@ -502,6 +512,7 @@ def test_router_quantized_input_matches_plain_bf16(raw_weights, solution):
             logits,
             x_quantized=(codes, scales[:-1]),
             do_finalize=True,
+            routing_staged=False,
         )
 
 

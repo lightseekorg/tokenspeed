@@ -179,7 +179,7 @@ def test_deferred_wy_replays_distinct_rank_weights_and_key_fragments(
 def test_deferred_wy_runtime_batch_capacity_bank_and_scale_do_not_recompile(
     prepared_lengths, monkeypatch
 ):
-    assert pdl_enabled()
+    assert platform.pdl_enabled()
     monkeypatch.setattr(deferred_wy, "_COMPILED", {})
     cases = []
     for batch, capacity, bank in ((1, 2, 0), (3, 17, 1), (17, 48, 0)):
