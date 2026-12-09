@@ -425,6 +425,18 @@ On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one pe
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
 
+## MXFP8 (1x32 UE8M0) startup warmup
+
+`flashinfer_mm_mxfp8` uses FlashInfer's CuTe DSL runner, which compiles each
+tactic, and its cluster probe, on first execution. When startup loads a
+persisted autotune cache or runs without autotuning, only the warmup batch's
+row count runs. During `kernel_warmup(enabled=True)`, each new
+`(device, N, K, dtype, out_dtype)` shape also runs FlashInfer's hybrid token
+buckets up to `max(M, get_autotune_max_num_tokens())` under lookup-only
+`autotune(tune_mode=False, ...)`. Every cached or default serving tactic then
+compiles before serving starts, without profiling; its scratch rows are freed
+when the call returns.
+
 ## Small-N BF16 Split-K policy
 
 `flashinfer_mm_bf16_small_n_splitk` uses FlashInfer's cached CuTe DSL Split-K

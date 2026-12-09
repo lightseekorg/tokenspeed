@@ -355,6 +355,7 @@ class GptOssSparseMoeBlock(nn.Module):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            routing_staged=False,
         )
 
     def get_moe_routed_weights(self) -> list[torch.Tensor]:

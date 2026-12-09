@@ -24,6 +24,7 @@ from collections.abc import Callable
 from functools import partial
 
 import torch
+from tokenspeed_kernel import platform
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 
 from tokenspeed.runtime.layers.moe.types import MoELayerSpec
@@ -57,6 +58,7 @@ def copy_expert_shard(
         weight_copy: Optional destination copy for a backend weight layout,
             applied after sharding and quantization.
     """
+    src = platform.stage_host_tensor_for_copy(src, dst.device)
     if scale_dst is None or dst.dtype == src.dtype:
         src = preserve_e8m0_bytes_for_uint8_param(dst, src)
         if weight_copy is None:
