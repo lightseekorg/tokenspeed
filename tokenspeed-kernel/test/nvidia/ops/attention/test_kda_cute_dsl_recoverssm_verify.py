@@ -847,3 +847,30 @@ def test_a_page_past_the_pool_verifies_as_padding(
         "length",
     ):
         assert torch.equal(past[name], padded[name]), name
+
+
+def test_bf16_whole_head_tma_fastpath_and_8b_stride_fallback() -> None:
+    """Whole-head BF16 (W>=4) uses the 16B TMA+MMA path when aligned and falls
+    back cleanly on odd 8B-aligned head/page strides (stride % 8 == 4)."""
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
+        _tma_s0_supported,
+    )
+
+    inputs = _inputs(
+        batch=20, width=5, lower_bound=-5.0, seed=41, state_dtype=torch.bfloat16
+    )
+    state = inputs["checkpoint_state"]
+    assert _tma_s0_supported(state)
+    _compare(inputs)
+
+    pages, heads, v_dim, k_dim = state.shape
+    head_elems = v_dim * k_dim + 4
+    page_elems = heads * head_elems
+    backing = torch.empty(pages * page_elems, device=state.device, dtype=state.dtype)
+    odd_state = torch.as_strided(
+        backing, (pages, heads, v_dim, k_dim), (page_elems, head_elems, k_dim, 1)
+    )
+    odd_state.copy_(state)
+    assert odd_state.stride(1) % 8 == 4
+    assert not _tma_s0_supported(odd_state)
+    _compare({**inputs, "checkpoint_state": odd_state})

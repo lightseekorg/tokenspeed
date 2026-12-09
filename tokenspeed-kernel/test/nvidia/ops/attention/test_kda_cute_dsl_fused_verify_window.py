@@ -910,3 +910,37 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch, window, ove
         ring[4, 3 : 3 + window, : 3 * WIDTH], x["mixed_qkv"][4 * window : 5 * window]
     )
     assert (out[0, window : 4 * window] == 0).all()
+
+
+def test_bf16_whole_head_tma_fastpath_and_8b_stride_fallback() -> None:
+    """Whole-head BF16 FusedVerifyWindow (W>=4) matches split producers on both
+    16B-aligned TMA pools and odd 8B-aligned head/page stride pools."""
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
+        _tma_s0_supported,
+    )
+
+    x = _inputs(20, 5, seed=91)
+    pool = x["state_pool"].bfloat16()
+    x = dict(x, state_pool=pool)
+    assert _tma_s0_supported(pool)
+    _assert_matches(
+        x, _split(x, 15, history_length=5), run_fused(x, 15, history_length=5), 15
+    )
+
+    pages, heads, v_dim, k_dim = pool.shape
+    head_elems = v_dim * k_dim + 4
+    page_elems = heads * head_elems
+    backing = torch.empty(pages * page_elems, device=pool.device, dtype=pool.dtype)
+    odd_pool = torch.as_strided(
+        backing, (pages, heads, v_dim, k_dim), (page_elems, head_elems, k_dim, 1)
+    )
+    odd_pool.copy_(pool)
+    assert odd_pool.stride(1) % 8 == 4
+    assert not _tma_s0_supported(odd_pool)
+    odd_x = dict(x, state_pool=odd_pool)
+    _assert_matches(
+        odd_x,
+        _split(odd_x, 15, history_length=5),
+        run_fused(odd_x, 15, history_length=5),
+        15,
+    )
