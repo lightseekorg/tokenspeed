@@ -2064,13 +2064,12 @@ class GlmDsaSparseAttentionMixin:
             elif (
                 self.index_query_mxfp4
                 and num_prefill_tokens == 0
-                and placement is None
                 and indexer_output.key_norm is not None
                 and ctx.token_to_kv_pool.index_k_format == "mxfp4"
             ):
-                # A decode round packs its mxfp4 index queries in the write's
-                # launch, which also makes the MLA prologue's absorption and
-                # write when the query was projected ahead.
+                # A decode round packs its mxfp4 index queries (and folds head
+                # weights) in the write's launch, which also makes the MLA
+                # prologue's absorption and write when unsharded and single-stream.
                 index_slots, index_mask = resolve_write_slots(
                     out_cache_loc, placement, shared_topk
                 )
@@ -2079,7 +2078,8 @@ class GlmDsaSparseAttentionMixin:
                 # an aux stream it would serialize query absorption ahead of
                 # the forked top-k instead of overlapping them.
                 if (
-                    projected_q is not None
+                    placement is None
+                    and projected_q is not None
                     and decode_query is None
                     and decode_ctx is not None
                     and decode_start == 0

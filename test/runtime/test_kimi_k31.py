@@ -3620,6 +3620,124 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
     assert torch.equal(replayed[1], plane)
     assert torch.equal(replayed[2].view(torch.uint8), latent.view(torch.uint8))
 
+@requires_gpu
+def test_kvp_mxfp4_decode_fuses_index_k_write_and_query_pack(monkeypatch) -> None:
+    """Under KVP, an MXFP4 decode round runs set_index_k_buffer_and_pack_query
+    with the placement write_mask (skipping foreign keys and folding weights)
+    without folding the MLA prologue."""
+    from tokenspeed_kernel.ops.attention.dsa import dsa_quantize_index_query_mxfp4
+    from tokenspeed_kernel.ops.attention.dsa._triton import topk as dsa_topk
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.execution import context, forward_batch_info, output_layout
+    from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
+    from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK
+    from tokenspeed.runtime.utils import env
+
+    if not current_platform().is_blackwell:
+        pytest.skip("mxfp4 indexer requires Blackwell on NVIDIA")
+    monkeypatch.setitem(env.global_server_args_dict, "chunked_prefill_size", 8192)
+    monkeypatch.setitem(env.global_server_args_dict, "dsa_index_k_format", "mxfp4")
+    torch.manual_seed(11)
+    rows = 4
+    attention, comm, router, pool = _k31_attention_stack(
+        kv_cache_dtype=torch.float8_e4m3fn,
+        spec_width=rows,
+        heads=12,
+        index_topk=2048,
+        kvp_size=1,
+        kvp_rank=0,
+        full_blocks=4,
+        context_len=4096,
+        q_lora_rank=128,
+        dsa_index_k_format="mxfp4",
+    )
+    placement = CachePlacement(
+        block_granularity=128, virtual_block_count=4, group=(0, 1), rank=0
+    )
+    monkeypatch.setattr(router, "cache_placement", lambda layer: placement)
+    # Virtual block 0 is null; block 1 -> rank 0 (owned, local block 1), block 2 -> rank 1 (foreign).
+    locs = torch.tensor([128, 129, 256, 257], dtype=torch.int64, device="cuda")
+    monkeypatch.setattr(router, "write_locations", lambda layer, mode: locs)
+
+    seen_topk = []
+    pack_calls = []
+    orig_pack = pool.set_index_k_buffer_and_pack_query
+
+    def spy_pack(*args, **kwargs):
+        pack_calls.append(kwargs)
+        return orig_pack(*args, **kwargs)
+
+    def stub_topk(indexer_output, ctx, **kwargs):
+        seen_topk.append(indexer_output)
+        return GlmDsaDecodeTopK(
+            topk_indices=torch.zeros((rows, 64), dtype=torch.int32, device="cuda"),
+            topk_lens=torch.ones(rows, dtype=torch.int32, device="cuda"),
+        )
+
+    monkeypatch.setattr(pool, "set_index_k_buffer_and_pack_query", spy_pack)
+    monkeypatch.setattr(attention, "_compute_decode_topk_indices", stub_topk)
+    monkeypatch.setattr(
+        attention,
+        "forward_absorb_attn_v_proj",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        attention,
+        "forward_absorb_qkv_proj",
+        lambda *args, **kwargs: torch.zeros(
+            rows, 12, 576, dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+    )
+
+    plane = pool.get_index_k_buffer(3)
+    plane.fill_(0x5A)
+    sentinel = plane.clone()
+    q_norm = torch.randn(rows, 128, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(rows, 256, dtype=torch.bfloat16, device="cuda")
+    latent = torch.randn(rows, 576, dtype=torch.bfloat16, device="cuda")
+    positions = torch.arange(rows, dtype=torch.int64, device="cuda")
+    ctx = context.ForwardContext(
+        attn_backend=router,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=rows,
+        forward_mode=forward_batch_info.ForwardMode.DECODE,
+        output_layout=output_layout.ForwardOutputLayout(0, 0, 1, rows),
+    )
+    with torch.no_grad():
+        attention.forward_dsa_core(positions, hidden, q_norm, latent, ctx, comm)
+
+    assert len(pack_calls) == 1
+    assert pack_calls[0]["write_mask"].tolist() == [True, True, False, False]
+    assert "mla_rope" not in pack_calls[0]
+    assert len(seen_topk) == 1
+    out = seen_topk[0]
+    want_q, want_s = dsa_quantize_index_query_mxfp4(out.query_rows(0, rows))
+    want_w = dsa_topk.combine_topk_weights(
+        out.weights,
+        None,
+        attention.indexer.weights_softmax_scale,
+        out=torch.empty(
+            out.weights.shape, dtype=attention.indexer_logits_dtype, device="cuda"
+        ),
+    )
+    assert torch.equal(out.scaled_query[0], want_q)
+    assert torch.equal(out.scaled_query[1], want_s)
+    assert torch.equal(out.folded_weights.view(torch.int32), want_w.view(torch.int32))
+    # Virtual block 1 maps to local block 1 (kernel page 2 for page_size=64, block_granularity=128).
+    pages = plane.view(-1, 64 * 68)
+    sentinel_pages = sentinel.view(-1, 64 * 68)
+    assert torch.equal(pages[:2], sentinel_pages[:2])
+    assert not torch.equal(pages[2, : 2 * 64], sentinel_pages[2, : 2 * 64])
+    assert torch.equal(pages[2, 2 * 64 : 64 * 64], sentinel_pages[2, 2 * 64 : 64 * 64])
+    assert not torch.equal(
+        pages[2, 64 * 64 : 64 * 64 + 8], sentinel_pages[2, 64 * 64 : 64 * 64 + 8]
+    )
+    assert torch.equal(pages[2, 64 * 64 + 8 :], sentinel_pages[2, 64 * 64 + 8 :])
+    assert torch.equal(pages[3:], sentinel_pages[3:])
+
 
 def _extend_over_a_cached_prefix(stack, twin, hidden, *, prefix, blocks):
     """Rows ``[prefix, len(hidden))`` extending over a cached ``[0, prefix)``
