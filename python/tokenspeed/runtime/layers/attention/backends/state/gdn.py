@@ -109,10 +109,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         self._writes_state_checkpoints_in_forward = writes_state_checkpoints_in_forward
 
+        self._defer_recurrent_state = defer_recurrent_state
         self._history_capacity = linear_attn.gdn_history_capacity
-        self._defer_recurrent_state = (
-            defer_recurrent_state or self._history_capacity is not None
-        )
         self._pending_state: GdnPendingState | None = None
         self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
@@ -240,7 +238,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
 
     def _ensure_verify_scratch(self, bs: int, draft_token_num: int) -> None:
         if (
-            not self._defer_recurrent_state
+            (self._history_capacity is None and not self._defer_recurrent_state)
             or not self.replay_ssm
             or self.draft_tree
             or self.is_draft
