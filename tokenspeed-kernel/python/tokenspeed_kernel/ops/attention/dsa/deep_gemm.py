@@ -49,6 +49,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 platform = current_platform()
 
@@ -394,19 +395,24 @@ _HAS_DEEP_GEMM = platform.is_hopper_plus and has_optional_package("deep_gemm")
 # Constant sm100 inputs, grown on demand and never freed: graphs captured over
 # an earlier buffer keep replaying from it.
 _unit_query_scales: dict[torch.device, list[torch.Tensor]] = {}
-_request_row_ids: dict[torch.device, list[torch.Tensor]] = {}
+_request_row_ids: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
 
 
 def _grown_constant(
-    cache: dict[torch.device, list[torch.Tensor]],
-    device: torch.device,
+    cache: dict[object, list[torch.Tensor]],
+    key: object,
     numel: int,
     make: Callable[[int], torch.Tensor],
 ) -> torch.Tensor:
-    buffers = cache.setdefault(device, [])
+    buffers = cache.setdefault(key, [])
     if not buffers or buffers[-1].numel() < numel:
         size = max(numel, 2 * buffers[-1].numel() if buffers else 0)
-        buffers.append(make(size))
+        if torch.cuda.is_current_stream_capturing():
+            # Never store a graph-private pool tensor in a process-wide cache:
+            # its memory can be recycled by another graph on replay.
+            return make(numel)
+        with persistent_workspace_region():
+            buffers.append(make(size))
     return buffers[-1][:numel]
 
 
@@ -432,16 +438,18 @@ def _request_rows(
     """Contiguous request IDs for sm100's per-token paged scheduler."""
     if not _MX_SCORING:
         return None
-    indices = _grown_constant(
+    group = int(query_group_size)
+    return _grown_constant(
         _request_row_ids,
-        device,
+        (device, group),
         rows,
-        lambda size: torch.arange(size, dtype=torch.int32, device=device),
-    )
-    return (
-        indices
-        if query_group_size == 1
-        else indices.div(query_group_size, rounding_mode="floor")
+        lambda size: (
+            torch.arange(size, dtype=torch.int32, device=device)
+            if group == 1
+            else torch.arange(size, dtype=torch.int32, device=device).div(
+                group, rounding_mode="floor"
+            )
+        ),
     )
 
 
@@ -1123,11 +1131,8 @@ if _HAS_DEEP_GEMM:
             topk=topk,
             device=device,
         )
-        out.fill_(-1)
         candidate_lens = (row_ends - row_starts).clamp_min(0)
-        lens_out.copy_(
-            torch.minimum(candidate_lens, torch.full_like(candidate_lens, int(topk)))
-        )
+        torch.clamp(candidate_lens, max=int(topk), out=lens_out)
         if tokens == 0:
             return out, lens_out
 
@@ -1161,6 +1166,8 @@ if _HAS_DEEP_GEMM:
                 not batch_invariant and initial_tokens == 0 and local_tokens == 0
             ),
         )
+        if not fused and batch_invariant:
+            out.fill_(-1)
         for start in () if fused else range(0, tokens, max_query_rows):
             end = min(start + max_query_rows, tokens)
             tile_max_seqlen_k = _resolve_prefill_tile_max_seqlen_k(

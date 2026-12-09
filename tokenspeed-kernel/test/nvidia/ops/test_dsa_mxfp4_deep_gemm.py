@@ -594,3 +594,14 @@ def test_gather_index_k_workspace():
             )
         assert torch.equal(far_codes, want_codes[:117])
         assert torch.equal(far_scales, want_scales[:117])
+
+
+def test_decode_caches_request_rows():
+    """_request_rows caches per (device, group_size) and reuses the buffer."""
+    device = torch.device("cuda")
+    q_len, rows = 4, 12
+    r1 = dsa_deep_gemm._request_rows(rows, device, q_len)
+    r2 = dsa_deep_gemm._request_rows(rows, device, q_len)
+    assert r1 is not None and r2 is not None
+    assert r1.data_ptr() == r2.data_ptr()
+    assert r1.tolist() == [i // q_len for i in range(rows)]
