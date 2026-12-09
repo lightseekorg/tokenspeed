@@ -406,7 +406,7 @@ def _convert_speculators_dspark_config(raw_config: dict) -> dict:
 
 
 def _restore_legacy_dspark_mask(config: PretrainedConfig, raw_config: dict) -> None:
-    """Earlier DSpark exports used bidirectional blocks, even on sliding layers."""
+    """Restore the bidirectional block mask of legacy DSpark checkpoints."""
     if config.architectures != ["DSparkDraftModel"]:
         return
     draft = getattr(config, "dflash_config", None) or {}

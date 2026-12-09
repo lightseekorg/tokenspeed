@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Inference for the Amazon-FMR Ergo BF16 and routed-expert MXFP4 checkpoints."""
+"""Inference for Amazon Ergo BF16 and MXFP4 checkpoints."""
 
 from collections.abc import Iterable
 
@@ -72,7 +72,7 @@ class ErgoRMSNorm(nn.Module):
 
 
 class ErgoResidualGate(nn.Module):
-    """Mix a normalized branch with the FP32 residual, independently per channel.
+    """Mix a normalized branch and FP32 residual with a gate per channel.
 
     Attributes:
         scale: Learned logits. Their sigmoid weights the branch, and the
@@ -196,7 +196,7 @@ class ErgoAttention(nn.Module):
 
 
 class ErgoMLP(nn.Module):
-    """Squared-ReLU feed-forward network used by dense blocks and shared experts.
+    """Squared-ReLU feed-forward network for dense blocks and shared experts.
 
     Attributes:
         up: Projects into this rank's intermediate channels.
@@ -307,7 +307,7 @@ class ErgoDecoderLayer(nn.Module):
 
 
 class ErgoModel(nn.Module):
-    """Ergo decoder backbone with full-width, output-normalized sigmoid top-k experts.
+    """Ergo decoder with full-width, output-normalized sigmoid top-k experts.
 
     A single pipeline stage holds complete token rows and the full KV history
     for each local head. Dense TP and joint MoE TP/EP widths must divide the
@@ -444,7 +444,7 @@ class ErgoLogitsProcessor(LogitsProcessor):
 
 
 class ErgoForCausalLM(BaseCausalLM):
-    """Load Amazon-format checkpoints and serve Ergo with optional draft captures.
+    """Serve Amazon Ergo checkpoints and expose residual taps to the drafter.
 
     Attributes:
         model: Decoder backbone whose FP32 embedding and BF16 residual taps
@@ -505,3 +505,6 @@ class ErgoForCausalLM(BaseCausalLM):
             if missing:
                 raise ValueError(f"Missing Ergo checkpoint tensors: {sorted(missing)}")
         return loaded
+
+
+EntryClass = ErgoForCausalLM

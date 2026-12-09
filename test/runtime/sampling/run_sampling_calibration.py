@@ -363,7 +363,7 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def json_snapshot(value: Any) -> Any:
-    """Keep wire timing fields, binary payloads and non-finite floats in raw JSON."""
+    """Preserve timing fields, bytes, and non-finite floats in raw JSON."""
     if isinstance(value, msgspec.Struct):
         value = msgspec.structs.asdict(value)
     if isinstance(value, bytes):

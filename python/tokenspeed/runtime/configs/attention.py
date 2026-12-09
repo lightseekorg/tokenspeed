@@ -31,7 +31,7 @@ class AttentionArch(IntEnum):
 
 
 def balanced_sliding_cache_groups(layer_types: list[str]) -> list[str]:
-    """Size sliding cache groups to the full-attention group to avoid empty slab rows."""
+    """Split sliding layers into groups sized to the full-attention group."""
     sliding = layer_types.count("sliding_attention")
     full = len(layer_types) - sliding
     subgroups = -(-sliding // full) if full else 1

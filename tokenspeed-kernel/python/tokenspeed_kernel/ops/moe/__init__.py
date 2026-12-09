@@ -2182,7 +2182,7 @@ def expert_norm_combine(
     expert_start: int,
     eps: float,
 ) -> torch.Tensor:
-    """Return the FP32 weighted sum of independently RMS-normalized expert rows.
+    """Return the FP32 weighted sum of RMS-normalized expert rows.
 
     Args:
         routes: Local down projections [tokens * top_k, hidden].

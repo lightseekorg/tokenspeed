@@ -192,7 +192,7 @@ def structural_tag_for_reasoning_response(
     *,
     prompt_opens_reasoning: bool,
 ) -> str | None:
-    """Build a JSON-serialized xgrammar structural tag for ``reasoning + content``.
+    """Build a JSON-serialized xgrammar tag for reasoning and response content.
 
     ``content_format`` is any xgrammar content Format instance —
     ``JSONSchemaFormat``, ``RegexFormat``, ``GrammarFormat``, etc. It

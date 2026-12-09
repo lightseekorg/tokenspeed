@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Check the published BF16 target against three independent eager next-token predictions."""
+"""Check the BF16 target against three eager next-token predictions."""
 
 import argparse
 import json

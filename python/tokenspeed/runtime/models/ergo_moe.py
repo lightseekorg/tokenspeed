@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Load sharded Ergo expert weights and combine normalized squared-ReLU expert outputs."""
+"""Load sharded Ergo weights and combine normalized squared-ReLU outputs."""
 
 from __future__ import annotations
 

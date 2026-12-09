@@ -124,7 +124,7 @@ def triton_relu2_moe_routes(
     down_scale: torch.Tensor | None,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Compute unweighted squared-ReLU projections for the selected expert routes.
+    """Compute unweighted squared-ReLU projections for selected routes.
 
     E is the number of experts owned by this rank, H the hidden width, and I
     the intermediate width of its tensor-parallel shard.
