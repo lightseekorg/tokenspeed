@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from enum import Enum
 
 import torch
@@ -53,12 +54,31 @@ class StepCounter:
 
     COUNT_NUM_MAX: int = 2**62
 
+    @classmethod
+    def create(cls, device: str, gpu_id: int, *, memory_saver_adapter):
+        """Allocate transfer progress in its CPU-backed runtime region."""
+        with memory_saver_adapter.named_region("cache_transfer"):
+            return cls(device, gpu_id)
+
     def __init__(self, device: str, gpu_id: int):
+        self._publication_paused = False
         self.d_ready_cache_step = torch.tensor(
             0, dtype=torch.int64, device=torch.device(device, gpu_id)
         )
         self.h_ready_cache_step = torch.tensor(0, dtype=torch.int64, pin_memory=True)
 
     def record_cache(self):
-        self.d_ready_cache_step = (self.d_ready_cache_step + 1) % self.COUNT_NUM_MAX
+        if self._publication_paused:
+            return
+        self.d_ready_cache_step.add_(1).remainder_(self.COUNT_NUM_MAX)
         self.h_ready_cache_step.copy_(self.d_ready_cache_step, non_blocking=True)
+
+    @contextmanager
+    def pause_publication(self):
+        """Keep capture warmups and smoke replays out of the transfer protocol."""
+        previous = self._publication_paused
+        self._publication_paused = True
+        try:
+            yield
+        finally:
+            self._publication_paused = previous
