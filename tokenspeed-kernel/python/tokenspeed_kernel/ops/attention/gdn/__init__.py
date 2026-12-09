@@ -606,20 +606,38 @@ def gdn_decode_step(
         )
 
 
-# ReplaySSM draft trees of these sizes verify in the chunked form, which keeps no node states.
-# Measured up to 16 nodes on Blackwell and up to 32 on gfx950, where the 17- to 32-node
-# chunked verify (one 32-row tile) is 3.6x faster than the step-by-step one.
-GDN_TREE_VERIFY_CHUNKED_MIN_NODES = 8
+# ReplaySSM draft trees of these sizes verify in the chunked form, which keeps no node states:
+# from GDN_TREE_VERIFY_CHUNKED_MIN_NODES nodes (GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16 over a
+# bf16 state) to GDN_TREE_VERIFY_CHUNKED_MAX_NODES. On gfx950 the chunked verify costs about
+# the same for any tree in its 16-row tile while the step-by-step one writes every node's
+# state, so it takes trees from 6 nodes, and from 3 over a bf16 state (raw-MMA products).
+# The maximum is measured up to 16 nodes on Blackwell and up to 32 on gfx950, where the 17- to
+# 32-node chunked verify (one 32-row tile) is 3.6x faster than the step-by-step one.
+GDN_TREE_VERIFY_CHUNKED_MIN_NODES = 6 if current_platform().is_cdna4 else 8
+GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16 = (
+    3 if current_platform().is_cdna4 else GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+)
 GDN_TREE_VERIFY_CHUNKED_MAX_NODES = 32 if current_platform().is_cdna4 else 16
 
 
-def gdn_tree_verify_needs_node_states(num_nodes: int) -> bool:
-    """Whether a ReplaySSM draft-tree ``gdn_decode_mtp`` of ``num_nodes`` nodes takes
-    an ``intermediate_states_buffer``: trees outside
-    ``GDN_TREE_VERIFY_CHUNKED_MIN_NODES`` to ``GDN_TREE_VERIFY_CHUNKED_MAX_NODES``
-    nodes verify step by step and reload their branch points' states from it."""
+def gdn_tree_verify_chunked_min_nodes(state_dtype: torch.dtype) -> int:
+    """The fewest nodes of a ReplaySSM draft tree over a ``state_dtype`` state
+    that ``gdn_decode_mtp`` verifies in the chunked form."""
+    if state_dtype == torch.bfloat16:
+        return GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16
+    return GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+
+
+def gdn_tree_verify_needs_node_states(
+    num_nodes: int, *, state_dtype: torch.dtype
+) -> bool:
+    """Whether a ReplaySSM draft-tree ``gdn_decode_mtp`` of ``num_nodes`` nodes
+    over a ``state_dtype`` state takes an ``intermediate_states_buffer``: trees
+    outside ``gdn_tree_verify_chunked_min_nodes(state_dtype)`` to
+    ``GDN_TREE_VERIFY_CHUNKED_MAX_NODES`` nodes verify step by step and reload
+    their branch points' states from it."""
     return not (
-        GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+        gdn_tree_verify_chunked_min_nodes(state_dtype)
         <= num_nodes
         <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES
     )
@@ -998,7 +1016,8 @@ def gdn_decode_mtp(
             With ``output_state_indices`` every node's state goes to the pool;
             without it (ReplaySSM verify) the pool is left untouched, which
             needs ``disable_state_update``, and an ``intermediate_states_buffer``
-            is given exactly when ``gdn_tree_verify_needs_node_states(T)``.
+            is given exactly when ``gdn_tree_verify_needs_node_states(T,
+            state_dtype=initial_state.dtype)``.
             Kernel selection requires tree support; ``None`` is a chain.
         pending_replay: Pass None for committed-state verify. Both replay descriptors
             require an output-only chain verify with ``replay_payload=None``.
@@ -1073,9 +1092,9 @@ def gdn_decode_mtp(
                     "a draft tree without output_state_indices leaves the pool "
                     "untouched: disable_state_update must be True"
                 )
-            if gdn_tree_verify_needs_node_states(q.shape[1]) != (
-                intermediate_states_buffer is not None
-            ):
+            if gdn_tree_verify_needs_node_states(
+                q.shape[1], state_dtype=initial_state.dtype
+            ) != (intermediate_states_buffer is not None):
                 raise ValueError(
                     f"a ReplaySSM tree of {q.shape[1]} nodes takes an "
                     "intermediate_states_buffer exactly when "
@@ -1880,6 +1899,7 @@ import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 __all__ = [
     "GDN_CHAIN_VERIFY_MAX_TOKENS",
     "GDN_TREE_VERIFY_CHUNKED_MIN_NODES",
+    "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16",
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
     "GdnCheckpointLayout",
     "GdnChunkPrefillResult",
@@ -1906,6 +1926,7 @@ __all__ = [
     "gdn_retained_replay_supported",
     "gdn_replay_commit",
     "gdn_replay_commit_supported",
+    "gdn_tree_verify_chunked_min_nodes",
     "gdn_tree_verify_needs_node_states",
     "gdn_verify_fuses_output_norm",
     "validate_replay_commit_args",

@@ -370,9 +370,9 @@ def test_tree_conv_waits_for_initial_windows(width, restore_pdl):
 
 
 @pytest.mark.parametrize("target", ["rows", "mask", "reads", "A_log", "dt_bias"])
-@pytest.mark.parametrize("nodes", [7, 14])
+@pytest.mark.parametrize("nodes", [2, 14])
 def test_gdn_tree_verify_waits_for_its_inputs(nodes, target, restore_pdl):
-    # A ReplaySSM tree verify, step by step at 7 nodes and chunked at 14, reads nothing the kernel before it writes until its PDL wait.
+    # A ReplaySSM tree verify, step by step at 2 nodes and chunked at 14, reads nothing the kernel before it writes until its PDL wait.
     torch.manual_seed(nodes)
     bs, heads, value_heads, dim = 2, 4, 12, 128
     qk_width = heads * dim
@@ -386,7 +386,7 @@ def test_gdn_tree_verify_waits_for_its_inputs(nodes, target, restore_pdl):
     reads = torch.arange(bs, device="cuda", dtype=torch.int32)
     chain = torch.tensor([[(2 << t) - 1 for t in range(nodes)]] * bs, device="cuda")
     states = None
-    if gdn_tree_verify_needs_node_states(nodes):
+    if gdn_tree_verify_needs_node_states(nodes, state_dtype=state.dtype):
         states = torch.empty(bs, nodes, value_heads, dim, dim, device="cuda")
     written = {
         "rows": projection,
