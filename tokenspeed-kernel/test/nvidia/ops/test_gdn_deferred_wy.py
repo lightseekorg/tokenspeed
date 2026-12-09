@@ -20,6 +20,8 @@
 
 """Accepted-state fusion against an independent double-precision recurrence."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 from tokenspeed_kernel import platform
@@ -36,6 +38,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     GdnPendingReplay,
     gdn_decode_mtp,
 )
+from tokenspeed_kernel.ops.attention.gdn._cute_dsl import deferred_wy
 from tokenspeed_kernel.ops.conv import causal_conv1d_update
 from utils import assert_no_cute_compile, cuda_graph_edges, move_pages_past_int32
 
@@ -172,7 +175,12 @@ def test_deferred_wy_replays_distinct_rank_weights_and_key_fragments(
     )
 
 
-def test_deferred_wy_runtime_batch_capacity_bank_and_scale_do_not_recompile():
+@pytest.mark.parametrize("prepared_lengths", [False, True])
+def test_deferred_wy_runtime_batch_capacity_bank_and_scale_do_not_recompile(
+    prepared_lengths, monkeypatch
+):
+    assert pdl_enabled()
+    monkeypatch.setattr(deferred_wy, "_COMPILED", {})
     cases = []
     for batch, capacity, bank in ((1, 2, 0), (3, 17, 1), (17, 48, 0)):
         case = make_case(
@@ -187,8 +195,17 @@ def test_deferred_wy_runtime_batch_capacity_bank_and_scale_do_not_recompile():
         )
         counts = torch.arange(batch, device="cuda", dtype=torch.int32) % 5
         pending = make_pending(case, counts, capacity=capacity, bank=bank)
+        if prepared_lengths:
+            pending = replace(pending, steps=counts[None])
         cases.append((case, pending))
-    gdn_decode_mtp(**cases[0][0], pending_replay=cases[0][1])
+    case, pending = cases[0]
+    expected = reference(case)  # The first call accepts zero previous tokens.
+    output = gdn_decode_mtp(**case, pending_replay=pending)
+    torch.testing.assert_close(output.double(), expected, rtol=8e-3, atol=5e-4)
+    # One narrow layout, separate and packed wide Q/K, and retained keys
+    # for packed Q/K with prepared lengths cover all standalone launches.
+    (variants,) = deferred_wy._COMPILED.values()
+    assert len(variants) <= 3 + int(prepared_lengths)
     with assert_no_cute_compile():
         for case, pending in cases[1:]:
             case["scale"] = 0.23
