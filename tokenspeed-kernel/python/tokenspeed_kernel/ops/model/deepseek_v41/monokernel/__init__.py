@@ -505,11 +505,13 @@ def deepseek_v41_front_compile(
         select: None, or the :class:`IndexSelection` ``kind`` the front runs.
         select_shapes: With ``select``, the index table's pages, the
             candidate blocks a Reindex row, the candidate capacity, the
-            global cache's ratio and the rows of a request; else ().
-
-    A ``select`` of a layer packed with ``compress`` compiles its front with
-    the compressor; ``entered`` compiles it from the residual streams;
-    ``mixes`` with the layer's attention mixes first.
+            global cache's ratio and the rows of a request; else (). A
+            ``select`` of a layer packed with ``compress`` compiles its front
+            with the compressor.
+        entered: Whether the front starts from the residual streams (its
+            ``entry``).
+        mixes: Whether the front first computes the layer's attention mixes
+            from the previous launch's join partials (its ``mixes``).
     """
     layer.front_compile(
         weights=layer.weights,

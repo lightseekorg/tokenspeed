@@ -41,7 +41,9 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+    CompressorWrite,
     FusedFfnLayer,
+    IndexSelection,
     deepseek_v41_ffn_compile,
     deepseek_v41_ffn_decode,
     deepseek_v41_front_compile,
@@ -118,7 +120,7 @@ class DeepseekV41Monokernel:
         self._front_mixes: set[int] = set()
         self._engram_joining: set[int] = set()
         # The next layer's Engram hash ids and row mask of an engram-joining
-        # launch (set by the model before the layer runs).
+        # launch: the model sets them before the layer runs (run reads them).
         self.engram_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
         self.launches = 0
         # Set by prepare().
@@ -126,6 +128,8 @@ class DeepseekV41Monokernel:
         self.bases: torch.Tensor | None = None
         self.outputs: list[tuple[torch.Tensor, ...]] = []
         self.front_scratch: torch.Tensor | None = None
+        # The joins' partial sums of the next attention mixes (front_mixes).
+        self.mix_part: torch.Tensor | None = None
         self.front_outputs: tuple[torch.Tensor, ...] = ()
         # A window-only layer's attention core operands for the global rows.
         self._no_global: tuple[torch.Tensor, ...] = ()
@@ -134,8 +138,10 @@ class DeepseekV41Monokernel:
         # The fronted index sources' selection kinds (the front projects the
         # indexer's query and selects the layer's top-k rows).
         self._indexed: dict[int, str] = {}
-        # The index geometry builds a step's index fronts wait for (set by
-        # the model's forward).
+        # The index geometry builds a step's index fronts wait for: the
+        # model's forward sets them each step, and a fronted index source's
+        # layer waits on them before it builds its selection (run_front's
+        # select).
         self.geometry_events: list = []
 
     def pack(self) -> None:
@@ -538,7 +544,9 @@ class DeepseekV41Monokernel:
         the MoE output is not written and the next layer's attention
         boundary follows: the residual after the FFN post, the attention
         pre, post and comb mixes, the attention input, its E4M3 codes
-        and scales, and the streams' mean."""
+        and scales, and the streams' mean. A join of a layer that
+        :meth:`engram_joins` also writes the next layer's Engram from
+        :attr:`engram_inputs`, which the caller sets before the call."""
         rows = attn_part.shape[0]
         outputs = tuple(t[:rows] for t in self.outputs[layer_id])
         residual_out, pre_out, post_out, comb_out, out = outputs[:5]
@@ -584,8 +592,8 @@ class DeepseekV41Monokernel:
         slots: torch.Tensor,
         swa: torch.Tensor,
         x: torch.Tensor,
-        select,
-        compress,
+        select: IndexSelection | None,
+        compress: CompressorWrite | None,
         entry: tuple[torch.Tensor, torch.Tensor] | None,
         mixes: tuple[torch.Tensor, ...] | None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
@@ -594,9 +602,9 @@ class DeepseekV41Monokernel:
         ``entry`` (a layer that :meth:`enters`) from its residual streams
         and incoming pre mix: it writes the rows' SWA records into ``swa``
         at ``slots``; an index source's also projects the indexer's query
-        from the BF16 input ``x`` and fills its top-k ``select`` (an
-        ``IndexSelection``), after a KV source's ``compress`` (a
-        ``CompressorWrite``). Returns the rotated query ``[rows, heads,
+        from the BF16 input ``x`` and fills its top-k ``select``, after a
+        KV source's ``compress``; ``select``'s geometry must be built (the
+        caller waits on :attr:`geometry_events`). Returns the rotated query ``[rows, heads,
         512]`` and, with ``entry``, the attention mixes (pre, post, comb),
         the input and its codes and exponents. With ``mixes`` (the boundary's
         pre, post and comb outputs of a layer that :meth:`front_mixes`) it

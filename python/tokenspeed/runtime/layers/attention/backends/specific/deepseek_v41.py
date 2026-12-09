@@ -51,6 +51,10 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+    CompressorWrite,
+    IndexSelection,
+)
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -2265,18 +2269,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         positions: torch.Tensor,
         request_indices: torch.Tensor,
         forward_mode: ForwardMode,
-    ):
+    ) -> IndexSelection:
         """An index source's decode selection for a kernel outside this
         backend (a decode monokernel's attention front) to run: the scoring
         geometry and the outputs select_global's replicated-cache decode
         fills, which the forward's later readers (forward_v41,
         decode_core_inputs, its Reuse and Reindex layers) take as this
         layer's selection. The caller's kernel must fill the outputs before
-        any of them runs. Returns a
-        ``tokenspeed_kernel.ops.model.deepseek_v41.monokernel.IndexSelection``."""
-        from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
-            IndexSelection,
-        )
+        any of them runs."""
 
         owner, source = self.spec.kv_owners[layer_id], self.spec.index_sources[layer_id]
         if (
@@ -2363,16 +2363,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         positions: torch.Tensor,
         request_indices: torch.Tensor,
         forward_mode: ForwardMode,
-    ):
+    ) -> CompressorWrite:
         """A KV source's decode compressor write for a kernel outside this
         backend (a decode monokernel's attention front) to run, as compress
         and write_global run it: the step's pair plan, the compressor tail
-        and the owner's caches and block table. Returns a
-        ``tokenspeed_kernel.ops.model.deepseek_v41.monokernel.CompressorWrite``."""
-        from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
-            CompressorWrite,
-        )
-
+        and the owner's caches and block table."""
         if (
             not forward_mode.is_decode()
             or self.kvp_size > 1
