@@ -148,7 +148,7 @@ def scan(
     paths: Sequence[str],
     full_tests: bool,
     repo_root: Path,
-    multi_node: str = "exclude",
+    multi_node: str,
 ) -> dict[str, Any]:
     """Run ``pipeline.py scan`` for one stage in a subprocess.
 
@@ -199,9 +199,9 @@ def plan(
     paths: Sequence[str],
     full_tests: bool,
     repo_root: Path,
-    unit_test_routing: UnitTestRouting | None = None,
-    run_tests: bool | None = None,
-    model_multi_node: str = "exclude",
+    unit_test_routing: UnitTestRouting | None,
+    run_tests: bool | None,
+    model_multi_node: str,
 ) -> dict[str, str]:
     """Plan the tasks of each stage for one runner group.
 
@@ -224,12 +224,12 @@ def plan(
         paths: The changed paths, including any ``CI-Extra-Changes:`` paths.
         full_tests: True when a reviewer asked for every test.
         repo_root: The checkout to classify and scan.
-        unit_test_routing: When set, moves unit tests that run on packed GB200
+        unit_test_routing: When not None, moves unit tests that run on packed GB200
             jobs out of ``unit_test_matrix`` into ``gb200_unit_test_matrix``.
         run_tests: When set, decides whether the stages run instead of the
             changed-path classification, for groups that select their tasks
-            another way. ``import-check`` then never runs, and a selected stage
-            without a task raises ``ValueError``.
+            another way. ``import-check`` then never runs. None classifies the
+            changed paths.
         model_multi_node: ``exclude`` or ``only`` multi-node Slurm tasks for
             ``model-test``; the other stages always exclude them.
 
@@ -240,6 +240,10 @@ def plan(
         when ``unit_test_routing`` is set, only ``slurm_matrix`` and
         ``slurm_has_tasks`` for a Slurm runner group, and
         ``install_tokenspeed_mla_from_source`` (``0`` or ``1``).
+
+    Raises:
+        ValueError: ``run_tests`` selected a stage that has no task, outside
+            a draft pull request.
     """
     changed = set(paths)
     run_import_check = False

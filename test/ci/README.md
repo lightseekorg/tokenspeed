@@ -446,8 +446,8 @@ The CI system derives `SM` from common runner label prefixes by default:
 override or extend the defaults for a single runner label.
 
 PR workflows split runner labels by vendor and host architecture. `NVIDIA
-B200 Tests` uses the `nvidia-x86` runner group, while the disabled `PR Test
-NVIDIA ARM` workflow uses the `nvidia-arm` runner group. The CI system
+B200 Tests` uses the `nvidia-x86` runner group, while the disabled `NVIDIA ARM
+Tests` workflow uses the `nvidia-arm` runner group. The CI system
 classifies GB300 as NVIDIA ARM, but no task YAML declares GB300, so it does
 not enter default CI matrices.
 

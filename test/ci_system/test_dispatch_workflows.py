@@ -138,6 +138,9 @@ def test_amd_workflow_builds_architecture_matrices(
         sorted(paths),
         False,
         REPO_ROOT,
+        None,
+        None,
+        "exclude",
     )
     full = group in full_groups
     imports = group in import_groups
@@ -483,6 +486,33 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
     for label, parts in partitions.items():
         size = parts[0][1]
         assert sorted(parts) == [(i, size) for i in range(size)], label
+
+
+@pytest.mark.parametrize(
+    ("event_name", "event", "raises"),
+    [
+        ("workflow_dispatch", {"inputs": {"trigger": "manual"}}, True),
+        ("pull_request", {"pull_request": {"number": 1, "draft": True}}, False),
+    ],
+)
+def test_plan_fails_when_an_external_selection_finds_no_task(event_name, event, raises):
+    arguments = (
+        "npu",
+        ["kernel-benchmark"],
+        event_name,
+        event,
+        [],
+        False,
+        REPO_ROOT,
+        None,
+        True,
+        "exclude",
+    )
+    if raises:
+        with pytest.raises(ValueError, match="has no task"):
+            plan.plan(*arguments)
+    else:
+        assert plan.plan(*arguments)["kernel_benchmark_has_tasks"] == "false"
 
 
 def test_amd_kernel_benchmarks_run_in_their_own_workflow():
