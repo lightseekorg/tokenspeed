@@ -34,12 +34,21 @@ dword accesses; the numerics are those of the portable kernel.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
-__all__ = ["launch_gluon_causal_conv1d_update_gfx950"]
+__all__ = [
+    "causal_conv1d_update_lane_channels",
+    "launch_gluon_causal_conv1d_update_gfx950",
+]
 
 _WIDTH = 4
 _STATE_LEN = _WIDTH - 1
+# Channels a lane owns: the narrow width up to this many one-wave programs
+# (measured on MI350X: 2048 programs tie, 2560 and more favor the wide width
+# by 4-11%), the wide width past it.
+_NARROW_LANE_CHANNELS = 2
+_WIDE_LANE_CHANNELS = 4
+_MAX_NARROW_PROGRAMS = 2048
 
 
 def _perm_asm(
@@ -416,6 +425,87 @@ def gluon_causal_conv1d_update_gfx950(
             )
 
 
+def causal_conv1d_update_lane_channels(batch: int, dim: int) -> int:
+    """Channels a lane owns (``vec``) for a launch of ``batch`` requests.
+
+    Two channels a lane give the shortest wave, which is what a launch waits
+    for while every wave has a place to run. Past ``_MAX_NARROW_PROGRAMS``
+    one-wave programs the launch is bound by the memory instructions all
+    waves issue, and four channels a lane halve the waves at the same
+    instructions per wave.
+    """
+    narrow_programs = batch * triton.cdiv(dim, 64 * _NARROW_LANE_CHANNELS)
+    if narrow_programs <= _MAX_NARROW_PROGRAMS:
+        return _NARROW_LANE_CHANNELS
+    return _WIDE_LANE_CHANNELS
+
+
+def _launch_arguments(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    silu: bool,
+    conv_state_indices: torch.Tensor,
+    output_state_indices: torch.Tensor,
+    out: torch.Tensor,
+    payload: torch.Tensor | None,
+    gate_a: torch.Tensor | None,
+    gate_b: torch.Tensor | None,
+    replay_bank: torch.Tensor | None,
+    replay_bank_stride: int,
+    replay_first_channel: int,
+    pad_slot_id: int,
+    num_warps: int,
+    vec: int,
+) -> tuple[tuple[int, int], tuple, dict]:
+    """The grid, arguments and constants of one launch."""
+    batch, dim, seqlen = x.shape
+    gate_heads = 0 if gate_a is None else gate_a.shape[-1]
+    payload_args = (payload, gate_a, gate_b) if payload is not None else (out, out, out)
+    grid = (batch, triton.cdiv(dim, 64 * vec * num_warps))
+    args = (
+        x,
+        weight,
+        bias if bias is not None else weight,
+        conv_state,
+        conv_state_indices,
+        output_state_indices,
+        out,
+        *payload_args,
+        replay_bank if replay_bank is not None else conv_state_indices,
+        replay_bank_stride,
+        dim,
+        x.stride(0),
+        x.stride(2),
+        conv_state.stride(0),
+        conv_state_indices.stride(0),
+        output_state_indices.stride(0),
+        output_state_indices.stride(1),
+        out.stride(0),
+        out.stride(2),
+        payload.stride(0) if payload is not None else 0,
+        gate_a.stride(0) if gate_a is not None else 0,
+        gate_b.stride(0) if gate_b is not None else 0,
+    )
+    constants = dict(
+        SEQLEN=seqlen,
+        HAS_BIAS=bias is not None,
+        SILU_ACTIVATION=silu,
+        HAS_REPLAY_PAYLOAD=payload is not None,
+        HAS_REPLAY_BANK=replay_bank is not None,
+        REPLAY_FIRST_CHANNEL=replay_first_channel,
+        GATE_HEADS=max(gate_heads, 1),
+        GATE_BLOCK=triton.next_power_of_2(max(seqlen * gate_heads, 1)),
+        PAD_SLOT_ID=pad_slot_id,
+        EVEN_CHANNELS=dim % (64 * vec * num_warps) == 0,
+        NUM_WARPS=num_warps,
+        VEC=vec,
+        num_warps=num_warps,
+    )
+    return grid, args, constants
+
+
 def launch_gluon_causal_conv1d_update_gfx950(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -434,6 +524,7 @@ def launch_gluon_causal_conv1d_update_gfx950(
     pad_slot_id: int,
     num_warps: int,
     vec: int,
+    warm_variants: bool,
 ) -> None:
     """Launch the width-4 chain conv1d update over ``batch`` requests.
 
@@ -476,49 +567,39 @@ def launch_gluon_causal_conv1d_update_gfx950(
         pad_slot_id: Padding sentinel of ``conv_state_indices``.
         num_warps: Waves per program, each owning ``64 * vec`` channels: 1,
             2, 4, or 8.
-        vec: Consecutive channels a lane owns: 2, 4, or 8.
+        vec: Consecutive channels a lane owns: 2, 4, or 8 (see
+            :func:`causal_conv1d_update_lane_channels`).
+        warm_variants: Also compile, without launching, the other lane width
+            that function selects: the width follows the batch, so a server's
+            first batch on the other side of the threshold would otherwise
+            compile on the forward thread.
 
     Writes ``out`` for every request that is not padding, the state rows that
     ``output_state_indices`` names, and, with ``payload``, the saved channels
     and both gates of every token (the gates also for padding requests).
     """
-    batch, dim, seqlen = x.shape
-    gate_heads = 0 if gate_a is None else gate_a.shape[-1]
-    payload_args = (payload, gate_a, gate_b) if payload is not None else (out, out, out)
-    gluon_causal_conv1d_update_gfx950[(batch, triton.cdiv(dim, 64 * vec * num_warps))](
+    operands = (
         x,
-        weight,
-        bias if bias is not None else weight,
         conv_state,
+        weight,
+        bias,
+        silu,
         conv_state_indices,
         output_state_indices,
         out,
-        *payload_args,
-        replay_bank if replay_bank is not None else conv_state_indices,
+        payload,
+        gate_a,
+        gate_b,
+        replay_bank,
         replay_bank_stride,
-        dim,
-        x.stride(0),
-        x.stride(2),
-        conv_state.stride(0),
-        conv_state_indices.stride(0),
-        output_state_indices.stride(0),
-        output_state_indices.stride(1),
-        out.stride(0),
-        out.stride(2),
-        payload.stride(0) if payload is not None else 0,
-        gate_a.stride(0) if gate_a is not None else 0,
-        gate_b.stride(0) if gate_b is not None else 0,
-        SEQLEN=seqlen,
-        HAS_BIAS=bias is not None,
-        SILU_ACTIVATION=silu,
-        HAS_REPLAY_PAYLOAD=payload is not None,
-        HAS_REPLAY_BANK=replay_bank is not None,
-        REPLAY_FIRST_CHANNEL=replay_first_channel,
-        GATE_HEADS=max(gate_heads, 1),
-        GATE_BLOCK=triton.next_power_of_2(max(seqlen * gate_heads, 1)),
-        PAD_SLOT_ID=pad_slot_id,
-        EVEN_CHANNELS=dim % (64 * vec * num_warps) == 0,
-        NUM_WARPS=num_warps,
-        VEC=vec,
-        num_warps=num_warps,
+        replay_first_channel,
+        pad_slot_id,
+        num_warps,
     )
+    if warm_variants:
+        for other in (_NARROW_LANE_CHANNELS, _WIDE_LANE_CHANNELS):
+            if other != vec:
+                _, args, constants = _launch_arguments(*operands, other)
+                compile_ahead(gluon_causal_conv1d_update_gfx950, *args, **constants)
+    grid, args, constants = _launch_arguments(*operands, vec)
+    gluon_causal_conv1d_update_gfx950[grid](*args, **constants)

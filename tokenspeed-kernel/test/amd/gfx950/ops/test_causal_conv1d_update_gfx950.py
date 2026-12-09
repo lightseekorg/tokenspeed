@@ -275,6 +275,7 @@ def test_lane_widths_agree(vec):
         -1,
         1,
         vec,
+        warm_variants=False,
     )
     torch.testing.assert_close(rows, ref[0], rtol=0, atol=0)
     torch.testing.assert_close(s, ref[1], rtol=0, atol=0)
@@ -368,8 +369,64 @@ def test_batch_size_does_not_recompile():
             activation="silu",
         )
 
+    # Batches up to 32 launch two channels a lane (dim 8192), larger ones four.
     run(8)
-    run(1)
+    run(64)
     with assert_no_triton_compile(gluon_causal_conv1d_update_gfx950):
-        for batch in (2, 16, 33, 64, 7):
+        for batch in (2, 16, 33, 64, 7, 32, 1):
             run(batch)
+
+
+def test_warmup_compiles_the_other_lane_width():
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.conv.causal_conv1d_update import (
+        gluon_causal_conv1d_update_gfx950,
+    )
+
+    # A signature no other test launches (5 tokens), warmed at a small batch.
+    def run(batch):
+        x, weight, bias, state, read, out_rows, a, b = _problem(batch, 5, 8192)
+        return _run(
+            causal_conv1d_update,
+            x,
+            weight,
+            bias,
+            state,
+            read,
+            out_rows,
+            a,
+            b,
+            payload=None,
+            activation="silu",
+        ), _run(
+            triton_causal_conv1d_update,
+            x,
+            weight,
+            bias,
+            state,
+            read,
+            out_rows,
+            a,
+            b,
+            payload=None,
+            activation="silu",
+        )
+
+    with kernel_warmup(enabled=True):
+        run(2)
+    with assert_no_triton_compile(gluon_causal_conv1d_update_gfx950):
+        got, ref = run(48)
+    torch.testing.assert_close(got[0], ref[0], rtol=0, atol=0)
+    torch.testing.assert_close(got[1], ref[1], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "batch,dim,channels",
+    [(32, 8192, 2), (33, 8192, 4), (64, 8192, 4), (64, 4096, 2), (4096, 64, 4)],
+)
+def test_lane_width_follows_the_program_count(batch, dim, channels):
+    from tokenspeed_kernel_amd.ops.gfx950.conv.causal_conv1d_update import (
+        causal_conv1d_update_lane_channels,
+    )
+
+    assert causal_conv1d_update_lane_channels(batch, dim) == channels

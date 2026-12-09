@@ -5853,9 +5853,10 @@ windows are written to pool rows of the `[rows, dim, 3]` conv-state pool.
   windows and intermediate windows run the portable leaf: the registered
   traits (`window_states`, `dense_rows`, width, dtypes) gate the selection.
 - `seqlen` is a compile-time value (the draft-token count); the batch is the
-  grid, so it never recompiles. Pool offsets are int64: `slot * stride` is
-  added to the base pointer once per program and only offsets inside a row
-  stay 32-bit (buffer instructions).
+  grid and picks one of two lane widths (see the algorithm), both compiled
+  during warmup, so it never recompiles while serving. Pool offsets are
+  int64: `slot * stride` is added to the base pointer once per program and
+  only offsets inside a row stay 32-bit (buffer instructions).
 
 #### Algorithm
 
@@ -5883,9 +5884,18 @@ Measured at the Qwen4 verify shape (dim 8192, 4 tokens, replay payload, warm):
 5.30 / 7.73 us here. The traffic is 25.7 MB at 64 requests (4 MB `x`, 4 MB
 output, 2.1 MB payload, 3 MB state in, 12.6 MB state windows out): 4.5 us at
 the 5.8 TB per second streaming ceiling plus the 1.4 us launch. Lane widths
-of 4 and 8 channels (`vec`) are bit-identical and tested, and were slower at 8
-requests (3.9 and 5.1 us): fewer, longer waves lengthen the load, compute,
-and store chain that a small batch cannot hide.
+of 4 and 8 channels (`vec`) are bit-identical and tested. Fewer, longer waves
+lengthen the load, compute, and store chain that a small launch waits for (4
+and 8 channels: +0.5-0.7 and +1.5-1.9 us at 4-16 requests), while a large
+launch is bound by the memory instructions its waves issue (4096 one-wave
+programs that only issue the conv's 11 loads and 14 of its stores already
+take 8 us). So `causal_conv1d_update_lane_channels` picks two channels a lane
+up to 2048 one-wave programs and four past it (dim 8192: from 33 requests; 40
+/ 48 / 64 requests 7.1 / 7.9 / 9.9 us -> 6.8 / 7.3 / 8.8 us; 32 requests
+tie). The width is a compile-time value that follows the batch, so the
+launcher compiles the other width during kernel warmup. The row tables are
+not the cost: with the read and write rows computed instead of loaded the
+launch is 0.1-0.3 us shorter at 4-32 requests.
 
 ## Layernorm
 

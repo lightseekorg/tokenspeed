@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -32,11 +33,13 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
-# One wave of 64 lanes, two channels a lane: the best of the measured widths.
+# One wave of 64 lanes a program; the launch's size picks the channels a lane.
 _NUM_WARPS = 1
-_VEC = 2
 
 if current_platform().is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.conv.causal_conv1d_update import (
+        causal_conv1d_update_lane_channels as _lane_channels_gfx950,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.conv.causal_conv1d_update import (
         launch_gluon_causal_conv1d_update_gfx950 as _update_gfx950_impl,
     )
@@ -200,7 +203,8 @@ if current_platform().is_amd:
             replay_first_channel,
             pad_slot_id,
             num_warps=_NUM_WARPS,
-            vec=_VEC,
+            vec=_lane_channels_gfx950(x.shape[0], x.shape[1]),
+            warm_variants=is_warming_up(),
         )
         if unsqueeze:
             out = out.squeeze(-1)
