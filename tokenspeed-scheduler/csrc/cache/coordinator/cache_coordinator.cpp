@@ -361,6 +361,11 @@ CacheCoordinator::BoundaryEventStatus CacheCoordinator::BoundaryEventStatusFor(c
     return status;
 }
 
+bool CacheCoordinator::HasLowerTierBoundary(const ContentHash& content_hash) const {
+    const auto* node = store_.Boundaries().Find(content_hash);
+    return node != nullptr && (node->OnHost() || node->OnDisk());
+}
+
 std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabled) {
     return refreshBoundaryRoutesImpl<false>(disk_enabled, nullptr);
 }
