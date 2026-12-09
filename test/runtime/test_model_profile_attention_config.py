@@ -175,6 +175,26 @@ def test_history_capacity_reaches_the_target_linear_attention(
     assert (default.gdn_history_capacity, default.kda_history_capacity) == (None, None)
 
 
+def test_history_capacity_prefill_worker_skips_retained_history(model_and_args):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention="kda")
+    argv = [
+        base.model,
+        "--disaggregation-mode",
+        "prefill",
+        "--linear-attn-history-capacity",
+    ]
+    args = prepare_server_args([*argv, "8"])
+    args.mapping.rank = 0
+    target = _create_attn_config(args, model).component(LinearAttnConfig)
+    assert (target.gdn_history_capacity, target.kda_history_capacity) == (None, None)
+
+    args = prepare_server_args([*argv, "0"])
+    args.mapping.rank = 0
+    with pytest.raises(ValueError, match="must fit int32"):
+        _create_attn_config(args, model)
+
+
 @pytest.mark.parametrize(
     ("backend", "options", "error"),
     [
