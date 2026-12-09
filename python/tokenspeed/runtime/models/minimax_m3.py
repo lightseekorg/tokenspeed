@@ -75,6 +75,7 @@ from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -684,11 +685,10 @@ class MiniMaxM3Model(BaseTransformerModel):
         self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
-class MiniMaxM3SparseForCausalLM(BaseCausalLM):
+class MiniMaxM3SparseForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     """MiniMax-M3 text model with checkpoint-compatible weight loading."""
 
     model_cls = MiniMaxM3Model
-    supports_aux_capture = True
 
     # Ordered checkpoint->parameter-dict renames applied by load_weights.
     checkpoint_name_replacements = (

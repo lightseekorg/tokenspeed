@@ -570,8 +570,7 @@ class Dots3NoteModel(DeepseekV3Model):
             ]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.layers_to_capture = set()
-        self._dflash_capture_idx_map = {}
+        self.init_aux_capture()
 
 
 class Dots3NoteForCausalLM(DeepseekV3ForCausalLM):

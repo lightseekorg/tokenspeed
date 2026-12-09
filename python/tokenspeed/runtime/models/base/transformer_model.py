@@ -27,42 +27,22 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.execution.context import ForwardContext, TargetCaptureSink
+from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.quantization import QuantizationConfig
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from tokenspeed.runtime.models.base.aux_capture import (  # noqa: F401 (re-export)
+    AuxCaptureModelMixin,
+    notify_target_capture,
+)
 from tokenspeed.runtime.models.base.decoder_layer import BaseDecoderLayer
 from tokenspeed.runtime.utils import add_prefix, make_layers
 
 
-def notify_target_capture(
-    sink: TargetCaptureSink,
-    capture_idx_map: dict[int, int],
-    layer_idx: int,
-    aux_hidden_states: list[torch.Tensor],
-) -> None:
-    """Hand the tap capture layer ``layer_idx`` just appended to the
-    forward's sink.
+class BaseTransformerModel(AuxCaptureModelMixin, nn.Module):
 
-    Skipped when the capture layer appended no tap: an idle forward skips
-    BaseDecoderLayer's attention block, so nothing was appended. Layers that
-    append an empty tap on an idle forward still hand over the zero-row tensor.
-
-    Args:
-        sink: The forward's ``ctx.target_capture_sink``.
-        capture_idx_map: Capture layer index to the draft's positional tap
-            index; layers absent from it are not handed over.
-        layer_idx: The capture layer that just ran.
-        aux_hidden_states: The taps collected so far in this forward.
-    """
-    capture_idx = capture_idx_map.get(layer_idx)
-    if capture_idx is None or len(aux_hidden_states) != capture_idx + 1:
-        return
-    sink.on_target_capture(capture_idx, aux_hidden_states[capture_idx])
-
-
-class BaseTransformerModel(nn.Module):
-
+    # The final norm's residual is the last layer's tap (capture num_layers + 1).
+    taps_final_norm_residual = True
     layer_cls: type[BaseDecoderLayer] = BaseDecoderLayer
 
     def __init__(
@@ -84,10 +64,7 @@ class BaseTransformerModel(nn.Module):
         self.embed_tokens = self.resolve_embed(config, prefix)
         self.layers = self.resolve_layers(config, quant_config, prefix)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.layers_to_capture: list[int] = []
-        # DFLASH: each capture layer's positional tap index (the draft
-        # concatenates taps in this order); set_dflash_layers_to_capture().
-        self._dflash_capture_idx_map: dict[int, int] = {}
+        self.init_aux_capture()
 
     def resolve_embed(self, config: PretrainedConfig, prefix: str) -> nn.Module:
         return VocabParallelEmbedding(
@@ -147,23 +124,17 @@ class BaseTransformerModel(nn.Module):
 
         for i, layer in enumerate(self.layers):
 
-            capture = i in self.layers_to_capture
+            taps = self.layer_taps(i, aux_hidden_states)
 
             hidden_states, residual = layer(
                 positions,
                 hidden_states,
                 ctx,
                 residual,
-                aux_hidden_states=aux_hidden_states if capture else None,
+                aux_hidden_states=taps,
             )
 
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    i,
-                    aux_hidden_states,
-                )
+            self.hand_over_tap(i, taps, ctx)
 
         if not ctx.forward_mode.is_idle():
 
@@ -177,19 +148,11 @@ class BaseTransformerModel(nn.Module):
             # Capture index num_layers + 1 (EAGLE3's id num_layers, DFLASH's
             # last layer id) selects the final norm's output residual as an
             # aux state, gathered across attn-TP as the in-loop captures are.
-            if (
-                aux_hidden_states is not None
-                and final_residual is not None
-                and len(self.layers) + 1 in self.layers_to_capture
-            ):
+            final_idx = len(self.layers) + 1
+            taps = self.layer_taps(final_idx, aux_hidden_states)
+            if taps is not None and final_residual is not None:
                 final_residual = layer.comm_manager.gather_residual(final_residual, ctx)
-                aux_hidden_states.append(final_residual.clone())
-                if ctx.target_capture_sink is not None:
-                    notify_target_capture(
-                        ctx.target_capture_sink,
-                        self._dflash_capture_idx_map,
-                        len(self.layers) + 1,
-                        aux_hidden_states,
-                    )
+                taps.append(final_residual.clone())
+                self.hand_over_tap(final_idx, taps, ctx)
 
-        return hidden_states, aux_hidden_states or None
+        return hidden_states, self.aux_capture_output(aux_hidden_states)

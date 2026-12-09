@@ -90,9 +90,12 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     mamba_v2_sharded_weight_loader,
     sharded_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
+    AuxCaptureModelMixin,
+    BaseCausalLM,
+)
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeMLP,
     Qwen3_5MoeSparseMoeBlock,
@@ -1170,7 +1173,7 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         )
 
 
-class Qwen3_5ForCausalLM(nn.Module):
+class Qwen3_5ForCausalLM(AuxCaptureModelMixin, nn.Module):
     """Qwen3.5 Model with support for dense variant."""
 
     ATTENTION_LAYER_CLS: type = Qwen3_5AttentionDecoderLayer
@@ -1244,12 +1247,8 @@ class Qwen3_5ForCausalLM(nn.Module):
         # Final normalization
         self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        # For DFLASH speculative decoding: set of layer indices whose
-        # *input* hidden states are captured. Populated by
-        # set_eagle3_layers_to_capture() / set_dflash_layers_to_capture().
-        self.layers_to_capture: set = set()
-        # DFLASH: each capture layer's positional tap index.
-        self._dflash_capture_idx_map: dict[int, int] = {}
+        # EAGLE3/DFLASH taps: the input of each layer in layers_to_capture.
+        self.init_aux_capture()
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
@@ -1284,23 +1283,16 @@ class Qwen3_5ForCausalLM(nn.Module):
         aux_hidden_states: list[torch.Tensor] = []
 
         # Pass through decoder layers
-        for layer_idx in range(len(self.layers)):
-            layer = self.layers[layer_idx]
-            capture = layer_idx in self.layers_to_capture
+        for layer_idx, layer in enumerate(self.layers):
+            taps = self.layer_taps(layer_idx, aux_hidden_states)
             hidden_states, residual = layer(
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
                 ctx=ctx,
-                aux_hidden_states=aux_hidden_states if capture else None,
+                aux_hidden_states=taps,
             )
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    layer_idx,
-                    aux_hidden_states,
-                )
+            self.hand_over_tap(layer_idx, taps, ctx)
 
             # Process deepstack embeddings if provided
             if (
@@ -1320,9 +1312,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states, residual, ctx, self.norm
         )
 
-        if self.layers_to_capture:
-            return hidden_states, aux_hidden_states
-        return hidden_states, None
+        return hidden_states, self.aux_capture_output(aux_hidden_states)
 
 
 class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
@@ -1330,9 +1320,8 @@ class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
     the registry entry class for text-only flat checkpoints below."""
 
 
-class Qwen3_5ForConditionalGeneration(BaseCausalLM):
+class Qwen3_5ForConditionalGeneration(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = Qwen3_5ForCausalLM
-    supports_aux_capture = True
 
     def __init__(
         self,
@@ -1519,39 +1508,6 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
-
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
-        # The forward taps only layer inputs, so explicit id i (captured at
-        # i + 1) must leave a next layer; there is no post-loop final-norm tap.
-        if layer_ids is not None:
-            num_layers = len(self.model.layers)
-            invalid = [val for val in layer_ids if val + 1 >= num_layers]
-            if invalid:
-                raise ValueError(
-                    "Qwen3.5 taps layer i + 1's input for EAGLE3 target layer "
-                    f"i; got ids {invalid} for {num_layers} target layers."
-                )
-        super().set_eagle3_layers_to_capture(layer_ids)
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        self.require_aux_capture()
-        # DFLASH checkpoints name 0-indexed target layer outputs. A layer
-        # captures the residual entering it, so capture at i + 1 for layer i's output.
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-        invalid = [val for val in layer_ids if val < 0 or val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 2}] for {num_layers} target layers."
-            )
-        self.model.layers_to_capture = {val + 1 for val in layer_ids}
-        sorted_capture_layers = sorted(self.model.layers_to_capture)
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i for i, layer_idx in enumerate(sorted_capture_layers)
-        }
 
     @override
     def prepare_model_kwargs(
