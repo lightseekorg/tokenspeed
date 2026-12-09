@@ -210,13 +210,13 @@ capture. Route values can change on replay.
 The hidden width must be a multiple of 256 and the intermediate width per
 partition a multiple of 128. FC1 uses one input scale. It dequantizes both
 projections with the gate scale and folds the up/gate scale ratio into the
-output quantizer. For experts with a nonzero gate scale,
-`(up_scale / gate_scale) / fc2_input_scale` must have the same positive,
-finite FP32 value. Equal gate/up scales and a common FC2 input scale satisfy
+output quantizer. Within each layer, `(up_scale / gate_scale) / fc2_input_scale`
+must have the same positive, finite FP32 value across all local experts with a
+nonzero gate scale. Equal gate/up scales and a common FC2 input scale satisfy
 this condition. The native weight packer also requires equal gate/up scales
 when the model supplies explicit SwiGLU parameters.
 The provider also accepts linear NVFP4 activation codes and scales produced
-alongside BF16 router input. LoRA, clamped SwiGLU and all-to-all EP require
+alongside BF16 router input. LoRA, clamped SwiGLU, and all-to-all EP require
 other providers.
 
 ### TRT-LLM MXFP4 activation

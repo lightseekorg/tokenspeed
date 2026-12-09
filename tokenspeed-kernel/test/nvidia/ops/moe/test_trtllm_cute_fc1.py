@@ -75,6 +75,8 @@ class Experts(torch.nn.Module):
         self._spec = Spec(
             top_k=top_k, ep_rank=ep_rank, num_local_experts=self.num_local_experts
         )
+        self.cutedsl_fc1_alpha: torch.nn.Parameter | None = None
+        self.cutedsl_fc1_norm: torch.nn.Parameter | None = None
         self._moe_backend_state = None
         self._correction_bias = None
         self._routing_logits_dtype = torch.bfloat16
@@ -135,9 +137,9 @@ def plan(
     top_k,
     ep_size,
     *,
+    requires_deferred,
     intermediate=INTERMEDIATE,
     hidden=HIDDEN,
-    requires_deferred=True,
 ):
     return moe_plan(
         "nvfp4",
@@ -161,8 +163,8 @@ def plan(
     )
 
 
-def make_case(raw, solution, routing_mode, top_k, ep_rank=0, ep_size=1):
-    selected = plan(solution, routing_mode, top_k, ep_size)
+def make_case(raw, solution, routing_mode, top_k, *, ep_rank, ep_size):
+    selected = plan(solution, routing_mode, top_k, ep_size, requires_deferred=True)
     weights = Experts(raw, top_k, ep_rank, ep_size).cuda()
     moe_process_weights(selected, weights)
     return selected, weights
@@ -229,13 +231,25 @@ def pdl(request):
 
 @pytest.mark.parametrize("routing_mode", ["kernel_routing", "precomputed_topk"])
 def test_auto_selects_native_and_explicit_cute_requires_aligned_width(routing_mode):
-    assert plan(None, routing_mode, 10, 1)["solution"] == "flashinfer_trtllm"
     assert (
-        plan("flashinfer_cutedsl", routing_mode, 10, 1)["solution"]
+        plan(None, routing_mode, 10, 1, requires_deferred=True)["solution"]
+        == "flashinfer_trtllm"
+    )
+    assert (
+        plan("flashinfer_cutedsl", routing_mode, 10, 1, requires_deferred=True)[
+            "solution"
+        ]
         == "flashinfer_cutedsl"
     )
     with pytest.raises((ValueError, LookupError, RuntimeError)):
-        plan("flashinfer_cutedsl", routing_mode, 10, 1, intermediate=192)
+        plan(
+            "flashinfer_cutedsl",
+            routing_mode,
+            10,
+            1,
+            intermediate=192,
+            requires_deferred=True,
+        )
 
 
 def test_padded_native_hidden_width_requires_backend_quantization():
@@ -272,7 +286,9 @@ def test_rejects_unsupported_scales(raw_weights, flaw):
         raw["w2_input_scale"] = raw["w2_input_scale"].clone()
         raw["w2_input_scale"][1] = 0.75
     with pytest.raises(ValueError, match="scale"):
-        make_case(raw, "flashinfer_cutedsl", "precomputed_topk", TOP_K)
+        make_case(
+            raw, "flashinfer_cutedsl", "precomputed_topk", TOP_K, ep_rank=0, ep_size=1
+        )
 
 
 def test_per_expert_scales_with_a_shared_fc1_norm(raw_weights):
@@ -282,11 +298,15 @@ def test_per_expert_scales_with_a_shared_fc1_norm(raw_weights):
     gate_up = torch.stack((gate, gate * (4 * down)), dim=1)
     gate_up[0, 0] = 0  # An inactive gate has zero output regardless of its up scale.
     raw.update(w13_weight_scale_2=gate_up, w2_input_scale=down)
-    native = make_case(raw, "flashinfer_trtllm", "precomputed_topk", TOP_K)
+    native = make_case(
+        raw, "flashinfer_trtllm", "precomputed_topk", TOP_K, ep_rank=0, ep_size=1
+    )
     raw.update(
         w2_input_scale=down[:, None], w13_input_scale=raw["w13_input_scale"].view(1, 1)
     )
-    candidate = make_case(raw, "flashinfer_cutedsl", "precomputed_topk", TOP_K)
+    candidate = make_case(
+        raw, "flashinfer_cutedsl", "precomputed_topk", TOP_K, ep_rank=0, ep_size=1
+    )
     x, logits = inputs(129, 941)
     routes = precompute(logits, TOP_K)
     assert_output(
@@ -297,8 +317,22 @@ def test_per_expert_scales_with_a_shared_fc1_norm(raw_weights):
 
 @pytest.mark.parametrize("tokens", [1, 1025])
 def test_bf16_precomputed_routes_preserve_weights(raw_weights, tokens):
-    candidate = make_case(raw_weights, "flashinfer_cutedsl", "precomputed_topk", TOP_K)
-    native = make_case(raw_weights, "flashinfer_trtllm", "precomputed_topk", TOP_K)
+    candidate = make_case(
+        raw_weights,
+        "flashinfer_cutedsl",
+        "precomputed_topk",
+        TOP_K,
+        ep_rank=0,
+        ep_size=1,
+    )
+    native = make_case(
+        raw_weights,
+        "flashinfer_trtllm",
+        "precomputed_topk",
+        TOP_K,
+        ep_rank=0,
+        ep_size=1,
+    )
     x, logits = inputs(tokens, 318)
     ids, weights = precompute(logits, TOP_K)
     weights = weights.bfloat16()
@@ -321,7 +355,9 @@ def test_registered_paths_match_native_and_replay_new_routes(
     raw_weights, routing_mode, top_k, ep_rank, ep_size, pdl
 ):
     cases = [
-        make_case(raw_weights, solution, routing_mode, top_k, ep_rank, ep_size)
+        make_case(
+            raw_weights, solution, routing_mode, top_k, ep_rank=ep_rank, ep_size=ep_size
+        )
         for solution in ("flashinfer_cutedsl", "flashinfer_trtllm")
     ]
     x, logits = inputs(129, 83)
@@ -357,7 +393,9 @@ def test_router_quantized_input_matches_plain_bf16(raw_weights, solution):
     from flashinfer import fp4_quantize
 
     x, logits = inputs(17, 351)
-    selected, weights = make_case(raw_weights, solution, "kernel_routing", 10)
+    selected, weights = make_case(
+        raw_weights, solution, "kernel_routing", 10, ep_rank=0, ep_size=1
+    )
     assert selected["linear_nvfp4_input"]
     codes, scales = fp4_quantize(
         x,
@@ -440,7 +478,9 @@ def test_fused_router_replay_skips_remote_experts(raw_weights):
 def test_routes_and_outputs_have_call_lifetime(raw_weights):
     from utils import assert_no_cute_compile
 
-    case = make_case(raw_weights, "flashinfer_cutedsl", "precomputed_topk", 10)
+    case = make_case(
+        raw_weights, "flashinfer_cutedsl", "precomputed_topk", 10, ep_rank=0, ep_size=1
+    )
 
     def call(tokens):
         x, logits = inputs(tokens, tokens + 10)
@@ -467,7 +507,7 @@ def test_routes_and_outputs_have_call_lifetime(raw_weights):
 
 @pytest.mark.parametrize("mode", ["kernel_routing", "precomputed_topk"])
 def test_zero_tokens(raw_weights, mode):
-    case = make_case(raw_weights, "flashinfer_cutedsl", mode, 10)
+    case = make_case(raw_weights, "flashinfer_cutedsl", mode, 10, ep_rank=0, ep_size=1)
     x, logits = inputs(0, 2)
     routes = precompute(logits, 10) if mode == "precomputed_topk" else None
     rows, scores, mapping = apply(case, x, logits, finalize=False, routes=routes)
@@ -489,7 +529,14 @@ def _check_release_resume(top_k):
         partial(workspace_saver.region, tag="weights", enable_cpu_backup=True)
     )
     with saver.region(tag="weights", enable_cpu_backup=True):
-        case = make_case(make_raw(), "flashinfer_cutedsl", "precomputed_topk", top_k)
+        case = make_case(
+            make_raw(),
+            "flashinfer_cutedsl",
+            "precomputed_topk",
+            top_k,
+            ep_rank=0,
+            ep_size=1,
+        )
 
     def one_forward(tokens):
         # Use ordinary transient router tensors, as in eager serving.
@@ -596,7 +643,9 @@ def test_route_capacity_checked_before_routing(mode, expanded):
     # Both expanded maps fit in int32. For logits the global expert count
     # overflows after per-expert padding even though this rank's count fits.
     rows = expanded // TOP_K
-    selected = plan("flashinfer_cutedsl", mode, TOP_K, ep_size=2)
+    selected = plan(
+        "flashinfer_cutedsl", mode, TOP_K, ep_size=2, requires_deferred=True
+    )
     weights = Experts({}, TOP_K, ep_rank=0, ep_size=2)
     x = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device="meta")
     logits = torch.empty((rows, EXPERTS), dtype=torch.bfloat16, device="meta")
@@ -640,7 +689,13 @@ def test_fc1_int32_layout_limits():
     )
 
     # One expert has exactly 2**31 scale bytes, independent of EP.
-    selected = plan("flashinfer_cutedsl", "precomputed_topk", TOP_K, ep_size=1)
+    selected = plan(
+        "flashinfer_cutedsl",
+        "precomputed_topk",
+        TOP_K,
+        ep_size=1,
+        requires_deferred=True,
+    )
     weights = Experts({}, TOP_K, ep_rank=0, ep_size=1)
     gate_up_rows = 2**31 // (HIDDEN // 16)
     weights.w13_weight = torch.nn.Parameter(

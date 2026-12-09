@@ -81,7 +81,18 @@ if platform.is_nvidia:
         return shared
 
     def flashinfer_cutedsl_trtllm_nvfp4_moe_weights(plan: dict, w: torch.nn.Module):
-        """Pack native expert weights and the two FC1 quantization scales."""
+        """Pack local NVFP4 expert weights for CuTe FC1 and native FC2.
+
+        Args:
+            plan: Selected MoE plan passed to the native weight preprocessor.
+            w: Layer whose W13 and W2 weights and block scales are replaced by
+                their native shuffled layouts. Preparation reshapes the input
+                scales, installs the per-expert FC1 alpha and shared output
+                normalization, and initializes the layer's routing cache.
+
+        Returns:
+            Prepared expert weights with the CuTe layout tag and FC1 alpha shard.
+        """
         experts, gate_up_rows, packed_width = w.w13_weight.shape
         if (
             gate_up_rows % 256
@@ -162,12 +173,31 @@ if platform.is_nvidia:
 
     @dataclasses.dataclass(frozen=True)
     class PreparedCuteFc1Routing:
+        """Layer-owned workspace shared by the fused router and the routed MoE.
+
+        Attributes:
+            routing: Permutation and tile buffers the router fills for this
+                token count, reused across calls and CUDA graph replays.
+        """
+
         routing: _FusedRouterSlot
 
     def prepare_flashinfer_cutedsl_trtllm_nvfp4_routing(
         plan: dict, w: torch.nn.Module, num_tokens: int, top_k: int
     ) -> PreparedCuteFc1Routing | None:
-        """Reserve the layer's small fused-router metadata before graph capture."""
+        """Reserve the fused-router buffers for one layer and token count.
+
+        Args:
+            plan: Selected MoE plan from the routing hook interface.
+            w: Prepared layer that owns the buffers.
+            num_tokens: Number of input rows. The fused router supports 1 to 4.
+            top_k: Experts per token. Must match the layer's configured top-k.
+
+        Returns:
+            The cached slot, or None for unsupported token counts or a top-k
+            outside the powers of two through 32. Warm each slot before CUDA
+            graph capture, which can reuse only previously allocated buffers.
+        """
         if top_k != w._spec.top_k:
             raise ValueError("Prepared routing top-k must match the model")
         if (
@@ -356,15 +386,36 @@ if platform.is_nvidia:
         topk_ids: torch.Tensor | None = None,
         num_tokens_global: int | None = None,
         max_num_tokens_per_gpu: int | None = None,
-        do_finalize: bool = True,
-        enable_pdl: bool = False,
+        *,
+        do_finalize: bool,
+        enable_pdl: bool,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         routing_prepared: PreparedCuteFc1Routing | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply SM107 NVFP4 experts to precomputed BF16 or FP32 route weights and int32 IDs.
+        """Apply local NVFP4 experts to precomputed top-k routes.
 
-        Returns finalized BF16 token rows or, when deferred, the BF16 expert
-        rows, original route weights, and their expanded-to-permuted row map.
+        Args:
+            plan: Selected MoE plan.
+            x: BF16 [tokens, hidden] input or the packed pair described below.
+            w: Layer with prepared CuTe FC1 and native FC2 weights.
+            router_logits: Unused when the caller supplies top-k routes.
+            topk_weights: BF16 or FP32 [tokens, top_k] weights on the input device.
+            topk_ids: Int32 global expert IDs with the same shape and device.
+            num_tokens_global: Distributed token-count hint, unused by local experts.
+            max_num_tokens_per_gpu: Per-GPU capacity hint, unused by local experts.
+            do_finalize: Whether to weight and sum expert rows for each token.
+            enable_pdl: Whether to use programmatic dependent launch.
+            x_quantized: Optional prequantized form of BF16 ``x``. The pair
+                contains contiguous uint8 codes [tokens, hidden/2] and linear
+                E4M3 block scales [tokens, hidden/16] as uint8 or float8_e4m3fn
+                on the input device.
+            routing_prepared: Optional slot for this layer and token count,
+                filled by the fused router for the supplied routes.
+
+        Returns:
+            BF16 [tokens, hidden] output when finalized. Otherwise returns BF16
+            expert rows, the supplied route weights, and the flat int32 map
+            from expanded top-k slots to expert rows.
         """
         if topk_ids is None or topk_weights is None:
             raise ValueError("CuTe FC1 requires precomputed top-k")
@@ -469,14 +520,33 @@ if platform.is_nvidia:
         topk_ids: torch.Tensor | None = None,
         num_tokens_global: int | None = None,
         max_num_tokens_per_gpu: int | None = None,
-        do_finalize: bool = True,
-        enable_pdl: bool = False,
+        *,
+        do_finalize: bool,
+        enable_pdl: bool,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Route BF16 token rows with the native router, then compute local experts.
+        """Route BF16 token rows with the native router and apply local experts.
 
-        Optional packed input contains linear NVFP4 codes and scales for the same
-        token rows. Deferred finalize returns expert rows, BF16 weights and row map.
+        Args:
+            plan: Selected MoE plan.
+            x: BF16 [tokens, hidden] input.
+            w: Layer with prepared weights and its native router configuration.
+            router_logits: [tokens, num_experts] scores across all global experts,
+                converted to the layer's routing dtype.
+            topk_weights: Must be None because the router computes the weights.
+            topk_ids: Must be None because the router selects the experts.
+            num_tokens_global: Distributed token-count hint, unused by local experts.
+            max_num_tokens_per_gpu: Per-GPU capacity hint, unused by local experts.
+            do_finalize: Whether to weight and sum expert rows for each token.
+            enable_pdl: Whether to use programmatic dependent launch.
+            x_quantized: Optional contiguous uint8 codes [tokens, hidden/2] and
+                linear E4M3 block scales [tokens, hidden/16] as uint8 or
+                float8_e4m3fn, for the same BF16 input on the same device.
+
+        Returns:
+            BF16 [tokens, hidden] output when finalized. Otherwise returns BF16
+            expert rows, BF16 route weights, and the flat int32 map from
+            expanded top-k slots to expert rows.
         """
         if topk_weights is not None or topk_ids is not None:
             raise ValueError(
