@@ -615,7 +615,7 @@ def gluon_fp32_router_gemv_mm_a16w16_gfx950(
             MM_K, stride_am, 1, 1, stride_bn, stride_cm, 1, stride_cm, 1,
             stride_cm, 1, MM_BLOCK_M, MM_BLOCK_N, MM_BLOCK_K, MM_WARPS_M,
             MM_WARPS_N, MM_NUM_BUFFERS, _MM_GROUP_SIZE_M, False, MM_SPLIT_K,
-            MM_NUM_XCDS, ROUTER_PROGRAMS
+            MM_NUM_XCDS, False, ROUTER_PROGRAMS
         )  # fmt: skip
 
 
