@@ -444,11 +444,14 @@ def test_w8_hash_budget_includes_full_cta_scratch(monkeypatch, limit, entries):
 def test_host_region_binds_to_gpu_numa_node(monkeypatch):
     from contextlib import contextmanager
 
+    from tokenspeed_kernel.platform import current_platform
+
     from tokenspeed.runtime.layers.attention.kv_cache import arena as arena_mod
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for pinned host NUMA binding test")
+    # The arena's offload workspace resets its LRU with the CuTe kernels.
+    if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+        pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
 
     seen_nodes: list[int | None] = []
     queried_devices: list[int] = []
