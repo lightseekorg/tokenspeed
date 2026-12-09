@@ -252,8 +252,12 @@ def test_repeated_routes(small_case, tokens):
         (3584, 256, 896, 16, 4),
         (3584, 256, 896, 16, 129),
         (3584, 2048, 32, 16, 1025),
+        (384, 128, 8, 2, 896),
+        (384, 128, 8, 2, 897),
         (384, 128, 8, 2, 1025),
         (384, 128, 8, 2, 2048),
+        (384, 128, 8, 2, 3584),
+        (384, 128, 8, 2, 3585),
     ],
 )
 def test_k3_shapes(hidden, intermediate, experts, top_k, tokens):
@@ -296,6 +300,87 @@ def test_empty_and_zero_input(small_case):
     assert torch.count_nonzero(run(plans[0], banks[0], x, ids, weights)) == 0
 
 
+def test_adaptive_route_geometry_graph(small_case):
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import sort_routes
+
+    plans, banks = small_case
+    x, ids, weights = inputs(1792)
+    run(plans[0], banks[0], x, ids, weights)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(plans[0], banks[0], x, ids, weights)
+    # Expected tile counts are ordered by physical capacity: 64, 128, 192, 256.
+    for sizes, tile_counts in (
+        ([448, 448, 448, 448, 448, 448, 448, 448], (0, 0, 0, 16)),
+        ([384, 384, 384, 384, 384, 384, 640, 640], (0, 0, 12, 6)),
+        ([192, 480, 480, 480, 480, 480, 480, 512], (0, 0, 4, 12)),
+        ([0, 0, 0, 0, 0, 0, 0, 3584], (0, 0, 19, 0)),
+        ([1, 64, 65, 128, 129, 192, 560, 2445], (2, 2, 18, 0)),
+        ([16, 17, 63, 127, 193, 240, 241, 2687], (3, 1, 14, 3)),
+        ([720, 721, 480, 481, 240, 241, 192, 509], (0, 0, 11, 7)),
+        (None, (0, 0, 0, 0)),
+        ([448, 448, 448, 448, 448, 448, 448, 448], (0, 0, 0, 16)),
+    ):
+        if sizes is None:
+            ids.fill_(-1)
+        else:
+            route_ids = torch.repeat_interleave(torch.arange(8), torch.tensor(sizes))
+            ids.copy_(route_ids.reshape(2, -1).T)
+        x.copy_(torch.randn_like(x) * 0.2)
+        graph.replay()
+        if sizes is None:
+            torch.testing.assert_close(actual, torch.zeros_like(x), atol=0, rtol=0)
+        else:
+            assert_equivalent(actual, cubin(banks[1], x, ids, weights))
+        counts = torch.stack(
+            [
+                torch.bincount(
+                    ids[shard::8][ids[shard::8] >= 0].long(), minlength=8
+                ).int()
+                for shard in range(8)
+            ]
+        )
+        gather, _, count, tiles, _, _, fc2_tiles, inverse = sort_routes(
+            ids,
+            8,
+            counts,
+            torch.zeros_like(counts),
+            fc1_tile_rows=256,
+            fc2_tile_rows=256,
+            adaptive_tiles=True,
+        )
+        small_tiles, medium_tiles, narrow_tiles, wide_tiles = tile_counts
+        narrow_rows = 192 * narrow_tiles
+        wide_rows = 256 * wide_tiles
+        wide_start = (narrow_rows + 383) // 384 * 384
+        medium_start = wide_start + wide_rows
+        small_start = medium_start + 128 * medium_tiles
+        assert count[0].item() == small_start + 64 * small_tiles
+        indices = [0, 4, 8, 12, 16, 20, 24, 28]
+        assert tiles[indices].tolist() == [
+            narrow_rows // 192,
+            wide_rows // 256,
+            0,
+            wide_start,
+            small_tiles,
+            small_start,
+            medium_tiles,
+            medium_start,
+        ]
+        assert_equivalent(tiles[indices], fc2_tiles[indices])
+        assert torch.all(gather[narrow_rows:wide_start] == -1)
+        if sizes is None:
+            assert torch.all(inverse == -1)
+            continue
+        assert torch.unique(inverse).numel() == ids.numel()
+        expected_tokens = torch.arange(
+            ids.shape[0], device=ids.device
+        ).repeat_interleave(ids.shape[1])
+        torch.testing.assert_close(
+            gather[inverse.long()].long(), expected_tokens, atol=0, rtol=0
+        )
+
+
 @pytest.mark.parametrize("intermediate", [128, 1024])
 def test_graph_and_runtime_rows(small_case, intermediate):
     from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import (
@@ -321,15 +406,32 @@ def test_graph_and_runtime_rows(small_case, intermediate):
     x, ids, weights = inputs(17)
     run(plans[0], banks[0], x, ids, weights)
     # Warm each FC1/FC2 geometry; further row changes must reuse them.
-    for warm_tokens in (513, 1025, 2048):
+    for warm_tokens in (513, 1025, 2048, 3072, 4096):
         run(plans[0], banks[0], *inputs(warm_tokens))
-    for tokens in (1, 16, 33, 65, 513, 641, 1025, 1537, 2048, 3072):
+    # With two routes per token and eight experts, these pairs cross the
+    # SM103 adaptive range at 224 and 896 routes per expert.
+    for tokens in (
+        1,
+        16,
+        33,
+        65,
+        513,
+        641,
+        896,
+        897,
+        1025,
+        1537,
+        2048,
+        3072,
+        3584,
+        3585,
+    ):
         varied = inputs(tokens)
         expected = cubin(banks[1], *varied)
         with assert_no_cute_compile(), assert_no_triton_compile(*kernels):
             result = run(plans[0], banks[0], *varied)
         assert_equivalent(result, expected)
-    for capture_tokens in (17, 641, 2048):
+    for capture_tokens in (17, 641, 897, 2048, 3584):
         x, ids, weights = inputs(capture_tokens)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -424,7 +526,7 @@ def _check_release_resume(intermediate):
     saver = TorchMemorySaver()
     with saver.region(tag="weights", enable_cpu_backup=True):
         plans, banks = make_case(intermediate=intermediate)
-        cases = [inputs(tokens) for tokens in (17, 32, 33, 513, 2048, 3073)]
+        cases = [inputs(tokens) for tokens in (17, 32, 33, 513, 897, 2048, 3073)]
         x, ids, scores = cases[0]
         cases[0] = (x, strided_int64_ids(ids, banks[0].num_experts), scores)
         x, ids, scores = inputs(257)
@@ -559,6 +661,7 @@ def test_route_maps_with_padding(
             cursors,
             fc2_tile_rows=fc2_tile_rows,
             fc1_tile_rows=fc1_tile_rows,
+            adaptive_tiles=False,
         )
     )
     input_start = output_start = tile_start = 0
@@ -918,7 +1021,7 @@ def test_fc2_reblocked_scale_rows(live_rows, k, route_tile_rows):
         assert torch.isnan(out[skipped_start:]).all()
 
 
-@pytest.mark.parametrize("routes_per_expert", [160, 448])
+@pytest.mark.parametrize("routes_per_expert", [160, 352, 384, 448, 544, 608, 640, 672])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_fc2_persistent_padding_graph(routes_per_expert, enable_pdl):
     from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import apply_mxfp4_situ
@@ -996,8 +1099,129 @@ def test_fc2_large_input_offset(k, route_tile_rows):
     )
 
 
+def test_dynamic_fc2_large_region_offset():
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import grouped_gemm
+
+    width, tile_rows = 128, 256
+    region_start = (2**31 // width // 384 + 1) * 384
+    second_tile = region_start + tile_rows
+    rows = second_tile + tile_rows
+    if torch.cuda.mem_get_info()[0] < rows * width * 3 + 2**30:
+        pytest.skip("requires 8 GiB free for sparse dynamic FC2 tensors")
+
+    a = torch.empty((rows, width), dtype=torch.float8_e4m3fn, device="cuda")
+    a[region_start:second_tile].fill_(1)
+    a[second_tile:].fill_(2)
+    a_scales = torch.empty((rows, width // 32), dtype=torch.uint8, device="cuda")
+    a_scales[region_start:].fill_(127)
+    weights = torch.full((1, width, width // 2), 0x22, dtype=torch.uint8, device="cuda")
+    scales = torch.full((1, width, width // 32), 127, dtype=torch.uint8, device="cuda")
+    output = torch.empty((rows, width), dtype=torch.bfloat16, device="cuda")
+    output[:1].fill_(13)
+    gather = torch.empty(rows, dtype=torch.int32, device="cuda")
+    gather[region_start:].zero_()
+    wide_experts = torch.full((2,), tile_rows, dtype=torch.int32, device="cuda")
+    unused = torch.empty(1, dtype=torch.int32, device="cuda")
+    counts = torch.zeros(32, dtype=torch.int32, device="cuda")
+    counts[4] = wide_experts.numel()
+    counts[12] = region_start
+
+    grouped_gemm(
+        a,
+        a_scales,
+        weights,
+        scales,
+        (unused, wide_experts, unused, unused),
+        counts,
+        output,
+        enable_pdl=False,
+        situ=None,
+        output_scales=None,
+        gather_indices=gather,
+        route_input_rows=None,
+        swap_ab=True,
+        route_tile_rows=192,
+        output_row_offset=counts[8:],
+    )
+    first, second = output[region_start:second_tile], output[second_tile:]
+    torch.testing.assert_close(first, torch.full_like(first, width), atol=0, rtol=0)
+    torch.testing.assert_close(
+        second, torch.full_like(second, 2 * width), atol=0, rtol=0
+    )
+    assert torch.all(output[:1] == 13)
+
+
+@pytest.mark.parametrize("fused_situ", [False, True])
+def test_grouped_gemm_large_output_offset(fused_situ):
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import grouped_gemm
+
+    rows, hidden, width = 256, 128, 128
+    output_start = (2**31 // width // 128 + 1) * 128
+    output_rows = output_start + rows
+    dtype = torch.float8_e4m3fn if fused_situ else torch.bfloat16
+    if torch.cuda.mem_get_info()[0] < output_rows * width * dtype.itemsize + 2**30:
+        pytest.skip("insufficient memory for a sparse far-end output probe")
+    a = torch.ones((rows, hidden), dtype=torch.float8_e4m3fn, device="cuda")
+    sf_a = torch.full((rows, hidden // 32), 127, dtype=torch.uint8, device="cuda")
+    n = 2 * width if fused_situ else width
+    weight = torch.full((1, n, hidden // 2), 0x22, dtype=torch.uint8, device="cuda")
+    sf_b = torch.full((1, n, hidden // 32), 127, dtype=torch.uint8, device="cuda")
+    expert_ids = torch.zeros(1, dtype=torch.int32, device="cuda")
+    tile_count = torch.ones_like(expert_ids)
+    input_rows = torch.zeros_like(expert_ids)
+    gather = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    expected = torch.empty((rows, width), dtype=dtype, device="cuda")
+    expected_sf = torch.empty_like(sf_a) if fused_situ else None
+    output = torch.empty((output_rows, width), dtype=dtype, device="cuda")
+    output_sf = (
+        torch.empty((output_rows, width // 32), dtype=torch.uint8, device="cuda")
+        if fused_situ
+        else None
+    )
+    output[:1].view(torch.uint8).fill_(0x55)
+    output[output_start:].view(torch.uint8).fill_(0x55)
+
+    def launch(result, scales, row_offset):
+        grouped_gemm(
+            a,
+            sf_a,
+            weight,
+            sf_b,
+            expert_ids,
+            tile_count,
+            result,
+            enable_pdl=False,
+            situ=(4.0, 25.0) if fused_situ else None,
+            output_scales=scales,
+            gather_indices=gather,
+            route_input_rows=input_rows,
+            swap_ab=True,
+            route_tile_rows=rows,
+            output_row_offset=row_offset,
+        )
+
+    launch(expected, expected_sf, None)
+    launch(
+        output,
+        output_sf,
+        torch.tensor([output_start], dtype=torch.int32, device="cuda"),
+    )
+    torch.testing.assert_close(
+        output[output_start:].view(torch.uint8),
+        expected.view(torch.uint8),
+        atol=0,
+        rtol=0,
+    )
+    assert torch.all(output[:1].view(torch.uint8) == 0x55)
+    if fused_situ:
+        torch.testing.assert_close(
+            output_sf[output_start:], expected_sf, atol=0, rtol=0
+        )
+
+
 @pytest.mark.parametrize("source_at_end", [False, True])
-def test_fc1_expansion_large_element_offset(source_at_end):
+@pytest.mark.parametrize("skip_padding", [False, True])
+def test_fc1_expansion_large_element_offset(source_at_end, skip_padding):
     from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import (
         _expand_fc1_tile,
         swizzle_scales,
@@ -1018,13 +1242,32 @@ def test_fc1_expansion_large_element_offset(source_at_end):
     gather = torch.empty(output_rows, dtype=torch.int32, device="cuda")
     row_start = 0 if source_at_end else far_rows - 32
     gather[row_start : row_start + 32] = source_row
+    gather[row_start + 31] = -1
+    output[row_start + 31].fill_(2)
     count = torch.tensor([row_start + 32], dtype=torch.int32, device="cuda")
     _expand_fc1_tile[(1,)](
-        a, sf, gather, count, output, output_sf, row_start, 0, hidden, 32, 128
+        a,
+        sf,
+        gather,
+        count,
+        output,
+        output_sf,
+        row_start,
+        0,
+        hidden,
+        32,
+        128,
+        skip_padding,
     )
     torch.testing.assert_close(
-        output[row_start : row_start + 32].view(torch.uint8),
-        torch.ones((32, hidden), dtype=a.dtype, device="cuda").view(torch.uint8),
+        output[row_start : row_start + 31].view(torch.uint8),
+        torch.ones((31, hidden), dtype=a.dtype, device="cuda").view(torch.uint8),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        output[row_start + 31].float(),
+        torch.full((hidden,), 2.0 if skip_padding else 0.0, device="cuda"),
         atol=0,
         rtol=0,
     )
@@ -1033,7 +1276,7 @@ def test_fc1_expansion_large_element_offset(source_at_end):
         swizzle_scales(
             (
                 (torch.arange(128, device="cuda") >= row_start % 128)
-                & (torch.arange(128, device="cuda") < row_start % 128 + 32)
+                & (torch.arange(128, device="cuda") < row_start % 128 + 31)
             )
             .to(torch.uint8)[None, :, None]
             .expand(1, 128, 4)

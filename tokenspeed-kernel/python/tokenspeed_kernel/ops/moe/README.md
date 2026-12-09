@@ -651,14 +651,33 @@ One invocation runs these kernels, all with invocation-owned scratch:
    which keeps TRT-LLM-Gen's rounding boundaries.
 
 A route-density bucket (routes per expert, rounded up to 32) selects a bounded
-set of tile geometries. FC1 uses a swapped 256-by-192 two-CTA MMA through 384
-routes per expert; above that it keeps the original operands with 128-row
+set of tile geometries. The adaptive range covers buckets above 224 through
+896 routes per expert on SM103 and above 320 through 640 on SM100.
+GB300 measurements with reconstructed routing histograms showed lower
+layer latency in the added SM103 buckets. Within
+the adaptive range, FC1 expands its inputs and each projection launches one
+persistent kernel. Below that range, FC1 uses a swapped 256-by-192 two-CTA
+MMA. GPU counts select a 64-row tile for up to 64 routes and a 128-row tile
+for up to 128. Larger
+experts compare the padding of 192- and 256-row tiles. When the wide MMA
+would use overlapping accumulator columns, the 192-row tile is preferred
+with up to 64 additional padded rows. Each expert's routes are spread across
+its tiles, with the live MMA width rounded up to
+16 rows. The tile tables carry the expert and live width. Both GEMMs derive
+input rows from the region base and the tile index. Each cluster
+processes the nonempty capacities using the same shared arena and synchronizes
+before reusing its storage. The route counts are read on each CUDA Graph
+replay. FC1's expansion skips activation writes for padded dynamic rows and
+still initializes their scales. Each live MMA column reads its own input row.
+The adaptive MMA loop elects one issuing lane for all instructions in an
+operand stage.
+Above that range FC1 keeps the original operands with 128-row
 single-CTA tiles, or 256-row two-CTA tiles when the bucket rounds to an even
 number of 128-row tiles. FC2 uses 64-row groups with at most 64 routes in the
 whole batch (an expert cannot need more tiles, even with repeated ids or fully
-skewed routing), 192-row groups through 384 routes per expert, and 256-row
-groups above that. Swapped 192/256-row GEMMs round each tile's live rows up to
-a native MMA width in 16-row steps (minimum 64), carried in a runtime MMA
+skewed routing), 192-row groups below the adaptive range, and 256-row
+groups above the adaptive range. Outside the adaptive range, swapped 192/256-row
+GEMMs round each tile's live rows up to a native MMA width in 16-row steps (minimum 64), carried in a runtime MMA
 instruction descriptor so one load loop and one MMA loop serve every width.
 
 FC2's 256-row geometry stores 64 route rows per epilogue subtile. Its first
