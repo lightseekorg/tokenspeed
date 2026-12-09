@@ -873,20 +873,32 @@ def test_kda_layers_drop_the_attention_prefetch_where_the_free_sms_hold_it(
     prefetch would only take HBM bandwidth from them. MLA layers launch their
     producer after the value tail and keep the prefetch, as does verify width 1.
     """
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
-        fused_verify_window_ctas,
-    )
+    from tokenspeed_kernel._optional import has_optional_package
     from tokenspeed_kernel.ops.moe._cute_dsl import k3_decode_prefetch as prefetch
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.producer import (
+        producer_ctas,
+    )
 
     _, moe_layers, device, decoders, _, _ = layer_chain
     owner = moe_layers[0].owner
     width, launches = owner.verify_width, owner.prefetch.launches
+    if not has_optional_package("quack"):
+        # Without the window's module every layer keeps its prefetch.
+        for decoder in decoders:
+            mla = decoder.in_proj.shape[0] in (MLA_ROWS, DSA_ROWS)
+            for batch in prefetch.attention_moe_batches(mla, BATCHES, {}):
+                assert ("attention_moe", decoder.layer_idx, batch) in launches
+        return
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
+        fused_verify_window_ctas,
+    )
+
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     for decoder in decoders:
         mla = decoder.in_proj.shape[0] in (MLA_ROWS, DSA_ROWS)
         for batch in prefetch.attention_moe_batches(mla, BATCHES, {}):
             requests = -(-batch // width)
             window = fused_verify_window_ctas(requests, K_ATTN // 128, width)
-            fits = window + HIDDEN // 64 + prefetch.ATTENTION_MOE_GRID <= sms
+            fits = window + producer_ctas(HIDDEN) + prefetch.ATTENTION_MOE_GRID <= sms
             launched = ("attention_moe", decoder.layer_idx, batch) in launches
             assert launched == (mla or width == 1 or not fits), (batch, mla)

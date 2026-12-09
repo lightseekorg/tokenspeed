@@ -108,6 +108,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.tail_runtime import (
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.prepared import (
     PreparedOproj,
 )
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.producer import producer_ctas
 
 
 class RingResidual:
@@ -566,7 +567,7 @@ def _free_sms(decoder, mla: bool, owner: KimiK3DecodeAttention) -> dict[int, int
 
     heads = decoder.self_attn.local_num_heads
     sms = torch.cuda.get_device_properties(owner.device).multi_processor_count
-    producer = HIDDEN // 64
+    producer = producer_ctas(HIDDEN)
     return {
         b: sms - producer - fused_verify_window_ctas(-(-b // width), heads, width)
         for b in owner.batches
