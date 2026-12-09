@@ -303,6 +303,35 @@ def _load_elements_per_thread(dtype: torch.dtype) -> int:
     return 128 // torch.finfo(dtype).bits
 
 
+# Row tiers of :func:`_select_config`. Up to ``_SPLIT_MAX_ROWS`` rows a row's
+# vocabulary is split over several programs that publish partial results;
+# past them one program reduces a whole row in ``_ROW_BLOCK`` tiles.
+#
+# Rows up to which a wide vocabulary is cut into a fixed number of splits,
+# the least width that counts as wide there, and the splits of one row and
+# of two to ``_FIXED_SPLIT_MAX_ROWS`` rows.
+_FIXED_SPLIT_MAX_ROWS = 4
+_FIXED_SPLIT_MIN_VOCAB = 65536
+_FIXED_SPLITS_ONE_ROW = 32
+_FIXED_SPLITS = 16
+# Split width, and the rows up to which every vocabulary uses it.
+_SPLIT_BLOCK = 16384
+_NARROW_SPLIT_MAX_ROWS = 32
+# Vocabularies of ``_WIDE_VOCAB`` columns or more double the split width past
+# ``_NARROW_SPLIT_MAX_ROWS`` rows, which halves the programs of a row.
+_WIDE_VOCAB = 180000
+_WIDE_SPLIT_BLOCK = 2 * _SPLIT_BLOCK
+# Rows up to which every vocabulary splits, and up to which a wide one does.
+# Measured on MI350X at 248320 columns: wide splits beat one program per row
+# by 1.5x at 65-128 rows and lost by 1.2x at 256 rows, so the wide tier ends
+# at 128 rows.
+_SPLIT_MAX_ROWS = 64
+_WIDE_SPLIT_MAX_ROWS = 128
+# Tile width of the one-program-per-row path.
+_ROW_BLOCK = 8192
+_NUM_WARPS = 4
+
+
 def _select_config(M: int, N: int) -> tuple[int, int, bool, int | None]:
     """Return Gluon launch config for ``M x N`` logits.
 
@@ -311,20 +340,16 @@ def _select_config(M: int, N: int) -> tuple[int, int, bool, int | None]:
     path, and an optional fixed split count. When ``fixed_split_count`` is
     set, ``block`` is the power-of-two tile width for each derived chunk.
     """
-    if M <= 4 and N >= 65536:
-        num_splits = 32 if M == 1 else 16
+    if M <= _FIXED_SPLIT_MAX_ROWS and N >= _FIXED_SPLIT_MIN_VOCAB:
+        num_splits = _FIXED_SPLITS_ONE_ROW if M == 1 else _FIXED_SPLITS
         block = triton.next_power_of_2(triton.cdiv(N, num_splits))
-        return block, 4, True, num_splits
-    if M <= 32:
-        return 16384, 4, True, None
-    if M <= 64:
-        block = 32768 if N >= 180000 else 16384
-        return block, 4, True, None
-    # A whole-vocabulary row in 32768-wide splits beat one program per row by
-    # 1.5x at 65-128 rows (MI350X, 248320 columns); at 256 rows it lost 1.2x.
-    if M <= 128 and N >= 180000:
-        return 32768, 4, True, None
-    return 8192, 4, False, None
+        return block, _NUM_WARPS, True, num_splits
+    if M <= _NARROW_SPLIT_MAX_ROWS:
+        return _SPLIT_BLOCK, _NUM_WARPS, True, None
+    wide = N >= _WIDE_VOCAB
+    if M <= _SPLIT_MAX_ROWS or (wide and M <= _WIDE_SPLIT_MAX_ROWS):
+        return (_WIDE_SPLIT_BLOCK if wide else _SPLIT_BLOCK), _NUM_WARPS, True, None
+    return _ROW_BLOCK, _NUM_WARPS, False, None
 
 
 def _split_count(M: int, N: int) -> int | None:
@@ -338,9 +363,16 @@ def _split_count(M: int, N: int) -> int | None:
     return triton.cdiv(N, block) if use_split else None
 
 
-# One row count per distinct :func:`_select_config` outcome, which changes at
-# 2, 5, 33, 65 and 129 rows; startup warmup compiles each.
-_SELECT_TIER_ROWS = (1, 2, 5, 33, 65, 129)
+# The first row count of each :func:`_select_config` tier: one row, then the
+# row after each tier's last. Startup warmup compiles the launch of each.
+_SELECT_TIER_ROWS = (
+    1,
+    2,
+    _FIXED_SPLIT_MAX_ROWS + 1,
+    _NARROW_SPLIT_MAX_ROWS + 1,
+    _SPLIT_MAX_ROWS + 1,
+    _WIDE_SPLIT_MAX_ROWS + 1,
+)
 
 
 def _argmax_launch(
@@ -397,9 +429,12 @@ def _argmax_launch(
 def _warm_argmax_variants(logits: torch.Tensor) -> None:
     """Compile what any row count and either output dtype launch for ``logits``.
 
-    The row count picks the kernel and its tile, and the sampler's buffer
-    (int32) and the default output (int64) are different signatures, so a
-    server's first batch of a new size would compile on the forward thread.
+    The row count picks the kernel and its tile. The logits dtype of a model
+    is fixed, but the output dtype is the caller's: one server launches both
+    the greedy sampler's INT32 token buffer and the INT64 output that callers
+    without a buffer get. They are different signatures. Without this warmup
+    the first batch of a new size, or the first call of the other caller,
+    compiles on the forward thread.
     """
     N = logits.shape[1]
     for rows in _SELECT_TIER_ROWS:
