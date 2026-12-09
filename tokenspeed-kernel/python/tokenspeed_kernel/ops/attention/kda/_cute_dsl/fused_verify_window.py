@@ -88,6 +88,11 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _round_up,
     _rsqrt,
     _store_if,
+    _tmem_alloc,
+    _tmem_dealloc,
+    _tmem_fence_after_sync,
+    _tmem_fence_before_sync,
+    _tmem_relinquish_alloc_permit,
     _unpack,
     _unpack_bf16x4,
     _value_tile_rows,
@@ -279,6 +284,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
         copy_records: bool,
         enable_pdl: bool,
         compile_row_pitch: bool = False,
+        *,
+        state_is_f32: bool,
     ) -> None:
         super().__init__(
             DIM,
@@ -288,6 +295,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             capacity,
             bounded_gate,
             factored,
+            state_is_f32=state_is_f32,
         )
         self.enable_pdl = enable_pdl
         self.heads = heads
@@ -534,11 +542,20 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     shared.norm_barrier, NORM_GROUPS * W * 4
                 )
+        if const_expr(self.use_tmem):
+            if warp == 0:
+                _tmem_alloc(shared.tmem_addr)
+                _tmem_relinquish_alloc_permit()
         cute.arch.mbarrier_init_fence()
         if const_expr(self.cluster > 1):
             # Pairs with the wait before the first store into a peer.
             cute.arch.cluster_arrive_relaxed()
         cute.arch.barrier()
+        tmem_base = Int32(0)
+        tmem_warp = Int32(0)
+        if const_expr(self.use_tmem):
+            tmem_base = shared.tmem[0]
+            tmem_warp = tmem_base + Int32(warp * (32 << 16))
         # Loaded once, early: phase 1 branches on it. Bounded by
         # ``applied_length`` only once every warp uses it, after the row loads.
         count = Int32(0)
@@ -575,7 +592,15 @@ class FusedVerifyWindow(RecoverSsmVerify):
                         Int32(shared.weight_barrier.toint()),
                     )
             self._load_base_tile(
-                shared, retained, live_page, head, value_start, tidx, warp, lane
+                shared,
+                retained,
+                live_page,
+                head,
+                value_start,
+                tidx,
+                warp,
+                lane,
+                tmem_warp,
             )
 
         # Issued here and first used after the wait, so no load stalls before it.
@@ -660,7 +685,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 )
 
         gate_weights = None
-        if const_expr(self.tensor_gate):
+        if const_expr(self.tensor_gate and not self.use_tmem):
             gate_weights = self._gate_weight_fragments(f_b, head, warp, lane)
 
         cute.arch.griddepcontrol_wait()
@@ -715,7 +740,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             if live:
                 if const_expr(self.tensor_gate):
                     self._project_gate_on_tensor_cores(
-                        shared, gate_weights, gate_inputs, warp, lane
+                        shared, f_b, head, gate_weights, gate_inputs, warp, lane
                     )
                 else:
                     self._project_gate(shared, gate_inputs, value_start, warp, lane)
@@ -744,7 +769,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                     shared.sums[self.sums.beta + tidx] = _div(
                         Float32(1.0), Float32(1.0) + _exp(-raw_beta.to(Float32))
                     )
-                decay_steps = self._project_window(
+                decay_steps, projections = self._project_window(
                     shared,
                     tidx,
                     warp,
@@ -763,6 +788,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                     history_decays,
                     history_us,
                     self.preload_history_channel,
+                    tmem_warp,
                 )
 
                 # Phase 3, one thread per value channel. A tile smaller than the
@@ -770,7 +796,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 # the norm's warp sums see full warps); they skip it, and with
                 # deferred records store them meanwhile.
                 if tidx < VT:
-                    corrections, outputs = self._solve_window(shared, tidx)
+                    corrections, outputs = self._solve_window(shared, tidx, projections)
                     if const_expr(self.gated_norm):
                         outputs = self._normalize(
                             shared,
@@ -833,6 +859,12 @@ class FusedVerifyWindow(RecoverSsmVerify):
                         _store_if(
                             Int32(t < valid_tokens), row.toint(), Float32(0.0), True
                         )
+        if const_expr(self.use_tmem):
+            _tmem_fence_before_sync()
+            cute.arch.barrier()
+            if warp == 0:
+                _tmem_fence_after_sync()
+                _tmem_dealloc(tmem_base)
 
     @cute.jit
     def _copy_records(
@@ -1183,6 +1215,8 @@ class FusedVerifyWindow(RecoverSsmVerify):
     def _project_gate_on_tensor_cores(
         self,
         shared,
+        f_b,
+        head: Int32,
         gate_weights,
         gate_inputs,
         warp: Int32,
@@ -1195,7 +1229,9 @@ class FusedVerifyWindow(RecoverSsmVerify):
         the four ranks from 16 s + 4 (l % 4) of each 16-rank step s for f_b keys l / 4
         and l / 4 + 8 (``gate_weights``) and for f_a token l / 4
         (``gate_inputs``), so A and B pair the same ranks. The FP32 sums round
-        to BF16 as the split GEMMs do.
+        to BF16 as the split GEMMs do. When ``use_tmem``, f_b fragments are
+        loaded one 16-key half at a time (32 live registers) instead of holding
+        all 64 across the prologue.
         """
         K = self.key_dim
         W = self.window
@@ -1203,10 +1239,26 @@ class FusedVerifyWindow(RecoverSsmVerify):
         quad = lane % 4
         for half in cutlass.range_constexpr(2):
             key = 32 * warp + 16 * half + lane // 4
+            row0 = f_b + ((head * K + key) * GATE_RANK + 4 * quad)
+            row1 = f_b + ((head * K + key + 8) * GATE_RANK + 4 * quad)
+            # When use_tmem, issue all steps of one 16-key half in flight at once
+            # (32 regs instead of 64 across the prologue) to hide L2 load latency.
+            half_weights = None
+            if const_expr(self.use_tmem):
+                half_weights = [
+                    (
+                        _ldg_b32x2((row0 + 16 * step).toint()),
+                        _ldg_b32x2((row1 + 16 * step).toint()),
+                    )
+                    for step in range(steps)
+                ]
             for block in cutlass.range_constexpr((W + 7) // 8):
                 acc = [Float32(0.0)] * 4
                 for step in cutlass.range_constexpr(steps):
-                    low, high = gate_weights[half][step]
+                    if const_expr(self.use_tmem):
+                        low, high = half_weights[step]
+                    else:
+                        low, high = gate_weights[half][step]
                     acc = _mma_bf16(
                         (low[0], high[0], low[1], high[1]),
                         gate_inputs[block * steps + step],
@@ -1343,6 +1395,7 @@ def _compile(
         copy_records,
         enable_pdl,
         compile_row_pitch,
+        state_is_f32=(state_dtype == torch.float32),
     )
     return cute.compile(
         kernel,
@@ -1403,6 +1456,7 @@ def _record_copy_smem(
         0,
         True,
         False,
+        state_is_f32=False,
     ).smem_bytes
 
 
