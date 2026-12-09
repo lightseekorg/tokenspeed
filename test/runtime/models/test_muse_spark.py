@@ -321,11 +321,11 @@ class _ModelMetadata:
 @dataclass
 class _LaunchMetadata:
     # The server arguments the recipe reads: no limit, no offload.
+    disaggregation_mode: str
+    enable_prefix_caching: bool
     max_total_tokens: int | None = None
     kv_offload_config: None = None
-    disaggregation_mode: str = "null"
     chunked_prefill_size: int = 64
-    enable_prefix_caching: bool = True
 
 
 def _mha_attn_config(
@@ -377,7 +377,9 @@ def _muse_recipe(*, draft_layer_types: list[str]) -> OrdinaryRecipe:
     draft_layers = len(draft_layer_types)
     return OrdinaryRecipe(
         family="mha",
-        server_args=_LaunchMetadata(),
+        server_args=_LaunchMetadata(
+            disaggregation_mode="null", enable_prefix_caching=True
+        ),
         model_config=_ModelMetadata(62),
         attn_config=_mha_attn_config(
             kv_heads=4,
@@ -503,7 +505,9 @@ def test_kvp_leaves_a_sliding_draft_window_group_unsharded() -> None:
     )
     recipe = OrdinaryRecipe(
         family="mla",
-        server_args=_LaunchMetadata(),
+        server_args=_LaunchMetadata(
+            disaggregation_mode="null", enable_prefix_caching=True
+        ),
         model_config=_ModelMetadata(2),
         attn_config=target,
         draft_model_config=_ModelMetadata(
