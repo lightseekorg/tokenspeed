@@ -98,6 +98,16 @@ disaggregation or not, speculation or not, CUDA graph or not, overlap or not:
 these are parameters of the same path, never a second path. Make the general
 path cover the case instead of adding a mode-specific branch.
 
+Performance work follows the same rule. A fused or faster kernel for one
+model, platform, or shape is another solution of the operation it speeds up,
+selected by that operation's dispatch, not a branch in model code that skips
+the shared entry. When one launch can also do another operation's work, get
+that work from the other operation's shared entry rather than rebuilding it.
+Do not copy the shared entry's decisions into a fast path (which kernel it
+selects, how it projects or quantizes a tensor, another kernel's launch
+arguments): a copy misses every later change to the entry, and nothing fails
+when it falls behind.
+
 Rare recovery paths, the code that runs only when the ordinary path fails or
 meets a corner case, matter as much as the ordinary path, but keep them
 isolated from it. The ordinary path should read as if they did not exist: it

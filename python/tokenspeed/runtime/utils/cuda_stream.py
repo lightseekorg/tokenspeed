@@ -107,6 +107,15 @@ class StreamFork:
         if self._active:
             self.checkpoint_event.wait(self._current)
 
+    def record_fork(self):
+        """Move the fork point to everything currently enqueued on main.
+
+        A later ``branch()`` waits for that work only, not for main work
+        enqueued after this call.
+        """
+        if self._active:
+            self.fork_event.record(self._current)
+
     @contextmanager
     def branch_after_main(self):
         """Continue auxiliary work after everything currently enqueued on main.
@@ -115,8 +124,7 @@ class StreamFork:
         waits keep their original event generation, including under capture.
         A subsequent join waits for this branch's new completion generation.
         """
-        if self._active:
-            self.fork_event.record(self._current)
+        self.record_fork()
         with self.branch():
             yield
 

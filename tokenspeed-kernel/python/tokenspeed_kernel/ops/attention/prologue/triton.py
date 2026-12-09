@@ -40,7 +40,11 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     Rotary,
 )
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
-from tokenspeed_kernel.ops.embedding.triton import apply_rope_mla_set_kv_buffer_triton
+from tokenspeed_kernel.ops.embedding.triton import (
+    MLARopeSetKVBufferLaunch,
+    launch_mla_rope_set_kv_buffer,
+    mla_rope_set_kv_buffer_args,
+)
 from tokenspeed_kernel.ops.kvcache.triton import (
     _fp4_value_scale_offset,
     _quantize_fp4_kv_rows,
@@ -1127,6 +1131,66 @@ def triton_gqa_prologue(
     )
 
 
+def mla_prologue_write_args(
+    query: torch.Tensor,
+    q_pe: torch.Tensor,
+    latent_cache: torch.Tensor,
+    rotary: Rotary | None,
+    cache: LatentKVCache,
+) -> tuple[torch.Tensor, MLARopeSetKVBufferLaunch | None]:
+    """Build :func:`triton_mla_prologue`'s write without launching it.
+
+    A launch doing other work over the same rows makes the write instead
+    (``mla_absorb_prologue``, or the DSA index-K write's ``mla_rope``), with
+    the bytes :func:`triton_mla_prologue` writes.
+
+    Args:
+        query: ``[tokens, heads, kv_lora_rank + rope_dim]`` absorbed query as
+            :func:`mla_prologue` takes it, or, for an FP8 cache, an FP8 query
+            whose absorbed prefix is already filled or is filled by the
+            launch making the write.
+        q_pe: Unrotated query RoPE part ``[tokens, heads, rope_dim]``.
+        latent_cache: ``[tokens, kv_lora_rank + rope_dim]`` latent rows.
+        rotary: Rotary embedding, or ``None`` for NoPE.
+        cache: Native or FP8 latent cache destination.
+
+    Returns:
+        ``(query, write)``. ``query`` is the attention query once the write
+        has run: a fresh FP8 tensor for an FP8 cache given an
+        activation-dtype ``query``, otherwise the given ``query`` with its
+        RoPE tail filled in place. ``write`` is the write's launch, ``None``
+        for no rows.
+    """
+    rank = latent_cache.shape[-1] - q_pe.shape[-1]
+    latent = latent_cache.unsqueeze(1)
+    assemble = (
+        cache.format is KVCacheFormat.FP8 and query.dtype is not torch.float8_e4m3fn
+    )
+    out = (
+        torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
+        if assemble
+        else query
+    )
+    launch = mla_rope_set_kv_buffer_args(
+        # NoPE never reads positions; the launch only takes their length and dtype.
+        positions=cache.slots if rotary is None else rotary.positions,
+        q_rope=q_pe,
+        k_rope=latent[..., rank:],
+        cos_sin_cache=None if rotary is None else rotary.cos_sin_cache,
+        is_neox=rotary is not None and rotary.style is RopeStyle.NEOX,
+        fused_mla_set_kv_buffer_arg=FusedMLASetKVBufferArg(
+            k_nope=latent[..., :rank],
+            kv_buffer=cache.kv_cache.squeeze(-2),
+            cache_loc=cache.slots,
+            q_nope=query[..., :rank] if assemble else None,
+            sanitize=cache.sanitize,
+            write_mask=cache.write_mask,
+        ),
+        q_rope_out=out if assemble else out[..., rank:],
+    )
+    return out, launch
+
+
 @register_kernel(
     "attention",
     "mla_prologue",
@@ -1159,34 +1223,9 @@ def triton_mla_prologue(
     enable_pdl: bool,
 ) -> MLAPrologueOutput:
     del expanded
-    rank = latent_cache.shape[-1] - q_pe.shape[-1]
-    latent = latent_cache.unsqueeze(1)
-    cos_sin_cache = None if rotary is None else rotary.cos_sin_cache
-    is_neox = rotary is not None and rotary.style is RopeStyle.NEOX
-    fp8 = cache.format is KVCacheFormat.FP8
-    out = (
-        torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
-        if fp8
-        else query
-    )
-    apply_rope_mla_set_kv_buffer_triton(
-        # NoPE never reads positions; the launch only takes their length and dtype.
-        positions=cache.slots if rotary is None else rotary.positions,
-        q_rope=q_pe,
-        k_rope=latent[..., rank:],
-        cos_sin_cache=cos_sin_cache,
-        is_neox=is_neox,
-        fused_mla_set_kv_buffer_arg=FusedMLASetKVBufferArg(
-            k_nope=latent[..., :rank],
-            kv_buffer=cache.kv_cache.squeeze(-2),
-            cache_loc=cache.slots,
-            q_nope=query[..., :rank] if fp8 else None,
-            sanitize=cache.sanitize,
-            write_mask=cache.write_mask,
-        ),
-        q_rope_out=out if fp8 else query[..., rank:],
-        enable_pdl=enable_pdl,
-    )
+    out, launch = mla_prologue_write_args(query, q_pe, latent_cache, rotary, cache)
+    if launch is not None:
+        launch_mla_rope_set_kv_buffer(launch, enable_pdl=enable_pdl)
     return MLAPrologueOutput(query=out, key=None, value=None)
 
 
