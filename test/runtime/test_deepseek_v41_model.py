@@ -3353,15 +3353,17 @@ def _capture_prefill_stage_with_pinned_allocator(_rank):
         active_forward,
     )
 
-    backend = _backend("cuda", 1)
+    backend = _backend("cuda", 2)
     tables = _tables("cuda")
     capacity = 16
 
     def batch(rows):
-        _extend(backend, tables, [rows], [0], [0], [rows])
-        return _ctx(backend, rows, ForwardMode.EXTEND)
+        # Two requests with old SWA prefixes: the break also builds the SWA
+        # plan, uploading each request's prefix positions and first key.
+        _extend(backend, tables, [rows, rows], [4, 2], [0, 0], [rows + 4, rows + 2])
+        return _ctx(backend, 2 * rows, ForwardMode.EXTEND)
 
-    ctx = batch(capacity)
+    ctx = batch(capacity // 2)
     backend.prepare_prefill_stage(ctx, capacity, decoder=False)
     counts = torch.empty_like(backend.prefill_stage.counts)
     torch.cuda.synchronize()
@@ -3380,7 +3382,7 @@ def _capture_prefill_stage_with_pinned_allocator(_rank):
 
     with active_forward(batch(3)):
         graph.replay()
-    assert counts.tolist() == [3, 3]
+    assert counts.tolist() == [6, 6]
 
 
 @pytest.mark.skipif(

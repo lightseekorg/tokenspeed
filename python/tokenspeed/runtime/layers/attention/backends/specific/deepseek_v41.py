@@ -156,6 +156,18 @@ class V41Metadata:
     global_write_floor: torch.Tensor | None
 
 
+def _pinned_upload_allowed() -> bool:
+    """Whether host metadata may reach the device through pinned staging.
+
+    Freeing a pinned source after its asynchronous copy leaves a CUDA event
+    that the pinned allocator's background thread queries. During a breakable
+    capture that query lands in the next graph segment and invalidates it, so
+    eager breaks then upload synchronously from pageable memory. Replays and
+    eager forwards upload asynchronously.
+    """
+    return BreakableCapture.current() is None
+
+
 class V41PrefillStage:
     """Shared bucket-sized coordinate buffers for all V4.1 prefill layers.
 
@@ -236,9 +248,7 @@ class V41PrefillStage:
         stream = torch.cuda.current_stream(self.descriptor.device)
         self._prefix_slots.record_stream(stream)
         self._prefix_workspace.record_stream(stream)
-        # A freed pinned source can trigger a background CUDA event query in
-        # the next capture segment. Upload synchronously during capture setup.
-        async_copy = BreakableCapture.current() is None
+        async_copy = _pinned_upload_allowed()
         host = torch.tensor(
             [
                 self._prefix_slots.data_ptr(),
@@ -880,9 +890,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         A pageable upload blocks until the copy engine reaches it, i.e. until
         the round in flight drains; pinned staging makes it stream-ordered
-        and asynchronous. CPU backends (tests) take the plain path.
+        and asynchronous. CPU backends (tests) and eager breaks during a
+        breakable capture (see _pinned_upload_allowed) take the plain path.
         """
-        if torch.device(self.device).type != "cuda":
+        if torch.device(self.device).type != "cuda" or not _pinned_upload_allowed():
             return torch.tensor(values, dtype=torch.int64, device=self.device)
         return torch.tensor(values, dtype=torch.int64, pin_memory=True).to(
             self.device, non_blocking=True
