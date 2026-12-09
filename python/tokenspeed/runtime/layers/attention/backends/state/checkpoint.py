@@ -261,6 +261,10 @@ def compute_group_state_block_indices(
         ``(state_in, state_out)`` keyed like ``rows_by_group``: int32
         unit-stride, 16-byte aligned block ids per request, views of one
         allocation.
+
+    Raises:
+        ValueError: A group's table holds fewer than ``STATE_TABLE_SLOTS``
+            slots, or ``validate`` finds an invalid input or output block.
     """
     if not rows_by_group:
         return {}, {}
